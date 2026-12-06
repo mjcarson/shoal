@@ -288,6 +288,9 @@ struct LogInner {
     file: Option<BufferedFile>,
     /// Where the next frame goes in it
     offset: u64,
+    /// What the member records about its elections, here how long each vote took to save
+    /// (item 432); none for a log no member runs, as in the store's own tests
+    record: Option<Rc<super::elections::ElectionRecord>>,
 }
 
 /// The control log
@@ -347,8 +350,18 @@ impl ControlLog {
                 purged,
                 file: Some(file),
                 offset: whole,
+                record: None,
             })),
         })
+    }
+
+    /// Record how long each vote takes to make durable, in a member's election record
+    ///
+    /// # Arguments
+    ///
+    /// * `record` - The member's record
+    pub fn record_into(&self, record: Rc<super::elections::ElectionRecord>) {
+        self.inner.borrow_mut().record = Some(record);
     }
 
     /// How many entries the log holds in memory
@@ -424,8 +437,16 @@ impl RaftLogStorage<ControlConfig> for ControlLog {
     /// Record a vote, durably, before it is answered
     async fn save_vote(&mut self, vote: &Vote) -> Result<(), io::Error> {
         let dir = self.inner.borrow().dir.clone();
+        // the write and its two syncs, timed: a grant answers only once it is durable, and a
+        // candidate waits for that answer no longer than its lowest election timeout (item 432)
+        let started = std::time::Instant::now();
         write_json(&dir, VOTE_FILE, vote).await?;
-        self.inner.borrow_mut().vote = Some(vote.clone());
+        let took = started.elapsed();
+        let mut inner = self.inner.borrow_mut();
+        inner.vote = Some(vote.clone());
+        if let Some(record) = &inner.record {
+            record.vote_saved(took);
+        }
         Ok(())
     }
 

@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::io::Cursor;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_channel::oneshot;
 use openraft::error::{RPCError, ReplicationClosed, StreamingError, Unreachable};
@@ -37,6 +37,7 @@ use openraft::type_config::alias::{SnapshotMetaOf, SnapshotOf, VoteOf};
 use openraft::{OptionalSend, RaftNetworkFactory, RaftNetworkV2};
 use tracing::{event, Level};
 
+use super::elections::ElectionRecord;
 use super::store::SnapshotData;
 use super::types::{ControlConfig, MemberRecord};
 use crate::server::conf::cluster::{DialOverride, Transport};
@@ -292,10 +293,12 @@ impl ControlLink {
             Ok(Err(_)) => Err(RpcFailure::Unreachable(
                 "the control rpc was cancelled".to_string(),
             )),
-            // the deadline passed
-            Err(_) => Err(RpcFailure::Unreachable(
-                "the control rpc timed out".to_string(),
-            )),
+            // the deadline passed, said with the kind and the budget so a log counts them apart
+            // (item 432)
+            Err(_) => Err(RpcFailure::Unreachable(format!(
+                "the control {} rpc timed out after {deadline:?}",
+                kind.name()
+            ))),
         }
     }
 }
@@ -344,6 +347,9 @@ struct Shared {
     /// and every RPC after the plane applies it dials there
     /// ([F50](../../../../docs/src/features/cluster-operations.md)).
     addresses: RefCell<BTreeMap<NodeId, PeerAddr>>,
+    /// What this member records about its elections, here how its peers answered its consensus
+    /// requests (item 432)
+    record: Rc<ElectionRecord>,
 }
 
 /// The control group's network factory
@@ -382,8 +388,17 @@ impl PeerNetwork {
                 wires: Rc::new(RefCell::new(BTreeMap::new())),
                 removed: Rc::new(Cell::new(false)),
                 addresses: RefCell::new(BTreeMap::new()),
+                record: Rc::new(ElectionRecord::default()),
             }),
         }
+    }
+
+    /// What this member records about its elections, which its loop, listener and log share
+    ///
+    /// Made with the network, the first of them built, so each of the others is handed this one.
+    #[must_use]
+    pub fn record(&self) -> Rc<ElectionRecord> {
+        self.shared.record.clone()
     }
 
     /// Note where every member is dialled now, from the committed records
@@ -620,6 +635,34 @@ impl ControlPeer {
         self.target
     }
 
+    /// Send one consensus RPC over a link and note how the peer answered it
+    ///
+    /// # Arguments
+    ///
+    /// * `link` - The link to the peer
+    /// * `kind` - Which RPC this is
+    /// * `payload` - Its serialized request
+    /// * `deadline` - How long to wait
+    async fn consensus(
+        &self,
+        link: &ControlLink,
+        kind: ControlKind,
+        payload: Vec<u8>,
+        deadline: Duration,
+    ) -> Result<Vec<u8>, RpcFailure> {
+        // from its sending to its answer, or to its budget
+        let started = Instant::now();
+        let answer = link.rpc(kind, payload, deadline).await;
+        let took = started.elapsed();
+        // a failure at the budget is a request given up with no answer; one sooner is a link
+        // that failed it, which says nothing about how fast the peer answers
+        let timed_out = answer.is_err() && took >= deadline;
+        if answer.is_ok() || timed_out {
+            self.network.shared.record.asked(kind.name(), took, timed_out);
+        }
+        answer
+    }
+
     /// Send one control RPC and wait for its answer
     ///
     /// # Arguments
@@ -667,9 +710,10 @@ impl RaftNetworkV2<ControlConfig> for ControlPeer {
             )))
         })?;
         // at least the floor: a late answer still advances the commit (item 358)
+        let link = self.link();
         let answer = self
-            .link()
-            .rpc(
+            .consensus(
+                &link,
                 ControlKind::AppendEntries,
                 payload,
                 option.hard_ttl().max(CONTROL_APPEND_FLOOR),
@@ -692,9 +736,9 @@ impl RaftNetworkV2<ControlConfig> for ControlPeer {
         let payload = serde_json::to_vec(&rpc).map_err(|error| {
             Self::unreachable(RpcFailure::Unreachable(format!("encoding vote: {error}")))
         })?;
+        let link = self.link();
         let answer = self
-            .link()
-            .rpc(ControlKind::Vote, payload, option.hard_ttl())
+            .consensus(&link, ControlKind::Vote, payload, option.hard_ttl())
             .await
             .map_err(Self::unreachable)?;
         serde_json::from_slice(&answer).map_err(|error| {
@@ -729,8 +773,8 @@ impl RaftNetworkV2<ControlConfig> for ControlPeer {
                 "encoding pre_vote: {error}"
             )))
         })?;
-        let answer = link
-            .rpc(ControlKind::PreVote, payload, option.hard_ttl())
+        let answer = self
+            .consensus(&link, ControlKind::PreVote, payload, option.hard_ttl())
             .await
             .map_err(Self::unreachable)?;
         serde_json::from_slice(&answer).map_err(|error| {

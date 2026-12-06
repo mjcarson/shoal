@@ -2219,6 +2219,10 @@ where
     let admin = |kind: AdminKind| -> Result<serde_json::Value, String> {
         let op = uuid::Uuid::new_v4();
         let mut last = String::new();
+        // each try's length and how it ended, which a refusal's one message cannot say: a
+        // window of two ten second tries and one of many short ones look alike (item 432)
+        let started = Instant::now();
+        let mut tries: Vec<String> = Vec::new();
         // a deadline rather than a count: a node's view can lag its leader's for longer than
         // eight tries a tenth of a second apart under load (item 118)
         let deadline = Instant::now() + ADMIN_RETRY_WINDOW;
@@ -2229,6 +2233,7 @@ where
                 .topology()
                 .map_err(|error| format!("{error:?}"))?
                 .version;
+            let asked = Instant::now();
             let response = pool
                 .admin(AdminRequest {
                     op,
@@ -2236,16 +2241,23 @@ where
                     kind: kind.clone(),
                 })
                 .map_err(|error| format!("{error:?}"))?;
+            let took = asked.elapsed().as_millis();
             match response.outcome {
                 Ok(shoal::shared::protocol::admin::AdminOutcome::Applied { version })
                 | Ok(shoal::shared::protocol::admin::AdminOutcome::Repeated { version }) => {
-                    return Ok(serde_json::json!({ "version": version }));
+                    tries.push(format!("{took} ms applied"));
+                    return Ok(serde_json::json!({
+                        "version": version,
+                        "tries": tries,
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                    }));
                 }
                 Ok(shoal::shared::protocol::admin::AdminOutcome::Read(value)) => return Ok(value),
                 Err(error)
                     if error.code() == shoal::shared::protocol::error::ErrorCode::StaleVersion
                         && Instant::now() < deadline =>
                 {
+                    tries.push(format!("{took} ms {}", error.code()));
                     last = format!("{}: {}", error.code(), error.msg);
                     std::thread::sleep(Duration::from_millis(100));
                 }
@@ -2255,13 +2267,19 @@ where
                     if error.code() == shoal::shared::protocol::error::ErrorCode::NotLeader
                         && Instant::now() < electing =>
                 {
+                    tries.push(format!("{took} ms {}: {}", error.code(), proposal_end(&error.msg)));
                     last = format!("{}: {}", error.code(), error.msg);
                     std::thread::sleep(Duration::from_millis(250));
                 }
                 Err(error) => return Err(format!("{}: {}", error.code(), error.msg)),
             }
         }
-        Err(last)
+        Err(format!(
+            "{last} [asked {} times over {} ms: {}]",
+            tries.len(),
+            started.elapsed().as_millis(),
+            tries.join("; ")
+        ))
     };
     let result: Result<serde_json::Value, String> = match verb {
         // ping a peer over the control lane; the reply is how many microseconds it took
@@ -2280,6 +2298,12 @@ where
                 .map_err(|error| format!("{error:?}")),
             None => Err("VOTE_PROBE needs a node index".to_string()),
         },
+        // this node's control elections and consensus answers, for a start that found no
+        // control leader (item 432)
+        "CONTROL_METRICS" => pool
+            .control_metrics()
+            .map(|view| serde_json::to_value(view).expect("a view serializes"))
+            .map_err(|error| format!("{error:?}")),
         // this node's control links, for a test counting a link's dials (item 193)
         "CONTROL_LINKS" => pool
             .control_links()
@@ -3902,6 +3926,24 @@ where
 /// answered, and so do these (item 118).
 const ADMIN_RETRY_WINDOW: Duration = Duration::from_secs(10);
 
+/// How a refusal for want of a control leader says its proposal's search ended, or the whole
+/// message if it names none
+///
+/// The control plane puts the end in parentheses after *no control leader could be reached*
+/// (item 432).
+///
+/// # Arguments
+///
+/// * `msg` - The refusal's message
+fn proposal_end(msg: &str) -> &str {
+    // the parenthesised end after the refusal's first words
+    let opener = "could be reached (";
+    msg.find(opener)
+        .map(|at| &msg[at + opener.len()..])
+        .and_then(|rest| rest.find(')').map(|close| &rest[..close]))
+        .unwrap_or(msg)
+}
+
 /// How long a child asks an administrative request again that found no control leader
 ///
 /// A proposal searches for its leader for a few seconds and answers `NotLeader` if none is found,
@@ -4034,6 +4076,85 @@ async fn an_initialization_rides_out_a_moment_with_no_control_leader() -> Result
         let key = 13_000 + node as u64;
         write_note_eventually(&addr, key, &format!("v-{key}"), Duration::from_secs(30)).await?;
     }
+    Ok(())
+}
+
+/// A start whose initialization finds no control leader names every node's control metrics
+/// (item 432)
+///
+/// Item 432's starts failed with the refusal alone, which could not say whether the voters stood,
+/// were answered in time, or followed a leader that committed nothing. Here every control lane is
+/// cut for good and a follower asked to initialize: the refusal says how its proposal's search
+/// ended and how long each try took, and the start's failure carries every node's standing, its
+/// changes of standing and how it answered and was answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_initialization_without_a_leader_names_every_nodes_control_metrics(
+) -> Result<(), FixtureError> {
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .lane_links(true)
+        .detector_interval_ms(5_000)
+        .initialize(false)
+        .start()
+        .await?;
+    cluster.wait_voters(0, 3)?;
+    // a follower of the control group, which has to find a leader to take the initialization
+    let leader = cluster.wait_leader_among(0, &[0, 1, 2], Duration::from_secs(30))?;
+    let asked = (leader + 1) % 3;
+    let order = [asked, leader, (leader + 2) % 3];
+    // every control lane cut, and never healed
+    for from in 0..3 {
+        for to in (0..3).filter(|to| *to != from) {
+            cluster.control_link(from, to).cut();
+        }
+    }
+    // the initialization, refused once the child's ride-out is over
+    let refused = cluster
+        .initialize(&order)
+        .expect_err("an initialization no leader can be reached for is refused");
+    let FixtureError::ChildFailed(message) = refused else {
+        panic!("the refusal is the child's: {refused:?}");
+    };
+    // the refusal says how its proposal's search ended, and each try's length
+    assert!(
+        message.contains("no control leader could be reached ("),
+        "the refusal names no end: {message}"
+    );
+    assert!(
+        message.contains("[asked ") && message.contains(" ms NotLeader: "),
+        "the refusal names no tries: {message}"
+    );
+    // every node's control metrics come with it
+    for node in 0..3 {
+        assert!(
+            message.contains(&format!("node {node} (control core")),
+            "node {node}'s control metrics are missing: {message}"
+        );
+    }
+    for part in ["answered:", "asked:", "vote saves:", "transitions ("] {
+        assert!(message.contains(part), "the metrics name no {part}: {message}");
+    }
+    // and each node's are the structured record behind it: a standing, and the changes that led
+    // there, the leader's among them as leader
+    let metrics = cluster.control_metrics(&[0, 1, 2]);
+    for node in 0..3 {
+        let view = &metrics[node]["metrics"];
+        assert!(
+            view["now"]["term"].as_u64().is_some_and(|term| term >= 1),
+            "node {node} reports no term: {view}"
+        );
+        assert!(
+            view["transitions"].as_array().is_some_and(|kept| !kept.is_empty()),
+            "node {node} kept no change of standing: {view}"
+        );
+    }
+    let led = metrics[leader]["metrics"]["transitions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|transition| transition["state"] == "leader");
+    assert!(led, "the leader kept no change to leader: {}", metrics[leader]);
     Ok(())
 }
 

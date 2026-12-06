@@ -35,6 +35,7 @@ pub mod link;
 pub mod node;
 pub mod ports;
 pub mod schema;
+pub mod starts;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -2330,14 +2331,68 @@ impl Cluster {
     /// * `ids` - The nodes, in placement order
     pub fn initialize(&mut self, ids: &[usize]) -> Result<u64, FixtureError> {
         let list: Vec<String> = ids.iter().map(usize::to_string).collect();
+        // timed, so a start's initialization is counted however it ends (item 432)
+        let started = Instant::now();
+        let started_ms = starts::now_ms();
         let reply = self
             .node_mut(ids[0])
             .command(&format!("INITIALIZE {}", list.join(" ")))?;
-        let version = reply["ok"]["version"].as_u64().ok_or_else(|| {
-            FixtureError::ChildFailed(format!("the initialization was not applied: {reply}"))
-        })?;
+        let elapsed = started.elapsed();
+        let version = reply["ok"]["version"].as_u64();
+        // a refused or slow initialization keeps every node's control metrics, which say
+        // whether the group's members stood, were answered in time, or followed a leader
+        let metrics = (version.is_none() || elapsed >= starts::SLOW_INITIALIZATION)
+            .then(|| self.control_metrics(ids));
+        // a loop's record of every start, the passing ones among them
+        starts::record_start(started_ms, elapsed, &reply, metrics.as_ref());
+        let Some(version) = version else {
+            let described = metrics
+                .as_ref()
+                .map(|metrics| starts::describe(metrics, started_ms))
+                .unwrap_or_default();
+            // printed whole as well, since a failure's message is shown escaped on one line
+            eprintln!(
+                "the initialization was not applied after {elapsed:?}; every node's control metrics, \
+                 times from its start:\n{described}"
+            );
+            return Err(FixtureError::ChildFailed(format!(
+                "the initialization was not applied: {reply}\nevery node's control metrics, times from \
+                 its start:\n{described}"
+            )));
+        };
         self.wait_map_version(ids, version)?;
         Ok(version)
+    }
+
+    /// Every one of these nodes' control metrics, as `CONTROL_METRICS` answers them, with where
+    /// each node's control thread runs
+    ///
+    /// Best effort: a node that does not answer is named with its error, never a failure.
+    ///
+    /// # Arguments
+    ///
+    /// * `ids` - The nodes
+    pub fn control_metrics(&mut self, ids: &[usize]) -> serde_json::Value {
+        let mut nodes = Vec::new();
+        for id in ids {
+            // where its control thread runs, and whether its cores are shared
+            let allocation = self.plan.nodes.get(*id).map(|(_, allocation)| allocation.clone());
+            // what its control member recorded
+            let (metrics, error) = match self.node_mut(*id).command("CONTROL_METRICS") {
+                Ok(reply) if !reply["ok"].is_null() => (reply["ok"].clone(), serde_json::Value::Null),
+                Ok(reply) => (serde_json::Value::Null, reply["error"].clone()),
+                Err(error) => (serde_json::Value::Null, serde_json::json!(format!("{error:?}"))),
+            };
+            nodes.push(serde_json::json!({
+                "index": id,
+                "control_core": allocation.as_ref().and_then(|allocation| allocation.control),
+                "shared": allocation.as_ref().map(|allocation| allocation.shared),
+                "overlap": self.plan.overlap,
+                "metrics": metrics,
+                "error": error,
+            }));
+        }
+        serde_json::Value::Array(nodes)
     }
 
     /// Wait until every one of these nodes holds a map at or past a version

@@ -164,6 +164,13 @@ SHOAL_CHILD_LOG=$PWD/target/child-logs cargo test -p shoal --test cluster_fixtur
 # matched by the test thread a child is spawned from; target/lab/flaky/loop.sh passes its LOG_TESTS on as it
 SHOAL_CHILD_LOG=$PWD/target/child-logs SHOAL_CHILD_LOG_TESTS=<row>,<row> cargo test -p shoal --test cluster_fixture -- --test-threads 6
 # SHOAL_CHILD_LOG_LEVEL=info logs less than the DEBUG default, which slows a logged row enough to hide a race (LOG_LEVEL in loop.sh)
+# item 432: a start's initialization refused or past 2 s takes every node's CONTROL_METRICS (its standing, its changes of
+# standing with their times, its consensus answers' times on both ends, its vote saves) into its failure, printed whole
+# on stderr; SHOAL_FIXTURE_STARTS=<absolute file> appends one JSON line a start (test, elapsed_ms, tries, and those
+# metrics when slow or refused), so a loop counts the near misses of rounds that pass. A NotLeader names how its
+# proposal's search ended, and the child's admin helper lists each try's length and end
+SHOAL_FIXTURE_STARTS=$PWD/target/lab/<x>/starts.jsonl cargo test -p shoal --test cluster_fixture -- --test-threads 6 <rows>
+cargo test -p shoal --test cluster_fixture an_initialization_without_a_leader_names_every_nodes_control_metrics
 
 ```
 

@@ -1272,6 +1272,19 @@ where
         }
     }
 
+    /// This member's control elections and consensus answers, for a test or an operator reading
+    /// why its group named no leader (item 432)
+    ///
+    /// # Errors
+    ///
+    /// Fails on a node with no cluster block, or whose control thread is gone.
+    pub fn control_metrics(&self) -> Result<control::ControlMetricsView, ServerError> {
+        match &self.control {
+            Some(control) => control.metrics(),
+            None => Err(ServerError::Shoal(ShoalError::NotClustered)),
+        }
+    }
+
     /// Wait until every shard is answering, or report the first one that is not
     ///
     /// Returns the bound address once each shard has reported ready. A shard that failed - to

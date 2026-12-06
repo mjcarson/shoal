@@ -50,6 +50,7 @@ use uuid::Uuid;
 use super::backup::{write_record_file, BackupRecord, BackupRecordFile, BACKUP_RECORD_FILE};
 use super::cores::ControlPlacement;
 use super::detector::Detector;
+use super::elections::{ControlMetricsView, ElectionRecord};
 use super::listener::{control_acceptor, err, ok, Inbound};
 use super::network::{ControlLinksView, PeerNetwork, RpcFailure};
 use super::plan::{PlanOutcome, PlanPhase, PlanRecord, PlanUpdate, StepState};
@@ -117,6 +118,9 @@ const LEASE_POLL: Duration = Duration::from_millis(50);
 /// A hint may name a leader that has just changed, and a leader whose lease is not established
 /// yet answers with no hint at all; each is one more hop.
 const PROPOSE_HOPS: usize = 4;
+
+/// How long a proposal waits for its group to name a leader when it knows of none to ask
+const ELECTION_WAIT: Duration = Duration::from_secs(3);
 
 /// How long a node's first observation of itself is held back, in milliseconds, for a test
 ///
@@ -250,6 +254,8 @@ pub enum ControlRequest {
     },
     /// Every control link this node holds, as seen from outside
     Links(mpsc::Sender<ControlLinksView>),
+    /// This member's elections and consensus answers, as it recorded them (item 432)
+    Metrics(mpsc::Sender<ControlMetricsView>),
     /// Send a peer a vote for a low term and report its answer
     VoteProbe {
         /// The peer
@@ -707,8 +713,8 @@ pub enum ProposeResponse {
 /// Why a proposal produced no answer
 #[derive(Debug, Clone)]
 pub enum ProposeError {
-    /// No leader could be reached within the deadline
-    NoLeader,
+    /// No leader could be reached within the deadline, and how the search for one ended
+    NoLeader(NoLeaderEnd),
     /// The group is stopped or the RPC failed in a way that is not a missing leader
     Failed(String),
 }
@@ -716,8 +722,67 @@ pub enum ProposeError {
 impl std::fmt::Display for ProposeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            ProposeError::NoLeader => write!(f, "no control leader could be reached"),
+            ProposeError::NoLeader(end) => write!(f, "no control leader could be reached ({end})"),
             ProposeError::Failed(msg) => write!(f, "{msg}"),
+        }
+    }
+}
+
+/// How a proposal's search for a leader ended with none
+///
+/// One refusal covered a group that named no leader, members nobody could reach, and a leader that
+/// stood but committed nothing in ten seconds, so a start that failed on it could not say which
+/// it had met (item 432).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoLeaderEnd {
+    /// The group named no leader within the wait for one
+    NoneElected,
+    /// The group named a leader whose record this node holds nowhere
+    LeaderUnknown(NodeId),
+    /// No member left to ask could be reached
+    Unreachable,
+    /// It followed as many hints as it may, each naming another leader
+    Hops,
+    /// Its deadline passed while it waited on this
+    Deadline(Waiting),
+}
+
+impl std::fmt::Display for NoLeaderEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NoLeaderEnd::NoneElected => write!(f, "its group named no leader within {ELECTION_WAIT:?}"),
+            NoLeaderEnd::LeaderUnknown(node) => {
+                write!(f, "its group named {node} the leader, whose record it does not hold")
+            }
+            NoLeaderEnd::Unreachable => write!(f, "no member left to ask could be reached"),
+            NoLeaderEnd::Hops => write!(f, "it followed every hint it may, each naming another leader"),
+            NoLeaderEnd::Deadline(waiting) => {
+                write!(f, "its {PROPOSE_TIMEOUT:?} deadline passed while {waiting}")
+            }
+        }
+    }
+}
+
+/// What a proposal was waiting on when its deadline passed
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Waiting {
+    /// Nothing yet
+    Starting,
+    /// This node's own group, which leads or says it does, to take the write
+    OwnGroup,
+    /// A member, to answer the proposal forwarded to it
+    Forwarded(NodeId),
+    /// The group, to name a leader
+    Election,
+}
+
+impl std::fmt::Display for Waiting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Waiting::Starting => write!(f, "it had asked nobody"),
+            Waiting::OwnGroup => write!(f, "this node's own group held the write"),
+            Waiting::Forwarded(node) => write!(f, "{node} held the forwarded proposal"),
+            Waiting::Election => write!(f, "it waited for its group to name a leader"),
         }
     }
 }
@@ -1055,6 +1120,15 @@ impl ControlHandle {
         self.ask(ControlRequest::Links, "a link view request")
     }
 
+    /// This member's elections and consensus answers, as it recorded them
+    ///
+    /// # Errors
+    ///
+    /// Fails if the control thread is gone.
+    pub fn metrics(&self) -> Result<ControlMetricsView, ServerError> {
+        self.ask(ControlRequest::Metrics, "a control metrics request")
+    }
+
     /// Where this node stands
     ///
     /// # Errors
@@ -1287,6 +1361,9 @@ struct Core {
     is_leader: bool,
     /// The last metrics seen
     metrics: Option<Box<RaftMetrics<ControlConfig>>>,
+    /// What this member records about its elections and consensus answers, shared with its
+    /// network, listener and log (item 432)
+    record: Rc<ElectionRecord>,
     /// Where this node stands with its group
     status: JoinStatus,
     /// Whether this node's own observation is in flight
@@ -1806,6 +1883,9 @@ async fn serve(startup: Startup) -> Result<(), ServerError> {
     }
     // the network the group drives its peers with, dialling committed records
     let network = PeerNetwork::new(local.clone(), dial, tls.clone(), transport.clone());
+    // what the member records about its elections, which the log times its vote saves into
+    let record = network.record();
+    log.record_into(record.clone());
     let raft = Raft::<ControlConfig, ControlStateMachine>::new(
         node,
         Arc::new(config),
@@ -1908,6 +1988,7 @@ async fn serve(startup: Startup) -> Result<(), ServerError> {
         local.clone(),
         tls.clone(),
         inbound_tx,
+        record.clone(),
         transport.unacked_timeout.duration(),
         transport.keepalive.duration(),
         transport.rto_min.duration(),
@@ -1986,6 +2067,7 @@ async fn serve(startup: Startup) -> Result<(), ServerError> {
     };
     let journal_scrubs = devices.lost_journal_classes();
     let mut core = Core {
+        record,
         devices,
         devices_proposed: None,
         journal_scrubs,
@@ -2194,6 +2276,9 @@ impl Core {
             }
             ControlRequest::Links(reply) => {
                 let _ = reply.send(self.network.views());
+            }
+            ControlRequest::Metrics(reply) => {
+                let _ = reply.send(self.record.view(self.node, self.metrics.as_deref()));
             }
             ControlRequest::Readiness(reply) => {
                 let _ = reply.send(self.readiness());
@@ -3493,11 +3578,15 @@ impl Core {
             .map(|(peer, _)| *peer)
             .chain(std::iter::once(node))
             .collect();
-        let quorum_hint = format!(
-            "no control leader could be reached; the cluster may lack a quorum. the voters are {voters:?} and this node \
-             reaches {reachable:?}; if a majority of the voters is gone for good, stop a survivor and run force_recover \
-             on its directory, which keeps it alone and tombstones the rest"
-        );
+        // and how the proposal's search ended, which tells a group that named no leader from a
+        // leader that committed nothing (item 432)
+        let quorum_hint = move |end: NoLeaderEnd| {
+            format!(
+                "no control leader could be reached ({end}); the cluster may lack a quorum. the voters are {voters:?} \
+                 and this node reaches {reachable:?}; if a majority of the voters is gone for good, stop a survivor \
+                 and run force_recover on its directory, which keeps it alone and tombstones the rest"
+            )
+        };
         glommio::spawn_local(async move {
             let outcome = match propose(&raft, &network, &machine, mutation).await {
                 Ok(ControlResponse::Applied { topology_version }) => Ok(AdminOutcome::Applied {
@@ -3531,8 +3620,8 @@ impl Core {
                     ErrorCode::Internal,
                     "an administrative operation was answered as a restore's drive".to_string(),
                 )),
-                Err(ProposeError::NoLeader) => {
-                    Err(AdminError::new(ErrorCode::NotLeader, quorum_hint))
+                Err(ProposeError::NoLeader(end)) => {
+                    Err(AdminError::new(ErrorCode::NotLeader, quorum_hint(end)))
                 }
                 Err(ProposeError::Failed(msg)) => Err(AdminError::new(ErrorCode::Internal, msg)),
             };
@@ -3626,6 +3715,8 @@ impl Core {
     ///
     /// * `metrics` - The metrics
     fn handle_metrics(&mut self, metrics: Box<RaftMetrics<ControlConfig>>) {
+        // a change of standing is kept, so a start that found no leader can say why (item 432)
+        self.record.observe(&metrics);
         let leader = metrics.current_leader;
         let was_leader = self.is_leader;
         self.is_leader = leader == Some(self.node);
@@ -6072,8 +6163,11 @@ pub async fn propose(
     command: ControlCommand,
 ) -> Result<ControlResponse, ProposeError> {
     let me = network.local_node();
+    // what the attempt waits on, read if the deadline passes it (item 432)
+    let waiting = std::cell::Cell::new(Waiting::Starting);
     let attempt = async {
         // the local group first, which waits out its own lease if this node leads
+        waiting.set(Waiting::OwnGroup);
         let mut hint = match write_here(raft, me, command.clone()).await {
             Ok(response) => return Ok(response),
             Err(LocalWrite::Forward(hint)) => hint,
@@ -6096,24 +6190,28 @@ pub async fn propose(
                 .or_else(|| leader_record(raft, machine))
                 .or_else(|| to_ask.pop())
             else {
+                waiting.set(Waiting::Election);
                 let elected = raft
-                    .wait(Some(Duration::from_secs(3)))
+                    .wait(Some(ELECTION_WAIT))
                     .metrics(|metrics| metrics.current_leader.is_some(), "a leader")
                     .await;
                 match elected {
-                    Ok(_) => {
+                    Ok(metrics) => {
                         hint = leader_record(raft, machine);
                         if hint.is_none() {
-                            return Err(ProposeError::NoLeader);
+                            // a leader named that neither the membership nor the state holds
+                            let named = metrics.current_leader.unwrap_or_default();
+                            return Err(ProposeError::NoLeader(NoLeaderEnd::LeaderUnknown(named)));
                         }
                         continue;
                     }
-                    Err(_) => return Err(ProposeError::NoLeader),
+                    Err(_) => return Err(ProposeError::NoLeader(NoLeaderEnd::NoneElected)),
                 }
             };
             // the leader may be this node by now, in which case its own group takes the write
             // or says where to go next
             if record.node == me {
+                waiting.set(Waiting::OwnGroup);
                 match write_here(raft, me, command.clone()).await {
                     Ok(response) => return Ok(response),
                     Err(LocalWrite::Forward(next)) => {
@@ -6124,6 +6222,7 @@ pub async fn propose(
                 }
             }
             let peer = network.peer(&network.addr_of(&record));
+            waiting.set(Waiting::Forwarded(record.node));
             match peer
                 .rpc(ControlKind::Propose, payload.clone(), PROPOSE_TIMEOUT)
                 .await
@@ -6163,16 +6262,16 @@ pub async fn propose(
                     to_ask.retain(|member| member.node != record.node);
                     match to_ask.pop() {
                         Some(next) => hint = Some(next),
-                        None => return Err(ProposeError::NoLeader),
+                        None => return Err(ProposeError::NoLeader(NoLeaderEnd::Unreachable)),
                     }
                 }
             }
         }
-        Err(ProposeError::NoLeader)
+        Err(ProposeError::NoLeader(NoLeaderEnd::Hops))
     };
     match glommio::timer::timeout(PROPOSE_TIMEOUT, async { Ok(attempt.await) }).await {
         Ok(outcome) => outcome,
-        Err(_) => Err(ProposeError::NoLeader),
+        Err(_) => Err(ProposeError::NoLeader(NoLeaderEnd::Deadline(waiting.get()))),
     }
 }
 

@@ -23,6 +23,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use tracing::{event, Level};
 
+use super::elections::ElectionRecord;
 use super::network::decode_snapshot;
 use super::store::ControlStateMachine;
 use super::types::{ControlConfig, MemberHealth, MemberPhase};
@@ -139,6 +140,7 @@ impl Admission for StateAdmission {
 /// * `local` - What this node says about itself
 /// * `tls` - What to take the wire with, read at every accept, if the lanes are encrypted
 /// * `inbound` - Where the membership RPCs go, for the control loop to answer
+/// * `record` - What this member records about how it answers consensus requests (item 432)
 /// * `unacked_timeout` - How long sent data may go unacknowledged before a connection is aborted
 /// * `rto_min` - The least a connection waits before it sends lost data again
 #[allow(clippy::too_many_arguments)]
@@ -149,6 +151,7 @@ pub async fn control_acceptor(
     local: Rc<RefCell<Local>>,
     tls: PeerTlsHolder,
     inbound: kanal::AsyncSender<Inbound>,
+    record: Rc<ElectionRecord>,
     unacked_timeout: std::time::Duration,
     keepalive: std::time::Duration,
     rto_min: std::time::Duration,
@@ -177,6 +180,7 @@ pub async fn control_acceptor(
         let admission = admission.clone();
         let tls = tls.clone();
         let inbound = inbound.clone();
+        let record = record.clone();
         glommio::spawn_local(async move {
             // nodelay's error is this connection's alone, not the listener's, and so is the
             // abort of a connection whose data goes unacknowledged
@@ -225,7 +229,7 @@ pub async fn control_acceptor(
             );
             let (rx, tx) = stream.split();
             if let Err(error) =
-                serve_control(rx, tx, &raft, &machine, &local, &accepted, &inbound).await
+                serve_control(rx, tx, &raft, &machine, &local, &accepted, &inbound, &record).await
             {
                 event!(Level::DEBUG, msg = "a control peer ended", node = %accepted.node, ?error);
             }
@@ -261,6 +265,8 @@ type Answer = (u64, ControlStatus, Vec<u8>);
 /// * `local` - What this node says about itself, for the frame bound and a pong's incarnation
 /// * `peer` - Who is on the other end, and whether it is a joiner
 /// * `inbound` - Where the membership RPCs go
+/// * `record` - What this member records about how it answers consensus requests
+#[allow(clippy::too_many_arguments)]
 async fn serve_control(
     mut rx: futures::io::ReadHalf<TcpStream>,
     tx: futures::io::WriteHalf<TcpStream>,
@@ -269,6 +275,7 @@ async fn serve_control(
     local: &Rc<RefCell<Local>>,
     peer: &Accepted,
     inbound: &kanal::AsyncSender<Inbound>,
+    record: &ElectionRecord,
 ) -> Result<(), ServerError> {
     let max_frame_bytes = local.borrow().max_frame_bytes;
     // every answer goes through one writer, in the order it is ready
@@ -326,7 +333,16 @@ async fn serve_control(
             | ControlKind::Snapshot
             | ControlKind::Ping => {
                 let incarnation = local.borrow().incarnation;
+                // from its read to its answer, against what its asker said it would wait
+                let started = std::time::Instant::now();
                 let (status, answer) = dispatch(head.kind, &payload, raft, machine, incarnation).await;
+                if matches!(
+                    head.kind,
+                    ControlKind::AppendEntries | ControlKind::Vote | ControlKind::PreVote
+                ) {
+                    let budget = std::time::Duration::from_millis(u64::from(head.deadline_ms));
+                    record.answered(head.kind.name(), started.elapsed(), budget);
+                }
                 let _ = answers.unbounded_send((head.id, status, answer));
             }
             // the membership RPCs, answered by the control loop

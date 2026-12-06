@@ -21,6 +21,8 @@
 //!   ([F46](../../../../docs/src/features/capacity-rebalancing.md))
 //! - [`backup`] is what a backup, a restore and a recovery record
 //!   ([F49](../../../../docs/src/features/backup-and-recovery.md))
+//! - [`elections`] is what a member records about its elections and its consensus answers
+//!   ([item 432](../../../../docs/src/appendix/known-issues.md))
 //!
 //! Standalone mode touches none of this. A server without a `cluster:` block spawns no thread,
 //! opens no group and writes no file under `control/`, and the shard path is unchanged.
@@ -30,6 +32,7 @@ pub mod capacity;
 pub mod links;
 pub mod cores;
 pub mod detector;
+pub mod elections;
 pub mod listener;
 pub mod migrate;
 pub mod network;
@@ -44,6 +47,7 @@ pub mod store;
 pub mod types;
 
 pub use cores::ControlPlacement;
+pub use elections::{AnswerTimes, ControlMetricsView, ControlTransition};
 pub use plane::{
     AdminCall, AdminSender, ControlEvent, ControlHandle, ControlPlane, ControlRequest,
     DataReadiness, JoinStatus, MapSink, ReadinessView, ShardHealthEvent, TopologyView, VoteProbe,
