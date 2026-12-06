@@ -64,7 +64,7 @@ use shoal_proto::shared::protocol::read::{ReadLevel, SessionToken};
 use shoal_proto::shared::listing::{listing_fingerprint, ListedObject};
 use shoal_proto::shared::ordered::OrderedSpec;
 use shoal_proto::shared::protocol::scan::{
-    ListingPage, PageExpect, PartitionPage, RowsPage, ScanAnswer, ScanBody, ScanCursor, ScanFloor, ScanIdentity,
+    ListingPage, PageExpect, PageKeys, PartitionPage, RowsPage, ScanAnswer, ScanBody, ScanCursor, ScanFloor, ScanIdentity,
     ScanPage, ScanTarget, ScanToken, TabletSet, TokenError, CLIENT_CAP_SCANS, CLIENT_CAP_SCAN_AGGREGATES,
     SCAN_MAX_CURSORS, SCAN_PAGES_A_CONNECTION,
 };
@@ -470,7 +470,7 @@ where
     /// # Errors
     ///
     /// A body that is not what its answer describes, none of its rows handed out.
-    fn read_body(body: ScanBody, bytes: AlignedVec, expect: &PageExpect) -> Result<Vec<Self>, Errors>;
+    fn read_body(body: ScanBody, bytes: AlignedVec, expect: &PageExpect<'_>) -> Result<Vec<Self>, Errors>;
 }
 
 impl<R, P> ScanRow<R> for P
@@ -483,7 +483,7 @@ where
 {
     /// Read a page's body into its rows: a get's rows as they are, or the table's partitions
     /// decoded into the same rows
-    fn read_body(body: ScanBody, bytes: AlignedVec, expect: &PageExpect) -> Result<Vec<Self>, Errors> {
+    fn read_body(body: ScanBody, bytes: AlignedVec, expect: &PageExpect<'_>) -> Result<Vec<Self>, Errors> {
         // a row that will not deserialize after it validated is an allocation that failed
         let unread = |error: rkyv::rancor::Error| Errors::Config(format!("a scan's row could not be read: {error}"));
         match body {
@@ -538,9 +538,13 @@ pub struct ScanBuilder<'a, S: QuerySupport, T> {
 /// What reads a page's body into the rows a scan hands out
 enum PageReader<T> {
     /// A typed scan's: either body, into the scan's projection
-    Typed(fn(ScanBody, AlignedVec, &PageExpect) -> Result<Vec<T>, Errors>),
+    Typed(fn(ScanBody, AlignedVec, &PageExpect<'_>) -> Result<Vec<T>, Errors>),
     /// A scan parsed from SHQL: the rows body, into each row's values
-    Rows(fn(AlignedVec, &PageExpect) -> Result<Vec<T>, Errors>),
+    Rows(fn(AlignedVec, &PageExpect<'_>) -> Result<Vec<T>, Errors>),
+    /// A listing's: its entries, each held to its row by the bucket's route key, the second
+    /// ([item 431](../../../../docs/src/appendix/resolved/scanned-keys-held-to-their-page.md))
+    #[allow(clippy::type_complexity)]
+    Listing(fn(AlignedVec, &PageExpect<'_>, fn(u64) -> u64) -> Result<Vec<T>, Errors>, fn(u64) -> u64),
     /// An aggregate's: no body, its answer's count and values held to the terms its page asked and to the
     /// kind of each field, by the second, into one partial a page
     /// ([F156](../../../../docs/src/features/shard-aggregates.md))
@@ -552,7 +556,7 @@ enum PageReader<T> {
     /// An ordered page's: its body held to the range its page read, from inclusive and to exclusive, by the
     /// second and third ([F167](../../../../docs/src/features/client-ordered-scan.md))
     #[allow(clippy::type_complexity)]
-    Ordered(fn(AlignedVec, &PageExpect, &[u8], &[u8]) -> Result<Vec<T>, Errors>),
+    Ordered(fn(AlignedVec, &PageExpect<'_>, &[u8], &[u8]) -> Result<Vec<T>, Errors>),
 }
 
 impl<T> Clone for PageReader<T> {
@@ -572,10 +576,11 @@ impl<T> PageReader<T> {
     /// * `body` - What the page's answer carries its rows as
     /// * `bytes` - The body, in a buffer aligned to sixteen
     /// * `expect` - What the answer's head says of it, and what its page may hold
-    fn read(self, body: ScanBody, bytes: AlignedVec, expect: &PageExpect) -> Result<Vec<T>, Errors> {
+    fn read(self, body: ScanBody, bytes: AlignedVec, expect: &PageExpect<'_>) -> Result<Vec<T>, Errors> {
         match self {
             PageReader::Typed(read) => read(body, bytes, expect),
             PageReader::Rows(read) => read(bytes, expect),
+            PageReader::Listing(read, route_key) => read(bytes, expect, route_key),
             PageReader::Aggregate(..) => Err(Errors::Config(
                 "an aggregate's page has no body to read rows from".to_owned(),
             )),
@@ -610,18 +615,21 @@ fn read_partial(
 }
 
 /// Read a listing's page into its entries, refusing all of it unless every chunk is of entries and
-/// every entry one a put could have made ([F159](../../../../docs/src/features/client-listing.md))
+/// every entry one a put could have made, under the row its path keys
+/// ([F159](../../../../docs/src/features/client-listing.md),
+/// [item 431](../../../../docs/src/appendix/resolved/scanned-keys-held-to-their-page.md))
 ///
 /// # Arguments
 ///
 /// * `body` - The page's body, in a buffer aligned to sixteen
 /// * `expect` - What the answer's head says of it, and what its page may hold
+/// * `route_key` - The route key of the bucket's `ObjectMeta` rows' keys
 ///
 /// # Errors
 ///
 /// A body that is not what its answer describes, none of its entries handed out.
-fn read_listing(body: AlignedVec, expect: &PageExpect) -> Result<Vec<ListedObject>, Errors> {
-    ListingPage::read(body, expect)?
+fn read_listing(body: AlignedVec, expect: &PageExpect<'_>, route_key: fn(u64) -> u64) -> Result<Vec<ListedObject>, Errors> {
+    ListingPage::read(body, expect, route_key)?
         .into_entries()
         .map_err(|error| Errors::Config(format!("a listing's entry could not be read: {error}")))
 }
@@ -633,12 +641,13 @@ fn read_listing(body: AlignedVec, expect: &PageExpect) -> Result<Vec<ListedObjec
 ///
 /// * `body` - The page's body, in a buffer aligned to sixteen
 /// * `expect` - What the answer's head says of it, and what its page may hold
+/// * `route_key` - The route key of the bucket's `ObjectMeta` rows' keys
 ///
 /// # Errors
 ///
 /// A body that is not what its answer describes, none of its entries handed out.
-fn read_listing_text(body: AlignedVec, expect: &PageExpect) -> Result<Vec<Vec<String>>, Errors> {
-    Ok(read_listing(body, expect)?.iter().map(ShqlList::row).collect())
+fn read_listing_text(body: AlignedVec, expect: &PageExpect<'_>, route_key: fn(u64) -> u64) -> Result<Vec<Vec<String>>, Errors> {
+    Ok(read_listing(body, expect, route_key)?.iter().map(ShqlList::row).collect())
 }
 
 /// The table a scan reads and what it asks of each row, with the row's type erased
@@ -1070,22 +1079,25 @@ impl<S: QuerySupport> Shoal<S> {
     ///
     /// * `bucket` - The bucket's identity
     /// * `limit` - The most objects it hands out, if it is held to any
-    /// * `read` - What reads each page's body into what the listing hands out
+    /// * `read` - What reads each page's body into what the listing hands out, each entry held to its row
+    ///   by the bucket's route key
     fn listing_as<T>(
         &self,
         bucket: BucketId,
         limit: Option<u64>,
-        read: fn(AlignedVec, &PageExpect) -> Result<Vec<T>, Errors>,
+        read: fn(AlignedVec, &PageExpect<'_>, fn(u64) -> u64) -> Result<Vec<T>, Errors>,
     ) -> ScanBuilder<'_, S, T> {
-        // the bucket's object table, which its pages are routed by and its listing reads
+        // the bucket's object table, which its pages are routed by and its listing reads, and the route
+        // key its rows are placed by, which each entry is held to its row by (item 431)
         let ops = S::object_queries(bucket);
-        let (table, table_name, spec) = match ops {
-            Some(ops) => (TableId::of(ops.object_table()), ops.name(), Ok(Vec::new())),
-            // refused by name at its start, before anything is sent
+        let (table, table_name, spec, route_key) = match ops {
+            Some(ops) => (TableId::of(ops.object_table()), ops.name(), Ok(Vec::new()), ops.router()),
+            // refused by name at its start, before anything is sent, so its pages are never read
             None => (
                 TableId(0),
                 "?",
                 Err(format!("this client's schema declares no bucket with the identity {bucket}")),
+                (|key| key) as fn(u64) -> u64,
             ),
         };
         self.scan_of(ScanOf {
@@ -1097,7 +1109,7 @@ impl<S: QuerySupport> Shoal<S> {
             plain: false,
             partitions: false,
             limit,
-            read: PageReader::Rows(read),
+            read: PageReader::Listing(read, route_key),
             terms: None,
         })
     }
@@ -2151,6 +2163,9 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             reached: answer.reached,
             max_body: page_body_bound(page),
             cut: !answer.position.is_empty(),
+            // every key it hands out in a tablet its page asked and its answer did not refuse, from its
+            // cursor on (item 431)
+            keys: PageKeys::of(page, answer),
         };
         // an aggregate's answer is read from its frame, held to the terms its page asked (F156)
         if let PageReader::Aggregate(read, kind_of) = self.read {

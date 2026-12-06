@@ -18,7 +18,7 @@ use shoal::server::shard::walk::WalkRefusal;
 use shoal::shared::identity::TableId;
 use shoal::shared::placement::tablet_of;
 use shoal::shared::protocol::scan::{
-    PageExpect, RowsPage, ScanBody, ScanCursor, ScanEnded, ScanPage, ScanTarget, SCAN_MAX_ANSWER_BYTES,
+    PageExpect, PageKeys, RowsPage, ScanBody, ScanCursor, ScanEnded, ScanPage, ScanTarget, SCAN_MAX_ANSWER_BYTES,
 };
 use shoal::shared::responses::ArchivedGetRows;
 use shoal::shared::traits::{PartitionKeySupport, RkyvSupport};
@@ -243,6 +243,8 @@ impl TabletScan {
             reached: answer.reached,
             max_body: u64::from(SCAN_MAX_ANSWER_BYTES) * 2,
             cut: !answer.position.is_empty(),
+            // every key under what the page asked (item 431)
+            keys: PageKeys::of(&asked, &answer),
         };
         // every row past the last key the page covered is refused by the reader, a cut body's too
         let page = RowsPage::<P>::read(body.to_aligned(), &expect).expect("a body a client reads");

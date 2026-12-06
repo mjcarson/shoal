@@ -21,7 +21,7 @@ use shoal::shared::protocol::auth::AuthMechanisms;
 use shoal::shared::protocol::cancel::CLIENT_CAP_CANCEL;
 use shoal::shared::protocol::error::ErrorCode;
 use shoal::shared::protocol::scan::{
-    OrderedPage, PageExpect, RowsPage, ScanAnswer, ScanBody, ScanCursor, ScanEnded, ScanPage, ScanTarget,
+    OrderedPage, PageExpect, PageKeys, RowsPage, ScanAnswer, ScanBody, ScanCursor, ScanEnded, ScanPage, ScanTarget,
     TabletSet, CLIENT_CAP_ORDERED_SCANS, CLIENT_CAP_SCANS, SCAN_MAX_ANSWER_BYTES,
 };
 use shoal::shared::protocol::stats::{OrderStats, ScanFigures};
@@ -207,7 +207,7 @@ fn ordered_page(spec: &OrderedSpec, table: TableId, position: &[u8], rows: u32) 
 /// # Arguments
 ///
 /// * `answer` - The answer's head
-fn expect_of(answer: &ScanAnswer) -> PageExpect {
+fn expect_of(answer: &ScanAnswer) -> PageExpect<'static> {
     PageExpect {
         layout: answer.layout,
         body_len: answer.body_len,
@@ -217,6 +217,7 @@ fn expect_of(answer: &ScanAnswer) -> PageExpect {
         reached: answer.reached,
         max_body: u64::from(SCAN_MAX_ANSWER_BYTES) * 2,
         cut: false,
+        keys: PageKeys::ANY,
     }
 }
 

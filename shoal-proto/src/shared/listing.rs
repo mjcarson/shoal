@@ -21,10 +21,14 @@
 //! **Only a live entry is listed.** [`ListedObject::from_archived`] is the one place that says which
 //! entries a listing hands out, and it hands out an object being written over a live one as the live
 //! one.
+//!
+//! **A client hands out an entry only under the row its path keys**: the row whose key is the route key
+//! of the path's hash ([`ArchivedListedObject::check_under`], [item 431](../../../docs/src/appendix/resolved/scanned-keys-held-to-their-page.md)).
+//! Two paths whose hashes collide are two entries of one row, each held to it alike.
 
 use rkyv::{Archive, Deserialize, Serialize};
 
-use crate::shared::objects::{etag, ArchivedObjectEntry, ObjectEntry, MAX_PATH_BYTES};
+use crate::shared::objects::{etag, path_key, ArchivedObjectEntry, ObjectEntry, MAX_PATH_BYTES};
 use crate::shared::partitions::BYTE_ORDER;
 use crate::shared::protocol::fingerprint::{mix_str, mix_type, mix_u64, SEED};
 use crate::shared::responses::ArchivedGetRows;
@@ -186,6 +190,31 @@ impl ArchivedListedObject {
         // a put holds a content type to a path's bound
         if self.content_type.len() > MAX_PATH_BYTES {
             return Err("a listed object's content type is past what a put admits");
+        }
+        Ok(())
+    }
+
+    /// Why this entry could not have been listed under a row, if it could not: any reason
+    /// [`ArchivedListedObject::check`] gives, or a path whose row is another
+    /// ([item 431](../../../docs/src/appendix/resolved/scanned-keys-held-to-their-page.md))
+    ///
+    /// An object's entry lives in the `ObjectMeta` row keyed by its path's hash, and a row is placed by
+    /// the route key of that key, which is the key a listing's page names the row by.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The key of the row the page lists the entry under
+    /// * `route_key` - The route key of an `ObjectMeta` row's key, the bucket's
+    ///
+    /// # Errors
+    ///
+    /// Why, by name.
+    pub fn check_under(&self, key: u64, route_key: fn(u64) -> u64) -> Result<(), &'static str> {
+        // what a put admits, first, so a path past its bound is never hashed
+        self.check()?;
+        // and the row its path keys
+        if route_key(path_key(&self.path)) != key {
+            return Err("a listed object's path is not its row's");
         }
         Ok(())
     }

@@ -15,7 +15,7 @@ use shoal::shared::placement::tablet_of;
 use shoal::shared::protocol::error::ErrorCode;
 use shoal::shared::protocol::stats::ScanFigures;
 use shoal::shared::protocol::scan::{
-    PageExpect, RowsPage, ScanBody, ScanCursor, ScanEnded, ScanPage, ScanTarget, TabletSet,
+    PageExpect, PageKeys, RowsPage, ScanBody, ScanCursor, ScanEnded, ScanPage, ScanTarget, TabletSet,
     SCAN_MAX_ANSWER_BYTES,
 };
 use shoal::shared::queries::ScanSpec;
@@ -259,6 +259,8 @@ impl Scan {
             reached: answer.reached,
             max_body: u64::from(SCAN_MAX_ANSWER_BYTES) * 2,
             cut: !answer.position.is_empty(),
+            // every key under what the page asked (item 431)
+            keys: PageKeys::of(&asked, &answer),
         };
         let page = RowsPage::<P>::read(body.to_aligned(), &expect).expect("a body a client reads");
         let rows: Vec<(u64, P)> = page

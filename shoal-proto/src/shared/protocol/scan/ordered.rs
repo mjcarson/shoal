@@ -42,9 +42,11 @@ impl OrderedPage {
     /// Every rule a page of rows is held to but its keys' order, a chunk of another kind, an entry no
     /// index could hold, one whose group names another partition, and one out of order or outside the
     /// range, by name.
-    pub fn read(body: AlignedVec, expect: &PageExpect, from: &[u8], upper: &[u8]) -> Result<Self, PartitionBodyError> {
+    pub fn read(body: AlignedVec, expect: &PageExpect<'_>, from: &[u8], upper: &[u8]) -> Result<Self, PartitionBodyError> {
         // a page of rows of the ordered entries' kind, in its index's order, each entry what an index holds
-        let rows = RowsPage::read_as(body, expect, ChunkKind::OrderedEntries, false, ArchivedOrderedEntry::check)?;
+        let rows = RowsPage::read_as(body, expect, ChunkKind::OrderedEntries, false, |_, entry: &ArchivedOrderedEntry| {
+            entry.check()
+        })?;
         // each entry under its own partition's group, ascending, within the range its page read
         let malformed = |why: &'static str| PartitionBodyError::Malformed {
             chunk: 0,
@@ -99,7 +101,7 @@ impl OrderedPage {
 #[cfg(test)]
 mod tests {
     use super::super::rows::chunk_of;
-    use super::super::{ChunkHead, PageExpect, CHUNK_HEAD_LEN};
+    use super::super::{ChunkHead, PageExpect, PageKeys, CHUNK_HEAD_LEN};
     use super::*;
     use crate::shared::responses::{GetRows, RowGroup};
 
@@ -118,7 +120,7 @@ mod tests {
     ///
     /// * `entries` - The entries
     /// * `groups` - Each entry's group's partition
-    fn body_of(entries: Vec<OrderedEntry>, groups: Vec<u64>) -> (AlignedVec, PageExpect) {
+    fn body_of(entries: Vec<OrderedEntry>, groups: Vec<u64>) -> (AlignedVec, PageExpect<'static>) {
         let count = entries.len() as u32;
         let got = GetRows {
             rows: entries,
@@ -145,6 +147,7 @@ mod tests {
             reached: Some(7u64 << 52),
             max_body: 1 << 20,
             cut: false,
+            keys: PageKeys::ANY,
         };
         (body, expect)
     }
@@ -178,6 +181,40 @@ mod tests {
         let mut stray = entry(4);
         stray.id = 8u64 << 52;
         assert!(read(vec![stray.clone()], Some(vec![stray.id]), range.0, range.1).is_err(), "another tablet");
+    }
+
+    /// An ordered page's entries of its tablet are refused whole when its page asked another tablet, or
+    /// its answer refused the one it asked, and read when it asked theirs (item 431)
+    #[test]
+    fn an_ordered_page_holding_an_entry_outside_what_it_asked_hands_out_nothing() {
+        use super::super::{ScanRefusal, TabletSet};
+        use crate::shared::protocol::error::ErrorCode;
+        let read = |tablets: &TabletSet, refusals: &[ScanRefusal]| {
+            let entries = vec![entry(1), entry(4)];
+            let groups = entries.iter().map(|entry| entry.id).collect();
+            let (body, expect) = body_of(entries, groups);
+            let expect = PageExpect {
+                keys: PageKeys {
+                    tablets,
+                    refusals,
+                    cursors: &[],
+                },
+                ..expect
+            };
+            match OrderedPage::read(body, &expect, &[0, 7, 1], &[0, 7, 2]) {
+                Ok(page) => Ok(page.len()),
+                Err(PartitionBodyError::Malformed { why, .. }) => Err(why),
+                Err(other) => panic!("refused for another reason than a key: {other}"),
+            }
+        };
+        let (seven, eight): (TabletSet, TabletSet) = ([7u16].into_iter().collect(), [8u16].into_iter().collect());
+        let refused = [ScanRefusal {
+            tablet: 7,
+            code: ErrorCode::HostedElsewhere,
+        }];
+        assert_eq!(read(&seven, &[]), Ok(2));
+        assert_eq!(read(&eight, &[]), Err("a row's partition is in a tablet its page did not ask"));
+        assert_eq!(read(&seven, &refused), Err("a row's partition is in a tablet its answer refused"));
     }
 
     /// Every byte of an ordered page's body flipped is refused or read, and never panics

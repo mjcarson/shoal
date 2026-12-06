@@ -1286,6 +1286,10 @@ pub trait ObjectOps<S: QuerySupport>: Send + Sync {
     /// * `key` - The row's key
     fn route_key(&self, key: u64) -> u64;
 
+    /// What an `ObjectMeta` row's key is placed by, as a function a listing's reader holds each entry
+    /// to its row by ([item 431](../../../docs/src/appendix/resolved/scanned-keys-held-to-their-page.md))
+    fn router(&self) -> fn(u64) -> u64;
+
     /// A get of the `StripeMeta` rows of some stripes
     ///
     /// # Arguments
@@ -1429,6 +1433,11 @@ impl<M: ObjectQueries> ObjectOps<M::Client> for MarkerOps<M> {
     /// * `key` - The row's key
     fn route_key(&self, key: u64) -> u64 {
         M::route_key(key)
+    }
+
+    /// What an `ObjectMeta` row's key is placed by, as a function
+    fn router(&self) -> fn(u64) -> u64 {
+        M::route_key
     }
 
     /// A get of the `StripeMeta` rows of some stripes
@@ -1895,6 +1904,126 @@ mod tests {
             2_562_422_579_418_951_358,
             "path_key moved"
         );
+    }
+
+    /// The path of a point of the collision search: a prefix and the point in sixteen hex digits
+    ///
+    /// # Arguments
+    ///
+    /// * `point` - The point
+    fn colliding_path(point: u64) -> [u8; 24] {
+        // the prefix, then each nibble from the top as a lowercase hex digit
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut path = *b"collide/0000000000000000";
+        for (at, byte) in path[8..].iter_mut().enumerate() {
+            *byte = HEX[((point >> (60 - 4 * at)) & 0xf) as usize];
+        }
+        path
+    }
+
+    /// The next point of a search's walk: the key of the point's path
+    ///
+    /// # Arguments
+    ///
+    /// * `point` - The point
+    fn next_point(point: u64) -> u64 {
+        // the path's bytes hashed as every path's are
+        gxhash::gxhash64(&colliding_path(point), super::PATH_KEY_SEED)
+    }
+
+    /// Two points whose paths share a key, from two walks that met at one distinguished point, if they
+    /// are two
+    ///
+    /// # Arguments
+    ///
+    /// * `first` - One walk's start and its length to the point
+    /// * `second` - The other's
+    fn where_walks_met(first: (u64, u64), second: (u64, u64)) -> Option<(u64, u64)> {
+        // the longer walk stepped on until both are as far from the point
+        let (mut long, mut short) = if first.1 >= second.1 { (first, second) } else { (second, first) };
+        for _ in 0..long.1 - short.1 {
+            long.0 = next_point(long.0);
+        }
+        // one walk's start on the other walk is no collision
+        if long.0 == short.0 {
+            return None;
+        }
+        // step both until their next points are one: the two before it are the pair
+        loop {
+            let (next_long, next_short) = (next_point(long.0), next_point(short.0));
+            if next_long == next_short {
+                return Some((long.0, short.0));
+            }
+            long.0 = next_long;
+            short.0 = next_short;
+        }
+    }
+
+    /// Find two paths whose keys collide, the pair `shoal/tests/listings.rs`'s
+    /// `colliding_paths_are_each_listed` lists, and print them
+    ///
+    /// A 64 bit hash collides after about 2^32 paths, found here by Pollard's rho with distinguished
+    /// points, one walk a thread: each steps from a start through the keys of its points' paths until a
+    /// point whose low 22 bits are zero, and two walks that end at one such point merged somewhere before
+    /// it ([item 431](../../../docs/src/appendix/resolved/scanned-keys-held-to-their-page.md)). It found
+    /// `collide/22d356801e60df65` and `collide/5345c5fb411b3ed4` in 2.4 s of 30 threads in release, which
+    /// pairs differ from run to run with the threads' timing:
+    /// `cargo test -p shoal-proto --release --lib find_two_colliding_paths -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "a search of about 2^32 hashes, run by hand to find a pair again"]
+    fn find_two_colliding_paths() {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        use std::sync::Mutex;
+        // a point is distinguished when its low bits are zero, and a walk four times as long as one is
+        // expected to be has looped and is dropped
+        const DISTINGUISHED: u64 = (1 << 22) - 1;
+        const LONGEST: u64 = 4 << 22;
+        let points: Mutex<HashMap<u64, (u64, u64)>> = Mutex::new(HashMap::new());
+        let found: Mutex<Option<(u64, u64)>> = Mutex::new(None);
+        let done = AtomicBool::new(false);
+        let starts = AtomicU64::new(1);
+        let threads = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+        std::thread::scope(|scope| {
+            for _ in 0..threads {
+                scope.spawn(|| {
+                    while !done.load(Ordering::Relaxed) {
+                        // a fresh start, spread over the space by splitmix64's finalizer
+                        let mut start = starts.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                        start = (start ^ (start >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                        start = (start ^ (start >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                        start ^= start >> 31;
+                        // walk to a distinguished point, or give the walk up
+                        let (mut point, mut len) = (start, 0u64);
+                        while point & DISTINGUISHED != 0 && len < LONGEST {
+                            point = next_point(point);
+                            len += 1;
+                        }
+                        if point & DISTINGUISHED != 0 {
+                            continue;
+                        }
+                        // a point another walk ended at too is where the two merged, at or before it
+                        let other = points
+                            .lock()
+                            .unwrap()
+                            .insert(point, (start, len));
+                        if let Some(other) = other {
+                            if let Some(pair) = where_walks_met((start, len), other) {
+                                *found.lock().unwrap() = Some(pair);
+                                done.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        // the pair, checked as the listing's test checks it
+        let (first, second) = found.into_inner().unwrap().expect("a pair was found");
+        let first = String::from_utf8(colliding_path(first).to_vec()).unwrap();
+        let second = String::from_utf8(colliding_path(second).to_vec()).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(super::path_key(&first), super::path_key(&second));
+        println!("{first} and {second} share the key {:#018x}", super::path_key(&first));
     }
 
     /// A 4+2 stripe of 4 MiB in units of 64 KiB

@@ -26,7 +26,7 @@ use shoal::shared::protocol::stats::ScanFigures;
 use shoal::shared::traits::{PartitionKeySupport, RkyvSupport};
 use shoal::server::conf::Conf;
 use shoal::shared::partitions::PARTITION_LAYOUT;
-use shoal::shared::protocol::scan::{PageExpect, PartitionPage};
+use shoal::shared::protocol::scan::{PageExpect, PageKeys, PartitionPage};
 use shoal::storage::FileSystem;
 use shoal::tables::walk::{walked_rows, walked_unsorted};
 use shoal::tables::{PersistentSortedTable, PersistentUnsortedTable};
@@ -1483,6 +1483,7 @@ async fn a_cut_partitions_body_says_more_of_it_is_to_come() -> Result<(), TestEr
             reached,
             max_body: body.len(),
             cut,
+            keys: PageKeys::ANY,
         };
         let page = PartitionPage::<Entry>::read(body.to_aligned(), &expect).expect("a body a client reads");
         if cut {

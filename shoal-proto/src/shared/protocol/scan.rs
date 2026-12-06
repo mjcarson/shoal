@@ -25,6 +25,10 @@
 //!
 //! **The layout is checked before anything else.** An answer naming another [`PARTITION_LAYOUT`]
 //! is refused by name and none of it is read.
+//!
+//! **Every key a body hands out is one its page asked** ([`PageKeys`]): in a tablet the page asked
+//! and its answer did not refuse, never before its tablet's cursor, so no node can have a scan hand
+//! a row out twice ([item 431](../../../../docs/src/appendix/resolved/scanned-keys-held-to-their-page.md)).
 
 pub mod frames;
 pub mod listing;
@@ -59,6 +63,7 @@ use rkyv::validation::Validator;
 use crate::shared::partitions::{
     ArchivedPartition, PartitionValidator, PartitionedRow, PARTITION_LAYOUT,
 };
+use crate::shared::placement::tablet_of;
 
 /// The bytes of a chunk's head, ahead of its root
 pub const CHUNK_HEAD_LEN: usize = 32;
@@ -322,9 +327,142 @@ where
     rkyv::api::access_with_context::<P, _, rkyv::rancor::Error>(bytes, &mut validator)
 }
 
+/// What a page asked, which every key its answer's body hands out is held to
+/// ([item 431](../../../../docs/src/appendix/resolved/scanned-keys-held-to-their-page.md))
+///
+/// A page reads only the tablets it asks, and never one its answer refused, and goes on in each from
+/// where its cursor left it, so a key anywhere else is a row the node was not asked for: one another
+/// page of the scan hands out too, or one no tablet the scan reads holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageKeys<'a> {
+    /// The tablets the page asked
+    pub tablets: &'a TabletSet,
+    /// The tablets its answer refused, ascending
+    pub refusals: &'a [ScanRefusal],
+    /// The page's cursors, ascending
+    pub cursors: &'a [ScanCursor],
+}
+
+impl<'a> PageKeys<'a> {
+    /// Every key of every tablet, no tablet refused and none read part way: what a body is held to where
+    /// no page asked it, as a test of the body alone or a node's own reading of what it wrote
+    pub const ANY: PageKeys<'static> = PageKeys {
+        tablets: &TabletSet::ALL,
+        refusals: &[],
+        cursors: &[],
+    };
+
+    /// What a page asked, as its answer left it
+    ///
+    /// # Arguments
+    ///
+    /// * `page` - The page the client sent
+    /// * `answer` - Its answer, held to the page already
+    #[must_use]
+    pub fn of(page: &'a ScanPage, answer: &'a ScanAnswer) -> Self {
+        PageKeys {
+            tablets: &page.tablets,
+            refusals: &answer.refusals,
+            cursors: &page.cursors,
+        }
+    }
+
+    /// Why a key could not be one its page hands out, if it could not
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - A partition's key, as its hash
+    /// * `keyed` - Whether its page goes on in each tablet by key from its cursor: every page but an
+    ///   ordered one, whose cursor is a position in its order index (F166)
+    ///
+    /// # Errors
+    ///
+    /// A key in a tablet the page did not ask or its answer refused, or, on a keyed page, before its
+    /// tablet's cursor or at a cursor that ended its partition, by name.
+    pub fn hold(&self, key: u64, keyed: bool) -> Result<(), &'static str> {
+        // a tablet is below the count, which fits its sixteen bits
+        #[allow(clippy::cast_possible_truncation)]
+        let tablet = tablet_of(key) as u16;
+        if !self.tablets.contains(tablet) {
+            return Err("a row's partition is in a tablet its page did not ask");
+        }
+        // refusals ascend by tablet
+        if self
+            .refusals
+            .binary_search_by_key(&tablet, |refusal| refusal.tablet)
+            .is_ok()
+        {
+            return Err("a row's partition is in a tablet its answer refused");
+        }
+        if !keyed {
+            return Ok(());
+        }
+        // a page goes on past its tablet's cursor, and inside the partition at it only when the page
+        // before handed that partition out part way (F142); cursors ascend by key, and so by tablet
+        let cursor = self
+            .cursors
+            .binary_search_by_key(&tablet, ScanCursor::tablet)
+            .ok()
+            .map(|index| &self.cursors[index]);
+        if let Some(cursor) = cursor {
+            if key < cursor.key {
+                return Err("a row's partition is before its tablet's cursor");
+            }
+            if key == cursor.key && cursor.position.is_empty() {
+                return Err("a row's partition is one its tablet's cursor already ended");
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A page of rows over tablets 3, 5 and 7 and its answer, for a test of what a body's keys are held to:
+/// 5 refused, 3 gone on past a partition its cursor ended, at the fifth key, and 7 inside one its cursor
+/// cut, at the fifth key, which the page reached past to the ninth
+#[cfg(test)]
+fn held_page() -> (ScanPage, ScanAnswer) {
+    use crate::shared::placement::tablet_range;
+    use crate::shared::protocol::error::ErrorCode;
+    let (three, seven) = (tablet_range(3).0, tablet_range(7).0);
+    let page = ScanPage {
+        page: uuid::Uuid::now_v7(),
+        scan: uuid::Uuid::now_v7(),
+        target: 1,
+        fingerprint: 2,
+        layout: 0,
+        kind: ScanTarget::Table,
+        level: None,
+        body: ScanBody::Rows,
+        tablet_bits: 12,
+        groups: false,
+        rows: 0,
+        answer_bytes: 0,
+        work: 0,
+        deadline_ms: 0,
+        tablets: [3u16, 5, 7].into_iter().collect(),
+        cursors: vec![
+            ScanCursor::past(three + 5),
+            ScanCursor {
+                key: seven + 5,
+                position: vec![1],
+            },
+        ],
+        floors: Vec::new(),
+        terms: Vec::new(),
+        spec: Vec::new().into(),
+    };
+    let mut answer = ScanAnswer::empty(page.page, ScanBody::Rows, ScanEnded::Rows);
+    answer.reached = Some(seven + 9);
+    answer.refusals = vec![ScanRefusal {
+        tablet: 5,
+        code: ErrorCode::HostedElsewhere,
+    }];
+    (page, answer)
+}
+
 /// What an answer's head says of its body, which the body is held to
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PageExpect {
+pub struct PageExpect<'a> {
     /// The partition layout the answer names
     pub layout: u64,
     /// The body's length its answer declared, heads and padding included
@@ -343,6 +481,8 @@ pub struct PageExpect {
     /// `reached`, whose last piece in this body, if it has one, has more after it
     /// ([F142](../../../../docs/src/features/split-partitions.md))
     pub cut: bool,
+    /// What its page asked, which every key it hands out is held to (item 431)
+    pub keys: PageKeys<'a>,
 }
 
 /// Why a body in partitions was refused, none of its rows handed out
@@ -482,7 +622,7 @@ impl<R: PartitionedRow> PartitionPage<R> {
     /// Refuses the layout, the body's length and every chunk that breaks a rule, by name and by
     /// where, and every root that does not validate.
     #[allow(clippy::too_many_lines)]
-    pub fn read(body: AlignedVec, expect: &PageExpect) -> Result<Self, PartitionBodyError> {
+    pub fn read(body: AlignedVec, expect: &PageExpect<'_>) -> Result<Self, PartitionBodyError> {
         // the layout first: another build's partitions are never read at all
         if expect.layout != PARTITION_LAYOUT {
             return Err(PartitionBodyError::UnknownLayout {
@@ -640,6 +780,10 @@ impl<R: PartitionedRow> PartitionPage<R> {
                     offset,
                     "a partition's key is past the last key its page covered",
                 );
+            }
+            // and in a tablet its page asked and its answer did not refuse, from its cursor on (item 431)
+            if let Err(why) = expect.keys.hold(key, true) {
+                return malformed(chunk, offset, why);
             }
             // a piece goes on the partition left open, and anything else starts a partition
             match open.take() {
@@ -911,7 +1055,7 @@ mod tests {
     /// # Arguments
     ///
     /// * `chunks` - Each chunk's head and root
-    fn body_of(chunks: &[(ChunkHead, AlignedVec)]) -> (AlignedVec, PageExpect) {
+    fn body_of(chunks: &[(ChunkHead, AlignedVec)]) -> (AlignedVec, PageExpect<'static>) {
         let mut body = AlignedVec::new();
         let mut partitions = 0;
         let mut open = false;
@@ -938,6 +1082,7 @@ mod tests {
             reached: Some(u64::MAX),
             max_body: body.len() as u64,
             cut: false,
+            keys: PageKeys::ANY,
         };
         (body, expect)
     }
@@ -961,7 +1106,7 @@ mod tests {
     /// * `body` - The body
     /// * `expect` - What its answer says
     /// * `why` - Part of the reason it should be refused for
-    fn refused<R: PartitionedRow>(body: AlignedVec, expect: &PageExpect, why: &str) {
+    fn refused<R: PartitionedRow>(body: AlignedVec, expect: &PageExpect<'_>, why: &str) {
         match PartitionPage::<R>::read(body, expect) {
             Ok(page) => panic!("a body that should be refused for {why:?} read as {page:?}"),
             Err(error) => {
@@ -982,7 +1127,7 @@ mod tests {
         chunks: &[(ChunkHead, AlignedVec)],
         index: usize,
         change: impl Fn(&mut [u8; CHUNK_HEAD_LEN]),
-    ) -> (AlignedVec, PageExpect) {
+    ) -> (AlignedVec, PageExpect<'static>) {
         let (mut body, expect) = body_of(chunks);
         // the chunk's head lies after every chunk before it
         let at: usize = chunks[..index]
@@ -1076,6 +1221,47 @@ mod tests {
         expect.reached = None;
         let page = PartitionPage::<Single>::read(body, &expect).expect("an empty page reads");
         assert!(page.is_empty());
+    }
+
+    /// A page of partitions holding a key in a tablet its page did not ask, or one its answer refused,
+    /// or before its tablet's cursor, hands out none of its rows, and one at a cursor that cut its
+    /// partition reads (item 431)
+    #[test]
+    fn a_page_of_partitions_holding_a_key_outside_what_it_asked_hands_out_none() {
+        use crate::shared::placement::tablet_range;
+        let (three, four, five, seven) = (tablet_range(3).0, tablet_range(4).0, tablet_range(5).0, tablet_range(7).0);
+        let (page, answer) = held_page();
+        // a page of one unsorted partition a key, read under what the fixture page asked
+        let read = |keys: &[u64]| {
+            let chunks: Vec<(ChunkHead, AlignedVec)> = keys
+                .iter()
+                .map(|key| {
+                    let root = single_root(*key);
+                    (ChunkHead::partition(root.len() as u32, 1, *key), root)
+                })
+                .collect();
+            let (body, expect) = body_of(&chunks);
+            let expect = PageExpect {
+                reached: answer.reached,
+                keys: PageKeys::of(&page, &answer),
+                ..expect
+            };
+            PartitionPage::<Single>::read(body, &expect).map(|page| page.len())
+        };
+        // past each cursor, and at the key of the partition the cut cursor left part way
+        assert_eq!(read(&[three + 6, seven + 5, seven + 9]).expect("a page inside what it asked reads"), 3);
+        // and each key outside it, by name
+        for (keys, why) in [
+            (&[three + 6, four + 1][..], "a tablet its page did not ask"),
+            (&[five + 1], "a tablet its answer refused"),
+            (&[three + 4], "before its tablet's cursor"),
+            (&[three + 5], "its tablet's cursor already ended"),
+        ] {
+            match read(keys) {
+                Err(PartitionBodyError::Malformed { why: said, .. }) => assert!(said.contains(why), "{said}, not {why}"),
+                other => panic!("a key {why} was not refused: {other:?}"),
+            }
+        }
     }
 
     /// An answer naming a layout this build does not write is refused before a byte is read

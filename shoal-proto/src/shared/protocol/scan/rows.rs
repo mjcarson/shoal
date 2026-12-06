@@ -14,6 +14,10 @@
 //! **A root is validated as exactly its own bytes**, its depth bounded, and held to its head:
 //! its rows are the head's, its groups cover exactly its rows, and its partitions' keys never
 //! step back, within a chunk or across them, nor pass the last key its page covered.
+//!
+//! **Every key is one its page asked** ([`PageKeys`](super::PageKeys)): in a tablet the page asked
+//! and its answer did not refuse, and on a keyed page never before its tablet's cursor
+//! ([item 431](../../../../../docs/src/appendix/resolved/scanned-keys-held-to-their-page.md)).
 
 use std::marker::PhantomData;
 
@@ -64,9 +68,9 @@ where
     ///
     /// Refuses a layout named for rows, the body's length and every chunk that breaks a rule, by
     /// name and by where, and every root that does not validate.
-    pub fn read(body: AlignedVec, expect: &PageExpect) -> Result<Self, PartitionBodyError> {
+    pub fn read(body: AlignedVec, expect: &PageExpect<'_>) -> Result<Self, PartitionBodyError> {
         // a table's rows, each as its table's validation left it
-        Self::read_as(body, expect, ChunkKind::Rows, true, |_| Ok(()))
+        Self::read_as(body, expect, ChunkKind::Rows, true, |_, _| Ok(()))
     }
 
     /// Read a body in rows of an ordered page, whose partitions come in their order index's order rather
@@ -85,9 +89,9 @@ where
     /// # Errors
     ///
     /// As [`RowsPage::read`].
-    pub fn read_ordered(body: AlignedVec, expect: &PageExpect) -> Result<Self, PartitionBodyError> {
+    pub fn read_ordered(body: AlignedVec, expect: &PageExpect<'_>) -> Result<Self, PartitionBodyError> {
         // a table's rows, in the order their page read them
-        Self::read_as(body, expect, ChunkKind::Rows, false, |_| Ok(()))
+        Self::read_as(body, expect, ChunkKind::Rows, false, |_, _| Ok(()))
     }
 
     /// Read a body of chunks of one kind of rows, each row held to a check of its own, refusing all
@@ -103,7 +107,7 @@ where
     /// * `kind` - The kind every chunk of it is
     /// * `keyed` - Whether its partitions come in key order, within the last key its page covered; an
     ///   ordered page's come in its index's order instead (F166)
-    /// * `check` - What each row is held to once its chunk validated
+    /// * `check` - What each row is held to once its chunk validated, given its partition's key
     ///
     /// # Errors
     ///
@@ -111,10 +115,10 @@ where
     #[allow(clippy::too_many_lines)]
     pub(super) fn read_as(
         body: AlignedVec,
-        expect: &PageExpect,
+        expect: &PageExpect<'_>,
         kind: ChunkKind,
         keyed: bool,
-        check: impl Fn(&<P as Archive>::Archived) -> Result<(), &'static str>,
+        check: impl Fn(u64, &<P as Archive>::Archived) -> Result<(), &'static str>,
     ) -> Result<Self, PartitionBodyError> {
         // an answer in rows names no partition layout: its rows' layout is its table's own
         if expect.layout != 0 {
@@ -222,6 +226,10 @@ where
                 if keyed && expect.reached.is_some_and(|reached| key > reached) {
                     return malformed(chunk, offset, "a row's partition is past the last key its page covered");
                 }
+                // and in a tablet its page asked and its answer did not refuse, from its cursor on (item 431)
+                if let Err(why) = expect.keys.hold(key, keyed) {
+                    return malformed(chunk, offset, why);
+                }
                 if previous != Some(key) {
                     partitions += 1;
                 }
@@ -234,9 +242,18 @@ where
             if covered != u64::from(head.rows) {
                 return malformed(chunk, offset, "a chunk's groups do not cover exactly its rows");
             }
-            // and every row to what its kind may hold
-            if let Some(why) = got.rows.iter().find_map(|row| check(row).err()) {
-                return malformed(chunk, offset, why);
+            // and every row to what its kind may hold under its partition's key, the groups covering
+            // exactly the rows in order
+            let mut rows_of_chunk = got.rows.iter();
+            for group in got.groups.iter() {
+                let key = group.partition.to_native();
+                // the groups cover exactly the rows, so every count fits the rows there are
+                let len = usize::try_from(group.len.to_native()).unwrap_or(usize::MAX);
+                for row in rows_of_chunk.by_ref().take(len) {
+                    if let Err(why) = check(key, row) {
+                        return malformed(chunk, offset, why);
+                    }
+                }
             }
             // a chunk that ends a partition names the last one it holds rows of
             if head.is_through() && previous != Some(head.through) {
@@ -365,6 +382,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::super::PageKeys;
     use super::*;
     use crate::shared::responses::RowGroup;
 
@@ -390,7 +408,7 @@ mod tests {
     /// * `partitions` - Its distinct partitions
     /// * `rows` - Its rows
     /// * `reached` - The last key its page covered
-    fn expect_of(body: &AlignedVec, chunks: u32, partitions: u32, rows: u32, reached: u64) -> PageExpect {
+    fn expect_of(body: &AlignedVec, chunks: u32, partitions: u32, rows: u32, reached: u64) -> PageExpect<'static> {
         PageExpect {
             layout: 0,
             body_len: body.len() as u64,
@@ -400,6 +418,7 @@ mod tests {
             reached: Some(reached),
             max_body: body.len() as u64,
             cut: false,
+            keys: PageKeys::ANY,
         }
     }
 
@@ -454,7 +473,7 @@ mod tests {
                 chunk_of(&rows_of(&[(30, &["e"])]), Some(30)),
             ]
         };
-        let read = |chunks: &[Vec<u8>], change: fn(&mut PageExpect)| {
+        let read = |chunks: &[Vec<u8>], change: fn(&mut PageExpect<'static>)| {
             let body = body_of(chunks);
             let mut expect = expect_of(&body, 2, 3, 4, 30);
             change(&mut expect);
@@ -496,6 +515,60 @@ mod tests {
         let last = chunks[0].len() - 1;
         chunks[0][last] = 1;
         assert!(!read(&chunks, |_| {}));
+    }
+
+    /// Why a body of one row a key is refused under what the fixture page asked, if it is
+    ///
+    /// # Arguments
+    ///
+    /// * `keys` - Each row's partition's key, ascending
+    /// * `keyed` - Whether to read it as a keyed page's, or as an ordered page's
+    fn held(keys: &[u64], keyed: bool) -> Result<(), &'static str> {
+        let (page, answer) = super::super::held_page();
+        // a row a key, the last chunk ending the last
+        let rows: Vec<(u64, &[&str])> = keys.iter().map(|key| (*key, &["row"][..])).collect();
+        let body = body_of(&[chunk_of(&rows_of(&rows), keys.last().copied())]);
+        // truncation cannot happen: a test's page holds a few rows
+        #[allow(clippy::cast_possible_truncation)]
+        let expect = PageExpect {
+            keys: PageKeys::of(&page, &answer),
+            ..expect_of(&body, 1, keys.len() as u32, keys.len() as u32, answer.reached.unwrap())
+        };
+        let read = if keyed {
+            RowsPage::<String>::read(body, &expect)
+        } else {
+            RowsPage::<String>::read_ordered(body, &expect)
+        };
+        match read {
+            Ok(_) => Ok(()),
+            Err(PartitionBodyError::Malformed { why, .. }) => Err(why),
+            Err(other) => panic!("refused for another reason than a key: {other}"),
+        }
+    }
+
+    /// A body holding a key in a tablet its page did not ask, or one its answer refused, or before its
+    /// tablet's cursor, hands out none of its rows, and one at a cursor that cut its partition reads
+    /// (item 431)
+    #[test]
+    fn a_page_holding_a_key_outside_what_it_asked_hands_out_none() {
+        use crate::shared::placement::tablet_range;
+        let (three, four, five, seven) = (tablet_range(3).0, tablet_range(4).0, tablet_range(5).0, tablet_range(7).0);
+        // the fixture's answer is one its page could have
+        let (page, answer) = super::super::held_page();
+        answer.check_against(&page, u64::MAX).expect("the answer checks against its page");
+        // past each cursor, and at the key of the partition the cut cursor left part way
+        assert_eq!(held(&[three + 6, seven + 5, seven + 9], true), Ok(()));
+        // a tablet the page did not ask, or one its answer refused, refused whole
+        assert_eq!(held(&[three + 6, four + 1, seven + 9], true), Err("a row's partition is in a tablet its page did not ask"));
+        assert_eq!(held(&[three + 6, five + 1, seven + 9], true), Err("a row's partition is in a tablet its answer refused"));
+        // a key before its tablet's cursor, and the key of the partition its cursor ended
+        assert_eq!(held(&[three + 4, seven + 9], true), Err("a row's partition is before its tablet's cursor"));
+        assert_eq!(held(&[three + 5, seven + 9], true), Err("a row's partition is one its tablet's cursor already ended"));
+        assert_eq!(held(&[seven + 4, seven + 9], true), Err("a row's partition is before its tablet's cursor"));
+        // an ordered page's rows are held to its tablets, never to a key's cursor, which is no key of theirs
+        assert_eq!(held(&[four + 1], false), Err("a row's partition is in a tablet its page did not ask"));
+        assert_eq!(held(&[five + 1], false), Err("a row's partition is in a tablet its answer refused"));
+        assert_eq!(held(&[three + 4, seven + 9], false), Ok(()));
     }
 
     /// No byte of a body in rows, flipped, panics its reader, and none makes it hand out a page

@@ -13,7 +13,7 @@ use shoal::shared::ordered::{ordered_fingerprint, OrderedSpec};
 use shoal::shared::placement::tablet_range;
 use shoal::shared::protocol::admin::{AdminKind, AdminOutcome, AdminRequest, WalkAnswer};
 use shoal::shared::protocol::scan::{
-    PageExpect, RowsPage, ScanAnswer, ScanBody, ScanCursor, ScanEnded, ScanPage, ScanTarget, SCAN_MAX_ANSWER_BYTES,
+    PageExpect, PageKeys, RowsPage, ScanAnswer, ScanBody, ScanCursor, ScanEnded, ScanPage, ScanTarget, SCAN_MAX_ANSWER_BYTES,
 };
 use shoal::shared::traits::{QuerySupport, RkyvSupport};
 use shoal::storage::FileSystem;
@@ -125,7 +125,7 @@ fn ordered_page(spec: &OrderedSpec, position: &[u8], rows: u32) -> ScanPage {
 /// # Arguments
 ///
 /// * `answer` - The answer's head
-fn expect_of(answer: &ScanAnswer) -> PageExpect {
+fn expect_of(answer: &ScanAnswer) -> PageExpect<'static> {
     PageExpect {
         layout: answer.layout,
         body_len: answer.body_len,
@@ -135,6 +135,7 @@ fn expect_of(answer: &ScanAnswer) -> PageExpect {
         reached: answer.reached,
         max_body: u64::from(SCAN_MAX_ANSWER_BYTES) * 2,
         cut: false,
+        keys: PageKeys::ANY,
     }
 }
 

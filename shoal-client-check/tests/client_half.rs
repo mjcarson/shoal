@@ -342,11 +342,11 @@ fn a_client_reads_its_tables_partitions_without_an_engine() {
     use shoal::shared::partitions::{
         MaybeRow, SortedPartitionLayout, UnsortedPartitionLayout, PARTITION_LAYOUT,
     };
-    use shoal::shared::protocol::scan::{padding_of, ChunkHead, PageExpect, PartitionPage};
+    use shoal::shared::protocol::scan::{padding_of, ChunkHead, PageExpect, PageKeys, PartitionPage};
     use shoal_client_check::MovieByKeyword;
     use std::collections::BTreeMap;
     /// A body of one whole partition, and what its answer says of it
-    fn body_of(root: &AlignedVec, rows: u32, key: u64) -> (AlignedVec, PageExpect) {
+    fn body_of(root: &AlignedVec, rows: u32, key: u64) -> (AlignedVec, PageExpect<'static>) {
         let mut body = AlignedVec::new();
         body.extend_from_slice(&ChunkHead::partition(root.len() as u32, rows, key).encode());
         body.extend_from_slice(root);
@@ -360,6 +360,7 @@ fn a_client_reads_its_tables_partitions_without_an_engine() {
             reached: Some(key),
             max_body: body.len() as u64,
             cut: false,
+            keys: PageKeys::ANY,
         };
         (body, expect)
     }
@@ -462,7 +463,7 @@ fn a_scan_struct_carries_a_gets_filter_and_projection() {
 #[test]
 fn a_client_reads_a_scans_rows_without_an_engine() {
     use shoal::rkyv::util::AlignedVec;
-    use shoal::shared::protocol::scan::{padding_of, ChunkHead, PageExpect, RowsPage};
+    use shoal::shared::protocol::scan::{padding_of, ChunkHead, PageExpect, PageKeys, RowsPage};
     use shoal::shared::responses::{GetRows, RowGroup};
     use shoal_client_check::MovieTitle;
     // one chunk of some rows, as a shard writes it
@@ -483,6 +484,7 @@ fn a_client_reads_a_scans_rows_without_an_engine() {
         reached: Some(reached),
         max_body: body.len() as u64,
         cut: false,
+        keys: PageKeys::ANY,
     };
     // whole rows of two partitions
     let movies = vec![

@@ -336,6 +336,10 @@ impl TabletSet {
         }
     }
 
+    /// The set of every tablet, as a constant a `'static` borrow can name
+    /// ([`PageKeys::ANY`](super::PageKeys::ANY))
+    pub const ALL: TabletSet = TabletSet::all();
+
     /// Add a tablet, which must be below [`TABLET_COUNT`]
     ///
     /// # Arguments

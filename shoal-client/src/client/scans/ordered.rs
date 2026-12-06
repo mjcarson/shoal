@@ -81,7 +81,7 @@ pub struct OrderedBuilder<'a, S: QuerySupport, T> {
     /// The most it hands out
     limit: Option<u64>,
     /// What reads a page into what the scan hands out
-    read: fn(AlignedVec, &PageExpect, &[u8], &[u8]) -> Result<Vec<Keyed<T>>, Errors>,
+    read: fn(AlignedVec, &PageExpect<'_>, &[u8], &[u8]) -> Result<Vec<Keyed<T>>, Errors>,
     /// For whole rows, the table's row spec, archived; none for entries
     row_spec: Option<Vec<u8>>,
     /// The level its pages are read at, or the table's policy
@@ -631,7 +631,7 @@ impl<S: QuerySupport + Sync, T> OrderedStream<'_, S, T> {
 /// A body that is not what its answer describes, or an entry its table cannot read back, none handed out.
 fn read_entries<R: OrderedTable>(
     body: AlignedVec,
-    expect: &PageExpect,
+    expect: &PageExpect<'_>,
     from: &[u8],
     upper: &[u8],
 ) -> Result<Vec<Keyed<R::Entry>>, Errors> {
@@ -659,7 +659,7 @@ fn read_entries<R: OrderedTable>(
 /// # Errors
 ///
 /// A body that is not what its answer describes, or a row out of its order or its range, none handed out.
-fn read_rows<R>(body: AlignedVec, expect: &PageExpect, from: &[u8], upper: &[u8]) -> Result<Vec<Keyed<R>>, Errors>
+fn read_rows<R>(body: AlignedVec, expect: &PageExpect<'_>, from: &[u8], upper: &[u8]) -> Result<Vec<Keyed<R>>, Errors>
 where
     R: OrderedTable + PartitionedRow,
     ArchivedGetRows<R>: rkyv::Portable + for<'b> CheckBytes<PartitionValidator<'b>>,

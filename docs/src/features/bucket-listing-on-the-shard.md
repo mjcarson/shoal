@@ -167,8 +167,10 @@ entries they handed out, both among `in_rows` and `rows`. A build before them re
 - **A grant of `all`, or one on `*`, lists a bucket once wire 21 is activated**, since `all` includes `scan`
   ([Q39](../future-work/scans/contract.md#questions-to-answer)). An operator who wants a loader to put and get by path
   and never list grants it `[read, write]`, and audits its grants before activating 21.
-- **A client holds no listed entry to the row it came under** ([item 431](../appendix/known-issues.md#431-a-client-holds-no-scanned-row-or-listed-entry-to-the-tablet-or-the-row-it-came-under)):
-  a node that answers its pages is trusted for what they hold, as it is for a scan's rows.
+- ~~**A client holds no listed entry to the row it came under** (item 431):
+  a node that answers its pages is trusted for what they hold, as it is for a scan's rows.~~ A client holds every
+  listed entry to the row its path keys, and every row to a tablet its page asked, since
+  [Resolved #431](../appendix/resolved/scanned-keys-held-to-their-page.md).
 - **A recently read row is shared whole**: a row a get left resident as its archive's bytes is handed out whole, its
   inline bytes counted against its page's work and draw, though none is copied
   ([O190](../appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page)).

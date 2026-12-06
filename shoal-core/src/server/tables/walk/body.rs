@@ -370,7 +370,7 @@ mod tests {
         ArchivedSortedPartitionLayout, MaybeRow, PartitionedRow, SortedPartitionLayout,
     };
     use crate::shared::protocol::scan::{
-        ChunkKind, PageExpect, PartitionPage, CHUNK_MORE, CHUNK_THROUGH,
+        ChunkKind, PageExpect, PageKeys, PartitionPage, CHUNK_MORE, CHUNK_THROUGH,
     };
     use rkyv::{Archive, Deserialize, Serialize};
     use std::collections::BTreeMap;
@@ -445,7 +445,7 @@ mod tests {
     /// # Arguments
     ///
     /// * `body` - The body
-    fn expect_of(body: &PartitionBody) -> PageExpect {
+    fn expect_of(body: &PartitionBody) -> PageExpect<'static> {
         PageExpect {
             layout: body.layout(),
             body_len: body.len(),
@@ -455,6 +455,7 @@ mod tests {
             reached: body.keys().last(),
             max_body: body.len(),
             cut: false,
+            keys: PageKeys::ANY,
         }
     }
 

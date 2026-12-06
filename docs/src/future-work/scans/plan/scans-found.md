@@ -1296,10 +1296,18 @@ nodes:
       - unit: { text: "`not_an_admin` is `Unauthorized`, names the principal and the action, an unauthenticated connection as such, and no admin", test: "shoal-core/src/server/authorize.rs::tests::an_admin_refusal_names_who_asked_and_no_admin", status: met }
   - id: "I431"
     title: "Item 431: a client holds no scanned row or listed entry to where it came from"
-    docs: ["../../../appendix/known-issues.md#431-a-client-holds-no-scanned-row-or-listed-entry-to-the-tablet-or-the-row-it-came-under"]
+    status: done
+    docs: ["../../../appendix/resolved/scanned-keys-held-to-their-page.md"]
     description:
       why: "A client's reader never holds a page's row to a tablet the page asked, nor a listed entry's path to its row's key, so a hostile node could have a scan hand a row out twice or a listing list an object it invented."
-      what: "Every group's key is held to a tablet its page asked, and every listed entry to its row by the route key of its path's hash, before anything of the page is handed out."
+      what: "Every key a page's body hands out is held to what its page asked, a tablet it asked and its answer did not refuse and, on a keyed page, never before its tablet's cursor, and every listed entry to its row by the route key of its path's hash, before anything of the page is handed out."
+      details: "Reproduced on the unfixed tree, a page that asked tablets 3 and 7 handed out a row of tablet 5, and a node keying `invented/x` wrongly had it listed. `PageExpect` carries `PageKeys` (the page's tablets, the answer's refusals and the page's cursors), held by `RowsPage::read_as` and `PartitionPage::read`; `ArchivedListedObject::check_under` holds an entry by `ObjectOps::router`. The cursor hold goes past the item's fix direction, the same fault within a tablet. `colliding_paths_are_each_listed` lists a real 64-bit collision found by `find_two_colliding_paths` (rho, 2.4 s) in place of `force_path_key`."
+    acceptance:
+      - unit: { text: "A page of rows, partitions or ordered entries with any key in a tablet its page did not ask, or in one its answer refused, is refused whole and hands out nothing", test: "shoal-proto/src/shared/protocol/scan/rows.rs::tests::a_page_holding_a_key_outside_what_it_asked_hands_out_none", status: met }
+      - unit: { text: "A keyed page's key before its tablet's cursor, or at an uncut cursor's key, is refused whole, and one at a cut cursor's key is read", test: "shoal-proto/src/shared/protocol/scan.rs::tests::a_page_of_partitions_holding_a_key_outside_what_it_asked_hands_out_none", status: met }
+      - integration: { text: "A listed entry whose path's route key is not its row's key is refused whole, in the reader and end to end against a node that keys a path wrongly, failing on the unfixed tree", test: "shoal/tests/listings.rs::an_entry_under_a_row_its_path_does_not_key_is_refused", status: met }
+      - integration: { text: "`colliding_paths_are_each_listed` lists two paths whose `path_key`s truly collide, with no fault armed", test: "shoal/tests/listings.rs::colliding_paths_are_each_listed", status: met }
+      - integration: { text: "No page a correct node answers is refused, every scan, listing and ordered suite passing, the cluster fixture's scan and listing rows included", test: "shoal/tests/cluster_fixture.rs::a_scan_survives_a_copy_killed_under_a_page", status: met }
   - id: "O190"
     title: "O190 A listing shares a recently read row whole"
     optional: true

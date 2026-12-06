@@ -22,7 +22,7 @@ use shoal::shared::protocol::cancel::{self, CLIENT_CAP_CANCEL};
 use shoal::shared::protocol::error::{self as proto_error, ErrorCode};
 use shoal::shared::aggregates::{AggregateKind, AggregateOp, AggregateTerm, Number, Partial};
 use shoal::shared::protocol::scan::{
-    PageExpect, PartitionPage, RowsPage, ScanAnswer, ScanBody, ScanCursor, ScanEnded, ScanPage,
+    PageExpect, PageKeys, PartitionPage, RowsPage, ScanAnswer, ScanBody, ScanCursor, ScanEnded, ScanPage,
     ScanTarget, TabletSet, CLIENT_CAP_SCANS, CLIENT_CAP_SCAN_AGGREGATES, SCAN_DATA_FRAME_BYTES,
     SCAN_MAX_ANSWER_BYTES,
 };
@@ -412,7 +412,7 @@ async fn ask(sock: &mut TcpStream, page: &ScanPage) -> Result<Answered, TestErro
 /// # Arguments
 ///
 /// * `answer` - The answer's head
-fn expect_of(answer: &ScanAnswer) -> PageExpect {
+fn expect_of(answer: &ScanAnswer) -> PageExpect<'static> {
     PageExpect {
         layout: answer.layout,
         body_len: answer.body_len,
@@ -422,6 +422,7 @@ fn expect_of(answer: &ScanAnswer) -> PageExpect {
         reached: answer.reached,
         max_body: u64::from(SCAN_MAX_ANSWER_BYTES) * 2,
         cut: !answer.position.is_empty(),
+        keys: PageKeys::ANY,
     }
 }
 

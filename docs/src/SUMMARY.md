@@ -758,6 +758,7 @@
   - [426. A node with no object store reclaimed nothing, so its inline objects' retired ids and deleted entries were kept forever](appendix/resolved/reclaim-without-a-store.md)
   - [429. A tablet's walk that stopped at its own bound ended its scan page, as if its deadline had passed](appendix/resolved/sub-walks-to-the-pages-bound.md)
   - [430. A scan's answer with no body gave its connection's place back before it was written](appendix/resolved/empty-answers-hold-their-place.md)
+  - [431. A client held no scanned row or listed entry to the tablet or the row it came under](appendix/resolved/scanned-keys-held-to-their-page.md)
   - [433. A run's trailer whose footer offset and length overflowed when summed was read, not refused](appendix/resolved/run-trailer-overflow.md)
   - [434. An order index's polls met stalls of about 100 µs: europa's memory, not the index](appendix/resolved/memory-wide-stalls.md)
   - [435. A standalone start removed the intent logs a crash left rotated before they were compacted](appendix/resolved/replayed-intent-logs-compacted.md)

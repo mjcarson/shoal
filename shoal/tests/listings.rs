@@ -22,10 +22,10 @@ use shoal::shared::auth::Credentials;
 use shoal::shared::grants::Privileges;
 use shoal::shared::identity::{BucketId, TableId};
 use shoal::shared::listing::listing_fingerprint;
-use shoal::shared::objects::{Attributes, BucketRows};
+use shoal::shared::objects::{path_key, Attributes, BucketRows};
 use shoal::shared::protocol::error::ErrorCode;
 use shoal::shared::protocol::scan::{
-    ListingPage, PageExpect, ScanAnswer, ScanBody, ScanEnded, ScanPage, ScanTarget, TabletSet, SCAN_MAX_ANSWER_BYTES,
+    ListingPage, PageExpect, PageKeys, ScanAnswer, ScanBody, ScanEnded, ScanPage, ScanTarget, TabletSet, SCAN_MAX_ANSWER_BYTES,
 };
 use shoal::shared::protocol::stats::ScanFigures;
 use shoal::shared::traits::QuerySupport;
@@ -192,7 +192,7 @@ fn listing_page(tablets: TabletSet) -> ScanPage {
 /// # Arguments
 ///
 /// * `answer` - The answer's head
-fn expect_of(answer: &ScanAnswer) -> PageExpect {
+fn expect_of(answer: &ScanAnswer) -> PageExpect<'static> {
     PageExpect {
         layout: answer.layout,
         body_len: answer.body_len,
@@ -202,6 +202,7 @@ fn expect_of(answer: &ScanAnswer) -> PageExpect {
         reached: answer.reached,
         max_body: u64::from(SCAN_MAX_ANSWER_BYTES) * 2,
         cut: !answer.position.is_empty(),
+        keys: PageKeys::ANY,
     }
 }
 
@@ -214,12 +215,20 @@ fn expect_of(answer: &ScanAnswer) -> PageExpect {
 ///
 /// * `client` - The client its pages go through
 async fn list_raw(client: &Shoal<MediaClient>) -> Result<(Vec<ListedObject>, Vec<AlignedVec>), TestError> {
+    // the route key Posters' rows are placed by, which every entry is held to its row by (item 431)
+    let route_key = MediaClient::object_queries(Posters::id()).expect("Posters is declared").router();
     let mut left = TabletSet::all();
     let (mut listed, mut bodies) = (Vec::new(), Vec::new());
     while !left.is_empty() {
-        let (answer, body) = client.ask_scan_page(&listing_page(left.clone())).await?;
+        let asked = listing_page(left.clone());
+        let (answer, body) = client.ask_scan_page(&asked).await?;
         assert_eq!(answer.ended, ScanEnded::Tablets, "a page of a few objects reads its tablets to their end");
-        let page = ListingPage::read(body.clone(), &expect_of(&answer)).expect("a listing's page a client reads");
+        // held to what the page asked, as a client's reader holds it
+        let expect = PageExpect {
+            keys: PageKeys::of(&asked, &answer),
+            ..expect_of(&answer)
+        };
+        let page = ListingPage::read(body.clone(), &expect, route_key).expect("a listing's page a client reads");
         listed.extend(page.into_entries().expect("its entries"));
         bodies.push(body);
         // what another executor hosts is asked next
@@ -383,28 +392,67 @@ async fn a_listing_never_carries_an_objects_bytes() -> Result<(), TestError> {
     stop(pool).await
 }
 
+/// Two paths whose keys collide, found by `shoal-proto`'s `find_two_colliding_paths`
+const COLLIDING: [&str; 2] = ["collide/22d356801e60df65", "collide/5345c5fb411b3ed4"];
+
 /// Two paths of one row are both listed, and a deleted one of them is not
 ///
-/// W9's `colliding_paths_are_each_listed`. A 64 bit hash does not collide on demand, so the node's
-/// object layer is told to put every path under a prefix in one row (`faults::force_path_key`).
+/// W9's `colliding_paths_are_each_listed`. The two paths' keys truly collide, found by a search of about
+/// 2^32 paths (`find_two_colliding_paths`), so no fault is armed and the client holds each entry to its
+/// row as it holds any (item 431).
 #[tokio::test(flavor = "multi_thread")]
 async fn colliding_paths_are_each_listed() -> Result<(), TestError> {
     let _turn = turn();
+    // the two paths are one row's
+    assert_eq!(path_key(COLLIDING[0]), path_key(COLLIDING[1]), "the colliding paths no longer collide");
     let temp_dir = utils::test_dir();
     let (pool, client, _) = start(conf_of(&temp_dir)).await?;
-    faults::force_path_key("collide/", 0xc011_1de5);
     let posters = client.bucket::<Posters>();
-    for path in ["collide/a", "collide/b", "collide/c", "apart"] {
+    for path in [COLLIDING[0], COLLIDING[1], "apart"] {
         posters.put(path, &bytes(100, 1)).await?;
     }
+    // both entries of the one row are listed, each once
     let listed = list_all(&client).await?;
-    let want = BTreeSet::from(["apart", "collide/a", "collide/b", "collide/c"].map(str::to_owned));
+    let want = BTreeSet::from(["apart", COLLIDING[0], COLLIDING[1]].map(str::to_owned));
     assert_eq!(paths_once(&listed), want);
-    assert!(posters.delete("collide/b").await?);
+    // and once one is deleted, only the other
+    assert!(posters.delete(COLLIDING[1]).await?);
     let listed = list_all(&client).await?;
-    let want = BTreeSet::from(["apart", "collide/a", "collide/c"].map(str::to_owned));
+    let want = BTreeSet::from(["apart", COLLIDING[0]].map(str::to_owned));
     assert_eq!(paths_once(&listed), want);
+    drop(client);
+    stop(pool).await
+}
+
+/// A listing whose node hands out an entry under a row its path does not key is refused whole, the entry
+/// never handed out
+///
+/// Item 431's reproduction ([resolved](../../docs/src/appendix/resolved/scanned-keys-held-to-their-page.md)).
+/// The node stands in for one broken or hostile: its object layer is told to key every path under a prefix
+/// by a key no path hashes to (`faults::force_path_key`), so its listing names `invented/x` under a row
+/// `invented/x`'s path never routes to.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entry_under_a_row_its_path_does_not_key_is_refused() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (pool, client, _) = start(conf_of(&temp_dir)).await?;
+    // the node keys the path wrongly, as a broken node would list it
+    faults::force_path_key("invented/", 0x1431_1431);
+    let posters = client.bucket::<Posters>();
+    posters.put("invented/x", &bytes(100, 1)).await?;
+    posters.put("apart", &bytes(100, 2)).await?;
+    let listed = list_all(&client).await;
     faults::clear_path_keys();
+    match listed {
+        Err(error) => {
+            let said = format!("{error:?}");
+            assert!(said.contains("path is not its row's"), "{said}");
+        }
+        other => panic!(
+            "a listing handed out an entry under a row its path does not key: {:?}",
+            other.map(|listed| listed.into_iter().map(|object| object.path).collect::<Vec<_>>())
+        ),
+    }
     drop(client);
     stop(pool).await
 }

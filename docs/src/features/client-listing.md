@@ -54,7 +54,10 @@ resolved once at its start as every scan's level is (Q38). On a standalone node 
 rule a page in rows is held to:
 
 - its chunks of kind 4 alone;
-- every entry a path that is not empty and at most `MAX_PATH_BYTES`, and a content type at most the same.
+- every entry a path that is not empty and at most `MAX_PATH_BYTES`, and a content type at most the same;
+- since [Resolved #431](../appendix/resolved/scanned-keys-held-to-their-page.md), every row in a tablet its page asked and its answer did not refuse, past its cursor;
+- and every entry under the row its path keys: `route_key(path_key(path))` is the row's key, by the bucket's route key
+  (`ObjectOps::router`), which `PageReader::Listing` carries beside its reader.
 
 No entry is handed out until the page is whole, as no row of a scan is ([Q35](../future-work/scans/contract.md#q35-what-a-scans-answer-carries-2026-11-06)).
 
@@ -107,7 +110,8 @@ Nothing new on a scan's path: a listing's pages are a scan's. What a listing cos
 | Test | What breaks if it is reverted |
 | --- | --- |
 | `a_listing_lists_every_live_object_once` (`shoal/tests/listings.rs`) | An object is missed, listed twice, listed deleted, or listed as the object it replaced, resident or archived |
-| `colliding_paths_are_each_listed` (`listings.rs`) | One of two paths of one row is missed, or a deleted one listed |
+| `colliding_paths_are_each_listed` (`listings.rs`) | One of two paths of one row is missed, or a deleted one listed; since [Resolved #431](../appendix/resolved/scanned-keys-held-to-their-page.md) the two paths truly share a key, found by a search, with no fault armed |
+| `an_entry_under_a_row_its_path_does_not_key_is_refused` (`listings.rs`) | A listing hands out an entry under a row its path does not key ([Resolved #431](../appendix/resolved/scanned-keys-held-to-their-page.md)) |
 | `a_listing_resumes_from_its_checkpoint` (`listings.rs`) | A resumed listing misses or repeats an object, or its token resumes a table's scan |
 | `a_listing_of_an_undeclared_bucket_is_refused_by_name` (`listings.rs`) | An undeclared bucket's listing is sent, or refused as a table |
 | `a_client_lists_a_bucket` (`shoal-client-check/tests/client_half.rs`) | A listing needs the engine to compile |

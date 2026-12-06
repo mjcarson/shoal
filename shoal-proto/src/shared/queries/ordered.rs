@@ -213,7 +213,7 @@ pub struct ShqlOrdered {
     #[allow(clippy::type_complexity)]
     pub read: fn(
         rkyv::util::AlignedVec,
-        &crate::shared::protocol::scan::PageExpect,
+        &crate::shared::protocol::scan::PageExpect<'_>,
         &[u8],
         &[u8],
     ) -> Result<Vec<(Vec<u8>, Vec<String>)>, crate::client::Errors>,
@@ -267,10 +267,10 @@ impl ShqlOrdered {
             (
                 <<R as rkyv::Archive>::Archived as crate::shared::traits::TableRowFormat>::headers(),
                 Some(spec),
-                shql_ordered_rows::<R> as fn(_, &_, &_, &_) -> _,
+                shql_ordered_rows::<R> as fn(_, &crate::shared::protocol::scan::PageExpect<'_>, &_, &_) -> _,
             )
         } else {
-            (R::entry_headers(), None, shql_ordered_entries::<R> as fn(_, &_, &_, &_) -> _)
+            (R::entry_headers(), None, shql_ordered_entries::<R> as fn(_, &crate::shared::protocol::scan::PageExpect<'_>, &_, &_) -> _)
         };
         Ok(ShqlOrdered {
             table: OrderedScan::<R, R::Entry>::table(),
@@ -305,7 +305,7 @@ impl ShqlOrdered {
 /// A body that is not what its answer describes, or an entry its table cannot read back, none handed out.
 pub fn shql_ordered_entries<R: OrderedTable>(
     body: rkyv::util::AlignedVec,
-    expect: &crate::shared::protocol::scan::PageExpect,
+    expect: &crate::shared::protocol::scan::PageExpect<'_>,
     from: &[u8],
     upper: &[u8],
 ) -> Result<Vec<(Vec<u8>, Vec<String>)>, crate::client::Errors> {
@@ -337,7 +337,7 @@ pub fn shql_ordered_entries<R: OrderedTable>(
 /// A body that is not what its answer describes, or a row out of its order or its range, none handed out.
 pub fn shql_ordered_rows<R>(
     body: rkyv::util::AlignedVec,
-    expect: &crate::shared::protocol::scan::PageExpect,
+    expect: &crate::shared::protocol::scan::PageExpect<'_>,
     from: &[u8],
     upper: &[u8],
 ) -> Result<Vec<(Vec<u8>, Vec<String>)>, crate::client::Errors>

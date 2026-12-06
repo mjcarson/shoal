@@ -271,7 +271,7 @@ pub struct ShqlScan {
     pub limit: Option<u64>,
     /// What reads one page's body into its rows' values, refusing all of it unless every chunk
     /// of it is right
-    pub read: fn(AlignedVec, &PageExpect) -> Result<Vec<Vec<String>>, Errors>,
+    pub read: fn(AlignedVec, &PageExpect<'_>) -> Result<Vec<Vec<String>>, Errors>,
     /// The aggregate it asks instead of rows, for `SCAN <aggregates> FROM <table>`, bound to the table's
     /// fields ([F156](../../../../docs/src/features/shard-aggregates.md))
     pub aggregate: Option<ShqlAggregate>,
@@ -422,7 +422,7 @@ impl ShqlAggregate {
 /// # Errors
 ///
 /// A body that is not what its answer describes, none of its rows handed out.
-pub fn shql_rows<R>(body: AlignedVec, expect: &PageExpect) -> Result<Vec<Vec<String>>, Errors>
+pub fn shql_rows<R>(body: AlignedVec, expect: &PageExpect<'_>) -> Result<Vec<Vec<String>>, Errors>
 where
     R: ShoalTableSupport + ShoalProjection<Row = R>,
     <R as Archive>::Archived: TableRowFormat,

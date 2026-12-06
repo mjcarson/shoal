@@ -84,7 +84,8 @@ little-endian:
 
 **The client's reader**, `PartitionPage<R>::read(body, &PageExpect)`, holds a body to what its
 answer's head says of it. That is the layout, the length, the chunks, the partitions, the rows,
-`reached`, and the caller's bound on the body. It refuses the whole page, by name and by the chunk's
+`reached`, and the caller's bound on the body. Since [Resolved #431](../appendix/resolved/scanned-keys-held-to-their-page.md) it also holds the body to what the page
+asked: `PageExpect::keys`. It refuses the whole page, by name and by the chunk's
 offset, unless every check below passes. The checks run in this order:
 
 1. **The layout.** Another layout is refused before a byte is read.
@@ -100,6 +101,8 @@ offset, unless every check below passes. The checks run in this order:
    Since rkyv 0.8.18 that check refuses a B-tree whose stored count is not its entries.
 5. **Each partition.**
    - Its key is `through`, at or below `reached`, and rises from partition to partition.
+   - Its key is in a tablet its page asked and its answer did not refuse, never before its tablet's cursor, and at
+     the cursor's own key only when that cursor cut its partition ([Resolved #431](../appendix/resolved/scanned-keys-held-to-their-page.md)).
    - Its pieces come in order, and each piece's rows sort after the last piece's.
    - It holds no tombstone~~, and its stored count is its entries~~: its count is held at step 4.
    - Its chunk's rows are its live rows.
@@ -231,8 +234,9 @@ So the body takes both, and M24's outbox writes the parts as they are.
   it asked for.
 - **`check_disk` and `size` cross the wire and mean nothing to a client.** They are the engine's, and
   never judged. That is five bytes and padding a partition.
-- **`reached` is the one bound on keys the reader checks.** A key's tablet and cursor are checked against
-  the request, which M24 has and the reader does not; `partition_keys()` is what it checks them by.
+- ~~**`reached` is the one bound on keys the reader checks.** A key's tablet and cursor are checked against
+  the request, which M24 has and the reader does not; `partition_keys()` is what it checks them by.~~ The reader
+  holds every key to its page's tablets, refusals and cursors since [Resolved #431](../appendix/resolved/scanned-keys-held-to-their-page.md), through `PageKeys`.
 - ~~**A row's own map field is unguarded** against item 368. Only a partition's B-tree is judged.~~ A row's
   map field is held to its count by the same check since [Resolved #368](../appendix/resolved/archived-map-counts.md),
   wherever it is validated.

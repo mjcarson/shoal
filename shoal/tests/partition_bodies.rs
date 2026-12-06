@@ -16,7 +16,7 @@ use shoal::shared::identity::TableId;
 use shoal::shared::partitions::PartitionedRow;
 use shoal::shared::placement::tablet_of;
 use shoal::shared::protocol::admin::WalkClass;
-use shoal::shared::protocol::scan::{PageExpect, PartitionPage};
+use shoal::shared::protocol::scan::{PageExpect, PageKeys, PartitionPage};
 use shoal::shared::traits::PartitionKeySupport;
 use shoal::storage::FileSystem;
 use shoal::tables::walk::{walked_rows, walked_unsorted, WalkedPartition};
@@ -318,6 +318,7 @@ where
                 reached: page.next.or(body.keys().last()),
                 max_body: body.len(),
                 cut: false,
+                keys: PageKeys::ANY,
             };
             let read = PartitionPage::<R>::read(body.to_aligned(), &expect)
                 .unwrap_or_else(|error| panic!("a body of {table} was refused: {error}"));
@@ -634,6 +635,7 @@ fn the_readers_cost_a_row() {
             reached: Some(partitions),
             max_body: body.len() as u64,
             cut: false,
+            keys: PageKeys::ANY,
         };
         // the best of seven passes of a way of reading it, after one to warm
         let best = |read: &dyn Fn(AlignedVec) -> usize| {

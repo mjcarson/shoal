@@ -104,7 +104,9 @@ name. A bucket's generated table has no scan.
 what the body can hold, every chunk is validated with bytecheck as exactly its own bytes, and no row
 is handed out unless every chunk passed. A chunk's rows are its head's, its groups cover exactly its
 rows, its partitions' keys never step back within a chunk or across them nor pass `reached`, and the
-body's rows and partitions are those its answer declared. `keyed_rows` hands each row out beside the
+body's rows and partitions are those its answer declared. Since [Resolved #431](../appendix/resolved/scanned-keys-held-to-their-page.md), every key is in a tablet its
+page asked and its answer did not refuse, never before its tablet's cursor (`PageExpect::keys`), and each row's own
+check is handed its partition's key. `keyed_rows` hands each row out beside the
 key of the partition it came from.
 
 ## Design choices
