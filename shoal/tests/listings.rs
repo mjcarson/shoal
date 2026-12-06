@@ -388,6 +388,84 @@ async fn a_listing_never_carries_an_objects_bytes() -> Result<(), TestError> {
     let (pool, client, _) = start(conf_of(&temp_dir)).await?;
     let (listed, bodies) = list_raw(&client).await?;
     judge(&bodies, &listed, "archived");
+    // every object got, so a row a get read is held as its archive's bytes (O190)
+    for at in 0..40u64 {
+        assert_eq!(client.bucket::<Posters>().get(&format!("inline/{at}")).await?.1, held[at as usize]);
+    }
+    let (listed, bodies) = list_raw(&client).await?;
+    judge(&bodies, &listed, "read");
+    drop(client);
+    stop(pool).await
+}
+
+/// Restart a node until every row it holds is archived and none is resident
+///
+/// A start's merge leaves the rows it archived resident, so a second start, with nothing left to
+/// merge, holds none of them in memory (reef's notes `archived-reads-need-eviction-in-tests` and
+/// `rows-held-as-archive-bytes-in-tests`)
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `client` - Its client, dropped before it stops
+/// * `conf` - Its configuration
+async fn restart_archived(
+    pool: ShoalPool<Media>,
+    client: Shoal<MediaClient>,
+    conf: &Conf,
+) -> Result<(ShoalPool<Media>, Shoal<MediaClient>), TestError> {
+    // the first restart merges what the node logged, leaving its rows resident
+    drop(client);
+    stop(pool).await?;
+    let (pool, client, _) = start(conf.clone()).await?;
+    // and the second has nothing to merge, so its rows are only on disk
+    drop(client);
+    stop(pool).await?;
+    let (pool, client, _) = start(conf.clone()).await?;
+    Ok((pool, client))
+}
+
+/// A listing of rows each read since a restart hands its pages each row's fields alone, as it does
+/// rows loaded in memory, never the inline bytes a get left resident with it
+///
+/// O190: a get leaves the row it read resident as its archive's bytes, which a page of fields alone
+/// shared whole before, so every entry walked the object's bytes against its page's work and draw.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recently_read_row_is_listed_as_its_fields() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = conf_of(&temp_dir);
+    let (pool, client, _) = start(conf.clone()).await?;
+    let mut held = Vec::new();
+    for at in 0..40u64 {
+        let object = bytes(8 << 10, at);
+        client.bucket::<Posters>().put(&format!("read/{at}"), &object).await?;
+        held.push(object);
+    }
+    // every row on disk alone: a listing reads each from its archive and none from memory
+    let (pool, client) = restart_archived(pool, client, &conf).await?;
+    let before = figures(&pool);
+    assert_eq!(list_all(&client).await?.len(), held.len(), "every object, archived");
+    let after = figures(&pool);
+    assert_eq!(after.scan.resident - before.scan.resident, 0, "no row was resident after the restarts");
+    assert_eq!(after.scan.archived - before.scan.archived, held.len() as u64, "every row read from its archive");
+    // every object got, so each row is resident again as its archive's bytes
+    for (at, object) in held.iter().enumerate() {
+        assert_eq!(&client.bucket::<Posters>().get(&format!("read/{at}")).await?.1, object);
+    }
+    // a listing now reads every row from memory, each as its fields alone
+    let before = figures(&pool);
+    let listed = list_all(&client).await?;
+    let after = figures(&pool);
+    assert_eq!(listed.len(), held.len(), "every object, read");
+    let entries = listed.len() as u64;
+    assert_eq!(after.scan.resident - before.scan.resident, entries, "every row a get read is resident");
+    assert_eq!(after.scan.archived - before.scan.archived, 0, "no row read from its archive");
+    let handed = (after.scan.bytes - before.scan.bytes) / entries;
+    assert!(
+        handed < 1 << 10,
+        "a recently read row was handed to its page with its inline bytes: {handed} bytes an entry"
+    );
     drop(client);
     stop(pool).await
 }
@@ -691,6 +769,10 @@ struct Measured {
     device: u64,
     /// The listing's pages
     pages: u64,
+    /// The cpu its pages' captures and encode steps held their loops for, in nanoseconds (O190)
+    loop_ns: u64,
+    /// Those steps that held their loop past 100 µs
+    past: u64,
 }
 
 /// The bytes this process has read from its devices, as the block layer counts them
@@ -726,6 +808,9 @@ async fn measure(label: &'static str, pool: &ShoalPool<Media>, client: &Shoal<Me
         handed: after.scan.bytes.saturating_sub(before.scan.bytes),
         device: device_read_bytes().saturating_sub(device),
         pages: after.client.listings.saturating_sub(before.client.listings),
+        loop_ns: (after.scan.captures.all.cpu_ns + after.scan.encodes.all.cpu_ns)
+            .saturating_sub(before.scan.captures.all.cpu_ns + before.scan.encodes.all.cpu_ns),
+        past: after.scan.steps_past[0].saturating_sub(before.scan.steps_past[0]),
     })
 }
 
@@ -741,10 +826,13 @@ fn spread(mut figures: Vec<f64>) -> String {
 }
 
 /// What a listing costs an entry in process: entries a second, and the bytes its pages copied off their
-/// loops, were handed by their walks and read from the device an entry, at 1 KiB and 16 KiB inline;
+/// loops, were handed by their walks and read from the device an entry, and the cpu their captures and
+/// encode steps held their loops for, at 1 KiB and 16 KiB inline;
 /// resident with rows captured as their fields and whole as before F158, four of each alternating,
-/// archived after a restart, and resident again as their archives' bytes once every object was read
-/// ([F158](../../docs/src/features/bucket-listing-on-the-shard.md#performance), O190).
+/// archived after a restart, and resident again as their archives' bytes once every object was read, captured
+/// as their fields and shared whole as before O190, four of each alternating
+/// ([F158](../../docs/src/features/bucket-listing-on-the-shard.md#performance),
+/// [O190](../../docs/src/appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page)).
 /// A measurement, not a check: run it on a quiet host with its storage on a filesystem that reads
 /// directly, which btrfs does not
 ///
@@ -754,8 +842,8 @@ fn spread(mut figures: Vec<f64>) -> String {
 async fn what_a_listing_costs_an_entry() -> Result<(), TestError> {
     use shoal::shared::pools::{PoolSpec, Redundancy};
     let _turn = turn();
-    println!("| Inline | Objects | Read | Entries a second | Copied on the loop an entry | Walked an entry | Device bytes an entry | Pages |");
-    println!("| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: |");
+    println!("| Inline | Objects | Read | Entries a second | Copied on the loop an entry | Walked an entry | Device bytes an entry | Pages | Loop ns an entry | Steps past 100 µs |");
+    println!("| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
     for (size, objects) in [(1usize << 10, 20_000u64), (16 << 10, 20_000)] {
         // under the directory named, or cargo's own
         let temp_dir = match std::env::var("SHOAL_LISTING_DIR") {
@@ -788,19 +876,25 @@ async fn what_a_listing_costs_an_entry() -> Result<(), TestError> {
         // archived: every row on disk after a restart, its first listing read from its device
         let (pool, client, _) = start(conf).await?;
         sides.entry("archived").or_default().push(measure("archived", &pool, &client).await?);
-        // read: every object got once, so its row is held as its archive's bytes, which a page shares whole
+        // read: every object got once, so its row is held as its archive's bytes, captured as its fields
+        // or shared whole as before O190, alternating as the resident sides do
         let posters = client.bucket::<Posters>();
         for at in 0..objects {
             posters.get(&format!("{:02x}/cost-{at:06}", at % 251)).await?;
         }
-        sides.entry("resident, read").or_default().push(measure("resident, read", &pool, &client).await?);
+        for whole in [false, true, true, false, false, true, true, false] {
+            faults::capture_resident_whole(whole);
+            let label = if whole { "read, shared" } else { "read, fields" };
+            sides.entry(label).or_default().push(measure(label, &pool, &client).await?);
+        }
+        faults::capture_resident_whole(false);
         for (label, runs) in sides {
             for run in &runs {
                 assert_eq!(run.entries, objects, "every object listed");
             }
             let each = |of: fn(&Measured) -> u64| spread(runs.iter().map(|run| (of(run) / run.entries) as f64).collect());
             println!(
-                "| {} KiB | {objects} | {label} ({} runs) | {} | {} | {} | {} | {} |",
+                "| {} KiB | {objects} | {label} ({} runs) | {} | {} | {} | {} | {} | {} | {} |",
                 size >> 10,
                 runs.len(),
                 spread(runs.iter().map(|run| run.entries as f64 / run.took.as_secs_f64()).collect()),
@@ -808,6 +902,8 @@ async fn what_a_listing_costs_an_entry() -> Result<(), TestError> {
                 each(|run| run.handed),
                 each(|run| run.device),
                 spread(runs.iter().map(|run| run.pages as f64).collect()),
+                each(|run| run.loop_ns),
+                spread(runs.iter().map(|run| run.past as f64).collect()),
             );
         }
         drop(client);

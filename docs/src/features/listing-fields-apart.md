@@ -44,7 +44,10 @@ by default. The derive makes them from the field `#[shoal_table(fields_apart = "
 implements `BytesApart`. A bucket's generated `ObjectMeta` row names its `entries`. `BytesApart` for
 `Vec<ObjectEntry>` leaves each inline object's bytes out and keeps `inline: Some(empty)`, so an entry still says the
 object is held inline, and `ObjectEntry::as_retired` answers the same. A row with no byte inline keeps nothing apart.
-The attribute reaches no fingerprint.
+The attribute reaches no fingerprint. Since
+[O190](../appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page)
+the derive also makes `fields_apart_archived`, the same fields made from the row where it lies archived, through
+`BytesApart::without_bytes_archived`, which deserializes every field of every entry but its inline bytes.
 
 **A merge writes the fields record beside the whole record.** `write_partition` makes a partition's fields record
 before its whole record takes the partition (`IntentReadSupport::fields_record`). It keeps it when it is at most half
@@ -127,8 +130,12 @@ gated as every later one. A cluster node's gate is its own map cell, made first 
   about 336 bytes a row of one object, beside a whole record of 16,720 at the default threshold. On the lab a put paid
   nothing measurable for it, at 1 KiB or 16 KiB ([Performance](#performance)).
 - **A row merged before 19 is activated has none** until it is rewritten, a pass moves it, or an install writes it.
-- **Resident rows are handed out whole.** A walk of fields alone of a resident partition encodes the row as it is,
-  with its bytes, since it costs no device read. M26 decides whether a listing's answer strips them, and where.
+- ~~**Resident rows are handed out whole.** A walk of fields alone of a resident partition encodes the row as it is,
+  with its bytes, since it costs no device read. M26 decides whether a listing's answer strips them, and where.~~
+  A resident row is captured as its fields on its shard's loop: a loaded one since
+  [F158](bucket-listing-on-the-shard.md), and one a get left resident as its archive's bytes since
+  [O190](../appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page),
+  made where it lies by `fields_apart_archived`, which never reads its inline bytes.
 - **A fields record's checksum failure falls back silently to the page**, counted and said once. The copy holding it
   is not quarantined for it, since the base is whole and every other reader reads only the base.
 - **A standalone node cannot be rolled back** past this build once it has merged a bucket's partition, as F96's
@@ -285,6 +292,7 @@ their ranges either side, met.
 | `an_admin_walk_without_a_class_is_a_drivers` (`shard::walk`), `a_walk_names_its_class_only_for_a_scan`, `a_walk_request_round_trips_json` (`shoal-proto`'s `admin`) | A walk asks for fields alone unasked, or its JSON moves for a request that does not |
 | `an_entrys_fields_are_every_field_but_its_inline_bytes` (`shoal-proto`'s `objects`) | A fields entry keeps its bytes, loses another field, or stops saying it is inline |
 | `an_object_rows_fields_are_kept_apart_from_its_inline_bytes` (`buckets.rs`) | The generated row keeps nothing apart, or another row does |
+| `an_archived_rows_fields_are_its_loaded_rows_fields` (`buckets.rs`) | `fields_apart_archived` makes other fields than `fields_apart`, or none where it makes some ([O190](../appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page)) |
 | `a_merge_keeps_a_listings_fields_apart` (`fields_records.rs`) | A merge writes no fields record, one beside small objects, or one among its whole records, or a get reads otherwise |
 | `a_pass_gives_old_records_fields_records_and_a_cut_reads_as_it_did` (`fields_records.rs`) | A pass drops a fields record or gives an old record none, or a cut reads a fields record |
 | `a_rehome_carries_fields_records` (`fields_records.rs`) | A rehome drops a fields record or lands it among a chain's fragments |

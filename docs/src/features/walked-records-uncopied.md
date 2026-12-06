@@ -80,7 +80,10 @@ record is folded by `fold_piece`, and a record a run read, of a partition of one
 folded where it lies by `fold_piece` alone, with no chain read or vector made for it; a partition of one record is
 handed out with no vector of its pieces (`Handed::Whole`). A resident partition held as its archive's bytes
 (`Captured::Shared`) is still copied. Its buffer is the table's, read by a get on that shard, and never
-leaves its thread. The page's encode step drew the copy already, as it always did.
+leaves its thread. The page's encode step drew the copy already, as it always did. A listing's page, of fields alone,
+shares no such partition since
+[O190](../appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page):
+its encode step captures it as its fields, so the fold copies none of its inline bytes.
 
 **A record handed out as it lies keeps that it was validated.** Since
 [O173](../appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it) the fold

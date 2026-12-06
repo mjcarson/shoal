@@ -2830,7 +2830,8 @@ where
     /// ([O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)'s side C)
     ///
     /// A row held as its archive's bytes is shared as before, its filter and projection the page's task's,
-    /// since sharing it copies nothing on the loop.
+    /// since sharing it copies nothing on the loop; a listing's page, which has no spec, takes it as its
+    /// fields ([O190](../../../../docs/src/appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page)).
     ///
     /// # Arguments
     ///
@@ -2970,15 +2971,18 @@ where
         Ok(Some(EncodeFit::Taken(Captured::Projected { bytes, estimate }, 1)))
     }
 
-    /// One planned row as an encode step takes it: a loaded one serialized whole, or as its fields
-    /// for a page of fields alone, one held as its archive's bytes shared, a deleted one a shadow
-    /// (M23, [F158](../../../../docs/src/features/bucket-listing-on-the-shard.md))
+    /// One planned row as an encode step takes it: a loaded one serialized whole, one held as its
+    /// archive's bytes shared, either as its fields for a page of fields alone, and a deleted one a shadow
+    /// (M23, [F158](../../../../docs/src/features/bucket-listing-on-the-shard.md),
+    /// [O190](../../../../docs/src/appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page))
     ///
     /// An unsorted partition is one row, which a step takes whole, nothing of it copied on the loop
-    /// but a loaded row's serialization
+    /// but a loaded row's serialization, or a row's fields
     /// ([W5](../../../../docs/src/future-work/scans/tablet-reader.md#4-encode-resident-partitions-in-steps-on-the-loop)).
     /// A page of fields alone reads none of the bytes a row keeps apart, resident or archived, so a
-    /// listing's resident row of inline objects is never serialized with their bytes. Since
+    /// listing's resident row of inline objects is never serialized or shared with their bytes: a
+    /// loaded row's fields are cloned from it, and since O190 those of a row a get left resident as
+    /// its archive's bytes are deserialized from where it lies, its inline bytes never read. Since
     /// [O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)
     /// a loaded row is written through its step's serializer into a buffer reserved at its counted
     /// size, so it is allocated once and never grown.
@@ -2991,7 +2995,8 @@ where
     ///
     /// # Errors
     ///
-    /// Fails if a loaded partition cannot be serialized.
+    /// Fails if a loaded partition, or a row's fields, cannot be serialized, or an archived row's fields
+    /// cannot be deserialized.
     fn walk_row(
         entry: &MaybeLoaded<UnsortedPartition<R>>,
         fields: bool,
@@ -3017,9 +3022,30 @@ where
                 MaybeRow::Tombstone => Ok(Captured::Shadow),
             },
             MaybeLoaded::Accessible(read) => match &read.archived().row {
-                ArchivedMaybeRow::Row(_) => Ok(Captured::Shared {
-                    pieces: vec![crate::server::tables::SharedRecord::from(read.shared_record())],
-                }),
+                ArchivedMaybeRow::Row(row) => {
+                    // its fields for a page of fields alone, made where the row lies and never reading the
+                    // bytes it keeps apart, the same partition as a loaded row's fields (O190)
+                    let apart = if fields && R::KEEPS_FIELDS_APART && !crate::server::faults::resident_whole() {
+                        R::fields_apart_archived(row)?
+                    } else {
+                        None
+                    };
+                    match apart {
+                        Some(apart) => {
+                            // serialized as the loaded arm's fields are, at the size the table counts them
+                            let apart = UnsortedPartition::new(read.archived().key.to_native(), apart);
+                            Ok(Captured::Whole {
+                                rows: 1,
+                                bytes: serializer.serialize(&apart, apart.size)?,
+                                strip: false,
+                            })
+                        }
+                        // a row that keeps nothing apart, or a page of whole rows, shares it uncopied
+                        None => Ok(Captured::Shared {
+                            pieces: vec![crate::server::tables::SharedRecord::from(read.shared_record())],
+                        }),
+                    }
+                }
                 ArchivedMaybeRow::Tombstone => Ok(Captured::Shadow),
             },
         }

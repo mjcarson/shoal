@@ -695,3 +695,95 @@ fn an_object_rows_fields_are_kept_apart_from_its_inline_bytes() {
     };
     assert!(movie.fields_apart().is_none());
 }
+
+/// A row's fields made from its archived bytes, never reading its inline bytes, are the fields its loaded
+/// row makes, and none where the loaded row makes none
+/// ([O190](../../docs/src/appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page))
+#[test]
+fn an_archived_rows_fields_are_its_loaded_rows_fields() {
+    use shoal::shared::objects::Floor;
+    use shoal::shared::traits::ShoalUnsortedTable;
+    // an entry held inline with every field it can carry set, so a field left out shows
+    let inline = ObjectEntry {
+        path: "alien/one-sheet.png".to_string(),
+        object: 3,
+        content_version: 5,
+        size: 4,
+        put_length: 4,
+        epoch: 2,
+        floors: vec![Floor { length: 1, epoch: 2 }],
+        created_ms: 11,
+        modified_ms: 12,
+        attributes: Attributes {
+            content_type: "image/png".to_string(),
+            content_encoding: "gzip".to_string(),
+            cache_control: "no-cache".to_string(),
+            user: vec![("by".to_string(), "giger".to_string())],
+            tags: vec![("year".to_string(), "1979".to_string())],
+        },
+        inline: Some(vec![1, 2, 3, 4]),
+        extent: 9,
+        state: ObjectState {
+            live: true,
+            ..ObjectState::default()
+        },
+        ..ObjectEntry::default()
+    };
+    // one striped, and one held inline that is empty
+    let striped = ObjectEntry {
+        path: "alien/trailer.mp4".to_string(),
+        object: 4,
+        inline: None,
+        ..inline.clone()
+    };
+    let empty = ObjectEntry {
+        path: "alien/empty".to_string(),
+        object: 5,
+        size: 0,
+        put_length: 0,
+        inline: Some(Vec::new()),
+        ..inline.clone()
+    };
+    let rows = [
+        vec![inline.clone(), striped.clone(), empty.clone()],
+        vec![empty.clone(), inline],
+        vec![striped.clone(), empty.clone()],
+        vec![striped],
+        vec![empty],
+        Vec::new(),
+    ];
+    for (at, entries) in rows.into_iter().enumerate() {
+        let row = bucketed::PostersObjectMeta {
+            key: 70 + at as u64,
+            version: 9,
+            entries,
+        };
+        // the row archived, as a get leaves it resident, and its fields made where it lies
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&row).expect("the row archives");
+        let archived = rkyv::access::<<bucketed::PostersObjectMeta as rkyv::Archive>::Archived, rkyv::rancor::Error>(&bytes)
+            .expect("the row validates");
+        let made = <bucketed::PostersObjectMeta as ShoalUnsortedTable>::fields_apart_archived(archived)
+            .expect("the archived row's fields deserialize");
+        // the same as the loaded row's, field by field, or none as the loaded row's is
+        match (made, row.fields_apart()) {
+            (Some(made), Some(loaded)) => {
+                assert_eq!(made.key, loaded.key, "row {at}");
+                assert_eq!(made.version, loaded.version, "row {at}");
+                assert_eq!(made.entries, loaded.entries, "row {at}");
+            }
+            (None, None) => {}
+            (made, loaded) => panic!("row {at}: archived fields {made:?} against loaded {loaded:?}"),
+        }
+    }
+    // a schema's own table keeps nothing apart, archived or loaded
+    let movie = bucketed::Movie {
+        id: 1,
+        title: "Alien".to_string(),
+    };
+    let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&movie).expect("the movie archives");
+    let archived = rkyv::access::<<bucketed::Movie as rkyv::Archive>::Archived, rkyv::rancor::Error>(&bytes)
+        .expect("the movie validates");
+    assert!(<bucketed::Movie as ShoalUnsortedTable>::fields_apart_archived(archived)
+        .expect("nothing to deserialize")
+        .is_none());
+}

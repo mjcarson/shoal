@@ -1310,12 +1310,44 @@ nodes:
       - integration: { text: "No page a correct node answers is refused, every scan, listing and ordered suite passing, the cluster fixture's scan and listing rows included", test: "shoal/tests/cluster_fixture.rs::a_scan_survives_a_copy_killed_under_a_page", status: met }
   - id: "O190"
     title: "O190 A listing shares a recently read row whole"
+    status: done
     optional: true
     needs: ["F158"]
     docs: ["../../../appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page"]
     description:
       why: "A row a get left resident as its archive's bytes is shared whole by a listing's page, so its inline bytes count against the page's work and draw: at 16 KiB 78 pages against 23."
-      what: "A listing of recently read rows costs its pages no more than one of rows captured as their fields, by one of three ways measured beside the cell first."
+      what: "A listing of recently read rows captures each as its fields on the loop, built from its archive's bytes without its inline bytes, so its pages cost no more than one of loaded rows; measured in process, as decided with the user."
+      details: "Ways 1 and 3 were rejected: an archived listing runs about 25 times slower, paced by its device, and a shared row is copied whole at its fold, so counting it by its fields would hold bytes undrawn. A lab check beside the cell is left as optional work (o190-beside-the-cell)."
+    performance:
+      labels: ["Shared whole", "Fields"]
+      note: "In process on europa (Ryzen 9 7945HX, powersave, taskset -c 12-15, europa's tmdb node stopped, reef's idle-weighted planner on cpu 15), the Optane's XFS, 20,000 inline objects each got after a restart, eight listings a size alternating fields and shared whole through `faults::capture_resident_whole`; medians and ranges of the first of two runs, the second agreeing (411,360 against 293,318 at 16 KiB). `what_a_listing_costs_an_entry`."
+      metrics:
+        - name: 16 KiB read since a restart, entries a second
+          key: listing-16k-read
+          better: higher
+          before: [294761, 289832, 297853]
+          after: [414234, 369689, 442998]
+        - name: 16 KiB read since a restart, bytes walked an entry
+          better: lower
+          before: 16704
+          after: 320
+        - name: 16 KiB read since a restart, pages
+          better: lower
+          before: 81
+          after: 21
+        - name: 16 KiB read since a restart, loop ns an entry
+          better: lower
+          before: [747, 740, 754]
+          after: [887, 796, 892]
+        - name: 1 KiB read since a restart, entries a second
+          better: higher
+          before: [555745, 322903, 562299]
+          after: [571873, 326292, 586449]
+    acceptance:
+      - unit: { text: "An archived row's fields, built without its inline bytes, equal its loaded row's fields, and are none where it holds no inline bytes", test: "shoal/tests/buckets.rs::an_archived_rows_fields_are_its_loaded_rows_fields", status: met }
+      - integration: { text: "A listing of rows each read since a restart hands its pages each row's fields alone, every row resident, failing on the unfixed tree", test: "shoal/tests/listings.rs::a_recently_read_row_is_listed_as_its_fields", status: met }
+      - integration: { text: "No listing's body carries an object's bytes, resident, archived or recently read", test: "shoal/tests/listings.rs::a_listing_never_carries_an_objects_bytes", status: met }
+      - perf: { text: "A listing of 16 KiB inline objects each read since a restart lists faster than when they were shared whole, walking 320 bytes an entry in as many pages as rows captured as their fields do", metric: listing-16k-read, at-least: 310000 }
   - id: "I432"
     title: "Item 432: a fixture cluster's initialization finds no control leader under load"
     docs: ["../../../appendix/known-issues.md#432-a-fixture-clusters-initialization-under-load-finds-no-control-leader-for-fifteen-seconds-both-voters-reachable"]
@@ -1680,6 +1712,15 @@ nodes:
       why: "Under the workspace's default release profile, 16 codegen units and no LTO, two builds a change apart inline differently in code the change never touches; O176's A/B missed its rule by 2% that way and passed built as one unit a side."
       what: "The user decides whether the in-process A/B recipe and the lab's before and after build both sides with one codegen unit, so a difference of a few percent is the change's and not the build's."
       details: "Found by O176's A/B (2026-12-03), beside item 66 (the release profile nothing has been reading). The record is `shoal-spike-scan/results/o176/README.md`."
+  - id: "o190-beside-the-cell"
+    title: "A listing of recently read rows beside the cell"
+    optional: true
+    needs: ["O190"]
+    docs: ["../../../appendix/todos.md#a-listing-of-recently-read-rows-beside-the-cell"]
+    description:
+      why: "No lab run has put a listing that captures resident rows as their fields on the shard's loop beside the reference cell; M26's exit listed Inline after a restart, from its devices."
+      what: "The cell's budget is judged on the lab beside a listing of Inline whose every object was got after the restart, before and after O190."
+      details: "Left by O190 (2026-12-06), as decided with the user, which was measured in process alone, the loop's encode-step cpu and steps past 100 µs among its figures."
 ---
 # Found on the way, any time
 

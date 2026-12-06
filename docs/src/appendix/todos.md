@@ -4198,3 +4198,21 @@ repartitions the crate's units: inlining moves across code the change never touc
     workspace's profile too).
   - Left for the user to decide. Until then an A/B that misses by a few percent on code its change does not touch
     is rebuilt so before it is judged.
+
+## A listing of recently read rows beside the cell
+
+Left by [O190](optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page)
+(2026-12-06), as decided with the user. A listing's page now captures a row a get left resident as its archive's bytes
+as its fields on its shard's loop, about 320 bytes deserialized and serialized a row, where it shared the row before and
+copied it whole off the loop, on the same thread. O190 was measured in process alone, the loop's encode steps' cpu and
+their steps past 100 µs beside its entries a second, since its encode steps stay bounded by their deadline either way.
+
+No lab run has put a listing that captures resident rows on the loop beside the reference cell: [M26's
+exit](../future-work/scans/m26-exit.md) listed `Inline` beside the cell after a restart, reading its fields records from
+its devices, and its listings of resident rows ran in the load's short arm, judged by nothing.
+
+- **The check.** M26's exit's harness (`m26-exit-lab.sh`) with an arm that gets every object of `Inline` after the
+  restart and then lists it beside the cell, judged by W7's budget as M26's rounds were, before and after O190 on the
+  side cluster.
+- **Why not yet.** The loop's added cost a row is a loaded row's under F158, and the shard thread's whole cost a row
+  falls. Nothing waits on it.

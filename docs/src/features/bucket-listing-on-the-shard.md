@@ -94,8 +94,13 @@ page like any other:
 whole, its objects' inline bytes and all, and left whether a listing kept them to M26. Now a page of fields alone has
 each resident row that keeps bytes apart serialized as the partition its fields record would hold
 (`fields_apart()`). `EncodeAsk::fields` and `EncodeBatch::fields` carry the flag from the page to its loop's encode
-step. A row held as its archive's bytes is still shared uncopied. `faults::capture_resident_whole` puts the capture
-back as it was, for the measurement below.
+step. ~~A row held as its archive's bytes is still shared uncopied.~~ Since
+[O190](../appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page)
+a row a get left resident as its archive's bytes (`MaybeLoaded::Accessible`) is captured as its fields too, made
+where it lies by `fields_apart_archived`, which deserializes every field but the inline bytes, and serialized as the
+same partition. Before it such a row was shared whole, so its page counted and drew its inline bytes, and its fold
+copied them off the loop. `faults::capture_resident_whole` puts both captures back as they were, for the measurements
+below.
 
 **`take()` writes the listing's entries into the page's rows body** with `D::scan_listing`, generated for each
 bucket's `ObjectMeta` beside `walked_object`'s arms. That calls `tables/walk/listing.rs::encode::<M>`:
@@ -171,9 +176,10 @@ entries they handed out, both among `in_rows` and `rows`. A build before them re
   a node that answers its pages is trusted for what they hold, as it is for a scan's rows.~~ A client holds every
   listed entry to the row its path keys, and every row to a tablet its page asked, since
   [Resolved #431](../appendix/resolved/scanned-keys-held-to-their-page.md).
-- **A recently read row is shared whole**: a row a get left resident as its archive's bytes is handed out whole, its
+- ~~**A recently read row is shared whole**: a row a get left resident as its archive's bytes is handed out whole, its
   inline bytes counted against its page's work and draw, though none is copied
-  ([O190](../appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page)).
+  ([O190](../appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page)).~~
+  A recently read row is captured as its fields since O190, as a loaded one is.
 - **One entry no put could have made stops a listing**: a client refuses the whole page, and asks it again to the same
   end. Only a row written past a put's bounds holds one.
 - **The S3 endpoint of the bench has no listing**, and nothing serves S3's `ListObjectsV2`: the ordered listing is
@@ -182,8 +188,10 @@ entries they handed out, both among `in_rows` and `rows`. A build before them re
 ## Invariants to uphold
 
 - **A listing never carries an object's bytes.** Only `ListedObject::from_archived` (or `of`) makes an entry, and
-  neither copies inline bytes, user metadata or tags. A page of fields alone captures a loaded row as its fields,
-  never whole, unless a test asks it to; a row held as its archive's bytes is shared whole and uncopied (O190).
+  neither copies inline bytes, user metadata or tags. A page of fields alone captures a resident row as its fields,
+  loaded or held as its archive's bytes, never whole, unless a test asks it to (O190). A row made as its fields from
+  its archive's bytes is the partition `fields_apart` makes of the loaded row, so `fields_apart_archived` and
+  `without_bytes_archived` move with `fields_apart` and `without_bytes`.
 - **A listing hands out only live entries**, `state.live`, an object being written over a live one as the live one.
 - **Every entry of a row is listed**, and a row's entries never span pages.
 - **A client never names a generated table**: a listing's page names its bucket, the node maps it to the table, and
@@ -231,8 +239,42 @@ A second run the same day added a leg its review asked for: every object got onc
 resident as its archive's bytes (`MaybeLoaded::Accessible`), which a page of fields alone shares whole. At 16 KiB that
 listing walked 16,090 bytes an entry, took 78 pages and ran at 309,195 entries a second, where the same run's rows
 captured as their fields walked 320, took 23 and ran at 419,104 (389,277 to 466,808): a recently read row costs a page
-what a row captured whole does, in its work and its draw, though nothing is copied. It is filed as
+what a row captured whole does, in its work and its draw, though nothing is copied on the loop. It is filed as
 [O190](../appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page).
+
+#### A recently read row, as its fields (O190)
+
+O190 captures such a row as its fields on the loop, made where it lies. The measurement's read leg became eight
+listings, the row captured as its fields and shared whole as before O190 alternating (F S S F F S S F, through
+`faults::capture_resident_whole`), and every leg gained the cpu its pages' captures and encode steps held their loops
+for an entry and their steps past 100 µs. It ran twice on europa on 2026-12-06, the build and conditions above, europa's
+tmdb node stopped and reef's planner, idle-weighted, on cpu 15. The first run, the second in brackets:
+
+| Inline | Read | Entries a second | Walked an entry | Pages | Loop ns an entry | Steps past 100 µs |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 16 KiB | read, fields | 414,234 (369,689..442,998) [411,360 (358,154..412,762)] | 320 | 21 | 887 [893] | 0 |
+| 16 KiB | read, shared | 294,761 (289,832..297,853) [293,318 (283,917..302,614)] | 16,704 | 81 | 747 [759] | 0 |
+| 16 KiB | resident, fields | 414,998 (389,489..439,549) [440,445 (410,144..464,213)] | 320 | 21 | 785 [762] | 0 |
+| 16 KiB | resident, whole | 308,760 (303,675..317,350) [300,821 (293,427..306,903)] | 16,704 | 81 | 1,957 [1,948] | 0 [0..1] |
+| 1 KiB | read, fields | 571,873 (326,292..586,449) [567,664 (323,073..577,061)] | 320 | 21 | 662 [660] | 0 |
+| 1 KiB | read, shared | 555,745 (322,903..562,299) [555,166 (321,890..557,964)] | 1,344 | 21 | 546 [565] | 0 |
+
+What it says:
+
+- **At 16 KiB a recently read row now lists as a loaded one does**: 1.41 and 1.40 times as fast as shared whole, the
+  ranges apart in both runs, 320 bytes walked an entry against 16,704 and 21 pages against 81, the same as rows captured
+  as their fields.
+- **It costs the loop about 140 ns an entry more than sharing**, 887 against 747, and about 100 more than a loaded
+  row's fields, 887 against 785, since its fields are deserialized from its archive rather than cloned. No step passed
+  100 µs on either side. Sharing it cost the same thread a copy of the whole row at its fold off the loop, which the
+  loop's figures never counted and the listing's rate does.
+- **At 1 KiB the ranges overlap**, as F158's did for loaded rows.
+- **"Copied on the loop" of the shared side is not zero** (627 and 426 bytes an entry in the full table): a start's
+  merge leaves the rows of its log's tail loaded, so some rows were loaded after the single restart and captured as
+  rows. The read leg's rows are otherwise held as their archives' bytes.
+
+No lab run has put such a listing beside the reference cell: M26's exit listed `Inline` beside the cell after a
+restart, from its fields records. That check is [filed](../appendix/todos.md#a-listing-of-recently-read-rows-beside-the-cell).
 
 The lab's figures, the cell beside a listing of a cluster's bucket and entries a second a member, are M26's exit's.
 
@@ -252,7 +294,9 @@ The lab's figures, the cell beside a listing of a cluster's bucket and entries a
 | `a_nodes_listings_are_its_shards_summed` (`stats.rs`) | Listings are not summed, or a build before them reads otherwise |
 | `partitions_are_refused_with_a_filter_a_projection_or_a_listing` (`shoal/tests/scan_frames.rs`) | A listing with a spec or in partitions, or of a bucket the schema lacks, is answered |
 | `a_listing_page_is_answered_in_entries_of_live_objects` (`shoal/tests/listings.rs`) | A page of kind 2 is not answered in entries, lists a deleted object, an ETag differs from a stat's, or the node does not count it |
-| `a_listing_never_carries_an_objects_bytes` (`listings.rs`) | A run of an inline object's bytes reaches a listing's body, resident or archived |
+| `a_listing_never_carries_an_objects_bytes` (`listings.rs`) | A run of an inline object's bytes reaches a listing's body, resident, archived or recently read (O190) |
+| `a_recently_read_row_is_listed_as_its_fields` (`listings.rs`) | A row a get left resident as its archive's bytes is handed to a listing's page whole, its inline bytes and all (O190) |
+| `an_archived_rows_fields_are_its_loaded_rows_fields` (`shoal/tests/buckets.rs`) | A row's fields made where it lies archived differ from its loaded row's, field by field, or one is none where the other is not (O190) |
 | `a_listing_needs_the_buckets_scan_grant` (`listings.rs`) | `read` on the bucket, or a table's grant, lists it; or `scan` and `all` do not |
 | `a_generated_table_is_still_refused_by_name` (`listings.rs`) | A query, a typed scan or a page of kind 1 reaches the `ObjectMeta` table |
 | `a_listing_of_an_undeclared_bucket_is_refused_by_name` (`listings.rs`) | A bucket the schema lacks, or a listing of another build's entries, is answered |

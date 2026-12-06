@@ -561,9 +561,12 @@ static RESIDENT_WHOLE: AtomicBool = AtomicBool::new(false);
 
 /// Have a page of fields alone capture each resident row whole again, inline bytes and all, or stop
 ///
-/// Since [F158](../../../docs/src/features/bucket-listing-on-the-shard.md) a listing's resident row of
-/// inline objects is captured as its fields; this puts the capture back as it was, so a measurement
-/// in process sets the two side by side. Process wide: a test that sets it takes a turn.
+/// Since [F158](../../../docs/src/features/bucket-listing-on-the-shard.md) a listing's loaded row of
+/// inline objects is captured as its fields, and since
+/// [O190](../../../docs/src/appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page)
+/// one held as its archive's bytes too; this puts both captures back as they were, a loaded row
+/// serialized whole and one held as its archive's bytes shared, so a measurement in process sets the
+/// two side by side. Process wide: a test that sets it takes a turn.
 ///
 /// # Arguments
 ///

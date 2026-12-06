@@ -987,6 +987,67 @@ impl crate::shared::traits::BytesApart for Vec<ObjectEntry> {
                 .collect(),
         )
     }
+
+    /// Every entry with its inline bytes left out, made from where the entries lie archived: what
+    /// [`without_bytes`](Self::without_bytes) makes of them deserialized, never deserializing an inline
+    /// byte ([O190](../../../docs/src/appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page))
+    ///
+    /// # Arguments
+    ///
+    /// * `archived` - The entries, archived
+    ///
+    /// # Errors
+    ///
+    /// Fails if a field an entry keeps cannot be deserialized.
+    fn without_bytes_archived(archived: &Self::Archived) -> Result<Option<Self>, rkyv::rancor::Error> {
+        // a row of striped objects, or of empty inline ones, is its own fields, as it is loaded
+        let holds = archived
+            .iter()
+            .any(|entry| entry.inline.as_ref().is_some_and(|bytes| !bytes.is_empty()));
+        if !holds {
+            return Ok(None);
+        }
+        // each entry field by field, as `without_bytes` takes it, so a field added to an entry is a
+        // compile error here too
+        let mut entries = Vec::with_capacity(archived.len());
+        for entry in archived.iter() {
+            let ArchivedObjectEntry {
+                path,
+                object,
+                content_version,
+                size,
+                put_length,
+                geometry,
+                epoch,
+                floors,
+                state,
+                created_ms,
+                modified_ms,
+                attributes,
+                inline,
+                extent,
+            } = entry;
+            // every field deserialized but the inline bytes, which are only marked as held
+            entries.push(ObjectEntry {
+                path: rkyv::deserialize::<String, rkyv::rancor::Error>(path)?,
+                object: object.to_native(),
+                content_version: content_version.to_native(),
+                size: size.to_native(),
+                put_length: put_length.to_native(),
+                geometry: rkyv::deserialize::<Geometry, rkyv::rancor::Error>(geometry)?,
+                epoch: epoch.to_native(),
+                floors: rkyv::deserialize::<Vec<Floor>, rkyv::rancor::Error>(floors)?,
+                state: rkyv::deserialize::<ObjectState, rkyv::rancor::Error>(state)?,
+                created_ms: created_ms.to_native(),
+                modified_ms: modified_ms.to_native(),
+                attributes: rkyv::deserialize::<Attributes, rkyv::rancor::Error>(attributes)?,
+                // held inline, its bytes in the row's whole record, never read here
+                inline: inline.as_ref().map(|_| Vec::new()),
+                extent: extent.to_native(),
+            });
+        }
+        Ok(Some(entries))
+    }
 }
 
 /// A bucket's marker, which names the bucket and the two rows it generated

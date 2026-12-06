@@ -59,6 +59,29 @@ pub trait ShoalUnsortedTable:
         None
     }
 
+    /// This row's fields made from where it lies archived, never reading the bytes it keeps apart: the
+    /// same row [`ShoalUnsortedTable::fields_apart`] makes of the row deserialized, or none where it makes
+    /// none
+    /// ([O190](../../../../docs/src/appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page))
+    ///
+    /// A listing's page captures a row a get left resident as its archive's bytes through this, so its
+    /// encode step serializes the row's fields alone, as it does a loaded row's.
+    ///
+    /// # Arguments
+    ///
+    /// * `row` - The row, archived
+    ///
+    /// # Errors
+    ///
+    /// Fails if a field cannot be deserialized.
+    fn fields_apart_archived(
+        row: &<Self as rkyv::Archive>::Archived,
+    ) -> Result<Option<Self>, rkyv::rancor::Error> {
+        // a row that keeps nothing apart is its own fields, archived or not
+        let _ = row;
+        Ok(None)
+    }
+
     /// Whether this table declares an order, so each tablet keeps an index of its partitions by
     /// their order encodings ([F163](../../../../docs/src/features/declared-order.md))
     const DECLARED_ORDER: bool = false;
@@ -234,7 +257,20 @@ pub trait ShoalUnsortedTable:
 ///
 /// The derive's `#[shoal_table(fields_apart = "<field>")]` names the field, whose type implements
 /// this, and makes the row's [`ShoalUnsortedTable::fields_apart`] from it.
-pub trait BytesApart: Sized {
+pub trait BytesApart: Sized + rkyv::Archive {
     /// This field with its bytes left out, or none when it holds none
     fn without_bytes(&self) -> Option<Self>;
+
+    /// This field with its bytes left out, made from where it lies archived without reading them: what
+    /// [`BytesApart::without_bytes`] makes of it deserialized, or none where that makes none
+    /// ([O190](../../../../docs/src/appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page))
+    ///
+    /// # Arguments
+    ///
+    /// * `archived` - The field, archived
+    ///
+    /// # Errors
+    ///
+    /// Fails if what it keeps cannot be deserialized.
+    fn without_bytes_archived(archived: &Self::Archived) -> Result<Option<Self>, rkyv::rancor::Error>;
 }
