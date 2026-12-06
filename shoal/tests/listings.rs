@@ -911,3 +911,269 @@ async fn what_a_listing_costs_an_entry() -> Result<(), TestError> {
     }
     Ok(())
 }
+
+/// The first tablet of the run of tablets a scattered listing's objects lie in: a run of the key space,
+/// as every tablet of the lab's bucket is filled
+const SCATTERED_FIRST: usize = 1024;
+
+/// How many tablets in a run the scattered listing's objects lie in
+const SCATTERED_TABLETS: usize = 256;
+
+/// How many objects each of those tablets holds: the lab's 262,144 over its 4,096 tablets
+const SCATTERED_EACH: usize = 64;
+
+/// How many rows of each tablet one merge job holds, as a job of the lab's cluster holds about
+const SCATTERED_JOB_ROWS: usize = 3;
+
+/// The paths of a scattered listing's objects, each tablet's in a list of its own: the first paths of a
+/// search whose objects' rows lie in [`SCATTERED_TABLETS`] tablets from [`SCATTERED_FIRST`] on,
+/// [`SCATTERED_EACH`] a tablet
+fn scattered_paths() -> Vec<Vec<String>> {
+    use shoal::shared::placement::tablet_of;
+    // the route key Posters' rows are placed by
+    let route = MediaClient::object_queries(Posters::id()).expect("Posters is declared").router();
+    let mut tablets = vec![Vec::with_capacity(SCATTERED_EACH); SCATTERED_TABLETS];
+    let mut filled = 0;
+    let mut at = 0u64;
+    // each candidate path's row placed by its key's tablet, kept while its tablet has room
+    while filled < SCATTERED_TABLETS {
+        let path = format!("scatter/{at:08x}");
+        at += 1;
+        let tablet = tablet_of(route(path_key(&path)));
+        let Some(place) = tablet.checked_sub(SCATTERED_FIRST).filter(|place| *place < SCATTERED_TABLETS) else {
+            continue;
+        };
+        let held = &mut tablets[place];
+        if held.len() < SCATTERED_EACH {
+            held.push(path);
+            filled += usize::from(held.len() == SCATTERED_EACH);
+        }
+    }
+    tablets
+}
+
+/// Every partition of Posters' object table and its chain, read from a one-shard node's map on disk
+/// once the node stopped
+///
+/// # Arguments
+///
+/// * `dir` - The node's storage directory
+fn chains_on_disk(dir: &std::path::Path) -> BTreeMap<u64, shoal::storage::fs::ChainEntry> {
+    use shoal::storage::fs::conf::{FileSystemLatencyWriterConf, FileSystemTableConf, FileSystemThroughputWriterConf};
+    let dir = dir.to_path_buf();
+    let table = MediaClient::object_queries(Posters::id()).expect("Posters is declared").object_table();
+    // the map is read through direct I/O, on an executor of its own
+    std::thread::spawn(move || {
+        shoal::glommio::LocalExecutor::default().run(async move {
+            let conf = FileSystemTableConf::default()
+                .latency_sensitive(FileSystemLatencyWriterConf::default().path(dir.as_path()))
+                .throughput_sensitive(FileSystemThroughputWriterConf::default().path(dir.as_path()));
+            // the one executor's map, opened as a start opens it
+            let map = shoal::storage::fs::ArchiveMap::new("Shard-0", table, &conf)
+                .await
+                .expect("the table's map opens");
+            let mut chains = BTreeMap::new();
+            let mut scan = map.scan_all();
+            while let Some((key, chain)) = scan.next().await.expect("the map scans") {
+                chains.insert(key, chain);
+            }
+            drop(scan);
+            map.close_all().await.expect("the map closes");
+            chains
+        })
+    })
+    .join()
+    .expect("the map's reader")
+}
+
+/// How the fields records of a bucket's rows lie on disk: the merge jobs that wrote them, the rows of a
+/// tablet each job holds on average, and the jobs a tablet's rows lie in on average
+///
+/// A job's fields records lie in one stretch in key order, so a job begins wherever a record's key is
+/// not past the one before it, or its archive is another.
+///
+/// # Arguments
+///
+/// * `chains` - Every partition and its chain
+fn jobs_of(chains: &BTreeMap<u64, shoal::storage::fs::ChainEntry>) -> (usize, f64, f64) {
+    use shoal::shared::placement::tablet_of;
+    // every fields record in disk order
+    let mut fields: Vec<(Uuid, u64, u64)> = chains
+        .values()
+        .filter_map(|chain| chain.fields.map(|fields| (fields.archive, fields.offset, fields.key)))
+        .collect();
+    fields.sort_unstable();
+    // each job's rows a tablet, a job begun where the keys start again
+    let mut jobs: Vec<BTreeMap<usize, usize>> = Vec::new();
+    let mut last: Option<(Uuid, u64)> = None;
+    for (archive, _, key) in fields {
+        let begun = last.is_none_or(|(was, before)| was != archive || key <= before);
+        if begun {
+            jobs.push(BTreeMap::new());
+        }
+        if let Some(job) = jobs.last_mut() {
+            *job.entry(tablet_of(key)).or_default() += 1;
+        }
+        last = Some((archive, key));
+    }
+    // a tablet's rows a job, over the tablets each job holds, and the jobs each tablet's rows lie in
+    let held: usize = jobs.iter().map(BTreeMap::len).sum();
+    let rows: usize = jobs.iter().flat_map(BTreeMap::values).sum();
+    let mut by_tablet: BTreeMap<usize, usize> = BTreeMap::new();
+    for job in &jobs {
+        for tablet in job.keys() {
+            *by_tablet.entry(*tablet).or_default() += 1;
+        }
+    }
+    let spread = by_tablet.values().sum::<usize>() as f64 / by_tablet.len().max(1) as f64;
+    (jobs.len(), rows as f64 / held.max(1) as f64, spread)
+}
+
+/// One listing of a scattered bucket measured: what its walks read
+struct ScatteredRun {
+    /// The objects it listed
+    entries: u64,
+    /// How long it took
+    took: Duration,
+    /// The bytes the process read from its devices meanwhile
+    device: u64,
+    /// The bytes its walks read of their archive maps from the device
+    map_bytes: u64,
+    /// The partitions its walks took from archives
+    archived: u64,
+    /// The archive reads its walks issued
+    reads: u64,
+    /// Its tablets' walks
+    walks: u64,
+    /// Its pages
+    pages: u64,
+}
+
+/// List a scattered bucket once, timed, with what its walks read
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `client` - The client
+async fn measure_scattered(pool: &ShoalPool<Media>, client: &Shoal<MediaClient>) -> Result<ScatteredRun, TestError> {
+    let (before, device) = (figures(pool), device_read_bytes());
+    let began = Instant::now();
+    let listed = list_all(client).await?;
+    let took = began.elapsed();
+    let after = figures(pool);
+    Ok(ScatteredRun {
+        entries: paths_once(&listed).len() as u64,
+        took,
+        device: device_read_bytes().saturating_sub(device),
+        map_bytes: after.scan.map_bytes.saturating_sub(before.scan.map_bytes),
+        archived: after.scan.archived.saturating_sub(before.scan.archived),
+        reads: after.scan.reads.saturating_sub(before.scan.reads),
+        walks: after.scan.pages.saturating_sub(before.scan.pages),
+        pages: after.client.listings.saturating_sub(before.client.listings),
+    })
+}
+
+/// What a listing reads of a bucket whose fields records lie scattered over many merge jobs, as M26's
+/// exit found them on the lab: 256 tablets of 64 inline objects each, put a round of every tablet at a
+/// time into an intent log sized so each merge job holds about three rows of every tablet, which puts a
+/// tablet's fields records in about 21 jobs' stretches, each followed at once by its next tablets'
+/// ([O191](../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job)).
+/// One shard, its rows archived and none resident, at 16 KiB and at 1 KiB inline. It prints the layout
+/// its map holds, then each listing's entries a second, archived entries a device read, device bytes, map
+/// bytes and record bytes an entry, its walks and its pages. A measurement, not a check: run it on a
+/// quiet host in release, its storage on a filesystem that reads directly
+///
+/// `SHOAL_LISTING_DIR=/optane/o191 SHOAL_LISTING_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal --test listings -- --ignored --nocapture --exact what_a_scattered_listing_reads`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement of what a scattered listing reads, printed rather than judged"]
+async fn what_a_scattered_listing_reads() -> Result<(), TestError> {
+    use shoal::shared::pools::{PoolSpec, Redundancy};
+    let _turn = turn();
+    // the runs each size is listed, and the physical cores its shard is kept off
+    let runs: usize = std::env::var("SHOAL_LISTING_RUNS").ok().and_then(|runs| runs.parse().ok()).unwrap_or(4);
+    let exclude: Vec<usize> = std::env::var("SHOAL_LISTING_EXCLUDE_CORES")
+        .ok()
+        .map(|cores| cores.split(',').filter_map(|core| core.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    let tablets = scattered_paths();
+    let objects = (SCATTERED_TABLETS * SCATTERED_EACH) as u64;
+    for size in [16usize << 10, 1 << 10] {
+        // under the directory named, or cargo's own
+        let temp_dir = match std::env::var("SHOAL_LISTING_DIR") {
+            Ok(dir) => {
+                std::fs::create_dir_all(&dir)?;
+                TempDir::new_in(dir)?
+            }
+            Err(_) => utils::test_dir(),
+        };
+        // one shard, its objects held inline, and an intent log a merge job of a few rows a tablet holds
+        let mut conf = utils::build_config(&temp_dir);
+        conf.resources.cores = Some(1);
+        conf.resources.exclude_cores.clone_from(&exclude);
+        conf.resources = conf.resources.clone().memory("1GiB").expect("a node's memory");
+        let held = PoolSpec::new("ssd", Redundancy::Replicas(1)).inline(64 << 10);
+        conf.storage = conf.storage.clone().pool("local", held).bind("Posters", "local");
+        let row = size as u64 + 512;
+        conf.storage.default.filesystem.latency_sensitive.intent_log_size = row * (SCATTERED_JOB_ROWS * SCATTERED_TABLETS) as u64;
+        let (pool, client, _) = start(conf.clone()).await?;
+        // a round of every tablet at a time, so each job holds as many rows of each
+        let posters = client.bucket::<Posters>();
+        for round in 0..SCATTERED_EACH {
+            for (tablet, paths) in tablets.iter().enumerate() {
+                posters.put(&paths[round], &bytes(size, (tablet * SCATTERED_EACH + round) as u64)).await?;
+            }
+        }
+        // every row archived by a restart, then read from the map on disk, then none resident
+        drop(client);
+        stop(pool).await?;
+        let (pool, client, _) = start(conf.clone()).await?;
+        drop(client);
+        stop(pool).await?;
+        let (jobs, rows_a_job, jobs_a_tablet) = jobs_of(&chains_on_disk(temp_dir.path()));
+        println!(
+            "{} KiB: {objects} objects in {jobs} merge jobs, {rows_a_job:.1} rows of a tablet a job, a tablet's rows in {jobs_a_tablet:.1} jobs",
+            size >> 10
+        );
+        let (pool, client, _) = start(conf).await?;
+        // the first listing reads the map from its device, which every later one takes from the scans' cache
+        let first = measure_scattered(&pool, &client).await?;
+        assert_eq!(first.entries, objects, "every object listed");
+        let mut measured = Vec::with_capacity(runs);
+        for _ in 0..runs {
+            let run = measure_scattered(&pool, &client).await?;
+            assert_eq!(run.entries, objects, "every object listed");
+            measured.push(run);
+        }
+        let after = figures(&pool);
+        assert_eq!(after.scan.resident, 0, "a row was resident after the restarts");
+        println!("| Inline | Runs | Entries a second | Archived entries a read | Device bytes an entry | Map bytes an entry | Record bytes an archived entry | Walks | Pages |");
+        println!("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+        let each = |of: &dyn Fn(&ScatteredRun) -> f64| spread(measured.iter().map(of).collect());
+        println!(
+            "| {} KiB | {} | {} | {} | {} | {} | {} | {} | {} |",
+            size >> 10,
+            measured.len(),
+            each(&|run| run.entries as f64 / run.took.as_secs_f64()),
+            spread_tenths(measured.iter().map(|run| run.archived as f64 / run.reads.max(1) as f64).collect()),
+            each(&|run| run.device as f64 / run.entries as f64),
+            each(&|run| run.map_bytes as f64 / run.entries as f64),
+            each(&|run| run.device.saturating_sub(run.map_bytes) as f64 / run.archived.max(1) as f64),
+            each(&|run| run.walks as f64),
+            each(&|run| run.pages as f64),
+        );
+        drop(client);
+        stop(pool).await?;
+    }
+    Ok(())
+}
+
+/// The median of some figures and their range to a tenth, as `median (low..high)`
+///
+/// # Arguments
+///
+/// * `figures` - The figures
+fn spread_tenths(mut figures: Vec<f64>) -> String {
+    figures.sort_by(f64::total_cmp);
+    let median = figures[figures.len() / 2];
+    format!("{median:.1} ({:.1}..{:.1})", figures[0], figures[figures.len() - 1])
+}
