@@ -1473,6 +1473,10 @@ async fn merge_run(
         "merges": poll_figures(&was.polls.merges, &now.polls.merges),
         "readers": poll_figures(&was.polls.readers, &now.polls.readers),
         "tasks": poll_figures(&was.polls.tasks, &now.polls.tasks),
+        // what its waves read on past their tablets and its walks took kept, with no read (O191)
+        "read_on": if shoal::server::faults::read_on_held() { "held" } else { "on" },
+        "records_read_on": now.read_on - was.read_on,
+        "kept_records": now.kept - was.kept,
     }))
 }
 
@@ -1488,7 +1492,10 @@ async fn merge_run(
 /// runs a way, a JSON line each. A measurement, not a check: run it on a quiet host in release, its
 /// storage on a filesystem that reads directly, its shard placed by the physical cores it keeps off and
 /// the client by a taskset. `SHOAL_O189_ROWS` sets the rows of the full tables (200,000), for a quick run,
-/// and `SHOAL_SCAN_CPU_ALLOCATOR=mimalloc` runs the binary on the allocator a node program runs with
+/// and `SHOAL_SCAN_CPU_ALLOCATOR=mimalloc` runs the binary on the allocator a node program runs with.
+/// `SHOAL_O191_AB` runs every way eight times instead, a page's reading on held and on alternating, the
+/// first of each pair alternating too, each line saying its side and what was read on and kept
+/// ([O191](../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
 ///
 /// `SHOAL_O189_DIR=/optane/o189 SHOAL_O189_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal --test scan_cpu -- --ignored --nocapture --exact what_a_merge_costs`
 #[tokio::test(flavor = "multi_thread")]
@@ -1538,11 +1545,18 @@ async fn what_a_merge_costs() -> Result<(), TestError> {
                 node = Some((client, pool));
             }
             let (client, pool) = node.as_ref().expect("a node");
-            // every way three times, a JSON line a run
+            // every way three times, or O191's sides alternating eight, a JSON line a run
+            let sides: &[bool] = if std::env::var("SHOAL_O191_AB").is_ok() {
+                &[true, false, false, true, true, false, false, true]
+            } else {
+                &[false, false, false]
+            };
             for way in MERGE_WAYS {
-                for run in 0..3 {
-                    let line = merge_run(client, pool, (state, body, run), way, rows).await?;
-                    println!("{line}");
+                for (run, held) in sides.iter().enumerate() {
+                    shoal::server::faults::hold_read_on(*held);
+                    let line = merge_run(client, pool, (state, body, run), way, rows).await;
+                    shoal::server::faults::hold_read_on(false);
+                    println!("{}", line?);
                 }
             }
         }
