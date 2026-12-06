@@ -1350,10 +1350,26 @@ nodes:
       - perf: { text: "A listing of 16 KiB inline objects each read since a restart lists faster than when they were shared whole, walking 320 bytes an entry in as many pages as rows captured as their fields do", metric: listing-16k-read, at-least: 310000 }
   - id: "I432"
     title: "Item 432: a fixture cluster's initialization finds no control leader under load"
+    status: done
     docs: ["../../../appendix/known-issues.md#432-a-fixture-clusters-initialization-under-load-finds-no-control-leader-for-fifteen-seconds-both-voters-reachable"]
     description:
-      why: "Under a workspace run's load a fixture cluster of two voters, both reachable, elected no control leader for the fifteen seconds its initialization is asked again for, three times in three rows since the last fix of the kind."
-      what: "The fixture prints every voter's control metrics when its initialization finds no leader, the rows that met it are looped with their logs kept, and the cause is fixed."
+      why: "Under a workspace run's load a fixture cluster of two voters, both reachable, elected no control leader for the fifteen seconds its initialization is asked again for, and its refusal could not say why."
+      what: "A start refused for want of a control leader, or slow, carries every node's control metrics and how each try of its proposal ended, and the rows that met it were looped on btrfs without meeting it; the cause moved to i432-cause."
+      details: "The split was the user's choice for a loop that met nothing (2026-12-06). I432l ran the five rows beside the seven heaviest ten rounds on btrfs `target/` (150 starts, slowest 803 ms, no `NotLeader`), and I432s the whole fixture on btrfs with the tmdb node running (330 starts, p99 654 ms). The cause, its reproduction and the before-and-after loop are i432-cause's."
+    acceptance:
+      - integration: { text: "A fixture start whose initialization is refused for want of a control leader fails naming every started node's control metrics and transitions, and how each try of the proposal ended", test: "shoal/tests/cluster_fixture.rs::an_initialization_without_a_leader_names_every_nodes_control_metrics", status: met }
+  - id: "i432-cause"
+    title: "Item 432's cause: a loaded fixture start finds no control leader"
+    status: blocked
+    needs: ["I432"]
+    docs: ["../../../appendix/known-issues.md#432-a-fixture-clusters-initialization-under-load-finds-no-control-leader-for-fifteen-seconds-both-voters-reachable"]
+    description:
+      why: "A fixture cluster's start went fifteen seconds with no control leader, both voters reachable, in four of sixteen workspace runs on europa's btrfs root, and why is not known."
+      what: "The cause is named from a failure's control metrics and fixed, with a row that reproduces it on the tree before the fix."
+      details: "Blocked on item 432's next failure. I432 made every such failure print every node's control metrics (`CONTROL_METRICS`: changes of standing, vote and append answer times on both ends, vote saves) and how each try of its proposal ended, but neither its loop (I432l) nor the whole fixture on btrfs with the tmdb node running (I432s) met it, and none of the thirty-six workspace runs on `/optane` since 2026-11-26 has. Read the next failure's vote answer and vote save times first; the item's fix direction says what each shape would mean."
+    acceptance:
+      - integration: "The cause, named from a failure's control metrics, is reproduced by a row that fails with item 432's text on the tree before the fix and passes on it"
+      - integration: "The five rows that met item 432, beside the seven heaviest at six threads with their directories on europa's btrfs `target/`, run ten rounds with no start failing, and the slowest initialization a round is recorded before and after the fix (init-ms)"
   - id: "O191"
     title: "O191 A listing of inline objects reads its fields records a few at a time"
     optional: true

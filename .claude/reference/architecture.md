@@ -460,8 +460,14 @@ go through `shoal`.**
   rewrite that held its state across its file writes met a replication stream's read (item 245).
   **A control append waits for its answer at least `CONTROL_APPEND_FLOOR` (1 s)**, never openraft's
   heartbeat-long budget, which dropped every late answer and left a leader without a lease; votes keep
-  openraft's (Resolved #358). The control listener answers a `Join`, a `StatusReport` or a forwarded
-  `Propose` off its loop, so the appends and votes behind one on its connection are never held
+  openraft's (Resolved #358). Each member keeps an `ElectionRecord` (`control/elections.rs`, item
+  432) its loop, network, listener and log share: its last 64 changes of standing, every append, vote
+  and pre-vote answer timed on both ends against the budget its head carries, and each vote's durable
+  save, read whole by `ShoalPool::control_metrics()`; a `NotLeader` names how its proposal's search
+  ended (`NoLeaderEnd`), and a control RPC's timeout its kind and budget. Keep it on the control thread
+  and out of every per-append path but a comparison. The control listener answers a `Join`, a
+  `StatusReport` or a forwarded `Propose` off its loop, so the appends and votes behind one on its
+  connection are never held
 - Since [F46](docs/src/features/capacity-rebalancing.md) a member has a `phase` beside its
   `health` - `Member`, `Leaving`, `Removing`, `Removed` - and `is_placeable` is the one
   placement check; a `Down` verdict under `auto_remove_after` opens a grace the leader counts
