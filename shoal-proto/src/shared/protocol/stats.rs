@@ -1823,6 +1823,17 @@ pub struct WalkClassFigures {
     /// Those let go unread: their page ended before it asked for them, or their copy, floor or kind no
     /// longer matched the walk that did (O174)
     pub ahead_dropped: u64,
+    /// Records the pages' waves read on past their own tablet, in runs they made already, and kept for
+    /// their page's later walks
+    /// ([O191](../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job));
+    /// none from a build before it
+    pub read_on: u64,
+    /// Archived partitions a walk took from its page's kept records, with no read, which `archived`
+    /// counts among the rest and `reads` never does (O191); none from a build before it
+    pub kept: u64,
+    /// Kept records let go unused: their place moved, their tablet passed, their page waited for room
+    /// or ended (O191); none from a build before it
+    pub kept_dropped: u64,
 }
 
 /// The polls of one part of a class's pages that held their shard past each of [`STEP_BOUNDS_US`] by
@@ -2015,6 +2026,10 @@ impl WalkClassFigures {
         self.ahead += other.ahead;
         self.ahead_read += other.ahead_read;
         self.ahead_dropped += other.ahead_dropped;
+        // what pages read on and kept, and let go unused (O191)
+        self.read_on += other.read_on;
+        self.kept += other.kept;
+        self.kept_dropped += other.kept_dropped;
     }
 }
 
@@ -3801,6 +3816,25 @@ mod tests {
         // a class's figures from a build before them, as written then
         let before: WalkClassFigures = serde_json::from_str(r#"{"pages":4,"map_reads":2}"#).expect("read without them");
         assert_eq!((before.pages, before.map_reads, before.merge_cpu_ns, before.task_cpu_ns), (4, 2, 0, 0));
+    }
+
+    /// What pages read on, took kept and let go unused is every shard's summed, and a class's figures from a
+    /// build before them read as none of it
+    /// ([O191](../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+    #[test]
+    fn what_pages_read_on_and_kept_is_their_shards_summed() {
+        // two shards' scan classes
+        let mut one = ScanFigures::default();
+        (one.scan.read_on, one.scan.kept, one.scan.kept_dropped) = (40, 35, 2);
+        let mut two = ScanFigures::default();
+        (two.scan.read_on, two.scan.kept, two.scan.kept_dropped) = (10, 9, 1);
+        let mut node = one;
+        node.absorb(&two);
+        assert_eq!((node.scan.read_on, node.scan.kept, node.scan.kept_dropped), (50, 44, 3));
+        assert_eq!(node.driver.read_on, 0);
+        // a class's figures from a build before them, as written then
+        let before: WalkClassFigures = serde_json::from_str(r#"{"pages":4,"reads":9}"#).expect("read without them");
+        assert_eq!((before.reads, before.read_on, before.kept, before.kept_dropped), (9, 0, 0, 0));
     }
 
     /// A page's polls past each bound by the wall are counted with the longest, apart from their own

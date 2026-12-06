@@ -59,7 +59,7 @@ pub mod rows;
 pub mod serializer;
 pub mod spec;
 
-pub use reads::{READS_IN_FLIGHT, RUN_GAP, RUN_SPAN};
+pub use reads::{KeptRecords, WalkKept, READS_IN_FLIGHT, RUN_GAP, RUN_SPAN};
 pub use body::PartitionBody;
 use reads::{PageReads, ReadState};
 pub use serializer::StepSerializer;
@@ -1092,6 +1092,16 @@ pub struct WalkRows {
     /// shard past each bound by the wall with the longest
     /// ([Resolved #375](../../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md))
     pub reader_holds: crate::shared::protocol::stats::PollHolds,
+    /// The records its page kept that it left, and those its waves read on, for its page's later walks,
+    /// whose bytes its draws hold among `held`
+    /// ([O191](../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+    pub store: KeptRecords,
+    /// The records its waves read on past its tablet (O191)
+    pub read_on: u64,
+    /// The archived partitions it took from its page's kept records, with no read (O191)
+    pub kept: u64,
+    /// The kept records let go unused, its page's since its last walk among them (O191)
+    pub kept_dropped: u64,
 }
 
 /// What a scan page has drawn from its node's scan budget, drawn again as its reads pass it
@@ -1220,6 +1230,38 @@ impl PageDraws {
         }
         self.held = wanted;
         Ok(())
+    }
+
+    /// Draw what the page needs to hold `more` bytes besides what it holds if the budget has room for it
+    /// now, never waiting: what a wave's reading on draws, which a page never sheds or waits for
+    /// ([O191](../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+    ///
+    /// Returns whether the page holds them now; on a budget in turn, never while a draw waits for room.
+    ///
+    /// # Arguments
+    ///
+    /// * `more` - The bytes about to be read
+    fn try_cover(&mut self, more: u64) -> bool {
+        let wanted = self.held.saturating_add(more);
+        // nothing past the whole budget, and nothing a draw waiting its turn wants (F135)
+        if wanted > self.budget.limit() {
+            return false;
+        }
+        if wanted > self.drawn {
+            let Some(permit) = self.budget.try_draw(wanted - self.drawn) else {
+                return false;
+            };
+            self.drawn += permit.bytes();
+            self.permits.push(permit);
+        }
+        self.held = wanted;
+        true
+    }
+
+    /// The most the node's scan budget may hold, which the records a page keeps are a share of at most
+    /// (O191)
+    fn limit(&self) -> u64 {
+        self.budget.limit()
     }
 
     /// Note that the page holds `bytes` it drew for no longer, so what it holds next fits in their
@@ -3737,6 +3779,19 @@ impl PendingWalk {
         self
     }
 
+    /// The page, handed its tablet's records its scan page kept, and the keys it keeps of its later
+    /// tablets, so its waves may read on into those tablets' records for its page's later walks
+    /// ([O191](../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+    ///
+    /// The records' permits are taken out first: their bytes are the walk's draws' from here.
+    ///
+    /// # Arguments
+    ///
+    /// * `kept` - What its page hands it
+    pub fn hand_kept(&mut self, kept: WalkKept) {
+        self.reads.hand(kept);
+    }
+
     /// The page, able to count its table's archived partitions from their entries where it counts
     /// its rows alone, never reading their records
     /// ([O185](../../../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows))
@@ -3931,11 +3986,15 @@ impl PendingWalk {
                         let next = page.covered;
                         return Ok(self.ended(page, next, draws, pace.as_ref()));
                     }
-                    Fit::Whole => (captured, chain, state),
-                    Fit::Cut => match self
-                        .split(key, captured, chain, state, resume, &mut page, &mut steps, draws.as_mut(), pace.as_mut())
-                        .await?
-                    {
+                    Fit::Whole => {
+                        let state = self.resolve_kept(chain.as_ref(), state);
+                        (captured, chain, state)
+                    }
+                    Fit::Cut => match {
+                        let state = self.resolve_kept(chain.as_ref(), state);
+                        self.split(key, captured, chain, state, resume, &mut page, &mut steps, draws.as_mut(), pace.as_mut())
+                            .await?
+                    } {
                         Split::Shed(shed) => return self.short(page, key, &shed, draws, pace.as_ref()),
                         Split::Whole(captured, chain, state) => (captured, chain, state),
                         Split::Cut(walked, position, read) => {
@@ -3947,6 +4006,7 @@ impl PendingWalk {
                     },
                 }
             } else {
+                let state = self.resolve_kept(chain.as_ref(), state);
                 (captured, chain, state)
             };
             // a planned partition is encoded now, in a step of the loop's second inbox over a fresh
@@ -5339,6 +5399,26 @@ impl PendingWalk {
         self.map_pace.as_ref().map_or(Duration::ZERO, PagePace::waited)
     }
 
+    /// A partition's read as the merge hands it out: a record its page kept at the place its view names,
+    /// taken from its walk's store only now, past the merge's judgement of whether it fits, so a walk
+    /// that ends first leaves it kept; one the store no longer holds is read as any unread partition is
+    /// ([O191](../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+    ///
+    /// # Arguments
+    ///
+    /// * `chain` - Where the walk's view says its records are
+    /// * `state` - Where its read stands
+    fn resolve_kept(&mut self, chain: Option<&ChainEntry>, state: ReadState) -> ReadState {
+        // any other read stands as it is, and one taken is counted by the walk's store
+        if !matches!(state, ReadState::Kept) {
+            return state;
+        }
+        match chain.and_then(|chain| self.reads.take_kept(&chain.base)) {
+            Some(record) => ReadState::Record(Ok(record)),
+            None => ReadState::Unplanned,
+        }
+    }
+
     /// Where a scan's page that its device has held back past its bound ends, once it has covered
     /// a key and no read a wave paid for is still ahead of its merge: at the last key it covered,
     /// handed out or found to hold no live row (F128, item 371)
@@ -5364,12 +5444,18 @@ impl PendingWalk {
     /// * `draws` - A scan page's draws on its node's scan budget, which move into the page
     /// * `pace` - A scan page's pace through its device
     fn ended(
-        &self,
+        &mut self,
         mut page: WalkRows,
         next: Option<u64>,
-        draws: Option<PageDraws>,
+        mut draws: Option<PageDraws>,
         pace: Option<&PagePace>,
     ) -> WalkRows {
+        // the records its page kept that it left, and those its waves read on, the answers already in
+        // among them, go back to its page, and what its readers let go it holds no longer (O191)
+        (page.store, page.read_on, page.kept, page.kept_dropped) = self.reads.ended();
+        if let Some(draws) = draws.as_mut() {
+            draws.release(self.reads.take_freed());
+        }
         // the permits drop with the page's bytes (F118), and its readers' reads and waits are its own
         page.next = next;
         page.held = draws.as_ref().map_or(0, |draws| draws.held);
@@ -5402,7 +5488,7 @@ impl PendingWalk {
     ///
     /// The budget's refusal, naming the partition, for a page that covered no key.
     fn short(
-        &self,
+        &mut self,
         page: WalkRows,
         key: u64,
         shed: &Shed,
@@ -5466,8 +5552,9 @@ impl PendingWalk {
             }
             // a driver's page's partition, or one a run could not read whole, read now; and one its
             // entry counted, which the merge hands out by its rows and never brings here, is read as
-            // any other would be rather than counted short (O185)
-            ReadState::Unplanned | ReadState::Planned | ReadState::Alone | ReadState::Counted { .. } => {
+            // any other would be rather than counted short (O185), as is one kept and never taken, which
+            // the merge takes before it comes here (O191)
+            ReadState::Unplanned | ReadState::Planned | ReadState::Alone | ReadState::Counted { .. } | ReadState::Kept => {
                 self.read(key, chain, page).await
             }
         }

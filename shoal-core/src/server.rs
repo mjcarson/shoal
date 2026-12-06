@@ -1087,6 +1087,8 @@ where
             page: None,
             ahead: None,
             spec: None,
+            // nor anything its page kept (O191)
+            kept: None,
         })))
         .map_err(|_| ServerError::ShardFailed {
             shard: 0,

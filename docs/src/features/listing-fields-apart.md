@@ -142,6 +142,15 @@ gated as every later one. A cluster node's gate is its own map cell, made first 
   standalone node could not.
 - **The measurement in process is a page a tablet.** M24's pages read several of a shard's tablets, which reads fewer
   and larger runs; the lab's walk is X19's, a page a tablet, so its figures compare with X19's.
+- **A tablet's fields records lie over many merge jobs.** A job is one shard's, holding a few rows of each of its
+  tablets, and writes its fields records in one stretch in key order, so a tablet's few records in each are followed at
+  once by its shard's next tablets', and a walk of one tablet reads one short run a job: M26's exit read 3.0 archived
+  entries a device read on the Zen1 hosts
+  ([O191](../appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job)).
+  Since O191 a walk's runs read on into its page's next tablets' fields records lying right after them, and its page
+  keeps them for their walks ([F125](page-reads-in-runs.md#reading-on-into-the-pages-next-tablets-o191)), which pays
+  where a page's tablets are its shard's next, as a standalone node's listing reads them, and little on a cluster, whose
+  client deals a page's tablets in an order drawn from its scan's id.
 
 ## Invariants to uphold
 
@@ -239,6 +248,13 @@ europa at 1 and 64 KiB and on titan at 64 KiB, missed elsewhere; under 600 for t
 whole walks at 16 and 64 KiB and fields at 64 KiB, missed at 1 KiB both ways and for fields at 16 KiB; and faster on
 its Optane both ways, met.
 
+**A listing over many merge jobs' stretches** (M26's exit and O191): a listing reads each of a tablet's fields records
+where its job wrote it, a few to a read, so a page's walks read about one run a job a tablet. The walk that reads on
+into its page's next tablets reads the same runs and keeps what lies right after them, and the walks of those tablets
+read nothing; what that came to in process and on the lab is O191's
+([its entry](../appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job),
+`what_a_scattered_listing_reads` in `listings.rs`).
+
 **On the lab, a put's cost** (2026-11-17, `stores-lab.sh ab-start ssd rep3`, tag `f155-ssd-rep3`, predictions 8 and 9
 written first in the same file): Shoal alone on the store comparison's SSD leg, three nodes and a pool of three copies,
 the commit before any fields record is written (fb530c89, the gate alone) against F155's last code commit (344533aa),
@@ -289,6 +305,7 @@ their ranges either side, met.
 | `a_partition_with_a_fields_record_is_replayed_counted_gathered_and_saved` (`fs::map`) | A torn fields record is replayed, an archive holding only fields records counts as empty or unknown, or a whole record set over a fields chain keeps its bytes counted |
 | `an_archive_only_the_log_names_is_kept` (`fs::sweep`) | A start's sweep removes an archive only a logged fields record names |
 | `a_fields_page_reads_fields_records_in_runs`, `a_lost_or_corrupt_fields_record_falls_back_to_its_base` (`walk::reads`) | A fields page reads whole records or fails on a lost or corrupt fields record |
+| `a_corrupt_fields_record_read_on_falls_back_to_its_base` (`listings.rs`) | A corrupt fields record an earlier walk read on past is kept, or keeps its own walk from falling back to its whole record ([O191](../appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job)) |
 | `an_admin_walk_without_a_class_is_a_drivers` (`shard::walk`), `a_walk_names_its_class_only_for_a_scan`, `a_walk_request_round_trips_json` (`shoal-proto`'s `admin`) | A walk asks for fields alone unasked, or its JSON moves for a request that does not |
 | `an_entrys_fields_are_every_field_but_its_inline_bytes` (`shoal-proto`'s `objects`) | A fields entry keeps its bytes, loses another field, or stops saying it is inline |
 | `an_object_rows_fields_are_kept_apart_from_its_inline_bytes` (`buckets.rs`) | The generated row keeps nothing apart, or another row does |

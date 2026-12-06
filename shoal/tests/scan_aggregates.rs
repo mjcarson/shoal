@@ -802,10 +802,18 @@ async fn a_count_of_archived_unsorted_rows_reads_no_record() -> Result<(), TestE
     drop(client);
     let (client, pool) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
     wait_sales_archived(&client, &pool).await?;
-    // every sale counted from its archive's index alone
+    // every sale counted from its archive's index alone, and none read on for a later walk of its page,
+    // which counts it from its entry too
+    // ([O191](../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
     let before = walks(&pool);
     assert_eq!(total_of(&client, SaleScan::new(), Aggregates::new()).await?.rows, 1500);
     assert_eq!(reads_since(&before, &pool), 0, "a count of archived sales read their records");
+    let after = walks(&pool);
+    assert_eq!(
+        (after.scan.read_on - before.scan.read_on, after.scan.kept - before.scan.kept),
+        (0, 0),
+        "a count of archived sales read records on or took kept ones"
+    );
     assert_eq!(rows_scanned(&client).await?, 1500);
     // some read back by gets, which hold them as their archives' bytes until they are evicted again, three
     // deleted and fifty written
@@ -854,6 +862,43 @@ async fn a_count_of_archived_unsorted_rows_reads_no_record() -> Result<(), TestE
     assert_eq!(total_of(&client, SaleScan::new(), Aggregates::new()).await?.rows, live);
     assert_eq!(reads_since(&before, &pool), 0, "a count after the deletes were merged read records");
     assert_eq!(rows_scanned(&client).await?, live);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A sum over archived sales reads its records on into its page's later tablets, and the walks of those
+/// tablets its capture steps took ahead take what was kept: a capture step takes up to sixteen small
+/// tablets after its own ahead of their walks, so most of a page's walks are of such tablets, and most of
+/// its archived partitions are kept records only if those walks take them
+/// ([O174](../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything),
+/// [O191](../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+#[tokio::test]
+async fn tablets_taken_ahead_take_what_their_page_kept() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    // a node that evicts what it archived, so a restart's sales are read from their archives
+    let mut conf = utils::build_config(&temp_dir);
+    conf.resources.memory = 1;
+    let (client, pool) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
+    let sales: Vec<Sale> = (0..1500).map(sale).collect();
+    insert_sales(&client, &sales).await?;
+    // archived by the restart, which compacts every log
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<TallyDb>(conf).await?;
+    wait_sales_archived(&client, &pool).await?;
+    // a sum reads every record, most of them kept by an earlier walk of their page
+    let before = walks(&pool);
+    let summed = total_of(&client, SaleScan::new(), Aggregates::new().sum(SaleAggregate::Units)).await?;
+    assert_eq!(summed.rows, 1500);
+    let after = walks(&pool).scan;
+    let was = before.scan;
+    let (archived, kept, read_on) = (after.archived - was.archived, after.kept - was.kept, after.read_on - was.read_on);
+    let (walked, ahead) = (after.pages - was.pages, after.ahead_read - was.ahead_read);
+    assert_eq!(archived, 1500, "a sale was not read from its archive");
+    assert!(read_on > 0, "nothing was read on");
+    assert!(ahead * 2 > walked, "{ahead} of {walked} walks were of tablets taken ahead");
+    assert!(kept * 2 > archived, "only {kept} of {archived} sales were kept records: a tablet taken ahead took none");
     pool.exit()?;
     drop(client);
     Ok(())

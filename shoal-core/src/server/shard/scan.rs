@@ -36,7 +36,7 @@
 //! with a draw of the bytes the page has left, and what it drew past what it came to hold goes
 //! back before the next tablet draws.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -71,7 +71,7 @@ use crate::shared::protocol::stats::{PollHolds, StepKind, WalkClassFigures, STEP
 use crate::server::tables::walk::aggregate::AggregateBody;
 use crate::server::tables::walk::rows::RowsBody;
 use crate::server::tables::walk::spec::ReadSpec;
-use crate::server::tables::walk::{NamedKeys, PartitionBody, WalkedPartition, PACED_BOUND};
+use crate::server::tables::walk::{KeptRecords, NamedKeys, PartitionBody, WalkKept, WalkedPartition, PACED_BOUND};
 use crate::shared::aggregates::{AggregateTerm, MAX_AGGREGATE_TERMS};
 use crate::server::ServerError;
 use crate::shared::identity::{BucketId, GroupId, NodeId, ShardAddr, TableId};
@@ -761,6 +761,9 @@ pub struct Scanned {
     /// The page's number on its shard, whose tablets captured ahead of their walks are let go with it
     /// ([O174](../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
     pub page: u64,
+    /// The records it kept that no walk of it counted as let go unused, those it held as it ended among them
+    /// ([O191](../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+    pub kept_dropped: u64,
 }
 
 /// What an ordered page's task counted of itself, which its shard's loop adds to its scan class's figures
@@ -944,6 +947,13 @@ struct PageTask<D: ShoalDatabase> {
     /// of its walk is found again
     /// ([O174](../../../../docs/src/appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything))
     id: u64,
+    /// The records its walks' waves read on past their tablets, kept for the walks of their own, with the
+    /// permits that cover them, never beside its answer's draws; let go as the page passes their tablets,
+    /// before it waits for room, and with the page
+    /// ([O191](../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+    store: RefCell<KeptRecords>,
+    /// The kept records it let go unused since its last walk, which that walk's figures count (O191)
+    kept_dropped: Cell<u64>,
 }
 
 /// What reading one of a page's tablets came to
@@ -1272,10 +1282,26 @@ impl<D: ShoalDatabase> PageTask<D> {
     /// Read the page, and say what an ordered page counted of itself as it did
     /// ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
     #[instrument(name = "PageTask::run", skip_all)]
-    async fn run(mut self) -> (Result<ScanRead, WalkRefusal>, Option<Box<OrderedCounts>>) {
-        // the page, then what it counted, whatever it came to
+    async fn run(mut self) -> (Result<ScanRead, WalkRefusal>, Option<Box<OrderedCounts>>, u64) {
+        // the page, then what it counted, whatever it came to, and what it kept let go with it (O191)
         let outcome = self.read_page().await;
-        (outcome, self.ordered.take())
+        let dropped = self.kept_dropped.get() + self.store.borrow_mut().forget_all();
+        (outcome, self.ordered.take(), dropped)
+    }
+
+    /// Let go of every record the page keeps, before it waits for room: a page never holds what it read
+    /// on while it waits
+    /// ([item 374](../../../../docs/src/appendix/resolved/scan-draws-held-and-waited.md),
+    /// [O191](../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+    ///
+    /// # Arguments
+    ///
+    /// * `store` - What the page keeps
+    /// * `dropped` - The page's count of kept records let go unused
+    fn forget_kept(store: &RefCell<KeptRecords>, dropped: &Cell<u64>) {
+        // its records and the room they held, counted as let go
+        let forgotten = store.borrow_mut().forget_all();
+        dropped.set(dropped.get() + forgotten);
     }
 
     /// Read the page: each of its tablets that holds something, in order, until a bound
@@ -2158,24 +2184,50 @@ impl<D: ShoalDatabase> PageTask<D> {
                 Stop::Refused(refusal)
             }
         };
-        // the tablet's draw: the page's own first, then what room the budget has, waited for a
-        // while off the loop, a page its waiter gave up waiting for none
+        // the records the page kept of the keys this walk has passed are let go, its tablet's before where
+        // it starts among them (O191)
+        let start = match (after, resume.is_some()) {
+            (Some(after), false) => after.saturating_add(1).max(low),
+            (Some(after), true) => after,
+            (None, _) => low,
+        };
+        let passed = self.store.borrow_mut().forget_before(start);
+        self.kept_dropped.set(self.kept_dropped.get() + passed);
+        // the tablet's draw: the page's own first, then what room the budget has at once, then, with
+        // what the page kept let go (O191), what it has after a while off the loop, a page its waiter
+        // gave up waiting for none
         let permit = match self.permit.take() {
             Some(mut permit) if permit.bytes() >= bytes_left => {
                 permit.shrink_to(bytes_left);
                 permit
             }
-            _ => {
-                let watch = self.progress.clone();
-                let given_up = || watch.as_deref().is_some_and(PageWatch::is_abandoned);
-                match self.budget.draw_until(bytes_left, DRAW_WAIT, given_up).await {
-                    Ok(permit) => permit,
-                    Err(shed) => {
-                        return Err(stop(super::walk::scan_refusal(shed, None), ScanEnded::Budget));
+            _ => match self.budget.try_draw(bytes_left) {
+                Some(permit) => permit,
+                None => {
+                    Self::forget_kept(&self.store, &self.kept_dropped);
+                    let watch = self.progress.clone();
+                    let given_up = || watch.as_deref().is_some_and(PageWatch::is_abandoned);
+                    match self.budget.draw_until(bytes_left, DRAW_WAIT, given_up).await {
+                        Ok(permit) => permit,
+                        Err(shed) => {
+                            return Err(stop(super::walk::scan_refusal(shed, None), ScanEnded::Budget));
+                        }
                     }
                 }
-            }
+            },
         };
+        // a walk of a span is handed its tablet's kept records and the keys the page keeps of the rest, so
+        // its waves may read on into those tablets; a walk of named keys reads nothing on (O191)
+        let kept = keys.is_none().then(|| {
+            let mut store = self.store.borrow_mut();
+            let own = store.split_tablet(tablet);
+            WalkKept {
+                own,
+                elsewhere: store.keys(),
+                elsewhere_bytes: store.bytes(),
+                dropped: self.kept_dropped.replace(0),
+            }
+        });
         // the page's tablets, which the walk's read ahead of its map runs on through and past which it
         // reads nothing, shared rather than copied (O181)
         let read = &self.read;
@@ -2200,6 +2252,8 @@ impl<D: ShoalDatabase> PageTask<D> {
             ahead,
             // a page in rows that filters or projects has its rows held to its spec on the loop (O188)
             spec: self.loop_spec(page),
+            // and what the page keeps for it (O191)
+            kept,
         };
         if self.loop_tx.send(ServerMsg::Walk(Box::new(call))).await.is_err() {
             return Err(stop(
@@ -2209,7 +2263,7 @@ impl<D: ShoalDatabase> PageTask<D> {
         }
         // nothing races this receive: the page's waiter gives it up through its watch, which
         // ends the tablet's page where it waits
-        let read = match answer.as_async().recv().await {
+        let mut read = match answer.as_async().recv().await {
             Ok(read) => read,
             Err(_) => {
                 return Err(stop(
@@ -2218,6 +2272,9 @@ impl<D: ShoalDatabase> PageTask<D> {
                 ));
             }
         };
+        // what the walk leaves the page to keep, taken out first, before anything ends the walk: a refused
+        // walk leaves nothing, and one whose tablet moved has it dropped below (O191)
+        let returned = read.as_mut().ok().map(|read| std::mem::take(&mut read.store));
         // a tablet moved into another group while the page read is refused where it stands: its floor,
         // barrier and boundary were its old group's (Resolved #407)
         let moved = match (&read, self.group_of(tablet)) {
@@ -2235,6 +2292,11 @@ impl<D: ShoalDatabase> PageTask<D> {
             });
             self.refused.push(tablet);
             return Ok(WalkedTablet::Refused);
+        }
+        // kept by the page for the walks of their tablets (O191)
+        if let Some(returned) = returned {
+            let twice = self.store.borrow_mut().merge(returned);
+            self.kept_dropped.set(self.kept_dropped.get() + twice);
         }
         match read {
             Ok(read) => {
@@ -2360,8 +2422,14 @@ impl<D: ShoalDatabase> PageTask<D> {
         if let Some(body) = page.rows_body.as_mut() {
             // answered in rows: each row held to the scan's filter and built as its projection,
             // in the scan queue a chunk a step, and the partitions they came from let go (F143)
+            // a chunk's draw that has to wait for room lets go of what the page kept first, so a page never
+            // holds what it read on while it waits (O191)
             let watch = self.progress.clone();
-            let given_up = move || watch.as_deref().is_some_and(PageWatch::is_abandoned);
+            let (store, dropped) = (&self.store, &self.kept_dropped);
+            let given_up = move || {
+                Self::forget_kept(store, dropped);
+                watch.as_deref().is_some_and(PageWatch::is_abandoned)
+            };
             let open = !page.position.is_empty();
             // a listing's entries, or a table's rows, written into the same body (F158)
             let wrote = if self.ask.listing {
@@ -2718,6 +2786,9 @@ where
             ordered: None,
             // its own number, which its walks name it by (O174)
             id: self.walks.page_number(),
+            // nothing kept before its first walk (O191)
+            store: RefCell::new(KeptRecords::default()),
+            kept_dropped: Cell::new(0),
         };
         // the page is one of its class from here until its task posts what it came to
         let loop_tx = self.shard_local_tx.clone();
@@ -2729,7 +2800,7 @@ where
                 // the task's own cpu read across its polls alone, its waits for its walks never
                 // counted as its work (F157), its polls by the wall (item 375), and what an ordered
                 // page counted of itself (item 450)
-                let ((outcome, ordered), holds) = PolledCpu::new(Box::pin(task.run())).await;
+                let ((outcome, ordered, kept_dropped), holds) = PolledCpu::new(Box::pin(task.run())).await;
                 let _ = loop_tx
                     .send(ServerMsg::Scanned(Box::new(Scanned {
                         reply,
@@ -2740,6 +2811,7 @@ where
                         holds,
                         ordered,
                         page,
+                        kept_dropped,
                     })))
                     .await;
             },
@@ -3171,6 +3243,8 @@ where
         if let Some(ordered) = scanned.ordered.as_deref() {
             self.walks.count_index_steps(&ordered.steps);
         }
+        // and what it kept and let go unused, whatever it came to (O191)
+        self.walks.count_kept_dropped(scanned.kept_dropped);
         // and its principal's place with it (F148), and its scan's (item 446)
         self.walks.shares.release(&scanned.principal, scanned.scan);
         // a page its waiter gave up answers nobody, its draws dropping with it here (item 355)

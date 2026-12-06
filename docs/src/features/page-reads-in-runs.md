@@ -72,6 +72,55 @@ hold two pages of the default mebibyte ([below](#design-choices)). Since
 [F134](walked-records-uncopied.md) the buffers are the partitions it hands out, so a page holds its bytes
 once and the default holds about four such pages; it is left where it is.
 
+### Reading on into the page's next tablets (O191)
+
+Since [O191](../appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job)
+a walk's last wave, the one its view ends in, **reads its runs on into its page's later tablets' records
+that lie right after them**, and its page keeps those records for the walks of their tablets
+([F141](scan-pages-over-tablets.md#what-a-page-keeps-for-its-later-walks-o191)). A merge job writes a
+shard's partitions in key order, so in each job a tablet's few records are followed at once by the
+shard's next tablets', and a walk of one tablet reads one short run a job
+([O211](../appendix/optimizations.md#o211-a-walk-of-archived-one-row-partitions-reads-a-run-a-merge-job-a-tablet-at-a-time)).
+
+- **When.** Only a scan page's walk that its page handed a store, a walk of a span its capture covered
+  to its tablet's end, with a pace and draws: never an ordered page's walk of named keys
+  ([O197](../appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone)),
+  a count of rows alone ([O185](../appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)),
+  a driver's page, or one `faults::hold_read_on` holds.
+- **What it may read on.** Once its own view ends, the wave makes a **look-on view** of up to 64 of the
+  page's tablets after its own, a local of `plan_reads`, made and dropped off the loop, its delta copied
+  into a buffer of its own and never the loop's pooled one (`ArchiveMap::scan_look_on`). It reads fields
+  records where the walk's own view does, and the map only through the pages the scans' cache holds,
+  which the walk's own view read ahead into ([O181](../appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss)):
+  its reads (`CachedOnly`) refuse the device, so a page the cache does not hold ends it. It counts each
+  partition within what the walk may still hand out, its own resident partitions after its view's end
+  counted first, and takes each single record its page keeps nowhere yet.
+- **How far.** The runs are cut over the walk's own records exactly as before, and only then is each
+  run's tail extended through those records lying after it in its archive: each within the run gap of
+  the last, the run within its span, and its end short of the wave's next run, so **no wave issues more
+  reads than it did**. A record no run of the walk's reaches is not read. The growth is held to what the
+  device gives the page's scans in a second, and what is read on to the page's cap on what it keeps, a
+  quarter of the scan budget.
+- **Drawn apart, never waited for.** The wave draws its own runs as before (`cover_ahead`), then each
+  run's growth and a copy of each record read on in one draw that never waits (`PageDraws::try_cover`,
+  on `Budget::try_draw`, which a budget in turn refuses while any draw waits). Refused, the runs are cut
+  back to the walk's own before any is read, so reading on never sheds or slows a page. A run's copy is
+  judged on its own records' bytes against its grown buffer (F134).
+- **What the reader does with them.** It verifies every record of a run as before, and copies each
+  record read on into a buffer of its own, which is the only copy made of it: a record its
+  misalignment copied already is not copied or drawn twice. So the run's buffer goes with the walk's own
+  partitions, and each kept record holds exactly its bytes. A record read on that a run refused is
+  dropped, its copy's room given back, and never reaches the merge, whose failure is the walk's own
+  tablet's; a run that fails whole frees its whole draw, as before.
+- **What a later walk takes.** A walk handed its tablet's kept records marks an unplanned partition of
+  one record `ReadState::Kept` where its own view names **exactly** the kept record's place, after the
+  F142 cut check and its count from its entry, and counts it toward its wave's bounds as a planned one;
+  any other place is let go and planned as before. The merge takes it from the walk's store only once its
+  fit check passes, so a walk that ends first leaves it kept.
+- **What a node counts.** `read_on`, `kept` and `kept_dropped` in a class's walk figures
+  (`WalkClassFigures`): records read on, archived partitions taken from what a page kept with no read
+  (`archived` counts them, `reads` never), and kept records let go unused.
+
 ## Design choices
 
 - **Runs cut in disk order, issued in the merge's order.** A tablet's records of one merge block lie
@@ -103,6 +152,15 @@ once and the default holds about four such pages; it is left where it is.
   so a corrupt record never fails the records beside it, and the merge meets its refusal where a read
   of it alone would have met it. The snapshot cut keeps its rule, the first refusal in offset order
   failing the cut, on top of the same verification (`read_run_from`).
+- **Read on only where a run reaches (O191).** A run that reads on through bytes it reads already costs
+  its device nothing more than the few blocks it grows by, where any read of its own would be a read the
+  walk never made. So a wave never adds a run to read on, and a record a later walk would read alone is
+  left to it. A wider run gap was ruled out by reading: a job's whole records lie between two jobs'
+  fields stretches, so no gap joins them.
+- **A kept record taken only at the place its view names (O191).** An archive is a fresh uuid and a
+  record never moves within it while it exists, which `chain_stamp` relies on already, so a record its
+  view names at that very place is what a read of it returns. A record a merge moved since is read where
+  it is, as any.
 - **Pacing in the reader, one pace a wave.** ~~A pace hands out credit 64 KiB at a time
   ([F119](scan-pacing.md)), so the reads of a wave take it one after another and carry what is left
   from one to the next;~~ The reads of a wave take their pace one after another, since
@@ -149,6 +207,13 @@ once and the default holds about four such pages; it is left where it is.
   reader is cancelled with it.
 - ~~**The pace a wave's reader leaves unspent**, under one credit, is dropped with it.~~ Since F128 a
   read takes exactly what it reads.
+- **Reading on rides only on a walk's own runs (O191).** A walk whose tablet its page kept whole issues
+  no run and reads nothing on, so a later walk reads on again: a page saves about k + 1 times its reads,
+  k the tablets one walk reads on into.
+- **It pays only where a page's next tablets lie right after its own.** A standalone node's listing
+  reads a page's tablets in order, but a cluster's client deals them in an order drawn from its scan's id
+  ([F153](cluster-scan-driver.md)), so a page's next tablet lies many of its shard's tablets on in a job,
+  past a run's gap, and little is read on.
 
 ## Invariants to uphold
 
@@ -164,7 +229,14 @@ once and the default holds about four such pages; it is left where it is.
   time answers a page and every answer names a partition still ahead of its merge.
 - **The merge takes partitions in key order**, whatever order their reads are answered in.
 - **A page's reader ends with its page**: dropped with it, cancelled, its answers never read by
-  anything else.
+  anything else, but for the records read on in answers already in as it ends, which go to its page's
+  store (O191).
+- **Reading on never adds a read (O191).** A run grows only through records lying after it within the
+  run gap, its span and short of the next run; a wave never issues a read for a record read on alone.
+- **What is read on is drawn apart and never waited for**, and a refusal cuts the runs back before any is
+  read (O191).
+- **A walk takes a kept record only where its own view names that very place**, and only past its
+  merge's fit check (O191).
 
 ## Performance
 
@@ -188,6 +260,11 @@ and answers a run once. It is measured on the lab at M23's exit, with the pace M
 | `a_scan_reads_only_in_idle_time_or_its_trickle` (`shoal/tests/scan_admission.rs`) | F119's row, through the reader: a scan page's reads take their device's idle time or its trickle |
 | `a_scan_budget_comes_out_of_node_memory` (`shoal-core/src/server/conf.rs`) | The default of eight mebibytes a shard, carved out of `node_memory` |
 | `cut_runs_coalesce_neighbours_and_split_at_the_bounds` (`shoal-core/src/server/tables/storage/fs/compactor.rs`) | A snapshot cut's runs, through the rule it now shares, unchanged |
+| `a_wave_reads_on_only_through_the_tails_of_its_runs` (`shoal-core/src/server/tables/walk/reads.rs`) | O191: a wave reads on through its runs' tails alone, in as many reads as with reading on held, never into a record no run reaches; later walks take what it kept with no read |
+| `a_later_walk_takes_a_kept_record_only_where_its_view_names_it` (same) | O191: a kept record a merge moved since is let go and read where it is |
+| `a_refused_record_read_on_is_never_kept` (same) | O191: a corrupt record read on is never kept and never fails the walk that read it on; its own walk is refused by it, as a read of it alone is |
+| `a_wave_with_no_room_to_read_on_reads_its_own_runs_alone` (same) | O191: a draw for reading on that finds no room at once cuts the runs back, with no wait |
+| `a_walk_that_ends_at_its_bounds_leaves_its_kept_records_kept` (same) | O191: a kept record is taken only once the merge hands it out |
 
 ## Related
 

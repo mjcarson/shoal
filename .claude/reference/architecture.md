@@ -225,7 +225,22 @@ go through `shoal`.**
     done with it**. **A record past its table's record bound is never folded**, so `fold_room_over` draws no room for
     it (`ArchivedWalk::record_bound`). **A split overlaid page holds no row it does not hand out**: a lone first step
     its window does not reach is set aside, and `clamp_parts` lets go of a part's rows past the cut, keeping its bounds,
-    under which the archive's rows lie
+    under which the archive's rows lie. Since
+    [O191](docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job)
+    a scan page's walk's last wave reads its runs on into its page's later tablets' records lying right after them,
+    and the page keeps them (`KeptRecords`, `WalkKept`, `ReadState::Kept`): **reading on never adds a read** (a run
+    grows only through records within the run gap of its last, its span, and short of the wave's next run, from a
+    look-on view of the page's next tablets that reads the map only through the scans' cache, `CachedOnly`, made and
+    dropped off the loop and never kept in `PendingWalk`), **what it reads on is drawn apart and never waited for**
+    (`PageDraws::try_cover`; refused, the runs are cut back before any is read), **a record read on is copied into a
+    buffer of its own and one refused is dropped, never the walk's failure**, and **a walk takes a kept record only
+    where its own view names that very place, only past its merge's fit check**. **Kept records are covered by
+    permits of their own, never an answer's draws**: a walk is handed only its own tablet's, its permits drawn as the
+    walk's and its bytes held (`start_reads`), and hands back what it left and read on split off its draws once
+    (`KeptRecords::cover_from` in `walked_page`); **a page never holds what it kept while it waits for room** (a
+    tablet's draw tries first, and a chunk's `given_up` lets the store go before its draw waits). Only a walk with a
+    store, a pace and draws reads on: never a driver's, an ordered page's walk of named keys, a count of rows alone, a
+    walk whose view ends before its tablet, or one `faults::hold_read_on` holds
   - `server/shard/scan.rs`, `server/tables/walk/rows.rs` - A client's scan page (M24): a task over the walk of one
     tablet, admitted once ([F141](docs/src/features/scan-pages-over-tablets.md)), its tablets read in ascending order
     until its rows, its answer bytes, its work or its deadline, **no executor reading a tablet it does not host**

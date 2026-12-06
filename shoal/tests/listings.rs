@@ -926,30 +926,210 @@ const SCATTERED_EACH: usize = 64;
 const SCATTERED_JOB_ROWS: usize = 3;
 
 /// The paths of a scattered listing's objects, each tablet's in a list of its own: the first paths of a
-/// search whose objects' rows lie in [`SCATTERED_TABLETS`] tablets from [`SCATTERED_FIRST`] on,
-/// [`SCATTERED_EACH`] a tablet
-fn scattered_paths() -> Vec<Vec<String>> {
+/// search whose objects' rows lie in a run of tablets, so many a tablet
+///
+/// # Arguments
+///
+/// * `first` - The run's first tablet
+/// * `count` - How many tablets it holds
+/// * `each` - How many objects each tablet holds
+fn scattered_paths(first: usize, count: usize, each: usize) -> Vec<Vec<String>> {
     use shoal::shared::placement::tablet_of;
     // the route key Posters' rows are placed by
     let route = MediaClient::object_queries(Posters::id()).expect("Posters is declared").router();
-    let mut tablets = vec![Vec::with_capacity(SCATTERED_EACH); SCATTERED_TABLETS];
+    let mut tablets = vec![Vec::with_capacity(each); count];
     let mut filled = 0;
     let mut at = 0u64;
     // each candidate path's row placed by its key's tablet, kept while its tablet has room
-    while filled < SCATTERED_TABLETS {
+    while filled < count {
         let path = format!("scatter/{at:08x}");
         at += 1;
         let tablet = tablet_of(route(path_key(&path)));
-        let Some(place) = tablet.checked_sub(SCATTERED_FIRST).filter(|place| *place < SCATTERED_TABLETS) else {
+        let Some(place) = tablet.checked_sub(first).filter(|place| *place < count) else {
             continue;
         };
         let held = &mut tablets[place];
-        if held.len() < SCATTERED_EACH {
+        if held.len() < each {
             held.push(path);
-            filled += usize::from(held.len() == SCATTERED_EACH);
+            filled += usize::from(held.len() == each);
         }
     }
     tablets
+}
+
+/// A one-shard node of Posters held inline whose merge jobs hold a few rows of each of a run of tablets,
+/// its objects put a round of every tablet at a time so each job holds as many of each
+///
+/// Returns the node, its client, its configuration and every object's path.
+///
+/// # Arguments
+///
+/// * `temp_dir` - The node's storage
+/// * `tablets` - How many tablets the objects lie in, from tablet 1024 on
+/// * `each` - How many objects each tablet holds
+/// * `size` - Each object's bytes
+async fn scattered(
+    temp_dir: &TempDir,
+    tablets: usize,
+    each: usize,
+    size: usize,
+) -> Result<(ShoalPool<Media>, Shoal<MediaClient>, Conf, Vec<String>), TestError> {
+    use shoal::shared::pools::{PoolSpec, Redundancy};
+    // one shard, its objects inline, and an intent log of three rows of every tablet a job
+    let mut conf = utils::build_config(temp_dir);
+    conf.resources.cores = Some(1);
+    let held = PoolSpec::new("ssd", Redundancy::Replicas(1)).inline(64 << 10);
+    conf.storage = conf.storage.clone().pool("local", held).bind("Posters", "local");
+    conf.storage.default.filesystem.latency_sensitive.intent_log_size =
+        (size as u64 + 512) * (SCATTERED_JOB_ROWS * tablets) as u64;
+    let (pool, client, _) = start(conf.clone()).await?;
+    let paths = scattered_paths(SCATTERED_FIRST, tablets, each);
+    for round in 0..each {
+        for (tablet, held) in paths.iter().enumerate() {
+            client
+                .bucket::<Posters>()
+                .put(&held[round], &bytes(size, (tablet * each + round) as u64))
+                .await?;
+        }
+    }
+    Ok((pool, client, conf, paths.into_iter().flatten().collect()))
+}
+
+/// Wait up to five seconds for a node's scan budget to hold nothing, failing the row past it
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `when` - What had just ended, for the failure
+async fn budget_empties(pool: &ShoalPool<Media>, when: &str) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let used = figures(pool).budget_used;
+        if used == 0 {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the scan budget held {used} bytes after {when}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// A listing of a bucket whose fields records lie scattered over many merge jobs lists every entry once
+/// with reading on held and on, and with it on its walks read fewer archive reads, taking the records an
+/// earlier walk of their page read on with no read
+/// ([O191](../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scattered_listing_reads_on_and_lists_every_entry_once() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (pool, client, conf, paths) = scattered(&temp_dir, 16, 12, 1 << 10).await?;
+    let (pool, client) = restart_archived(pool, client, &conf).await?;
+    let want: BTreeSet<String> = paths.iter().cloned().collect();
+    // the map read into the scans' cache once, by a listing of either way
+    assert_eq!(paths_once(&list_all(&client).await?), want);
+    // held: every walk reads its own tablet's records alone
+    faults::hold_read_on(true);
+    let before = figures(&pool).scan;
+    let held = list_all(&client).await;
+    faults::hold_read_on(false);
+    assert_eq!(paths_once(&held?), want, "every entry once, held");
+    let mid = figures(&pool).scan;
+    assert_eq!((mid.read_on - before.read_on, mid.kept - before.kept), (0, 0), "a held listing read on");
+    // on: every entry once again, in fewer reads, its later walks taking what an earlier one read on
+    assert_eq!(paths_once(&list_all(&client).await?), want, "every entry once, read on");
+    let after = figures(&pool).scan;
+    let (reads_held, reads_on) = (mid.reads - before.reads, after.reads - mid.reads);
+    assert_eq!(after.archived - mid.archived, mid.archived - before.archived, "every entry from its archive each way");
+    assert!(after.read_on > mid.read_on && after.kept > mid.kept, "nothing was read on or kept: {after:?}");
+    assert!(reads_on < reads_held, "reading on read {reads_on} archive reads against {reads_held} held");
+    drop(client);
+    stop(pool).await
+}
+
+/// A page's kept records go with it: the scan budget holds nothing once a listing ends whole, once it
+/// ends in pages too small for their walks to take what they read on, and once it is given up after its
+/// first page (O191)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pages_kept_records_go_with_it() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (pool, client, conf, paths) = scattered(&temp_dir, 16, 12, 1 << 10).await?;
+    let (pool, client) = restart_archived(pool, client, &conf).await?;
+    // whole
+    assert_eq!(list_all(&client).await?.len(), paths.len());
+    budget_empties(&pool, "a whole listing").await;
+    // in pages of five entries, each ending inside a tablet its walk read on past
+    let before = figures(&pool).scan;
+    let mut small = client.bucket::<Posters>().list().page(5, 0, 0).start().await?;
+    let mut listed = Vec::new();
+    while let Some(object) = small.next().await {
+        listed.push(object?);
+    }
+    drop(small);
+    assert_eq!(paths_once(&listed).len(), paths.len());
+    budget_empties(&pool, "a listing of small pages").await;
+    let after = figures(&pool).scan;
+    assert!(after.read_on > before.read_on, "small pages read nothing on");
+    // given up after its first page
+    let mut given_up = client.bucket::<Posters>().list().page(5, 0, 0).start().await?;
+    if let Some(page) = given_up.next_page().await {
+        page?;
+    }
+    drop(given_up);
+    budget_empties(&pool, "a listing given up").await;
+    drop(client);
+    stop(pool).await
+}
+
+/// A fields record that fails its checksum where an earlier walk of its page reads on through it is never
+/// kept, and its own tablet's walk reads it alone and falls back to its whole record as before: the
+/// listing hands every entry out once (O191, F155's `a_lost_or_corrupt_fields_record_falls_back_to_its_base`)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_corrupt_fields_record_read_on_falls_back_to_its_base() -> Result<(), TestError> {
+    use shoal::shared::placement::tablet_of;
+    use shoal::storage::fs::conf::{FileSystemLatencyWriterConf, FileSystemTableConf, FileSystemThroughputWriterConf};
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (pool, client, conf, paths) = scattered(&temp_dir, 16, 12, 1 << 10).await?;
+    // every row archived, and the node stopped while a fields record of the run's second tablet is flipped
+    drop(client);
+    stop(pool).await?;
+    let (pool, client, _) = start(conf.clone()).await?;
+    drop(client);
+    stop(pool).await?;
+    let chains = chains_on_disk(temp_dir.path());
+    let fields = chains
+        .values()
+        .filter_map(|chain| chain.fields)
+        .find(|fields| tablet_of(fields.key) == SCATTERED_FIRST + 1)
+        .expect("a fields record of the second tablet");
+    let table = MediaClient::object_queries(Posters::id()).expect("Posters is declared").object_table();
+    let archives = FileSystemTableConf::default()
+        .latency_sensitive(FileSystemLatencyWriterConf::default().path(temp_dir.path()))
+        .throughput_sensitive(FileSystemThroughputWriterConf::default().path(temp_dir.path()))
+        .get_archive_path(table);
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(archives.join(fields.archive.to_string()))?;
+    let at = fields.offset + fields.size as u64 / 2;
+    let mut byte = [0u8; 1];
+    file.seek(SeekFrom::Start(at))?;
+    file.read_exact(&mut byte)?;
+    byte[0] ^= 0x40;
+    file.seek(SeekFrom::Start(at))?;
+    file.write_all(&byte)?;
+    file.sync_all()?;
+    drop(file);
+    // listed with reading on: every entry once, the corrupt record's from its whole record
+    let (pool, client, _) = start(conf).await?;
+    let before = figures(&pool).scan;
+    let listed = list_all(&client).await?;
+    let want: BTreeSet<String> = paths.iter().cloned().collect();
+    assert_eq!(paths_once(&listed), want);
+    assert!(figures(&pool).scan.read_on > before.read_on, "nothing was read on past the corrupt record's tablet");
+    drop(client);
+    stop(pool).await
 }
 
 /// Every partition of Posters' object table and its chain, read from a one-shard node's map on disk
@@ -1047,6 +1227,10 @@ struct ScatteredRun {
     walks: u64,
     /// Its pages
     pages: u64,
+    /// The records its waves read on past their tablets (O191)
+    read_on: u64,
+    /// The archived partitions its walks took from what their page kept, with no read (O191)
+    kept: u64,
 }
 
 /// List a scattered bucket once, timed, with what its walks read
@@ -1070,6 +1254,8 @@ async fn measure_scattered(pool: &ShoalPool<Media>, client: &Shoal<MediaClient>)
         reads: after.scan.reads.saturating_sub(before.scan.reads),
         walks: after.scan.pages.saturating_sub(before.scan.pages),
         pages: after.client.listings.saturating_sub(before.client.listings),
+        read_on: after.scan.read_on.saturating_sub(before.scan.read_on),
+        kept: after.scan.kept.saturating_sub(before.scan.kept),
     })
 }
 
@@ -1078,10 +1264,11 @@ async fn measure_scattered(pool: &ShoalPool<Media>, client: &Shoal<MediaClient>)
 /// time into an intent log sized so each merge job holds about three rows of every tablet, which puts a
 /// tablet's fields records in about 21 jobs' stretches, each followed at once by its next tablets'
 /// ([O191](../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job)).
-/// One shard, its rows archived and none resident, at 16 KiB and at 1 KiB inline. It prints the layout
-/// its map holds, then each listing's entries a second, archived entries a device read, device bytes, map
-/// bytes and record bytes an entry, its walks and its pages. A measurement, not a check: run it on a
-/// quiet host in release, its storage on a filesystem that reads directly
+/// One shard, its rows archived and none resident, at 16 KiB and at 1 KiB inline, each listed with reading
+/// on held and on, alternating, `SHOAL_LISTING_RUNS` of each (four). It prints the layout its map holds,
+/// then each way's entries a second, archived entries a device read, device bytes, map bytes and record
+/// bytes an entry, its walks and its pages, and the records it read on and took kept. A measurement, not
+/// a check: run it on a quiet host in release, its storage on a filesystem that reads directly
 ///
 /// `SHOAL_LISTING_DIR=/optane/o191 SHOAL_LISTING_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal --test listings -- --ignored --nocapture --exact what_a_scattered_listing_reads`
 #[tokio::test(flavor = "multi_thread")]
@@ -1095,7 +1282,7 @@ async fn what_a_scattered_listing_reads() -> Result<(), TestError> {
         .ok()
         .map(|cores| cores.split(',').filter_map(|core| core.trim().parse().ok()).collect())
         .unwrap_or_default();
-    let tablets = scattered_paths();
+    let tablets = scattered_paths(SCATTERED_FIRST, SCATTERED_TABLETS, SCATTERED_EACH);
     let objects = (SCATTERED_TABLETS * SCATTERED_EACH) as u64;
     for size in [16usize << 10, 1 << 10] {
         // under the directory named, or cargo's own
@@ -1138,29 +1325,62 @@ async fn what_a_scattered_listing_reads() -> Result<(), TestError> {
         // the first listing reads the map from its device, which every later one takes from the scans' cache
         let first = measure_scattered(&pool, &client).await?;
         assert_eq!(first.entries, objects, "every object listed");
-        let mut measured = Vec::with_capacity(runs);
-        for _ in 0..runs {
-            let run = measure_scattered(&pool, &client).await?;
-            assert_eq!(run.entries, objects, "every object listed");
-            measured.push(run);
+        // then reading on held and on alternating, the first of each pair alternating too (O191)
+        let mut sides: BTreeMap<&'static str, Vec<ScatteredRun>> = BTreeMap::new();
+        for round in 0..runs {
+            let order = if round % 2 == 0 { [true, false] } else { [false, true] };
+            for held in order {
+                faults::hold_read_on(held);
+                let run = measure_scattered(&pool, &client).await;
+                faults::hold_read_on(false);
+                let run = run?;
+                assert_eq!(run.entries, objects, "every object listed");
+                sides.entry(if held { "held" } else { "read on" }).or_default().push(run);
+            }
         }
         let after = figures(&pool);
         assert_eq!(after.scan.resident, 0, "a row was resident after the restarts");
-        println!("| Inline | Runs | Entries a second | Archived entries a read | Device bytes an entry | Map bytes an entry | Record bytes an archived entry | Walks | Pages |");
-        println!("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
-        let each = |of: &dyn Fn(&ScatteredRun) -> f64| spread(measured.iter().map(of).collect());
-        println!(
-            "| {} KiB | {} | {} | {} | {} | {} | {} | {} | {} |",
-            size >> 10,
-            measured.len(),
-            each(&|run| run.entries as f64 / run.took.as_secs_f64()),
-            spread_tenths(measured.iter().map(|run| run.archived as f64 / run.reads.max(1) as f64).collect()),
-            each(&|run| run.device as f64 / run.entries as f64),
-            each(&|run| run.map_bytes as f64 / run.entries as f64),
-            each(&|run| run.device.saturating_sub(run.map_bytes) as f64 / run.archived.max(1) as f64),
-            each(&|run| run.walks as f64),
-            each(&|run| run.pages as f64),
-        );
+        println!("| Inline | Read on | Runs | Entries a second | Archived entries a read | Device bytes an entry | Map bytes an entry | Record bytes an archived entry | Walks | Pages | Read on a listing | Kept a listing |");
+        println!("| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+        for (side, measured) in &sides {
+            let each = |of: &dyn Fn(&ScatteredRun) -> f64| spread(measured.iter().map(of).collect());
+            println!(
+                "| {} KiB | {side} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                size >> 10,
+                measured.len(),
+                each(&|run| run.entries as f64 / run.took.as_secs_f64()),
+                spread_tenths(measured.iter().map(|run| run.archived as f64 / run.reads.max(1) as f64).collect()),
+                each(&|run| run.device as f64 / run.entries as f64),
+                each(&|run| run.map_bytes as f64 / run.entries as f64),
+                each(&|run| run.device.saturating_sub(run.map_bytes) as f64 / run.archived.max(1) as f64),
+                each(&|run| run.walks as f64),
+                each(&|run| run.pages as f64),
+                each(&|run| run.read_on as f64),
+                each(&|run| run.kept as f64),
+            );
+        }
+        // every run a JSON line, for the record (O191)
+        for (side, measured) in &sides {
+            for run in measured {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "inline": size,
+                        "side": side,
+                        "entries": run.entries,
+                        "took_us": run.took.as_micros() as u64,
+                        "device": run.device,
+                        "map_bytes": run.map_bytes,
+                        "archived": run.archived,
+                        "reads": run.reads,
+                        "walks": run.walks,
+                        "pages": run.pages,
+                        "read_on": run.read_on,
+                        "kept": run.kept,
+                    })
+                );
+            }
+        }
         drop(client);
         stop(pool).await?;
     }

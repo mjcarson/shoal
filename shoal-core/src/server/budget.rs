@@ -116,6 +116,27 @@ impl Permit {
             self.bytes = bytes;
         }
     }
+
+    /// Move some of this permit's bytes into a permit of their own on the same budget, the budget's
+    /// `used` left as it is: what a scan page does with the bytes of the records it keeps for its later
+    /// walks, which go with the page rather than with the answer they were drawn beside
+    /// ([O191](../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+    ///
+    /// Returns the new permit, holding the bytes asked for or every byte this one held if fewer.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The bytes to move
+    #[must_use]
+    pub fn split_off(&mut self, bytes: u64) -> Permit {
+        // no more than this one holds, which keeps the rest; nothing drawn or given back
+        let moved = bytes.min(self.bytes);
+        self.bytes -= moved;
+        Permit {
+            budget: self.budget.clone(),
+            bytes: moved,
+        }
+    }
 }
 
 impl Drop for Permit {
@@ -403,6 +424,29 @@ mod tests {
         drop(other);
         assert_eq!(budget.used(), 0);
         assert_eq!(budget.peak(), 10 << 20);
+    }
+
+    /// A permit's bytes split off into a permit of their own leave the budget's use as it was, each part
+    /// giving back only its own bytes when dropped, and a split past what a permit holds takes all of it
+    /// ([O191](../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+    #[test]
+    fn a_permit_split_keeps_the_budgets_use() {
+        let budget = Budget::new("a test's budget", 10 << 20);
+        let mut permit = budget.try_draw(6 << 20).expect("fits");
+        // two of the six split off: nothing drawn, nothing given back
+        let part = permit.split_off(2 << 20);
+        assert_eq!((permit.bytes(), part.bytes()), (4 << 20, 2 << 20));
+        assert_eq!(budget.used(), 6 << 20);
+        // each gives back its own
+        drop(part);
+        assert_eq!(budget.used(), 4 << 20);
+        // a split past what it holds takes all of it, and leaves nothing to give back twice
+        let rest = permit.split_off(9 << 20);
+        assert_eq!((permit.bytes(), rest.bytes()), (0, 4 << 20));
+        drop(permit);
+        assert_eq!(budget.used(), 4 << 20);
+        drop(rest);
+        assert_eq!(budget.used(), 0);
     }
 
     /// A draw fits or it does not, a permit gives its bytes back on drop, and the peak is kept

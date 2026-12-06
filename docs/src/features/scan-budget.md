@@ -103,10 +103,17 @@ its warning reads word for word as before.
    heap's, so ~~each partition the wave read is drawn again as its merge folds it~~ **a wave draws the
    buffers its reads fill, in whole blocks**, the copies its reader makes of a run its records fill little
    of or a record off a boundary, and **copy room only for the pieces a fold over fragments makes**.
+   Since [O191](../appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job)
+   a wave that reads on into its page's next tablets' records draws what its runs grow by and a copy of
+   each record it reads on **apart, after its own runs, in a draw that never waits** (`PageDraws::try_cover`);
+   refused, it reads its own runs alone. Its page keeps those records between walks, at most a quarter of
+   the budget, **covered by permits of its own and never its answer's**, and lets them go before any of
+   its draws waits for room ([F141](scan-pages-over-tablets.md#what-a-page-keeps-for-its-later-walks-o191)).
 
 The permits ride the page's call across a routed hop, wait with it in the loop's second inbox, are
 held while it reads, and move into the `WalkPage`, so they drop with the page's bytes once its
-answer is built.
+answer is built; but for those that cover what a scan page keeps for its later walks, which go back to
+the page (O191).
 
 ### Refusals
 

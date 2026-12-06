@@ -56,8 +56,8 @@ use crate::server::errors::ShoalError;
 use crate::server::messages::{Reply, ReplyKind, ServerMsg};
 use crate::server::shard::ShardContact;
 use crate::server::tables::walk::{
-    NamedKeys, PageDraws, PartitionBody, ReadOn, WalkBounds, WalkRows, WalkedPartition, CAPTURE_KEYS_MAX, NAMED_KEYS_MAX,
-    PACED_BOUND,
+    KeptRecords, NamedKeys, PageDraws, PartitionBody, ReadOn, WalkBounds, WalkKept, WalkRows, WalkedPartition,
+    CAPTURE_KEYS_MAX, NAMED_KEYS_MAX, PACED_BOUND,
 };
 use crate::server::ServerError;
 use crate::shared::identity::{GroupId, NodeId, TableId};
@@ -374,6 +374,17 @@ pub struct WalkPage {
     /// Whether the page ended because the next partition did not fit what it had left, or was
     /// cut at it (F142)
     pub full: bool,
+    /// The records a scan page's walk leaves its page to keep: those its page handed it and it did not
+    /// take, and those its waves read on, with the permits that cover them, split off `drawn`, so its
+    /// answer's draws hold what its partitions do
+    /// ([O191](../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+    pub store: KeptRecords,
+    /// The records its waves read on past its tablet (O191)
+    pub read_on: u64,
+    /// The archived partitions it took from its page's kept records, with no read (O191)
+    pub kept: u64,
+    /// The kept records let go unused, its page's since its last walk among them (O191)
+    pub kept_dropped: u64,
 }
 
 /// One `ObjectMeta` row of a page as a listing and the reclaimer read it: every entry's fields
@@ -792,6 +803,13 @@ pub struct WalkCall {
     /// The scan's spec, for a scan's page in rows that filters or projects, which its encode steps hold each
     /// loaded row of an unsorted table to on the loop ([O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)'s side C); none for every other page
     pub spec: Option<crate::server::tables::walk::spec::ReadSpec>,
+    /// What the scan page this is one tablet of keeps for this walk: its tablet's records read on by an
+    /// earlier walk, with the permits that cover them, and the keys it keeps of its other tablets; none
+    /// for every other page, whose waves read nothing on
+    /// ([O191](../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job)).
+    /// Moved with the walk to where its reads start, never into a tablet captured ahead of its walk, and
+    /// dropped by every other way out of it
+    pub kept: Option<WalkKept>,
 }
 
 impl std::fmt::Debug for WalkCall {
@@ -861,6 +879,8 @@ pub struct QueuedCapture {
     ahead: Option<Box<[(u16, u64)]>>,
     /// The scan's spec its encode steps hold its rows to on the loop, if any (O188)
     spec: Option<crate::server::tables::walk::spec::ReadSpec>,
+    /// What its scan page keeps for it, if it is one tablet of one (O191)
+    kept: Option<WalkKept>,
 }
 
 /// A tablet of a scan's page a capture step took ahead of its walk, kept on its shard until the walk that
@@ -896,6 +916,9 @@ struct ScanOf {
     /// The scan's spec, for a page in rows that filters or projects, which its encode steps hold its rows to
     /// on the loop ([O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond))
     spec: Option<crate::server::tables::walk::spec::ReadSpec>,
+    /// What the page keeps for the walk, which moves with it to where its reads start
+    /// ([O191](../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+    kept: Option<WalkKept>,
 }
 
 /// What a capture step took ahead of its tablets' walks: the captures, and their keys, rows, bytes and
@@ -1298,6 +1321,18 @@ impl Walks {
         figures.polls.tasks.held(holds);
     }
 
+    /// Count the records a scan page kept and let go unused that none of its walks counted, those it held as
+    /// it ended among them
+    /// ([O191](../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+    ///
+    /// # Arguments
+    ///
+    /// * `dropped` - How many
+    pub(super) fn count_kept_dropped(&mut self, dropped: u64) {
+        // only a scan's pages keep what they read on
+        self.figures.scan.kept_dropped = self.figures.scan.kept_dropped.saturating_add(dropped);
+    }
+
     /// Count an ordered page's index steps among this shard's scan steps, each hold of its core a step of
     /// the index's kind ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
     ///
@@ -1454,6 +1489,10 @@ impl Walks {
         figures.map_reads += page.map_reads;
         figures.map_bytes += page.map_bytes;
         figures.map_cached += page.map_cached;
+        // and what it read on, took from its page's kept records and let go unused (O191)
+        figures.read_on += page.read_on;
+        figures.kept += page.kept;
+        figures.kept_dropped += page.kept_dropped;
     }
 
     /// This shard's figures, with the node's scan budget and pace as this shard reads them
@@ -1765,6 +1804,8 @@ pub async fn walk_page<D: ShoalDatabase>(
         page: None,
         ahead: None,
         spec: None,
+        // nor anything its page kept (O191)
+        kept: None,
     };
     if loop_tx.send(ServerMsg::Walk(Box::new(call))).await.is_err() {
         return Err(WalkRefusal::new(ErrorCode::Unavailable, LOOP_GONE));
@@ -1983,9 +2024,10 @@ where
             page,
             ahead,
             spec,
+            kept,
         } = call;
         let class = ask.class;
-        let scan = ScanOf { page, ahead, spec };
+        let scan = ScanOf { page, ahead, spec, kept };
         if let Err(refusal) = self.start_walk(ask, routed, &reply, permit, progress, paged, resume, keys, then, scan) {
             self.walks.count_refusal(class, &refusal);
             let _ = reply.try_send(Err(refusal));
@@ -2023,7 +2065,7 @@ where
         resume: Option<Vec<u8>>,
         keys: Option<Arc<NamedKeys>>,
         then: Option<Arc<[u16]>>,
-        scan: ScanOf,
+        mut scan: ScanOf,
     ) -> Result<(), WalkRefusal> {
         // a node that answers no scan says so, never as a refusal a scan asks again (F116)
         self.answers_scans(&ask)?;
@@ -2067,6 +2109,8 @@ where
                 ahead: None,
                 // its spec goes with it, for the encode steps of the executor that reads it (O188)
                 spec: scan.spec,
+                // and what its page kept is dropped here: it reads nothing on where it is routed (O191)
+                kept: None,
             };
             let mut comms = self.comms.clone();
             let reply = reply.clone();
@@ -2123,6 +2167,11 @@ where
                 from_archives: 0,
                 position: Vec::new(),
                 full: false,
+                // an empty range keeps nothing, and what its page kept for it is dropped (O191)
+                store: KeptRecords::default(),
+                read_on: 0,
+                kept: 0,
+                kept_dropped: 0,
             }));
             return Ok(());
         };
@@ -2156,9 +2205,13 @@ where
             let permit = match held {
                 Some(held) => {
                     let now = (group, boundary, led);
-                    match self.read_ahead(held, ask, now, reply, permit, progress.clone(), paged) {
+                    // what its page kept goes with it either way (O191)
+                    match self.read_ahead(held, ask, now, reply, permit, progress.clone(), paged, scan.kept.take()) {
                         Ok(started) => return started,
-                        Err(permit) => permit,
+                        Err((permit, kept)) => {
+                            scan.kept = kept;
+                            permit
+                        }
                     }
                 }
                 None => permit,
@@ -2181,6 +2234,7 @@ where
                 page: scan.page,
                 ahead: scan.ahead,
                 spec: scan.spec,
+                kept: scan.kept,
             })));
             return Ok(());
         }
@@ -2217,6 +2271,8 @@ where
     /// * `permit` - Its bytes, drawn from the scan budget (F118)
     /// * `progress` - Where it counts what it has done, if anything waits on it (F128)
     /// * `paged` - Whether it is one tablet of a scan's page over several (F141)
+    /// * `kept` - What its page keeps for it, which goes with its reads or back to its own capture
+    ///   ([O191](../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
     #[allow(clippy::too_many_arguments)]
     fn read_ahead(
         &mut self,
@@ -2227,12 +2283,13 @@ where
         permit: Permit,
         progress: Option<Arc<PageWatch>>,
         paged: bool,
-    ) -> Result<Result<(), WalkRefusal>, Permit> {
+        kept: Option<WalkKept>,
+    ) -> Result<Result<(), WalkRefusal>, (Permit, Option<WalkKept>)> {
         // asked as captured, on the same copy, and read to what this walk asks of it
         let lowered = |held: &mut Ahead| held.pending.lower_to(ask.limit as usize, page_bytes(&ask));
         if !ahead_holds(&held.ask, &ask, &held.copy, &now) || !lowered(&mut held) {
             self.walks.class_figures(ask.class).ahead_dropped += 1;
-            return Err(permit);
+            return Err((permit, kept));
         }
         self.walks.class_figures(ask.class).ahead_read += 1;
         // read as a capture of its own would be, its copy its capture's and no wait for a capture
@@ -2248,6 +2305,7 @@ where
             vec![permit],
             progress,
             paged,
+            kept,
         ))
     }
 
@@ -2294,6 +2352,7 @@ where
             page,
             ahead,
             spec,
+            kept,
         } = queued;
         let class = ask.class;
         // a page its waiter gave up while it waited for its capture is let go uncaptured, its bytes
@@ -2302,7 +2361,7 @@ where
             self.walks.class_figures(class).abandoned += 1;
             return;
         }
-        let scan = ScanOf { page, ahead, spec };
+        let scan = ScanOf { page, ahead, spec, kept };
         if let Err(refusal) =
             self.capture_now(ask, &reply, admitted.elapsed(), permit, progress, paged, resume, keys, then, scan)
         {
@@ -2530,7 +2589,7 @@ where
         self.walks.class_figures(ask.class).ahead += run.taken;
         // and its own reads started
         let captured_bytes = pending.held_bytes();
-        self.start_reads(ask, pending, copy, reply, queued, held, captured_bytes, drawn, progress, paged)
+        self.start_reads(ask, pending, copy, reply, queued, held, captured_bytes, drawn, progress, paged, scan.kept)
     }
 
     /// Take the tablets of a scan's page after the one a capture step captured ahead of their walks, in
@@ -2648,6 +2707,8 @@ where
     /// * `drawn` - What a scan's page drew from the scan budget, none for a driver's (F118)
     /// * `progress` - Where a scan's page counts what it has done, if anything waits on it (F128)
     /// * `paged` - Whether it is one tablet of a scan's page over several (F141)
+    /// * `kept` - What its scan page keeps for it, if it is one tablet of one
+    ///   ([O191](../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
     #[allow(clippy::too_many_arguments)]
     fn start_reads(
         &mut self,
@@ -2661,6 +2722,7 @@ where
         mut drawn: Vec<Permit>,
         progress: Option<Arc<PageWatch>>,
         paged: bool,
+        kept: Option<WalkKept>,
     ) -> Result<(), WalkRefusal> {
         let (group, boundary, led) = copy;
         // a planned page asks this loop for each resident partition, as a step of its second inbox
@@ -2691,8 +2753,22 @@ where
                     drawn.push(budget.try_draw(more).ok_or_else(|| scan_refusal(budget.note_shed(more), None))?);
                     total += more;
                 }
+                // what its page kept for it is held, never free room: its permits drawn as the page's own
+                // and its bytes held, so a record it takes is held as a read one is (O191)
+                let (carried, mut kept) = match kept {
+                    Some(mut kept) => (kept.own.take_permits(), Some(kept)),
+                    None => (Vec::new(), None),
+                };
+                let carried_bytes: u64 = carried.iter().map(Permit::bytes).sum();
+                drawn.extend(carried);
+                if let Some(kept) = kept.take() {
+                    pending.hand_kept(kept);
+                }
                 // its draws waiting their turn for room stop once its waiter gives it up (F135)
-                Some(PageDraws::new(budget, total, captured).watched(progress.clone()))
+                Some(
+                    PageDraws::new(budget, total + carried_bytes, captured + carried_bytes)
+                        .watched(progress.clone()),
+                )
             }
         };
         // the page is known by a number until its reads land
@@ -3142,7 +3218,12 @@ where
     /// * `flight` - The page, as it began
     /// * `rows` - What its reads came to
     /// * `read` - How long they took
-    fn walked_page(flight: InFlight, rows: WalkRows, read: Duration) -> WalkPage {
+    fn walked_page(flight: InFlight, mut rows: WalkRows, read: Duration) -> WalkPage {
+        // the bytes of what it leaves its page to keep split off its draws once, so its answer's draws
+        // hold what its partitions do and what it holds besides (O191)
+        let mut drawn: Vec<Permit> = flight.drawn.into_iter().chain(std::mem::take(&mut rows.drawn)).collect();
+        let mut store = std::mem::take(&mut rows.store);
+        let held_bytes = store.cover_from(&mut drawn, rows.held);
         WalkPage {
             table: flight.ask.table,
             tablet: flight.ask.tablet,
@@ -3167,14 +3248,18 @@ where
             held: flight.held,
             read,
             queued: flight.queued,
-            drawn: flight.drawn.into_iter().chain(rows.drawn).collect(),
+            drawn,
             paced: rows.paced,
             passed: rows.passed,
-            held_bytes: rows.held,
+            held_bytes,
             from_memory: rows.from_memory,
             from_archives: rows.from_archives,
             position: rows.position.unwrap_or_default(),
             full: rows.full,
+            store,
+            read_on: rows.read_on,
+            kept: rows.kept,
+            kept_dropped: rows.kept_dropped,
         }
     }
 
@@ -3259,6 +3344,8 @@ where
                 page: None,
                 ahead: None,
                 spec: None,
+                // nor anything its page kept (O191)
+                kept: None,
             }),
             // a scan's page on a node answering none is refused by name before it draws (F116);
             // otherwise it draws its bytes first off the loop, waiting its turn for room until its
@@ -3289,6 +3376,8 @@ where
                                     page: None,
                                     ahead: None,
                                     spec: None,
+                                    // nor anything its page kept (O191)
+                                    kept: None,
                                 };
                                 if loop_tx.send(ServerMsg::Walk(Box::new(call))).await.is_err() {
                                     let _ = reply.try_send(Err(WalkRefusal::new(

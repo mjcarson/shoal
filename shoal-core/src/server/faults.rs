@@ -581,6 +581,30 @@ pub fn resident_whole() -> bool {
     RESIDENT_WHOLE.load(Ordering::Acquire)
 }
 
+/// Whether a scan page's waves read nothing on past their own tablet and its walks take no record
+/// their page kept, as a test or a measurement asked
+/// ([O191](../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+static READ_ON_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Hold every scan page's reading on, or let it go again
+///
+/// Held, a wave reads its own tablet's records alone and no walk takes a record its page kept, which
+/// is how every page read before O191, so one binary alternates both ways. Process wide: a test that
+/// sets it takes a turn.
+///
+/// # Arguments
+///
+/// * `held` - Whether reading on is held
+pub fn hold_read_on(held: bool) {
+    READ_ON_HELD.store(held, Ordering::Release);
+}
+
+/// Whether a test or a measurement holds every scan page's reading on
+#[must_use]
+pub fn read_on_held() -> bool {
+    READ_ON_HELD.load(Ordering::Acquire)
+}
+
 /// How many draws of a scan's chunks of rows go on before one is shed, plus one; zero for none
 static ROW_CHUNK_SHED_IN: AtomicU64 = AtomicU64::new(0);
 

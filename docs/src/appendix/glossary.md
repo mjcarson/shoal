@@ -470,6 +470,13 @@ fold over pieces and the page's encoder, reads it where it lies. A resident reco
 load's validation the same way (`SharedRecord`). A `Look` is a table's view of a record through what was kept
 ([O173](optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it)).
 
+**Kept records** (scan page) — The verified records a scan page's walks read on past their own tablets, each in a
+buffer of its own with the permits that cover exactly its bytes, kept by the page between its walks
+(`KeptRecords`). A walk is handed only its own tablet's, and takes one only where its own view names that very place,
+with no read; the page lets them go as it passes their tablets, before it waits for room and with itself. Not
+an answer's draws. See *Read on*
+([O191](optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job)).
+
 **Opener** — A `Queries` or `Response` frame with `STREAMED` set: it carries what it always carried
 ahead of its payload, then the stream's declared length, and its payload follows in data frames
 under its id. Sent only between peers that granted `CLIENT_CAP_STREAMS` at the hello. See
@@ -584,6 +591,12 @@ a term, and it does not expire. See [F41](../features/read-consistency.md).
 attempt at the bundle it was sent under; a slot is covered by a share with rows or without, so
 an empty partition and a missing share are told apart by the slot and never by the rows, and a
 share for a covered slot is a duplicate. See [F41](../features/read-consistency.md).
+
+**Read on** (scan page) — What a walk's last wave does with a run it makes already: reads it on through its page's
+later tablets' records lying right after it, within the run gap and span and short of its next run, so no read is
+added, and hands those records to its page to keep for their walks (*Kept records*). Drawn apart and never waited
+for; held by `faults::hold_read_on` ([F125](../features/page-reads-in-runs.md#reading-on-into-the-pages-next-tablets-o191),
+[O191](optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job)).
 
 **Run** (archive map) — An immutable file of an archive map's index pages in key order,
 `maps/Shard-N.run-<id>`, written by a flush of the delta or a merge of two runs and never changed.

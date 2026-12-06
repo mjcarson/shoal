@@ -1726,6 +1726,19 @@ impl ArchiveMap {
         self.index.scan_points(points)
     }
 
+    /// A walk's look-on view of the tablets its page reads after its own, read only through the pages
+    /// the scans' cache holds
+    /// ([O191](../../../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+    ///
+    /// # Arguments
+    ///
+    /// * `ranges` - The tablets' ranges, each inclusive
+    #[must_use]
+    pub fn scan_look_on(&self, ranges: Vec<(u64, u64)>) -> Scan {
+        // made off the loop, its delta copied into a buffer of its own
+        self.index.scan_look_on(ranges)
+    }
+
     /// Every live partition in key order, as the map stands now
     #[must_use]
     pub fn scan_all(&self) -> Scan {

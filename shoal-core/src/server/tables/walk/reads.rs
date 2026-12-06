@@ -40,11 +40,20 @@
 //! half its buffer and a record's that lies off a sixteen byte boundary
 //! ([F134](../../../../../docs/src/features/walked-records-uncopied.md)). Every other record is
 //! handed out where its read put it, and its buffer is held as long as any of them is.
+//!
+//! **Reading on never adds a read.** A scan page's last wave of a walk may read on through its page's
+//! next tablets' records that lie right after a run it makes already, within the run's gap and span
+//! and short of its next run, and its page keeps them, each verified and in a buffer of its own, for
+//! the walk of their tablet
+//! ([O191](../../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job)).
+//! What it reads on is drawn apart and never waited for: a budget that has no room for it at once cuts
+//! the runs back to the walk's own records. **A walk takes a kept record only where its own view names
+//! that very place**, which an archive never rewrites, and plans every other as it would.
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender};
 use futures::StreamExt;
 use std::cell::Cell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -55,7 +64,7 @@ use super::{
     aligned, chain_bytes, chain_need, misaligned_copy, walk_before, ArchivedWalk, PageDraws, PageMapReads, PendingWalk,
     WalkRows,
 };
-use crate::server::budget::Shed;
+use crate::server::budget::{Permit, Shed};
 use crate::server::errors::ShoalError;
 use crate::server::faults;
 use crate::server::scans::{PageWatch, PagePace};
@@ -63,7 +72,7 @@ use crate::server::step_clock::{CountedCpu, PollTime};
 use crate::shared::protocol::stats::PollHolds;
 use crate::server::tables::partitions::RecordBytes;
 use crate::server::tables::storage::fs::index::RunReads;
-use crate::server::tables::storage::fs::map::{run_ranges, ArchiveEntry};
+use crate::server::tables::storage::fs::map::{run_ranges, tablet_range, ArchiveEntry};
 use crate::server::tables::storage::fs::{ArchiveMap, ChainEntry, ChainRead};
 use crate::server::ServerError;
 
@@ -82,6 +91,15 @@ pub const READS_IN_FLIGHT: usize = 16;
 
 /// The bytes ahead of a record's payload that a verified read of it reads too: its checksum
 pub(super) const RECORD_LEAD: u64 = 8;
+
+/// The most tablets past its own a walk's look-on view reads the map of: far more than one walk's
+/// rows left reach, so the view's copy of the delta stays small whatever its page asks
+/// ([O191](../../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+const LOOK_ON_TABLETS: usize = 64;
+
+/// The share of the scan budget a page's kept records may hold at most, as its fraction's divisor: a
+/// quarter, so a page that keeps what it read on never holds what its own reads and answer draw (O191)
+const KEPT_SHARE: u64 = 4;
 
 /// Where the read of an archived partition a page looked ahead to stands
 #[derive(Debug)]
@@ -107,14 +125,18 @@ pub(super) enum ReadState {
         /// Its live rows
         rows: u32,
     },
+    /// Read on by an earlier wave of its page and kept, at the very place its view names: taken from its
+    /// walk's store once the merge hands it out, so a walk that ends first leaves it kept
+    /// ([O191](../../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+    Kept,
 }
 
 impl ReadState {
     /// Whether the page's reader read this partition, so its merge reads nothing of it again
     #[must_use]
     pub(super) fn is_read(&self) -> bool {
-        // a run's record, or a chain read alone by the reader
-        matches!(self, ReadState::Record(_) | ReadState::Chain(_))
+        // a run's record, a chain read alone by the reader, or a record its page kept (O191)
+        matches!(self, ReadState::Record(_) | ReadState::Chain(_) | ReadState::Kept)
     }
 
     /// Whether this partition was counted from its entry, so nothing reads it (O185)
@@ -143,7 +165,9 @@ enum Issue {
     Run {
         /// Its records, as a range of the wave's records in disk order
         run: Range<usize>,
-        /// Whether its records fill so little of its buffer that its reader copies them out and
+        /// How many of them, from its first, are the walk's own; those after them it reads on (O191)
+        own: usize,
+        /// Whether its own records fill so little of its buffer that its reader copies them out and
         /// lets the buffer go (F134)
         copy: bool,
         /// The bytes of the heap buffer its read fills
@@ -213,6 +237,291 @@ fn span_of(run: &[ArchiveEntry]) -> u64 {
     }
 }
 
+/// What one of a wave's records in disk order is for: a partition the walk looked ahead to, or a
+/// record it reads on for its page's later walks
+/// ([O191](../../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+#[derive(Debug, Clone, Copy)]
+enum Slot {
+    /// A partition, by its number among those the walk looked ahead to
+    Partition(u64),
+    /// A record of a later tablet of the page, by where its look-on view found it
+    ReadOn(ArchiveEntry),
+}
+
+/// Verified records a scan page's waves read on past their walks' tablets, kept for the walks of their
+/// own tablets
+/// ([O191](../../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+///
+/// Each record is in a buffer of its own and holds exactly its bytes. Between walks its page holds the
+/// permits that cover them, never beside the answer's; a walk holds none, its page's draws counting the
+/// bytes of those it was handed and those it reads on, and its page splits them off again as it ends.
+#[derive(Debug, Default)]
+pub struct KeptRecords {
+    /// The records by key, each with the place its read found it
+    records: BTreeMap<u64, (ArchiveEntry, RecordBytes)>,
+    /// The bytes they hold
+    bytes: u64,
+    /// The permits that cover their bytes while their page holds them between walks
+    permits: Vec<Permit>,
+}
+
+impl KeptRecords {
+    /// How many records are kept
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    /// Whether none is kept
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    /// The bytes the kept records hold
+    #[must_use]
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// The keys kept, ascending
+    #[must_use]
+    pub fn keys(&self) -> Vec<u64> {
+        self.records.keys().copied().collect()
+    }
+
+    /// The bytes the permits held cover
+    fn covered(&self) -> u64 {
+        self.permits.iter().map(Permit::bytes).sum()
+    }
+
+    /// Give back some of what the permits cover, from the last, as records holding those bytes are let go
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The bytes let go
+    fn uncover(&mut self, mut bytes: u64) {
+        // the last permits first, each shrunk or let go
+        while bytes > 0 {
+            let Some(last) = self.permits.last_mut() else {
+                break;
+            };
+            let held = last.bytes();
+            if held > bytes {
+                last.shrink_to(held - bytes);
+                break;
+            }
+            bytes -= held;
+            self.permits.pop();
+        }
+    }
+
+    /// Keep a record read on, verified, in a buffer of its own
+    ///
+    /// Returns the bytes of a record kept already at its key, which this one replaces, for its page to
+    /// count as held no longer.
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - Where its read found it
+    /// * `bytes` - Its bytes
+    fn insert(&mut self, entry: ArchiveEntry, bytes: RecordBytes) -> Option<u64> {
+        // its own bytes, the record it replaces' let go
+        self.bytes = self.bytes.saturating_add(bytes.len() as u64);
+        let replaced = self.records.insert(entry.key, (entry, bytes)).map(|(_, old)| old.len() as u64);
+        if let Some(old) = replaced {
+            self.bytes = self.bytes.saturating_sub(old);
+        }
+        replaced
+    }
+
+    /// The place a key's kept record was read at, if one is kept
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition's key
+    fn place_of(&self, key: u64) -> Option<&ArchiveEntry> {
+        self.records.get(&key).map(|(entry, _)| entry)
+    }
+
+    /// Whether a key has a record kept
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition's key
+    fn holds(&self, key: u64) -> bool {
+        self.records.contains_key(&key)
+    }
+
+    /// Take a key's kept record out, its bytes counted no longer
+    ///
+    /// Returns its bytes, or none if no record is kept at the key.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition's key
+    fn remove(&mut self, key: u64) -> Option<RecordBytes> {
+        // its bytes leave the count with it, and so does what covers them
+        let (_, bytes) = self.records.remove(&key)?;
+        self.bytes = self.bytes.saturating_sub(bytes.len() as u64);
+        let over = self.covered().saturating_sub(self.bytes);
+        self.uncover(over);
+        Some(bytes)
+    }
+
+    /// Take out the kept records of one tablet, with permits split off to cover exactly their bytes:
+    /// what a walk of that tablet is handed
+    ///
+    /// # Arguments
+    ///
+    /// * `tablet` - The tablet
+    #[must_use]
+    pub fn split_tablet(&mut self, tablet: u16) -> KeptRecords {
+        let (low, high) = tablet_range(tablet);
+        let keys: Vec<u64> = self.records.range(low..=high).map(|(key, _)| *key).collect();
+        let mut own = KeptRecords::default();
+        for key in keys {
+            if let Some((entry, bytes)) = self.records.remove(&key) {
+                self.bytes = self.bytes.saturating_sub(bytes.len() as u64);
+                own.insert(entry, bytes);
+            }
+        }
+        // the tablet's bytes moved off the permits, from the last, the budget's use left as it is
+        let mut moving = own.bytes;
+        while moving > 0 {
+            let Some(last) = self.permits.last_mut() else {
+                break;
+            };
+            let part = last.split_off(moving);
+            moving -= part.bytes();
+            if last.bytes() == 0 {
+                self.permits.pop();
+            }
+            own.permits.push(part);
+        }
+        own
+    }
+
+    /// Let go of the kept records of keys before one, their permits shrunk by exactly their bytes: the
+    /// tablets its page has passed
+    ///
+    /// Returns how many were let go.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The first key still to be walked
+    pub fn forget_before(&mut self, key: u64) -> u64 {
+        // every record below the key, its bytes off the count and off the permits
+        let kept = self.records.split_off(&key);
+        let passed = std::mem::replace(&mut self.records, kept);
+        let bytes: u64 = passed.values().map(|(_, bytes)| bytes.len() as u64).sum();
+        self.bytes = self.bytes.saturating_sub(bytes);
+        self.uncover(bytes);
+        passed.len() as u64
+    }
+
+    /// Let go of every kept record and the permits that cover them
+    ///
+    /// Returns how many were let go.
+    pub fn forget_all(&mut self) -> u64 {
+        // the records and their room together
+        let forgotten = self.records.len() as u64;
+        self.records.clear();
+        self.permits.clear();
+        self.bytes = 0;
+        forgotten
+    }
+
+    /// Take another store's records and permits into this one, a key kept in both kept once
+    ///
+    /// Returns how many records were let go as kept twice.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other store, its permits covering its bytes
+    pub fn merge(&mut self, mut other: KeptRecords) -> u64 {
+        // the other's room first, then its records, a record kept twice giving its room back
+        self.permits.append(&mut other.permits);
+        let mut twice = 0;
+        for (_, (entry, bytes)) in std::mem::take(&mut other.records) {
+            if let Some(old) = self.insert(entry, bytes) {
+                self.uncover(old);
+                twice += 1;
+            }
+        }
+        twice
+    }
+
+    /// The permits that cover the kept records, taken out: a walk's page draws them as its own while the
+    /// walk holds the records
+    #[must_use]
+    pub fn take_permits(&mut self) -> Vec<Permit> {
+        std::mem::take(&mut self.permits)
+    }
+
+    /// Cover the kept records' bytes from a walk's draws as the walk ends: their bytes split off its
+    /// permits into this store's own, so its answer's draws hold what its partitions do
+    ///
+    /// Its draws hold what it holds, and what it holds the kept records among it; a store its draws are
+    /// ever short of lets records go, its last first, until they cover it.
+    ///
+    /// Returns what the walk holds besides the kept records.
+    ///
+    /// # Arguments
+    ///
+    /// * `drawn` - The walk's permits, its admission's, its capture's and its reads'
+    /// * `held` - The bytes its draws count it as holding
+    pub fn cover_from(&mut self, drawn: &mut Vec<Permit>, held: u64) -> u64 {
+        // what no permit of this store covers yet, which the walk's draws hold
+        let total: u64 = drawn.iter().map(Permit::bytes).sum();
+        debug_assert!(total >= held, "a walk held {held} of {total} drawn");
+        debug_assert!(held >= self.bytes.saturating_sub(self.covered()), "a walk held {held}, its store {}", self.bytes);
+        let mut need = self.bytes.saturating_sub(self.covered());
+        while need > held.min(total) {
+            let Some((&key, _)) = self.records.iter().next_back() else {
+                break;
+            };
+            if let Some((_, bytes)) = self.records.remove(&key) {
+                self.bytes = self.bytes.saturating_sub(bytes.len() as u64);
+            }
+            need = self.bytes.saturating_sub(self.covered());
+        }
+        // split off the walk's permits from the last, the budget's use left as it is
+        let mut moving = need;
+        while moving > 0 {
+            let Some(last) = drawn.last_mut() else {
+                break;
+            };
+            let part = last.split_off(moving);
+            moving -= part.bytes();
+            if last.bytes() == 0 {
+                drawn.pop();
+            }
+            if part.bytes() > 0 {
+                self.permits.push(part);
+            }
+        }
+        held.saturating_sub(need)
+    }
+}
+
+/// What a walk of a scan's page is handed of what its page keeps
+/// ([O191](../../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+///
+/// Its own tablet's kept records alone travel with it: those of its page's later tablets never enter
+/// a walk, whose bound on what a page may hold would count them.
+#[derive(Debug, Default)]
+pub struct WalkKept {
+    /// Its tablet's kept records, with the permits that cover them
+    pub own: KeptRecords,
+    /// The keys its page keeps of its other tablets, ascending, which it reads none of on
+    pub elsewhere: Vec<u64>,
+    /// Their bytes, which the cap on what its page keeps counts
+    pub elsewhere_bytes: u64,
+    /// The kept records its page let go unused since its last walk, which this walk's figures count
+    pub dropped: u64,
+}
+
 /// What one of a wave's reads answered, sent to the page's merge once read
 #[derive(Debug)]
 enum Answer {
@@ -264,8 +573,9 @@ pub(super) struct PageReads {
     ahead: VecDeque<Ahead>,
     /// The number of the partition at the front, every partition numbered as it is looked ahead to
     front: u64,
-    /// The wave's whole records in disk order, by their partitions' numbers
-    slots: Vec<u64>,
+    /// What each of the wave's whole records in disk order is for: a partition by its number, or a
+    /// record read on (O191)
+    slots: Vec<Slot>,
     /// Where the wave's reads are answered
     answers: Option<UnboundedReceiver<Answer>>,
     /// The wave's reader, cancelled with the page
@@ -277,6 +587,20 @@ pub(super) struct PageReads {
     /// The bytes the page's readers let go since its merge last asked, which the page holds no
     /// longer (F134)
     freed: u64,
+    /// The records the walk was handed and those its waves read on, kept for its page (O191)
+    kept: KeptRecords,
+    /// The keys its page keeps of its other tablets, ascending, which its waves read none of on
+    elsewhere: Vec<u64>,
+    /// Their bytes
+    elsewhere_bytes: u64,
+    /// Whether its page keeps what its waves read on: a scan's page over several tablets, by its number
+    keeps: bool,
+    /// The records its waves read on and kept
+    read_on: u64,
+    /// The archived partitions it took from what its page kept, with no read
+    kept_taken: u64,
+    /// The kept records let go unused, its page's since its last walk among them
+    kept_dropped: u64,
 }
 
 impl std::fmt::Debug for PageReads {
@@ -420,8 +744,20 @@ impl PageReads {
             Answer::Run { first, records, freed } => {
                 self.freed = self.freed.saturating_add(freed);
                 for (at, record) in records.into_iter().enumerate() {
-                    if let Some(ahead) = self.slot(first + at) {
-                        ahead.state = ReadState::Record(record);
+                    match self.slots.get(first + at).copied() {
+                        Some(Slot::Partition(seq)) => {
+                            if let Some(ahead) = self.numbered(seq) {
+                                ahead.state = ReadState::Record(record);
+                            }
+                        }
+                        // a record read on is kept for its own tablet's walk, and one its run refused is
+                        // dropped, never the walk's to fail on (O191)
+                        Some(Slot::ReadOn(entry)) => {
+                            if let Ok(bytes) = record {
+                                self.keep(entry, bytes);
+                            }
+                        }
+                        None => {}
                     }
                 }
             }
@@ -430,6 +766,7 @@ impl PageReads {
             Answer::Failed { first, len, freed } => {
                 self.freed = self.freed.saturating_add(freed);
                 for at in first..first + len {
+                    // a record read on of it is read by nothing (O191)
                     if let Some(ahead) = self.slot(at) {
                         ahead.state = ReadState::Alone;
                     }
@@ -444,15 +781,127 @@ impl PageReads {
         }
     }
 
-    /// The partition of one of the wave's records, by its place among them in disk order
+    /// The partition of one of the wave's records, by its place among them in disk order, none for a
+    /// record read on
     ///
     /// # Arguments
     ///
     /// * `at` - The record's place
     fn slot(&mut self, at: usize) -> Option<&mut Ahead> {
-        // a place the wave does not have names nothing
-        let seq = *self.slots.get(at)?;
-        self.numbered(seq)
+        // a place the wave does not have names nothing, nor does a record read on
+        match *self.slots.get(at)? {
+            Slot::Partition(seq) => self.numbered(seq),
+            Slot::ReadOn(_) => None,
+        }
+    }
+
+    /// Keep a record a wave read on, a record kept already at its key giving its room back (O191)
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - Where its read found it
+    /// * `bytes` - Its bytes, in a buffer of its own
+    fn keep(&mut self, entry: ArchiveEntry, bytes: RecordBytes) {
+        // counted once a key, the one it replaced let go
+        match self.kept.insert(entry, bytes) {
+            Some(replaced) => self.freed = self.freed.saturating_add(replaced),
+            None => self.read_on += 1,
+        }
+    }
+
+    /// Hand the walk what its page keeps: its tablet's records, whose bytes its page's draws count from
+    /// here, and the keys it keeps of its other tablets (O191)
+    ///
+    /// # Arguments
+    ///
+    /// * `kept` - What the page hands it, its permits taken out already
+    pub(super) fn hand(&mut self, kept: WalkKept) {
+        let WalkKept {
+            own,
+            elsewhere,
+            elsewhere_bytes,
+            dropped,
+        } = kept;
+        self.kept = own;
+        self.elsewhere = elsewhere;
+        self.elsewhere_bytes = elsewhere_bytes;
+        self.kept_dropped = dropped;
+        self.keeps = true;
+    }
+
+    /// Whether the walk's page keeps what its waves read on (O191)
+    #[must_use]
+    pub(super) fn keeps(&self) -> bool {
+        self.keeps
+    }
+
+    /// The place a partition's kept record was read at, if the walk holds one (O191)
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition's key
+    fn kept_place(&self, key: u64) -> Option<ArchiveEntry> {
+        self.kept.place_of(key).copied()
+    }
+
+    /// Let go of a partition's kept record, unused, its place no longer the one the walk's view names
+    /// (O191)
+    ///
+    /// Returns its bytes, which the walk's page holds no longer.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition's key
+    fn drop_kept(&mut self, key: u64) -> u64 {
+        // counted as let go unused
+        match self.kept.remove(key) {
+            Some(bytes) => {
+                self.kept_dropped += 1;
+                bytes.len() as u64
+            }
+            None => 0,
+        }
+    }
+
+    /// Take the record kept at a partition's place out of the store, as the merge hands it out (O191)
+    ///
+    /// # Arguments
+    ///
+    /// * `entry` - The place the walk's view names
+    pub(super) fn take_kept(&mut self, entry: &ArchiveEntry) -> Option<RecordBytes> {
+        // only the very place the view names
+        if self.kept.place_of(entry.key) != Some(entry) {
+            return None;
+        }
+        let record = self.kept.remove(entry.key)?;
+        self.kept_taken += 1;
+        Some(record)
+    }
+
+    /// Take the answers already in that the merge never took, their records read on kept, and hand the
+    /// store out with what the walk counted of it, as the walk ends (O191)
+    ///
+    /// Returns the store, and the records read on, taken from it and let go unused.
+    pub(super) fn ended(&mut self) -> (KeptRecords, u64, u64, u64) {
+        // every answer already in, its partitions the walk's no longer and its records read on kept
+        let mut answers = Vec::new();
+        if let Some(waiting) = self.answers.as_mut() {
+            while let Ok(Some(answer)) = waiting.try_next() {
+                answers.push(answer);
+            }
+        }
+        for answer in answers {
+            if let Answer::Run { first, records, freed } = answer {
+                self.freed = self.freed.saturating_add(freed);
+                for (at, record) in records.into_iter().enumerate() {
+                    if let (Some(Slot::ReadOn(entry)), Ok(bytes)) = (self.slots.get(first + at).copied(), record) {
+                        self.keep(entry, bytes);
+                    }
+                }
+            }
+        }
+        let store = std::mem::take(&mut self.kept);
+        (store, self.read_on, self.kept_taken, self.kept_dropped)
     }
 
     /// The partition of a number, if it is still ahead of the merge
@@ -554,6 +1003,10 @@ impl PendingWalk {
         let second = pace.as_deref().map(|pace| pace.device().second_bytes());
         let alignment = map.read_alignment();
         let (mut planned, mut planned_bytes) = (0usize, 0u64);
+        // whether the walk's own view ended in this wave, which is when it may read on, and whether it
+        // takes what its page kept (O191)
+        let mut view_ended = false;
+        let takes_kept = self.reads.keeps() && !faults::read_on_held();
         let mut at = 0usize;
         loop {
             // the next partition looked ahead to, looked further for once every one is
@@ -581,7 +1034,10 @@ impl PendingWalk {
                         chain,
                         state: ReadState::Unplanned,
                     }),
-                    None => break,
+                    None => {
+                        view_ended = true;
+                        break;
+                    }
                 }
             }
             let key = self.reads.ahead[at].key;
@@ -641,6 +1097,29 @@ impl PendingWalk {
                     continue;
                 }
             }
+            // a record its page kept at the very place its view names is taken from the store as the merge
+            // reaches it, with no read, and counts toward the wave's bounds as a planned one; one kept at
+            // another place is let go, and its partition planned as any is
+            // ([O191](../../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+            if takes_kept && !shadowed && matches!(self.reads.ahead[at].state, ReadState::Unplanned) {
+                let chain = &self.reads.ahead[at].chain;
+                if let Some(place) = self.reads.kept_place(key) {
+                    if chain.is_single() && place == chain.base {
+                        let partition_bytes = chain_bytes(chain);
+                        self.reads.ahead[at].state = ReadState::Kept;
+                        count += 1;
+                        bytes = bytes.saturating_add(partition_bytes);
+                        planned += 1;
+                        at += 1;
+                        continue;
+                    }
+                    // its page holds it no longer
+                    let freed = self.reads.drop_kept(key);
+                    if let Some(draws) = draws.as_deref_mut() {
+                        draws.release(freed);
+                    }
+                }
+            }
             let ahead = &mut self.reads.ahead[at];
             if !shadowed && matches!(ahead.state, ReadState::Unplanned) {
                 // a whole record goes into a run, and a chain is read alone
@@ -687,51 +1166,62 @@ impl PendingWalk {
             }
             at += 1;
         }
+        // the resident partitions past the view's end, which the walk hands out after its archived ones,
+        // counted as its merge will count them, so what it reads on leaves them room (O191)
+        let reads_on = view_ended && !records.is_empty() && draws.is_some() && pace.is_some() && self.reads_on();
+        let (rest, rest_bytes) = if reads_on {
+            resident
+                .filter(|(_, captured)| captured.is_certain())
+                .fold((0usize, 0u64), |(rest, bytes), (_, captured)| (rest + 1, bytes.saturating_add(captured.bound_bytes())))
+        } else {
+            (0, 0)
+        };
         // the whole records in disk order, cut into runs across a few KiB at most
         records.sort_unstable_by_key(|(entry, _)| (entry.archive, entry.offset));
-        let (entries, slots): (Vec<ArchiveEntry>, Vec<u64>) = records.into_iter().unzip();
-        for run in run_ranges(&entries, RUN_GAP, RUN_SPAN) {
-            // a run is needed from its first partition in key order, and its read spans its
-            // records' checksums and the bytes between them, in whole blocks
-            let need = slots[run.clone()].iter().copied().min().unwrap_or(u64::MAX);
-            let run_records = &entries[run.clone()];
-            let buffer = map.read_buffer_len(span_start(run_records), span_of(run_records));
-            // a run whose records fill less than half its buffer is copied out and its buffer let
-            // go, so a page of scattered small records holds their bytes, never a block each; any
-            // other's records are handed out where the read put them, but for a record that lies
-            // off a boundary, which is copied (F134)
-            let held: u64 = run_records.iter().map(|entry| entry.size as u64).sum();
-            let copy = held.saturating_mul(2) < buffer;
-            let copies = if copy {
-                held
-            } else {
-                run_records.iter().map(misaligned_copy).sum()
-            };
-            let drawn = buffer.saturating_add(copies);
-            wave_bytes = wave_bytes.saturating_add(drawn);
-            issue.push((
-                need,
-                Issue::Run {
-                    run,
-                    copy,
-                    buffer,
-                    drawn,
-                },
-            ));
-        }
-        // issued in the order the merge needs them, so its next partition is never queued behind
-        // ones it reaches later
-        issue.sort_unstable_by_key(|(need, _)| *need);
+        let (entries, seqs): (Vec<ArchiveEntry>, Vec<u64>) = records.into_iter().unzip();
+        let runs = run_ranges(&entries, RUN_GAP, RUN_SPAN);
+        let mut cut = own_reads(&map, entries, &seqs, &runs);
+        wave_bytes = wave_bytes.saturating_add(cut.drawn);
         // the whole wave drawn before any of it is read, so no buffer is read past the budget (F118),
         // and the pieces its merge's folds will make with it, so a page never holds its reads while it
         // waits for room for what its folds make
         // ([item 374](../../../../../docs/src/appendix/resolved/scan-draws-held-and-waited.md)); a
         // record handed out where its read put it needs no more (F134)
-        if let Some(draws) = draws {
+        if let Some(draws) = draws.as_deref_mut() {
             if let Err(shed) = draws.cover_ahead(wave_bytes, copy_bytes).await {
                 return Ok(Err(shed));
             }
         }
+        // the wave's last runs read on through its page's later tablets' records lying right after them,
+        // within what the page may still hand out, what its device gives its scans in a second and what its
+        // page may keep; drawn apart once its own runs are, and never waited for: a budget with no room
+        // for it at once leaves the runs the walk's own
+        // ([O191](../../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+        if let (true, Some(draws)) = (reads_on, draws.as_deref_mut()) {
+            let rows_left = limit.saturating_sub(count.saturating_add(rest));
+            let bytes_left = self.bounds.max_bytes.saturating_sub(bytes.saturating_add(rest_bytes));
+            let on = self.look_on(&map, rows_left, bytes_left).await;
+            if !on.is_empty() {
+                let device_room = second.map_or(u64::MAX, |second| second.saturating_sub(planned_bytes));
+                let cap = second.unwrap_or(u64::MAX).min(draws.limit() / KEPT_SHARE);
+                let kept_room = cap.saturating_sub(self.reads.elsewhere_bytes.saturating_add(self.reads.kept.bytes()));
+                let wider = cut_reads(&map, &cut.entries, &seqs, &runs, &on, device_room, kept_room);
+                let extra = wider.drawn.saturating_sub(cut.drawn);
+                if extra > 0 && draws.try_cover(extra) {
+                    cut = wider;
+                }
+            }
+        }
+        let CutReads {
+            entries,
+            slots,
+            issue: runs_issued,
+            ..
+        } = cut;
+        issue.extend(runs_issued);
+        // issued in the order the merge needs them, so its next partition is never queued behind
+        // ones it reaches later
+        issue.sort_unstable_by_key(|(need, _)| *need);
         // its reader set going off the merge, the wave before it done with
         let (answers, answered) = futures::channel::mpsc::unbounded();
         // made with the page's first wave (O154)
@@ -756,6 +1246,267 @@ impl PendingWalk {
         self.reads.reader = Some(glommio::spawn_local(reader));
         Ok(Ok(()))
     }
+}
+
+impl PendingWalk {
+    /// Whether this walk's waves may read on into its page's later tablets: a scan's page over several
+    /// tablets that keeps what it reads on, of a span of keys its capture covered to its tablet's end, and
+    /// neither ordered nor counting its rows alone
+    /// ([O191](../../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+    fn reads_on(&self) -> bool {
+        // a page that keeps nothing, an ordered page's walk of named keys, a count's partitions never read,
+        // a walk whose own view ends before its tablet does, and a test that holds it read nothing on
+        self.reads.keeps()
+            && self.bounds.plan
+            && self.bounds.keys.is_none()
+            && !self.bounds.counts
+            && !self.more_past_end()
+            && !faults::read_on_held()
+    }
+
+    /// The records of the page's later tablets a wave may read on into, in disk order: each partition of
+    /// one record in key order, as a view of their ranges made now hands them out, within the rows and
+    /// bytes the walk may still hand out, none its page keeps already (O191)
+    ///
+    /// The view reads the map only through the pages the scans' cache holds, which the walk's own view
+    /// read ahead into (O181): a page it does not hold ends it, as does any error, and it reads nothing of
+    /// the device ([`CachedOnly`]). It is made here, off the loop, and dropped here, so its runs never
+    /// outlive this wave.
+    ///
+    /// # Arguments
+    ///
+    /// * `map` - The table's archive map
+    /// * `rows_left` - The partitions the walk may still hand out
+    /// * `bytes_left` - The bytes it may still hand out
+    async fn look_on(&self, map: &Arc<ArchiveMap>, rows_left: usize, bytes_left: u64) -> Vec<ArchiveEntry> {
+        // the page's tablets after this walk's, a few dozen at most
+        let Some(then) = self.bounds.read_on.then.as_deref() else {
+            return Vec::new();
+        };
+        let past = then.partition_point(|tablet| *tablet <= self.bounds.tablet);
+        let ranges: Vec<(u64, u64)> = then[past..].iter().take(LOOK_ON_TABLETS).map(|tablet| tablet_range(*tablet)).collect();
+        if ranges.is_empty() || rows_left == 0 {
+            return Vec::new();
+        }
+        // a view of them that reads fields records where the walk's own does
+        let mut view = ArchivedWalk::new(map.clone(), map.scan_look_on(ranges))
+            .fields_only(self.archived.reads_fields())
+            .record_bound(self.archived.bound());
+        let (mut rows, mut bytes) = (rows_left, bytes_left);
+        let mut on = Vec::new();
+        // every partition the cache's pages name, in key order, counted as the page's later walks will
+        // count it; a record of one, kept nowhere yet, read on
+        while let Ok(Some((key, chain))) = view.next_with(&mut CachedOnly).await {
+            let partition_bytes = chain_bytes(&chain);
+            if rows == 0 || partition_bytes > bytes {
+                break;
+            }
+            rows -= 1;
+            bytes -= partition_bytes;
+            let kept = self.reads.kept.holds(key) || self.reads.elsewhere.binary_search(&key).is_ok();
+            if chain.is_single() && !kept {
+                on.push(chain.base);
+            }
+        }
+        on.sort_unstable_by_key(|entry| (entry.archive, entry.offset));
+        on
+    }
+}
+
+/// The reads of a walk's look-on view: none of the device, so a page of the map the scans' cache does not
+/// hold ends the view, never paced, drawn or waited for in the wave's path
+/// ([O191](../../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+struct CachedOnly;
+
+impl RunReads for CachedOnly {
+    /// Refuse every read of the device
+    ///
+    /// # Arguments
+    ///
+    /// * `_bytes` - What the read would read
+    ///
+    /// # Errors
+    ///
+    /// Always, so nothing is read.
+    async fn admit(&mut self, _bytes: u64) -> Result<(), ServerError> {
+        Err(ServerError::GlommioGeneric("a walk's look-on view reads nothing of the device".into()))
+    }
+
+    /// Nothing was admitted, so nothing is let go
+    ///
+    /// # Arguments
+    ///
+    /// * `_bytes` - What it read
+    fn done(&mut self, _bytes: u64) {}
+}
+
+/// A wave's runs as they are issued: its whole records in disk order, what each is for, each run's read,
+/// and what they draw
+struct CutReads {
+    /// The records the runs read, in disk order, each run's own first and those it reads on after
+    entries: Vec<ArchiveEntry>,
+    /// What each record is for
+    slots: Vec<Slot>,
+    /// Each run's read, by the number of the partition the merge needs first from it
+    issue: Vec<(u64, Issue)>,
+    /// What the runs draw: their buffers and the copies their readers make
+    drawn: u64,
+}
+
+/// A wave's runs over its own records alone, as every wave read before O191: its records moved in as
+/// they are, each for its partition
+///
+/// # Arguments
+///
+/// * `map` - The table's archive map
+/// * `entries` - The wave's own whole records, in disk order
+/// * `seqs` - Each one's partition's number
+/// * `runs` - Their runs
+fn own_reads(map: &ArchiveMap, entries: Vec<ArchiveEntry>, seqs: &[u64], runs: &[Range<usize>]) -> CutReads {
+    // each run read alone, needed from its first partition in key order
+    let mut drawn = 0u64;
+    let mut issue = Vec::with_capacity(runs.len());
+    for run in runs {
+        let (copy, buffer, run_drawn) = run_cut(map, &entries[run.clone()], run.len());
+        drawn = drawn.saturating_add(run_drawn);
+        let need = seqs[run.clone()].iter().copied().min().unwrap_or(u64::MAX);
+        issue.push((
+            need,
+            Issue::Run {
+                run: run.clone(),
+                own: run.len(),
+                copy,
+                buffer,
+                drawn: run_drawn,
+            },
+        ));
+    }
+    CutReads {
+        entries,
+        slots: seqs.iter().map(|seq| Slot::Partition(*seq)).collect(),
+        issue,
+        drawn,
+    }
+}
+
+/// Cut a wave's runs over its own records, each read on through the records of its page's later tablets
+/// that lie right after it in its archive: within the run gap of the last, the run's span and short of
+/// the wave's next run, so no run is added and none grows into another, and within what the device and
+/// the page's store have room for
+/// ([O191](../../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+///
+/// With no record to read on, every run is the walk's own as [`own_reads`] cuts it.
+///
+/// # Arguments
+///
+/// * `map` - The table's archive map
+/// * `entries` - The wave's own whole records, in disk order
+/// * `seqs` - Each one's partition's number
+/// * `runs` - Their runs
+/// * `on` - The records the wave may read on into, in disk order
+/// * `device_room` - The device's bytes the runs may grow by
+/// * `kept_room` - The bytes the page's store may grow by
+fn cut_reads(
+    map: &ArchiveMap,
+    entries: &[ArchiveEntry],
+    seqs: &[u64],
+    runs: &[Range<usize>],
+    on: &[ArchiveEntry],
+    mut device_room: u64,
+    mut kept_room: u64,
+) -> CutReads {
+    let alignment = map.read_alignment();
+    let mut cut = CutReads {
+        entries: Vec::with_capacity(entries.len()),
+        slots: Vec::with_capacity(entries.len()),
+        issue: Vec::with_capacity(runs.len()),
+        drawn: 0,
+    };
+    let mut next_on = 0usize;
+    for (at, run) in runs.iter().enumerate() {
+        let own = &entries[run.clone()];
+        let Some(first) = own.first() else {
+            continue;
+        };
+        // its own records first, each for its partition, needed from its first partition in key order
+        let from = cut.entries.len();
+        cut.entries.extend_from_slice(own);
+        cut.slots.extend(seqs[run.clone()].iter().map(|seq| Slot::Partition(*seq)));
+        let need = seqs[run.clone()].iter().copied().min().unwrap_or(u64::MAX);
+        // where its read starts and ends, and where the wave's next run begins in its archive
+        let archive = first.archive;
+        let start = span_start(own);
+        let mut end = start + span_of(own);
+        let next_start = runs
+            .get(at + 1)
+            .map(|next| &entries[next.clone()])
+            .filter(|next| next.first().is_some_and(|next| next.archive == archive))
+            .map_or(u64::MAX, span_start);
+        // a record to read on before this run's end lies in no run's tail
+        while on.get(next_on).is_some_and(|record| (record.archive, record.offset) < (archive, end)) {
+            next_on += 1;
+        }
+        // then each that lies right after it, while it is within the run's gap, its span, the next run's
+        // start, the device's room and the store's
+        while let Some(record) = on.get(next_on) {
+            let record_end = record.offset + record.size as u64;
+            let gap = record.offset.saturating_sub(RECORD_LEAD).saturating_sub(end);
+            if record.archive != archive || gap > RUN_GAP || record_end - start > RUN_SPAN || record_end > next_start {
+                break;
+            }
+            let more = super::device_bytes(start, record_end, alignment).saturating_sub(super::device_bytes(start, end, alignment));
+            if more > device_room || record.size as u64 > kept_room {
+                break;
+            }
+            device_room -= more;
+            kept_room -= record.size as u64;
+            cut.entries.push(*record);
+            cut.slots.push(Slot::ReadOn(*record));
+            end = record_end;
+            next_on += 1;
+        }
+        // its buffer, whether its own records are copied out of it, and what it draws
+        let (copy, buffer, drawn) = run_cut(map, &cut.entries[from..], own.len());
+        cut.drawn = cut.drawn.saturating_add(drawn);
+        cut.issue.push((
+            need,
+            Issue::Run {
+                run: from..cut.entries.len(),
+                own: own.len(),
+                copy,
+                buffer,
+                drawn,
+            },
+        ));
+    }
+    cut
+}
+
+/// The heap buffer a run's read fills, whether its reader copies its own records out of it, and what its
+/// wave draws for it: its buffer, the copies of its own records it makes, and a copy of each record it
+/// reads on (F134, O191)
+///
+/// A run whose own records fill less than half its buffer is copied out and its buffer let go, so a page
+/// of scattered small records holds their bytes, never a block each; any other's own records are handed
+/// out where the read put them, but for a record that lies off a boundary, which is copied. A record read
+/// on is always copied into a buffer of its own, which is the only copy made of it, so each kept record
+/// holds exactly its bytes.
+///
+/// # Arguments
+///
+/// * `map` - The table's archive map
+/// * `records` - The run's records, its own first
+/// * `own` - How many of them are the walk's own
+fn run_cut(map: &ArchiveMap, records: &[ArchiveEntry], own: usize) -> (bool, u64, u64) {
+    let own = own.min(records.len());
+    let buffer = map.read_buffer_len(span_start(records), span_of(records));
+    // judged on the walk's own bytes against the whole buffer
+    let mine = &records[..own];
+    let held: u64 = mine.iter().map(|entry| entry.size as u64).sum();
+    let copy = held.saturating_mul(2) < buffer;
+    let copies: u64 = if copy { held } else { mine.iter().map(misaligned_copy).sum() };
+    let read_on: u64 = records[own..].iter().map(|entry| entry.size as u64).sum();
+    (copy, buffer, buffer.saturating_add(copies).saturating_add(read_on))
 }
 
 /// Read a wave's reads, each paced by its device before it is issued and at most
@@ -889,6 +1640,7 @@ async fn read_one(
     match issue {
         Issue::Run {
             run,
+            own,
             copy,
             buffer,
             drawn,
@@ -927,18 +1679,21 @@ async fn read_one(
             .await;
             match read {
                 Ok(mut records) => {
-                    // a run its records fill little of is copied out, its buffer let go with the last
-                    // of its records (F134)
-                    let freed = if copy {
-                        for record in records.iter_mut().flatten() {
-                            if record.is_read() {
-                                *record = RecordBytes::from(aligned(record));
+                    // a run its own records fill little of is copied out, its buffer let go with the last
+                    // of its records (F134); each record read on is copied into a buffer of its own unless
+                    // its misalignment copied it already, and one refused gives its copy's room back (O191)
+                    let mut freed = if copy { buffer } else { 0 };
+                    for (at, record) in records.iter_mut().enumerate() {
+                        let read_on = at >= own;
+                        match record {
+                            Ok(bytes) if (copy || read_on) && bytes.is_read() => *bytes = RecordBytes::from(aligned(bytes)),
+                            Ok(_) => {}
+                            Err(_) if read_on => {
+                                freed = freed.saturating_add(entries.get(run.start + at).map_or(0, |entry| entry.size as u64));
                             }
+                            Err(_) => {}
                         }
-                        buffer
-                    } else {
-                        0
-                    };
+                    }
                     Answer::Run {
                         first: run.start,
                         records,
@@ -1001,8 +1756,11 @@ mod tests {
     use crate::server::tables::storage::fs::map::write_record;
     use crate::server::tables::storage::fs::ArchiveMap;
     use crate::server::tables::walk::{
-        ArchivedWalk, Captured, Folded, NamedKeys, PageDraws, PendingWalk, ReadOn, WalkBounds, WalkRows, PACED_BOUND,
+        aligned, ArchivedWalk, Captured, Folded, KeptRecords, NamedKeys, PageDraws, PendingWalk, ReadOn, WalkBounds,
+        WalkKept, WalkRows, PACED_BOUND,
     };
+    use crate::server::tables::partitions::RecordBytes;
+    use crate::server::tables::storage::fs::map::tablet_range;
     use crate::server::ServerError;
     use crate::shared::identity::TableId;
     use futures::AsyncWriteExt;
@@ -1027,6 +1785,7 @@ mod tests {
     fn turn() -> MutexGuard<'static, ()> {
         let turn = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
         faults::hold_page_reads(TableId::of(TABLE).0, false);
+        faults::hold_read_on(false);
         turn
     }
 
@@ -1270,6 +2029,333 @@ mod tests {
             assert_eq!(read, 6 * (16 << 10) + 1024);
             map.close_all().await.unwrap();
         });
+    }
+
+    /// A key of a tablet, some way into its range
+    ///
+    /// # Arguments
+    ///
+    /// * `tablet` - The tablet
+    /// * `at` - How far into its range
+    fn key_in(tablet: u16, at: u64) -> u64 {
+        // a tablet is a key's top twelve bits
+        tablet_range(tablet).0 | at
+    }
+
+    /// Write three tablets' records as two merge jobs lay them: each job's in key order, tablet 0's three
+    /// rows' first, and the jobs 64 KiB of other bytes apart; then a third job of one of tablet 1's rows
+    /// alone, which no run of tablet 0 reaches
+    /// ([O191](../../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+    ///
+    /// Returns each record's entry, in the order written.
+    ///
+    /// # Arguments
+    ///
+    /// * `map` - The map
+    async fn write_jobs(map: &ArchiveMap) -> Vec<ArchiveEntry> {
+        let records = [
+            (Some(key_in(0, 1)), 300),
+            (Some(key_in(0, 2)), 300),
+            (Some(key_in(1, 1)), 300),
+            (Some(key_in(1, 2)), 300),
+            (Some(key_in(2, 1)), 300),
+            (Some(key_in(2, 2)), 300),
+            (None, 64 << 10),
+            (Some(key_in(0, 3)), 300),
+            (Some(key_in(1, 3)), 300),
+            (Some(key_in(2, 3)), 300),
+            (None, 64 << 10),
+            (Some(key_in(1, 4)), 300),
+        ];
+        write(map, &records, 1).await
+    }
+
+    /// A scan page's walk of one tablet, its page reading some tablets, at most `limit` partitions,
+    /// nothing resident
+    ///
+    /// # Arguments
+    ///
+    /// * `map` - The map
+    /// * `tablet` - The tablet walked
+    /// * `then` - The tablets its page reads, ascending
+    /// * `limit` - The most partitions it holds
+    fn tablet_walk(map: &Arc<ArchiveMap>, tablet: u16, then: &[u16], limit: usize) -> PendingWalk {
+        let (low, high) = tablet_range(tablet);
+        let then: Arc<[u16]> = Arc::from(then);
+        let bounds = WalkBounds {
+            tablet,
+            start: low,
+            high,
+            limit,
+            max_bytes: 1 << 20,
+            plan: true,
+            cut: false,
+            resume: None,
+            fields: false,
+            keys: None,
+            read_on: ReadOn::scan(high, Some(then.clone())),
+            counts: false,
+            spec: None,
+        };
+        // the view a scan page's walk of a tablet takes
+        let archived = ArchivedWalk::new(map.clone(), map.scan_walk(low, high, high, Some(then)));
+        PendingWalk::new(bounds, high, VecDeque::new(), archived, fold, |_, _, _, _, _| Box::pin(async { Ok(Ok(None)) }))
+    }
+
+    /// Read a scan page's walk of one tablet as its page reads it: handed the records its page keeps of
+    /// its tablet and the keys it keeps of the rest, with a budget and a device, what it leaves kept taken
+    /// back into the page's store (O191)
+    ///
+    /// # Arguments
+    ///
+    /// * `map` - The map
+    /// * `tablet` - The tablet walked
+    /// * `limit` - The most partitions it holds
+    /// * `store` - What the page keeps
+    /// * `budget` - The node's scan budget
+    /// * `device` - The device's pace
+    async fn walk_kept(
+        map: &Arc<ArchiveMap>,
+        tablet: u16,
+        limit: usize,
+        store: &mut KeptRecords,
+        budget: &Arc<Budget>,
+        device: &Arc<TablePace>,
+    ) -> Result<WalkRows, ServerError> {
+        let mut walk = tablet_walk(map, tablet, &[0, 1, 2], limit);
+        // its tablet's records, whose bytes its draws hold, and the keys of the rest
+        let own = store.split_tablet(tablet);
+        let held = own.bytes();
+        walk.hand_kept(WalkKept {
+            elsewhere: store.keys(),
+            elsewhere_bytes: store.bytes(),
+            own,
+            dropped: 0,
+        });
+        let mut page = walk
+            .finish(Steps::yielding(), Some(PageDraws::new(budget.clone(), held, held)), Some(PagePace::new(device.clone())))
+            .await?;
+        store.merge(std::mem::take(&mut page.store));
+        Ok(page)
+    }
+
+    /// A budget and a device that hold back no page of these rows
+    fn roomy() -> (Arc<Budget>, Arc<TablePace>) {
+        let budget = Budget::new("a test's scan budget", 64 << 20);
+        let device = Arc::new(TablePace::new(0, 1, 1 << 30, 1 << 30, Duration::from_millis(1_000), 4));
+        (budget, device)
+    }
+
+    /// A wave reads on only through the tails of the runs it makes already, issuing as many reads as it
+    /// does with reading on held; and the later walks of its page take what it kept with no read, reading
+    /// alone what no run of the first reached
+    /// ([O191](../../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+    #[test]
+    fn a_wave_reads_on_only_through_the_tails_of_its_runs() {
+        let _turn = turn();
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let (_conf, map) = archive_map(&temp_dir).await;
+            write_jobs(&map).await;
+            let (budget, device) = roomy();
+            let zero = vec![key_in(0, 1), key_in(0, 2), key_in(0, 3)];
+            // held: tablet 0's two runs, a job each, and nothing read on
+            faults::hold_read_on(true);
+            let mut store = KeptRecords::default();
+            let held = walk_kept(&map, 0, 1000, &mut store, &budget, &device).await.expect("a walk");
+            faults::hold_read_on(false);
+            assert_eq!(keys_of(&held, |_| 1), zero);
+            assert_eq!((held.reads, held.read_on), (2, 0));
+            assert!(store.is_empty(), "a held walk kept {:?}", store.keys());
+            // on: the same two reads, each run reading on through tablets 1's and 2's records right after it,
+            // and none of the third job's, which no run of tablet 0 reaches
+            let on = walk_kept(&map, 0, 1000, &mut store, &budget, &device).await.expect("a walk");
+            assert_eq!(keys_of(&on, |_| 1), zero);
+            assert_eq!((on.reads, on.read_on), (2, 6), "reading on added reads, or read on what no run reaches");
+            let kept = vec![key_in(1, 1), key_in(1, 2), key_in(1, 3), key_in(2, 1), key_in(2, 2), key_in(2, 3)];
+            assert_eq!(store.keys(), kept);
+            // tablet 1's walk takes its three with no read, reads the fourth alone, and reads nothing on, its
+            // tail's tablet 2 records kept already
+            let one = walk_kept(&map, 1, 1000, &mut store, &budget, &device).await.expect("a walk");
+            assert_eq!(keys_of(&one, |_| 1), vec![key_in(1, 1), key_in(1, 2), key_in(1, 3), key_in(1, 4)]);
+            assert_eq!((one.reads, one.kept, one.read_on, one.archived), (1, 3, 0, 4));
+            // and tablet 2's takes every one of its own with no read at all
+            let two = walk_kept(&map, 2, 1000, &mut store, &budget, &device).await.expect("a walk");
+            assert_eq!(keys_of(&two, |_| 1), vec![key_in(2, 1), key_in(2, 2), key_in(2, 3)]);
+            assert_eq!((two.reads, two.kept), (0, 3));
+            assert!(store.is_empty(), "records were left kept: {:?}", store.keys());
+            map.close_all().await.unwrap();
+        });
+    }
+
+    /// A later walk takes a kept record only where its own view names it: one a merge rewrote elsewhere
+    /// since it was kept is let go and read where it moved, as a page reads a record compacted under it
+    /// (O191, `a_compaction_under_a_page_is_read_where_it_moved`)
+    #[test]
+    fn a_later_walk_takes_a_kept_record_only_where_its_view_names_it() {
+        let _turn = turn();
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let (_conf, map) = archive_map(&temp_dir).await;
+            write_jobs(&map).await;
+            let (budget, device) = roomy();
+            let mut store = KeptRecords::default();
+            walk_kept(&map, 0, 1000, &mut store, &budget, &device).await.expect("a walk");
+            assert!(store.keys().contains(&key_in(1, 2)));
+            // a merge rewrites one of tablet 1's kept partitions into a new archive and repoints it
+            *map.active.borrow_mut() = Uuid::new_v4();
+            write(&map, &[(Some(key_in(1, 2)), 300)], 2).await;
+            // its walk takes the two kept where its view names them, and reads the moved one where it is now
+            let one = walk_kept(&map, 1, 1000, &mut store, &budget, &device).await.expect("a walk");
+            let version = |key: u64| if key == key_in(1, 2) { 2 } else { 1 };
+            assert_eq!(keys_of(&one, version), vec![key_in(1, 1), key_in(1, 2), key_in(1, 3), key_in(1, 4)]);
+            assert_eq!((one.kept, one.kept_dropped), (2, 1));
+            assert_eq!(one.reads, 2, "the moved record and the fourth, a read each");
+            map.close_all().await.unwrap();
+        });
+    }
+
+    /// A record read on that fails its checksum is never kept and never fails the walk that read it on,
+    /// whose own tablet is all it answers for; its own tablet's walk reads it alone, refused as a read of
+    /// it alone is (O191)
+    #[test]
+    fn a_refused_record_read_on_is_never_kept() {
+        let _turn = turn();
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let (conf, map) = archive_map(&temp_dir).await;
+            let written = write_jobs(&map).await;
+            // tablet 2's first record flipped on disk
+            flip_a_byte(&conf, &written[4]);
+            let (budget, device) = roomy();
+            let mut store = KeptRecords::default();
+            let zero = walk_kept(&map, 0, 1000, &mut store, &budget, &device).await.expect("a walk beside a corrupt record");
+            assert_eq!(keys_of(&zero, |_| 1), vec![key_in(0, 1), key_in(0, 2), key_in(0, 3)]);
+            assert_eq!(zero.read_on, 5);
+            assert!(!store.keys().contains(&key_in(2, 1)), "a refused record was kept");
+            // tablet 2's walk reads it alone and is refused by it, naming it
+            let refused = walk_kept(&map, 2, 1000, &mut store, &budget, &device)
+                .await
+                .expect_err("a corrupt record was handed out");
+            assert!(
+                matches!(refused, ServerError::Shoal(ShoalError::CorruptArchive { partition_id, .. }) if partition_id == key_in(2, 1)),
+                "{refused:?}"
+            );
+            map.close_all().await.unwrap();
+        });
+    }
+
+    /// A wave whose budget has no room at once for what it would read on reads its own runs alone, as
+    /// it would with reading on held, waiting for nothing: what it reads on is never what sheds or slows
+    /// it (O191)
+    #[test]
+    fn a_wave_with_no_room_to_read_on_reads_its_own_runs_alone() {
+        let _turn = turn();
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let (_conf, map) = archive_map(&temp_dir).await;
+            write_jobs(&map).await;
+            let (budget, device) = roomy();
+            // what tablet 0's own runs draw, read with reading on held
+            faults::hold_read_on(true);
+            let mut store = KeptRecords::default();
+            drop(walk_kept(&map, 0, 1000, &mut store, &budget, &device).await.expect("a walk"));
+            faults::hold_read_on(false);
+            let own = budget.peak();
+            // a page that drew exactly that at its admission, on a budget with no room left for anything more
+            let full = Budget::new("a test's full scan budget", 64 << 20);
+            let _rest = full.try_draw(64 << 20).expect("fits");
+            let mut walk = tablet_walk(&map, 0, &[0, 1, 2], 1000);
+            walk.hand_kept(WalkKept::default());
+            let started = Instant::now();
+            let mut page = walk
+                .finish(Steps::yielding(), Some(PageDraws::new(full.clone(), own, 0)), Some(PagePace::new(device.clone())))
+                .await
+                .expect("a walk");
+            assert_eq!(keys_of(&page, |_| 1), vec![key_in(0, 1), key_in(0, 2), key_in(0, 3)]);
+            assert_eq!((page.reads, page.read_on), (2, 0));
+            assert!(page.store.is_empty(), "a wave with no room read on {:?}", page.store.keys());
+            assert!(started.elapsed() < Duration::from_millis(200), "the wave waited for room to read on");
+            store.merge(std::mem::take(&mut page.store));
+            map.close_all().await.unwrap();
+        });
+    }
+
+    /// A walk that ends at its bounds before a kept record leaves it kept, for its next walk (O191)
+    #[test]
+    fn a_walk_that_ends_at_its_bounds_leaves_its_kept_records_kept() {
+        let _turn = turn();
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let (_conf, map) = archive_map(&temp_dir).await;
+            write_jobs(&map).await;
+            let (budget, device) = roomy();
+            let mut store = KeptRecords::default();
+            walk_kept(&map, 0, 1000, &mut store, &budget, &device).await.expect("a walk");
+            // a walk of tablet 1 bounded to one partition takes its first kept record and ends
+            let one = walk_kept(&map, 1, 1, &mut store, &budget, &device).await.expect("a walk");
+            assert_eq!(keys_of(&one, |_| 1), vec![key_in(1, 1)]);
+            assert_eq!((one.kept, one.reads, one.next), (1, 0, Some(key_in(1, 1))));
+            // the rest of its tablet's are kept still, beside tablet 2's
+            assert_eq!(
+                store.keys(),
+                vec![key_in(1, 2), key_in(1, 3), key_in(2, 1), key_in(2, 2), key_in(2, 3)]
+            );
+            map.close_all().await.unwrap();
+        });
+    }
+
+    /// A page's kept records hold permits covering exactly their bytes: split off a walk's draws as it
+    /// ends, a tablet's split off them for its walk, and given back as they are let go, the budget's use
+    /// moving only as records go (O191)
+    #[test]
+    fn kept_records_hold_permits_covering_exactly_their_bytes() {
+        let budget = Budget::new("a test's scan budget", 1 << 20);
+        let record = |tablet: u16, at: u64| {
+            let entry = ArchiveEntry {
+                key: key_in(tablet, at),
+                archive: Uuid::nil(),
+                offset: at * 512,
+                size: 300,
+            };
+            (entry, RecordBytes::from(aligned(&[7u8; 300])))
+        };
+        // three records a walk read on, its draws holding them among 4 KiB
+        let mut walked = KeptRecords::default();
+        for (tablet, at) in [(1, 1), (1, 2), (2, 1)] {
+            let (entry, bytes) = record(tablet, at);
+            assert!(walked.insert(entry, bytes).is_none());
+        }
+        let mut drawn = vec![budget.try_draw(4096).expect("fits")];
+        let held = walked.cover_from(&mut drawn, 4096);
+        assert_eq!(held, 4096 - 900, "the walk held its store's bytes besides its own");
+        assert_eq!(drawn.iter().map(|permit| permit.bytes()).sum::<u64>(), 4096 - 900);
+        assert_eq!(budget.used(), 4096, "covering a store drew or gave back");
+        // the page keeps it; tablet 1's split off for its walk, the budget's use as it was
+        let mut store = KeptRecords::default();
+        assert_eq!(store.merge(walked), 0);
+        let mut one = store.split_tablet(1);
+        assert_eq!((one.len(), one.bytes(), store.len(), store.bytes()), (2, 600, 1, 300));
+        assert_eq!(budget.used(), 4096);
+        // the walk's permits taken as its own draws, its records the page's again with them
+        let permits = one.take_permits();
+        assert_eq!(permits.iter().map(|permit| permit.bytes()).sum::<u64>(), 600);
+        drop(permits);
+        assert_eq!(budget.used(), 4096 - 600);
+        // a record kept twice keeps one, its second permit's bytes given back
+        let mut twice = KeptRecords::default();
+        let (entry, bytes) = record(2, 1);
+        twice.insert(entry, bytes);
+        let mut more = vec![budget.try_draw(300).expect("fits")];
+        twice.cover_from(&mut more, 300);
+        assert_eq!(store.merge(twice), 1);
+        assert_eq!((store.len(), budget.used()), (1, 4096 - 600));
+        // a tablet passed lets its records go, and a page that waits lets go of every one
+        assert_eq!(store.forget_before(key_in(3, 0)), 1);
+        assert_eq!(budget.used(), 4096 - 900);
+        assert_eq!(store.forget_all(), 0);
+        drop(drawn);
+        assert_eq!(budget.used(), 0);
     }
 
     /// A fields record that fails its checksum, or whose archive is gone while the map names it, is

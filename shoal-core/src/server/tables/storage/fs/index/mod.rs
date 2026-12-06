@@ -78,6 +78,20 @@ struct DeltaCopy {
 }
 
 impl DeltaCopy {
+    /// A copy with room for some entries in a buffer of its own, never one the thread kept for its
+    /// loop's captures: a walk's look-on view, made off the loop beside its own view
+    /// ([O191](../../../../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - The entries it is to hold
+    fn fresh(count: usize) -> Self {
+        // a buffer of its own, which its drop may still keep for the thread's next scan
+        DeltaCopy {
+            entries: VecDeque::with_capacity(count),
+        }
+    }
+
     /// A copy with room for some entries: a kept buffer if the thread has one, else a fresh one
     ///
     /// # Arguments
@@ -854,7 +868,7 @@ impl PagedIndex {
             ScanRanges::Many(Vec::new())
         };
         // read ahead no further than the walk will ask, and never behind its own range
-        self.scan_ahead_from(began, ranges, Some((to.max(high), then)))
+        self.scan_ahead_from(began, ranges, Some((to.max(high), then)), true)
     }
 
     /// A walk page's view of some named keys, its cursors reading through the scans' cache the page of
@@ -869,7 +883,27 @@ impl PagedIndex {
     pub fn scan_points(&self, points: Arc<[u64]>) -> Scan {
         let began = Instant::now();
         // a read ahead to the least key reads nothing past each key's own page, and keeps that page
-        self.scan_ahead_from(began, ScanRanges::Points(points), Some((0, None)))
+        self.scan_ahead_from(began, ScanRanges::Points(points), Some((0, None)), true)
+    }
+
+    /// A walk's look-on view of the tablets its page reads after its own: their ranges, its cursors
+    /// taking the pages the scans' cache holds, and a delta buffer of its own, never one its thread
+    /// keeps for its loop's captures
+    /// ([O191](../../../../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+    ///
+    /// A walk reads it with `try_next` alone, so a page the cache does not hold ends it, and it reads
+    /// nothing of the device.
+    ///
+    /// # Arguments
+    ///
+    /// * `ranges` - The tablets' ranges, each inclusive
+    #[must_use]
+    pub fn scan_look_on(&self, ranges: Vec<(u64, u64)>) -> Scan {
+        let began = Instant::now();
+        // its cursors read through the scans' cache, as far as its last key at most
+        let ranges = normalize(ranges);
+        let to = ranges.last().map_or(0, |(_, high)| *high);
+        self.scan_ahead_from(began, ScanRanges::Many(ranges), Some((to, None)), false)
     }
 
     /// The live chains of one key range in key order, as the index stands now
@@ -902,7 +936,7 @@ impl PagedIndex {
     /// * `began` - When the scan was asked for
     /// * `ranges` - Its ranges, each inclusive, sorted and disjoint
     fn scan_from(&self, began: Instant, ranges: ScanRanges) -> Scan {
-        self.scan_ahead_from(began, ranges, None)
+        self.scan_ahead_from(began, ranges, None, true)
     }
 
     /// A scan of some ranges as the index stands now, its cursors reading ahead through the scans'
@@ -915,7 +949,23 @@ impl PagedIndex {
     /// * `ranges` - The ranges
     /// * `ahead` - The last key whose every page a walk's cursors may read ahead to, and the tablets
     ///   whose pages alone they may read on through past it; none for no read ahead
-    fn scan_ahead_from(&self, began: Instant, ranges: ScanRanges, ahead: Option<(u64, Option<Arc<[u16]>>)>) -> Scan {
+    /// * `pooled` - Whether its copy of the delta may take a buffer its thread kept, which only a scan
+    ///   its loop takes does (O191)
+    fn scan_ahead_from(
+        &self,
+        began: Instant,
+        ranges: ScanRanges,
+        ahead: Option<(u64, Option<Arc<[u16]>>)>,
+        pooled: bool,
+    ) -> Scan {
+        // a buffer its thread kept, or one of its own
+        let room = |count: usize| {
+            if pooled {
+                DeltaCopy::with_room(count)
+            } else {
+                DeltaCopy::fresh(count)
+            }
+        };
         // each part of the scan's start timed by the wall, so a walk page's capture can say which
         // held its view (item 353): a read through the vDSO a part
         let delta = self.delta.borrow();
@@ -932,7 +982,7 @@ impl PagedIndex {
             // a walk of named keys' points, each looked up alone (O197)
             ScanRanges::Points(points) => {
                 let count = points.iter().filter(|key| delta.contains_key(key)).count();
-                let mut copy = DeltaCopy::with_room(count);
+                let mut copy = room(count);
                 copy.entries.extend(
                     points
                         .iter()
@@ -942,7 +992,7 @@ impl PagedIndex {
             }
             ScanRanges::One(..) | ScanRanges::Many(_) => {
                 let count: usize = parts.iter().map(|(low, high)| delta.range(*low..=*high).count()).sum();
-                let mut copy = DeltaCopy::with_room(count);
+                let mut copy = room(count);
                 copy.entries.extend(
                     parts
                         .iter()

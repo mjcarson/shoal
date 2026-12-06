@@ -102,6 +102,35 @@ page over hundreds of small tablets holds about what its partitions do. A page's
 with it, drawn in its turn before it reached a loop; every later one waits a quarter second for room
 in the scan queue, never on the loop.
 
+### What a page keeps for its later walks (O191)
+
+Since [O191](../appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job)
+a walk's waves read on into the page's later tablets' records lying right after their own runs
+([F125](page-reads-in-runs.md#reading-on-into-the-pages-next-tablets-o191)), and **the page keeps those
+verified records for the walks of their tablets** (`PageTask::store`, a `KeptRecords`):
+
+- **Between walks the page holds them with the permits that cover exactly their bytes**, never appended
+  to its answer's draws (`ScanRead::drawn`).
+- **A walk is handed only its own tablet's kept records** (`WalkKept`), the bytes it would read anyway,
+  with their permits split off (`Permit::split_off`, which moves bytes between permits and leaves the
+  budget's `used` as it is), and the keys the page keeps of its other tablets, which it reads none of on.
+  Kept records of later tablets never enter a walk, whose checks of what a page could ever hold would
+  count them and refuse a client a partition it would never ask again.
+- **The handover travels by move**: `WalkCall`, the queued capture, `start_reads`, `PendingWalk`, through
+  O174's taken-ahead tablets' reads too, but never into a tablet captured ahead. In `start_reads` its
+  bytes are held, never free room: the walk's draws count them drawn and held, its permits among the
+  walk's own, after the capture's excess is judged.
+- **Back to the page.** A walk hands back what it left and what it read on (`WalkPage::store`), its bytes
+  split off its draws once (`KeptRecords::cover_from`), so its answer's draws hold what its partitions
+  do. The page takes it out before anything ends the walk and merges it into its own; every other way out
+  of a walk drops it: routed elsewhere, an empty range, a refusal, a tablet moved, a shard stopping.
+- **What it forgets.** The records of keys its walks have passed, at each walk's start, their permits
+  shrunk by exactly their bytes. **Every record before it waits for room**: a tablet's draw tries the
+  budget first and, refused, lets what the page keeps go before it waits, and so does a chunk's draw of a
+  page answered in rows or entries, through the `given_up` its draw asks only before waiting
+  ([item 374](../appendix/resolved/scan-draws-held-and-waited.md)'s rule). And every record with the page,
+  however it ends, counted as `kept_dropped` on its shard.
+
 ## Design choices
 
 **The page is a task over the walk, not a second reader.** Everything M23 built for a scan's page of
@@ -132,6 +161,12 @@ refused, by the refusal it met.
 of the page already read part of is never refused: a later walk's refusal ends the page at the key the last
 walk left it at ([item 429](../appendix/resolved/sub-walks-to-the-pages-bound.md)).
 
+**Kept records are the page's, a walk's draws holding them only while it walks (O191).** A page's
+answer carries its partitions' draws to its client's write and drops them there. A record kept for a
+later walk would ride that answer and be given back while the page still holds it, or hold a draw the
+answer never needs; so its permits stay with the page between walks, and a walk counts the bytes of
+the records it is handed as its own held bytes until it ends.
+
 **Bounds are soft by a partition.** The walk hands a partition out whole, so a page passes its rows or
 its bytes by the last one. The step after this one cuts a sorted partition too large for any page.
 
@@ -161,7 +196,14 @@ reads. Giving the excess back after each tablet keeps one budget honest instead 
 - **The deadline is judged between tablets.** A tablet's page under way is finished first, and a
   paced one ends itself after a second of waiting for its device.
 - **A page reads one tablet at a time.** Its reads within a tablet are in flight together
-  ([F125](page-reads-in-runs.md)); tablets are not.
+  ([F125](page-reads-in-runs.md)); tablets are not. ~~Each tablet's walk reads its own records alone.~~
+  Since [O191](../appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job)
+  a walk's runs read on into its page's next tablets' records lying right after them, which the page keeps
+  for their walks, at most a quarter of the scan budget.
+- **A walk holds what it read on until it ends (O191).** Only its last wave reads on, so no wave of it waits
+  for room after, but a draw of its merge's may: a partition read alone, or a fold over fragments making its
+  pieces. That draw waits holding what the wave read on, up to its page's cap; the page lets go of what it
+  keeps before its own draws wait.
 - ~~**Each tablet read is a capture step of the loop's second inbox**, as a walk's page of it is, so a
   table of many small tablets takes a step a tablet.~~ Since
   [O174](../appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything)
@@ -190,6 +232,8 @@ reads. Giving the excess back after each tablet keeps one budget honest instead 
 - **Nothing is awaited on the loop for a page**: its draws and its tablets' answers are awaited in
   its task.
 - **A tablet's draws are shrunk to what its page holds before the next tablet draws.**
+- **A page's kept records are covered by permits of their own, never its answer's (O191)**, a walk is
+  handed only its own tablet's, and **a page never holds what it kept while it waits for room**.
 
 ## Performance
 
@@ -226,6 +270,12 @@ as high, the same scan work done in a sixteenth of the time; over one window hol
 | `a_capture_ahead_answers_only_the_walk_it_was_taken_for` | `shoal-core`, `shard/walk.rs` | O174: a tablet taken ahead answers a walk of another kind, floor or bound, or a copy installed, moved or behind since its capture |
 | `a_lowered_page_ends_at_its_lower_bound_and_is_never_raised` | `shoal-core`, `tables/walk/reads.rs` | O174: a tablet taken ahead is read past the bounds its walk asks, or raised past what its capture took |
 | `a_warmed_run_of_small_captures_allocates_nothing` | `shoal-core`, `tables/walk.rs` | O174: a step's run of small captures asks the allocator for deques on the loop, or an empty capture takes a kept one |
+| `a_permit_split_keeps_the_budgets_use` | `shoal-core`, `budget.rs` | O191: splitting a permit draws or gives back, or a part gives back another's bytes |
+| `kept_records_hold_permits_covering_exactly_their_bytes` | `shoal-core`, `tables/walk/reads.rs` | O191: a page's kept records are covered by more or less than their bytes as a walk ends, a tablet's are split off, a record kept twice is kept once, or a record let go keeps its room |
+| `a_scattered_listing_reads_on_and_lists_every_entry_once` | `shoal`, `listings.rs` | O191: a listing over fields records scattered by merge job lists an entry twice or not at all with reading on held or on, or reads as many archive reads with it on, or keeps nothing |
+| `a_pages_kept_records_go_with_it` | `shoal`, `listings.rs` | O191: the scan budget holds kept records after a listing ends whole, in pages too small to take them, or given up |
+| `a_corrupt_fields_record_read_on_falls_back_to_its_base` | `shoal`, `listings.rs` | O191: a corrupt fields record read on is kept, fails the walk that read it on, or keeps its entry from falling back to its whole record |
+| `tablets_taken_ahead_take_what_their_page_kept` | `shoal`, `scan_aggregates.rs` | O174 and O191: a tablet captured ahead of its walk takes none of the records its page kept |
 
 ## Related
 
@@ -237,3 +287,5 @@ as high, the same scan work done in a sixteenth of the time; over one window hol
 - [F132](whole-partitions-in-answers.md), the body a page's partitions are written as
 - [O174](../appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything),
   a page's small tablets captured several to a step
+- [O191](../appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job),
+  what a page keeps of what its walks read on
