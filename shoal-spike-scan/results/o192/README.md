@@ -8,9 +8,9 @@ is X21's finding that a segment's merge held its shard's thread for milliseconds
 and built in this order:
 
 1. **O192's acceptance** put on its reef node before any code.
-2. **The harness, side A**, committed alone (`5f71ec1f`). `what_a_merge_holds` in `shoal/tests/merge_holds.rs`
+2. **The harness, side A**, committed alone (`5f71ec1f`). [`what_a_merge_holds`](code:shoal/tests/merge_holds.rs::what_a_merge_holds) in `shoal/tests/merge_holds.rs`
    is X21's writes leg in the product's own tree: a cluster of one in process, every insert a new partition through
-   a tablet group's apply, every merge a segment's. `faults::time_merge_polls` times every poll of every compaction
+   a tablet group's apply, every merge a segment's. [`faults::time_merge_polls`](code:shoal-core/src/server/faults.rs::time_merge_polls) times every poll of every compaction
    job by its own cpu, under the phases it ran in, each compactor marking its phase as it goes. Its quick pass on side
    A reproduced X21's holds and named the phases holding them (below).
 3. **[The predictions](predictions.md)**, written before any run of side B, and a second part before the full runs.
@@ -18,12 +18,12 @@ and built in this order:
    [Compaction](../../../docs/src/storage/compaction.md#a-merge-gives-its-shard-up-between-items) page):
    - **a queue a merge runs in**, `MergePriority`, at medium's 500 shares and the write queue's 500 µs goal, since
      medium's 100 ms goal made no yield real;
-   - **a step** (`steps::merge_step`) after every frame, partition, fields record and repointed entry, and every 64
+   - **a step** ([`steps::merge_step`](code:shoal-core/src/server/steps.rs::merge_step)) after every frame, partition, fields record and repointed entry, and every 64
      keys of the map's `lookup_many`, stage and run merges;
    - **a segment read in spans of 512 KiB**, since a buffered read's kernel copy runs in the poll that submits it;
    - **the sort by keys** in runs of 2,048, merged by a heap as the write loop takes them.
 
-   `faults::hold_merge_yields` runs a node as it was: its compactor in medium, no step taken, a segment in one read
+   [`faults::hold_merge_yields`](code:shoal-core/src/server/faults.rs::hold_merge_yields) runs a node as it was: its compactor in medium, no step taken, a segment in one read
    and its keys in one sort.
 5. **In process on europa**, side B against its steps held in one binary (`inproc.sh`).
 6. **On the lab**, the reference cell's `insert100`, an A/B of two builds (`../m23-lab.sh`, `CELL_ONLY=1`).
@@ -129,3 +129,59 @@ Held: 4 (p99.9 lower, disjoint; at 256 to a third, not the 10 ms predicted), 5 (
 p99.9 between held's and 100 µs's, by 0.01). Missed: 1 (the longest under 1 ms: 1.24 and 2.84 ms), 2 (polls past
 1 ms under a hundredth: 0.126 and 0.745), 3 (polls rose 2.1 and 2.2 times, not eight to twelve, at the 500 µs goal),
 7 at 32 (1.16, not within 10%).
+
+## On the lab
+
+`../m23-lab.sh` with `CELL_ONLY=1 CELL_ARMS=insert100` (2026-12-07, 17:54 to 18:41 UTC), the reference cell's inserts as
+an A/B of two builds:
+
+- **The builds**: side A at the harness's commit `5f71ec1f` (node `25fe6cb1…`), side B at the change's `238e5801`
+  (`5ba6ec7f…`), each a worktree under `target/lab/o192` built for znver1 into its own target dir, one after the
+  other.
+- **The cluster**: M23's side cluster `m23` on the lab's three hosts at M23's cores, a factor of three, 6 GiB a node,
+  every setting its default, the WAL's segments 40 MiB.
+- **The side-rounds**: eight, A B B A A B B A, each on a cluster bootstrapped fresh: the cell's first 100,000 rows
+  preloaded, then `insert100` (32 in flight) warmed 100 s past the 970 EVOs' change of flush and measured 120 s, every
+  member's own figures read each second.
+- **The hosts**: the tmdb node stopped on each, the maintenance timers held and the governors at `performance`, all
+  put back after (`m23-host-changes.txt`); every host identical to its snapshot after the rounds (`verify`).
+- **A quick pass** first, one side-round a side with 15 s arms, ran every step; too short for a merge to land in.
+
+Medians over the four side-rounds a side, the range beside each ([every figure](lab-report.md), from
+`cell-ab-report.py` over the slimmed captures):
+
+| Figure | Side A | Side B | B / A | Disjoint |
+| --- | ---: | ---: | ---: | --- |
+| inserts a second | 3,655 [3,616, 3,669] | 3,661 [3,649, 3,671] | 1.002 | no |
+| insert p50, ms | 8.56 [8.55, 8.66] | 8.59 [8.58, 8.63] | 1.003 | no |
+| insert p99, ms | 17.19 [17.12, 17.38] | 16.95 [16.85, 17.10] | 0.986 | yes |
+| insert p99.9, ms | 31.64 [30.91, 32.58] | 21.14 [20.94, 21.30] | 0.668 | yes |
+| peak resident MiB, europa | 2,177 [2,158, 2,202] | 2,008 [1,998, 2,041] | 0.922 | yes |
+| peak resident MiB, hyperion | 2,120 [2,105, 2,140] | 1,998 [1,987, 2,026] | 0.943 | yes |
+| peak resident MiB, titan | 2,160 [2,148, 2,211] | 2,006 [1,979, 2,030] | 0.929 | yes |
+| compacting segments, mean, hyperion | 0.042 [0.034, 0.042] | 0.064 [0.051, 0.076] | 1.50 | yes |
+| compacting segments, mean, titan | 0.056 [0.034, 0.068] | 0.093 [0.008, 0.094] | 1.68 | no |
+| compacting segments, most, titan | 1.5 [1, 2] | 3.5 [1, 5] | 2.33 | no |
+| WAL segments, mean, europa / hyperion / titan | 17.1 / 16.6 / 16.5 | 17.2 / 16.6 / 16.6 | 1.00 | no |
+| WAL syncs a second, hyperion | 674 | 673 | 0.999 | no |
+
+- **The cell's p99.9 fell a third**, 31.6 to 21.1 ms, the ranges well apart. It is the Zen1 hosts' merges'
+  holds that the cell's slowest inserts waited behind, as X21's side cluster found.
+- **Nothing else a client sees moved**: the rate, p50 and syncs the same, and p99 1.4% lower, a shade apart.
+- **The nodes peaked 6 to 8% lower in memory**, not predicted and not attributed: by reading, a merge no longer moves
+  every partition it writes into one vector to sort, nor reads its segment into one 40 MiB buffer.
+- **A merge takes longer and keeps up**: a Zen1 host had a segment compacting half as often again (0.064 against
+  0.042 on hyperion), but the WAL retained the same segments and synced at the same rate, so no merge fell behind.
+
+## O192's criteria
+
+1. Met: [`a_merge_ends_its_polls_at_its_goal`](code:shoal/tests/merge_holds.rs::a_merge_ends_its_polls_at_its_goal), a debug build's longest 0.71 ms on and 23.6 ms held.
+2. Unmet: the longest poll 1.24 and 2.84 ms, past 1 ms at both depths (O214, O215).
+3. Unmet: polls past 1 ms 0.126 and 0.745 of held's, not a hundredth (O214, O215).
+4. Met: insert p99.9 0.501 and 0.325 of held's, the ranges apart.
+5. Met: insert p99 0.917 and 0.670 of held's.
+6. Met: inserts a second at 256 1.031 of held's.
+7. Met: a merge job 1.164 and 1.413 times held's.
+8. Met: the cell's p99.9 0.668 of side A's, the ranges apart.
+9. Unmet as written: p99 and the rate held, but compacting segments rose on the Zen1 hosts (a mean of 0.064 against
+   0.042 on hyperion, the ranges apart), the merge taking longer; the WAL's retained segments the same.
