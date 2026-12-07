@@ -31,6 +31,7 @@ use super::map::{
 use super::IntentLogReader;
 use crate::server::database::ShoalDatabase;
 use crate::server::errors::ShoalError;
+use crate::server::faults::MergePhase;
 use crate::server::messages::ServerMsg;
 use crate::server::replication::snapshot::{
     self, SnapshotManifest, SnapshotProvenance, SnapshotReader, SnapshotTrailer, SnapshotWriter,
@@ -1048,8 +1049,44 @@ pub struct FileSystemCompactor<T: IntentReadSupport<R>, R: PartitionKeySupport, 
     /// ([F43](../../../../../docs/src/features/node-recovery.md)); empty after a restart, when
     /// the loop's checkpoint stands in for it.
     merged: HashMap<GroupId, WalLogId>,
+    /// The phase the job in progress is in and the phases its current poll ran in, which a timed poll is
+    /// counted under ([O192](../../../../../../docs/src/appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll))
+    poll_phases: Rc<PollPhases>,
     /// The row type this table contains
     row_kind: PhantomData<R>,
+}
+
+/// The phase a compaction job is in and the phases its current poll ran in, read as each timed poll ends
+/// ([O192](../../../../../../docs/src/appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll))
+///
+/// A compactor's own, never a thread's: two tables' compactors on one shard interleave their polls.
+#[derive(Debug, Default)]
+struct PollPhases {
+    /// The phase the job is in, its bit
+    current: std::cell::Cell<u16>,
+    /// The bits of every phase entered since the last poll ended
+    touched: std::cell::Cell<u16>,
+}
+
+impl PollPhases {
+    /// Enter a phase
+    ///
+    /// # Arguments
+    ///
+    /// * `phase` - The phase
+    fn enter(&self, phase: crate::server::faults::MergePhase) {
+        // the job is in it now, and the poll ran in it
+        self.current.set(phase.bit());
+        self.touched.set(self.touched.get() | phase.bit());
+    }
+
+    /// The phases the poll ending now ran in, the one it resumed in among them, and none kept for the next
+    fn take(&self) -> u16 {
+        // what it entered and where it began, then only where the next one begins
+        let ran = self.touched.get() | self.current.get();
+        self.touched.set(0);
+        ran
+    }
 }
 
 /// How long a merge's following of its partitions in its table's order index holds its core before it gives it up,
@@ -1198,6 +1235,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                     .clamp(1, 99),
             ),
             merged: HashMap::new(),
+            poll_phases: Rc::new(PollPhases::default()),
             row_kind: PhantomData,
         };
         Ok(compactor)
@@ -1278,6 +1316,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             >,
         >,
     {
+        self.poll_phases.enter(MergePhase::Load);
         let started = Instant::now();
         // what the map holds for every partition with intents, looked up at once so each index
         // page is read once; a partition the map does not name is built from its intents alone
@@ -1618,6 +1657,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
     /// * `loss` - What reading the log these intents came from already cost us
     #[instrument(name = "FileSystemCompactor::apply_intents", skip_all, err(Debug))]
     async fn apply_intents(&mut self, loss: TailLoss) -> Result<(), ServerError> {
+        self.poll_phases.enter(MergePhase::Apply);
         // start this job with whatever reading its log already discarded, so the
         // summary below counts the records we never saw alongside the ones we could
         // not apply rather than reporting only half of what went missing
@@ -1659,6 +1699,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
     /// Write parititons to disk
     #[instrument(name = "FileSystemCompactor::write_partition", skip_all, err(Debug))]
     async fn write_partition(&mut self) -> Result<Vec<u64>, ServerError> {
+        self.poll_phases.enter(MergePhase::Sort);
         // preallocate a vec to store the partition ids to mark as evictable
         let mut to_mark = Vec::with_capacity(1000);
         // get a copy of our active archive id
@@ -1696,6 +1737,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         // and the encoder of the entries it follows its table's order index by, if the index is open (Resolved #436)
         let order_encoder = self.map.order_encoder().filter(|_| self.map.order().is_some());
         // write all of our compacted partitions to disk, each a whole partition or a fragment
+        self.poll_phases.enter(MergePhase::Write);
         for (key, writing) in order {
             let partition = match writing {
                 Writing::Whole(partition) => partition,
@@ -1848,11 +1890,14 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         // a declared table's index made to follow what this job merged, and committed before any of its
         // archives can be seen: an index ahead of its archives is one a replay leaves as it is, and one
         // behind them is one a replay cannot mend (Resolved #436)
+        self.poll_phases.enter(MergePhase::Order);
         self.commit_merged_order().await?;
         // flush our current writers
+        self.poll_phases.enter(MergePhase::Sync);
         self.sync_job().await?;
         // add the archive entries for the data we just synced, each over what the map held and each
         // with the fields record the job wrote beside it (F155)
+        self.poll_phases.enter(MergePhase::Repoint);
         repoint_whole(&self.map, &mut self.entries, &mut self.fields, &self.olds);
         // the fixture dies here, its archives synced and its map repointed, its job not yet done (Resolved #436)
         crate::server::replication::install::crash_point::hit(
@@ -1871,6 +1916,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         // the job's olds are what the map held before it, and it holds what the job wrote now
         self.olds.clear();
         // flush the map's delta into a run if it is due, and begin its log again if that is
+        self.poll_phases.enter(MergePhase::Settle);
         self.settle_map().await?;
         // what it kept, rewrote and wrote, for the job's report and the process's figures (O167)
         self.phases.kept += kept;
@@ -1938,6 +1984,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         generation: u64,
         partitions: Vec<u64>,
     ) -> Result<(), ServerError> {
+        self.poll_phases.enter(MergePhase::Report);
         // build our message to mark these these nodes as evictable
         let msg = ServerMsg::MarkEvictable {
             generation,
@@ -3590,6 +3637,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
     ///
     /// * `through` - The generations the job made durable
     async fn commit_order(&self, through: super::order_index::Through) -> Result<(), JobFailure> {
+        self.poll_phases.enter(MergePhase::Order);
         // a table that declares no order has nothing to commit
         let Some(order) = self.map.order() else {
             return Ok(());
@@ -3815,6 +3863,12 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             Strategy<Validator<ArchiveValidator<'a>, SharedValidator>, rkyv::rancor::Error>,
         >,
     {
+        // the phase a timed poll of it begins in: a merge reads first, and a pass and every other job are their own
+        self.poll_phases.enter(match &job {
+            CompactionJob::IntentLog { .. } | CompactionJob::Segment { .. } => MergePhase::Read,
+            CompactionJob::Archives => MergePhase::Pass,
+            _ => MergePhase::Other,
+        });
         // handle this job
         match job {
             CompactionJob::IntentLog { path, generation } => {
@@ -4024,7 +4078,33 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             let kind = job_kind(&job);
             let started = Instant::now();
             self.phases = JobPhases::default();
-            let outcome = self.run_job(job.clone()).await;
+            // every poll timed by its own cpu where a measurement asks, each counted under the phases it ran
+            // in, a merge's whole as well (O192)
+            let merge = matches!(job, CompactionJob::Segment { .. } | CompactionJob::IntentLog { .. });
+            let timed = crate::server::faults::merge_polls_timed();
+            let outcome = if timed {
+                let phases = self.poll_phases.clone();
+                let _ = phases.take();
+                let count = move |time| crate::server::faults::count_merge_poll(phases.take(), time, merge);
+                crate::server::step_clock::CountedCpu::new(Box::pin(self.run_job(job.clone())), count).await
+            } else {
+                self.run_job(job.clone()).await
+            };
+            // and a merge's whole time, with where it went, for the measurement's job figures
+            if timed && merge && outcome.is_ok() {
+                let nanos = |time: Duration| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+                let phases = &self.phases;
+                crate::server::faults::count_merge_job(crate::server::faults::MergeJobTime {
+                    wall_ns: nanos(started.elapsed()),
+                    partitions: phases.written + phases.fragments,
+                    read_ns: nanos(phases.read),
+                    load_ns: nanos(phases.load),
+                    apply_ns: nanos(phases.apply),
+                    write_ns: nanos(phases.write),
+                    sync_ns: nanos(phases.sync),
+                    fold_ns: nanos(phases.fold),
+                });
+            }
             // and where it went: the frames read, the partitions or records read and their
             // time, the apply, the writes, the syncs and the map fold, in milliseconds
             // ([O74](../../../../../../docs/src/appendix/optimizations.md#o74-a-zen1-nodes-compactor-falls-hundreds-of-jobs-behind-under-the-bench))

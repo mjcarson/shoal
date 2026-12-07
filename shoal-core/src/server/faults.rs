@@ -2268,3 +2268,336 @@ pub fn merge_counts() -> MergeCounts {
         bytes: MERGE_BYTES_WRITTEN.load(Ordering::Relaxed),
     }
 }
+
+/// The phases of a compaction job a poll of it can run in, each a bit of the set a poll is counted under
+/// ([O192](../../../docs/src/appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergePhase {
+    /// A segment's frames or an intent log's records read and decoded, each intent under its partition
+    Read,
+    /// The partitions with intents looked up in the map and read from the archives
+    Load,
+    /// The intents applied to their partitions
+    Apply,
+    /// The partitions to write gathered and put in key order
+    Sort,
+    /// The partitions serialized and written as records, and their fields records after them
+    Write,
+    /// A declared table's order index followed and committed
+    Order,
+    /// The archive and the map's intent log synced
+    Sync,
+    /// The map pointed at what the job wrote
+    Repoint,
+    /// The map's delta flushed or its log begun again
+    Settle,
+    /// The table and the shard told what the job made durable
+    Report,
+    /// An archive pass
+    Pass,
+    /// A cut, an install, a drop, a fault or the compactor's stop
+    Other,
+}
+
+impl MergePhase {
+    /// Every phase, in the order its bit is numbered
+    pub const ALL: [MergePhase; 12] = [
+        MergePhase::Read,
+        MergePhase::Load,
+        MergePhase::Apply,
+        MergePhase::Sort,
+        MergePhase::Write,
+        MergePhase::Order,
+        MergePhase::Sync,
+        MergePhase::Repoint,
+        MergePhase::Settle,
+        MergePhase::Report,
+        MergePhase::Pass,
+        MergePhase::Other,
+    ];
+
+    /// The phase's bit in a poll's set
+    #[must_use]
+    pub fn bit(self) -> u16 {
+        // its place in `ALL`
+        1 << (self as u16)
+    }
+
+    /// The phase's name, as a measurement prints it
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        // one word each
+        match self {
+            MergePhase::Read => "read",
+            MergePhase::Load => "load",
+            MergePhase::Apply => "apply",
+            MergePhase::Sort => "sort",
+            MergePhase::Write => "write",
+            MergePhase::Order => "order",
+            MergePhase::Sync => "sync",
+            MergePhase::Repoint => "repoint",
+            MergePhase::Settle => "settle",
+            MergePhase::Report => "report",
+            MergePhase::Pass => "pass",
+            MergePhase::Other => "other",
+        }
+    }
+}
+
+/// How many phases a poll can be counted under
+const MERGE_PHASES: usize = MergePhase::ALL.len();
+
+
+/// Whether a measurement times every poll of every compaction job by its wall and its own cpu (O192)
+static MERGE_POLLS_TIMED: AtomicBool = AtomicBool::new(false);
+
+/// A merge job's polls: their count, those past 100 µs, 1 ms and 10 ms of their own cpu, and their cpu summed
+static MERGE_POLL_COUNTS: [AtomicU64; 5] = [
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+    AtomicU64::new(0),
+];
+
+/// The longest poll of a merge job by its own cpu and by its wall, in nanoseconds
+static MERGE_POLL_LONGEST: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// A zeroed counter a phase, for the statics below
+#[allow(clippy::declare_interior_mutable_const)]
+const NO_POLLS: AtomicU64 = AtomicU64::new(0);
+
+/// Every job's polls past 100 µs of their own cpu that ran in each phase, a poll counted under each it ran in
+static MERGE_PHASE_PAST_100US: [AtomicU64; MERGE_PHASES] = [NO_POLLS; MERGE_PHASES];
+
+/// Every job's polls past 1 ms of their own cpu that ran in each phase
+static MERGE_PHASE_PAST_1MS: [AtomicU64; MERGE_PHASES] = [NO_POLLS; MERGE_PHASES];
+
+/// Every job's polls past 1 ms of their own cpu that ran in that phase alone
+static MERGE_PHASE_PAST_1MS_ALONE: [AtomicU64; MERGE_PHASES] = [NO_POLLS; MERGE_PHASES];
+
+/// The longest poll's own cpu that ran in each phase, in nanoseconds
+static MERGE_PHASE_LONGEST: [AtomicU64; MERGE_PHASES] = [NO_POLLS; MERGE_PHASES];
+
+/// The merge jobs run, their walls summed and the longest, the partitions they wrote, and the walls of their
+/// read, load, apply, write, sync and map fold phases summed, in nanoseconds
+static MERGE_JOBS: [AtomicU64; 10] = [NO_POLLS; 10];
+
+/// Time every poll of every compaction job, or stop
+///
+/// Timed, each poll costs two reads of its thread's cpu clock, a system call each, so nothing but a
+/// measurement or a test arms it. A compactor reads it as each job starts. Process wide: a test that sets it
+/// runs in a binary of its own or takes a turn.
+///
+/// # Arguments
+///
+/// * `timed` - Whether every poll is timed
+pub fn time_merge_polls(timed: bool) {
+    MERGE_POLLS_TIMED.store(timed, Ordering::Release);
+}
+
+/// Whether a measurement times every poll of every compaction job
+#[must_use]
+pub fn merge_polls_timed() -> bool {
+    // one load
+    MERGE_POLLS_TIMED.load(Ordering::Acquire)
+}
+
+/// Raise a maximum to a value if it is larger
+///
+/// # Arguments
+///
+/// * `max` - The maximum
+/// * `value` - The value
+fn raise_to(max: &AtomicU64, value: u64) {
+    // a load and, only when it is larger, a swap
+    max.fetch_max(value, Ordering::Relaxed);
+}
+
+/// Count one poll of a compaction job
+///
+/// # Arguments
+///
+/// * `phases` - The set of phases it ran in, each a phase's bit
+/// * `time` - Its wall and its own cpu
+/// * `merge` - Whether it was a merge's, a segment's or an intent log's, which alone the job counts take
+pub fn count_merge_poll(phases: u16, time: crate::server::step_clock::PollTime, merge: bool) {
+    let cpu = time.cpu_ns;
+    // a merge's polls counted whole, past each bound and at their longest
+    if merge {
+        MERGE_POLL_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        MERGE_POLL_COUNTS[4].fetch_add(cpu, Ordering::Relaxed);
+        for (at, bound) in [(1, 100_000), (2, 1_000_000), (3, 10_000_000)] {
+            if cpu > bound {
+                MERGE_POLL_COUNTS[at].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        raise_to(&MERGE_POLL_LONGEST[0], cpu);
+        raise_to(&MERGE_POLL_LONGEST[1], time.wall_ns);
+    }
+    // and every job's long polls under each phase they ran in, a merge's or not
+    if cpu <= 100_000 {
+        return;
+    }
+    let alone = phases.count_ones() == 1;
+    for phase in MergePhase::ALL {
+        if phases & phase.bit() == 0 {
+            continue;
+        }
+        let at = phase as usize;
+        MERGE_PHASE_PAST_100US[at].fetch_add(1, Ordering::Relaxed);
+        if cpu > 1_000_000 {
+            MERGE_PHASE_PAST_1MS[at].fetch_add(1, Ordering::Relaxed);
+            if alone {
+                MERGE_PHASE_PAST_1MS_ALONE[at].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        raise_to(&MERGE_PHASE_LONGEST[at], cpu);
+    }
+}
+
+/// What one merge job took, from its start to its end, and where its wall went
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MergeJobTime {
+    /// Its wall, in nanoseconds
+    pub wall_ns: u64,
+    /// The partitions it wrote, whole or as fragments
+    pub partitions: u64,
+    /// Its read phase's wall
+    pub read_ns: u64,
+    /// Its load phase's wall
+    pub load_ns: u64,
+    /// Its apply's wall
+    pub apply_ns: u64,
+    /// Its writes' wall, the sort among them
+    pub write_ns: u64,
+    /// Its syncs' wall
+    pub sync_ns: u64,
+    /// Its map fold's wall
+    pub fold_ns: u64,
+}
+
+/// Count one merge job run to its end while every poll is timed
+///
+/// # Arguments
+///
+/// * `job` - What it took
+pub fn count_merge_job(job: MergeJobTime) {
+    MERGE_JOBS[0].fetch_add(1, Ordering::Relaxed);
+    MERGE_JOBS[1].fetch_add(job.wall_ns, Ordering::Relaxed);
+    raise_to(&MERGE_JOBS[2], job.wall_ns);
+    for (at, figure) in [
+        (3, job.partitions),
+        (4, job.read_ns),
+        (5, job.load_ns),
+        (6, job.apply_ns),
+        (7, job.write_ns),
+        (8, job.sync_ns),
+        (9, job.fold_ns),
+    ] {
+        MERGE_JOBS[at].fetch_add(figure, Ordering::Relaxed);
+    }
+}
+
+/// The long polls that ran in one phase
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PhasePolls {
+    /// The phase
+    pub name: &'static str,
+    /// Polls past 100 µs of their own cpu that ran in it
+    pub past_100us: u64,
+    /// Polls past 1 ms that ran in it
+    pub past_1ms: u64,
+    /// Polls past 1 ms that ran in it alone
+    pub past_1ms_alone: u64,
+    /// The longest poll's own cpu that ran in it, in nanoseconds
+    pub longest_ns: u64,
+}
+
+/// Every compaction job's polls since the counts were last reset, as a measurement reads them (O192)
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MergePolls {
+    /// A merge's polls
+    pub polls: u64,
+    /// Those past 100 µs of their own cpu
+    pub past_100us: u64,
+    /// Those past 1 ms
+    pub past_1ms: u64,
+    /// Those past 10 ms
+    pub past_10ms: u64,
+    /// Their own cpu summed, in nanoseconds
+    pub cpu_ns: u64,
+    /// The longest's own cpu, in nanoseconds
+    pub longest_cpu_ns: u64,
+    /// The longest by its wall, in nanoseconds
+    pub longest_wall_ns: u64,
+    /// Every job's long polls by the phases they ran in, in `MergePhase::ALL`'s order
+    pub phases: Vec<PhasePolls>,
+    /// The merge jobs run to their end
+    pub jobs: u64,
+    /// Their walls summed, in nanoseconds
+    pub job_wall_ns: u64,
+    /// The longest's wall
+    pub job_wall_max_ns: u64,
+    /// The partitions they wrote
+    pub job_partitions: u64,
+    /// Their read, load, apply, write, sync and map fold phases' walls summed, in nanoseconds
+    pub job_phase_ns: [u64; 6],
+}
+
+/// Every compaction job's polls counted since the last reset, every shard's and every table's
+#[must_use]
+pub fn merge_polls() -> MergePolls {
+    // each counter as it stands
+    let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+    MergePolls {
+        polls: load(&MERGE_POLL_COUNTS[0]),
+        past_100us: load(&MERGE_POLL_COUNTS[1]),
+        past_1ms: load(&MERGE_POLL_COUNTS[2]),
+        past_10ms: load(&MERGE_POLL_COUNTS[3]),
+        cpu_ns: load(&MERGE_POLL_COUNTS[4]),
+        longest_cpu_ns: load(&MERGE_POLL_LONGEST[0]),
+        longest_wall_ns: load(&MERGE_POLL_LONGEST[1]),
+        phases: MergePhase::ALL
+            .iter()
+            .map(|phase| {
+                let at = *phase as usize;
+                PhasePolls {
+                    name: phase.name(),
+                    past_100us: load(&MERGE_PHASE_PAST_100US[at]),
+                    past_1ms: load(&MERGE_PHASE_PAST_1MS[at]),
+                    past_1ms_alone: load(&MERGE_PHASE_PAST_1MS_ALONE[at]),
+                    longest_ns: load(&MERGE_PHASE_LONGEST[at]),
+                }
+            })
+            .collect(),
+        jobs: load(&MERGE_JOBS[0]),
+        job_wall_ns: load(&MERGE_JOBS[1]),
+        job_wall_max_ns: load(&MERGE_JOBS[2]),
+        job_partitions: load(&MERGE_JOBS[3]),
+        job_phase_ns: [
+            load(&MERGE_JOBS[4]),
+            load(&MERGE_JOBS[5]),
+            load(&MERGE_JOBS[6]),
+            load(&MERGE_JOBS[7]),
+            load(&MERGE_JOBS[8]),
+            load(&MERGE_JOBS[9]),
+        ],
+    }
+}
+
+/// Start every compaction job's poll counts again, maxima among them, so a window reads its own
+pub fn reset_merge_polls() {
+    // every counter and maximum back to nothing
+    for counter in MERGE_POLL_COUNTS
+        .iter()
+        .chain(MERGE_POLL_LONGEST.iter())
+        .chain(MERGE_PHASE_PAST_100US.iter())
+        .chain(MERGE_PHASE_PAST_1MS.iter())
+        .chain(MERGE_PHASE_PAST_1MS_ALONE.iter())
+        .chain(MERGE_PHASE_LONGEST.iter())
+        .chain(MERGE_JOBS.iter())
+    {
+        counter.store(0, Ordering::Relaxed);
+    }
+}

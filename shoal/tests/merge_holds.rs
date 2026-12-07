@@ -1,0 +1,590 @@
+//! What a segment's merge holds its shard's thread for, every poll of every compaction job timed by its own cpu,
+//! beside inserts of new partitions on a cluster of one
+//! ([O192](../../docs/src/appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll))
+//!
+//! Its own binary, since it arms process-wide switches (`faults::time_merge_polls`), and its tests take a turn.
+//!
+//! `what_a_merge_holds` is a timing, printed and judged by nobody, run on its own in release, X21's writes leg in
+//! the product's own tree: a node of a cluster of one in this process, every insert a new partition through a
+//! tablet group's apply and every merge a segment's, `depth` inserts in flight through a warmup and a measured
+//! window, one JSON line a run. Its binary picks its allocator at its first allocation, the system's or mimalloc,
+//! as a deployed node runs it:
+//!
+//! `SHOAL_MERGE_HOLD_DIR=/optane/o192 SHOAL_MERGE_HOLD_ALLOCATOR=mimalloc MIMALLOC_PURGE_DELAY=100 cargo test --release -p shoal --test merge_holds -- --ignored --nocapture what_a_merge_holds`
+//!
+//! Its runs are named by the environment: `MERGE_HOLD_SHARDS` (`4`), `MERGE_HOLD_EXCLUDE_CORES` (the physical
+//! cores no shard takes, `12,13,14,15`), `MERGE_HOLD_CLIENT_CPUS` (the cpus the client's threads run on,
+//! `12,13,14,15`), `MERGE_HOLD_DEPTHS` (`32,256`), `MERGE_HOLD_ROUNDS` (`8`), `MERGE_HOLD_SIDES` (the sides each
+//! round runs, `on`, the tree as it is), `MERGE_HOLD_WARMUP` and `MERGE_HOLD_SECS` (`10` and `30`), `MERGE_HOLD_MEMORY` (`6GiB`),
+//! `MERGE_HOLD_SEGMENT` (the WAL segment in bytes, the product's unless set), `MERGE_HOLD_ROW` (a row's body in
+//! bytes, `1000`) and `MERGE_HOLD_LABEL` (the host, `europa`). A round runs its sides in turn, the first side
+//! moving on by one a round.
+
+use deepsize2::DeepSizeOf;
+use rkyv::{Archive, Deserialize, Serialize};
+use serde_json::{json, Value};
+use shoal::server::conf::Conf;
+use shoal::server::faults::{self, MergePolls};
+use shoal::storage::FileSystem;
+use shoal::tables::PersistentUnsortedTable;
+use shoal::ShoalPool;
+use shoal_derive::{db, ShoalUnsortedTable};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+mod utils;
+
+use utils::TestError;
+
+/// The allocator every allocation of this binary goes to, chosen once, at its first allocation
+struct Chosen;
+
+/// Which allocator was chosen: none yet, the system's, or mimalloc
+static CHOICE: AtomicU8 = AtomicU8::new(0);
+
+/// The choice standing for the system's allocator
+const SYSTEM: u8 = 1;
+
+/// The choice standing for mimalloc
+const MIMALLOC: u8 = 2;
+
+/// The allocator this binary's allocations go to, read from `SHOAL_MERGE_HOLD_ALLOCATOR` at the first of them
+/// and the same for every one after it
+fn choice() -> u8 {
+    // chosen already: one load
+    let chosen = CHOICE.load(Ordering::Relaxed);
+    if chosen != 0 {
+        return chosen;
+    }
+    // SAFETY: the name is a nul-terminated literal, and getenv reads the environment, allocating
+    // nothing, so it may be called from inside an allocation
+    let named = unsafe { libc::getenv(c"SHOAL_MERGE_HOLD_ALLOCATOR".as_ptr()) };
+    // SAFETY: a pointer getenv did not return null for is a nul-terminated string it holds
+    let picked = if !named.is_null() && unsafe { std::ffi::CStr::from_ptr(named) }.to_bytes() == b"mimalloc" {
+        MIMALLOC
+    } else {
+        SYSTEM
+    };
+    // the first thread to choose decides for every other, which would choose the same
+    match CHOICE.compare_exchange(0, picked, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => picked,
+        Err(chosen) => chosen,
+    }
+}
+
+// SAFETY: every call goes to one allocator, the one chosen at the first, so a block is always
+// freed or grown by the allocator that made it
+unsafe impl GlobalAlloc for Chosen {
+    /// A block from the chosen allocator
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's contract is passed on whole
+        unsafe {
+            match choice() {
+                MIMALLOC => mimalloc::MiMalloc.alloc(layout),
+                _ => System.alloc(layout),
+            }
+        }
+    }
+
+    /// A zeroed block from the chosen allocator
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's contract is passed on whole
+        unsafe {
+            match choice() {
+                MIMALLOC => mimalloc::MiMalloc.alloc_zeroed(layout),
+                _ => System.alloc_zeroed(layout),
+            }
+        }
+    }
+
+    /// A block given back to the allocator that made it
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: the caller's contract is passed on whole, and the block was made by this choice
+        unsafe {
+            match choice() {
+                MIMALLOC => mimalloc::MiMalloc.dealloc(ptr, layout),
+                _ => System.dealloc(ptr, layout),
+            }
+        }
+    }
+
+    /// A block grown or shrunk by the allocator that made it
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: the caller's contract is passed on whole, and the block was made by this choice
+        unsafe {
+            match choice() {
+                MIMALLOC => mimalloc::MiMalloc.realloc(ptr, layout, new_size),
+                _ => System.realloc(ptr, layout, new_size),
+            }
+        }
+    }
+}
+
+/// Every allocation of this binary, the node's and the client's alike
+#[global_allocator]
+static GLOBAL: Chosen = Chosen;
+
+/// A reading: a row of about a kibibyte, a partition of its own, as X21's placed table and the cell's are
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, Eq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "MergeDb")]
+pub struct Reading {
+    /// The reading's id, which it is partitioned by
+    #[shoal(partition)]
+    pub id: u64,
+    /// Its bytes, so a row has the reference cell's width
+    pub body: String,
+}
+
+/// A schema of one unsorted table
+#[db]
+pub struct MergeDb {
+    /// The readings
+    pub readings: PersistentUnsortedTable<Reading, FileSystem>,
+}
+
+/// The client this database is spoken to with
+type Client = shoal::client::Shoal<MergeDbClient>;
+
+/// The turn every test here takes, since each arms switches every shard of the process reads
+static TURN: Mutex<()> = Mutex::new(());
+
+/// The peer port of this binary's first cluster, every later one two up, all under the ephemeral range
+const PORT_BASE: u16 = 24_640;
+
+/// How many clusters this process has started, which places each one's ports
+static STARTED: AtomicU64 = AtomicU64::new(0);
+
+/// A reading of an id
+///
+/// # Arguments
+///
+/// * `id` - Its id
+/// * `width` - Its body's bytes
+fn reading(id: u64, width: usize) -> Reading {
+    // the id first, so no two bodies are alike
+    let mut body = format!("{id:020}:");
+    body.extend(std::iter::repeat_n('r', width.saturating_sub(body.len())));
+    Reading { id, body }
+}
+
+/// A conf for a cluster of one in this process
+///
+/// # Arguments
+///
+/// * `temp_dir` - Its storage
+/// * `shards` - Its shards
+/// * `exclude_cores` - The physical cores no shard takes
+/// * `memory` - Its memory in bytes
+/// * `segment` - Its WAL segment in bytes, the product's where none
+fn conf(temp_dir: &tempfile::TempDir, shards: usize, exclude_cores: &[usize], memory: usize, segment: Option<u64>) -> Conf {
+    use shoal::server::conf::Cluster as ClusterConf;
+    // the test's storage, its shards and its memory
+    let mut conf = utils::build_config(temp_dir);
+    conf.resources.cores = Some(shards);
+    conf.resources.memory = memory;
+    conf.resources.exclude_cores = exclude_cores.to_vec();
+    // the product's archive map rather than the tests' small one, so a merge repoints as a node's does
+    conf.storage.default.filesystem.map = shoal::storage::fs::conf::ArchiveMapConf::default();
+    conf.tracing.level = shoal::server::conf::TraceLevel::Warn;
+    // a cluster of one on ports of its own, every copy its own
+    #[allow(clippy::cast_possible_truncation)]
+    let port = PORT_BASE + 2 * STARTED.fetch_add(1, Ordering::Relaxed) as u16;
+    let mut cluster = ClusterConf::default()
+        .bootstrap(true)
+        .replication_factor(1)
+        .port(port)
+        .control_port(port + 1);
+    if let Some(segment) = segment {
+        cluster.replication.segment_bytes = Some(segment);
+    }
+    conf.cluster(cluster)
+}
+
+/// Apply an admin request until it is applied
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `kind` - The request
+fn admin(pool: &ShoalPool<MergeDb>, kind: shoal::server::AdminKind) {
+    use shoal::shared::protocol::admin::AdminOutcome;
+    let op = shoal::uuid::Uuid::new_v4();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        // at the topology's version as it stands, tried again as it moves
+        let version = pool.topology().expect("a topology").version;
+        let response = pool
+            .admin(shoal::server::AdminRequest { op, expected_version: version, kind: kind.clone() })
+            .expect("an admin answer");
+        match response.outcome {
+            Ok(AdminOutcome::Applied { .. } | AdminOutcome::Repeated { .. }) => return,
+            other => {
+                assert!(Instant::now() < deadline, "{kind:?} was never applied: {other:?}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+}
+
+/// Start a cluster of one, place its tablets over itself, activate the newest wire as a bootstrap does, and wait
+/// for it to take writes
+///
+/// # Arguments
+///
+/// * `conf` - Its conf
+async fn start(conf: Conf) -> Result<(Client, ShoalPool<MergeDb>), TestError> {
+    use shoal::server::AdminKind;
+    use shoal::shared::protocol::PROTOCOL_VERSION;
+    let (client, pool) = utils::start_with_conf::<MergeDb>(conf).await?;
+    // placed over itself, every wire the build speaks taken up
+    admin(&pool, AdminKind::Initialize { nodes: vec![pool.identity().node] });
+    admin(&pool, AdminKind::Activate { wire: PROTOCOL_VERSION });
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while pool.map().expect("a map").activated_wire < PROTOCOL_VERSION {
+        assert!(Instant::now() < deadline, "the wire was never activated");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // writes admitted once its map places the tablets
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match client.send_one(reading(u64::MAX, 16)).await {
+            Ok(answer) if answer.error().is_none() => break,
+            other => {
+                assert!(Instant::now() < deadline, "writes were never admitted: {other:?}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+    Ok((client, pool))
+}
+
+/// Stop a node, its client first
+///
+/// # Arguments
+///
+/// * `client` - Its client
+/// * `pool` - The node
+async fn stop(client: Arc<Client>, pool: ShoalPool<MergeDb>) -> Result<(), TestError> {
+    // the client's connections close before the shards stop
+    drop(client);
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    Ok(())
+}
+
+/// A comma separated list from the environment, or its default
+///
+/// # Arguments
+///
+/// * `name` - The variable
+/// * `default` - What it is when unset
+fn list<T: std::str::FromStr>(name: &str, default: &str) -> Vec<T> {
+    // each item parsed, an unparsable one left out
+    std::env::var(name)
+        .unwrap_or_else(|_| default.to_owned())
+        .split(',')
+        .filter_map(|item| item.trim().parse().ok())
+        .collect()
+}
+
+/// A number from the environment, or its default
+///
+/// # Arguments
+///
+/// * `name` - The variable
+/// * `default` - What it is when unset
+fn number(name: &str, default: u64) -> u64 {
+    // parsed, or the default
+    std::env::var(name).ok().and_then(|value| value.trim().parse().ok()).unwrap_or(default)
+}
+
+/// Let the calling thread run only on some cpus
+///
+/// # Arguments
+///
+/// * `cpus` - The cpus
+fn pin(cpus: &[usize]) {
+    // SAFETY: a zeroed cpu_set_t is the empty set, a valid value of a plain C struct
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    for cpu in cpus {
+        // SAFETY: a cpu this process may run on is below the set's size
+        unsafe { libc::CPU_SET(*cpu, &mut set) };
+    }
+    // SAFETY: pid 0 names the calling thread, and the size and the pointer are of a set that lives across the
+    // call, which reads it alone
+    let _ = unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) };
+}
+
+/// What a run's sides are: the tree as it is, before O192's change
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    /// The tree as it is
+    On,
+}
+
+impl Side {
+    /// A side by its name
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - Its name
+    fn named(name: &str) -> Option<Side> {
+        // one word each
+        match name {
+            "on" => Some(Side::On),
+            _ => None,
+        }
+    }
+
+    /// The side's name, as a line carries it
+    fn name(self) -> &'static str {
+        // one word each
+        match self {
+            Side::On => "on",
+        }
+    }
+
+    /// Set the process's switches for the side, before its node starts
+    fn set(self) {
+        // the tree as it is sets nothing
+        match self {
+            Side::On => (),
+        }
+    }
+}
+
+/// What a run is told
+#[derive(Debug, Clone)]
+struct Run {
+    /// The node's shards
+    shards: usize,
+    /// The physical cores no shard takes
+    exclude_cores: Vec<usize>,
+    /// The node's memory in bytes
+    memory: usize,
+    /// The WAL segment in bytes, the product's where none
+    segment: Option<u64>,
+    /// A row's body in bytes
+    width: usize,
+    /// The warmup's seconds
+    warmup: u64,
+    /// The window's seconds
+    secs: u64,
+}
+
+/// The poll counts a run's window moved, as fields of its line
+///
+/// # Arguments
+///
+/// * `polls` - The counts, reset as the window began
+/// * `line` - The line
+fn poll_fields(polls: &MergePolls, line: &mut serde_json::Map<String, Value>) {
+    // a merge's polls whole, then every job's long polls by phase, then the merge jobs
+    line.insert("polls".into(), json!(polls.polls));
+    line.insert("polls_past_100us".into(), json!(polls.past_100us));
+    line.insert("polls_past_1ms".into(), json!(polls.past_1ms));
+    line.insert("polls_past_10ms".into(), json!(polls.past_10ms));
+    line.insert("poll_cpu_ns".into(), json!(polls.cpu_ns));
+    line.insert("poll_longest_cpu_ns".into(), json!(polls.longest_cpu_ns));
+    line.insert("poll_longest_wall_ns".into(), json!(polls.longest_wall_ns));
+    let phases: serde_json::Map<String, Value> = polls
+        .phases
+        .iter()
+        .map(|phase| {
+            let figures = json!({
+                "past_100us": phase.past_100us,
+                "past_1ms": phase.past_1ms,
+                "past_1ms_alone": phase.past_1ms_alone,
+                "longest_ns": phase.longest_ns,
+            });
+            (phase.name.to_owned(), figures)
+        })
+        .collect();
+    line.insert("phases".into(), Value::Object(phases));
+    line.insert("jobs".into(), json!(polls.jobs));
+    line.insert("job_wall_ns".into(), json!(polls.job_wall_ns));
+    line.insert("job_wall_max_ns".into(), json!(polls.job_wall_max_ns));
+    line.insert("job_partitions".into(), json!(polls.job_partitions));
+    let names = ["read", "load", "apply", "write", "sync", "fold"];
+    let walls: serde_json::Map<String, Value> =
+        names.iter().zip(polls.job_phase_ns).map(|(name, ns)| ((*name).to_owned(), json!(ns))).collect();
+    line.insert("job_phase_ns".into(), Value::Object(walls));
+}
+
+/// A quantile of latencies sorted, in microseconds
+///
+/// # Arguments
+///
+/// * `sorted` - Nanoseconds, sorted
+/// * `quantile` - The quantile
+fn quantile_us(sorted: &[u64], quantile: f64) -> f64 {
+    // the value at the quantile's rank, none for none
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
+    let at = ((sorted.len() as f64 * quantile).ceil() as usize).clamp(1, sorted.len()) - 1;
+    #[allow(clippy::cast_precision_loss)]
+    let us = sorted[at] as f64 / 1000.0;
+    us
+}
+
+/// One run: a fresh node of a side, `depth` inserts of new partitions in flight through a warmup and a measured
+/// window, every merge poll timed, and its line printed
+///
+/// # Arguments
+///
+/// * `run` - What every run is told
+/// * `side` - The side
+/// * `depth` - The inserts in flight
+/// * `round` - The round, which the line carries
+/// * `label` - The host, which the line carries
+async fn one_run(run: &Run, side: Side, depth: usize, round: u64, label: &str) -> Result<(), TestError> {
+    // the side's switches before the node starts, and a fresh directory under the one named
+    side.set();
+    let temp_dir = match std::env::var("SHOAL_MERGE_HOLD_DIR") {
+        Ok(dir) => {
+            std::fs::create_dir_all(&dir)?;
+            tempfile::TempDir::new_in(dir)?
+        }
+        Err(_) => utils::test_dir(),
+    };
+    let (client, pool) = start(conf(&temp_dir, run.shards, &run.exclude_cores, run.memory, run.segment)).await?;
+    let client = Arc::new(client);
+    // every merge poll timed from the start, so the window's first jobs are counted from their first poll
+    faults::time_merge_polls(true);
+    let (stop_inserts, measuring) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    let (next, failed) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let mut tasks = Vec::with_capacity(depth);
+    for _ in 0..depth {
+        let (client, stop_inserts, measuring) = (client.clone(), stop_inserts.clone(), measuring.clone());
+        let (next, failed, width) = (next.clone(), failed.clone(), run.width);
+        tasks.push(tokio::spawn(async move {
+            // each insert a new partition, its latency kept only inside the window
+            let mut took = Vec::with_capacity(1 << 16);
+            while !stop_inserts.load(Ordering::Relaxed) {
+                let id = next.fetch_add(1, Ordering::Relaxed);
+                let started = Instant::now();
+                let ok = client.send_one(reading(id, width)).await.is_ok_and(|answer| answer.error().is_none());
+                let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX).max(1);
+                if !measuring.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if ok {
+                    took.push(ns);
+                } else {
+                    failed.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            took
+        }));
+    }
+    // the warmup, then the window, its counts started again as it begins
+    tokio::time::sleep(Duration::from_secs(run.warmup)).await;
+    faults::reset_merge_polls();
+    let began = Instant::now();
+    measuring.store(true, Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs(run.secs)).await;
+    measuring.store(false, Ordering::Relaxed);
+    let secs = began.elapsed().as_secs_f64();
+    let polls = faults::merge_polls();
+    stop_inserts.store(true, Ordering::Relaxed);
+    let mut took = Vec::new();
+    for task in tasks {
+        took.extend(task.await.expect("an insert task"));
+    }
+    faults::time_merge_polls(false);
+    took.sort_unstable();
+    // the run's line: what it was, its inserts, and its merges' polls
+    let mut line = serde_json::Map::new();
+    line.insert("leg".into(), json!("merge_holds"));
+    line.insert("label".into(), json!(label));
+    line.insert("side".into(), json!(side.name()));
+    line.insert("depth".into(), json!(depth));
+    line.insert("round".into(), json!(round));
+    line.insert("shards".into(), json!(run.shards));
+    line.insert("width".into(), json!(run.width));
+    line.insert("segment".into(), json!(run.segment));
+    line.insert("allocator".into(), json!(if choice() == MIMALLOC { "mimalloc" } else { "system" }));
+    line.insert("secs".into(), json!(secs));
+    #[allow(clippy::cast_precision_loss)]
+    let per_sec = took.len() as f64 / secs;
+    line.insert("insert_per_sec".into(), json!(per_sec));
+    line.insert("inserted".into(), json!(took.len()));
+    line.insert("insert_p50_us".into(), json!(quantile_us(&took, 0.5)));
+    line.insert("insert_p99_us".into(), json!(quantile_us(&took, 0.99)));
+    line.insert("insert_p999_us".into(), json!(quantile_us(&took, 0.999)));
+    line.insert("insert_max_us".into(), json!(quantile_us(&took, 1.0)));
+    line.insert("failed".into(), json!(failed.load(Ordering::Relaxed)));
+    poll_fields(&polls, &mut line);
+    println!("MERGE_HOLD {}", Value::Object(line));
+    stop(client, pool).await?;
+    drop(temp_dir);
+    Ok(())
+}
+
+/// What a segment's merge holds its shard's thread for beside inserts of new partitions, every poll of every
+/// compaction job timed by its own cpu, a line a run (O192)
+#[test]
+#[ignore = "a timing, printed and judged by nobody"]
+fn what_a_merge_holds() -> Result<(), TestError> {
+    let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // what every run is told
+    let memory = std::env::var("MERGE_HOLD_MEMORY").unwrap_or_else(|_| "6GiB".to_owned());
+    let memory = shoal::server::conf::Resources::default().memory(memory.as_str()).expect("a memory").memory;
+    let run = Run {
+        shards: usize::try_from(number("MERGE_HOLD_SHARDS", 4)).unwrap_or(4),
+        exclude_cores: list("MERGE_HOLD_EXCLUDE_CORES", "12,13,14,15"),
+        memory,
+        segment: std::env::var("MERGE_HOLD_SEGMENT").ok().and_then(|value| value.trim().parse().ok()),
+        width: usize::try_from(number("MERGE_HOLD_ROW", 1000)).unwrap_or(1000),
+        warmup: number("MERGE_HOLD_WARMUP", 10),
+        secs: number("MERGE_HOLD_SECS", 30),
+    };
+    let depths: Vec<usize> = list("MERGE_HOLD_DEPTHS", "32,256");
+    let rounds = number("MERGE_HOLD_ROUNDS", 8);
+    let sides: Vec<Side> = std::env::var("MERGE_HOLD_SIDES")
+        .unwrap_or_else(|_| "on".to_owned())
+        .split(',')
+        .map(|name| Side::named(name.trim()).unwrap_or_else(|| panic!("{name} is not a side")))
+        .collect();
+    let label = std::env::var("MERGE_HOLD_LABEL").unwrap_or_else(|_| "europa".to_owned());
+    let client_cpus: Vec<usize> = list("MERGE_HOLD_CLIENT_CPUS", "12,13,14,15");
+    // the client's threads on their own cpus, pinned as each starts
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(client_cpus.len().max(1))
+        .enable_all()
+        .on_thread_start({
+            let cpus = client_cpus.clone();
+            move || pin(&cpus)
+        })
+        .build()?;
+    let governor = std::fs::read_to_string("/sys/devices/system/cpu/cpu1/cpufreq/scaling_governor").unwrap_or_default();
+    println!(
+        "MERGE_HOLD_RUN {}",
+        json!({
+            "allocator": if choice() == MIMALLOC { "mimalloc" } else { "system" },
+            "purge_delay": std::env::var("MIMALLOC_PURGE_DELAY").ok(),
+            "governor": governor.trim(),
+            "client_cpus": client_cpus,
+            "shards": run.shards,
+            "exclude_cores": run.exclude_cores,
+        })
+    );
+    // each round every depth, its sides in turn, the first side moving on by one a round
+    for round in 1..=rounds {
+        for depth in &depths {
+            let mut order = sides.clone();
+            let turn = usize::try_from(round - 1).unwrap_or(0) % order.len().max(1);
+            order.rotate_left(turn);
+            for side in order {
+                runtime.block_on(one_run(&run, side, *depth, round, &label))?;
+            }
+        }
+    }
+    Ok(())
+}
+
