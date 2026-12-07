@@ -29,7 +29,7 @@ M23 = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(M23)
 
 ARM = re.compile(r"^o191-r(\d+)-([AB])(\.json)?$")
-GROUPS = (("Zen1 hosts", ("titan", "hyperion")), ("europa", ("europa",)))
+GROUPS = (("Zen1 hosts'", ("titan", "hyperion")), ("europa's", ("europa",)))
 
 
 def load(root):
@@ -82,13 +82,13 @@ def arm_figures(capture):
         map_bytes = sum(maps.get(member, 0) for member in members)
         taken = sum(kept.get(member, 0) for member in members)
         if entries:
-            out[f"{name}' device bytes an entry"] = device / entries
-            out[f"{name}' map bytes an entry"] = map_bytes / entries
+            out[f"{name} device bytes an entry"] = device / entries
+            out[f"{name} map bytes an entry"] = map_bytes / entries
         if issued:
-            out[f"{name}' archived entries a read"] = held / issued
+            out[f"{name} archived entries a read"] = held / issued
         if held:
-            out[f"{name}' record bytes an archived entry"] = max(device - map_bytes, 0) / held
-            out[f"{name}' kept share of the archived"] = taken / held
+            out[f"{name} record bytes an archived entry"] = max(device - map_bytes, 0) / held
+            out[f"{name} kept share of the archived"] = taken / held
     return out
 
 
@@ -98,7 +98,9 @@ def spread(values):
     if not values:
         return "-", None, None, None
     median = statistics.median(values)
-    return f"{median:,.3g} [{values[0]:,.3g}, {values[-1]:,.3g}]", median, values[0], values[-1]
+    # whole numbers past a thousand, three figures below
+    shown = (lambda value: f"{value:,.0f}") if abs(median) >= 1000 else (lambda value: f"{value:,.3g}")
+    return f"{shown(median)} [{shown(values[0])}, {shown(values[-1])}]", median, values[0], values[-1]
 
 
 def main():

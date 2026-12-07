@@ -210,10 +210,12 @@ shard's next tablets', and a walk of one tablet reads one short run a job
 - **Reading on rides only on a walk's own runs (O191).** A walk whose tablet its page kept whole issues
   no run and reads nothing on, so a later walk reads on again: a page saves about k + 1 times its reads,
   k the tablets one walk reads on into.
-- **It pays only where a page's next tablets lie right after its own.** A standalone node's listing
+- **It pays most where a page's next tablets lie right after its own.** A standalone node's listing
   reads a page's tablets in order, but a cluster's client deals them in an order drawn from its scan's id
-  ([F153](cluster-scan-driver.md)), so a page's next tablet lies many of its shard's tablets on in a job,
-  past a run's gap, and little is read on.
+  ([F153](cluster-scan-driver.md)), so a page's next tablet lies several of its shard's tablets on in a job,
+  and a run reaches it only across other pages' records, which it reads for nothing. On the lab (O191's
+  A/B) a listing read 21% more entries a read and listed 11% faster, but its device bytes an entry did not
+  fall.
 
 ## Invariants to uphold
 
@@ -247,6 +249,21 @@ reads in flight alone, 3.2 times one at a time
 ([X17's tables](../future-work/scans/page-rebuilt.md#the-tables)). The spike paced every byte of a
 page before any was read and kept a channel a record; this build paces each read before it is issued
 and answers a run once. It is measured on the lab at M23's exit, with the pace M23's sixth step sets.
+
+**Reading on** ([O191](../appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job),
+2026-12-06), in process on europa, one shard, the Optane, reading on held and on alternating in one release binary
+([the record](../../../shoal-spike-scan/results/o191/README.md)):
+
+| Harness | Figure | Held | Read on |
+| --- | --- | ---: | ---: |
+| `what_a_scattered_listing_reads`, 16 KiB inline over 22 merge jobs | archived entries a device read | 2.8 | 43.9 |
+| the same | entries a second | 37,491 | 188,387 |
+| `what_a_merge_costs`, 200,000 kibibyte rows archived, in rows | archive reads a walk | 18.99 | 1.80 |
+| the same | the shard's cpu a row, ns | 4,939 | 2,415 |
+
+Every range apart, and the resident legs unmoved. On the lab (2026-12-07, M26's cluster, `Inline` listed
+alone, four rounds ABBA), a cluster's listing read 3.75 archived entries a read on the Zen1 hosts against 3.10 and
+45,600 entries a second against 41,092, both apart, its device bytes an entry the same.
 
 ## Tests
 

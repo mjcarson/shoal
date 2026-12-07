@@ -21,7 +21,7 @@ The way taken, decided with the user on 2026-12-06:
 
 ## What side A's quick pass showed
 
-`what_a_scattered_listing_reads` (`shoal/tests/listings.rs`), one run a size, europa, one shard, `/optane`:
+[`what_a_scattered_listing_reads`](code:shoal/tests/listings.rs::what_a_scattered_listing_reads) (`shoal/tests/listings.rs`), one run a size, europa, one shard, `/optane`:
 
 | Inline | Merge jobs | Rows of a tablet a job | Jobs a tablet | Entries a second | Archived entries a read | Device bytes an entry | Walks | Pages |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -37,7 +37,7 @@ bytes here.
 - **A standalone node's listing reads a page's tablets in ascending order**: its stream's page asks every tablet it has
   left, and its executor reads them from the lowest until a bound (`shoal-client/src/client/scans.rs`'s module doc). So
   in process a page's next tablets are the shard's next, whose records lie right after its own in every job.
-- **A cluster's listing does not.** Its tablets are dealt to lanes in an order shuffled by the scan's id (`order_of`, a
+- **A cluster's listing does not.** Its tablets are dealt to lanes in an order shuffled by the scan's id ([`order_of`](code:shoal-client/src/client/scans/cluster.rs::order_of), a
   Fisher-Yates shuffle in `scans/cluster.rs`), and a stream's page takes the next tablets of its member's lane that its
   executor hosts, sorted. On the lab a shard holds about 680 to 820 tablets and a page about 14 of them, so a page's
   next tablet lies about 58 of the shard's tablets on in a job's stretch: about 56 KiB of other pages' fields records,
@@ -46,7 +46,7 @@ bytes here.
 
 ## Predictions
 
-### In process: `what_a_scattered_listing_reads`, held and on alternating, four of each
+### In process: [`what_a_scattered_listing_reads`](code:shoal/tests/listings.rs::what_a_scattered_listing_reads), held and on alternating, four of each
 
 1. **Every object is listed once** each way, at both sizes.
 2. **Archived entries a device read rise from about 2.8 held to at least 20 on, median about 30**, at both sizes: a
@@ -60,7 +60,7 @@ bytes here.
    shard's work a listing is mostly its merge and the listing's encoding, so not by the reads' share.
 6. **Walks and pages are the same each way** (about 270 and 17).
 
-### In process: `what_a_merge_costs`'s archived legs (O211)
+### In process: [`what_a_merge_costs`](code:shoal/tests/scan_cpu.rs::what_a_merge_costs)'s archived legs (O211)
 
 7. **The archived kibibyte leg issues fewer than half the reads a walk on**, from about 19 to 5 or fewer. Its page's
    first walks read on through as many tablets as the page's rows and bytes, the device's second and the store's cap

@@ -149,8 +149,9 @@ gated as every later one. A cluster node's gate is its own map cell, made first 
   ([O191](../appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job)).
   Since O191 a walk's runs read on into its page's next tablets' fields records lying right after them, and its page
   keeps them for their walks ([F125](page-reads-in-runs.md#reading-on-into-the-pages-next-tablets-o191)), which pays
-  where a page's tablets are its shard's next, as a standalone node's listing reads them, and little on a cluster, whose
-  client deals a page's tablets in an order drawn from its scan's id.
+  most where a page's tablets are its shard's next, as a standalone node's listing reads them (43.9 archived entries a
+  read in process against 2.8), and less on a cluster, whose client deals a page's tablets in an order drawn from its
+  scan's id (3.75 against 3.10 on the lab, 11% more entries a second, the device bytes an entry the same).
 
 ## Invariants to uphold
 

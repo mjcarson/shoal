@@ -51,16 +51,17 @@ INLINE_SIZE=${INLINE_SIZE:-16KiB}
 DRIVER_CPUS=12-15,28-31
 LIST_SECS=${LIST_SECS:-120}
 SETTLE=30
-# the load: every described object of Inline, and a short listing of it
-LOAD_PRELOAD="--attach --yes-write --preload 0% --preload-file Cell=0% --preload-file Inline=100%"
+# the load: every described object of Inline, or a tenth for a quick pass, and a short listing of it
+INLINE_SHARE=100%
 LOAD="--list-buckets Inline --concurrency 64 --duration 5 --warmup 1 --runs 1"
 # every arm after it attached to the bucket it lists, putting nothing
 LATER="--attach --yes-write --preload 0% --preload-file Cell=0% --preload-file Inline=0%"
 ALONE="--preloaded --list-buckets Inline --runs 1"
 if [ -n "${QUICK:-}" ]; then
-    INLINE_OBJECTS=${QUICK_INLINE:-26214}
+    INLINE_SHARE=10%
     LIST_SECS=20
 fi
+LOAD_PRELOAD="--attach --yes-write --preload 0% --preload-file Cell=0% --preload-file Inline=$INLINE_SHARE"
 
 # run a script on a host, fed on stdin to `sh -s` so no login shell reads it; europa is here
 on() {

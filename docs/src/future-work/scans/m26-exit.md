@@ -191,9 +191,17 @@ bytes fit the WAL segments the load left open, where `Inline`'s 4 GiB of rows fi
 **Prediction 7** said a client's pages read a tablet's map ahead for the next one (O181), so `Inline` would read less than
 F155's walk did, up to 2,167 bytes an entry. It read 1,268 on the Zen1 hosts: less than that walk, more than predicted.
 Its map cost 367 to 377 bytes an entry and its records 841 to 958, against 336 bytes walked. By reading: a WAL segment of
-40 MiB holds about 2,500 rows of 16 KiB objects, so a merge job writes less than one row a tablet, and F155 writes each
-job's fields records together after its whole records. A tablet's 64 fields records are spread over about 64 jobs'
-stretches, and its map holds a run for each.
+40 MiB holds about 2,500 rows of 16 KiB objects, so ~~a merge job writes less than one row a tablet~~ a merge job, one
+shard's, writes about three rows of each of its tablets, and F155 writes each job's fields records together after its
+whole records. A tablet's 64 fields records are spread over about ~~64~~ 21 jobs' stretches, and its map holds a run for
+each.
+
+**Since [O191](../../appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job)**
+(2026-12-07) a walk's runs read on into its page's next tablets' records and the page keeps them. On this harness, as
+an A/B of two builds listing `Inline` alone, the cluster listed 45,600 entries a second against 41,092 and read 3.75
+archived entries a read on the Zen1 hosts against 3.10, both apart, its device bytes an entry the same (1,049 against
+1,040): a cluster's pages take shuffled tablets, so a run reads across other pages' records to reach its own page's
+next tablet ([the record](../../../../shoal-spike-scan/results/o191/README.md)).
 
 ## What was found on the way
 
