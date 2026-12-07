@@ -46,6 +46,11 @@ use run::{run_files, run_path, ReadAhead, Run, RunCursor, RunWriter};
 /// How many pages a batch of lookups reads at once
 const LOOKUP_READS_IN_FLIGHT: usize = 32;
 
+/// How many keys or entries a batch of lookups, a stage or a merge of runs handles between two steps that offer
+/// the core up: a merge's tens of thousands of each held its shard for milliseconds a poll
+/// ([O192](../../../../../../../docs/src/appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll))
+const INDEX_STEP: usize = 64;
+
 /// How many of its scans' delta copies a thread keeps for the scans after them
 ///
 /// A walk page's view copies the delta's entries in its range on its shard's loop, and a buffer
@@ -724,19 +729,23 @@ impl PagedIndex {
     /// * `keys` - The partition keys
     pub async fn lookup_many(&self, keys: &[u64]) -> Result<HashMap<u64, ChainEntry>, ServerError> {
         let mut found = HashMap::with_capacity(keys.len());
-        // the delta answers first, and the keys it says nothing about are pending
+        // the delta answers first, and the keys it says nothing about are pending, a step a batch of them with the
+        // delta's borrow let go before each (O192)
         let mut pending: Vec<u64> = Vec::new();
-        {
-            let delta = self.delta.borrow();
-            for key in keys {
-                match delta.get(key).map(|change| &**change) {
-                    Some(Change::Set(chain)) => {
-                        found.insert(*key, chain.clone());
+        for batch in keys.chunks(INDEX_STEP) {
+            {
+                let delta = self.delta.borrow();
+                for key in batch {
+                    match delta.get(key).map(|change| &**change) {
+                        Some(Change::Set(chain)) => {
+                            found.insert(*key, chain.clone());
+                        }
+                        Some(Change::Removed) => (),
+                        None => pending.push(*key),
                     }
-                    Some(Change::Removed) => (),
-                    None => pending.push(*key),
                 }
             }
+            crate::server::steps::merge_step().await;
         }
         // the runs as they stand now, newest first
         let runs = self.runs.borrow().clone();
@@ -747,10 +756,14 @@ impl PagedIndex {
             // the pages this run needs for the keys still pending, and the keys it rules out
             let mut wanted: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
             let mut rest = Vec::new();
-            for key in pending.drain(..) {
+            for (at, key) in pending.drain(..).enumerate() {
                 match run.page_for(key) {
                     Some(page) if run.may_contain(key) => wanted.entry(page).or_default().push(key),
                     _ => rest.push(key),
+                }
+                // a step a batch of keys judged by the run's directory and filter (O192)
+                if at % INDEX_STEP == INDEX_STEP - 1 {
+                    crate::server::steps::merge_step().await;
                 }
             }
             // every page read once, several at a time
@@ -761,6 +774,8 @@ impl PagedIndex {
                     .collect()
                     .await;
             for (number, page) in reads {
+                // a step a page's keys found (O192)
+                crate::server::steps::merge_step().await;
                 let page = page?;
                 let view = page.view();
                 for key in wanted.remove(&number).unwrap_or_default() {
@@ -1046,13 +1061,25 @@ impl PagedIndex {
     /// ([F47](../../../../../../../docs/src/features/local-rehome.md)).
     #[instrument(name = "PagedIndex::stage", skip_all, err(Debug))]
     pub async fn stage(&self) -> Result<(), ServerError> {
-        // the delta as it is now, in key order, each change shared with the delta
-        let changes: Vec<(u64, Rc<Change>)> = self
-            .delta
-            .borrow()
-            .iter()
-            .map(|(key, change)| (*key, change.clone()))
-            .collect();
+        // the delta as it is now, in key order, each change shared with the delta, taken a step a batch with its
+        // borrow let go before each: a change made meanwhile behind the batches taken stays for the next stage, as
+        // one made while the run is written does (O192)
+        let mut changes: Vec<(u64, Rc<Change>)> = Vec::with_capacity(self.delta.borrow().len());
+        loop {
+            let from = changes.last().map_or(std::ops::Bound::Unbounded, |(key, _)| std::ops::Bound::Excluded(*key));
+            let before = changes.len();
+            changes.extend(
+                self.delta
+                    .borrow()
+                    .range((from, std::ops::Bound::Unbounded))
+                    .take(INDEX_STEP * 16)
+                    .map(|(key, change)| (*key, change.clone())),
+            );
+            if changes.len() == before {
+                break;
+            }
+            crate::server::steps::merge_step().await;
+        }
         if changes.is_empty() {
             return Ok(());
         }
@@ -1060,7 +1087,11 @@ impl PagedIndex {
         let drop_removed = self.runs.borrow().is_empty();
         let (id, path) = self.next_run();
         let mut writer = RunWriter::create(path, id, changes.len(), self.conf.filter_bits).await?;
-        for (key, change) in &changes {
+        for (at, (key, change)) in changes.iter().enumerate() {
+            // a step a batch of entries written (O192)
+            if at % INDEX_STEP == INDEX_STEP - 1 {
+                crate::server::steps::merge_step().await;
+            }
             if drop_removed && **change == Change::Removed {
                 continue;
             }
@@ -1108,7 +1139,14 @@ impl PagedIndex {
             Source::Run(RunCursor::new(newer.clone(), whole.clone())),
             Source::Run(RunCursor::new(older.clone(), whole)),
         ]);
+        let mut merged = 0usize;
         while let Some((key, change)) = merge.next().await? {
+            // a step a batch of entries merged, a run of millions of them otherwise held its shard for milliseconds
+            // a poll (O192)
+            merged += 1;
+            if merged % INDEX_STEP == 0 {
+                crate::server::steps::merge_step().await;
+            }
             if drop_removed && change == Change::Removed {
                 continue;
             }

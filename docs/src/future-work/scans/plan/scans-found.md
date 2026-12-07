@@ -1385,7 +1385,7 @@ nodes:
     docs: ["../../../appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll"]
     description:
       why: "X21 timed every poll of a compaction job by its own cpu: half of a table's job polls ran past 100 µs, the longest 16 to 33 ms in process and 42 to 138 ms on the side cluster's Zen1 hosts, since a merge writes a segment's sorted partitions through a stream writer that yields only when a buffer waits."
-      what: "A segment's merge ends each poll at its task queue's 100 µs goal, a yield a partition or a bound on the bytes a poll, measured on X21's writes leg and the cell's inserts first."
+      what: "A segment's merge runs in a task queue of its own at the write queue's 500 µs goal and gives its shard up between items in every phase, so no poll of it holds a write behind it for milliseconds."
   - id: "I428"
     title: "Item 428: a slim capture keeps every member's scan figures"
     docs: ["../../../appendix/known-issues.md#428-a-slim-capture-keeps-every-members-scan-figures-for-every-second"]
@@ -1737,6 +1737,22 @@ nodes:
       why: "No lab run has put a listing that captures resident rows as their fields on the shard's loop beside the reference cell; M26's exit listed Inline after a restart, from its devices."
       what: "The cell's budget is judged on the lab beside a listing of Inline whose every object was got after the restart, before and after O190."
       details: "Left by O190 (2026-12-06), as decided with the user, which was measured in process alone, the loop's encode-step cpu and steps past 100 µs among its figures."
+  - id: "O214"
+    title: "O214 A map commit writes and opens a large run's footer in one poll"
+    optional: true
+    helps: ["O192"]
+    docs: ["../../../appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll"]
+    description:
+      why: "After O192 every loop of a merge's map commit steps, yet its settle phase still held a shard past 1 ms of its own cpu 20 to 91 times a 30 s window, the longest 2.7 ms, since a run's footer is serialized, hashed and copied, then read back, validated and deserialized, each in one poll."
+      what: "A map commit writes and opens a run's footer in steps, so no poll of a merge's settle phase passes the merge queue's goal by more than an item."
+  - id: "O215"
+    title: "O215 A merge's step sees its goal's timer up to a millisecond late on a saturated shard"
+    optional: true
+    helps: ["O192"]
+    docs: ["../../../appendix/optimizations.md#o215-a-merges-step-sees-its-goals-timer-up-to-a-millisecond-late-on-a-saturated-shard"]
+    description:
+      why: "With a step after every item, 0.3 to 1% of a merge's polls still ran 1.0 to 1.5 ms of their own cpu at 256 in flight, mostly user time with an involuntary switch each, as if the preempt timer's completion were seen late, and a rare poll held tens of ms."
+      what: "Where the merge queue's timer completion waits is known, and a merge's polls end within its goal and an item on a saturated shard, or the reason they cannot is recorded."
 ---
 # Found on the way, any time
 

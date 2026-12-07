@@ -1039,6 +1039,8 @@ pub trait StorageSupport: Sized {
     /// * `shard_name` - The id of the shard that owns this table
     /// * `conf` - The Shoal config
     /// * `medium_priority` - The medium priority task queue
+    /// * `merge_priority` - The queue a table's merges run in, at a goal that makes their steps' yields real
+    ///   ([O192](../../../../docs/src/appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll))
     #[allow(async_fn_in_trait)]
     async fn new<
         P: IntentReadSupport<R> + 'static,
@@ -1051,6 +1053,7 @@ pub trait StorageSupport: Sized {
         shard_archive_map: &FullArchiveMap<N>,
         conf: &Conf,
         medium_priority: TaskQueueHandle,
+        merge_priority: TaskQueueHandle,
         shard_local_tx: &AsyncSender<ServerMsg<Self::Database>>,
     ) -> Result<Self, ServerError>
     where

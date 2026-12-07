@@ -31,7 +31,7 @@ waits. What does not give way is the device and the link.
 
 | Resource | What a scan takes | Gives way when idle |
 | --- | --- | --- |
-| A shard's cpu | Its steps in the scan queue (`Shares::Static(100)`, `Latency::Matters(100 µs)`) beside the loop's queue (1,000 shares, 500 µs) and the medium queue a get's partition reads run in (500, 100 ms); its encode steps from the second inbox, while no message waits or once every 10 ms and fifty holds ([F117](../../features/scan-class.md)) | Yes |
+| A shard's cpu | Its steps in the scan queue (`Shares::Static(100)`, `Latency::Matters(100 µs)`) beside the loop's queue (1,000 shares, 500 µs) and the medium queue a get's partition reads run in (500, 100 ms), and since [O192](../../appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll) the merge queue a merge's steps run in (500, 500 µs); its encode steps from the second inbox, while no message waits or once every 10 ms and fifty holds ([F117](../../features/scan-class.md)) | Yes |
 | An object executor's cpu | Three queues at a 100 µs goal; a rebuild, a move and a scrub wait for their slice's foreground and recovery | Partly |
 | A device | F119's ceiling, its trickle while a foreground read is in flight, F128's share of busy time, sixteen scan reads in flight | **No** |
 | A link | F147's quarter of the link, set on each socket by `SO_MAX_PACING_RATE` | **No** |

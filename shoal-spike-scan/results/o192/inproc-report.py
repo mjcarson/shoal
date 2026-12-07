@@ -67,8 +67,9 @@ def main():
     label = runs[0]["label"] if runs else "-"
     print(f"## what_a_merge_holds on {label}, {len(runs)} runs")
     print()
-    # every side that ran against held: on at the merge goal, and on500 at the write queue's
-    others = [side for side in ("on", "on500") if any(side in sides for sides in groups.values())]
+    # every side that ran against held, by its name in the runs: the runs of 2026-12-07 named the merge queue at
+    # 100 µs `on` and at 500 µs, the goal shipped, `on500`; later runs name the shipped goal `on` and 100 µs `on100`
+    others = sorted({side for sides in groups.values() for side in sides if side != "held"})
     header = " | ".join(["Held"] + [side.capitalize() for side in others] + [f"{side.capitalize()} / held, disjoint" for side in others])
     print(f"| Depth | Figure | {header} |")
     print("| ---: | --- | " + " | ".join(["---:"] * (1 + 2 * len(others))) + " |")

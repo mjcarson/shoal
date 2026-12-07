@@ -91,6 +91,7 @@ where
         >,
         conf: &Conf,
         medium_priority: TaskQueueHandle,
+        merge_priority: TaskQueueHandle,
         memory_usage: &Arc<RefCell<usize>>,
         lru: &Arc<RefCell<crate::server::memory::EvictionList<(Self::TableNames, u64)>>>,
         shard_local_tx: &AsyncSender<ServerMsg<Self>>,

@@ -145,6 +145,12 @@ impl Tables {
             Latency::Matters(Duration::from_millis(100)),
             "MediumPriority:intent_log_failure",
         );
+        // and the queue its merges run in, at the goal a shard gives it (O192)
+        let merges = shoal::glommio::executor().create_task_queue(
+            Shares::Static(500),
+            Latency::Matters(shoal::server::steps::MERGE_GOAL),
+            "MergePriority:intent_log_failure",
+        );
         // everything a shard hands its tables when it builds them
         let table_map = FullArchiveMap::default();
         let mut loader_channels = HashMap::with_capacity(1);
@@ -160,6 +166,7 @@ impl Tables {
             &mut loader_channels,
             conf,
             medium,
+            merges,
             &memory,
             &lru,
             &shard.0,
@@ -289,6 +296,10 @@ fn with_conf(body: Body) {
         .name(&name)
         .spawn(move || async move {
             let outcome = body(conf).await;
+            // and the tasks they spawned let go while this executor runs: a dropped table's compactor waits, cancelled,
+            // in the merge queue, whose goal can end the executor's pass before that queue runs, and dropped with the
+            // executor it reaches for a reactor that is gone (O192)
+            shoal::glommio::timer::sleep(Duration::from_millis(50)).await;
             // keep the directory until the tables are done with it
             drop(temp_dir);
             outcome
@@ -784,11 +795,12 @@ fn a_rotation_whose_fdatasync_fails_fails_the_log_where_it_is() {
                     && released_code(&released[0]) == Some(ErrorCode::OutcomeUnknown),
                 "the insert behind the failed rotation was answered {released:?}"
             );
-            // the log was not renamed, and is never due to rotate again
+            // the log was not renamed, and is never due to rotate again: no rotated log is there that was not before,
+            // the startup's own one perhaps merged and gone meanwhile, since its merge runs in the merge queue (O192)
             let after = rotated_logs(&root);
             check!(
-                after == before,
-                "a failed rotation left a rotated log behind: {after:?}"
+                after.iter().all(|log| before.contains(log)),
+                "a failed rotation left a rotated log behind: {after:?}, where {before:?} were before it"
             );
             check!(
                 !tables.db.unsorted.compaction_due(),

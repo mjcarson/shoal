@@ -85,7 +85,11 @@ thread to synchronise with.
 
 ## Task queues
 
-Each shard creates two glommio task queues with different scheduling characteristics:
+~~Each shard creates two glommio task queues with different scheduling characteristics:~~ Each
+shard creates four glommio task queues: the two below,
+[F117](../features/scan-class.md)'s scan queue, and since
+[O192](../appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll)
+a merge queue its tables' compactors run in:
 
 ```rust
 let high_priority = executor.create_task_queue(
@@ -105,11 +109,27 @@ let medium_priority = executor.create_task_queue(
 | Queue | Shares | Latency target | Carries |
 | --- | --- | --- | --- |
 | high | 1000 | 500 µs | The TCP acceptor (`shard.rs:360`) |
-| medium | 500 | 100 ms | Compactor (`fs.rs:130`), loader (`fs.rs:482`), shutdown watcher (`shard.rs:403`) |
+| medium | 500 | 100 ms | ~~Compactor (`fs.rs:130`),~~ loader (`fs.rs:482`), shutdown watcher (`shard.rs:403`), a driver's walk page's reads (F129) |
+| merge (O192) | 500 | 500 µs (`steps::MERGE_GOAL`) | Every table's compactor (`FileSystem::spawn_intent_compactor`), and the order index's merges it spawns |
+| scan (F117) | 100 | 100 µs | A scan's page's reads, in steps of 64 KiB |
 
 Glommio uses the shares ratio for proportional CPU time and the latency target to decide how
 often to preempt. The intent is clear: accepting connections and serving queries must not be
 starved by background compaction, but compaction must still make progress.
+
+**A latency target is what makes a yield real.** glommio's `yield_if_needed` gives the core up
+only on a latency-ring event: a socket's receive, another thread's wake, or the preempt timer,
+which is armed at the shortest target among the queues active at the reactor's last poll. A disk
+completion lands on another ring, so a task that yields in the medium queue, whose target is
+100 ms, lets nothing waiting on a sync run before that timer, and `yield_task_queue_now` runs the
+next active queue without polling the reactor at all. A merge in medium never yielded and held
+every write behind it for milliseconds a poll. Since O192 it runs in the merge queue, where its
+steps end each poll within its 500 µs target and an item
+([Compaction](../storage/compaction.md#a-merge-gives-its-shard-up-between-items)). The merge queue
+has medium's shares, so a merge's share of a busy core is what it was, and the write queue's
+target, so it never preempts a write's poll sooner than the write queue's own target does: at the
+scan queue's 100 µs a saturated shard lost 5.6% of its inserts. Work that must yield to a
+write runs in a queue with a target of its own, never in medium.
 
 There is a third, unnamed queue — the executor's default — used by
 `glommio::spawn_local` calls that do not specify a queue: the per-client rx/tx relays

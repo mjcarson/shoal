@@ -3775,6 +3775,15 @@ where
             Latency::Matters(Duration::from_millis(100)),
             &medium_name,
         );
+        // a merge queue beside medium, at its shares so a merge's part of a busy core is what it was, its goal the
+        // write queue's own, what makes a merge's steps' yields real: medium's 100 ms arms no preemption a write's
+        // disk completion is seen by, so a merge that never suspends held every write behind it for milliseconds a
+        // poll (O192)
+        let merge_priority = executor.create_task_queue(
+            Shares::Static(500),
+            Latency::Matters(crate::server::faults::merge_goal().unwrap_or(crate::server::steps::MERGE_GOAL)),
+            &format!("MergePriority:{}", info.name),
+        );
         // and a scan queue below both, for a scan's reads in steps that yield: a twenty-sixth of a
         // busy core, all of an idle one, its goal what makes a yield in it real (F117)
         let scan_priority = executor.create_task_queue(
@@ -3809,6 +3818,7 @@ where
             &mut loader_channels,
             conf,
             medium_priority,
+            merge_priority,
             &memory_usage,
             &lru,
             &shard_local_tx,

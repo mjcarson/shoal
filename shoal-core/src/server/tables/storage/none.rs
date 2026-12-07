@@ -130,6 +130,7 @@ impl<D: ShoalDatabase> StorageSupport for NoStorage<D> {
     /// * `shard_archive_map` - The shards shared map of archives
     /// * `conf` - The Shoal config
     /// * `medium_priority` - The medium priority task queue
+    /// * `merge_priority` - The merge queue, which storage that never merges never spawns into
     /// * `shard_local_tx` - The channel back to the shard that owns this table
     #[allow(async_fn_in_trait)]
     async fn new<
@@ -143,6 +144,7 @@ impl<D: ShoalDatabase> StorageSupport for NoStorage<D> {
         _shard_archive_map: &FullArchiveMap<N>,
         _conf: &Conf,
         _medium_priority: TaskQueueHandle,
+        _merge_priority: TaskQueueHandle,
         _shard_local_tx: &AsyncSender<ServerMsg<D>>,
     ) -> Result<Self, ServerError>
     where

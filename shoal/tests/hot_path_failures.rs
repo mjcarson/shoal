@@ -159,6 +159,12 @@ impl Tables {
             Latency::Matters(Duration::from_millis(100)),
             "MediumPriority:hot_path_failures",
         );
+        // and the queue its merges run in, at the goal a shard gives it (O192)
+        let merges = shoal::glommio::executor().create_task_queue(
+            Shares::Static(500),
+            Latency::Matters(shoal::server::steps::MERGE_GOAL),
+            "MergePriority:hot_path_failures",
+        );
         // everything a shard hands its tables when it builds them
         let table_map = FullArchiveMap::default();
         let mut loader_channels = HashMap::with_capacity(1);
@@ -174,6 +180,7 @@ impl Tables {
             &mut loader_channels,
             conf,
             medium,
+            merges,
             &memory,
             &lru,
             &shard.0,
@@ -286,6 +293,10 @@ fn with_tables(cluster: bool, seed: bool, body: Body) {
             let outcome = body(&mut tables).await;
             // keep the directory until the tables are done with it
             drop(tables);
+            // and the tasks they spawned let go while this executor runs: a dropped table's compactor waits, cancelled,
+            // in the merge queue, whose goal can end the executor's pass before that queue runs, and dropped with the
+            // executor it reaches for a reactor that is gone (O192)
+            shoal::glommio::timer::sleep(Duration::from_millis(50)).await;
             drop(temp_dir);
             outcome
         })

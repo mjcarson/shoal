@@ -32,7 +32,7 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             let table_type = &table.table_type;
             let variant = &table.row;
             quote! {
-                <#table_type>::new(shard_name, #table_names_ident::#variant, #table_names_ident::#variant, shard_archive_map, loader_channels, conf, medium_priority, memory_usage, lru, shard_local_tx).await?
+                <#table_type>::new(shard_name, #table_names_ident::#variant, #table_names_ident::#variant, shard_archive_map, loader_channels, conf, medium_priority, merge_priority, memory_usage, lru, shard_local_tx).await?
             }
         };
         match declared {
@@ -721,6 +721,7 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                 >,
                 conf: &::shoal::server::Conf,
                 medium_priority: ::shoal::glommio::TaskQueueHandle,
+                merge_priority: ::shoal::glommio::TaskQueueHandle,
                 memory_usage: &std::sync::Arc<std::cell::RefCell<usize>>,
                 lru: &std::sync::Arc<std::cell::RefCell<::shoal::server::memory::EvictionList<(Self::TableNames, u64)>>>,
                 shard_local_tx: &::shoal::kanal::AsyncSender<::shoal::server::messages::ServerMsg<Self>>,

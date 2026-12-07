@@ -123,6 +123,9 @@ pub struct FileSystem<D: ShoalDatabase> {
     pub generation: u64,
     /// The medium priority task queue
     medium_priority: TaskQueueHandle,
+    /// The queue this table's merges run in, at a goal that makes their steps' yields real
+    /// ([O192](../../../../docs/src/appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll))
+    merge_priority: TaskQueueHandle,
     /// The config for this table
     pub table_conf: FileSystemTableConf,
     /// The channel to send intent log compactions on
@@ -354,11 +357,15 @@ impl<D: ShoalDatabase> FileSystem<D> {
             1000,
         )
         .await?;
-        // spawn this compactor
-        let compactor_handle = glommio::spawn_local_into(
-            async move { compactor.start().await },
-            self.medium_priority,
-        )?;
+        // spawn this compactor into the merge queue, whose goal is what makes its steps' yields real: medium's
+        // 100 ms arms no preemption a write's disk completion is seen by (O192). A test that holds the merges'
+        // steps spawns it into medium, as before
+        let queue = if crate::server::faults::merge_yields_held() {
+            self.medium_priority
+        } else {
+            self.merge_priority
+        };
+        let compactor_handle = glommio::spawn_local_into(async move { compactor.start().await }, queue)?;
         // add this compactor to our task list
         self.tasks.push(compactor_handle);
         Ok(())
@@ -544,6 +551,7 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
     /// * `shard_name` - The id of the shard that owns this table
     /// * `conf` - The Shoal config
     /// * `medium_priority` - The medium priority task queue
+    /// * `merge_priority` - The queue this table's merges run in
     #[allow(async_fn_in_trait)]
     async fn new<
         P: IntentReadSupport<R> + 'static,
@@ -556,6 +564,7 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         shard_archive_map: &FullArchiveMap<N>,
         conf: &Conf,
         medium_priority: TaskQueueHandle,
+        merge_priority: TaskQueueHandle,
         shard_local_tx: &AsyncSender<ServerMsg<D>>,
     ) -> Result<Self, ServerError>
     where
@@ -617,6 +626,7 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
             // generations start at 1 so 0 can mean "nothing has been compacted yet"
             generation: 1,
             medium_priority,
+            merge_priority,
             table_conf,
             intent_tx,
             tasks: FuturesUnordered::default(),

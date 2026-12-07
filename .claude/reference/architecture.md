@@ -537,6 +537,19 @@ go through `shoal`.**
   silence only while it sends nothing (`member_quiet_for`, by member). **A shard's loop never awaits a
   core**: its groups' cores are probed at most once a second on a task of its own, which posts the dead
   back (`ServerMsg::CoresProbed`, Resolved #352)
+- Since [O192](docs/src/appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll)
+  **every table's compactor runs in its shard's merge queue** (`MergePriority:{shard}`, medium's 500 shares,
+  `steps::MERGE_GOAL` of 500 µs, the write queue's own, which cost a saturated shard none of its inserts where 100 µs
+  cost 5.6%), **never in medium**, whose 100 ms goal makes no yield real: `yield_if_needed`
+  gives the core up only on a latency-ring event (a socket's receive, another thread's wake, the preempt timer at the
+  shortest goal active), and `yield_task_queue_now` never polls the reactor. **Every loop of a merge takes
+  `steps::merge_step` between items**: frames (read in spans of `SEGMENT_SPAN`, since a buffered read's kernel copy
+  runs in the poll that submits it), partitions looked up, judged, read, applied and written, fields records, the
+  sort (`KeyOrder`, keys in runs of 2,048), the repoint, and the map's `lookup_many`, stage and run merges every 64.
+  **A merge's repoint may step because every partition it writes stays resident until the job marks it evictable**;
+  a pass's and an install's repoint in one poll (`repoint_whole`'s `stepped`). `faults::hold_merge_yields` runs a
+  node as before O192 for an A/B in one binary, and `faults::time_merge_polls` times every compaction job's polls by
+  phase (`shoal/tests/merge_holds.rs`)
 - Since [F85](docs/src/features/devices-and-pools.md) a node claims the devices in
   `storage.devices` and serves their slices on object executors of its own, one a cpu in
   `resources.object_cpus`, taken off the shards one thread at a time and started in `ready` after

@@ -2,8 +2,11 @@
 
 Compaction converts intent logs into archives, and reclaims space from archives that have
 gone mostly stale. Both jobs run on one background task per shard per table:
-`FileSystemCompactor` (`shoal-core/src/server/tables/storage/fs/compactor.rs`), spawned onto
-the medium-priority task queue (`.../fs.rs:130-133`).
+`FileSystemCompactor` (`shoal-core/src/server/tables/storage/fs/compactor.rs`), spawned
+~~onto the medium-priority task queue~~ onto the shard's **merge queue** since
+[O192](../appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll)
+(`FileSystem::spawn_intent_compactor`, `.../fs.rs`), where every loop of a merge takes a step that
+gives the core up ([below](#a-merge-gives-its-shard-up-between-items)).
 
 ## Jobs
 
@@ -561,6 +564,54 @@ every merge copies each archive as soon as it crosses half live - 2,139 MiB in f
 Zen1 node - where a later pass finds it deader and copies less for the same space. That interval is
 `archive_pass_interval` since O74.
 
+### A merge gives its shard up between items
+
+A shard's writes, its merges and its reads share one thread, so a merge holds every write behind
+it for as long as one poll of it runs. Before
+[O192](../appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll)
+nothing in a merge yielded. Between its segment's read and the first write that waited for its
+device, one poll decoded every frame, applied every intent, sorted every partition and began
+writing, and another repointed the map and committed its delta. X21 measured polls of 16 to 33 ms in
+process and 42 to 138 ms on the lab's Zen1 hosts.
+
+Since O192:
+
+- **The compactor runs in a queue of its own**, `MergePriority`, with medium's 500 shares and a
+  500 µs goal (`steps::MERGE_GOAL`), the write queue's own. The goal is what makes a step real. glommio's
+  `yield_if_needed` gives the core up only on a latency-ring event: a socket's receive, another
+  thread's wake, or the preempt timer, which is armed at the shortest goal among the active queues.
+  Medium's goal is 100 ms, so a WAL sync's completion a write waited on was seen only when the merge
+  suspended. `yield_task_queue_now` keeps its queue active and runs the next one without polling
+  the reactor, so it is no substitute
+  ([the loader found the same](../appendix/optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call)).
+  The scan queue's 100 µs was tried first. It cut a write's tail as much, but fired the timer five
+  times as often while a merge ran, preempting the write queue's polls sooner than its own goal:
+  a saturated shard lost 5.6% of its inserts and 15% on their p50, where 500 µs lost none and 5%.
+- **Every loop of a merge takes a step** (`steps::merge_step`) between items. It steps after:
+  - each frame decoded;
+  - each partition looked up, judged for a fragment, read, applied and written;
+  - each fields record flushed;
+  - each entry repointed;
+  - every 64 keys or entries of the map's `lookup_many`, its stage and its merges of runs.
+
+  A step costs a comparison of the latency ring's head and tail when nothing is due.
+- **A segment's frames are read in spans of at most 512 KiB** (`SEGMENT_SPAN`), not in one read of
+  the whole segment. A buffered read is submitted as it is asked, so its kernel copy runs inside
+  the poll that asks it.
+- **The sort takes keys, not partitions** (`KeyOrder`): runs of 2,048 keys are sorted with a step
+  between, then merged by a heap as the write loop takes them. Each partition is taken out of its
+  map only as it is written. The order is the one F121 writes in.
+- **A merge's repoint is stepped, a pass's and an install's are not.** A reader between two
+  steps of a merge's repoint sees each partition at its old chain or its new one. It reads neither,
+  since every partition a merge writes stays resident until the merge marks it evictable after
+  the job, and a resident copy wins. A pass's and an install's partitions need not be resident.
+- **The map's stage takes the delta a batch at a time.** A change made between batches behind the
+  ones taken stays for the next stage, as one made while the run is written always did.
+
+What it costs is a merge's wall: it now takes its share of a busy shard in steps, where it once
+held the shard until it suspended. `faults::hold_merge_yields` runs a node as before O192, in
+the same binary (`shoal/tests/merge_holds.rs`).
+
 ## Limitations
 
 - ~~Empty rotated logs are never deleted and are replayed forever.~~ Deleted like any other
@@ -577,7 +628,12 @@ Zen1 node - where a later pass finds it deader and copies less for the same spac
   flight ([O74](../appendix/optimizations.md#o74-a-zen1-nodes-compactor-falls-hundreds-of-jobs-behind-under-the-bench)).
   That sorted a merge's *reads* of old copies by offset, 32 in flight; it says nothing of the order a
   merge *writes* in, which decides whether a later scan can read a tablet in runs (O142).
-- No throttling: a large rotation floods the medium-priority queue with reads and writes.
+- No throttling: a large rotation floods ~~the medium-priority queue~~ the merge queue with reads and writes.
+  Since O192 they are at least cut into steps that give the shard's writes their turn.
+- A partition large enough that serializing it takes past the goal is serialized in one step
+  (`into_records`), and the map's commit writes and opens a run's footer, its filter and its page
+  keys in one poll each
+  ([O214](../appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll)).
 - `changes`, `entries`, and `removals` are drained per job and `loaded` is cleared after each
   write, but an error mid-job leaves all four dirty for the next one.
 - An intent whose base row is gone is dropped with a `warn!` and nothing counts it.

@@ -219,14 +219,22 @@ fn fields_worth_keeping(fields: Option<rkyv::util::AlignedVec>, whole: usize) ->
 /// * `entries` - The whole records written, drained
 /// * `fields` - The fields records written, by partition, drained
 /// * `olds` - What the map held for each partition before the job
-fn repoint_whole(
+/// * `stepped` - Whether it offers the core up between entries, which a merge's alone does: each of its
+///   partitions is resident until it is marked evictable after the job, so a reader between two steps reads
+///   none of them from the map; a pass's and an install's need not be, and are repointed in one poll
+///   ([O192](../../../../../../docs/src/appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll))
+async fn repoint_whole(
     map: &ArchiveMap,
     entries: &mut Vec<(u64, ArchiveEntry)>,
     fields: &mut HashMap<u64, ArchiveEntry>,
     olds: &HashMap<u64, ChainEntry>,
+    stepped: bool,
 ) {
-    // each whole record, with its fields record when the job wrote one
+    // each whole record, with its fields record when the job wrote one, a merge's a step each
     for (id, entry) in entries.drain(..) {
+        if stepped {
+            crate::server::steps::merge_step().await;
+        }
         match fields.remove(&id) {
             Some(written) => map.set_chain(ChainEntry::single(entry).with_fields(Some(written)), olds.get(&id)),
             None => map.set_partition(id, entry, olds.get(&id)),
@@ -450,6 +458,130 @@ enum Writing<T> {
     /// A partition in pieces its batch was placed in, its records in order, those it kept named where they lie
     /// ([O167](../../../../../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole))
     Pieces(Vec<Slot<rkyv::util::AlignedVec>>),
+}
+
+/// The most bytes a merge reads of its segment in one read: a buffered read's kernel copy is made as it is submitted,
+/// inside the merge's poll, so a span is a step's copy, about 50 µs of a Zen1 core's
+/// ([O192](../../../../../../docs/src/appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll))
+const SEGMENT_SPAN: u64 = 512 << 10;
+
+/// The span of consecutive frames from one, read in one read: its first byte, the byte past its last, and the frame
+/// past it
+///
+/// The span takes frames in the order the job names them, so its intents are sorted under their partitions in the
+/// log's order as before, while every byte from its first frame's to its last's stays within [`SEGMENT_SPAN`]. A
+/// frame longer than that is a span of its own. A merge whose steps a test holds reads every frame in one span, as
+/// every merge did before O192.
+///
+/// # Arguments
+///
+/// * `frames` - The frames the job reads
+/// * `first` - The first frame of the span
+fn frame_span(frames: &[crate::server::wal::FrameRef], first: usize) -> (u64, u64, usize) {
+    // the bound a span keeps to, none where a test holds the merges' steps
+    let bound = if crate::server::faults::merge_yields_held() {
+        u64::MAX
+    } else {
+        SEGMENT_SPAN
+    };
+    // the first frame's bytes, and every frame after it while the span holds them
+    let mut start = frames[first].offset;
+    let mut end = start + u64::from(frames[first].len);
+    let mut past = first + 1;
+    while let Some(frame) = frames.get(past) {
+        let (low, high) = (start.min(frame.offset), end.max(frame.offset + u64::from(frame.len)));
+        if high - low > bound {
+            break;
+        }
+        (start, end) = (low, high);
+        past += 1;
+    }
+    (start, end, past)
+}
+
+/// Which of a job's maps holds a partition it writes, so the partition is taken out of it only as it is written
+/// ([O192](../../../../../../docs/src/appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll))
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum WritingKind {
+    /// A partition written whole, in `loaded`
+    Whole,
+    /// A fragment, in `fragments`
+    Fragment,
+    /// A partition in pieces, in `pieces`
+    Pieces,
+}
+
+/// How many keys a merge sorts in one step before it offers its core up: about 50 µs of a Zen1 core's
+/// ([O192](../../../../../../docs/src/appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll))
+const SORT_RUN: usize = 2048;
+
+/// The keys a merge writes, gathered and sorted a run at a time with a step between, and handed out in key order
+/// across the runs as the write loop takes them
+/// ([O192](../../../../../../docs/src/appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll))
+///
+/// A sort of every partition by value moved each job's tens of thousands of partitions in one poll; its keys
+/// alone, sorted in runs of [`SORT_RUN`] and merged by a heap of each run's next key, take a step a run to sort
+/// and a few comparisons a key to hand out. The order is the one the whole sort made (F121), every key once. A
+/// merge whose steps a test holds sorts every key in one run, as near as keys come to the sort before O192.
+#[derive(Debug, Default)]
+struct KeyOrder {
+    /// Every key and the map it is in, each run of `run` of them sorted
+    keys: Vec<(u64, WritingKind)>,
+    /// How many keys a run holds
+    run: usize,
+    /// The next key of each run not spent, and its place, the least first
+    heads: std::collections::BinaryHeap<std::cmp::Reverse<((u64, WritingKind), usize)>>,
+}
+
+impl KeyOrder {
+    /// Gather a job's keys and sort them a run at a time, a step between runs
+    ///
+    /// # Arguments
+    ///
+    /// * `loaded` - The partitions it writes whole
+    /// * `fragments` - Those it writes as fragments
+    /// * `pieces` - Those in pieces its batch was placed in
+    async fn of<T, P>(loaded: &HashMap<u64, T>, fragments: &HashMap<u64, T>, pieces: &HashMap<u64, P>) -> Self {
+        // every key with the map it is in, a step a run of them gathered; one run of them all where the steps are held
+        let total = loaded.len() + fragments.len() + pieces.len();
+        let run = if crate::server::faults::merge_yields_held() {
+            total.max(1)
+        } else {
+            SORT_RUN
+        };
+        let mut keys: Vec<(u64, WritingKind)> = Vec::with_capacity(total);
+        let tagged = loaded
+            .keys()
+            .map(|key| (*key, WritingKind::Whole))
+            .chain(fragments.keys().map(|key| (*key, WritingKind::Fragment)))
+            .chain(pieces.keys().map(|key| (*key, WritingKind::Pieces)));
+        for key in tagged {
+            keys.push(key);
+            if keys.len() % SORT_RUN == 0 {
+                crate::server::steps::merge_step().await;
+            }
+        }
+        // each run sorted in a step of its own, and its first key a head
+        let mut heads = std::collections::BinaryHeap::with_capacity(keys.len().div_ceil(run));
+        for (at, chunk) in keys.chunks_mut(run).enumerate() {
+            chunk.sort_unstable();
+            heads.push(std::cmp::Reverse((chunk[0], at * run)));
+            crate::server::steps::merge_step().await;
+        }
+        KeyOrder { keys, run, heads }
+    }
+
+    /// The next key in key order across the runs, and the map it is in, none once every run is spent
+    fn next(&mut self) -> Option<(u64, WritingKind)> {
+        // the least head, and its run's next key in its place
+        let std::cmp::Reverse((key, at)) = self.heads.pop()?;
+        let next = at + 1;
+        // a run ends at its length or the keys' end
+        if next % self.run != 0 && next < self.keys.len() {
+            self.heads.push(std::cmp::Reverse((self.keys[next], next)));
+        }
+        Some(key)
+    }
 }
 
 /// Stage the intent naming a partition's records once they are written: an entry for one, a chain of
@@ -1056,6 +1188,59 @@ pub struct FileSystemCompactor<T: IntentReadSupport<R>, R: PartitionKeySupport, 
     row_kind: PhantomData<R>,
 }
 
+/// A compaction job each of whose polls is timed by its wall and its own cpu and counted under the phases it ran
+/// in, and one past 1 ms split by what the kernel says its thread used across it
+/// ([O192](../../../../../../docs/src/appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll))
+///
+/// Only a measurement arms it (`faults::time_merge_polls`): each poll costs two reads of the thread's cpu clock and
+/// two of its usage, four system calls.
+struct TimedPolls<F> {
+    /// The job
+    inner: F,
+    /// Its compactor's phases
+    phases: Rc<PollPhases>,
+    /// Whether it is a merge's
+    merge: bool,
+}
+
+impl<F: std::future::Future + Unpin> std::future::Future for TimedPolls<F> {
+    /// The job's output
+    type Output = F::Output;
+
+    /// Poll the job, its clocks and its thread's usage read around the poll alone
+    ///
+    /// # Arguments
+    ///
+    /// * `context` - The poll's context
+    fn poll(self: std::pin::Pin<&mut Self>, context: &mut std::task::Context<'_>) -> std::task::Poll<Self::Output> {
+        // nothing in it is pinned in place: the job is boxed
+        let this = self.get_mut();
+        let before = crate::server::faults::thread_usage();
+        let wall = Instant::now();
+        let began = crate::server::step_clock::thread_cpu_ns();
+        let polled = std::pin::Pin::new(&mut this.inner).poll(context);
+        let ended = crate::server::step_clock::thread_cpu_ns();
+        let wall_ns = u64::try_from(wall.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let after = crate::server::faults::thread_usage();
+        // its own cpu, never past its wall, and its wall if a read failed
+        let cpu_ns = match (began, ended) {
+            (Some(began), Some(ended)) => ended.saturating_sub(began).min(wall_ns),
+            _ => wall_ns,
+        };
+        let phases = this.phases.take();
+        crate::server::faults::count_merge_poll(phases, crate::server::step_clock::PollTime { wall_ns, cpu_ns }, this.merge);
+        // a long poll's usage, each figure's difference
+        if let (true, Some(before), Some(after)) = (cpu_ns > 1_000_000, before, after) {
+            let mut used = [0u64; 6];
+            for (at, figure) in used.iter_mut().enumerate() {
+                *figure = after[at].saturating_sub(before[at]);
+            }
+            crate::server::faults::count_long_merge_poll(phases, used, this.merge);
+        }
+        polled
+    }
+}
+
 /// The phase a compaction job is in and the phases its current poll ran in, read as each timed poll ends
 /// ([O192](../../../../../../docs/src/appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll))
 ///
@@ -1289,6 +1474,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             let entry = self.changes.entry(partition_key).or_default();
             // add our change
             entry.push(intent);
+            // and a step a record, as a segment's frames take (O192)
+            crate::server::steps::merge_step().await;
         }
         // remember whether this reader stopped on damage before we drop it
         let truncated = reader.truncated;
@@ -1323,7 +1510,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         let keys: Vec<u64> = self.changes.keys().copied().collect();
         self.olds = self.map.chains_of(&keys).await?;
         // the partitions this job can write as fragments leave the merge first
-        self.split_fragments();
+        self.split_fragments().await;
         // the chain of every partition still merged that the map names, but one whose first
         // intent replaces it whole: its fold holds the same partition whatever was read, so
         // its record is not read, and its old chain stays in `olds`, which its write hands the
@@ -1342,6 +1529,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             && !crate::server::faults::pieces_rewritten_whole();
         let mut placed: Vec<(ChainEntry, Vec<T::Place>)> = Vec::new();
         for (partition, intents) in &self.changes {
+            // a step a partition (O192)
+            crate::server::steps::merge_step().await;
             // a partition the map does not name has nothing to read
             let Some(chain) = self.olds.get(partition) else {
                 continue;
@@ -1427,6 +1616,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             deserialized.fold_all(later);
             // add this deserialized partition to our loaded partition map
             self.loaded.insert(partition, deserialized);
+            // and a step a partition read, whose decode is the poll's work when its read did not wait (O192)
+            crate::server::steps::merge_step().await;
         }
         // then the partitions placed in their pieces, every one read so one try names every partition lost
         self.load_in_pieces(placed, &mut lost, &mut missing).await?;
@@ -1609,29 +1800,30 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
     /// A base in pieces counts every piece as its base, a fragment is never larger than a record's
     /// bound, and a chain an index page could no longer hold with one more fragment is written
     /// whole instead ([F133](../../../../../../docs/src/features/bounded-records.md)).
-    fn split_fragments(&mut self) {
+    async fn split_fragments(&mut self) {
         // no chain is ever started when chains are turned off
         if self.fragment_max_chain == 0 {
             return;
         }
-        // the partitions whose chain has room for one more fragment
-        let eligible: Vec<u64> = self
-            .changes
-            .keys()
-            .filter(|key| {
-                self.olds.get(*key).is_some_and(|chain| {
-                    let fragment_bytes: usize =
-                        chain.fragments.iter().map(|fragment| fragment.size).sum();
-                    let base_bytes = chain.base_bytes();
-                    base_bytes >= self.fragment_min_bytes
-                        && chain.fragments.len() < self.fragment_max_chain
-                        && fragment_bytes.saturating_mul(2) < base_bytes
-                        && super::index::chain_fits(&chain.pieces, chain.fragments.len() + 1, false)
-                })
-            })
-            .copied()
-            .collect();
+        // the partitions whose chain has room for one more fragment, judged a step a partition (O192)
+        let mut eligible: Vec<u64> = Vec::new();
+        for key in self.changes.keys() {
+            crate::server::steps::merge_step().await;
+            let fits = self.olds.get(key).is_some_and(|chain| {
+                let fragment_bytes: usize = chain.fragments.iter().map(|fragment| fragment.size).sum();
+                let base_bytes = chain.base_bytes();
+                base_bytes >= self.fragment_min_bytes
+                    && chain.fragments.len() < self.fragment_max_chain
+                    && fragment_bytes.saturating_mul(2) < base_bytes
+                    && super::index::chain_fits(&chain.pieces, chain.fragments.len() + 1, false)
+            });
+            if fits {
+                eligible.push(*key);
+            }
+        }
         for key in eligible {
+            // a step a fragment made
+            crate::server::steps::merge_step().await;
             // a batch a fragment cannot carry goes back to the merge
             if let Some(intents) = self.changes.remove(&key) {
                 match T::fragment(key, intents, self.max_record_bytes) {
@@ -1670,6 +1862,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         let started = Instant::now();
         // replay all intents over our partitions
         for (partition, intents) in self.changes.drain() {
+            // a step a partition (O192)
+            crate::server::steps::merge_step().await;
             // apply these intents to the correct partition
             if let ShouldPrune::Yes =
                 T::apply_intents(&mut self.loaded, partition, intents, &mut stats)
@@ -1718,18 +1912,9 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         // ([F133](../../../../../../docs/src/features/bounded-records.md))
         // A partition in pieces its batch was placed in is written as its records, those it kept named
         // where they lie (O167)
-        let mut order: Vec<(u64, Writing<T>)> = self
-            .loaded
-            .drain()
-            .map(|(key, partition)| (key, Writing::Whole(partition)))
-            .chain(
-                self.fragments
-                    .drain()
-                    .map(|(key, fragment)| (key, Writing::Fragment(fragment))),
-            )
-            .chain(self.pieces.drain().map(|(key, slots)| (key, Writing::Pieces(slots))))
-            .collect();
-        order.sort_unstable_by_key(|(key, _)| *key);
+        // The keys are sorted in runs a step each, and each partition taken out only as it is written, since a sort of
+        // every partition by value held the shard for milliseconds (O192)
+        let mut order = KeyOrder::of(&self.loaded, &self.fragments, &self.pieces).await;
         // what this pass writes and keeps of partitions in pieces, counted for the job and the process
         let (mut kept, mut rewritten, mut bytes) = (0u64, 0u64, 0u64);
         // whether this job makes fields records beside the whole records it writes, read once (F155)
@@ -1738,7 +1923,21 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         let order_encoder = self.map.order_encoder().filter(|_| self.map.order().is_some());
         // write all of our compacted partitions to disk, each a whole partition or a fragment
         self.poll_phases.enter(MergePhase::Write);
-        for (key, writing) in order {
+        while let Some((key, kind)) = order.next() {
+            // a step a partition written, whose serializing and buffered writes are the poll's work while the
+            // writer's buffers have room (O192)
+            crate::server::steps::merge_step().await;
+            // taken out of the job as it is written
+            let taken = match kind {
+                WritingKind::Whole => self.loaded.remove(&key).map(Writing::Whole),
+                WritingKind::Fragment => self.fragments.remove(&key).map(Writing::Fragment),
+                WritingKind::Pieces => self.pieces.remove(&key).map(Writing::Pieces),
+            };
+            // every key was gathered from its map once, and only this loop takes it out
+            let Some(writing) = taken else {
+                debug_assert!(false, "partition {key} was gathered from a map that no longer holds it");
+                continue;
+            };
             let partition = match writing {
                 Writing::Whole(partition) => partition,
                 Writing::Fragment(partition) => {
@@ -1898,18 +2097,20 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         // add the archive entries for the data we just synced, each over what the map held and each
         // with the fields record the job wrote beside it (F155)
         self.poll_phases.enter(MergePhase::Repoint);
-        repoint_whole(&self.map, &mut self.entries, &mut self.fields, &self.olds);
+        repoint_whole(&self.map, &mut self.entries, &mut self.fields, &self.olds, true).await;
         // the fixture dies here, its archives synced and its map repointed, its job not yet done (Resolved #436)
         crate::server::replication::install::crash_point::hit(
             crate::server::replication::install::CrashPoint::MergeSynced,
         );
-        // and the chains a fragment was appended to, and the partitions written in pieces
+        // and the chains a fragment was appended to, and the partitions written in pieces, a step each
         for chain in self.chains.drain(..) {
+            crate::server::steps::merge_step().await;
             let old = self.olds.get(&chain.base.key);
             self.map.set_chain(chain, old);
         }
         // drop the archive entries for the partitions we pruned
         for id in self.removals.drain(..) {
+            crate::server::steps::merge_step().await;
             // this partition no longer has data in any archive
             self.map.remove_partition(id, self.olds.get(&id));
         }
@@ -1938,6 +2139,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
     /// * `active` - The active archive the records are written to
     async fn flush_fields(&mut self, active: Uuid) -> Result<(), ServerError> {
         for (base, record) in self.stretch.take() {
+            // a step a fields record (O192)
+            crate::server::steps::merge_step().await;
             // the fields record, a record of its own in the active archive
             let offset = write_record(active_writer(&mut self.writer, &self.map).await?, &record).await?;
             let fields = ArchiveEntry {
@@ -2186,59 +2389,63 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             let file = BufferedFile::open(&path)
                 .await
                 .map_err(|error| JobFailure::Retry(error.into()))?;
-            // every frame this table has in the segment, read as one span: a read per frame,
-            // eighteen thousand of them from a segment out of the page cache, held a Zen1 node's
-            // merge for up to twenty-three seconds, where the span is one read of at most a
-            // segment ([O74](../../../../../../docs/src/appendix/optimizations.md#o74-a-zen1-nodes-compactor-falls-hundreds-of-jobs-behind-under-the-bench))
-            let start = frames.iter().map(|frame| frame.offset).min().unwrap_or(0);
-            let end = frames
-                .iter()
-                .map(|frame| frame.offset + u64::from(frame.len))
-                .max()
-                .unwrap_or(0);
-            let span = file
-                .read_at(start, (end - start) as usize)
-                .await
-                .map_err(|error| JobFailure::Retry(error.into()))?;
-            // a span shorter than the frames it covers is a segment shorter than its index says
-            if (span.len() as u64) < end - start {
-                return Err(JobFailure::Retry(ServerError::GlommioGeneric(format!(
-                    "{} held {} bytes from {start} where its frames need {}",
-                    path.display(),
-                    span.len(),
-                    end - start
-                ))));
-            }
-            for frame in &frames {
-                // a frame a repair install has replaced since this job was built is not merged
-                // over it: the install's rows are newer ([Resolved #166](../../../../../../docs/src/appendix/resolved/segment-compaction-corrupt-loop.md))
-                if self
-                    .installed
-                    .get(&frame.group)
-                    .is_some_and(|boundary| frame.index <= *boundary)
-                {
-                    continue;
-                }
-                let (offset, len) = (&frame.offset, &frame.len);
-                // this frame's bytes within the span
-                let at = (offset - start) as usize;
-                let read = &span[at..at + *len as usize];
-                // a frame that is not a whole command is a shard bug, not a torn log: the shard
-                // named it from an index it built from whole frames
-                let Some(command) = crate::server::wal::frame::command_of(read) else {
-                    return Err(JobFailure::Fatal(ServerError::GlommioGeneric(format!(
-                        "the frame at {}:{offset} named for compaction is not a command",
-                        path.display()
+            // every frame this table has in the segment, read in spans of consecutive frames: a read
+            // per frame, eighteen thousand of them from a segment out of the page cache, held a Zen1
+            // node's merge for up to twenty-three seconds
+            // ([O74](../../../../../../docs/src/appendix/optimizations.md#o74-a-zen1-nodes-compactor-falls-hundreds-of-jobs-behind-under-the-bench)),
+            // and one read of the whole segment had its kernel copy 40 MiB inside one poll, since a buffered
+            // read is submitted as it is asked: a span of at most SEGMENT_SPAN is a step's copy (O192)
+            let mut first = 0;
+            while first < frames.len() {
+                let (start, end, past) = frame_span(&frames, first);
+                let span = file
+                    .read_at(start, (end - start) as usize)
+                    .await
+                    .map_err(|error| JobFailure::Retry(error.into()))?;
+                // a span shorter than the frames it covers is a segment shorter than its index says
+                if (span.len() as u64) < end - start {
+                    return Err(JobFailure::Retry(ServerError::GlommioGeneric(format!(
+                        "{} held {} bytes from {start} where its frames need {}",
+                        path.display(),
+                        span.len(),
+                        end - start
                     ))));
-                };
-                // a scrub or a placement command carries no intent; the WAL's index never names
-                // one for compaction, and one that reached here is skipped rather than decoded
-                if command.is_group_command() {
-                    continue;
                 }
-                let (partition_key, intent) = T::partition_key_and_intent_checked(&command.payload)
-                    .map_err(JobFailure::Fatal)?;
-                self.changes.entry(partition_key).or_default().push(intent);
+                let spanned = &frames[first..past];
+                first = past;
+                for frame in spanned {
+                    // a step a frame, so a segment's tens of thousands of frames are decoded a goal at a time (O192)
+                    crate::server::steps::merge_step().await;
+                    // a frame a repair install has replaced since this job was built is not merged
+                    // over it: the install's rows are newer ([Resolved #166](../../../../../../docs/src/appendix/resolved/segment-compaction-corrupt-loop.md))
+                    if self
+                        .installed
+                        .get(&frame.group)
+                        .is_some_and(|boundary| frame.index <= *boundary)
+                    {
+                        continue;
+                    }
+                    let (offset, len) = (&frame.offset, &frame.len);
+                    // this frame's bytes within the span
+                    let at = (offset - start) as usize;
+                    let read = &span[at..at + *len as usize];
+                    // a frame that is not a whole command is a shard bug, not a torn log: the shard
+                    // named it from an index it built from whole frames
+                    let Some(command) = crate::server::wal::frame::command_of(read) else {
+                        return Err(JobFailure::Fatal(ServerError::GlommioGeneric(format!(
+                            "the frame at {}:{offset} named for compaction is not a command",
+                            path.display()
+                        ))));
+                    };
+                    // a scrub or a placement command carries no intent; the WAL's index never names
+                    // one for compaction, and one that reached here is skipped rather than decoded
+                    if command.is_group_command() {
+                        continue;
+                    }
+                    let (partition_key, intent) = T::partition_key_and_intent_checked(&command.payload)
+                        .map_err(JobFailure::Fatal)?;
+                    self.changes.entry(partition_key).or_default().push(intent);
+                }
             }
             file.close()
                 .await
@@ -2816,7 +3023,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         }
         // the data, then the map intent log, durable before the map is repointed
         self.sync_job().await?;
-        repoint_whole(&self.map, &mut self.entries, &mut self.fields, &olds);
+        repoint_whole(&self.map, &mut self.entries, &mut self.fields, &olds, false).await;
         // and every partition installed in pieces
         for chain in self.chains.drain(..) {
             let old = olds.get(&chain.base.key);
@@ -3510,7 +3717,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         event!(Level::INFO, post_compaction, precompaction);
         // add the archive entries for the data we just synced, each over what the map held and each
         // with the fields record the pass made beside it (F155)
-        repoint_whole(&self.map, &mut self.entries, &mut self.fields, &olds);
+        repoint_whole(&self.map, &mut self.entries, &mut self.fields, &olds, false).await;
         // and every partition the pass wrote in pieces, over what the map held
         for chain in self.chains.drain(..) {
             let old = olds.get(&chain.base.key);
@@ -4085,8 +4292,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             let outcome = if timed {
                 let phases = self.poll_phases.clone();
                 let _ = phases.take();
-                let count = move |time| crate::server::faults::count_merge_poll(phases.take(), time, merge);
-                crate::server::step_clock::CountedCpu::new(Box::pin(self.run_job(job.clone())), count).await
+                TimedPolls { inner: Box::pin(self.run_job(job.clone())), phases, merge }.await
             } else {
                 self.run_job(job.clone()).await
             };

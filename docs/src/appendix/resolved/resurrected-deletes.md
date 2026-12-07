@@ -179,7 +179,8 @@ N times. They now check `blocked` first (`.../persistent/sorted.rs:432`, `:504`,
 ## Alternatives rejected
 
 **Have the load path pass `self.generation - 1`.** A rotated log is not a compacted log. The
-compaction job is queued and runs on the medium priority queue, so the previous generation may
+compaction job is queued and runs on the medium priority queue (the merge queue since
+[O192](../optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll)), so the previous generation may
 still be entirely in an intent log when the next one opens. This narrows the window instead of
 closing it, which is the worst outcome: a race that reproduces once a week.
 

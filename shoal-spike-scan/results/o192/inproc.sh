@@ -3,12 +3,14 @@
 # one of four shards kept off physical cores 12 to 15 with the client on cpus 12 to 15, as X21's writes leg ran. Each
 # run is a fresh node on the Optane, new 1 KiB partitions DEPTHS in flight through a warmup and a window, every merge
 # poll timed by its own cpu, one JSON line a run (MERGE_HOLD). SIDES names the sides each round runs, the first
-# alternating by round: `on` is the tree as built, `held` its merges' yields held (faults::hold_merge_yields), so
-# both sides are one binary. Europa's tmdb node, the maintenance timers and the governor are held for the runs and
-# put back on every way out; reef.service is never touched.
+# moving on by one a round: `on` is the tree as built, `held` its merges' steps held (faults::hold_merge_yields),
+# `on100` its merge queue at the scan queue's 100 µs goal (faults::set_merge_goal), so every side is one binary.
+# The runs of 2026-12-07 were made while the goal was 100 µs, so their `on` is today's `on100` and their `on500`
+# today's `on`. Europa's tmdb node, the maintenance timers and the governor are held for the runs and put back on
+# every way out; reef.service is never touched.
 #
 #   QUICK=1 sh inproc.sh          # one round, a 3 s warmup and an 8 s window, to prove every arm runs
-#   SIDES=held,on sh inproc.sh    # side B's A/B: eight rounds of both depths, held and on in turn
+#   SIDES=held,on,on100 sh inproc.sh    # side B's A/B: eight rounds of both depths, each side in turn
 set -u
 export PATH=/home/mcarson/.cargo/bin:/home/mcarson/.local/bin:$PATH
 REPO=/home/mcarson/projects/claude/shoal
@@ -42,7 +44,7 @@ restore() {
     note "restored: governor $(cat /sys/devices/system/cpu/cpu1/cpufreq/scaling_governor), shoal-tmdb $(systemctl is-active shoal-tmdb), reef $(systemctl is-active reef)"
 }
 cd "$REPO"
-note "$NAME at $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- shoal shoal-core shoal-proto shoal-derive || echo ' with changes'): sides $SIDES, depths $DEPTHS, $ROUNDS rounds, ${WARMUP}s + ${SECS}s, reef $(systemctl is-active reef)"
+note "$NAME at $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- shoal shoal-core shoal-proto shoal-derive || echo " with changes, diff sha256 $(git diff HEAD -- shoal shoal-core shoal-proto shoal-derive | sha256sum | cut -c1-16)"): sides $SIDES, depths $DEPTHS, $ROUNDS rounds, ${WARMUP}s + ${SECS}s, reef $(systemctl is-active reef)"
 # the binary, built before anything is held
 CARGO_TARGET_DIR=$TARGET cargo test --release -p shoal --test merge_holds --no-run > "$OUT/build-$NAME.log" 2>&1 || { echo "the build failed"; exit 1; }
 BIN=$(sed -n 's/.*Executable tests\/merge_holds.rs (\(.*\))/\1/p' "$OUT/build-$NAME.log" | tail -1)

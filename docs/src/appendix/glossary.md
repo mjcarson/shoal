@@ -639,6 +639,13 @@ steps a background read takes on the loop, run only while no message waits. A dr
 in the medium queue as before. See also [F116](../features/scan-admission.md)'s admission class, a
 scan's own count of pages.
 
+**Merge queue** — A table shard's fourth task queue, `MergePriority:{shard}`, which every one of its
+tables' compactors runs in: medium's 500 shares at a 500 µs goal, the write queue's own (`steps::MERGE_GOAL`)
+([O192](optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll)). Every loop
+of a merge takes a *step* between items (`steps::merge_step`), which gives the core up once the goal's timer
+has fired, so a merge holds a write behind it for a goal and an item, never for its whole decode or repoint.
+Medium's 100 ms goal made no such step real ([Compaction](../storage/compaction.md#a-merge-gives-its-shard-up-between-items)).
+
 **Scan pace** — One device's pace for the scans of the tables whose archives are on it, shared by
 every shard on it ([F119](../features/scan-pacing.md)): a *ceiling*, `scans.ceiling`, every byte a
 scan's page reads of an archive is drawn from, and a *trickle*, `scans.trickle`, it is drawn from too

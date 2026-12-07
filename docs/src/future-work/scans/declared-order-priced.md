@@ -25,7 +25,9 @@ spread. [Q40](contract.md#questions-to-answer), how a declared order is kept, wa
 
 Found on the way: [O192](../../appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll),
 a segment's merge holding its shard's thread for milliseconds a poll with no index anywhere, 16 to 33 ms in process
-and 42 to 138 ms on the side cluster's Zen1 hosts, the longest hold any leg measured.
+and 42 to 138 ms on the side cluster's Zen1 hosts, the longest hold any leg measured. ✅ Applied 2026-12-07: a merge
+runs in a queue of its own at a 500 µs goal and steps between items, its longest poll in process 1.2 ms at 32 in
+flight and 2.8 at 256.
 
 ## The question
 
@@ -351,7 +353,9 @@ cluster's table placed by its whole key, beside `Ordered` in every side-round.
   and 26 at 256, and titan's 32 ms: `write_partition` sorts a job's partitions and writes them back to back through a
   stream writer whose writes complete at once while its buffers have room, so its loop yields only when a buffer
   waits. It is what [O16](../../appendix/optimizations.md#o16-compaction-shares-the-shards-executor) argued, measured,
-  and the tail past every write's p99 here.
+  and the tail past every write's p99 here. ✅ Applied 2026-12-07: the loop it names was one of several, and its
+  queue's 100 ms goal made no yield real; a merge now runs in a queue of its own at 500 µs and steps between items
+  in every loop, and in process its inserts' p99.9 fell to half at 32 in flight and a third at 256.
 - **The spike's own**, fixed on its branch before the measured rounds: its switches' seeding read the mode through
   the call that seeds it, inside its own `Once`, so every shard of a deployed node waited forever (029c13ef); its first
   commit staged the whole delta in a vector it dropped at once and its merges read a page a read (89520b9d); and a

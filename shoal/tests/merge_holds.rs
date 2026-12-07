@@ -15,7 +15,8 @@
 //! Its runs are named by the environment: `MERGE_HOLD_SHARDS` (`4`), `MERGE_HOLD_EXCLUDE_CORES` (the physical
 //! cores no shard takes, `12,13,14,15`), `MERGE_HOLD_CLIENT_CPUS` (the cpus the client's threads run on,
 //! `12,13,14,15`), `MERGE_HOLD_DEPTHS` (`32,256`), `MERGE_HOLD_ROUNDS` (`8`), `MERGE_HOLD_SIDES` (the sides each
-//! round runs, `on`, the tree as it is), `MERGE_HOLD_WARMUP` and `MERGE_HOLD_SECS` (`10` and `30`), `MERGE_HOLD_MEMORY` (`6GiB`),
+//! round runs, `on`, the tree as it is, `held`, its merges' steps held as before O192, and `on100`, its merge queue at
+//! the scan queue's 100 µs goal), `MERGE_HOLD_WARMUP` and `MERGE_HOLD_SECS` (`10` and `30`), `MERGE_HOLD_MEMORY` (`6GiB`),
 //! `MERGE_HOLD_SEGMENT` (the WAL segment in bytes, the product's unless set), `MERGE_HOLD_ROW` (a row's body in
 //! bytes, `1000`) and `MERGE_HOLD_LABEL` (the host, `europa`). A round runs its sides in turn, the first side
 //! moving on by one a round.
@@ -318,11 +319,16 @@ fn pin(cpus: &[usize]) {
     let _ = unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) };
 }
 
-/// What a run's sides are: the tree as it is, before O192's change
+/// What a run's sides are: the tree as it is, or its merges' steps held, as every merge ran before O192
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Side {
-    /// The tree as it is
+    /// The tree as it is: merges in their queue at its goal, a step an item
     On,
+    /// Merges in medium, no step taken (`faults::hold_merge_yields`)
+    Held,
+    /// Merges in their queue at the scan queue's goal of 100 µs, the goal first chosen, a step an item
+    /// (`faults::set_merge_goal`)
+    On100,
 }
 
 impl Side {
@@ -335,6 +341,8 @@ impl Side {
         // one word each
         match name {
             "on" => Some(Side::On),
+            "held" => Some(Side::Held),
+            "on100" => Some(Side::On100),
             _ => None,
         }
     }
@@ -344,15 +352,17 @@ impl Side {
         // one word each
         match self {
             Side::On => "on",
+            Side::Held => "held",
+            Side::On100 => "on100",
         }
     }
 
-    /// Set the process's switches for the side, before its node starts
+    /// Set the process's switches for the side, before its node starts, since a compactor reads them as it is
+    /// spawned
     fn set(self) {
-        // the tree as it is sets nothing
-        match self {
-            Side::On => (),
-        }
+        // held, or let go, and the merge queue's goal its own or the scan queue's
+        faults::hold_merge_yields(self == Side::Held);
+        faults::set_merge_goal((self == Side::On100).then(|| Duration::from_micros(100)));
     }
 }
 
@@ -399,6 +409,8 @@ fn poll_fields(polls: &MergePolls, line: &mut serde_json::Map<String, Value>) {
                 "past_1ms": phase.past_1ms,
                 "past_1ms_alone": phase.past_1ms_alone,
                 "longest_ns": phase.longest_ns,
+                "long_user_us": phase.long_user_us,
+                "long_system_us": phase.long_system_us,
             });
             (phase.name.to_owned(), figures)
         })
@@ -412,6 +424,10 @@ fn poll_fields(polls: &MergePolls, line: &mut serde_json::Map<String, Value>) {
     let walls: serde_json::Map<String, Value> =
         names.iter().zip(polls.job_phase_ns).map(|(name, ns)| ((*name).to_owned(), json!(ns))).collect();
     line.insert("job_phase_ns".into(), Value::Object(walls));
+    let kernel = ["user_us", "system_us", "minor_faults", "major_faults", "voluntary", "involuntary"];
+    let long: serde_json::Map<String, Value> =
+        kernel.iter().zip(polls.long_kernel).map(|(name, figure)| ((*name).to_owned(), json!(figure))).collect();
+    line.insert("long_polls".into(), Value::Object(long));
 }
 
 /// A quantile of latencies sorted, in microseconds
@@ -588,3 +604,79 @@ fn what_a_merge_holds() -> Result<(), TestError> {
     Ok(())
 }
 
+/// Insert new partitions into a cluster of one whose WAL segments hold a few thousand of them each, merge every
+/// segment, and say what the merges' polls held its shard for, every poll timed by its own cpu
+///
+/// # Arguments
+///
+/// * `side` - The side
+/// * `rows` - The partitions inserted
+async fn merged_polls(side: Side, rows: u64) -> Result<MergePolls, TestError> {
+    use shoal::server::replication::ReplicationVerb;
+    // the side's switches, then a node of one shard whose segments of 4 MiB hold about 3,800 rows each
+    side.set();
+    let temp_dir = utils::test_dir();
+    let (client, pool) = start(conf(&temp_dir, 1, &[], 256 << 20, Some(4 << 20))).await?;
+    faults::reset_merge_polls();
+    faults::time_merge_polls(true);
+    // the rows, 256 to a bundle
+    let ids: Vec<u64> = (0..rows).collect();
+    for chunk in ids.chunks(256) {
+        let mut query = client.query();
+        for id in chunk {
+            query = query.add(reading(*id, 1000));
+        }
+        let mut answers = client.send(query).await?;
+        while let Some(answer) = answers.next().await? {
+            assert!(answer.error().is_none(), "an insert was refused");
+        }
+    }
+    // every segment handed to the merges, and waited on until every row is merged
+    let deadline = Instant::now() + Duration::from_secs(300);
+    tokio::task::block_in_place(|| {
+        pool.replication_verb(ReplicationVerb::Rotate).expect("a rotate");
+        pool.replication_verb(ReplicationVerb::Compact).expect("a compaction");
+        while faults::merge_polls().job_partitions < rows {
+            assert!(Instant::now() < deadline, "the rows were never merged: {:?}", faults::merge_polls());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    });
+    faults::time_merge_polls(false);
+    let polls = faults::merge_polls();
+    stop(Arc::new(client), pool).await?;
+    faults::hold_merge_yields(false);
+    faults::set_merge_goal(None);
+    Ok(polls)
+}
+
+/// A segment's merge ends its polls within its queue's goal and an item, where with its steps held it holds its
+/// shard's thread for its whole decode, as every merge did before O192
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_ends_its_polls_at_its_goal() -> Result<(), TestError> {
+    let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    // three segments' worth of new partitions, merged each way
+    let held = merged_polls(Side::Held, 12_000).await?;
+    let on = merged_polls(Side::On, 12_000).await?;
+    let ms = |ns: u64| ns as f64 / 1e6;
+    println!(
+        "held: {} jobs, {} polls, {} past 1 ms, the longest {:.2} ms; on: {} jobs, {} polls, {} past 1 ms, the longest {:.2} ms",
+        held.jobs,
+        held.polls,
+        held.past_1ms,
+        ms(held.longest_cpu_ns),
+        on.jobs,
+        on.polls,
+        on.past_1ms,
+        ms(on.longest_cpu_ns)
+    );
+    for phase in &on.phases {
+        if phase.past_1ms > 0 {
+            println!("on, {}: {} polls past 1 ms, the longest {:.2} ms", phase.name, phase.past_1ms, ms(phase.longest_ns));
+        }
+    }
+    // held, a job's decode is one poll of thousands of frames
+    assert!(held.longest_cpu_ns > 10_000_000, "with its steps held no merge poll passed 10 ms: {held:?}");
+    // on, every poll ends within the goal and an item, a debug build's
+    assert!(on.longest_cpu_ns <= 2_000_000, "a merge held its shard {:.2} ms in one poll: {on:?}", ms(on.longest_cpu_ns));
+    Ok(())
+}

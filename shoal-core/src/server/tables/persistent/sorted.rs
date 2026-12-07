@@ -982,6 +982,7 @@ where
         >,
         conf: &Conf,
         medium_priority: TaskQueueHandle,
+        merge_priority: TaskQueueHandle,
         memory_usage: &Arc<RefCell<usize>>,
         lru: &Arc<RefCell<crate::server::memory::EvictionList<(N, u64)>>>,
         shard_local_tx: &AsyncSender<ServerMsg<S::Database>>,
@@ -1001,6 +1002,7 @@ where
                 shard_archive_map,
                 conf,
                 medium_priority,
+                merge_priority,
                 shard_local_tx,
             )
             .await?,

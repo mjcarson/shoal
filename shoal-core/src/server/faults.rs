@@ -2347,6 +2347,53 @@ impl MergePhase {
 /// How many phases a poll can be counted under
 const MERGE_PHASES: usize = MergePhase::ALL.len();
 
+/// Whether a test or a measurement holds every merge's steps, so the tree merges as it did before O192
+static MERGE_YIELDS_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Hold every merge's steps, or let them go again
+///
+/// Held, a compactor started after it is spawned into its shard's medium queue, as before O192, and no step of a
+/// merge or of its map's commit yields, so one binary measures both sides. A compactor reads it once, as it is
+/// spawned, so a side is set before its node starts. Process wide: a test that sets it runs in a binary of its own
+/// or takes a turn.
+///
+/// # Arguments
+///
+/// * `held` - Whether a merge's steps are held
+pub fn hold_merge_yields(held: bool) {
+    MERGE_YIELDS_HELD.store(held, Ordering::Release);
+}
+
+/// Whether a test or a measurement holds every merge's steps
+#[must_use]
+pub fn merge_yields_held() -> bool {
+    // one load
+    MERGE_YIELDS_HELD.load(Ordering::Acquire)
+}
+
+/// The merge queue's goal a measurement names in place of `steps::MERGE_GOAL`, in microseconds, zero for none
+static MERGE_GOAL_US: AtomicU64 = AtomicU64::new(0);
+
+/// Have every shard started after it make its merge queue at another goal, or at its own again
+///
+/// For a measurement of what the goal costs a saturated shard against what it holds a write behind; a shard reads
+/// it once, as it makes its queues. Process wide: a test that sets it runs in a binary of its own or takes a turn.
+///
+/// # Arguments
+///
+/// * `goal` - The goal, or none for `steps::MERGE_GOAL`
+pub fn set_merge_goal(goal: Option<std::time::Duration>) {
+    let micros = goal.map_or(0, |goal| u64::try_from(goal.as_micros()).unwrap_or(u64::MAX).max(1));
+    MERGE_GOAL_US.store(micros, Ordering::Release);
+}
+
+/// The merge queue's goal a measurement names, if one does
+#[must_use]
+pub fn merge_goal() -> Option<std::time::Duration> {
+    // one load, zero for none
+    let micros = MERGE_GOAL_US.load(Ordering::Acquire);
+    (micros > 0).then(|| std::time::Duration::from_micros(micros))
+}
 
 /// Whether a measurement times every poll of every compaction job by its wall and its own cpu (O192)
 static MERGE_POLLS_TIMED: AtomicBool = AtomicBool::new(false);
@@ -2382,6 +2429,66 @@ static MERGE_PHASE_LONGEST: [AtomicU64; MERGE_PHASES] = [NO_POLLS; MERGE_PHASES]
 /// The merge jobs run, their walls summed and the longest, the partitions they wrote, and the walls of their
 /// read, load, apply, write, sync and map fold phases summed, in nanoseconds
 static MERGE_JOBS: [AtomicU64; 10] = [NO_POLLS; 10];
+
+/// Every job's polls past 1 ms of their own cpu by the phases they ran in: their user time and their system time
+/// summed in microseconds, as the thread's own `getrusage` says, so a poll held by the kernel (its faults, its
+/// submissions) is told from one held by its own loop
+static MERGE_PHASE_LONG_USER_US: [AtomicU64; MERGE_PHASES] = [NO_POLLS; MERGE_PHASES];
+
+/// Their system time summed, in microseconds
+static MERGE_PHASE_LONG_SYSTEM_US: [AtomicU64; MERGE_PHASES] = [NO_POLLS; MERGE_PHASES];
+
+/// A merge's polls past 1 ms: their user and system time in microseconds, their minor and major faults, and the
+/// times their thread gave its cpu up and had it taken, summed
+static MERGE_LONG_KERNEL: [AtomicU64; 6] = [NO_POLLS; 6];
+
+/// What the kernel says the calling thread has used: its user and system time in microseconds, its minor and
+/// major faults, and its voluntary and involuntary switches, or none if it would not say
+#[must_use]
+pub fn thread_usage() -> Option<[u64; 6]> {
+    // SAFETY: a zeroed rusage is a valid value of a plain C struct, and only an out parameter
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: RUSAGE_THREAD names the calling thread, and the pointer is to a rusage that lives across the call
+    let read = unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut usage) };
+    if read != 0 {
+        return None;
+    }
+    // each a count that only grows, none negative
+    let micros = |time: libc::timeval| {
+        u64::try_from(time.tv_sec).unwrap_or(0) * 1_000_000 + u64::try_from(time.tv_usec).unwrap_or(0)
+    };
+    Some([
+        micros(usage.ru_utime),
+        micros(usage.ru_stime),
+        u64::try_from(usage.ru_minflt).unwrap_or(0),
+        u64::try_from(usage.ru_majflt).unwrap_or(0),
+        u64::try_from(usage.ru_nvcsw).unwrap_or(0),
+        u64::try_from(usage.ru_nivcsw).unwrap_or(0),
+    ])
+}
+
+/// Count what the kernel says a poll past 1 ms of its own cpu used, its user time against its system time
+///
+/// # Arguments
+///
+/// * `phases` - The set of phases it ran in
+/// * `used` - What its thread used across it, as `thread_usage` says, each its difference
+/// * `merge` - Whether it was a merge's
+pub fn count_long_merge_poll(phases: u16, used: [u64; 6], merge: bool) {
+    // a merge's long polls whole
+    if merge {
+        for (counter, figure) in MERGE_LONG_KERNEL.iter().zip(used) {
+            counter.fetch_add(figure, Ordering::Relaxed);
+        }
+    }
+    // and under each phase they ran in
+    for phase in MergePhase::ALL {
+        if phases & phase.bit() != 0 {
+            MERGE_PHASE_LONG_USER_US[phase as usize].fetch_add(used[0], Ordering::Relaxed);
+            MERGE_PHASE_LONG_SYSTEM_US[phase as usize].fetch_add(used[1], Ordering::Relaxed);
+        }
+    }
+}
 
 /// Time every poll of every compaction job, or stop
 ///
@@ -2512,6 +2619,10 @@ pub struct PhasePolls {
     pub past_1ms_alone: u64,
     /// The longest poll's own cpu that ran in it, in nanoseconds
     pub longest_ns: u64,
+    /// The user time of its polls past 1 ms, in microseconds
+    pub long_user_us: u64,
+    /// Their system time, in microseconds
+    pub long_system_us: u64,
 }
 
 /// Every compaction job's polls since the counts were last reset, as a measurement reads them (O192)
@@ -2543,6 +2654,9 @@ pub struct MergePolls {
     pub job_partitions: u64,
     /// Their read, load, apply, write, sync and map fold phases' walls summed, in nanoseconds
     pub job_phase_ns: [u64; 6],
+    /// A merge's polls past 1 ms: their user and system time in microseconds, their minor and major faults, and
+    /// their voluntary and involuntary switches, summed
+    pub long_kernel: [u64; 6],
 }
 
 /// Every compaction job's polls counted since the last reset, every shard's and every table's
@@ -2568,6 +2682,8 @@ pub fn merge_polls() -> MergePolls {
                     past_1ms: load(&MERGE_PHASE_PAST_1MS[at]),
                     past_1ms_alone: load(&MERGE_PHASE_PAST_1MS_ALONE[at]),
                     longest_ns: load(&MERGE_PHASE_LONGEST[at]),
+                    long_user_us: load(&MERGE_PHASE_LONG_USER_US[at]),
+                    long_system_us: load(&MERGE_PHASE_LONG_SYSTEM_US[at]),
                 }
             })
             .collect(),
@@ -2583,6 +2699,14 @@ pub fn merge_polls() -> MergePolls {
             load(&MERGE_JOBS[8]),
             load(&MERGE_JOBS[9]),
         ],
+        long_kernel: [
+            load(&MERGE_LONG_KERNEL[0]),
+            load(&MERGE_LONG_KERNEL[1]),
+            load(&MERGE_LONG_KERNEL[2]),
+            load(&MERGE_LONG_KERNEL[3]),
+            load(&MERGE_LONG_KERNEL[4]),
+            load(&MERGE_LONG_KERNEL[5]),
+        ],
     }
 }
 
@@ -2597,6 +2721,9 @@ pub fn reset_merge_polls() {
         .chain(MERGE_PHASE_PAST_1MS_ALONE.iter())
         .chain(MERGE_PHASE_LONGEST.iter())
         .chain(MERGE_JOBS.iter())
+        .chain(MERGE_PHASE_LONG_USER_US.iter())
+        .chain(MERGE_PHASE_LONG_SYSTEM_US.iter())
+        .chain(MERGE_LONG_KERNEL.iter())
     {
         counter.store(0, Ordering::Relaxed);
     }

@@ -20,6 +20,31 @@ pub const STEP: usize = 64 << 10;
 /// The least one handling counts toward a step, so many small or empty ones still end a step
 pub const STEP_FLOOR: usize = 256;
 
+/// The latency goal of a shard's merge queue, the write queue's own: the preempt timer it arms is what ends a merge's
+/// poll at its next step, where medium's 100 ms goal never did
+/// ([O192](../../../docs/src/appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll))
+///
+/// 500 µs and not the scan queue's 100 µs, decided with the user on 2026-12-07 from O192's A/B in process: the two
+/// cut a write's p99.9 alike (0.70 and 0.78 of held's at 256 in flight, 0.77 and 0.76 at 32), but 100 µs fired the
+/// timer five times as often while a merge ran, preempting the write queue's own polls sooner than its goal, and
+/// cost a saturated shard 5.6% of its inserts and 15% on their p50 where 500 µs cost none and 5%.
+pub const MERGE_GOAL: std::time::Duration = std::time::Duration::from_micros(500);
+
+/// Offer the core up between two items of a merge's work, if a preemption is due
+/// ([O192](../../../docs/src/appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll))
+///
+/// A merge runs in its shard's merge queue, whose goal arms the preempt timer every [`MERGE_GOAL`] while it is
+/// active, so a step taken after each frame, partition or map entry ends its poll within a goal and an item. When
+/// nothing is due it costs a load and a comparison of the latency ring's head and tail; outside a glommio executor
+/// it does nothing. A test that holds a merge's steps (`faults::hold_merge_yields`) takes none, as before O192.
+pub async fn merge_step() {
+    // a merge's steps held take nothing
+    if crate::server::faults::merge_yields_held() {
+        return;
+    }
+    glommio::yield_if_needed().await;
+}
+
 /// The work done since a step last offered its core up
 #[derive(Debug, Default)]
 pub struct Steps {
