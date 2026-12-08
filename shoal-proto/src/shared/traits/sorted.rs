@@ -6,7 +6,14 @@ use super::{PartitionKeySupport, RkyvSupport, ShoalTableSupport, SortKey};
 use crate::shared::queries::SortedUpdate;
 
 pub trait ShoalSortedTable:
-    std::fmt::Debug + Clone + ShoalTableSupport + RkyvSupport + PartitionKeySupport + Sized + DeepSizeOf
+    std::fmt::Debug
+    + Clone
+    + ShoalTableSupport
+    + RkyvSupport
+    + PartitionKeySupport
+    + crate::shared::key_names::KeyNaming
+    + Sized
+    + DeepSizeOf
 {
     ///// The user facing updates that can be applied to this table
     //type Update: RkyvSupport + std::fmt::Debug + Clone;

@@ -41,9 +41,14 @@ a `u128` and a `Uuid` since [Resolved #93](../appendix/resolved/archived-partiti
 tablet they hash to, and a build that moves them cannot read an existing directory.
 
 Note that partition keys are hashes, so **partition keys collide**. Two different logical
-keys hashing to the same `u64` share a partition and, for sorted tables, share a `BTreeMap`.
+keys hashing to the same `u64` share a partition ~~and, for sorted tables, share a `BTreeMap`.
 Nothing detects this. For unsorted tables, where a partition holds exactly one row, a
-collision means one row silently overwrites another.
+collision means one row silently overwrites another~~. Since
+[Resolved #453](../appendix/resolved/key-named-for-every-table.md) every query names its key beside its `u64` (each
+partition field's `OrderedKey` encoding, or a declared table's order encoding), and a node holds the partition's live
+row to that name: the second key's insert is refused `KeyCollision`, read first where the partition may be on disk,
+and its every other query reaches none of the first key's rows. A sorted partition is its first key's. Before it, a
+sorted table's two keys shared one `BTreeMap` and an unsorted table's second row silently overwrote the first.
 
 ## The tablet map
 
@@ -279,4 +284,5 @@ starts earning its keep.
   A cluster node replicates every tablet through a Raft group since
   [F40](../features/replication.md); the partitioning below is unchanged by it, since a
   tablet's replicas are derived from the same twelve bits.
-- Partition key collisions are undetected and, for unsorted tables, lossy.
+- ~~Partition key collisions are undetected and, for unsorted tables, lossy.~~ A partition key collision is refused by
+  name since Resolved #453, past wire 26 on a cluster; below it a cluster's colliding write still applies unjudged.

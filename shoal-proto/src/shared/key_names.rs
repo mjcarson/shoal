@@ -1,13 +1,18 @@
-//! What a declared table's queries name their keys by beside their identities
-//! ([item 441](../../../docs/src/appendix/resolved/key-named-beside-its-identity.md))
+//! What every table's queries name their keys by beside their identities
+//! ([item 441](../../../docs/src/appendix/resolved/key-named-beside-its-identity.md),
+//! [item 453](../../../docs/src/appendix/resolved/key-named-for-every-table.md))
 //!
-//! A table that declares an order gives a partition the identity of its placement's tablet over the low
-//! bits of its whole key's hash ([`ordered_identity`](super::order::ordered_identity)), so two keys of one
-//! tablet can share an identity, and an insert of the second is refused `KeyCollision`. A get, an exists,
-//! an update or a delete names its partition by that identity, so each also names its key by the bytes
-//! the key's index entry is kept by, its order encoding: a node then answers or changes a partition only
-//! where its live row is the key the query named. An undeclared table names nothing, in a type of no
-//! size, so its queries' and its intents' bytes are what they were.
+//! A partition's identity is a 64-bit hash of its key: a declared table's keeps its placement's tablet over
+//! the low bits of its whole key's hash ([`ordered_identity`](super::order::ordered_identity)), and every
+//! other table's is its whole key's hash. Either way two keys can share an identity, so a get, an exists,
+//! an update or a delete names its key beside its identity by the bytes [`KeyNaming`] writes for it, and a
+//! node answers or changes a partition only where its live row is the key the query named; an insert of
+//! another key's row into a partition with a live row is refused `KeyCollision`.
+//!
+//! A declared table names a key by its order encoding, its tablet's two bytes then its placement and order
+//! fields'. Every other table names it by each partition field's [`OrderedKey`](super::traits::OrderedKey)
+//! encoding in declaration order. Either encoding is exact and is written alike from a key's values, from
+//! its row, and from its row where it lies archived.
 //!
 //! # Invariants
 //!
@@ -15,11 +20,15 @@
 //! identity before a table reads them, so a get naming two colliding keys reads their partition once and
 //! answers with its row if either name is its key.
 //!
-//! **A name is the bytes [`ShoalUnsortedTable::order_key`](super::traits::ShoalUnsortedTable::order_key)
-//! writes for its row**, its tablet's two bytes first, so a row is held to it by one comparison.
+//! **A name is the bytes [`KeyNaming::key_name`] writes for its row**, so a row is held to it by one
+//! comparison.
 //!
 //! **A malformed value names nothing and never panics**: every read of a name is checked against the
-//! buffers it lies in, and [`KeyNamesSupport::covers`] says whether a value holds together at all.
+//! buffers it lies in, and [`KeyEncodings::covers`] says whether a value holds together at all.
+//!
+//! **An intent logged before item 453 keeps its bytes**: a table's plain intents carry
+//! [`KeyNamesSupport`], `()` for a table that declares no order, and a cluster logs the names of every other
+//! table only in the named intents it proposes once wire 26 is activated.
 
 use std::fmt::Debug;
 
@@ -27,10 +36,45 @@ use rkyv::de::Pool;
 use rkyv::rancor::Strategy;
 use rkyv::{Archive, Deserialize, Serialize};
 
-use super::traits::{PartitionKeySupport, RkyvSupport, ShoalUnsortedTable};
+use super::traits::{PartitionKeySupport, RkyvSupport};
 
-/// What a query names its keys by beside their identities: nothing for a table that declares no order,
-/// and its keys' order encodings for one that does
+/// How a table names its keys beside their identities: the same bytes from a key's values, from its row,
+/// and from its row where it lies archived
+///
+/// Derived for every table. A declared table writes its key's order encoding; every other table writes
+/// each partition field's [`OrderedKey`](super::traits::OrderedKey) encoding in declaration order, so every
+/// partition field of a table must be one.
+pub trait KeyNaming: PartitionKeySupport {
+    /// Write the name of a key from its values, the buffer emptied first
+    ///
+    /// # Arguments
+    ///
+    /// * `values` - The key's values
+    /// * `id` - The key's identity
+    /// * `out` - Where its name is written
+    fn encode_key(values: &Self::PartitionKey, id: u64, out: &mut Vec<u8>);
+
+    /// Write the name of this row's key, the buffer emptied first
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The row's partition's identity
+    /// * `out` - Where its name is written
+    fn key_name(&self, id: u64, out: &mut Vec<u8>);
+
+    /// Write the name of a row's key where the row lies archived, the same bytes its row writes, the buffer
+    /// emptied first
+    ///
+    /// # Arguments
+    ///
+    /// * `row` - The archived row
+    /// * `id` - The row's partition's identity
+    /// * `out` - Where its name is written
+    fn key_name_archived(row: &<Self as Archive>::Archived, id: u64, out: &mut Vec<u8>);
+}
+
+/// What a table's plain intents name their keys by: nothing for a table that declares no order, whose plain
+/// intents keep the bytes they had before item 453, and its keys' order encodings for one that does
 pub trait KeyNamesSupport:
     RkyvSupport<
         Archived: for<'a> rkyv::bytecheck::CheckBytes<
@@ -47,35 +91,15 @@ pub trait KeyNamesSupport:
     + Default
     + PartialEq
 {
-    /// Whether these names hold together and name a key of every one of these identities
+    /// The names a plain intent carries of the names its query carried
     ///
     /// # Arguments
     ///
-    /// * `ids` - The identities a query names its partitions by
-    fn covers(&self, ids: &[u64]) -> bool;
+    /// * `names` - The query's names
+    fn from_query(names: &KeyEncodings) -> Self;
 
-    /// The most bytes any name holds, past every bound for one that does not lie in its buffers
-    fn longest(&self) -> usize;
-
-    /// Only the names of some identities, for a query narrowed to them
-    ///
-    /// # Arguments
-    ///
-    /// * `ids` - The identities kept
-    #[must_use]
-    fn narrowed(&self, ids: &[u64]) -> Self;
-
-    /// Whether a live row of an identity is a key these names name
-    ///
-    /// # Arguments
-    ///
-    /// * `id` - The row's partition's identity
-    /// * `key` - The row's key's order encoding
-    fn names(&self, id: u64, key: &[u8]) -> bool;
-
-    /// These names put in order once every key is named, as a query carries them
-    #[must_use]
-    fn finish(self) -> Self;
+    /// The names a plain intent's row is judged by, none where a plain intent names nothing
+    fn judged(&self) -> Option<&KeyEncodings>;
 }
 
 /// The names of one key, as an exists, an update or a delete carries them
@@ -85,13 +109,12 @@ pub trait KeyNamesSupport:
 /// * `values` - The key's values
 /// * `id` - The key's identity
 #[must_use]
-pub fn name_key<R: ShoalUnsortedTable>(values: &<R as PartitionKeySupport>::PartitionKey, id: u64) -> R::KeyNames {
-    // a table that declares no order names nothing, decided at compile time
-    let mut names = R::KeyNames::default();
-    if R::DECLARED_ORDER {
-        R::name_key(values, id, &mut names);
-    }
-    names.finish()
+pub fn name_key<R: KeyNaming>(values: &<R as PartitionKeySupport>::PartitionKey, id: u64) -> KeyEncodings {
+    // the key's name written in a buffer the thread keeps, then kept beside its identity
+    super::order::with_scratch(|key| {
+        R::encode_key(values, id, key);
+        KeyEncodings::one(id, key)
+    })
 }
 
 /// The names of every key a get names, each beside its identity, in order
@@ -100,62 +123,38 @@ pub fn name_key<R: ShoalUnsortedTable>(values: &<R as PartitionKeySupport>::Part
 ///
 /// * `keys` - Each key's values and its identity
 #[must_use]
-pub fn name_keys<'a, R>(
-    keys: impl IntoIterator<Item = (&'a <R as PartitionKeySupport>::PartitionKey, u64)>,
-) -> R::KeyNames
+pub fn name_keys<'a, R>(keys: impl IntoIterator<Item = (&'a <R as PartitionKeySupport>::PartitionKey, u64)>) -> KeyEncodings
 where
-    R: ShoalUnsortedTable,
+    R: KeyNaming,
     <R as PartitionKeySupport>::PartitionKey: 'a,
 {
-    // a table that declares no order names nothing, and walks no key to say so
-    let mut names = R::KeyNames::default();
-    if R::DECLARED_ORDER {
+    // every key's name written in a buffer the thread keeps, pushed beside its identity
+    let mut names = KeyEncodings::default();
+    super::order::with_scratch(|key| {
         for (values, id) in keys {
-            R::name_key(values, id, &mut names);
+            R::encode_key(values, id, key);
+            names.push(id, key);
         }
-    }
-    names.finish()
+    });
+    // then put in order, each exact repeat dropped
+    names.in_order()
 }
 
-/// A table that declares no order names nothing, and every row is the key its identity names
+/// A table that declares no order logs no names in its plain intents, which keep the bytes they had
 impl KeyNamesSupport for () {
-    /// Nothing to hold together, and every identity is its own key
+    /// Nothing, whatever the query named
     ///
     /// # Arguments
     ///
-    /// * `ids` - The identities a query names its partitions by
-    fn covers(&self, ids: &[u64]) -> bool {
-        let _ = ids;
-        true
+    /// * `names` - The query's names
+    fn from_query(names: &KeyEncodings) -> Self {
+        let _ = names;
     }
 
-    /// No name, so none of any length
-    fn longest(&self) -> usize {
-        0
+    /// A plain intent of a table that declares no order is judged by nothing
+    fn judged(&self) -> Option<&KeyEncodings> {
+        None
     }
-
-    /// Nothing to narrow
-    ///
-    /// # Arguments
-    ///
-    /// * `ids` - The identities kept
-    fn narrowed(&self, ids: &[u64]) -> Self {
-        let _ = ids;
-    }
-
-    /// Every row is the key its identity names
-    ///
-    /// # Arguments
-    ///
-    /// * `id` - The row's partition's identity
-    /// * `key` - The row's key's order encoding
-    fn names(&self, id: u64, key: &[u8]) -> bool {
-        let _ = (id, key);
-        true
-    }
-
-    /// Nothing to put in order
-    fn finish(self) -> Self {}
 }
 
 /// The order encodings a declared table's query names its keys by, each beside its identity
@@ -276,19 +275,21 @@ impl KeyEncodings {
     }
 }
 
-impl KeyNamesSupport for KeyEncodings {
+impl KeyEncodings {
     /// Whether these names hold together and name a key of every identity a query names
     ///
     /// # Arguments
     ///
     /// * `ids` - The identities a query names its partitions by
-    fn covers(&self, ids: &[u64]) -> bool {
+    #[must_use]
+    pub fn covers(&self, ids: &[u64]) -> bool {
         // a value that does not hold together covers nothing, and a sorted one is searched
         self.holds_together() && ids.iter().all(|id| self.ids.binary_search(id).is_ok())
     }
 
     /// The most bytes any name holds, past every bound for one that does not lie in its buffers
-    fn longest(&self) -> usize {
+    #[must_use]
+    pub fn longest(&self) -> usize {
         // every name's length, a name that does not lie in the buffers past every bound
         (0..self.ids.len())
             .map(|at| self.name(at).map_or(usize::MAX, <[u8]>::len))
@@ -301,7 +302,8 @@ impl KeyNamesSupport for KeyEncodings {
     /// # Arguments
     ///
     /// * `ids` - The identities kept
-    fn narrowed(&self, ids: &[u64]) -> Self {
+    #[must_use]
+    pub fn narrowed(&self, ids: &[u64]) -> Self {
         // the identities kept, searched rather than scanned once there are a few
         let mut kept: Vec<u64> = ids.to_vec();
         kept.sort_unstable();
@@ -323,18 +325,31 @@ impl KeyNamesSupport for KeyEncodings {
     /// # Arguments
     ///
     /// * `id` - The row's partition's identity
-    /// * `key` - The row's key's order encoding
-    fn names(&self, id: u64, key: &[u8]) -> bool {
+    /// * `key` - The name of the row's key
+    #[must_use]
+    pub fn names(&self, id: u64, key: &[u8]) -> bool {
         // the first name of this identity, then every one after it of the same identity
         let first = self.ids.partition_point(|named| *named < id);
         (first..self.ids.len())
             .take_while(|at| self.ids.get(*at) == Some(&id))
             .any(|at| self.name(at) == Some(key))
     }
+}
 
-    /// Every name in order of its identity and its bytes, each exact repeat dropped
-    fn finish(self) -> Self {
-        self.in_order()
+/// A declared table's plain intents carry its keys' names, as they have since item 441
+impl KeyNamesSupport for KeyEncodings {
+    /// The query's names, as they are
+    ///
+    /// # Arguments
+    ///
+    /// * `names` - The query's names
+    fn from_query(names: &KeyEncodings) -> Self {
+        names.clone()
+    }
+
+    /// A declared table's plain intent is judged by the names it carries
+    fn judged(&self) -> Option<&KeyEncodings> {
+        Some(self)
     }
 }
 
@@ -408,11 +423,17 @@ mod tests {
         assert_eq!(KeyEncodings::one(7, &[1; 40]).longest(), 40);
     }
 
-    /// An undeclared table's names are nothing: they cover, name and narrow everything, and archive to
-    /// no bytes at all
+    /// An undeclared table's plain intents carry no names, archived in no bytes at all, so they are what they
+    /// were before item 453; a declared table's carry its query's names and are judged by them
     #[test]
-    fn an_undeclared_tables_names_are_nothing() {
-        assert!(().covers(&[1, 2]) && ().longest() == 0 && ().names(1, b"anything"));
+    fn a_plain_intents_names_are_its_tables_own() {
+        let names = KeyEncodings::one(7, b"\x00\x01first");
+        // an undeclared table's are nothing, and judge nothing
+        let () = <() as KeyNamesSupport>::from_query(&names);
+        assert!(().judged().is_none());
         assert_eq!(std::mem::size_of::<<() as rkyv::Archive>::Archived>(), 0);
+        // a declared table's are the query's own
+        let kept = <KeyEncodings as KeyNamesSupport>::from_query(&names);
+        assert_eq!(kept.judged(), Some(&names));
     }
 }

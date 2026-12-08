@@ -48,6 +48,10 @@ fn add_get(stream: &mut proc_macro2::TokenStream, table_name: &Ident, query_kind
                       .iter()
                       .map(|key| <#table_name as ::shoal::shared::traits::PartitionKeySupport>::get_partition_key_from_values(key))
                       .collect();
+                  // and name each key beside its identity (item 453)
+                  let names = ::shoal::shared::key_names::name_keys::<#table_name>(
+                      specific.partition_keys.iter().zip(partition_keys.iter().copied()),
+                  );
                   // build the general query
                   let general = ::shoal::shared::queries::SortedGet {
                       partition_keys,
@@ -56,6 +60,7 @@ fn add_get(stream: &mut proc_macro2::TokenStream, table_name: &Ident, query_kind
                       limit: specific.limit,
                       // carry over the subset of each row this get asked for
                       projection: specific.projection,
+                      names,
                   };
                   // build our query kind
                   Self::#table_name(::shoal::shared::queries::SortedQuery::Get(general))
@@ -80,8 +85,9 @@ fn add_update(stream: &mut proc_macro2::TokenStream, table_name: &Ident, query_k
         impl From<#update_name> for #query_kinds {
             /// Build a `QueryKind` for updating a row
             fn from(specific: #update_name) -> Self {
-                // hash the partition key to get the u64 key
+                // hash the partition key to get the u64 key, and name the key beside it (item 453)
                 let partition_key = <#table_name as ::shoal::shared::traits::PartitionKeySupport>::get_partition_key_from_values(&specific.partition_key);
+                let names = ::shoal::shared::key_names::name_key::<#table_name>(&specific.partition_key, partition_key);
                 // extract sort key and update data without cloning
                 let (sort_key, update) = specific.into_update_parts();
                 // cast this update to a generalized update
@@ -89,6 +95,7 @@ fn add_update(stream: &mut proc_macro2::TokenStream, table_name: &Ident, query_k
                     partition_key,
                     sort_key,
                     update,
+                    names,
                 };
                 // wrap our general update in a query
                 let query = ::shoal::shared::queries::SortedQuery::Update(general);
@@ -115,11 +122,13 @@ fn add_delete(stream: &mut proc_macro2::TokenStream, table_name: &Ident, query_k
         impl From<#delete_name> for #query_kinds {
             /// Build a `QueryKind` for deleting a row
             fn from(delete: #delete_name) -> Self {
-                // hash the partition key to get the u64 key
+                // hash the partition key to get the u64 key, and name the key beside it (item 453)
                 let key = <#table_name as ::shoal::shared::traits::PartitionKeySupport>::get_partition_key_from_values(&delete.partition_key);
+                let names = ::shoal::shared::key_names::name_key::<#table_name>(&delete.partition_key, key);
                 let query = ::shoal::shared::queries::SortedQuery::Delete {
                     key,
                     sort_key: delete.sort_key,
+                    names,
                 };
                 #query_kinds::#table_name(query)
             }
@@ -148,11 +157,16 @@ fn add_exists(stream: &mut proc_macro2::TokenStream, table_name: &Ident, query_k
                     .iter()
                     .map(|key| <#table_name as ::shoal::shared::traits::PartitionKeySupport>::get_partition_key_from_values(key))
                     .collect();
+                // and name each key beside its identity (item 453)
+                let names = ::shoal::shared::key_names::name_keys::<#table_name>(
+                    specific.partition_keys.iter().zip(partition_keys.iter().copied()),
+                );
                 // build the general query
                 let general = ::shoal::shared::queries::SortedExists {
                     partition_keys,
                     sort_select: specific.sort_select,
                     filters: specific.filters,
+                    names,
                 };
                 // build our query kind
                 Self::#table_name(::shoal::shared::queries::SortedQuery::Exists(general))

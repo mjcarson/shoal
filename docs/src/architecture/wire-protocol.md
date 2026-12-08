@@ -336,12 +336,22 @@ bundles.
 `QueryKinds` is generated per database — one variant per table, wrapping that table's
 `SortedQuery<T>` or `UnsortedQuery<T>` (`shoal-derive/src/structs/query_kinds.rs`).
 
-An unsorted table's get, exists, delete and update carry `names: T::KeyNames` beside their partitions'
+~~An unsorted table's get, exists, delete and update carry `names: T::KeyNames` beside their partitions'
 identities ([Resolved #441](../appendix/resolved/key-named-beside-its-identity.md)). It is `()` for a table that declares no order, which
 archives to no bytes, so such a table's queries are exactly what they were, and `KeyEncodings` for one that
-does: each named key's identity and order encoding, sorted by identity. A declared table's queries are
-therefore its own bytes, which `DECLARED_LAYOUT_VERSION` mixes into its fingerprint, so a client of another
+does: each named key's identity and order encoding, sorted by identity.~~ Every table's get, exists, delete and
+update carry `names: KeyEncodings` beside their partitions' identities, an unsorted table's since
+[Resolved #441](../appendix/resolved/key-named-beside-its-identity.md) and every table's since
+[Resolved #453](../appendix/resolved/key-named-for-every-table.md): each named key's identity and name, a declared table's
+order encoding and every other table's partition fields' `OrderedKey` encodings, sorted by identity. Every query but an
+insert moved with it, so `CLIENT_WIRE_VERSION` is 6 and a client of 5 is refused at the hello by name. A declared table's
+queries are its own bytes as well, which `DECLARED_LAYOUT_VERSION` mixes into its fingerprint, so a client of another
 layout is refused at the hello by name.
+
+A forward carries a client's bundle whole ([`peer/forward.rs`](../../../shoal-proto/src/shared/protocol/peer/forward.rs)),
+so it crosses only between nodes whose data lane granted `CAP_NAMED_BUNDLES_V1` (bit 9 of the peer hello's
+capabilities, optional): a node fails by name each share it would send to a peer up without it, and refuses one that
+comes up such a lane (Resolved #453).
 
 ### `ResponseKinds`
 
@@ -388,9 +398,10 @@ expected answers `RowExists`, `RowMissing` or `RowMismatch`. That is a definite 
 `ErrorCode`, and the client raises it as `Errors::Refused`. The query it answers is
 `UnsortedQuery::Conditional` or `SortedQuery::Conditional`, also appended, which leaves
 `CLIENT_WIRE_VERSION` at 4. A replicated one needs wire 7 activated. ~~`CLIENT_WIRE_VERSION` is
-4~~ It is 5 since [F93](../features/operations-and-the-real-cluster.md#bundles-across-builds), which
+4~~ ~~It is 5~~ It was 5 since [F93](../features/operations-and-the-real-cluster.md#bundles-across-builds), which
 boxed every `QueryKinds` payload so an appended table's row changes no bundle's stride, and
-ordered `ResponseKinds` a table then its projections, so an append renumbers nothing before it.
+ordered `ResponseKinds` a table then its projections, so an append renumbers nothing before it, and is 6 since
+[Resolved #453](../appendix/resolved/key-named-for-every-table.md), which named every query's key beside its identity.
 
 A bucket's two generated tables are variants of a schema's query and response enums like any
 table's ([F79](../features/bucket-schema.md)), which is schema and not framing: the fingerprint

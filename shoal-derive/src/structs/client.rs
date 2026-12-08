@@ -512,7 +512,7 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                         let partition_key_hashes: Vec<u64> = partition_keys.iter()
                             .map(|pk| <#inner_type as ::shoal::shared::traits::PartitionKeySupport>::get_partition_key_from_values(pk))
                             .collect();
-                        // and name each key beside it, as a typed get does (item 441)
+                        // and name each key beside it, as a typed get does (items 441 and 453)
                         let names = ::shoal::shared::key_names::name_keys::<#inner_type>(
                             partition_keys.iter().zip(partition_key_hashes.iter().copied()),
                         );
@@ -557,6 +557,10 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                         let partition_key_hashes: Vec<u64> = partition_keys.iter()
                             .map(|pk| <#inner_type as ::shoal::shared::traits::PartitionKeySupport>::get_partition_key_from_values(pk))
                             .collect();
+                        // and name each key beside it, as a typed get does (item 453)
+                        let names = ::shoal::shared::key_names::name_keys::<#inner_type>(
+                            partition_keys.iter().zip(partition_key_hashes.iter().copied()),
+                        );
                         // Wrap in SortedQuery::Get and then in QueryKinds
                         let sorted_query = ::shoal::shared::queries::SortedQuery::Get(
                             ::shoal::shared::queries::SortedGet {
@@ -565,6 +569,7 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                                 filters: get_query.filters,
                                 limit: get_query.limit,
                                 projection,
+                                names,
                             }
                         );
                         Ok(#query_ident::#variant_ident(sorted_query))

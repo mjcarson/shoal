@@ -1763,6 +1763,11 @@ async fn cluster_server_child() {
     if let Some(ms) = request.observe_hold_ms {
         shoal::server::control::plane::hold_observe(ms);
     }
+    // a node standing in for a build before item 453, its hellos withholding its named bundles before it dials
+    // or answers a peer
+    if request.cluster.as_ref().is_some_and(|staged| staged.withhold_named_bundles) {
+        shoal::server::faults::withhold_named_bundles(true);
+    }
     // a cluster whose pools bind the object schema's bucket serves that schema, and every other
     // one the tables every test before it was written against (F86)
     let objects = request.cluster.as_ref().is_some_and(|staged| {
@@ -1786,6 +1791,8 @@ async fn cluster_server_child() {
         Some("ordered") => serve_child::<cluster::schema::OrderDb>(request, conf, trace_provider).await,
         // the row bound's schema, a row of two fields an update grows (item 378)
         Some("bounded") => serve_child::<cluster::schema::BoundDb>(request, conf, trace_provider).await,
+        // the colliding keys' schema, a table of each kind keyed by one string (item 453)
+        Some("colliding") => serve_child::<cluster::schema::CollideDb>(request, conf, trace_provider).await,
         Some(other) => panic!("the fixture has no build {other} of the object schema"),
         None if objects => serve_child::<ObjectDb>(request, conf, trace_provider).await,
         None => serve_child::<TestDb>(request, conf, trace_provider).await,
@@ -39402,6 +39409,261 @@ async fn a_declared_tables_copies_keep_their_indexes_at_apply() -> Result<(), Fi
         }
         assert!(std::time::Instant::now() < deadline, "the first colliding key was never read back: {failed:?}");
         tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    Ok(())
+}
+
+/// A client of the colliding keys' schema pinned to one node
+/// ([item 453](../../docs/src/appendix/resolved/key-named-for-every-table.md))
+///
+/// # Arguments
+///
+/// * `addr` - The node's client endpoint
+async fn colliding_client(addr: impl ToString) -> Result<Shoal<cluster::schema::CollideDbClient>, FixtureError> {
+    Shoal::<cluster::schema::CollideDbClient>::builder()
+        .endpoint(addr)
+        .routing(Routing::Endpoints)
+        .build()
+        .await
+        .map_err(|error| FixtureError::NotReady(format!("a colliding client: {error:?}")))
+}
+
+/// Every name's label and marks a client of one node reads back at `One`, in the order the names are given
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `name` - The name to read
+async fn collided_rows(
+    client: &Shoal<cluster::schema::CollideDbClient>,
+    name: &str,
+) -> Result<(Vec<cluster::schema::Label>, Vec<cluster::schema::Mark>), FixtureError> {
+    use cluster::schema::{Label, LabelGet, Mark, MarkGet};
+    use shoal::client::{ReadLevel, SendOptions};
+    use shoal::shared::traits::RkyvSupport;
+    let one = SendOptions::new().read(ReadLevel::One);
+    let ok = |error: shoal::client::Errors| FixtureError::NotReady(format!("{error:?}"));
+    // a get that finds nothing is no row, not a failure
+    let labels = match client.send_one_with(LabelGet::new(vec![name.to_owned()]), &one).await {
+        Ok(response) => response
+            .access::<Label>()
+            .map_err(ok)?
+            .map(|rows| rows.iter().map(|row| <Label as RkyvSupport>::deserialize(row).expect("a label")).collect())
+            .unwrap_or_default(),
+        Err(shoal::client::Errors::QueryDidNotSucceed { .. }) => Vec::new(),
+        Err(error) => return Err(ok(error)),
+    };
+    let marks = match client.send_one_with(MarkGet::new(vec![name.to_owned()]), &one).await {
+        Ok(response) => response
+            .access::<Mark>()
+            .map_err(ok)?
+            .map(|rows| rows.iter().map(|row| <Mark as RkyvSupport>::deserialize(row).expect("a mark")).collect())
+            .unwrap_or_default(),
+        Err(shoal::client::Errors::QueryDidNotSucceed { .. }) => Vec::new(),
+        Err(error) => return Err(ok(error)),
+    };
+    Ok((labels, marks))
+}
+
+/// Wait until a node reads a name's label and marks back as a test expects them, at `One`
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `node` - The node to read from
+/// * `name` - The name to read
+/// * `want` - The label and marks it should read back
+async fn wait_collided_rows(
+    cluster: &Cluster,
+    node: usize,
+    name: &str,
+    want: &(Vec<cluster::schema::Label>, Vec<cluster::schema::Mark>),
+) -> Result<(), FixtureError> {
+    let client = colliding_client(cluster.node(node).endpoints.client).await?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        // a copy applies behind its leader, so read until it has caught up or the deadline passes
+        let found = collided_rows(&client, name).await;
+        match &found {
+            Ok(found) if found == want => return Ok(()),
+            _ if std::time::Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(250)).await,
+            _ => panic!("node {node} reads {name} back as {found:?}, not {want:?}"),
+        }
+    }
+}
+
+/// Every copy of a table that declares no order refuses a colliding key's write alike at apply, past wire 26: the
+/// second name of a colliding pair is refused its insert, update, delete and conditional writes `KeyCollision`, of
+/// a label and of a mark, its reads at `One` and `Quorum` answer nothing, every copy holds the first name's rows
+/// alone, and a copy killed and started again replays its log with the refused frames kept out
+/// ([item 453](../../docs/src/appendix/resolved/key-named-for-every-table.md))
+#[tokio::test]
+async fn an_undeclared_tables_copies_refuse_a_colliding_key_at_apply() -> Result<(), FixtureError> {
+    use cluster::schema::{Label, LabelDelete, LabelFilter, LabelGet, LabelUpdate, Mark, MarkDelete, MarkGet, MarkUpdate, COLLIDING};
+    use shoal::client::{ReadLevel, SendOptions};
+    use shoal::shared::queries::{ConditionRefusal, ConditionalWrite};
+    use shoal::shared::traits::PartitionKeySupport;
+    let (first, second) = (COLLIDING.0.to_owned(), COLLIDING.1.to_owned());
+    assert_eq!(
+        Label::get_partition_key_from_values(&first),
+        Label::get_partition_key_from_values(&second),
+        "the frozen pair no longer collides"
+    );
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .schema("colliding")
+        .start()
+        .await?;
+    activate_newest(&mut cluster)?;
+    let client = colliding_client(cluster.node(0).endpoints.client).await?;
+    let ok = |error: shoal::client::Errors| FixtureError::NotReady(format!("{error:?}"));
+    // the first name's label and two marks
+    let label = Label { name: first.clone(), note: "first".to_owned() };
+    let marks = vec![
+        Mark { name: first.clone(), at: 1, note: "one".to_owned() },
+        Mark { name: first.clone(), at: 2, note: "two".to_owned() },
+    ];
+    client.send_one(label.clone()).await.map_err(ok)?;
+    for mark in &marks {
+        client.send_one(mark.clone()).await.map_err(ok)?;
+    }
+    // every write of the second name is refused by name on every copy, before its condition where it has one
+    let label_update = LabelUpdate { partition_key: second.clone(), note: Some("updated".to_owned()) };
+    let mark_update = MarkUpdate { partition_key: second.clone(), sort_key: 1, note: Some("updated".to_owned()) };
+    let answers: Vec<(&str, Result<_, shoal::client::Errors>)> = vec![
+        ("a label insert", client.send_one(Label { name: second.clone(), note: "second".to_owned() }).await),
+        ("a label update", client.send_one(label_update.clone()).await),
+        ("a label delete", client.send_one(LabelDelete::new(second.clone())).await),
+        ("a conditional label update", client.send_one(label_update.if_matches(LabelFilter::default())).await),
+        (
+            "a conditional label delete",
+            client.send_one(LabelDelete::new(second.clone()).if_matches(LabelFilter::default())).await,
+        ),
+        ("a mark insert", client.send_one(Mark { name: second.clone(), at: 3, note: "three".to_owned() }).await),
+        ("a mark insert at a held time", client.send_one(Mark { name: second.clone(), at: 1, note: "x".to_owned() }).await),
+        ("a mark update", client.send_one(mark_update).await),
+        ("a mark delete", client.send_one(MarkDelete::new(second.clone(), 1)).await),
+    ];
+    for (kind, answer) in answers {
+        match answer {
+            Err(shoal::client::Errors::Refused { reason, .. }) => {
+                assert_eq!(reason, ConditionRefusal::KeyCollision, "{kind} of the second name");
+            }
+            other => panic!("{kind} of the second name was answered {other:?}"),
+        }
+    }
+    // the second name's reads answer nothing, at One and at Quorum
+    for level in [ReadLevel::One, ReadLevel::Quorum] {
+        let options = SendOptions::new().read(level);
+        let labels = client.send_one_with(LabelGet::new(vec![second.clone()]), &options).await;
+        let marks = client.send_one_with(MarkGet::new(vec![second.clone()]), &options).await;
+        for (kind, read) in [("a label get", labels), ("a mark get", marks)] {
+            let rows = match &read {
+                Ok(response) => response.access::<Label>().map_or(0, |rows| rows.map_or(0, |rows| rows.len()))
+                    + response.access::<Mark>().map_or(0, |rows| rows.map_or(0, |rows| rows.len())),
+                Err(shoal::client::Errors::QueryDidNotSucceed { .. }) => 0,
+                Err(error) => panic!("{kind} of the second name at {level:?} failed: {error:?}"),
+            };
+            assert_eq!(rows, 0, "{kind} of the second name at {level:?} answered the first's rows");
+        }
+    }
+    // every copy holds the first name's rows alone
+    let want = (vec![label], marks);
+    for node in 0..3 {
+        wait_collided_rows(&cluster, node, &first, &want).await?;
+        wait_collided_rows(&cluster, node, &second, &(Vec::new(), Vec::new())).await?;
+    }
+    // and a copy killed and started again replays its log with every refused frame kept out
+    cluster.kill(2)?;
+    cluster.restart(2, NodeKind::Server)?;
+    cluster.wait_joined(&[0, 1, 2])?;
+    wait_collided_rows(&cluster, 2, &first, &want).await?;
+    wait_collided_rows(&cluster, 2, &second, &(Vec::new(), Vec::new())).await?;
+    Ok(())
+}
+
+/// Below wire 26 a cluster logs a write of a table that declares no order as the plain intent a build before it
+/// reads, applied unjudged alike on every copy, while every read is already held to its key's name; once 26 is
+/// activated the next colliding write is refused (item 453)
+#[tokio::test]
+async fn below_wire_26_writes_log_plain_and_reads_hold_to_names() -> Result<(), FixtureError> {
+    use cluster::schema::{Label, COLLIDING};
+    use shoal::shared::queries::ConditionRefusal;
+    let (first, second) = (COLLIDING.0.to_owned(), COLLIDING.1.to_owned());
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .schema("colliding")
+        .start()
+        .await?;
+    // the wire before named intents
+    activate_to(&mut cluster, shoal::shared::protocol::KEY_NAMED_WIRE_VERSION - 1)?;
+    let client = colliding_client(cluster.node(0).endpoints.client).await?;
+    let ok = |error: shoal::client::Errors| FixtureError::NotReady(format!("{error:?}"));
+    // the first name's label, then the second's, which a plain intent applies over it unjudged
+    client.send_one(Label { name: first.clone(), note: "first".to_owned() }).await.map_err(ok)?;
+    client.send_one(Label { name: second.clone(), note: "second".to_owned() }).await.map_err(ok)?;
+    // on every copy alike the partition is the second name's: its get answers its row and the first's nothing
+    let held = (vec![Label { name: second.clone(), note: "second".to_owned() }], Vec::new());
+    for node in 0..3 {
+        wait_collided_rows(&cluster, node, &second, &held).await?;
+        wait_collided_rows(&cluster, node, &first, &(Vec::new(), Vec::new())).await?;
+    }
+    // past 26 the first name's insert over the second's partition is refused on every copy
+    activate_newest(&mut cluster)?;
+    match client.send_one(Label { name: first.clone(), note: "again".to_owned() }).await {
+        Err(shoal::client::Errors::Refused { reason, .. }) => assert_eq!(reason, ConditionRefusal::KeyCollision),
+        other => panic!("a colliding insert past wire 26 was answered {other:?}"),
+    }
+    for node in 0..3 {
+        wait_collided_rows(&cluster, node, &second, &held).await?;
+    }
+    Ok(())
+}
+
+/// A forward crosses only between nodes that grant `CAP_NAMED_BUNDLES_V1`: a node standing in for a build before
+/// item 453 is sent no share of a bundle, each refused to its client by name and never applied, while shares for a
+/// node that grants it are forwarded and applied (item 453)
+#[tokio::test]
+async fn a_forward_crosses_only_between_named_builds() -> Result<(), FixtureError> {
+    use cluster::schema::Label;
+    use shoal::shared::protocol::error::ErrorCode;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(1)
+        .schema("colliding")
+        .start()
+        .await?;
+    activate_newest(&mut cluster)?;
+    // the third node started again as a build before item 453 at every link it negotiates
+    cluster.restage(2, |staged| staged.withhold_named_bundles = true)?;
+    cluster.wait_joined(&[0, 1, 2])?;
+    let client = colliding_client(cluster.node(0).endpoints.client).await?;
+    // labels of many names, each tablet's group led by one node; a share for the third node is refused by name
+    let (mut applied, mut refused) = (Vec::new(), Vec::new());
+    for at in 0..96 {
+        let name = format!("forward/{at}");
+        match client.send_one(Label { name: name.clone(), note: "n".to_owned() }).await {
+            Ok(_) => applied.push(name),
+            Err(shoal::client::Errors::Server { code: ErrorCode::InvalidRequest, msg, .. }) if msg.contains("item 453") => {
+                refused.push(name);
+            }
+            Err(error) => panic!("a label of {name} was answered {error:?}"),
+        }
+    }
+    assert!(!applied.is_empty(), "no share reached a node that grants named bundles");
+    assert!(!refused.is_empty(), "no share was bound for the node that withholds them");
+    // a refused name was never applied on the node it was bound for, read there without a forward
+    let reader = colliding_client(cluster.node(2).endpoints.client).await?;
+    for name in &refused {
+        let found = collided_rows(&reader, name).await?;
+        assert!(found.0.is_empty(), "a refused label of {name} was applied on the node it was bound for");
+    }
+    // and every applied one reads back through the node that forwarded it
+    for name in &applied {
+        let found = collided_rows(&client, name).await?;
+        assert_eq!(found.0.len(), 1, "an applied label of {name} does not read back");
     }
     Ok(())
 }

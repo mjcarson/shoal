@@ -644,6 +644,8 @@ impl NodeStatsTracker {
             order.absorb(&report.order);
             order
         });
+        // and the writes of every other table they refused as another key's (item 453)
+        stats.key_collisions = shards.values().map(|report| report.key_collisions).sum();
         // the busiest groups this node leads over the interval, once there is one to divide by
         if let Some(dt) = dt {
             stats.hot_groups = hot_groups(led_gains, dt);

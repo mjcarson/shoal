@@ -43,6 +43,7 @@ use crate::server::tables::persistent::{
     adjust_memory_usage, apply_failure, corrupt_archive, eviction_totals, settle_resident_read,
     ParkKey, PartitionLoad, PendingGets,
 };
+use crate::server::tables::persistent::order;
 use crate::server::tables::persistent::{
     open, read_not_asked, refuse, shed, storage_write, unreadable, ApplyStep, ParkedQueries,
     Parking, RowSink,
@@ -52,8 +53,9 @@ use crate::server::ServerError;
 use crate::shared::protocol::error::ErrorCode;
 use crate::shared::protocol::stats::{CapturePart, WriteShedCause};
 use crate::shared::protocol::peer::Command;
+use crate::shared::key_names::KeyEncodings;
 use crate::shared::queries::{
-    SortedConditional, SortedExists, SortedGet, SortedQuery, SortedWrite,
+    SortedConditional, SortedExists, SortedGet, SortedQuery, SortedWrite, WriteCondition,
 };
 use crate::shared::queries::{SortedUpdate, UnsortedGet};
 use crate::shared::responses::{Response, ResponseAction, ResponseError};
@@ -130,7 +132,43 @@ pub(crate) fn replay_update<T: ShoalSortedTable>(
     }
 }
 
+/// Decode one part of a committed command, or the refusal its apply answers with when it does not decode
+///
+/// # Arguments
+///
+/// * `archived` - The part, archived
+/// * `what` - What the part is, as its refusal names it
+fn decode<T>(archived: &<T as Archive>::Archived, what: &str) -> Result<T, ApplyStep>
+where
+    T: Archive,
+    <T as Archive>::Archived: rkyv::Deserialize<T, Strategy<Pool, rkyv::rancor::Error>>,
+{
+    rkyv::deserialize::<T, rkyv::rancor::Error>(archived)
+        .map_err(|error| ApplyStep::Refused(format!("the command's {what} does not decode: {error}")))
+}
+
+/// The partition a sorted write is to, an insert's through its row
+///
+/// # Arguments
+///
+/// * `query` - The write
+fn query_key<T: ShoalSortedTable>(query: &SortedQuery<T>) -> u64 {
+    match query {
+        SortedQuery::Insert { row, .. } => row.get_partition_key(),
+        SortedQuery::Delete { key, .. } => *key,
+        SortedQuery::Update(update) => update.partition_key,
+        SortedQuery::Conditional(conditional) => conditional.partition_key(),
+        // a read names several, and proposes no intent to key
+        SortedQuery::Get(_) | SortedQuery::Exists(_) => 0,
+    }
+}
+
 /// The different types of entries in a shoal intent log
+///
+/// Every form a build before item 453 logged keeps its bytes: its payloads are the intent-only structs below,
+/// whose fields are what the query structs' were then, and `queries_and_intents_archive_to_frozen_bytes` holds
+/// them. A write's key's name rides only [`SortedIntents::Named`], appended
+/// ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md)).
 #[derive(Debug, Archive, Serialize, Deserialize)]
 #[repr(u8)]
 pub enum SortedIntents<T: ShoalSortedTable + RkyvSupport> {
@@ -139,7 +177,7 @@ pub enum SortedIntents<T: ShoalSortedTable + RkyvSupport> {
         partition_key: u64,
         sort_key: T::Sort,
     },
-    Update(SortedUpdate<T>),
+    Update(SortedUpdateIntent<T>),
     /// A write applied only if its condition holds, judged where it is applied
     ///
     /// Only a tablet group's log carries one: a replicated write is judged at apply, so the
@@ -147,7 +185,7 @@ pub enum SortedIntents<T: ShoalSortedTable + RkyvSupport> {
     /// and logs the plain write it decided on, so its intent log never holds one
     /// ([F68](../../../../docs/src/features/conditional-writes.md)). Appended, since rkyv
     /// derives this enum's encoding from its order.
-    Conditional(SortedConditional<T>),
+    Conditional(SortedConditionalIntent<T>),
     /// An update held to the largest row its proposer holds: every copy, and every fold of its log,
     /// refuses it alike when it would grow its row past that bound
     /// ([item 378](../../../../docs/src/appendix/resolved/update-row-bound.md))
@@ -159,7 +197,7 @@ pub enum SortedIntents<T: ShoalSortedTable + RkyvSupport> {
     ///
     /// Each bounded intent's payload is boxed, so its variant adds a relative pointer and no more to the enum's
     /// inline size, and every intent of a kind before it archives to the bytes it always did: a log written by
-    /// a build before it reads the same, and `undeclared_queries_and_intents_archive_to_frozen_bytes` holds it.
+    /// a build before it reads the same, and `queries_and_intents_archive_to_frozen_bytes` holds it.
     Bounded {
         /// The update and the bound it carries
         #[rkyv(with = rkyv::with::AsBox)]
@@ -172,6 +210,186 @@ pub enum SortedIntents<T: ShoalSortedTable + RkyvSupport> {
         #[rkyv(with = rkyv::with::AsBox)]
         bounded: BoundedSortedConditional<T>,
     },
+    /// A write whose key is named beside its identity, which every copy holds the partition's live rows to at
+    /// apply: an insert into another key's partition, and a delete or an update of another key's row, is
+    /// refused `KeyCollision` alike on every copy, and an update carries its row bound too
+    /// ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
+    ///
+    /// Only a tablet group's log carries one, once its cluster has activated
+    /// [`KEY_NAMED_WIRE_VERSION`](crate::shared::protocol::KEY_NAMED_WIRE_VERSION), since a build before it
+    /// reads none. A standalone table judges a write before it commits and logs the plain intent it decided on.
+    /// Appended, its payload boxed.
+    Named {
+        /// The write, its key's name and its update's bound
+        #[rkyv(with = rkyv::with::AsBox)]
+        named: NamedSortedIntent<T>,
+    },
+}
+
+/// An update as a plain intent carries it: its fields what an update query's were before item 453, so a log
+/// written before it reads the same
+#[derive(Debug, Clone, Archive, Serialize, Deserialize)]
+pub struct SortedUpdateIntent<T: ShoalSortedTable + RkyvSupport> {
+    /// The key to the partition to update data in
+    pub partition_key: u64,
+    /// The sort key to apply updates too
+    pub sort_key: T::Sort,
+    /// The updates to apply
+    pub update: T::UpdateData,
+}
+
+impl<T: ShoalSortedTable> SortedUpdateIntent<T> {
+    /// The plain intent of an update query, its key's name dropped
+    ///
+    /// # Arguments
+    ///
+    /// * `update` - The update query
+    #[must_use]
+    pub fn of(update: SortedUpdate<T>) -> Self {
+        SortedUpdateIntent {
+            partition_key: update.partition_key,
+            sort_key: update.sort_key,
+            update: update.update,
+        }
+    }
+
+    /// The update query this plain intent applies, named by nothing, as a plain intent is judged by nothing
+    #[must_use]
+    pub fn into_query(self) -> SortedUpdate<T> {
+        SortedUpdate {
+            partition_key: self.partition_key,
+            sort_key: self.sort_key,
+            update: self.update,
+            names: KeyEncodings::default(),
+        }
+    }
+}
+
+/// The write a condition guards as a plain intent carries it, its arms what a conditional query's were before
+/// item 453
+#[derive(Debug, Clone, Archive, Serialize, Deserialize)]
+pub enum SortedWriteIntent<T: ShoalSortedTable + RkyvSupport> {
+    /// Insert a row, replacing whatever row is stored under its keys
+    Insert {
+        /// The key of the partition to insert into, hashed as the row's own key is
+        key: u64,
+        /// The row to insert
+        row: T,
+    },
+    /// Delete the row stored under a partition key and a sort key
+    Delete {
+        /// The key of the partition to delete from
+        partition_key: u64,
+        /// The sort key of the row to delete
+        sort_key: T::Sort,
+    },
+    /// Update the row stored under a partition key and a sort key
+    Update(SortedUpdateIntent<T>),
+}
+
+impl<T: ShoalSortedTable> SortedWriteIntent<T> {
+    /// The plain intent of a guarded write, its key's name dropped
+    ///
+    /// # Arguments
+    ///
+    /// * `write` - The write a conditional query guards
+    #[must_use]
+    pub fn of(write: SortedWrite<T>) -> Self {
+        // each arm as its plain intent carries it
+        match write {
+            SortedWrite::Insert { key, row } => SortedWriteIntent::Insert { key, row },
+            SortedWrite::Delete { partition_key, sort_key, .. } => SortedWriteIntent::Delete {
+                partition_key,
+                sort_key,
+            },
+            SortedWrite::Update(update) => SortedWriteIntent::Update(SortedUpdateIntent::of(update)),
+        }
+    }
+
+    /// The guarded write this plain intent applies, named by nothing
+    #[must_use]
+    pub fn into_query(self) -> SortedWrite<T> {
+        // each arm as a query carries it
+        match self {
+            SortedWriteIntent::Insert { key, row } => SortedWrite::Insert { key, row },
+            SortedWriteIntent::Delete { partition_key, sort_key } => SortedWrite::Delete {
+                partition_key,
+                sort_key,
+                names: KeyEncodings::default(),
+            },
+            SortedWriteIntent::Update(update) => SortedWrite::Update(update.into_query()),
+        }
+    }
+
+    /// Get the key of the partition this write is to
+    pub fn partition_key(&self) -> u64 {
+        // every write names its partition, an insert beside its row
+        match self {
+            SortedWriteIntent::Insert { key, .. } => *key,
+            SortedWriteIntent::Delete { partition_key, .. } => *partition_key,
+            SortedWriteIntent::Update(update) => update.partition_key,
+        }
+    }
+
+    /// Get the sort key of the row this write is to
+    pub fn sort_key(&self) -> T::Sort {
+        // every write names its row, an insert through the row itself
+        match self {
+            SortedWriteIntent::Insert { row, .. } => row.get_sort(),
+            SortedWriteIntent::Delete { sort_key, .. } => sort_key.clone(),
+            SortedWriteIntent::Update(update) => update.sort_key.clone(),
+        }
+    }
+}
+
+impl<T: ShoalSortedTable> ArchivedSortedConditionalIntent<T> {
+    /// Get the key of the partition this write is to, without deserializing it
+    pub fn partition_key(&self) -> u64 {
+        // every write names its partition
+        match &self.write {
+            ArchivedSortedWriteIntent::Insert { key, .. } => key.to_native(),
+            ArchivedSortedWriteIntent::Delete { partition_key, .. } => partition_key.to_native(),
+            ArchivedSortedWriteIntent::Update(update) => update.partition_key.to_native(),
+        }
+    }
+}
+
+/// A conditional write as a plain intent carries it, its fields what a conditional query's were before item 453
+#[derive(Debug, Clone, Archive, Serialize, Deserialize)]
+pub struct SortedConditionalIntent<T: ShoalSortedTable + RkyvSupport> {
+    /// What the write expects to find stored under its keys
+    pub condition: WriteCondition<T>,
+    /// The write to apply if the condition holds
+    pub write: SortedWriteIntent<T>,
+}
+
+impl<T: ShoalSortedTable> SortedConditionalIntent<T> {
+    /// The plain intent of a conditional query, its key's name dropped
+    ///
+    /// # Arguments
+    ///
+    /// * `conditional` - The conditional query
+    #[must_use]
+    pub fn of(conditional: SortedConditional<T>) -> Self {
+        SortedConditionalIntent {
+            condition: conditional.condition,
+            write: SortedWriteIntent::of(conditional.write),
+        }
+    }
+
+    /// The conditional query this plain intent applies, named by nothing
+    #[must_use]
+    pub fn into_query(self) -> SortedConditional<T> {
+        SortedConditional {
+            condition: self.condition,
+            write: self.write.into_query(),
+        }
+    }
+
+    /// Get the key of the partition this write is to
+    pub fn partition_key(&self) -> u64 {
+        self.write.partition_key()
+    }
 }
 
 /// An update and the largest row it may leave, the payload of a bounded intent
@@ -179,7 +397,7 @@ pub enum SortedIntents<T: ShoalSortedTable + RkyvSupport> {
 #[derive(Debug, Archive, Serialize, Deserialize)]
 pub struct BoundedSortedUpdate<T: ShoalSortedTable + RkyvSupport> {
     /// The update
-    pub update: SortedUpdate<T>,
+    pub update: SortedUpdateIntent<T>,
     /// The largest row it may leave, the proposer's row bound
     pub bound: u64,
 }
@@ -189,9 +407,43 @@ pub struct BoundedSortedUpdate<T: ShoalSortedTable + RkyvSupport> {
 #[derive(Debug, Archive, Serialize, Deserialize)]
 pub struct BoundedSortedConditional<T: ShoalSortedTable + RkyvSupport> {
     /// The conditional write
-    pub conditional: SortedConditional<T>,
+    pub conditional: SortedConditionalIntent<T>,
     /// The largest row its update may leave, the proposer's row bound
     pub bound: u64,
+}
+
+/// A write whose key is named beside its identity, the payload of a named intent, which every copy judges by
+/// its name at apply ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
+///
+/// Its own enum rather than the plain intents boxed again, so no named intent holds another; its arms carry
+/// the queries themselves, whose names are every table's own.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize)]
+pub enum NamedSortedIntent<T: ShoalSortedTable + RkyvSupport> {
+    /// Insert a row, refused if another key's live rows hold its partition
+    Insert(T),
+    /// Delete the row of a named key, refused if another key's live rows hold its partition
+    Delete {
+        /// The key of the partition to delete from
+        partition_key: u64,
+        /// The sort key of the row to delete
+        sort_key: T::Sort,
+        /// What its key is named by beside its identity
+        names: KeyEncodings,
+    },
+    /// Update the row of a named key, held to a row bound
+    Update {
+        /// The update, its key's name with it
+        update: SortedUpdate<T>,
+        /// The largest row it may leave, the proposer's row bound (item 378)
+        bound: u64,
+    },
+    /// A conditional write of a named key, its update held to a row bound
+    Conditional {
+        /// The conditional write, its key's name with it
+        conditional: SortedConditional<T>,
+        /// The largest row its update may leave, the proposer's row bound (item 378)
+        bound: u64,
+    },
 }
 
 impl<T: ShoalSortedTable> SortedIntents<T> {
@@ -204,14 +456,55 @@ impl<T: ShoalSortedTable> SortedIntents<T> {
         // each guarded write is the plain intent of the same name
         match write {
             SortedWrite::Insert { row, .. } => SortedIntents::Insert(row),
-            SortedWrite::Delete {
-                partition_key,
-                sort_key,
-            } => SortedIntents::Delete {
+            SortedWrite::Delete { partition_key, sort_key, .. } => SortedIntents::Delete {
                 partition_key,
                 sort_key,
             },
-            SortedWrite::Update(update) => SortedIntents::Update(update),
+            SortedWrite::Update(update) => SortedIntents::update(update),
+        }
+    }
+
+    /// Build the plain intent of the write a plain conditional intent guarded, once it has held
+    ///
+    /// # Arguments
+    ///
+    /// * `write` - The write the condition guarded, as its plain intent carries it
+    pub fn guarded_intent(write: SortedWriteIntent<T>) -> Self {
+        // each guarded write is the plain intent of the same name
+        match write {
+            SortedWriteIntent::Insert { row, .. } => SortedIntents::Insert(row),
+            SortedWriteIntent::Delete { partition_key, sort_key } => SortedIntents::Delete {
+                partition_key,
+                sort_key,
+            },
+            SortedWriteIntent::Update(update) => SortedIntents::Update(update),
+        }
+    }
+
+    /// This intent as the plain intent a fold applies, and the row bound it carried, if any
+    ///
+    /// A bounded write is its plain twin held to its bound (item 378), and a named write its plain twin too, its
+    /// name already judged at apply: a refused one never reaches an archive
+    /// ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md)).
+    #[must_use]
+    pub fn unbounded(self) -> (Self, Option<u64>) {
+        match self {
+            SortedIntents::Bounded { bounded } => (SortedIntents::Update(bounded.update), Some(bounded.bound)),
+            SortedIntents::BoundedConditional { bounded } => {
+                (SortedIntents::Conditional(bounded.conditional), Some(bounded.bound))
+            }
+            SortedIntents::Named { named } => match named {
+                NamedSortedIntent::Insert(row) => (SortedIntents::Insert(row), None),
+                NamedSortedIntent::Delete { partition_key, sort_key, .. } => {
+                    (SortedIntents::delete(partition_key, sort_key), None)
+                }
+                NamedSortedIntent::Update { update, bound } => (SortedIntents::update(update), Some(bound)),
+                NamedSortedIntent::Conditional { conditional, bound } => (
+                    SortedIntents::Conditional(SortedConditionalIntent::of(conditional)),
+                    Some(bound),
+                ),
+            },
+            plain => (plain, None),
         }
     }
 
@@ -225,6 +518,12 @@ impl<T: ShoalSortedTable> SortedIntents<T> {
             SortedIntents::Conditional(conditional) => conditional.partition_key(),
             SortedIntents::Bounded { bounded } => bounded.update.partition_key,
             SortedIntents::BoundedConditional { bounded } => bounded.conditional.partition_key(),
+            SortedIntents::Named { named } => match named {
+                NamedSortedIntent::Insert(row) => row.get_partition_key(),
+                NamedSortedIntent::Delete { partition_key, .. } => *partition_key,
+                NamedSortedIntent::Update { update, .. } => update.partition_key,
+                NamedSortedIntent::Conditional { conditional, .. } => conditional.partition_key(),
+            },
         }
     }
 
@@ -250,13 +549,13 @@ impl<T: ShoalSortedTable> SortedIntents<T> {
         }
     }
 
-    /// build an update intent
+    /// build an update intent, its key's name dropped as a plain intent's is
     ///
     /// # Arguments
     ///
     /// * `update` - The update to apply
     pub fn update(update: SortedUpdate<T>) -> Self {
-        SortedIntents::Update(update)
+        SortedIntents::Update(SortedUpdateIntent::of(update))
     }
 }
 
@@ -1590,6 +1889,12 @@ where
         meta.stamps.set_durability(self.storage.durability());
         // keep the failure this query was released with, if a read it was parked on gave up
         let failed = meta.failed.take();
+        // a query names every key it reads or writes beside its identity; one that does not is refused before
+        // it reads or logs anything ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
+        if let Some(error) = query.names_error() {
+            let refused = refuse(meta, ResponseError::new(ErrorCode::InvalidRequest, error.to_string()));
+            return apply_failure(open(refused), failed);
+        }
         // a write the device has not kept up with is shed before it is committed, rather than
         // growing the pending queue by arrival rate times fsync latency. A write released from a
         // parked read is judged again here, which is sound: it has committed nothing yet
@@ -1617,7 +1922,7 @@ where
             // with rows it did not have to copy first
             SortedQuery::Get(get) => self.get(meta, &get, seal).await,
             // delete a row from this partition
-            SortedQuery::Delete { key, sort_key } => open(self.delete(meta, key, sort_key).await),
+            SortedQuery::Delete { key, sort_key, names } => open(self.delete(meta, key, sort_key, names).await),
             // update a row in this partition
             SortedQuery::Update(update) => open(self.update(meta, update).await),
             // check if data exists in this partition
@@ -1636,6 +1941,38 @@ where
         apply_failure(answered, failed)
     }
 
+    /// Judge an insert against what this copy holds of its partition: its resident live rows' key, else the
+    /// archive map's memory, else a read; a partition is its first key's
+    /// ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `row` - The row inserted
+    /// * `id` - Its partition's identity
+    /// * `skip_disk` - Whether a read of the partition was tried already and found nothing
+    fn judge_insert_named(&self, row: &R, id: u64, skip_disk: bool) -> order::NamedJudged {
+        order::with_names(|name, held| {
+            // the inserted key's name, and the key a resident partition's live rows are
+            row.key_name(id, name);
+            let (live, whole) = match self.partitions.get(&id) {
+                Some(partition) => {
+                    let live = partition.live_key_name(held).is_some();
+                    // an archive is the whole partition, and a loaded one is unless it is new rows over an
+                    // archive not yet read
+                    let whole = match partition {
+                        MaybeLoaded::Loaded { partition, .. } => !partition.check_disk,
+                        MaybeLoaded::Accessible(_) => true,
+                    };
+                    (live, whole)
+                }
+                None => (false, false),
+            };
+            // the archive map asked only where nothing resident answers
+            let may_hold = !live && !whole && !skip_disk && self.storage.may_hold_archived(id);
+            order::judge_named_insert(name, live.then_some(held.as_slice()), whole, may_hold, skip_disk)
+        })
+    }
+
     /// Insert some data into a partition in this shards table
     ///
     /// # Arguments
@@ -1650,6 +1987,30 @@ where
     ) -> Option<(Uuid, Uuid, StageStamps, Response<P>)> {
         // get our partition key
         let key = row.get_partition_key();
+        // a partition is its first key's: an insert of another key's row is refused by name before anything is
+        // logged, read first where the partition may hold that key's rows on disk
+        // ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
+        let skip_disk = meta.skip_disk == Some(key);
+        match self.judge_insert_named(&row, key, skip_disk) {
+            order::NamedJudged::Collision => {
+                order::note_key_collision(self.table_name, key);
+                return refused_write(meta, ConditionRefusal::KeyCollision);
+            }
+            order::NamedJudged::Put => (),
+            // a test holding new rows over an archive not yet read lets its table's inserts in without the read
+            order::NamedJudged::NeedsLoad if crate::server::faults::sorted_inserts_blind(self.table_name.table_id().0) => (),
+            order::NamedJudged::NeedsLoad => {
+                // the row is cloned only here: a read that finds nothing hands the query back
+                let blocked = SortedQuery::Insert { key, row: row.clone() };
+                match self.block_on_load(key, &meta, blocked, true).await {
+                    Parking::Parked => return None,
+                    Parking::Shed => return self.shed_parked_write(meta),
+                    Parking::Failed(error) => return refuse(meta, error),
+                    // nothing is stored under this key, so the key is new here
+                    Parking::Absent => (),
+                }
+            }
+        }
         // wrap our row in an insert intent
         let intent = SortedIntents::Insert(row);
         // find the partition this row joins, once, and hold it across the commit
@@ -2130,13 +2491,24 @@ where
     /// * `meta` - The metadata about this delete query
     /// * `key` - The key to the partition to delete data from
     /// * `sort` - The sort key to delete
+    /// * `names` - What its key is named by beside its identity
+    ///   ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
     #[instrument(name = "PersistentTable::delete", skip_all)]
     async fn delete<P>(
         &mut self,
         mut meta: QueryMetadata,
         key: u64,
         sort: R::Sort,
+        names: KeyEncodings,
     ) -> Option<(Uuid, Uuid, StageStamps, Response<P>)> {
+        // a partition is its first key's: a delete of another key's is refused by name, nothing logged, and one
+        // of a partition not resident is judged when it replays over the read (item 453)
+        if let Some(partition) = self.partitions.get(&key) {
+            if !partition.is_named(&names) {
+                order::note_key_collision(self.table_name, key);
+                return refused_write(meta, ConditionRefusal::KeyCollision);
+            }
+        }
         // get the partition we want to delete from
         match self.partitions.get_mut(&key) {
             Some(maybe_loaded) => {
@@ -2192,6 +2564,7 @@ where
                             let blocked_delete = SortedQuery::Delete {
                                 key,
                                 sort_key: sort,
+                                names,
                             };
                             // park this delete if this partition has to be read from disk
                             // first, so it can be retried once we hold the archived copy
@@ -2283,6 +2656,7 @@ where
                 let blocked_delete = SortedQuery::Delete {
                     key,
                     sort_key: sort,
+                    names,
                 };
                 // this partition exists and is being loaded
                 match self.block_on_load(key, &meta, blocked_delete, true).await {
@@ -2328,6 +2702,20 @@ where
         // get the keys of the row this write is to
         let key = conditional.partition_key();
         let sort = conditional.write.sort_key();
+        // a partition is its first key's, judged before the condition against what is resident; one read from
+        // disk below is judged again by the write it guards (item 453)
+        let collides = match (&conditional.write, self.partitions.get(&key)) {
+            (SortedWrite::Insert { row, .. }, _) => {
+                self.judge_insert_named(row, key, meta.skip_disk == Some(key)) == order::NamedJudged::Collision
+            }
+            (SortedWrite::Delete { names, .. }, Some(partition)) => !partition.is_named(names),
+            (SortedWrite::Update(update), Some(partition)) => !partition.is_named(&update.names),
+            (_, None) => false,
+        };
+        if collides {
+            order::note_key_collision(self.table_name, key);
+            return refused_write(meta, ConditionRefusal::KeyCollision);
+        }
         // judge the condition against the row as we hold it, if we can tell without a read
         let judged = match self.partitions.get(&key) {
             // a partition holding rows can tell unless it lacks the row and may have it on disk
@@ -2380,7 +2768,8 @@ where
             SortedWrite::Delete {
                 partition_key,
                 sort_key,
-            } => self.delete(meta, partition_key, sort_key).await,
+                names,
+            } => self.delete(meta, partition_key, sort_key, names).await,
             SortedWrite::Update(update) => self.update(meta, update).await,
         }
     }
@@ -2401,6 +2790,14 @@ where
         mut meta: QueryMetadata,
         mut update: SortedUpdate<R>,
     ) -> Option<(Uuid, Uuid, StageStamps, Response<P>)> {
+        // a partition is its first key's: an update of another key's row is refused by name, nothing logged, and
+        // one of a partition not resident is judged when it replays over the read (item 453)
+        if let Some(partition) = self.partitions.get(&update.partition_key) {
+            if !partition.is_named(&update.names) {
+                order::note_key_collision(self.table_name, update.partition_key);
+                return refused_write(meta, ConditionRefusal::KeyCollision);
+            }
+        }
         // get the partition we want to update
         match self.partitions.get_mut(&update.partition_key) {
             Some(maybe_loaded) => {
@@ -2435,9 +2832,9 @@ where
                                     return storage_write(meta, self.table_name, key, &error)
                                 }
                             };
-                            // take our update back out of its intent
+                            // take our update back out of its intent, as the update it applies
                             let update = match intent {
-                                SortedIntents::Update(update) => update,
+                                SortedIntents::Update(update) => update.into_query(),
                                 // SAFETY we just wrapped this in an update intent before
                                 _ => unsafe { std::hint::unreachable_unchecked() },
                             };
@@ -2615,6 +3012,10 @@ where
     /// # Arguments
     ///
     /// * `query` - The query
+    /// * `form` - Which form of its intent it is proposed as: an update carries the largest row it may leave
+    ///   once its cluster has activated the wire that reads it
+    ///   ([item 378](../../../../docs/src/appendix/resolved/update-row-bound.md)), and a write names its key once
+    ///   its cluster reads that ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
     ///
     /// # Errors
     ///
@@ -2622,37 +3023,68 @@ where
     pub fn build_intent(
         &self,
         query: &SortedQuery<R>,
-        bound: Option<u64>,
+        form: crate::server::tables::IntentForm,
     ) -> Result<Option<(u64, Vec<u8>)>, ServerError> {
-        let (key, intent) = match query {
-            SortedQuery::Insert { row, .. } => {
+        use crate::server::tables::IntentForm;
+        // a write names its key beside its identity, or is refused by name before it is proposed (item 453)
+        if let Some(error) = query.names_error() {
+            return Err(ServerError::Shoal(crate::server::errors::ShoalError::OrderEntry(error)));
+        }
+        let (key, intent) = match (form, query) {
+            // a read proposes nothing
+            (_, SortedQuery::Get(_) | SortedQuery::Exists(_)) => return Ok(None),
+            // a write names its key once every member reads a named intent (item 453)
+            (IntentForm::Named(bound), query) => {
+                let named = match query {
+                    SortedQuery::Insert { row, .. } => NamedSortedIntent::Insert(row.clone()),
+                    SortedQuery::Delete { key, sort_key, names } => NamedSortedIntent::Delete {
+                        partition_key: *key,
+                        sort_key: sort_key.clone(),
+                        names: names.clone(),
+                    },
+                    SortedQuery::Update(update) => NamedSortedIntent::Update { update: update.clone(), bound },
+                    SortedQuery::Conditional(conditional) => NamedSortedIntent::Conditional {
+                        conditional: conditional.clone(),
+                        bound,
+                    },
+                    SortedQuery::Get(_) | SortedQuery::Exists(_) => return Ok(None),
+                };
+                (query_key(query), SortedIntents::Named { named })
+            }
+            (form, SortedQuery::Insert { row, .. }) => {
+                let _ = form;
                 (row.get_partition_key(), SortedIntents::Insert(row.clone()))
             }
-            SortedQuery::Delete { key, sort_key } => {
+            (_, SortedQuery::Delete { key, sort_key, .. }) => {
                 (*key, SortedIntents::<R>::delete(*key, sort_key.clone()))
             }
             // an update carries the bound every copy holds it to, once the cluster reads one (item 378)
-            SortedQuery::Update(update) => (
+            (form, SortedQuery::Update(update)) => (
                 update.partition_key,
-                match bound {
+                match form.bound() {
                     Some(bound) => SortedIntents::Bounded {
-                        bounded: BoundedSortedUpdate { update: update.clone(), bound },
+                        bounded: BoundedSortedUpdate {
+                            update: SortedUpdateIntent::of(update.clone()),
+                            bound,
+                        },
                     },
                     None => SortedIntents::<R>::update(update.clone()),
                 },
             ),
             // a conditional write carries its condition to every replica, which judges it at
             // apply in committed order, and an update under one its bound too
-            SortedQuery::Conditional(conditional) => (
+            (form, SortedQuery::Conditional(conditional)) => (
                 conditional.partition_key(),
-                match (bound, &conditional.write) {
+                match (form.bound(), &conditional.write) {
                     (Some(bound), SortedWrite::Update(_)) => SortedIntents::BoundedConditional {
-                        bounded: BoundedSortedConditional { conditional: conditional.clone(), bound },
+                        bounded: BoundedSortedConditional {
+                            conditional: SortedConditionalIntent::of(conditional.clone()),
+                            bound,
+                        },
                     },
-                    _ => SortedIntents::Conditional(conditional.clone()),
+                    _ => SortedIntents::Conditional(SortedConditionalIntent::of(conditional.clone())),
                 },
             ),
-            SortedQuery::Get(_) | SortedQuery::Exists(_) => return Ok(None),
         };
         // archive it once, for every replica's log and state machine
         let payload = RkyvSupport::serialize(&intent)?;
@@ -2689,96 +3121,110 @@ where
                 ))
             }
         };
+        // a plain intent names no key and is applied unjudged, as a build before item 453 applies it; a named
+        // intent is judged by the name it carries on every copy alike
         // decode what this command asks for and apply it
         match intent {
-            ArchivedSortedIntents::Insert(archived) => {
-                // decode the row this insert carries
-                let row: R = match RkyvSupport::deserialize(archived) {
-                    Ok(row) => row,
-                    Err(error) => {
-                        return ApplyStep::Refused(format!(
-                            "the command's row does not decode: {error}"
-                        ))
-                    }
-                };
+            ArchivedSortedIntents::Insert(archived) => match decode::<R>(archived, "row") {
                 // add this row to its partition
-                self.apply_insert(row, generation)
-            }
-            ArchivedSortedIntents::Delete {
-                partition_key,
-                sort_key,
-            } => {
-                // decode the sort key of the row this delete is to
-                let sort = match rkyv::deserialize::<R::Sort, rkyv::rancor::Error>(sort_key) {
-                    Ok(sort) => sort,
-                    Err(error) => {
-                        return ApplyStep::Refused(format!(
-                            "the command's sort key does not decode: {error}"
-                        ))
-                    }
-                };
+                Ok(row) => self.apply_insert(row, false, generation, skip_disk),
+                Err(refused) => refused,
+            },
+            ArchivedSortedIntents::Delete { partition_key, sort_key } => match decode::<R::Sort>(sort_key, "sort key") {
                 // delete the row, reading its partition first if it may be on disk
-                self.apply_delete(partition_key.to_native(), sort, generation, skip_disk)
-            }
-            ArchivedSortedIntents::Update(archived) => {
-                // decode the update this command carries
-                let update =
-                    match rkyv::deserialize::<SortedUpdate<R>, rkyv::rancor::Error>(archived) {
-                        Ok(update) => update,
-                        Err(error) => {
-                            return ApplyStep::Refused(format!(
-                                "the command's update does not decode: {error}"
-                            ))
-                        }
-                    };
+                Ok(sort) => self.apply_delete(partition_key.to_native(), sort, None, generation, skip_disk),
+                Err(refused) => refused,
+            },
+            ArchivedSortedIntents::Update(archived) => match decode::<SortedUpdateIntent<R>>(archived, "update") {
                 // update the row, reading its partition first if it may be on disk
-                self.apply_update(update, None, generation, skip_disk)
-            }
+                Ok(update) => self.apply_update(update.into_query(), None, false, generation, skip_disk),
+                Err(refused) => refused,
+            },
             ArchivedSortedIntents::Conditional(archived) => {
-                // decode the write and the condition it is applied under
-                let conditional = match rkyv::deserialize::<SortedConditional<R>, rkyv::rancor::Error>(
-                    archived,
-                ) {
-                    Ok(conditional) => conditional,
-                    Err(error) => {
-                        return ApplyStep::Refused(format!(
-                            "the command's conditional write does not decode: {error}"
-                        ))
+                match decode::<SortedConditionalIntent<R>>(archived, "conditional write") {
+                    // judge it and apply the write it guarded, held to no row bound
+                    Ok(conditional) => {
+                        self.apply_conditional(conditional.into_query(), None, false, generation, skip_disk)
                     }
-                };
-                // judge it and apply the write it guarded, held to no row bound
-                self.apply_conditional(conditional, None, generation, skip_disk)
+                    Err(refused) => refused,
+                }
             }
             ArchivedSortedIntents::Bounded { bounded } => {
                 // decode the update this command carries, and the bound it carries beside it
                 let bound = bounded.bound.to_native();
-                let update = match rkyv::deserialize::<SortedUpdate<R>, rkyv::rancor::Error>(&bounded.update) {
-                    Ok(update) => update,
-                    Err(error) => {
-                        return ApplyStep::Refused(format!(
-                            "the command's update does not decode: {error}"
-                        ))
-                    }
-                };
-                // update the row unless it would grow past the bound it carries (item 378)
-                self.apply_update(update, Some(bound), generation, skip_disk)
+                match decode::<SortedUpdateIntent<R>>(&bounded.update, "update") {
+                    // update the row unless it would grow past the bound it carries (item 378)
+                    Ok(update) => self.apply_update(update.into_query(), Some(bound), false, generation, skip_disk),
+                    Err(refused) => refused,
+                }
             }
             ArchivedSortedIntents::BoundedConditional { bounded } => {
                 // decode the write and the condition it is applied under, and the bound beside them
                 let bound = bounded.bound.to_native();
-                let conditional = match rkyv::deserialize::<SortedConditional<R>, rkyv::rancor::Error>(
-                    &bounded.conditional,
-                ) {
-                    Ok(conditional) => conditional,
-                    Err(error) => {
-                        return ApplyStep::Refused(format!(
-                            "the command's conditional write does not decode: {error}"
-                        ))
+                match decode::<SortedConditionalIntent<R>>(&bounded.conditional, "conditional write") {
+                    // judge it and apply the write it guarded, an update held to the bound it carries (item 378)
+                    Ok(conditional) => {
+                        self.apply_conditional(conditional.into_query(), Some(bound), false, generation, skip_disk)
                     }
-                };
-                // judge it and apply the write it guarded, an update held to the bound it carries (item 378)
-                self.apply_conditional(conditional, Some(bound), generation, skip_disk)
+                    Err(refused) => refused,
+                }
             }
+            // a named write is judged by the name it carries (item 453)
+            ArchivedSortedIntents::Named { named } => match decode::<NamedSortedIntent<R>>(&**named, "named write") {
+                Ok(NamedSortedIntent::Insert(row)) => self.apply_insert(row, true, generation, skip_disk),
+                Ok(NamedSortedIntent::Delete { partition_key, sort_key, names }) => {
+                    self.apply_delete(partition_key, sort_key, Some(&names), generation, skip_disk)
+                }
+                Ok(NamedSortedIntent::Update { update, bound }) => {
+                    self.apply_update(update, Some(bound), true, generation, skip_disk)
+                }
+                Ok(NamedSortedIntent::Conditional { conditional, bound }) => {
+                    self.apply_conditional(conditional, Some(bound), true, generation, skip_disk)
+                }
+                Err(refused) => refused,
+            },
+        }
+    }
+
+    /// Whether a named write of another key's resident partition is refused; one not resident is judged once a
+    /// read makes it so, which the write's own path asks for where its row may be on disk
+    /// ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition's identity
+    /// * `names` - What the write names its key by
+    fn refuse_resident_unnamed(&self, key: u64, names: &KeyEncodings) -> Option<ApplyStep> {
+        match self.partitions.get(&key) {
+            // another key's live rows hold it
+            Some(partition) if !partition.is_named(names) => {
+                order::note_key_collision(self.table_name, key);
+                Some(refused_by(ConditionRefusal::KeyCollision))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether a named write of another key's partition is refused, judged against what this copy holds, or
+    /// the read it needs first ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition's identity
+    /// * `names` - What the write names its key by
+    /// * `skip_disk` - Whether a read of its partition was tried already
+    fn refuse_unnamed(&self, key: u64, names: &KeyEncodings, skip_disk: bool) -> Option<ApplyStep> {
+        match self.partitions.get(&key) {
+            // another key's live rows hold it
+            Some(partition) if !partition.is_named(names) => {
+                order::note_key_collision(self.table_name, key);
+                Some(refused_by(ConditionRefusal::KeyCollision))
+            }
+            // its live rows are this key's, or it holds none that a read could not add to
+            Some(_) => None,
+            // the partition may be on disk, which only a read can say
+            None if !skip_disk => Some(ApplyStep::NeedsLoad(key)),
+            None => None,
         }
     }
 
@@ -2790,18 +3236,40 @@ where
     /// * `conditional` - The conditional write
     /// * `bound` - The largest row its update may leave, if it is held to one
     ///   ([item 378](../../../../docs/src/appendix/resolved/update-row-bound.md))
+    /// * `named` - Whether its key is held to its name, as a named intent's is
+    ///   ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
     /// * `generation` - The WAL generation the command's frame is in
     /// * `skip_disk` - Whether a read of its partition was tried already
     fn apply_conditional(
         &mut self,
         conditional: SortedConditional<R>,
         bound: Option<u64>,
+        named: bool,
         generation: u64,
         skip_disk: bool,
     ) -> ApplyStep {
         // get the keys of the row this write is to
         let key = conditional.partition_key();
         let sort = conditional.write.sort_key();
+        // a named write of another key's partition is refused by name before its condition, whatever another
+        // key's row would say to it (item 453)
+        if named {
+            let refused = match &conditional.write {
+                SortedWrite::Insert { row, .. } => match self.judge_insert_named(row, key, skip_disk) {
+                    order::NamedJudged::Collision => {
+                        order::note_key_collision(self.table_name, key);
+                        Some(refused_by(ConditionRefusal::KeyCollision))
+                    }
+                    order::NamedJudged::NeedsLoad => Some(ApplyStep::NeedsLoad(key)),
+                    order::NamedJudged::Put => None,
+                },
+                SortedWrite::Delete { names, .. } => self.refuse_unnamed(key, names, skip_disk),
+                SortedWrite::Update(update) => self.refuse_unnamed(key, &update.names, skip_disk),
+            };
+            if let Some(refused) = refused {
+                return refused;
+            }
+        }
         // judge the condition against the state every earlier command left
         let judged = match self.partitions.get(&key) {
             // a partition holding rows judges the row where it lies, unless it does not
@@ -2837,14 +3305,18 @@ where
                 ok: false,
             });
         }
-        // the condition held, so apply the write it guarded as the plain write it is
+        // the condition held, so apply the write it guarded as the plain write it is, judged as it was
         match conditional.write {
-            SortedWrite::Insert { row, .. } => self.apply_insert(row, generation),
+            SortedWrite::Insert { row, .. } => self.apply_insert(row, named, generation, skip_disk),
             SortedWrite::Delete {
                 partition_key,
                 sort_key,
-            } => self.apply_delete(partition_key, sort_key, generation, skip_disk),
-            SortedWrite::Update(update) => self.apply_update(update, bound, generation, skip_disk),
+                names,
+            } => {
+                let names = named.then_some(&names);
+                self.apply_delete(partition_key, sort_key, names, generation, skip_disk)
+            }
+            SortedWrite::Update(update) => self.apply_update(update, bound, named, generation, skip_disk),
         }
     }
 
@@ -2853,9 +3325,24 @@ where
     /// # Arguments
     ///
     /// * `row` - The row to insert
+    /// * `named` - Whether it is judged against another key's partition, as a named insert is, reading the
+    ///   partition first where it may hold that key's rows on disk
+    ///   ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
     /// * `generation` - The WAL generation the command's frame is in
-    fn apply_insert(&mut self, row: R, generation: u64) -> ApplyStep {
+    /// * `skip_disk` - Whether a read of its partition was tried already
+    fn apply_insert(&mut self, row: R, named: bool, generation: u64, skip_disk: bool) -> ApplyStep {
         let key = row.get_partition_key();
+        // a named insert into another key's partition is refused alike on every copy
+        if named {
+            match self.judge_insert_named(&row, key, skip_disk) {
+                order::NamedJudged::Collision => {
+                    order::note_key_collision(self.table_name, key);
+                    return refused_by(ConditionRefusal::KeyCollision);
+                }
+                order::NamedJudged::NeedsLoad => return ApplyStep::NeedsLoad(key),
+                order::NamedJudged::Put => (),
+            }
+        }
         let entry = self
             .partitions
             .entry(key)
@@ -2907,15 +3394,23 @@ where
     ///
     /// * `key` - The key of the partition to delete from
     /// * `sort` - The sort key of the row to delete
+    /// * `names` - What its key is named by, where it is held to it, as a named delete is
+    ///   ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
     /// * `generation` - The WAL generation the command's frame is in
     /// * `skip_disk` - Whether to answer without reading, because a read was already tried
     fn apply_delete(
         &mut self,
         key: u64,
         sort: R::Sort,
+        names: Option<&KeyEncodings>,
         generation: u64,
         skip_disk: bool,
     ) -> ApplyStep {
+        // a named delete of another key's partition is refused alike on every copy, its frame kept out of every
+        // archive: a compactor would fold it by its identity over the other key's row
+        if let Some(refused) = names.and_then(|names| self.refuse_resident_unnamed(key, names)) {
+            return refused;
+        }
         let deleted = match self.partitions.get_mut(&key) {
             Some(MaybeLoaded::Loaded {
                 partition,
@@ -2974,16 +3469,25 @@ where
     /// * `bound` - The largest row it may leave, if it is held to one: an update that would grow its row
     ///   past it is refused by name, the same on every copy
     ///   ([item 378](../../../../docs/src/appendix/resolved/update-row-bound.md))
+    /// * `named` - Whether its key is held to its name, as a named update's is
+    ///   ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
     /// * `generation` - The WAL generation the command's frame is in
     /// * `skip_disk` - Whether to answer without reading, because a read was already tried
     fn apply_update(
         &mut self,
         mut update: SortedUpdate<R>,
         bound: Option<u64>,
+        named: bool,
         generation: u64,
         skip_disk: bool,
     ) -> ApplyStep {
         let key = update.partition_key;
+        // a named update of another key's partition is refused alike on every copy
+        if named {
+            if let Some(refused) = self.refuse_resident_unnamed(key, &update.names) {
+                return refused;
+            }
+        }
         let updated = match self.partitions.get_mut(&key) {
             Some(MaybeLoaded::Loaded {
                 partition,
@@ -4655,6 +5159,9 @@ where
         // an update changes a row the fragment does not have, and a conditional write is judged
         // against one, so a batch holding either is merged whole
         // ([F68](../../../../docs/src/features/conditional-writes.md)), a bounded one too (item 378)
+        //
+        // a named insert or delete is the blind write its plain twin is, its name judged at apply already, so
+        // a cluster past wire 26 keeps its blind fragments (item 453)
         if intents.iter().any(|intent| {
             matches!(
                 intent,
@@ -4662,6 +5169,9 @@ where
                     | SortedIntents::Conditional(_)
                     | SortedIntents::Bounded { .. }
                     | SortedIntents::BoundedConditional { .. }
+                    | SortedIntents::Named {
+                        named: NamedSortedIntent::Update { .. } | NamedSortedIntent::Conditional { .. }
+                    }
             )
         }) {
             return Err(intents);
@@ -4674,17 +5184,22 @@ where
         let mut counted = 0usize;
         for intent in &intents {
             counted = counted.saturating_add(match intent {
-                SortedIntents::Insert(row) => {
+                SortedIntents::Insert(row)
+                | SortedIntents::Named {
+                    named: NamedSortedIntent::Insert(row),
+                } => {
                     slot + SortedPartition::<T>::key_heap(&row.get_sort())
                         + SortedPartition::<T>::row_heap(row)
                 }
-                SortedIntents::Delete { sort_key, .. } => {
-                    slot + SortedPartition::<T>::key_heap(sort_key)
-                }
+                SortedIntents::Delete { sort_key, .. }
+                | SortedIntents::Named {
+                    named: NamedSortedIntent::Delete { sort_key, .. },
+                } => slot + SortedPartition::<T>::key_heap(sort_key),
                 SortedIntents::Update(_)
                 | SortedIntents::Conditional(_)
                 | SortedIntents::Bounded { .. }
-                | SortedIntents::BoundedConditional { .. } => 0,
+                | SortedIntents::BoundedConditional { .. }
+                | SortedIntents::Named { .. } => 0,
             });
             if counted > max_bytes {
                 return Err(intents);
@@ -4694,16 +5209,23 @@ where
         let mut fragment = SortedPartition::new(key);
         for intent in intents {
             match intent {
-                SortedIntents::Insert(row) => {
+                SortedIntents::Insert(row)
+                | SortedIntents::Named {
+                    named: NamedSortedIntent::Insert(row),
+                } => {
                     fragment.insert(row);
                 }
-                SortedIntents::Delete { sort_key, .. } => {
+                SortedIntents::Delete { sort_key, .. }
+                | SortedIntents::Named {
+                    named: NamedSortedIntent::Delete { sort_key, .. },
+                } => {
                     fragment.tombstone(&sort_key);
                 }
                 SortedIntents::Update(_)
                 | SortedIntents::Conditional(_)
                 | SortedIntents::Bounded { .. }
-                | SortedIntents::BoundedConditional { .. } => {
+                | SortedIntents::BoundedConditional { .. }
+                | SortedIntents::Named { .. } => {
                     unreachable!("a batch with an update or a condition was handed back")
                 }
             }
@@ -4818,6 +5340,13 @@ where
             // a bounded update or conditional write is the same, held to a bound (item 378)
             SortedIntents::Bounded { bounded } => bounded.update.sort_key.clone(),
             SortedIntents::BoundedConditional { bounded } => bounded.conditional.write.sort_key(),
+            // and a named write its plain twin's (item 453)
+            SortedIntents::Named { named } => match named {
+                NamedSortedIntent::Insert(row) => row.get_sort(),
+                NamedSortedIntent::Delete { sort_key, .. } => sort_key.clone(),
+                NamedSortedIntent::Update { update, .. } => update.sort_key.clone(),
+                NamedSortedIntent::Conditional { conditional, .. } => conditional.write.sort_key(),
+            },
         })
     }
 
@@ -4880,6 +5409,16 @@ where
             ArchivedSortedIntents::Bounded { bounded } => {
                 to_load.insert(bounded.update.partition_key.to_native());
             }
+            // a named write as its plain twin: an update or a conditional is judged against its row (item 453)
+            ArchivedSortedIntents::Named { named } => match &**named {
+                ArchivedNamedSortedIntent::Insert(_) | ArchivedNamedSortedIntent::Delete { .. } => (),
+                ArchivedNamedSortedIntent::Update { update, .. } => {
+                    to_load.insert(update.partition_key.to_native());
+                }
+                ArchivedNamedSortedIntent::Conditional { conditional, .. } => {
+                    to_load.insert(conditional.partition_key());
+                }
+            },
         }
         Ok(())
     }
@@ -4936,13 +5475,7 @@ where
             // condition held is folded, as the plain write it guarded
             // ([F68](../../../../docs/src/features/conditional-writes.md)); a bounded update keeps
             // the bound it carried, which it is judged against again below (item 378)
-            let (intent, bound) = match intent {
-                SortedIntents::Bounded { bounded } => (SortedIntents::Update(bounded.update), Some(bounded.bound)),
-                SortedIntents::BoundedConditional { bounded } => {
-                    (SortedIntents::Conditional(bounded.conditional), Some(bounded.bound))
-                }
-                plain => (plain, None),
-            };
+            let (intent, bound) = intent.unbounded();
             let intent = match intent {
                 SortedIntents::Conditional(conditional) => {
                     // the partition being folded is whole, so a row it lacks does not exist
@@ -4951,16 +5484,17 @@ where
                     if entry.judge_whole(&sort, &conditional.condition).is_err() {
                         continue;
                     }
-                    SortedIntents::guarded(conditional.write)
+                    SortedIntents::guarded_intent(conditional.write)
                 }
                 plain => plain,
             };
             match intent {
-                // a conditional or bounded write was made plain above
+                // a conditional, bounded or named write was made plain above
                 SortedIntents::Conditional(_)
                 | SortedIntents::Bounded { .. }
-                | SortedIntents::BoundedConditional { .. } => {
-                    unreachable!("a conditional or bounded intent was made plain")
+                | SortedIntents::BoundedConditional { .. }
+                | SortedIntents::Named { .. } => {
+                    unreachable!("a conditional, bounded or named intent was made plain")
                 }
                 SortedIntents::Insert(row) => {
                     // this row is live again, so a later miss on it is not a delete
@@ -4974,7 +5508,9 @@ where
                     // remember that this batch is what took this row
                     deleted_here.insert(sort_key);
                 }
-                SortedIntents::Update(mut update) => {
+                SortedIntents::Update(update) => {
+                    // the update this plain intent applies
+                    let mut update = update.into_query();
                     // an update past the bound it carried was refused at apply, as it is here, so it
                     // is not folded; a row that cannot be measured was refused at apply too (item 378)
                     match grows(entry, &mut update, bound) {
@@ -5157,6 +5693,8 @@ where
                 }
             }
             SortedIntents::Update(update) => {
+                // the update this plain intent applies
+                let update = update.into_query();
                 // try to get the partition containing our target row
                 let entry =
                     partitions
@@ -5210,7 +5748,7 @@ where
                 };
                 // a write whose condition held is replayed as the plain write it guarded
                 if judged.is_ok() {
-                    let guarded = SortedIntents::guarded(conditional.write);
+                    let guarded = SortedIntents::guarded_intent(conditional.write);
                     return Self::replay_intent(
                         guarded,
                         generation,
@@ -5242,10 +5780,10 @@ where
                 // the bound it carried (item 378)
                 if judged.is_ok() {
                     let guarded = match conditional.write {
-                        SortedWrite::Update(update) => SortedIntents::Bounded {
+                        SortedWriteIntent::Update(update) => SortedIntents::Bounded {
                             bounded: BoundedSortedUpdate { update, bound },
                         },
-                        write => SortedIntents::guarded(write),
+                        write => SortedIntents::guarded_intent(write),
                     };
                     return Self::replay_intent(guarded, generation, partitions, memory_usage, stats);
                 }
@@ -5253,7 +5791,8 @@ where
                 0
             }
             SortedIntents::Bounded { bounded } => {
-                let BoundedSortedUpdate { mut update, bound } = bounded;
+                let BoundedSortedUpdate { update, bound } = bounded;
+                let mut update = update.into_query();
                 // judged against the bound it carried on the row as the replay so far left it, as it
                 // was at apply, and replayed as the plain update only if it was applied (item 378)
                 let grows = match partitions.get_mut(&update.partition_key) {
@@ -5262,11 +5801,34 @@ where
                     None => false,
                 };
                 if !grows {
-                    let plain = SortedIntents::Update(update);
+                    let plain = SortedIntents::update(update);
                     return Self::replay_intent(plain, generation, partitions, memory_usage, stats);
                 }
                 // and a refused one changed nothing
                 0
+            }
+            // a named write replays as its plain twin, held to the bound it carried: its name was judged at
+            // apply, and a refused one never reached this log's archive (item 453)
+            SortedIntents::Named { named } => {
+                let plain = match named {
+                    NamedSortedIntent::Insert(row) => SortedIntents::Insert(row),
+                    NamedSortedIntent::Delete { partition_key, sort_key, .. } => {
+                        SortedIntents::delete(partition_key, sort_key)
+                    }
+                    NamedSortedIntent::Update { update, bound } => SortedIntents::Bounded {
+                        bounded: BoundedSortedUpdate {
+                            update: SortedUpdateIntent::of(update),
+                            bound,
+                        },
+                    },
+                    NamedSortedIntent::Conditional { conditional, bound } => SortedIntents::BoundedConditional {
+                        bounded: BoundedSortedConditional {
+                            conditional: SortedConditionalIntent::of(conditional),
+                            bound,
+                        },
+                    },
+                };
+                return Self::replay_intent(plain, generation, partitions, memory_usage, stats);
             }
         };
         // do a saturating add on our memory usage

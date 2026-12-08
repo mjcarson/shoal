@@ -127,9 +127,14 @@ pub enum ConditionRefusal {
     /// A stripe commit was staged under another epoch of its placement group, which has moved
     /// since: its chunks are not where the group's state now says (M16)
     Placement,
-    /// An insert into a table with a declared order whose key has the identity of another key's
-    /// live partition in its tablet: it is refused rather than replace that partition
-    /// ([F164](../../../../docs/src/features/order-index-at-apply.md))
+    /// A write of a key whose identity another key's live partition has: an insert is refused rather
+    /// than replace that partition or join its rows, and a delete or an update rather than change them
+    ///
+    /// A declared table's identity keeps its tablet over the low bits of its key's hash
+    /// ([F164](../../../../docs/src/features/order-index-at-apply.md),
+    /// [item 441](../../../../docs/src/appendix/resolved/key-named-beside-its-identity.md)); every other
+    /// table's is its key's whole 64-bit hash
+    /// ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md)).
     KeyCollision,
     /// A write to a table with a declared order whose order encoding or covered fields pass the
     /// bound an index entry keeps (F164)
@@ -152,9 +157,7 @@ impl ConditionRefusal {
             ConditionRefusal::Placement => {
                 "the stripe's placement group moved since the write was staged"
             }
-            ConditionRefusal::KeyCollision => {
-                "another key's partition has this key's identity in its tablet"
-            }
+            ConditionRefusal::KeyCollision => "another key's partition has this key's identity",
             ConditionRefusal::OrderEntry => {
                 "the row's order encoding or covered fields pass the bound an index entry keeps"
             }

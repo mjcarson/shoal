@@ -498,11 +498,11 @@ fn is_shed<P>(answered: &Answered<P>) -> bool {
 /// * `partition_keys` - The partitions to read
 fn unsorted_get(partition_keys: Vec<u64>) -> UnsortedQuery<UnsortedRow> {
     UnsortedQuery::Get(UnsortedGet::<UnsortedRow> {
-        partition_keys,
+        partition_keys: partition_keys.clone(),
         filters: None,
         limit: None,
         projection: <UnsortedRow as ShoalTableSupport>::Projection::default(),
-        names: Default::default(),
+        names: utils::names_among::<UnsortedRow>(&partition_keys, &[FIRST.to_owned(), SECOND.to_owned()]),
     })
 }
 
@@ -513,6 +513,7 @@ fn unsorted_get(partition_keys: Vec<u64>) -> UnsortedQuery<UnsortedRow> {
 /// * `partition_keys` - The partitions to read
 fn sorted_get(partition_keys: Vec<u64>) -> SortedQuery<SortedRow> {
     SortedQuery::Get(SortedGet::<SortedRow> {
+        names: utils::names_among::<SortedRow>(&partition_keys, &[FIRST.to_owned(), SECOND.to_owned()]),
         partition_keys,
         sort_select: SortSelect::All,
         filters: None,

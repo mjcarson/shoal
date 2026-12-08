@@ -34,7 +34,11 @@ while let Some(found) = steps.next().await {
   step's get at a read level, with a deadline, and tried again while told to, as `exec_with` is. A
   step is a bundle of its own, so a pinned identity is dropped.
 - **Each key in its order.** A key named twice comes back twice, its partition asked once a step. A
-  key whose get found nothing, or whose rows the get's filter dropped, comes back with none. The rows
+  key whose get found nothing, or whose rows the get's filter dropped, comes back with none. ~~A key whose
+  partition another key of its step shares~~ Two keys may share a partition's identity, so a step ends before the
+  first key whose identity it already asks for under another key's name, and that key starts the next step: a
+  step's rows of an identity are its one key's ([Resolved #453](../appendix/resolved/key-named-for-every-table.md);
+  before it the second key was handed the first's rows). The rows
   are read in place from the step's answer, which every key of the step shares (`KeyRows::rows`, as
   `ShoalResponse::access`).
 - **A get as the caller makes it.** Its filter, projection and limit are the closure's: a projection's
@@ -92,13 +96,17 @@ while let Some(found) = steps.next().await {
   repeated key is cloned once.
 - **A key with no rows and a key that does not exist look the same.** Both come back with none, as a
   get answers them.
-- **Hash collisions share a partition.** Two keys that hash to one partition key are one partition to
-  the engine, and both come back with its rows.
+- ~~**Hash collisions share a partition.** Two keys that hash to one partition key are one partition to
+  the engine, and both come back with its rows.~~ Since [Resolved #453](../appendix/resolved/key-named-for-every-table.md)
+  the engine holds a partition to the key a query names, and a step asks each identity under one key's name, so a
+  colliding key comes back with its own rows alone, at the cost of a step of its own.
 
 ## Invariants to uphold
 
 - **Every key is handed back once, in the order it was named**, with the rows its step's answer holds
   for its partition and no other's.
+- **A step asks each identity under one key's name** (`cut_step`), so its rows of an identity are that key's
+  (Resolved #453).
 - **An answer is divided only once its index describes it**: never in part, never by a guess.
 - **A step's failure is handed out once and ends the helper**, after every key of the steps before
   it. Dropping the helper drops every step in flight, which cancels them.

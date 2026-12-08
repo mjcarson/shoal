@@ -476,6 +476,7 @@ async fn sorted_data(tables: &mut Tables) -> Result<Option<String>, String> {
         filters: None,
         limit: None,
         projection: <SortedRow as ShoalTableSupport>::Projection::default(),
+        names: utils::row_names(&rows("").0),
     });
     let answered = tables
         .db
@@ -508,7 +509,7 @@ async fn unsorted_data(tables: &mut Tables) -> Result<Option<String>, String> {
         filters: None,
         limit: None,
         projection: <UnsortedRow as ShoalTableSupport>::Projection::default(),
-        names: Default::default(),
+        names: utils::row_names(&rows("").1),
     });
     let answered = tables
         .db
@@ -549,7 +550,7 @@ fn a_sorted_write_a_table_cannot_commit_is_refused_and_changes_nothing() {
                 let (_, payload) = tables
                     .db
                     .sorted
-                    .build_intent(&insert, None)
+                    .build_intent(&insert, shoal::tables::IntentForm::Plain)
                     .map_err(|error| format!("failed to build an intent: {error:?}"))?
                     .ok_or("an insert built no intent")?;
                 let step = tables.db.sorted.apply(&command(payload), 1, true);
@@ -565,6 +566,7 @@ fn a_sorted_write_a_table_cannot_commit_is_refused_and_changes_nothing() {
                 let delete = SortedQuery::Delete {
                     key,
                     sort_key: "sort".to_owned(),
+                    names: utils::row_names(&rows("").0),
                 };
                 let answered = tables
                     .db
@@ -628,6 +630,7 @@ fn a_sorted_write_a_table_cannot_commit_is_refused_and_changes_nothing() {
                     partition_keys: vec![key],
                     sort_select: SortSelect::All,
                     filters: None,
+                    names: utils::row_names(&rows("").0),
                 });
                 let answered = tables
                     .db
@@ -673,7 +676,7 @@ fn an_unsorted_write_a_table_cannot_commit_is_refused_and_changes_nothing() {
                 let (_, payload) = tables
                     .db
                     .unsorted
-                    .build_intent(&insert, None)
+                    .build_intent(&insert, shoal::tables::IntentForm::Plain)
                     .map_err(|error| format!("failed to build an intent: {error:?}"))?
                     .ok_or("an insert built no intent")?;
                 let step = tables.db.unsorted.apply(&command(payload), 1, true);
@@ -689,7 +692,7 @@ fn an_unsorted_write_a_table_cannot_commit_is_refused_and_changes_nothing() {
                 let answered = tables
                     .db
                     .unsorted
-                    .handle(meta(), UnsortedQuery::Delete { key, names: Default::default() }, never_sealed_unsorted)
+                    .handle(meta(), UnsortedQuery::Delete { key, names: utils::row_names(&rows("").1) }, never_sealed_unsorted)
                     .await;
                 check!(
                     error_code(&answered) == Some(ErrorCode::StorageWrite),
@@ -772,6 +775,7 @@ fn a_sorted_read_the_loader_cannot_take_is_answered() {
                     filters: None,
                     limit: None,
                     projection: <SortedRow as ShoalTableSupport>::Projection::default(),
+                    names: utils::row_names(&rows("").0),
                 });
                 let answered = tables
                     .db
@@ -811,7 +815,7 @@ fn an_unsorted_read_the_loader_cannot_take_is_answered() {
                     filters: None,
                     limit: None,
                     projection: <UnsortedRow as ShoalTableSupport>::Projection::default(),
-                    names: Default::default(),
+                    names: utils::row_names(&rows("").1),
                 });
                 let answered = tables
                     .db

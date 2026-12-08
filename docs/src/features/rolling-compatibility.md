@@ -129,7 +129,13 @@ whatever its peers speak, and the schema fingerprint the two compare folds `CLIE
 rather than `PROTOCOL_VERSION` (`shoal-derive/src/traits/fingerprint.rs`). A client built
 before this and one built after both talk to a server built before this and one built after: a
 server reads a client's frame from 4 up to its own newest. The version moves when the framing
-between a client and a server moves, and only then.
+between a client and a server moves, and only then. It moved to 6 with
+[Resolved #453](../appendix/resolved/key-named-for-every-table.md), which named every query's key beside its
+identity: a client of 5 and a server of 6 refuse each other by name. Wire 26 came with it and moved no peer frame:
+past its activation a cluster proposes a write of a table that declares no order as a named intent, which a build
+before it cannot read, and every intent before it keeps its bytes. A forward, which carries a client's bundle
+whole, crosses only between nodes granting the optional peer capability `CAP_NAMED_BUNDLES_V1`, so a rolling
+upgrade's mixed window forwards nothing across builds rather than a bundle the other side would misread.
 
 ### The activation
 
@@ -290,7 +296,14 @@ into a new directory. The refusals say so now rather than naming a milestone.
 - **A declared table's queries and intents are its own bytes, versioned by `DECLARED_LAYOUT_VERSION`**, which a
   declared row's fingerprint folds after its spread: moving it moves every declared table's fingerprint and no
   other, so a change to those bytes refuses a client, a peer or a committed schema of the other layout by name
-  ([Resolved #441](../appendix/resolved/key-named-beside-its-identity.md)). An undeclared table's names are zero-sized, and its bytes are frozen.
+  ([Resolved #441](../appendix/resolved/key-named-beside-its-identity.md)). ~~An undeclared table's names are zero-sized, and its bytes are frozen.~~
+- **Every intent a node logged before [Resolved #453](../appendix/resolved/key-named-for-every-table.md) keeps its
+  bytes**, of every table, held by `queries_and_intents_archive_to_frozen_bytes`: a key's name rides only the
+  appended *named intent*, which a cluster proposes only once wire 26 is activated and every copy applies by the form
+  it was logged in, and a standalone node logs the plain intent it judged. A query's bytes move with
+  `CLIENT_WIRE_VERSION`, which went to 6 with it.
+- **A forward crosses only between nodes whose data lane grants `CAP_NAMED_BUNDLES_V1`**, since it carries a client's
+  bundle whole and a bundle's bytes moved with the client wire (Resolved #453).
 - **`MIN_PEER_VERSION <= CLIENT_WIRE_VERSION <= PROTOCOL_VERSION`**, asserted at compile time.
 - **`apply_activate` reads the command's `members` and the members' phases, never the records'
   wire fields.** The records are not the same on every replica; the command is.

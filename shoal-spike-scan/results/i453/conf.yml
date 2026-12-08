@@ -1,0 +1,20 @@
+# I453's lab A/B (2026-12-08): a standalone node of two shards on a Zen1 lab host, its shards on cpus 2 and 4
+# (exclude_cores [0, 3]) and the driver's client under taskset -c 6,7, storage on /opt/shoal, tracing at Warn,
+# no remote sink.
+resources:
+  cores: 2
+  exclude_cores: [0, 3]
+  memory: "4Gi"
+networking:
+  interface: "127.0.0.1"
+  port: 12453
+storage:
+  default:
+    filesystem:
+      latency_sensitive:
+        path: "/opt/shoal"
+        buffer_size: 4096
+      throughput_sensitive:
+        path: "/opt/shoal"
+tracing:
+  level: Warn

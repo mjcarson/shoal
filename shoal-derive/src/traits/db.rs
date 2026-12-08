@@ -353,7 +353,7 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
         quote! {
             #query_ident::#row_ident(query) => Ok(self
                 .#field_ident
-                .build_intent(query, bound)?
+                .build_intent(query, form)?
                 .map(|(key, payload)| (#table_names_ident::#variant_ident, key, payload))),
         }
     });
@@ -892,12 +892,13 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                 Ok(())
             }
 
-            /// The command a write proposes through its tablet group, or none for a read, an update
-            /// carrying the bound every copy holds it to (item 378)
+            /// The command a write proposes through its tablet group, or none for a read, in the form its
+            /// cluster's activated wire reads: an update carrying the bound every copy holds it to (item 378),
+            /// and a key its name (item 453)
             fn write_command(
                 &self,
                 query: &<Self::ClientType as ::shoal::shared::traits::QuerySupport>::QueryKinds,
-                bound: Option<u64>,
+                form: ::shoal::tables::IntentForm,
             ) -> Result<Option<(Self::TableNames, u64, Vec<u8>)>, ::shoal::server::ServerError> {
                 match query {
                     #(#write_command_arms)*

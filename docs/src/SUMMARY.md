@@ -780,6 +780,7 @@
   - [450. An ordered page of entries counted nowhere](appendix/resolved/ordered-index-steps-counted.md)
   - [451. The bench's client pages timed by nothing](appendix/resolved/ordered-pages-recorded-by-tablet.md)
   - [452. The `hotpath` build's attribute on a constant](appendix/resolved/hotpath-attribute-on-its-impl.md)
+  - [453. A key whose whole hash another key's had shared its partition](appendix/resolved/key-named-for-every-table.md)
   - [454. An ordered page shed at a chunk ended by its deadline](appendix/resolved/ordered-page-shed-ends-by-its-budget.md)
   - [455. An ordered page's chunk placed in a step of its own](appendix/resolved/ordered-chunks-placed-apart.md)
   - [456. A disk's batch of applies held to its bound](appendix/resolved/apply-batch-held-to-its-bound.md)

@@ -713,6 +713,12 @@ pub struct NodeStats {
     /// What the node's order indexes hold and have done (F164)
     #[serde(default)]
     pub order: OrderStats,
+    /// Writes of a table that declares no order refused `KeyCollision`, every table on every shard summed: a
+    /// key whose whole 64-bit hash another key's live partition has
+    /// ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md)). A declared table's
+    /// are counted in [`OrderStats::collisions`].
+    #[serde(default)]
+    pub key_collisions: u64,
     /// The process's resident memory: the rows, and everything the eviction budget does not
     /// count - the archive maps, the logs' caches, the groups' state and every buffer
     #[serde(default)]
@@ -2869,6 +2875,7 @@ impl NodeStats {
             wal_index_bytes: 0,
             lru_bytes: 0,
             order: OrderStats::default(),
+            key_collisions: 0,
             resident_bytes: 0,
             wal_syncs_per_sec: 0.0,
             wal_bytes_per_sec: 0.0,

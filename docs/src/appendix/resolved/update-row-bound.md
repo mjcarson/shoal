@@ -142,7 +142,7 @@ every peer link's hello rather than committed.
 - **The judgment precedes everything the update changes**: the row, its order entry, its memory, its generation.
 - **A bounded intent's payload stays boxed**, and any variant appended to an intent enum is held to the enum's inline
   size, so every intent of an earlier kind archives to the bytes it always did
-  (`undeclared_queries_and_intents_archive_to_frozen_bytes`).
+  (`undeclared_queries_and_intents_archive_to_frozen_bytes` (since item 453 `queries_and_intents_archive_to_frozen_bytes`)).
 - **`swap_update` swaps exactly the fields `update` sets.** A field the derive's update sets and its swap does not
   would be measured as it was.
 - **Every peer link judges its peer's frame**, after its cluster and membership, on every lane.
@@ -174,7 +174,7 @@ every peer link's hello rather than committed.
 | `an_update_is_held_to_its_bound_by_the_row_it_leaves` (`shoal-core/src/server/tables/partitions.rs`) | The swap leaves the row or the update changed, or the rule refuses an update within the bound or one leaving an oversized row no larger |
 | `a_scan_budget_is_at_least_the_largest_row_a_node_admits` (`shoal-core/src/server/conf.rs`) | A cluster node under a smaller body bound floors at that bound, not its frame |
 | `a_peer_naming_another_frame_is_refused` (`shoal-core/src/server/peer/tests.rs`) | A member's, a joiner's or an ack's other frame is let in, or a foreign node is told of its frame rather than its cluster |
-| `undeclared_queries_and_intents_archive_to_frozen_bytes` (`shoal-core/src/server/tables/partitions.rs`) | Nothing, as it should: with the bounded payloads held inline, an insert intent archived to 88 bytes where it is frozen at 80, which this change's workspace run caught |
+| `undeclared_queries_and_intents_archive_to_frozen_bytes` (since item 453 `queries_and_intents_archive_to_frozen_bytes`) (`shoal-core/src/server/tables/partitions.rs`) | Nothing, as it should: with the bounded payloads held inline, an insert intent archived to 88 bytes where it is frozen at 80, which this change's workspace run caught |
 | `a_lane_whose_answers_cannot_be_written_ends` (`shoal-core/src/server/objects/lane/tests.rs`) | Nothing: its two nodes name one frame of 128 KiB since, where they named two, which every peer link now refuses |
 | `every_peer_refusal_round_trips_and_unknown_fails_closed` (`shoal-proto/src/shared/protocol/peer/tests.rs`) | `FrameMismatch` is not byte 17 |
 | `an_update_past_the_row_bound_is_refused_on_every_copy` (`shoal/tests/cluster_fixture.rs`) | A cluster of three at a frame of 9 MiB applies a second field of 6 MiB, or a copy holds a row the refusal did not leave |

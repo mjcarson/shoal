@@ -22,7 +22,7 @@
 //! apply returns, and one judged before a standalone write's log is encoded again once the write is
 //! logged, since another task may have used the buffers between.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use tracing::{event, Level};
 
@@ -47,6 +47,111 @@ struct Scratch {
 thread_local! {
     /// The buffers this thread's entries are encoded into, kept from write to write
     static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::default());
+}
+
+thread_local! {
+    /// The names one thread's judgments of an insert into a table that declares no order are written into: the
+    /// inserted key's, and the key the partition's live rows are
+    static NAMES: RefCell<(Vec<u8>, Vec<u8>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+
+    /// Writes of a table that declares no order this shard refused `KeyCollision`, which its report carries
+    /// ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
+    static KEY_COLLISIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Run a closure with the two name buffers this thread keeps, each emptied first
+///
+/// A closure that asks again from inside itself is given buffers of its own.
+///
+/// # Arguments
+///
+/// * `work` - What to do with the inserted key's buffer and the held key's
+pub(crate) fn with_names<T>(work: impl FnOnce(&mut Vec<u8>, &mut Vec<u8>) -> T) -> T {
+    NAMES.with(|names| match names.try_borrow_mut() {
+        // the kept buffers, emptied
+        Ok(mut names) => {
+            let (name, held) = &mut *names;
+            name.clear();
+            held.clear();
+            work(name, held)
+        }
+        // asked again from inside itself, so buffers of its own
+        Err(_) => work(&mut Vec::new(), &mut Vec::new()),
+    })
+}
+
+/// What a judgment of an insert into a table that declares no order found
+/// ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NamedJudged {
+    /// The partition holds no live row of another key: the insert goes on
+    Put,
+    /// The partition holds another key's live row: the insert is refused
+    Collision,
+    /// The partition may hold another key's row on disk, which only a read of it can say
+    NeedsLoad,
+}
+
+/// Judge an insert of a key into a table that declares no order against what its copy holds of the partition
+///
+/// Reads only what the copy holds, the same on every copy at the same applied index: the key the partition's
+/// resident live rows are, else the archive map's memory, else the partition is read first.
+///
+/// # Arguments
+///
+/// * `name` - The inserted row's key's name
+/// * `held` - The name of the key the partition's live rows are, where it holds one as it is held
+/// * `whole` - Whether what the copy holds of the partition is all of it: false where it is not resident, or is
+///   only new rows over an archive not yet read
+/// * `may_hold_archived` - Whether the archive map may hold the partition, from its memory alone
+/// * `skip_disk` - Whether a read of the partition was tried already and found nothing
+pub(crate) fn judge_named_insert(
+    name: &[u8],
+    held: Option<&[u8]>,
+    whole: bool,
+    may_hold_archived: bool,
+    skip_disk: bool,
+) -> NamedJudged {
+    match held {
+        // a live row of another key holds the partition
+        Some(held) if held != name => NamedJudged::Collision,
+        // a live row of this key does
+        Some(_) => NamedJudged::Put,
+        // no live row in all of the partition, none the archive map may hold, or none a read found
+        None if whole || !may_hold_archived || skip_disk => NamedJudged::Put,
+        // another key's row may be on disk
+        None => NamedJudged::NeedsLoad,
+    }
+}
+
+/// Count a write of a table that declares no order refused `KeyCollision` on this shard, and say so at every
+/// power of two, so a writer retrying it does not flood the log
+///
+/// # Arguments
+///
+/// * `table` - The table the write was to
+/// * `id` - The partition's identity
+pub(crate) fn note_key_collision(table: impl std::fmt::Display, id: u64) {
+    // one more on this shard
+    let count = KEY_COLLISIONS.with(|count| {
+        count.set(count.get() + 1);
+        count.get()
+    });
+    // the first, and every power of two after it
+    if count.is_power_of_two() {
+        event!(
+            Level::WARN,
+            table = %table,
+            partition = id,
+            refused = count,
+            "a write of a key whose identity another key's partition has was refused KeyCollision"
+        );
+    }
+}
+
+/// The writes of a table that declares no order this shard has refused `KeyCollision`
+pub(crate) fn key_collisions() -> u64 {
+    KEY_COLLISIONS.with(Cell::get)
 }
 
 /// What a judgment of an insert into a declared table found

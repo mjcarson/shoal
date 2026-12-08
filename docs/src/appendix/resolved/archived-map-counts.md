@@ -135,7 +135,7 @@ europa's tmdb node stopped). It ran 3,597 tests, of which six failed, every one 
   validators' diffs are their tests moving.
 - *No frozen byte moved.* Every test that freezes an archive's bytes passes unchanged:
   - `engine_partitions_archive_to_frozen_bytes`;
-  - `undeclared_queries_and_intents_archive_to_frozen_bytes`;
+  - `undeclared_queries_and_intents_archive_to_frozen_bytes` (since item 453 `queries_and_intents_archive_to_frozen_bytes`);
   - `a_logged_chain_is_the_bytes_it_always_was`;
   - `chunk_format_is_frozen`;
   - `generated_rows_archive_to_frozen_bytes`;

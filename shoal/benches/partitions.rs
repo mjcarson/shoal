@@ -114,6 +114,12 @@ fn filled(size: usize) -> SortedPartition<TitleByKeyword> {
     partition
 }
 
+/// What every query of the benchmarked partition names its key by: its keyword, beside the partition's fixed identity,
+/// so a get is held to it as every get is since item 453
+fn names() -> shoal::shared::key_names::KeyEncodings {
+    shoal::shared::key_names::name_key::<TitleByKeyword>(&"keyword".to_owned(), 0)
+}
+
 /// Build a get that selects rows a particular way
 ///
 /// # Arguments
@@ -126,6 +132,7 @@ fn get_for(select: SortSelect<String>) -> SortedGet<TitleByKeyword> {
         filters: None,
         limit: None,
         projection: TitleByKeywordProjection::default(),
+        names: names(),
     }
 }
 
@@ -139,6 +146,7 @@ fn exists_for(select: SortSelect<String>) -> SortedExists<TitleByKeyword> {
         partition_keys: vec![0],
         sort_select: select,
         filters: None,
+        names: names(),
     }
 }
 
@@ -428,6 +436,7 @@ fn bench_maybe_loaded(c: &mut Criterion) {
             filters: None,
             limit: None,
             projection: <WholeRow as ShoalProjection>::PROJECTION,
+            names: names(),
         };
         group.bench_with_input(BenchmarkId::new("build_all", size), &size, |b, _| {
             b.iter(|| {

@@ -656,6 +656,7 @@ async fn sorted_row_data(harness: &mut Harness, key: u64) -> Result<Option<Strin
         filters: None,
         limit: None,
         projection: <SortedRow as ShoalTableSupport>::Projection::default(),
+        names: utils::names_among::<SortedRow>(&[key], &[FIRST.to_owned(), SECOND.to_owned(), THIRD.to_owned(), NOWHERE.to_owned()]),
     });
     let answered = match harness
         .db
@@ -710,7 +711,7 @@ async fn unsorted_row_data(harness: &mut Harness, key: u64) -> Result<Option<Str
         filters: None,
         limit: None,
         projection: <UnsortedRow as ShoalTableSupport>::Projection::default(),
-        names: Default::default(),
+        names: utils::names_among::<UnsortedRow>(&[key], &[FIRST.to_owned(), SECOND.to_owned(), THIRD.to_owned(), NOWHERE.to_owned()]),
     });
     let answered = match harness
         .db
@@ -943,6 +944,7 @@ fn a_sorted_get_waits_on_an_applys_read_rather_than_asking_again() {
                 filters: None,
                 limit: None,
                 projection: <SortedRow as ShoalTableSupport>::Projection::default(),
+                names: utils::names_among::<SortedRow>(&[key], &[FIRST.to_owned(), SECOND.to_owned(), THIRD.to_owned(), NOWHERE.to_owned()]),
             };
             let answered = harness
                 .db
@@ -1003,7 +1005,7 @@ fn an_unsorted_get_waits_on_an_applys_read_rather_than_asking_again() {
                 filters: None,
                 limit: None,
                 projection: <UnsortedRow as ShoalTableSupport>::Projection::default(),
-                names: Default::default(),
+                names: utils::names_among::<UnsortedRow>(&[key], &[FIRST.to_owned(), SECOND.to_owned(), THIRD.to_owned(), NOWHERE.to_owned()]),
             };
             let answered = harness
                 .db
@@ -1204,7 +1206,7 @@ fn unsorted_gets_reusing_an_id_are_answered_apart() {
                 filters: None,
                 limit: None,
                 projection: <UnsortedRow as ShoalTableSupport>::Projection::default(),
-                names: Default::default(),
+                names: utils::names_among::<UnsortedRow>(&[harness.first.unsorted], &[FIRST.to_owned(), SECOND.to_owned(), THIRD.to_owned(), NOWHERE.to_owned()]),
             });
             let answered = harness
                 .db
@@ -1240,7 +1242,7 @@ fn unsorted_gets_reusing_an_id_are_answered_apart() {
                 filters: None,
                 limit: None,
                 projection: <UnsortedRow as ShoalTableSupport>::Projection::default(),
-                names: Default::default(),
+                names: utils::names_among::<UnsortedRow>(&[third], &[FIRST.to_owned(), SECOND.to_owned(), THIRD.to_owned(), NOWHERE.to_owned()]),
             });
             let Some(answered) = harness
                 .db
@@ -1326,6 +1328,7 @@ fn sorted_gets_reusing_an_id_are_answered_apart() {
                 filters: None,
                 limit: None,
                 projection: <SortedRow as ShoalTableSupport>::Projection::default(),
+                names: utils::names_among::<SortedRow>(&[harness.first.sorted], &[FIRST.to_owned(), SECOND.to_owned(), THIRD.to_owned(), NOWHERE.to_owned()]),
             });
             let answered = harness
                 .db
@@ -1363,6 +1366,7 @@ fn sorted_gets_reusing_an_id_are_answered_apart() {
                 filters: None,
                 limit: None,
                 projection: <SortedRow as ShoalTableSupport>::Projection::default(),
+                names: utils::names_among::<SortedRow>(&[third], &[FIRST.to_owned(), SECOND.to_owned(), THIRD.to_owned(), NOWHERE.to_owned()]),
             });
             let Some(answered) = harness
                 .db
@@ -1448,6 +1452,7 @@ fn sorted_exists_reusing_an_id_are_answered_apart() {
                 partition_keys: vec![harness.first.sorted],
                 sort_select: SortSelect::All,
                 filters: None,
+                names: utils::names_among::<SortedRow>(&[harness.first.sorted], &[FIRST.to_owned(), SECOND.to_owned(), THIRD.to_owned(), NOWHERE.to_owned()]),
             });
             let answered = harness
                 .db
@@ -1464,6 +1469,7 @@ fn sorted_exists_reusing_an_id_are_answered_apart() {
                 partition_keys: vec![nowhere],
                 sort_select: SortSelect::All,
                 filters: None,
+                names: utils::names_among::<SortedRow>(&[nowhere], &[FIRST.to_owned(), SECOND.to_owned(), THIRD.to_owned(), NOWHERE.to_owned()]),
             });
             let Some(answered) = harness
                 .db

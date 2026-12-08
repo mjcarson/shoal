@@ -289,9 +289,10 @@ where
     /// # Arguments
     ///
     /// * `query` - The query
-    /// * `bound` - The largest row an update may leave, which its intent carries to every copy, once
-    ///   the cluster has activated the wire that reads it; none below it
-    ///   ([item 378](../../../docs/src/appendix/resolved/update-row-bound.md))
+    /// * `form` - Which form of its intent the write is proposed as, by the wire its cluster has activated:
+    ///   an update's row bound past wire 25 ([item 378](../../../docs/src/appendix/resolved/update-row-bound.md)),
+    ///   and its key's name too past wire 26
+    ///   ([item 453](../../../docs/src/appendix/resolved/key-named-for-every-table.md))
     ///
     /// # Errors
     ///
@@ -300,7 +301,7 @@ where
     fn write_command(
         &self,
         query: &<Self::ClientType as QuerySupport>::QueryKinds,
-        bound: Option<u64>,
+        form: crate::server::tables::IntentForm,
     ) -> Result<Option<(Self::TableNames, u64, Vec<u8>)>, ServerError>;
 
     /// Whether a query is a write applied only if its condition holds

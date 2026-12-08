@@ -138,6 +138,14 @@ impl<'a> OrderedReader<'a> {
 
 /// A type a declared order may order partitions by: its values written as bytes that compare as
 /// they do, and read back
+///
+/// Every partition field of every table is one too: a query names its key beside its identity by its
+/// fields' encodings ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md)).
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be a partition field: a table names each key by its partition fields' `OrderedKey` encodings (item 453)",
+    label = "this partition field's type is not an `OrderedKey`",
+    note = "an integer, `bool`, `char`, `String`, `Vec<u8>`, `[u8; N]`, `Uuid`, `Option` of one, or a `shoal::time` type is"
+)]
 pub trait OrderedKey: Archive + Sized {
     /// Append this value's encoding
     ///

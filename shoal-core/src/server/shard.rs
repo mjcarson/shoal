@@ -99,7 +99,7 @@ use crate::{
             stats::query_op_index,
             stream::{self, Hold, Inbound, Step},
             trace::{TraceContext, TRACE_CONTEXT_LEN},
-            Flags, Header, MessageType, ProtocolError, CONDITIONAL_WIRE_VERSION, ROW_BOUND_WIRE_VERSION,
+            Flags, Header, MessageType, ProtocolError, CONDITIONAL_WIRE_VERSION,
         },
         queries::{ArchivedQueries, Queries},
         responses::ResponseActionNames,
@@ -520,6 +520,12 @@ enum Front {
 /// A query is answered by its deadline - refused, or failed as unknown - so this is slack for the
 /// answer's trip back, after which the task gives up on an answer that is not coming.
 const OBJECT_QUERY_SLACK: Duration = Duration::from_secs(1);
+
+/// Why a forward between this build and one before item 453 is refused: its bundles' bytes moved with the
+/// client wire, so a build on either side would misread the other's
+/// ([item 453](../../../docs/src/appendix/resolved/key-named-for-every-table.md))
+const UNNAMED_FORWARD: &str =
+    "a forward between this node and a peer of a build before item 453, which names no key beside its identity, is refused";
 
 /// What a shard's client listener gives every connection that asks for streams
 /// ([F73](../../../docs/src/features/bodies-across-frames.md))
@@ -5343,6 +5349,16 @@ where
                 }
                 continue;
             };
+            // a peer up on a build before item 453 reads none of this build's bundles, so each share is
+            // refused by name rather than sent to be misread; a link that is down queues it for its next hello,
+            // which an older build reads as its own query, its names left unread
+            if peers.lacks(node, Lane::Data, crate::shared::protocol::peer::CAP_NAMED_BUNDLES_V1) {
+                for (entry, pending) in shares {
+                    self.fail_forward(node, bundle_id, entry.index, pending, ErrorCode::InvalidRequest, UNNAMED_FORWARD)
+                        .await?;
+                }
+                continue;
+            }
             // the budget the origin will still wait, from now: the bundle's, which the
             // serving node counts down from rather than re-minting
             let now = Stamp::now();
@@ -6437,10 +6453,12 @@ where
             // ([F45](../../../docs/src/features/replica-migration.md))
             // an update carries the largest row its copies may leave once the cluster has activated the
             // wire every member reads that at, so every copy and every fold refuses one past it alike
-            // ([item 378](../../../docs/src/appendix/resolved/update-row-bound.md))
-            let bound = (self.map.get().activated_wire >= ROW_BOUND_WIRE_VERSION).then(|| self.conf.row_bound());
+            // ([item 378](../../../docs/src/appendix/resolved/update-row-bound.md)), and a write names its key
+            // beside its identity once every member reads that, so every copy refuses another key's partition
+            // alike ([item 453](../../../docs/src/appendix/resolved/key-named-for-every-table.md))
+            let form = crate::server::tables::IntentForm::at(self.map.get().activated_wire, self.conf.row_bound());
             // a write whose intent cannot be archived fails alone, as a write nothing accepted
-            let command = match self.tables.write_command(&query, bound) {
+            let command = match self.tables.write_command(&query, form) {
                 Ok(command) => command,
                 // a declared table's row past its entry's bound is the caller's to fix, by name (F164)
                 Err(ServerError::Shoal(crate::server::errors::ShoalError::OrderEntry(refusal))) => {
@@ -8216,9 +8234,16 @@ where
                     entries,
                     data,
                     base,
+                    named,
                 } => {
-                    self.handle_forward(conn, origin, preamble, entries, data, base)
-                        .await?
+                    // a bundle of a build before item 453 is refused by name, never read as this build's
+                    if named {
+                        self.handle_forward(conn, origin, preamble, entries, data, base)
+                            .await?
+                    } else {
+                        self.refuse_forward(conn, origin, &preamble, &entries, base, UNNAMED_FORWARD)
+                            .await?
+                    }
                 }
                 // something a peer link this shard owns learned
                 ServerMsg::Peer(event) => self.handle_peer_event(event).await?,

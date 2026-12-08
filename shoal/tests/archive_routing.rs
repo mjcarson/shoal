@@ -277,6 +277,8 @@ fn tiered_get(count: u64, sort_select: SortSelect<String>) -> SortedQuery<Tiered
         filters: None,
         limit: None,
         projection: TieredRowProjection::default(),
+        // routing alone reads no row, so it names no key
+        names: Default::default(),
     })
 }
 

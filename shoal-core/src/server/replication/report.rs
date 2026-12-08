@@ -345,6 +345,10 @@ pub struct ShardReplication {
     /// What the shard's order indexes hold and have done (F164)
     #[serde(default)]
     pub order: crate::shared::protocol::stats::OrderStats,
+    /// Writes of a table that declares no order the shard refused `KeyCollision`
+    /// ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
+    #[serde(default)]
+    pub key_collisions: u64,
     /// What this shard's recovery found in the records of the groups it leads, and what its
     /// drivers did, by pool ([F88](../../../../docs/src/features/recovery-and-moves.md))
     #[serde(default)]

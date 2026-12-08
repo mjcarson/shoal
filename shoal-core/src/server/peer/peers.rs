@@ -328,6 +328,24 @@ impl<D: ShoalDatabase> Peers<D> {
             .is_some_and(|negotiated| negotiated.has(capability))
     }
 
+    /// Whether the link to a peer on a lane is up with a peer that does not act on a capability
+    ///
+    /// A link that is down is not judged: what it carries waits for its next hello, the twin of
+    /// [`Peers::grants`] for a frame a peer without the bit must never be sent.
+    ///
+    /// # Arguments
+    ///
+    /// * `node` - The peer
+    /// * `lane` - The lane
+    /// * `capability` - The capability bit
+    #[must_use]
+    pub fn lacks(&self, node: NodeId, lane: Lane, capability: u64) -> bool {
+        self.links
+            .get(&(node, lane))
+            .and_then(Link::negotiated_if_up)
+            .is_some_and(|negotiated| !negotiated.has(capability))
+    }
+
     /// What every link this shard owns looks like from outside
     #[must_use]
     pub fn views(&self) -> Vec<LinkView> {

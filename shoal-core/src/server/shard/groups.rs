@@ -3883,6 +3883,7 @@ where
                 table_index_bytes: u64::try_from(self.tables.index_bytes()).unwrap_or(u64::MAX),
                 lru_bytes: u64::try_from(self.lru_bytes()).unwrap_or(u64::MAX),
                 order: self.table_map.order_stats(),
+                key_collisions: crate::server::tables::key_collisions(),
                 memory_budget: u64::try_from(self.memory_budget).unwrap_or(u64::MAX),
                 // what this shard's clients were answered, which a shard counts whatever it hosts
                 queries: self.meter.counters(),
@@ -4094,6 +4095,7 @@ where
             wal_index_bytes: u64::try_from(replication.wal.index_bytes()).unwrap_or(u64::MAX),
             lru_bytes: u64::try_from(self.lru_bytes()).unwrap_or(u64::MAX),
             order: self.table_map.order_stats(),
+                key_collisions: crate::server::tables::key_collisions(),
             driving_moves: u32::try_from(replication.driving_moves.len()).unwrap_or(u32::MAX),
             stands: replication.stands,
             memory_budget: u64::try_from(self.memory_budget).unwrap_or(u64::MAX),

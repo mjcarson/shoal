@@ -15,7 +15,7 @@ use deepsize2::{Context, DeepSizeOf};
 use rkyv::rancor::{Fallible, Source};
 use rkyv::{Archive, Deserialize, Place, Serialize};
 
-use crate::shared::traits::{RkyvSupport, SortKey};
+use crate::shared::traits::{OrderedKey, OrderedKeyError, OrderedReader, RkyvSupport, SortKey};
 
 /// Parts an archive carried that name no time chrono can hold
 ///
@@ -395,6 +395,52 @@ macro_rules! time_type {
     };
 }
 
+/// Implement [`OrderedKey`] for a time type as its parts, each in turn
+///
+/// A time's parts order as the time does, so their encodings one after another compare as the time does.
+/// What makes a time a key a declared order may order partitions by, and a key any table's partition may be
+/// named by ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md)).
+macro_rules! ordered_time {
+    ($name:ident, $parts:ident, $kind:literal, $($field:ident: $ty:ty),+) => {
+        impl OrderedKey for $name {
+            /// Append each of this time's parts' encodings
+            ///
+            /// # Arguments
+            ///
+            /// * `out` - The buffer to append to
+            fn encode_ordered(&self, out: &mut Vec<u8>) {
+                // the parts, each in turn
+                let parts = self.parts();
+                $(<$ty as OrderedKey>::encode_ordered(&parts.$field, out);)+
+            }
+
+            /// Append the same bytes from this time's parts where they lie archived
+            ///
+            /// # Arguments
+            ///
+            /// * `archived` - The archived time
+            /// * `out` - The buffer to append to
+            fn encode_archived(archived: &Self::Archived, out: &mut Vec<u8>) {
+                // the archived parts, each in turn
+                $(<$ty as OrderedKey>::encode_archived(&archived.$field, out);)+
+            }
+
+            /// Read a time back from its parts' encodings, refusing parts that name none
+            ///
+            /// # Arguments
+            ///
+            /// * `input` - The encoding, at the time's first byte
+            fn decode_ordered(input: &mut OrderedReader<'_>) -> Result<Self, OrderedKeyError> {
+                // the parts, each in turn, then the time they name
+                let parts = $parts {
+                    $($field: <$ty as OrderedKey>::decode_ordered(input)?,)+
+                };
+                $name::from_parts(parts).ok_or(OrderedKeyError(concat!("the parts name no ", $kind)))
+            }
+        }
+    };
+}
+
 time_type!(
     UtcDateTime,
     DateTime<Utc>,
@@ -423,6 +469,11 @@ time_type!(
     ArchivedNaiveTime,
     "NaiveTime"
 );
+ordered_time!(UtcDateTime, UtcDateTimeParts, "UtcDateTime", secs: i64, nanos: u32);
+ordered_time!(NaiveDateTime, NaiveDateTimeParts, "NaiveDateTime", secs: i64, nanos: u32);
+ordered_time!(NaiveDate, NaiveDateParts, "NaiveDate", days: i32);
+ordered_time!(NaiveTime, NaiveTimeParts, "NaiveTime", secs: u32, nanos: u32);
+
 
 #[cfg(test)]
 mod tests {
@@ -525,6 +576,26 @@ mod tests {
         .collect();
         times.extend(instants.iter().map(|time| NaiveTime(time.time())));
         check_sort_key_order(&times).expect("a time of day orders as it archives");
+    }
+
+    /// Every time type's `OrderedKey` encoding orders as it does, is written alike from its archive, and reads back
+    /// as the time, so a time may be a partition field, which every query names its key by
+    /// ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
+    #[test]
+    fn every_time_type_is_an_ordered_key_as_its_parts() {
+        use crate::shared::traits::check_ordered_key;
+        let mut rng = StdRng::seed_from_u64(SEED);
+        // instants at their edges and over a seeded spread, leap seconds among them
+        let mut instants = utc_edges();
+        instants.extend((0..GENERATED).map(|_| any_utc(&mut rng)));
+        check_ordered_key(&instants).expect("a UTC time is an ordered key");
+        // the same instants without their zone, their days and their times of day
+        let naive: Vec<NaiveDateTime> = instants.iter().map(|time| NaiveDateTime(time.naive_utc())).collect();
+        check_ordered_key(&naive).expect("a date and time is an ordered key");
+        let dates: Vec<NaiveDate> = instants.iter().map(|time| NaiveDate(time.date_naive())).collect();
+        check_ordered_key(&dates).expect("a date is an ordered key");
+        let times: Vec<NaiveTime> = instants.iter().map(|time| NaiveTime(time.time())).collect();
+        check_ordered_key(&times).expect("a time of day is an ordered key");
     }
 
     /// Every time type comes back from its archive, and from serde, as the value it was

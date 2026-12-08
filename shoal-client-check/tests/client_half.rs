@@ -100,7 +100,8 @@ fn the_fingerprint_is_a_constant() {
 /// moved neither value, taken again when CheckDb declared its bucket, which moved both (F79),
 /// again when a bucket's stripe row gained its placement claim, what its commit changed and the
 /// label it named before, which moved both (F88), again when it gained its owner (F92), and again
-/// when it gained `lost` and the client wire moved to 5, which boxed the query enum's payloads (F93).
+/// when it gained `lost` and the client wire moved to 5, which boxed the query enum's payloads (F93), and again when the
+/// client wire moved to 6, every query naming its key beside its identity, which moved the fingerprint alone (item 453).
 #[test]
 fn the_client_halfs_ids_are_frozen() {
     // the structural id two nodes compare
@@ -112,7 +113,7 @@ fn the_client_halfs_ids_are_frozen() {
     // and the fingerprint a client's hello carries
     assert_eq!(
         <CheckDbClient as QuerySupport>::SCHEMA_FINGERPRINT,
-        7_664_911_052_897_303_945,
+        736_783_212_071_324_584,
         "CheckDb's fingerprint moved"
     );
 }

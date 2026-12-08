@@ -732,8 +732,8 @@ term only: the engine never sees a group, only the two directories rendered into
 
 **Wire version** — The version byte every frame carries. Since
 [F48](../features/rolling-compatibility.md) three constants: `PROTOCOL_VERSION`, the newest this
-build speaks (5); `MIN_PEER_VERSION`, the oldest it reads (4), which the peer hello is written
-at; and `CLIENT_WIRE_VERSION`, what the client lane is exact at (4), which the schema
+build speaks (~~5~~ 26 since [Resolved #453](resolved/key-named-for-every-table.md)); `MIN_PEER_VERSION`, the oldest it reads (4), which the peer hello is written
+at; and `CLIENT_WIRE_VERSION`, what the client lane is exact at (~~4~~ ~~5 since F93~~ 6 since Resolved #453), which the schema
 fingerprint folds. Two peers **negotiate** the highest version both read, every frame after
 the hello names the version its body is encoded at, and a receiver decodes by the header. A
 node can be **pinned** below the build's newest by `cluster.transport.wire_version`.
@@ -967,10 +967,18 @@ placement fields' and its order fields' `OrderedKey` encodings, which compare by
 do, at most 1,024 bytes ([F163](../features/declared-order.md)). An *entry* is an encoding, the
 partition's identity and its *cover*, the bytes of the fields `#[shoal(cover)]` names.
 
-**Key names** — What a query of a declared table names each key it reads or writes by beside its identity:
-the key's order encoding, kept by identity in `KeyEncodings`, so a partition whose identity two keys share
-is answered or changed only as the key named. A table that declares no order names nothing, `()`
-([Resolved #441](resolved/key-named-beside-its-identity.md)).
+**Key names** — What a query ~~of a declared table~~ of every table names each key it reads or writes by beside its
+identity: a declared table's key's order encoding, and every other table's partition fields' `OrderedKey` encodings,
+kept by identity in `KeyEncodings` and written by `KeyNaming`, so a partition whose identity two keys share is
+answered or changed only as the key named, and a sorted partition is its first key's. ~~A table that declares no
+order names nothing, `()`~~ A table that declares no order logs no names in its plain intents, whose bytes are what
+they were, and a cluster logs them in its *named intents* past wire 26
+([Resolved #441](resolved/key-named-beside-its-identity.md), [Resolved #453](resolved/key-named-for-every-table.md)).
+
+**Named intent** — The appended intent a cluster that has activated wire 26 proposes a write of a table that
+declares no order as: the write with its key's name and its update's row bound, which every copy judges at apply,
+refusing alike a write of another key's partition. A standalone node judges before it logs and logs the plain
+intent ([Resolved #453](resolved/key-named-for-every-table.md)).
 
 **Spread** — The tablets a declared order scatters one placement value's partitions over,
 `#[shoal_table(.., spread = N)]`, a power of two a declaration must name; each partition's *bucket* is its

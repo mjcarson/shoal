@@ -41,7 +41,8 @@ approved on 2026-11-22, fixed what W8 left in outline ([as planned](../future-wo
   key's hash (`shoal::shared::order::ordered_identity`). Every partition of one placement value is in one tablet, or
   in the spread's few, and a get, an insert or a delete still routes by one key. Two keys of a tablet may share it, so
   since [Resolved #441](../appendix/resolved/key-named-beside-its-identity.md) every query names its key's order encoding beside it
-  (`ShoalUnsortedTable::KeyNames`), and a node holds the partition's row to that name. The same derived code computes it on
+  (~~`ShoalUnsortedTable::KeyNames`~~ `KeyEncodings`, written by `KeyNaming`, which every table implements since
+  [Resolved #453](../appendix/resolved/key-named-for-every-table.md)), and a node holds the partition's row to that name. The same derived code computes it on
   a client and a node, from a row and from its key's values.
 - **An entry.** `ShoalUnsortedTable::order_entry` writes a row's encoding, its tablet's two bytes then its placement
   fields' and its order fields' `OrderedKey` encodings, and its cover, its covered fields' `CoverValue` bytes;

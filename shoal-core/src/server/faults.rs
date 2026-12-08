@@ -219,6 +219,63 @@ pub fn clear(dir: &Path) {
     ARMED.store(!table.is_empty(), Ordering::Relaxed);
 }
 
+/// Whether any table's sorted inserts are let into a partition not resident without its read: one load while none is
+static BLIND_INSERTS_ANY: AtomicBool = AtomicBool::new(false);
+
+/// The tables whose sorted inserts are let into a partition not resident without its read, by table identity
+static BLIND_INSERTS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Let a table's sorted inserts into a partition not resident go in without its read, as new rows over an archive
+/// not yet read, the layout a build before item 453 made of every such insert and a cluster below wire 26 still
+/// makes, or judge them again ([item 453](../../../docs/src/appendix/resolved/key-named-for-every-table.md))
+///
+/// A test that holds partitions so (`check_disk` over an archive, item 241's layout) arms it for its own table; an
+/// insert of another key's row into such a partition joins it unjudged, as it did before item 453.
+///
+/// # Arguments
+///
+/// * `table` - The table's identity
+/// * `blind` - Whether its inserts go in without the read
+pub fn blind_sorted_inserts(table: u64, blind: bool) {
+    let mut tables = BLIND_INSERTS.lock().unwrap_or_else(PoisonError::into_inner);
+    tables.retain(|held| *held != table);
+    if blind {
+        tables.push(table);
+    }
+    BLIND_INSERTS_ANY.store(!tables.is_empty(), Ordering::Relaxed);
+}
+
+/// Whether a table's sorted inserts go into a partition not resident without its read: one load while none does
+///
+/// # Arguments
+///
+/// * `table` - The table's identity
+#[must_use]
+pub fn sorted_inserts_blind(table: u64) -> bool {
+    BLIND_INSERTS_ANY.load(Ordering::Relaxed)
+        && BLIND_INSERTS.lock().unwrap_or_else(PoisonError::into_inner).contains(&table)
+}
+
+/// Whether this process's peer hellos withhold `CAP_NAMED_BUNDLES_V1`, as a build before item 453 never offers it
+static NAMED_BUNDLES_WITHHELD: AtomicBool = AtomicBool::new(false);
+
+/// Withhold `CAP_NAMED_BUNDLES_V1` from every peer hello this process writes, or offer it again, so a test's node
+/// stands in for a build before item 453 at every link it negotiates after
+/// ([item 453](../../../docs/src/appendix/resolved/key-named-for-every-table.md))
+///
+/// # Arguments
+///
+/// * `withheld` - Whether the capability is withheld
+pub fn withhold_named_bundles(withheld: bool) {
+    NAMED_BUNDLES_WITHHELD.store(withheld, Ordering::Relaxed);
+}
+
+/// Whether this process's peer hellos withhold `CAP_NAMED_BUNDLES_V1`: one load while nothing is armed
+#[must_use]
+pub fn named_bundles_withheld() -> bool {
+    NAMED_BUNDLES_WITHHELD.load(Ordering::Relaxed)
+}
+
 /// Read a fault as a test spells it: `torn <bytes>`, `full <bytes>` or `lost`
 ///
 /// # Arguments

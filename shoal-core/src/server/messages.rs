@@ -514,6 +514,9 @@ where
         data: RequestBody,
         /// When the last byte of it came off the socket
         base: Stamp,
+        /// Whether its lane's hello granted [`CAP_NAMED_BUNDLES_V1`](crate::shared::protocol::peer::CAP_NAMED_BUNDLES_V1):
+        /// a bundle of a build before item 453 is refused, never read as this build's
+        named: bool,
     },
     /// Something a peer link owned by this shard learned
     Peer(PeerEvent),

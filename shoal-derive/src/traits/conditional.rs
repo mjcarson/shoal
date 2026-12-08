@@ -106,12 +106,13 @@ pub fn add_sorted(stream: &mut proc_macro2::TokenStream, name: &Ident) {
 
             /// Turn this update into the table's own update, hashing its partition key
             fn into_write(self) -> Self::Write {
-                // hash the partition key to get the u64 key
+                // hash the partition key to get the u64 key, and name the key beside it (item 453)
                 let partition_key = <#name as ::shoal::shared::traits::PartitionKeySupport>::get_partition_key_from_values(&self.partition_key);
+                let names = ::shoal::shared::key_names::name_key::<#name>(&self.partition_key, partition_key);
                 // split the row's sort key from the values this update sets
                 let (sort_key, update) = self.into_update_parts();
                 ::shoal::shared::queries::SortedWrite::Update(
-                    ::shoal::shared::queries::SortedUpdate { partition_key, sort_key, update },
+                    ::shoal::shared::queries::SortedUpdate { partition_key, sort_key, update, names },
                 )
             }
         }
@@ -123,11 +124,13 @@ pub fn add_sorted(stream: &mut proc_macro2::TokenStream, name: &Ident) {
 
             /// Turn this delete into the table's own delete, hashing its partition key
             fn into_write(self) -> Self::Write {
-                // hash the partition key to get the u64 key
+                // hash the partition key to get the u64 key, and name the key beside it (item 453)
                 let partition_key = <#name as ::shoal::shared::traits::PartitionKeySupport>::get_partition_key_from_values(&self.partition_key);
+                let names = ::shoal::shared::key_names::name_key::<#name>(&self.partition_key, partition_key);
                 ::shoal::shared::queries::SortedWrite::Delete {
                     partition_key,
                     sort_key: self.sort_key,
+                    names,
                 }
             }
         }

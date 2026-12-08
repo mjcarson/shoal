@@ -511,7 +511,8 @@ is an error**, and so is an update that matched no row. A conditional write that
 `Errors::Refused { reason, .. }`, with `reason` one of `RowExists`, `RowMissing` and
 `RowMismatch`. An update, conditional or not, that would grow its row past its node's row bound is refused the same way
 with `RowTooLarge` ([Resolved #378](../appendix/resolved/update-row-bound.md)), as a declared table's write is with
-`KeyCollision` or `OrderEntry`. A caller reading a bundle gets the same reason from `ShoalResponse::refusal()`. `send_one` and `exec` apply the
+`KeyCollision` or `OrderEntry`, and every table's write of a key whose identity another key's live partition has
+with `KeyCollision` ([Resolved #453](../appendix/resolved/key-named-for-every-table.md)). A caller reading a bundle gets the same reason from `ShoalResponse::refusal()`. `send_one` and `exec` apply the
 default, which is why the tests treat a missing row as a failure. To treat absence as normal,
 pass an opts value with `get: false`, or use `exists`.
 
@@ -633,7 +634,9 @@ while let Some(found) = steps.next().await {
 }
 ```
 
-A key named twice comes back twice, and a key that found nothing comes back with no rows. The closure's
+A key named twice comes back twice, and a key that found nothing comes back with no rows. A key whose partition's
+identity another key of its step shares is asked in a step of its own, so it comes back with its own rows alone
+([Resolved #453](../appendix/resolved/key-named-for-every-table.md)). The closure's
 get keeps its filter, projection and limit, a limit holding each step; a projection's rows are read with
 `step_keys_as::<Movie, MovieTitle>`. `.chunk(n)`, `.window(n)` and `.options(SendOptions)` set the
 step, the window and how each step is served and retried. A step the node refuses ends the helper by

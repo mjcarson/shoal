@@ -278,5 +278,8 @@ implementations agree.
 - An ephemeral table still needs a storage directory. `ShoalPool::start` claims one before any
   shard is spawned (`shoal-core/src/server.rs:87`), whatever its tables are made of
   ([F9](../features/ephemeral-tables.md#limitations)).
-- Partition keys are hashes; for unsorted tables a hash collision silently overwrites a row
-  ([Partitioning](../architecture/partitioning.md#from-field-values-to-a-partition-key)).
+- Partition keys are hashes; ~~for unsorted tables a hash collision silently overwrites a row~~ a key whose
+  hash another key's live partition has is refused `KeyCollision` on insert, and every other query of it reaches
+  none of that partition's rows: every query names its key beside its hash, and a sorted partition is its first
+  key's ([Resolved #453](../appendix/resolved/key-named-for-every-table.md);
+  [Partitioning](../architecture/partitioning.md#from-field-values-to-a-partition-key)).

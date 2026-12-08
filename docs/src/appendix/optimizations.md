@@ -7101,3 +7101,15 @@ reads its step's small records in a few runs, short of the mebibyte a cost is le
 | **Blocks** | Nothing. It is most of what keeps [O192](#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll)'s longest poll past 1 ms, criteria 2 and 3 of its node |
 | **Tradeoff** | None measured. A step that reads a clock as well as the ring would bound a poll by the clock alone, for a clock read a step |
 | **Benchmark** | `shoal/tests/merge_holds.rs` (`what_a_merge_holds`): a merge's polls past 1 ms and their user and system time (`long_polls`), before and after |
+
+### O216. An insert into an evicted partition reads it back whole to judge one key
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, unsettled. Found by [Resolved #453](resolved/key-named-for-every-table.md) (2026-12-08), which took it on deliberately: nothing is built for it, and nothing waits on it |
+| **Impact** | Unmeasured until #453's before and after on the lab. An insert of a table that declares no order is judged against the key its partition's live row is, so where nothing of the partition is resident and the archive map may hold it, the insert is parked for a read of the whole partition first. An unsorted overwrite of an evicted row reads its record, and a sorted insert into an evicted partition reads every piece of it, once a cycle of eviction, where it used to overlay it blind; a filter's false positive reads nothing and costs its probe |
+| **Difficulty** | Moderate. Read only what names the key: a sorted partition's first record's first live row, or keep a key's name beside its entry in the archive map, which moves the map's format |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | A first-row read is a second read path beside the whole partition's, and a name in the map is bytes a partition in every map and a format moved |
+| **Benchmark** | The lab's before and after of #453: an unsorted overwrite and a sorted insert into partitions evicted under a tight budget, before and after |

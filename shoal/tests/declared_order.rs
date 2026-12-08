@@ -311,7 +311,8 @@ fn a_key_is_named_as_its_row_encodes_it() {
             other => panic!("not a query built here: {other:?}"),
         }
     }
-    // an undeclared table's queries name nothing, in a type of no size
+    // an undeclared table's plain intents name nothing, in a type of no size, so they archive as they did; its
+    // queries name their keys as every table's do since item 453
     assert_eq!(std::mem::size_of::<<Placed as ShoalUnsortedTable>::KeyNames>(), 0);
 }
 

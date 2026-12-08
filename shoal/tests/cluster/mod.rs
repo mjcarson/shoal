@@ -2735,6 +2735,7 @@ fn build_membership_cluster(
                     .into_owned()
             }),
             failover_ms: Some(builder.failover_ms),
+            withhold_named_bundles: false,
             write_timeout_ms: builder.write_timeout_ms,
             pending_bytes: builder.pending_bytes,
             max_frame_bytes: builder.max_frame_bytes,

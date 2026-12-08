@@ -499,10 +499,12 @@ fn a_declared_tables_fingerprint_is_frozen_at_its_layout_version() {
             declared::TelemetryClient::SCHEMA_ID,
             8_034_733_618_257_301_891,
         ),
+        // which folds the client lane's version too: moved by item 453, which took the client lane to 6 when every
+        // table's query came to name its key, the row's fingerprint and the schema's id unmoved
         (
             "declared schema fingerprint",
             declared::TelemetryClient::SCHEMA_FINGERPRINT,
-            3_909_884_199_710_360_139,
+            16_495_333_459_922_919_382,
         ),
     ];
     // every constant that moved, so one run names all of them
@@ -543,11 +545,12 @@ fn schema_ids_are_frozen() {
             6_197_521_166_136_834_119,
         ),
         // and its fingerprint, which also folds the client lane's version: moved by F93, which
-        // took the client lane to 5 when every query was archived behind a box
+        // took the client lane to 5 when every query was archived behind a box, and by item 453,
+        // which took it to 6 when every query came to name its key, every id above unmoved
         (
             "persistent fingerprint",
             persistent::MediaClient::SCHEMA_FINGERPRINT,
-            1_272_263_590_302_772_737,
+            17_611_969_597_580_890_430,
         ),
     ];
     // every constant that moved, so one run names all of them

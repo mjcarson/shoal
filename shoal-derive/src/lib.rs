@@ -173,6 +173,8 @@ pub fn derive_shoal_sorted_table(stream: TokenStream) -> TokenStream {
     traits::from_shoal::add(&mut output, name, &client_name, &response_name);
     traits::rkyv::add(&mut output, name);
     traits::partition_key::add(&mut output, name, &partition_fields, None);
+    // a sorted table declares no order, so it names its keys by its partition fields' encodings (item 453)
+    traits::key_naming::add(&mut output, name, &partition_fields);
     traits::table_schema::add(
         &mut output,
         name,
@@ -312,6 +314,11 @@ pub fn derive_shoal_unsorted_table(stream: TokenStream) -> TokenStream {
     traits::from_shoal::add(&mut output, name, &client_name, &response_name);
     traits::rkyv::add(&mut output, name);
     traits::partition_key::add(&mut output, name, &partition_fields, declared.as_ref());
+    // a table that declares no order names its keys by its partition fields' encodings, and a declared one by
+    // its order encoding, emitted with its declaration (items 441 and 453)
+    if declared.is_none() {
+        traits::key_naming::add(&mut output, name, &partition_fields);
+    }
     traits::table_schema::add(
         &mut output,
         name,
@@ -343,7 +350,7 @@ pub fn derive_shoal_unsorted_table(stream: TokenStream) -> TokenStream {
     // generate the ShoalTableSupport implementation
     tables::add(&mut output, name, &filter_fields, &update_fields, &aggregate_fields);
     // a declared order's placement, order and entry types, and the items its table impl gains; a table
-    // that declares none names its keys by nothing (item 441)
+    // that declares none logs no names in its plain intents (items 441 and 453)
     let order_items = declared
         .as_ref()
         .map(|declared| order::add(&mut output, name, declared, &partition_fields, &update_fields))

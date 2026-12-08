@@ -238,6 +238,10 @@ pub struct StagedCluster {
     /// failover inside its deadline ([F40](../../../docs/src/features/replication.md)).
     #[serde(default)]
     pub failover_ms: Option<u64>,
+    /// Whether the node's peer hellos withhold `CAP_NAMED_BUNDLES_V1`, standing in for a build before item 453 at
+    /// every link it negotiates ([item 453](../../../docs/src/appendix/resolved/key-named-for-every-table.md))
+    #[serde(default)]
+    pub withhold_named_bundles: bool,
     /// The tablet groups' proposal deadline in milliseconds, if the test shortened it
     #[serde(default)]
     pub write_timeout_ms: Option<u64>,

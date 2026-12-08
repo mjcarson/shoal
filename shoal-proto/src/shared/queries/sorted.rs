@@ -5,6 +5,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 use std::ops::Bound;
 use uuid::Uuid;
 
+use crate::shared::key_names::KeyEncodings;
 use crate::shared::queries::{normalize_sort_keys, WriteCondition};
 use crate::shared::traits::{RkyvSupport, ShoalSortedTable};
 
@@ -276,7 +277,15 @@ pub enum SortedQuery<T: ShoalSortedTable + std::fmt::Debug + RkyvSupport> {
     /// Get some data from shoal
     Get(SortedGet<T>),
     /// Delete a row from shoal
-    Delete { key: u64, sort_key: T::Sort },
+    Delete {
+        /// The key of the partition to delete from
+        key: u64,
+        /// The sort key of the row to delete
+        sort_key: T::Sort,
+        /// What its key is named by beside its identity
+        /// ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
+        names: KeyEncodings,
+    },
     /// Update a row in a shoal
     Update(SortedUpdate<T>),
     /// Check if data exists in shoal
@@ -365,6 +374,29 @@ impl<T: ShoalSortedTable + std::fmt::Debug> SortedQuery<T> {
                 | SortedQuery::Conditional(_)
         )
     }
+
+    /// Why this query's names of its keys cannot be judged, if they cannot
+    ///
+    /// Every query but an insert names every key it reads or writes beside its identity, in buffers that
+    /// hold together; a sorted table declares no order, so its names are held to no bound
+    /// ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md)).
+    pub fn names_error(&self) -> Option<crate::shared::order::OrderEntryError> {
+        // the names a query carries and the keys they must cover, an insert naming its key by its row
+        let (names, keys) = match self {
+            SortedQuery::Insert { .. } => return None,
+            SortedQuery::Get(get) => (&get.names, get.partition_keys.as_slice()),
+            SortedQuery::Exists(exists) => (&exists.names, exists.partition_keys.as_slice()),
+            SortedQuery::Delete { key, names, .. } => (names, std::slice::from_ref(key)),
+            SortedQuery::Update(update) => (&update.names, std::slice::from_ref(&update.partition_key)),
+            SortedQuery::Conditional(conditional) => match &conditional.write {
+                SortedWrite::Insert { .. } => return None,
+                SortedWrite::Delete { partition_key, names, .. } => (names, std::slice::from_ref(partition_key)),
+                SortedWrite::Update(update) => (&update.names, std::slice::from_ref(&update.partition_key)),
+            },
+        };
+        // every key named
+        (!names.covers(keys)).then_some(crate::shared::order::OrderEntryError::KeyUnnamed)
+    }
 }
 
 /// A single query tagged with client info
@@ -406,6 +438,11 @@ pub struct SortedGet<R: ShoalSortedTable> {
     pub limit: Option<usize>,
     /// The subset of each rows fields this get is asking to be answered with
     pub projection: R::Projection,
+    /// What each key is named by beside its identity
+    ///
+    /// Kept by identity rather than beside each key, since a get's keys are deduplicated by identity
+    /// before a table reads them ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md)).
+    pub names: KeyEncodings,
 }
 
 impl<R: ShoalSortedTable> SortedGet<R> {
@@ -432,6 +469,8 @@ impl<R: ShoalSortedTable> SortedGet<R> {
         partition_keys: Vec<u64>,
         sort_select: SortSelect<R::Sort>,
     ) -> Self {
+        // the names of the partitions kept, before the keys move into the narrowed get
+        let names = self.names.narrowed(&partition_keys);
         SortedGet {
             partition_keys,
             sort_select,
@@ -439,6 +478,7 @@ impl<R: ShoalSortedTable> SortedGet<R> {
             limit: self.limit,
             // a narrowed get answers with the same rows the get it came from asked for
             projection: self.projection,
+            names,
         }
     }
 
@@ -493,6 +533,8 @@ pub struct SortedExists<R: ShoalSortedTable> {
     pub sort_select: SortSelect<R::Sort>,
     /// Any filters to apply to rows
     pub filters: Option<R::Filters>,
+    /// What each key is named by beside its identity, kept by identity (item 453)
+    pub names: KeyEncodings,
 }
 
 impl<R: ShoalSortedTable> SortedExists<R> {
@@ -507,10 +549,13 @@ impl<R: ShoalSortedTable> SortedExists<R> {
         partition_keys: Vec<u64>,
         sort_select: SortSelect<R::Sort>,
     ) -> Self {
+        // the names of the partitions kept, before the keys move into the narrowed exists
+        let names = self.names.narrowed(&partition_keys);
         SortedExists {
             partition_keys,
             sort_select,
             filters: self.filters.clone(),
+            names,
         }
     }
 
@@ -536,6 +581,9 @@ pub struct SortedUpdate<T: ShoalSortedTable> {
     pub sort_key: T::Sort,
     /// The updates to apply
     pub update: T::UpdateData,
+    /// What its key is named by beside its identity, which every copy holds the row it updates to at
+    /// apply (item 453)
+    pub names: KeyEncodings,
 }
 
 /// The write a condition guards on a sorted table
@@ -554,6 +602,8 @@ pub enum SortedWrite<T: ShoalSortedTable + RkyvSupport> {
         partition_key: u64,
         /// The sort key of the row to delete
         sort_key: T::Sort,
+        /// What its key is named by beside its identity (item 453)
+        names: KeyEncodings,
     },
     /// Update the row stored under a partition key and a sort key
     Update(SortedUpdate<T>),

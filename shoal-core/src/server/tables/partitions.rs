@@ -19,7 +19,7 @@ use std::marker::PhantomData;
 use std::ops::{Bound, Deref};
 use std::time::Instant;
 
-use crate::shared::key_names::KeyNamesSupport;
+use crate::shared::key_names::KeyEncodings;
 use crate::shared::partitions::{ArchivedSortedPartitionLayout, ArchivedUnsortedPartitionLayout};
 use crate::shared::queries::{
     ConditionRefusal, SortRange, SortSelect, SortedExists, SortedGet, SortedUpdate, UnsortedGet,
@@ -1401,40 +1401,53 @@ where
 
     /// Whether this partition's live row is a key a query names beside its identity
     ///
-    /// Always for a table that declares no order, whose identity is its key's, and for a tombstone,
-    /// which no query reads or writes as a row. Two keys of a declared table's tablet may share an
-    /// identity, so its live row is held to the names by its key's encoding, written where it lies into
-    /// a buffer the thread keeps ([item 441](../../../../docs/src/appendix/resolved/key-named-beside-its-identity.md)).
+    /// Always for a tombstone, which no query reads or writes as a row. Two keys may share an identity, a
+    /// declared table's in a tablet and every other table's by its whole 64-bit hash, so a live row is held to
+    /// the names by its key's name, written where it lies into a buffer the thread keeps
+    /// ([item 441](../../../../docs/src/appendix/resolved/key-named-beside-its-identity.md),
+    /// [item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md)).
     ///
     /// # Arguments
     ///
     /// * `names` - What the query names its keys by
-    pub fn is_named(&self, names: &R::KeyNames) -> bool {
-        // a table that declares no order names nothing and holds every row to it, decided at compile time
-        if !R::DECLARED_ORDER {
-            return true;
-        }
-        crate::shared::order::with_scratch(|key| match self {
-            // a live row's key encoded where it lies, a tombstone named by every query of its identity
+    pub fn is_named(&self, names: &KeyEncodings) -> bool {
+        crate::shared::order::with_scratch(|key| match self.live_key_name(key) {
+            // a live row's key, named or not
+            Some(id) => names.names(id, key),
+            // a tombstone is named by every query of its identity
+            None => true,
+        })
+    }
+
+    /// Write the name of this partition's live row's key, read where it lies, and return its identity; none for
+    /// a tombstone ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `out` - Where its key's name is written
+    pub fn live_key_name(&self, out: &mut Vec<u8>) -> Option<u64> {
+        match self {
+            // a resident row's key
             MaybeLoaded::Loaded { partition, .. } => match &partition.row {
                 MaybeRow::Row(row) => {
-                    row.order_key(partition.key, key);
-                    names.names(partition.key, key)
+                    row.key_name(partition.key, out);
+                    Some(partition.key)
                 }
-                MaybeRow::Tombstone => true,
+                MaybeRow::Tombstone => None,
             },
+            // an archived row's, where it lies
             MaybeLoaded::Accessible(read) => {
                 let access = read.archived();
                 match &access.row {
                     ArchivedMaybeRow::Row(row) => {
                         let id = access.key.to_native();
-                        R::order_key_archived(row, id, key);
-                        names.names(id, key)
+                        R::key_name_archived(row, id, out);
+                        Some(id)
                     }
-                    ArchivedMaybeRow::Tombstone => true,
+                    ArchivedMaybeRow::Tombstone => None,
                 }
             }
-        })
+        }
     }
 
     /// Get some rows from this partition
@@ -1454,7 +1467,7 @@ where
         if params.limit_reached(found.len()) {
             return false;
         }
-        // another key's row of a declared table's identity is not a row this get named (item 441)
+        // another key's row of this identity is not a row this get named (items 441 and 453)
         if !self.is_named(&params.names) {
             return false;
         }
@@ -3171,11 +3184,61 @@ where
         false
     }
 
+    /// Write the name of the key this partition's live rows are, read where its first live row lies, and
+    /// return its identity; none where it holds no live row as it is held
+    ///
+    /// A sorted partition is its first key's: an insert of another key's row into one holding a live row is
+    /// refused, so every live row of it names one key and its first speaks for all of them
+    /// ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md)). An overlay of new rows
+    /// whose archive was not read says only what it holds; nothing here reads a record's `check_disk`.
+    ///
+    /// # Arguments
+    ///
+    /// * `out` - Where its key's name is written
+    pub fn live_key_name(&self, out: &mut Vec<u8>) -> Option<u64> {
+        match self {
+            // a resident partition's first live row
+            MaybeLoaded::Loaded { partition, .. } => {
+                let row = partition.live_row_values().next()?;
+                row.key_name(partition.key, out);
+                Some(partition.key)
+            }
+            // an archived one's, record after record until one holds a live row
+            MaybeLoaded::Accessible(read) => read.pieces().iter().find_map(|piece| {
+                let access = piece.archived();
+                let row = access.live_row_values().next()?;
+                let id = access.key.to_native();
+                R::key_name_archived(row, id, out);
+                Some(id)
+            }),
+        }
+    }
+
+    /// Whether this partition's live rows are a key a query names beside its identity
+    ///
+    /// Always for a partition holding no live row as it is held, which no query reads a row of and any key
+    /// may write. Two keys may share an identity by their whole 64-bit hash, so its live rows are held to the
+    /// names by their key's name, written where the first lies into a buffer the thread keeps
+    /// ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `names` - What the query names its keys by
+    pub fn is_named(&self, names: &KeyEncodings) -> bool {
+        crate::shared::order::with_scratch(|key| match self.live_key_name(key) {
+            // the key its live rows are, named or not
+            Some(id) => names.names(id, key),
+            // no live row to hold to a name
+            None => true,
+        })
+    }
+
     /// Get some rows from this partition whether it is loaded or still an archive
     ///
     /// Rows are appended to `found`, which already holds everything the earlier
     /// partitions of this get contributed, so a limit spans the whole get instead of
-    /// resetting at each partition.
+    /// resetting at each partition. Another key's partition of a named identity answers nothing
+    /// (item 453).
     ///
     /// # Arguments
     ///
@@ -3188,6 +3251,10 @@ where
         seek: &mut Option<SeekBytes<R::Sort>>,
         found: &mut RowSink<'a, P>,
     ) {
+        // another key's rows of this identity are no rows this get named (item 453)
+        if !self.is_named(&params.names) {
+            return;
+        }
         // scan our rows however this partition happens to be held
         match self {
             // this partition is already in memory so scan it directly
@@ -3253,6 +3320,10 @@ where
     /// * `params` - The parameters to use to check for rows
     /// * `seek` - The archived keys of this exists, built the first time one is needed
     pub fn exists(&self, params: &SortedExists<R>, seek: &mut Option<SeekBytes<R::Sort>>) -> bool {
+        // another key's rows of this identity are no rows this exists named (item 453)
+        if !self.is_named(&params.names) {
+            return false;
+        }
         // check our rows however this partition happens to be held
         match self {
             // this partition is already in memory so check it directly
@@ -3355,8 +3426,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::{CheckedRecord, MaybeLoaded, MaybeRow, SortedPartition, UnsortedPartition, ValidatedArchive, ValidatedPieces};
-    use crate::server::tables::persistent::sorted::{replay_update, SortedIntents};
-    use crate::server::tables::persistent::unsorted::UnsortedIntents;
+    use crate::server::tables::persistent::sorted::{replay_update, SortedConditionalIntent, SortedIntents};
+    use crate::server::tables::persistent::unsorted::{UnsortedConditionalIntent, UnsortedIntents};
     use crate::server::tables::persistent::RowSink;
     use crate::shared::queries::parser::{FieldRole, TypeValidator};
     use crate::shared::queries::{
@@ -3463,6 +3534,38 @@ mod tests {
     }
 
     impl RkyvSupport for TestRow {}
+
+    /// The fixture names its key by its partition key's encoding, as the derive names a table's of one `String`
+    /// field (item 453)
+    impl crate::shared::key_names::KeyNaming for TestRow {
+        fn encode_key(values: &String, id: u64, out: &mut Vec<u8>) {
+            let _ = id;
+            out.clear();
+            crate::shared::traits::OrderedKey::encode_ordered(values, out);
+        }
+
+        fn key_name(&self, id: u64, out: &mut Vec<u8>) {
+            let _ = id;
+            out.clear();
+            crate::shared::traits::OrderedKey::encode_ordered(&self.partition_key, out);
+        }
+
+        fn key_name_archived(row: &ArchivedTestRow, id: u64, out: &mut Vec<u8>) {
+            let _ = id;
+            out.clear();
+            <String as crate::shared::traits::OrderedKey>::encode_archived(&row.partition_key, out);
+        }
+    }
+
+    /// The names a fixture's query carries of its keys: the fixture's one key, "partition", beside each identity
+    ///
+    /// # Arguments
+    ///
+    /// * `ids` - The identities the query names
+    fn fixture_names(ids: &[u64]) -> crate::shared::key_names::KeyEncodings {
+        let key = "partition".to_owned();
+        crate::shared::key_names::name_keys::<TestRow>(ids.iter().map(|id| (&key, *id)))
+    }
 
     impl PartitionKeySupport for TestRow {
         type PartitionKey = String;
@@ -3876,7 +3979,7 @@ mod tests {
         let mut loaded = HashMap::new();
         // build a conditional write of partition zero
         let conditional = |condition, write| {
-            UnsortedIntents::Conditional(UnsortedConditional { condition, write })
+            UnsortedIntents::Conditional(UnsortedConditionalIntent::of(UnsortedConditional { condition, write }))
         };
         let insert = |data: &str| UnsortedWrite::Insert {
             key: 0,
@@ -3922,7 +4025,7 @@ mod tests {
         let mut loaded = HashMap::new();
         let (prune, stats) = apply_unsorted(
             &mut loaded,
-            vec![UnsortedIntents::Update(UnsortedUpdate {
+            vec![UnsortedIntents::update(UnsortedUpdate {
                 partition_key: 0,
                 update: "updated".to_owned(),
                 names: Default::default(),
@@ -3948,7 +4051,7 @@ mod tests {
             vec![
                 UnsortedIntents::Insert(TestRow::new("a")),
                 UnsortedIntents::Delete { partition_key: 0, names: Default::default() },
-                UnsortedIntents::Update(UnsortedUpdate {
+                UnsortedIntents::update(UnsortedUpdate {
                     partition_key: 0,
                     update: "updated".to_owned(),
                     names: Default::default(),
@@ -3971,7 +4074,7 @@ mod tests {
         loaded.insert(0, UnsortedPartition::new(0, TestRow::new("a")));
         let (prune, stats) = apply_unsorted(
             &mut loaded,
-            vec![UnsortedIntents::Update(UnsortedUpdate {
+            vec![UnsortedIntents::update(UnsortedUpdate {
                 partition_key: 0,
                 update: "updated".to_owned(),
                 names: Default::default(),
@@ -4005,7 +4108,7 @@ mod tests {
         // "new", 6 a conditional delete if it holds "new", 7 a conditional delete if absent
         let intent = |code: u8| -> UnsortedIntents<TestRow> {
             let conditional = |condition, write| {
-                UnsortedIntents::Conditional(UnsortedConditional { condition, write })
+                UnsortedIntents::Conditional(UnsortedConditionalIntent::of(UnsortedConditional { condition, write }))
             };
             let update = |data: &str| {
                 UnsortedWrite::Update(UnsortedUpdate {
@@ -4017,7 +4120,7 @@ mod tests {
             match code {
                 0 => UnsortedIntents::Insert(written("a", "new")),
                 1 => UnsortedIntents::Delete { partition_key: 0, names: Default::default() },
-                2 => UnsortedIntents::Update(UnsortedUpdate {
+                2 => UnsortedIntents::update(UnsortedUpdate {
                     partition_key: 0,
                     update: "updated".to_owned(),
                     names: Default::default(),
@@ -4248,10 +4351,11 @@ mod tests {
                 SortedIntents::Delete { sort_key, .. } => {
                     SortedIntents::delete(0, sort_key.clone())
                 }
-                SortedIntents::Update(update) => SortedIntents::update(update.clone()),
+                SortedIntents::Update(update) => SortedIntents::Update(update.clone()),
                 SortedIntents::Conditional(conditional) => {
                     SortedIntents::Conditional(conditional.clone())
                 }
+                SortedIntents::Named { named } => SortedIntents::Named { named: named.clone() },
                 SortedIntents::Bounded { bounded } => SortedIntents::Bounded {
                     bounded: crate::server::tables::persistent::sorted::BoundedSortedUpdate {
                         update: bounded.update.clone(),
@@ -4274,13 +4378,13 @@ mod tests {
     fn a_batch_with_a_condition_is_not_a_fragment() {
         let batch = vec![
             SortedIntents::insert(written("a", "one")),
-            SortedIntents::Conditional(SortedConditional {
+            SortedIntents::Conditional(SortedConditionalIntent::of(SortedConditional {
                 condition: WriteCondition::Absent,
                 write: SortedWrite::Insert {
                     key: 0,
                     row: written("b", "two"),
                 },
-            }),
+            })),
         ];
         let Err(back) = SortedPartition::<TestRow>::fragment(0, batch, usize::MAX) else {
             panic!("a batch with a conditional write became a fragment");
@@ -4300,7 +4404,7 @@ mod tests {
         let mut loaded = HashMap::from([(0, round_trip(&base))]);
         // build a conditional write of the row at sort key a
         let conditional =
-            |condition, write| SortedIntents::Conditional(SortedConditional { condition, write });
+            |condition, write| SortedIntents::Conditional(SortedConditionalIntent::of(SortedConditional { condition, write }));
         let insert = |data: &str| SortedWrite::Insert {
             key: 0,
             row: written("a", data),
@@ -4320,6 +4424,7 @@ mod tests {
                 SortedWrite::Delete {
                     partition_key: 0,
                     sort_key: "a".to_owned(),
+                    names: fixture_names(&[0]),
                 },
             ),
             conditional(WriteCondition::Absent, insert("five")),
@@ -4367,6 +4472,7 @@ mod tests {
                 partition_key: 0,
                 sort_key: "b".to_owned(),
                 update: "two".to_owned(),
+                names: fixture_names(&[0]),
             }),
         ];
         let Err(back) = SortedPartition::<TestRow>::fragment(0, batch, usize::MAX) else {
@@ -4631,6 +4737,7 @@ mod tests {
             partition_key: 0,
             sort_key: sort_key.to_owned(),
             update: "updated".to_owned(),
+            names: fixture_names(&[0]),
         }
     }
 
@@ -4784,6 +4891,7 @@ mod tests {
             filters: None,
             limit,
             projection: TestProjectionKind::Full,
+            names: fixture_names(&[0]),
         }
     }
 
@@ -4899,6 +5007,7 @@ mod tests {
             filters: None,
             limit,
             projection: TestProjectionKind::Full,
+            names: fixture_names(&[0]),
         }
     }
 
@@ -4928,6 +5037,7 @@ mod tests {
             filters: None,
             limit,
             projection: TestProjectionKind::Full,
+            names: fixture_names(&[0]),
         }
     }
 
@@ -4941,6 +5051,7 @@ mod tests {
             partition_keys: vec![0],
             sort_select: SortSelect::Range(range),
             filters: None,
+            names: fixture_names(&[0]),
         }
     }
 
@@ -4970,6 +5081,7 @@ mod tests {
             partition_keys: vec![0],
             sort_select: SortSelect::Keys(sort_keys.iter().map(|key| (*key).to_owned()).collect()),
             filters: None,
+            names: fixture_names(&[0]),
         }
     }
 
@@ -5127,6 +5239,7 @@ mod tests {
             partition_keys: vec![0],
             sort_select: SortSelect::All,
             filters: None,
+            names: fixture_names(&[0]),
         };
         // a partition with a live row in it holds something
         let mut partition = partition_of(&["a"]);
@@ -6108,7 +6221,7 @@ mod tests {
             filters: None,
             limit,
             projection: TestProjectionKind::Full,
-            names: Default::default(),
+            names: fixture_names(&[0]),
         }
     }
 
@@ -6290,139 +6403,23 @@ mod tests {
         moved
     }
 
-    /// Every table's queries and intents archive to bytes frozen before a key was named beside its
-    /// identity: an undeclared table's before item 441, and a sorted table's and the bounded intents'
-    /// before item 453
+    /// Every intent a node logged before item 453 archives to the bytes it did, every table's query to the
+    /// bytes `CLIENT_WIRE_VERSION` 6 frames, and every named intent to the bytes it was frozen at
+    /// ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
     ///
-    /// Every client, every forward between nodes, every tablet group's WAL and every standalone intent
-    /// log holds these bytes. The values were frozen on the tree before the names were added; one that
-    /// moves means a log or a client from before no longer reads.
+    /// Every standalone intent log and every tablet group's WAL holds the intents, reef's store and the tmdb
+    /// cluster's among them, so a plain or bounded intent that moves is a log that no longer reads: those values
+    /// were frozen on the tree before a declared table's keys were named (2026-11-23, item 441) and before every
+    /// table's were (2026-12-08), and never move. A query's bytes moved with the client wire, which both peers of a
+    /// connection judge by name, and are frozen again at it.
     #[test]
     fn queries_and_intents_archive_to_frozen_bytes() {
-        use crate::shared::queries::{UnsortedExists, UnsortedQuery};
-        // a row of the fixture's three strings, and its update
-        let row = || TestRow {
-            partition_key: "partition".to_owned(),
-            sort_key: String::new(),
-            data: "only".to_owned(),
-        };
-        let update = || UnsortedUpdate::<TestRow> {
-            partition_key: 7,
-            update: "updated".to_owned(),
-            names: Default::default(),
-        };
-        // a conditional write of each kind, guarded by a filter
-        let conditional = |write| UnsortedConditional::<TestRow> {
-            condition: WriteCondition::Matches("filter".to_owned()),
-            write,
-        };
-        // every query an undeclared table is sent, archived as a bundle holds it
-        let queries: Vec<(&str, UnsortedQuery<TestRow>)> = vec![
-            (
-                "get",
-                UnsortedQuery::Get(UnsortedGet {
-                    partition_keys: vec![7, 9],
-                    filters: Some("filter".to_owned()),
-                    limit: Some(3),
-                    projection: TestProjectionKind::default(),
-                    names: Default::default(),
-                }),
-            ),
-            (
-                "exists",
-                UnsortedQuery::Exists(UnsortedExists {
-                    partition_key: 7,
-                    filters: Some("filter".to_owned()),
-                    names: Default::default(),
-                }),
-            ),
-            ("delete", UnsortedQuery::Delete { key: 7, names: Default::default() }),
-            ("update", UnsortedQuery::Update(update())),
-            (
-                "conditional insert",
-                UnsortedQuery::Conditional(conditional(UnsortedWrite::Insert { key: 7, row: row() })),
-            ),
-            (
-                "conditional delete",
-                UnsortedQuery::Conditional(conditional(UnsortedWrite::Delete {
-                    partition_key: 7,
-                    names: Default::default(),
-                })),
-            ),
-            ("conditional update", UnsortedQuery::Conditional(conditional(UnsortedWrite::Update(update())))),
-        ];
-        // every intent a tablet group's WAL or an intent log holds of one
-        let intents: Vec<(&str, UnsortedIntents<TestRow>)> = vec![
-            ("insert intent", UnsortedIntents::Insert(row())),
-            ("delete intent", UnsortedIntents::Delete { partition_key: 7, names: Default::default() }),
-            ("update intent", UnsortedIntents::Update(update())),
-            (
-                "conditional intent",
-                UnsortedIntents::Conditional(conditional(UnsortedWrite::Delete {
-                    partition_key: 7,
-                    names: Default::default(),
-                })),
-            ),
-        ];
-        // each archive's length and bytes, by its name
-        let mut found: Vec<(String, u64)> = Vec::new();
-        for (name, query) in &queries {
-            let bytes = RkyvSupport::serialize(query).expect("a query archives");
-            record_archive(&mut found, name, &bytes);
-        }
-        for (name, intent) in &intents {
-            let bytes = RkyvSupport::serialize(intent).expect("an intent archives");
-            record_archive(&mut found, name, &bytes);
-        }
-        // and the archived enums' own size, which decides where a root is read from
-        type Query = <UnsortedQuery<TestRow> as Archive>::Archived;
-        type Intent = <UnsortedIntents<TestRow> as Archive>::Archived;
-        found.push(("query size".to_owned(), std::mem::size_of::<Query>() as u64));
-        found.push(("intent size".to_owned(), std::mem::size_of::<Intent>() as u64));
-        // the bounded intents a cluster logs past wire 25 (item 378), frozen with the sorted table's below
-        let mut later: Vec<(String, u64)> = Vec::new();
-        let bounded: Vec<(&str, UnsortedIntents<TestRow>)> = vec![
-            (
-                "bounded intent",
-                UnsortedIntents::Bounded {
-                    bounded: crate::server::tables::persistent::unsorted::BoundedUnsortedUpdate {
-                        update: update(),
-                        bound: 4096,
-                    },
-                },
-            ),
-            (
-                "bounded conditional intent",
-                UnsortedIntents::BoundedConditional {
-                    bounded: crate::server::tables::persistent::unsorted::BoundedUnsortedConditional {
-                        conditional: conditional(UnsortedWrite::Update(update())),
-                        bound: 4096,
-                    },
-                },
-            ),
-        ];
-        for (name, intent) in &bounded {
-            let bytes = RkyvSupport::serialize(intent).expect("an intent archives");
-            record_archive(&mut later, name, &bytes);
-        }
-        // a sorted table's every query and intent, frozen before its keys were named (item 453)
-        record_sorted_archives(&mut later);
-        // frozen on the tree before a declared table's keys were named (2026-11-23, item 441)
-        let frozen: [(&str, u64); 24] = [
-            ("get length", 80),
-            ("get bytes", 16_727_260_043_918_196_020),
-            ("exists length", 64),
-            ("exists bytes", 8_891_759_958_118_251_263),
-            ("delete length", 64),
-            ("delete bytes", 2_103_211_744_227_298_816),
-            ("update length", 64),
-            ("update bytes", 4_142_925_374_849_234_153),
-            ("conditional insert length", 80),
-            ("conditional insert bytes", 12_103_994_582_892_079_416),
-            ("conditional delete length", 64),
-            ("conditional delete bytes", 17_426_835_857_413_107_175),
-            ("conditional update length", 64),
-            ("conditional update bytes", 14_623_745_649_032_057_348),
+        use crate::shared::protocol::CLIENT_WIRE_VERSION;
+        // every intent a node logged before item 453, which no build may ever read otherwise
+        let mut intents: Vec<(String, u64)> = Vec::new();
+        record_unsorted_intents(&mut intents);
+        record_sorted_intents(&mut intents);
+        let frozen_intents: [(&str, u64); 26] = [
             ("insert intent length", 80),
             ("insert intent bytes", 6_725_054_475_375_760_555),
             ("delete intent length", 64),
@@ -6431,35 +6428,11 @@ mod tests {
             ("update intent bytes", 3_289_016_604_357_824_384),
             ("conditional intent length", 64),
             ("conditional intent bytes", 17_714_342_510_786_683_033),
-            ("query size", 64),
             ("intent size", 64),
-        ];
-        // frozen on the tree before every table's keys were named (2026-12-08, item 453)
-        let frozen_later: [(&str, u64); 38] = [
             ("bounded intent length", 88),
             ("bounded intent bytes", 5_900_029_163_550_162_565),
             ("bounded conditional intent length", 128),
             ("bounded conditional intent bytes", 10_866_894_755_848_467_811),
-            ("sorted insert length", 80),
-            ("sorted insert bytes", 12_130_056_959_523_679_768),
-            ("sorted get length", 80),
-            ("sorted get bytes", 5_791_209_117_580_958_980),
-            ("sorted get keys length", 96),
-            ("sorted get keys bytes", 17_462_854_687_611_443_335),
-            ("sorted get range length", 80),
-            ("sorted get range bytes", 11_749_759_240_608_712_475),
-            ("sorted exists length", 72),
-            ("sorted exists bytes", 15_537_934_111_498_034_553),
-            ("sorted delete length", 64),
-            ("sorted delete bytes", 17_579_238_964_691_236_600),
-            ("sorted update length", 64),
-            ("sorted update bytes", 16_414_815_023_851_499_889),
-            ("sorted conditional insert length", 80),
-            ("sorted conditional insert bytes", 17_271_766_389_635_547_364),
-            ("sorted conditional delete length", 64),
-            ("sorted conditional delete bytes", 898_349_824_728_625_659),
-            ("sorted conditional update length", 64),
-            ("sorted conditional update bytes", 5_329_296_529_749_864_524),
             ("sorted insert intent length", 80),
             ("sorted insert intent bytes", 13_798_128_092_641_207_403),
             ("sorted delete intent length", 64),
@@ -6472,122 +6445,405 @@ mod tests {
             ("sorted bounded intent bytes", 6_159_529_267_237_277_553),
             ("sorted bounded conditional intent length", 128),
             ("sorted bounded conditional intent bytes", 7_544_723_375_976_611_451),
-            ("sorted query size", 64),
             ("sorted intent size", 64),
         ];
+        // every query, as the client wire frames it
+        let mut queries: Vec<(String, u64)> = Vec::new();
+        record_unsorted_queries(&mut queries);
+        record_sorted_queries(&mut queries);
+        assert_eq!(CLIENT_WIRE_VERSION, 6, "a query's bytes are frozen at the client wire they were framed at");
+        let frozen_queries: [(&str, u64); 36] = [
+            ("get length", 136),
+            ("get bytes", 6_589_575_202_270_763_436),
+            ("exists length", 96),
+            ("exists bytes", 17_031_517_550_939_511_372),
+            ("delete length", 96),
+            ("delete bytes", 4_557_025_393_355_232_231),
+            ("update length", 96),
+            ("update bytes", 15_398_802_194_812_196_322),
+            ("conditional insert length", 88),
+            ("conditional insert bytes", 4_516_975_562_473_357_368),
+            ("conditional delete length", 96),
+            ("conditional delete bytes", 1_363_549_045_109_231_872),
+            ("conditional update length", 96),
+            ("conditional update bytes", 10_512_590_946_076_067_695),
+            ("query size", 72),
+            ("sorted insert length", 104),
+            ("sorted insert bytes", 13_188_086_703_629_084_440),
+            ("sorted get length", 152),
+            ("sorted get bytes", 767_004_368_632_942_528),
+            ("sorted get keys length", 168),
+            ("sorted get keys bytes", 8_891_363_368_772_986_823),
+            ("sorted get range length", 152),
+            ("sorted get range bytes", 6_218_347_446_257_120_743),
+            ("sorted exists length", 120),
+            ("sorted exists bytes", 6_563_975_979_257_596_046),
+            ("sorted delete length", 112),
+            ("sorted delete bytes", 3_478_361_466_433_360_435),
+            ("sorted update length", 112),
+            ("sorted update bytes", 8_897_993_875_282_709_862),
+            ("sorted conditional insert length", 104),
+            ("sorted conditional insert bytes", 14_861_502_510_666_268_260),
+            ("sorted conditional delete length", 112),
+            ("sorted conditional delete bytes", 16_369_326_633_908_261_248),
+            ("sorted conditional update length", 112),
+            ("sorted conditional update bytes", 3_185_301_972_612_904_091),
+            ("sorted query size", 88),
+        ];
+        // every named intent a cluster logs past wire 26
+        let mut named: Vec<(String, u64)> = Vec::new();
+        record_named_intents(&mut named);
+        let frozen_named: [(&str, u64); 16] = [
+            ("named insert intent length", 160),
+            ("named insert intent bytes", 7_603_624_922_772_324_586),
+            ("named delete intent length", 168),
+            ("named delete intent bytes", 1_873_255_695_377_853_853),
+            ("named update intent length", 168),
+            ("named update intent bytes", 18_216_464_174_165_731_570),
+            ("named conditional intent length", 168),
+            ("named conditional intent bytes", 14_445_954_958_713_507_996),
+            ("sorted named insert intent length", 168),
+            ("sorted named insert intent bytes", 17_696_600_461_460_514_818),
+            ("sorted named delete intent length", 176),
+            ("sorted named delete intent bytes", 6_251_429_337_631_989_349),
+            ("sorted named update intent length", 176),
+            ("sorted named update intent bytes", 13_276_739_656_843_722_750),
+            ("sorted named conditional intent length", 176),
+            ("sorted named conditional intent bytes", 874_576_573_883_960_964),
+        ];
         // every value that moved, so one run names all of them
-        let mut moved = moved_from_frozen(&found, &frozen);
-        moved.extend(moved_from_frozen(&later, &frozen_later));
+        let mut moved = moved_from_frozen(&intents, &frozen_intents);
+        moved.extend(moved_from_frozen(&queries, &frozen_queries));
+        moved.extend(moved_from_frozen(&named, &frozen_named));
         assert!(moved.is_empty(), "a table's queries or intents archive to other bytes:\n{}", moved.join("\n"));
     }
 
-    /// Record every query and intent a sorted table is sent or logs, archived as a bundle or a log
-    /// holds it
+    /// A stripe commit's row is read from a named insert and a named conditional insert as it is from a plain one,
+    /// so a cluster past wire 26 still derives its missed records ([F88](../../../../docs/src/features/recovery-and-moves.md),
+    /// [item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
+    #[test]
+    fn a_named_inserts_row_is_read_as_a_plain_ones() {
+        use crate::server::tables::persistent::unsorted::{intent_row, NamedUnsortedIntent};
+        let row = archived_row("");
+        let archive = |intent: &UnsortedIntents<TestRow>| RkyvSupport::serialize(intent).expect("it archives").to_vec();
+        // a plain insert, a named one and a named conditional one each carry the row
+        let conditional = UnsortedConditional {
+            condition: WriteCondition::Absent,
+            write: UnsortedWrite::Insert { key: 0, row: row.clone() },
+        };
+        let carrying = [
+            UnsortedIntents::Insert(row.clone()),
+            UnsortedIntents::Named { named: NamedUnsortedIntent::Insert(row.clone()) },
+            UnsortedIntents::Named { named: NamedUnsortedIntent::Conditional { conditional, bound: 4096 } },
+        ];
+        for intent in &carrying {
+            let found = intent_row::<TestRow>(&archive(intent)).expect("an insert's row is read");
+            assert_eq!((found.partition_key, found.data), (row.partition_key.clone(), row.data.clone()));
+        }
+        // and a named delete carries none
+        let delete = UnsortedIntents::Named {
+            named: NamedUnsortedIntent::Delete { partition_key: 0, names: fixture_names(&[0]) },
+        };
+        assert!(intent_row::<TestRow>(&archive(&delete)).is_none());
+    }
+
+    /// A row of the fixture's three strings, at a sort key
+    ///
+    /// # Arguments
+    ///
+    /// * `sort_key` - Its sort key
+    fn archived_row(sort_key: &str) -> TestRow {
+        TestRow {
+            partition_key: "partition".to_owned(),
+            sort_key: sort_key.to_owned(),
+            data: "only".to_owned(),
+        }
+    }
+
+    /// Record an archive's length and bytes by its name
+    ///
+    /// # Arguments
+    ///
+    /// * `found` - Where to record it
+    /// * `name` - What the archive is
+    /// * `value` - The value archived
+    fn record<T>(found: &mut Vec<(String, u64)>, name: &str, value: &T)
+    where
+        T: for<'a> rkyv::Serialize<
+            rkyv::rancor::Strategy<
+                rkyv::ser::Serializer<AlignedVec, rkyv::ser::allocator::ArenaHandle<'a>, rkyv::ser::sharing::Share>,
+                rkyv::rancor::Error,
+            >,
+        >,
+    {
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(value).expect("it archives");
+        record_archive(found, name, &bytes);
+    }
+
+    /// Record every plain and bounded intent an unsorted table that declares no order logs, built as a build
+    /// before item 453 built them, and the archived enum's size
     ///
     /// # Arguments
     ///
     /// * `found` - Where to record each archive
-    fn record_sorted_archives(found: &mut Vec<(String, u64)>) {
-        use crate::server::tables::persistent::sorted::{BoundedSortedConditional, BoundedSortedUpdate};
-        use crate::shared::queries::SortedQuery;
-        // a row of the fixture's three strings, and its update
-        let row = || TestRow {
-            partition_key: "partition".to_owned(),
-            sort_key: "sort".to_owned(),
-            data: "only".to_owned(),
+    fn record_unsorted_intents(found: &mut Vec<(String, u64)>) {
+        use crate::server::tables::persistent::unsorted::{
+            BoundedUnsortedConditional, BoundedUnsortedUpdate, UnsortedUpdateIntent, UnsortedWriteIntent,
         };
-        let update = || SortedUpdate::<TestRow> {
+        let update = || UnsortedUpdateIntent::<TestRow> {
+            partition_key: 7,
+            update: "updated".to_owned(),
+            names: (),
+        };
+        let conditional = |write| UnsortedConditionalIntent::<TestRow> {
+            condition: WriteCondition::Matches("filter".to_owned()),
+            write,
+        };
+        let row = || TestRow {
+            sort_key: String::new(),
+            ..archived_row("")
+        };
+        record(found, "insert intent", &UnsortedIntents::Insert(row()));
+        record(found, "delete intent", &UnsortedIntents::<TestRow>::Delete { partition_key: 7, names: () });
+        record(found, "update intent", &UnsortedIntents::Update(update()));
+        record(
+            found,
+            "conditional intent",
+            &UnsortedIntents::Conditional(conditional(UnsortedWriteIntent::Delete { partition_key: 7, names: () })),
+        );
+        type Intent = <UnsortedIntents<TestRow> as Archive>::Archived;
+        found.push(("intent size".to_owned(), std::mem::size_of::<Intent>() as u64));
+        record(
+            found,
+            "bounded intent",
+            &UnsortedIntents::Bounded { bounded: BoundedUnsortedUpdate { update: update(), bound: 4096 } },
+        );
+        record(
+            found,
+            "bounded conditional intent",
+            &UnsortedIntents::BoundedConditional {
+                bounded: BoundedUnsortedConditional {
+                    conditional: conditional(UnsortedWriteIntent::Update(update())),
+                    bound: 4096,
+                },
+            },
+        );
+    }
+
+    /// Record every plain and bounded intent a sorted table logs, built as a build before item 453 built them,
+    /// and the archived enum's size
+    ///
+    /// # Arguments
+    ///
+    /// * `found` - Where to record each archive
+    fn record_sorted_intents(found: &mut Vec<(String, u64)>) {
+        use crate::server::tables::persistent::sorted::{
+            BoundedSortedConditional, BoundedSortedUpdate, SortedUpdateIntent, SortedWriteIntent,
+        };
+        let update = || SortedUpdateIntent::<TestRow> {
             partition_key: 7,
             sort_key: "sort".to_owned(),
             update: "updated".to_owned(),
         };
-        // a conditional write of each kind, guarded by a filter
-        let conditional = |write| SortedConditional::<TestRow> {
+        let conditional = |write| SortedConditionalIntent::<TestRow> {
             condition: WriteCondition::Matches("filter".to_owned()),
             write,
         };
-        // every query a sorted table is sent: a get of every row, of some, and of a range
+        record(found, "sorted insert intent", &SortedIntents::Insert(archived_row("sort")));
+        record(
+            found,
+            "sorted delete intent",
+            &SortedIntents::<TestRow>::Delete { partition_key: 7, sort_key: "sort".to_owned() },
+        );
+        record(found, "sorted update intent", &SortedIntents::Update(update()));
+        record(
+            found,
+            "sorted conditional intent",
+            &SortedIntents::Conditional(conditional(SortedWriteIntent::Delete {
+                partition_key: 7,
+                sort_key: "sort".to_owned(),
+            })),
+        );
+        record(
+            found,
+            "sorted bounded intent",
+            &SortedIntents::Bounded { bounded: BoundedSortedUpdate { update: update(), bound: 4096 } },
+        );
+        record(
+            found,
+            "sorted bounded conditional intent",
+            &SortedIntents::BoundedConditional {
+                bounded: BoundedSortedConditional {
+                    conditional: conditional(SortedWriteIntent::Update(update())),
+                    bound: 4096,
+                },
+            },
+        );
+        type Intent = <SortedIntents<TestRow> as Archive>::Archived;
+        found.push(("sorted intent size".to_owned(), std::mem::size_of::<Intent>() as u64));
+    }
+
+    /// Record every query an unsorted table is sent, its keys named, and the archived enum's size
+    ///
+    /// # Arguments
+    ///
+    /// * `found` - Where to record each archive
+    fn record_unsorted_queries(found: &mut Vec<(String, u64)>) {
+        use crate::shared::queries::{UnsortedExists, UnsortedQuery};
+        let row = || TestRow {
+            sort_key: String::new(),
+            ..archived_row("")
+        };
+        let update = || UnsortedUpdate::<TestRow> {
+            partition_key: 7,
+            update: "updated".to_owned(),
+            names: fixture_names(&[7]),
+        };
+        let conditional = |write| {
+            UnsortedQuery::Conditional(UnsortedConditional::<TestRow> {
+                condition: WriteCondition::Matches("filter".to_owned()),
+                write,
+            })
+        };
+        let get = UnsortedQuery::Get(UnsortedGet::<TestRow> {
+            partition_keys: vec![7, 9],
+            filters: Some("filter".to_owned()),
+            limit: Some(3),
+            projection: TestProjectionKind::default(),
+            names: fixture_names(&[7, 9]),
+        });
+        record(found, "get", &get);
+        let exists = UnsortedQuery::Exists(UnsortedExists::<TestRow> {
+            partition_key: 7,
+            filters: Some("filter".to_owned()),
+            names: fixture_names(&[7]),
+        });
+        record(found, "exists", &exists);
+        record(found, "delete", &UnsortedQuery::<TestRow>::Delete { key: 7, names: fixture_names(&[7]) });
+        record(found, "update", &UnsortedQuery::Update(update()));
+        record(found, "conditional insert", &conditional(UnsortedWrite::Insert { key: 7, row: row() }));
+        record(
+            found,
+            "conditional delete",
+            &conditional(UnsortedWrite::Delete { partition_key: 7, names: fixture_names(&[7]) }),
+        );
+        record(found, "conditional update", &conditional(UnsortedWrite::Update(update())));
+        type Query = <crate::shared::queries::UnsortedQuery<TestRow> as Archive>::Archived;
+        found.push(("query size".to_owned(), std::mem::size_of::<Query>() as u64));
+    }
+
+    /// Record every query a sorted table is sent, its keys named, and the archived enum's size
+    ///
+    /// # Arguments
+    ///
+    /// * `found` - Where to record each archive
+    fn record_sorted_queries(found: &mut Vec<(String, u64)>) {
+        use crate::shared::queries::SortedQuery;
+        let update = || SortedUpdate::<TestRow> {
+            partition_key: 7,
+            sort_key: "sort".to_owned(),
+            update: "updated".to_owned(),
+            names: fixture_names(&[7]),
+        };
+        let conditional = |write| {
+            SortedQuery::Conditional(SortedConditional::<TestRow> {
+                condition: WriteCondition::Matches("filter".to_owned()),
+                write,
+            })
+        };
         let get = |sort_select| {
-            SortedQuery::Get(SortedGet {
+            SortedQuery::Get(SortedGet::<TestRow> {
                 partition_keys: vec![7, 9],
                 sort_select,
                 filters: Some("filter".to_owned()),
                 limit: Some(3),
                 projection: TestProjectionKind::default(),
+                names: fixture_names(&[7, 9]),
             })
         };
         let range = SortRange {
             start: Bound::Included("a".to_owned()),
             end: Bound::Excluded("m".to_owned()),
         };
-        let queries: Vec<(&str, SortedQuery<TestRow>)> = vec![
-            ("sorted insert", SortedQuery::Insert { key: 7, row: row() }),
-            ("sorted get", get(SortSelect::All)),
-            ("sorted get keys", get(SortSelect::Keys(vec!["a".to_owned(), "b".to_owned()]))),
-            ("sorted get range", get(SortSelect::Range(range))),
-            (
-                "sorted exists",
-                SortedQuery::Exists(SortedExists {
-                    partition_keys: vec![7],
-                    sort_select: SortSelect::All,
-                    filters: Some("filter".to_owned()),
-                }),
-            ),
-            ("sorted delete", SortedQuery::Delete { key: 7, sort_key: "sort".to_owned() }),
-            ("sorted update", SortedQuery::Update(update())),
-            (
-                "sorted conditional insert",
-                SortedQuery::Conditional(conditional(SortedWrite::Insert { key: 7, row: row() })),
-            ),
-            (
-                "sorted conditional delete",
-                SortedQuery::Conditional(conditional(SortedWrite::Delete {
-                    partition_key: 7,
-                    sort_key: "sort".to_owned(),
-                })),
-            ),
-            ("sorted conditional update", SortedQuery::Conditional(conditional(SortedWrite::Update(update())))),
-        ];
-        // every intent a tablet group's WAL or an intent log holds of one
-        let intents: Vec<(&str, SortedIntents<TestRow>)> = vec![
-            ("sorted insert intent", SortedIntents::Insert(row())),
-            ("sorted delete intent", SortedIntents::Delete { partition_key: 7, sort_key: "sort".to_owned() }),
-            ("sorted update intent", SortedIntents::Update(update())),
-            (
-                "sorted conditional intent",
-                SortedIntents::Conditional(conditional(SortedWrite::Delete {
-                    partition_key: 7,
-                    sort_key: "sort".to_owned(),
-                })),
-            ),
-            (
-                "sorted bounded intent",
-                SortedIntents::Bounded { bounded: BoundedSortedUpdate { update: update(), bound: 4096 } },
-            ),
-            (
-                "sorted bounded conditional intent",
-                SortedIntents::BoundedConditional {
-                    bounded: BoundedSortedConditional {
-                        conditional: conditional(SortedWrite::Update(update())),
-                        bound: 4096,
-                    },
-                },
-            ),
-        ];
-        // each archive's length and bytes, by its name
-        for (name, query) in &queries {
-            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(query).expect("a query archives");
-            record_archive(found, name, &bytes);
-        }
-        for (name, intent) in &intents {
-            let bytes = RkyvSupport::serialize(intent).expect("an intent archives");
-            record_archive(found, name, &bytes);
-        }
-        // and the archived enums' own size, which decides where a root is read from
+        record(found, "sorted insert", &SortedQuery::Insert { key: 7, row: archived_row("sort") });
+        record(found, "sorted get", &get(SortSelect::All));
+        record(found, "sorted get keys", &get(SortSelect::Keys(vec!["a".to_owned(), "b".to_owned()])));
+        record(found, "sorted get range", &get(SortSelect::Range(range)));
+        let exists = SortedQuery::Exists(SortedExists::<TestRow> {
+            partition_keys: vec![7],
+            sort_select: SortSelect::All,
+            filters: Some("filter".to_owned()),
+            names: fixture_names(&[7]),
+        });
+        record(found, "sorted exists", &exists);
+        let delete = SortedQuery::<TestRow>::Delete { key: 7, sort_key: "sort".to_owned(), names: fixture_names(&[7]) };
+        record(found, "sorted delete", &delete);
+        record(found, "sorted update", &SortedQuery::Update(update()));
+        record(
+            found,
+            "sorted conditional insert",
+            &conditional(SortedWrite::Insert { key: 7, row: archived_row("sort") }),
+        );
+        let delete = SortedWrite::Delete { partition_key: 7, sort_key: "sort".to_owned(), names: fixture_names(&[7]) };
+        record(found, "sorted conditional delete", &conditional(delete));
+        record(found, "sorted conditional update", &conditional(SortedWrite::Update(update())));
         type Query = <SortedQuery<TestRow> as Archive>::Archived;
-        type Intent = <SortedIntents<TestRow> as Archive>::Archived;
         found.push(("sorted query size".to_owned(), std::mem::size_of::<Query>() as u64));
-        found.push(("sorted intent size".to_owned(), std::mem::size_of::<Intent>() as u64));
+    }
+
+    /// Record every named intent a cluster logs past wire 26, of both table kinds
+    ///
+    /// # Arguments
+    ///
+    /// * `found` - Where to record each archive
+    fn record_named_intents(found: &mut Vec<(String, u64)>) {
+        use crate::server::tables::persistent::sorted::NamedSortedIntent;
+        use crate::server::tables::persistent::unsorted::NamedUnsortedIntent;
+        let names = || fixture_names(&[7]);
+        // an unsorted table's
+        let update = || UnsortedUpdate::<TestRow> { partition_key: 7, update: "updated".to_owned(), names: names() };
+        let conditional = || UnsortedConditional::<TestRow> {
+            condition: WriteCondition::Matches("filter".to_owned()),
+            write: UnsortedWrite::Update(update()),
+        };
+        let unsorted = [
+            ("named insert intent", NamedUnsortedIntent::Insert(archived_row(""))),
+            ("named delete intent", NamedUnsortedIntent::Delete { partition_key: 7, names: names() }),
+            ("named update intent", NamedUnsortedIntent::Update { update: update(), bound: 4096 }),
+            (
+                "named conditional intent",
+                NamedUnsortedIntent::Conditional { conditional: conditional(), bound: 4096 },
+            ),
+        ];
+        for (name, named) in unsorted {
+            record(found, name, &UnsortedIntents::Named { named });
+        }
+        // and a sorted table's
+        let update = || SortedUpdate::<TestRow> {
+            partition_key: 7,
+            sort_key: "sort".to_owned(),
+            update: "updated".to_owned(),
+            names: names(),
+        };
+        let conditional = || SortedConditional::<TestRow> {
+            condition: WriteCondition::Matches("filter".to_owned()),
+            write: SortedWrite::Update(update()),
+        };
+        let sorted = [
+            ("sorted named insert intent", NamedSortedIntent::Insert(archived_row("sort"))),
+            (
+                "sorted named delete intent",
+                NamedSortedIntent::Delete { partition_key: 7, sort_key: "sort".to_owned(), names: names() },
+            ),
+            ("sorted named update intent", NamedSortedIntent::Update { update: update(), bound: 4096 }),
+            (
+                "sorted named conditional intent",
+                NamedSortedIntent::Conditional { conditional: conditional(), bound: 4096 },
+            ),
+        ];
+        for (name, named) in sorted {
+            record(found, name, &SortedIntents::Named { named });
+        }
     }
 
     /// The engine's partitions archive as `shoal-proto`'s layouts, and read through them as the
@@ -6763,10 +7019,10 @@ mod tests {
                     match next() % 6 {
                         0 => SortedIntents::insert(written(&key, &format!("new{at}"))),
                         1 => SortedIntents::delete(0, key),
-                        2 => SortedIntents::Update(update_for(&key)),
-                        3 => SortedIntents::Conditional(SortedConditional { condition: WriteCondition::Absent, write: SortedWrite::Insert { key: 0, row: written(&key, "absent") } }),
-                        4 => SortedIntents::Conditional(SortedConditional { condition: WriteCondition::Matches("old".to_owned()), write }),
-                        _ => SortedIntents::Conditional(SortedConditional { condition: WriteCondition::Matches("old".to_owned()), write: SortedWrite::Delete { partition_key: 0, sort_key: key } }),
+                        2 => SortedIntents::update(update_for(&key)),
+                        3 => SortedIntents::Conditional(SortedConditionalIntent::of(SortedConditional { condition: WriteCondition::Absent, write: SortedWrite::Insert { key: 0, row: written(&key, "absent") } })),
+                        4 => SortedIntents::Conditional(SortedConditionalIntent::of(SortedConditional { condition: WriteCondition::Matches("old".to_owned()), write })),
+                        _ => SortedIntents::Conditional(SortedConditionalIntent::of(SortedConditional { condition: WriteCondition::Matches("old".to_owned()), write: SortedWrite::Delete { partition_key: 0, sort_key: key, names: fixture_names(&[0]) } })),
                     }
                 })
                 .collect();

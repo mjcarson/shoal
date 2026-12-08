@@ -57,8 +57,9 @@ before is kept, struck where it stopped being true.
   reserved byte holding each side's body bound (F73). `CLIENT_CAP_LEADER_HINTS` is bit two
   ([F74](../features/client-routing.md)), `CLIENT_CAP_CANCEL` bit three ([F75](../features/client-cancel.md)),
   and `CLIENT_CAP_OBJECTS` bit four, granted only beside streams (F80). The client lane is otherwise exact at
-  `CLIENT_WIRE_VERSION`, ~~4~~ 5 since [F93](../features/operations-and-the-real-cluster.md#bundles-across-builds),
-  which boxed the query enum's payloads; a client is admitted by a node whose fingerprint lineage
+  `CLIENT_WIRE_VERSION`, ~~4~~ ~~5 since [F93](../features/operations-and-the-real-cluster.md#bundles-across-builds),
+  which boxed the query enum's payloads~~ 6 since [Resolved #453](../appendix/resolved/key-named-for-every-table.md),
+  which named every query's key beside its identity, after F93's 5 boxed the query enum's payloads; a client is admitted by a node whose fingerprint lineage
   holds its fingerprint, so an older build of an appended schema connects to a newer one.
 - **A connection is shared.** The client holds a pool of ten to fifty connections
   (`shoal-client/src/client/builder.rs:63-64`), a reader task on each matches frames to

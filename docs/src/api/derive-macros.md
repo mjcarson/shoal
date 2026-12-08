@@ -39,7 +39,7 @@ pub struct TestRecord {
 
 | Attribute | Meaning |
 | --- | --- |
-| `#[shoal(partition)]` | Part of the partition key. At least one required. Multiple are combined into a tuple, in declaration order, and the order is part of the key: the same values in other fields are another partition. SHQL cannot name a composite key ([item 41](../appendix/known-issues.md#41-shql-cannot-express-a-composite-partition-key)); typed queries can ([Resolved #92, #198](../appendix/resolved/composite-partition-key.md)). |
+| `#[shoal(partition)]` | Part of the partition key. At least one required. Multiple are combined into a tuple, in declaration order, and the order is part of the key: the same values in other fields are another partition. SHQL cannot name a composite key ([item 41](../appendix/known-issues.md#41-shql-cannot-express-a-composite-partition-key)); typed queries can ([Resolved #92, #198](../appendix/resolved/composite-partition-key.md)). Its type must be an `OrderedKey` (an integer, `bool`, `char`, `String`, `Vec<u8>`, `[u8; N]`, `Uuid`, an `Option` of one, or a `shoal::time` type), since every query names its key by its fields' encodings beside its identity; any other type fails to compile at the field ([Resolved #453](../appendix/resolved/key-named-for-every-table.md)). |
 | `#[shoal(sort)]` | Part of the sort key. Required for sorted tables, forbidden on unsorted. Any [sort key type](#sort-key-types); several are combined into a tuple, in declaration order, which SHQL names by a point on every field ([Resolved #42, #207](../appendix/resolved/sort-keys-of-any-type.md)). |
 | `#[shoal(filter)]` | Usable in a filter predicate and in a SHQL `WHERE`. |
 | `#[shoal(update)]` | Usable in an update query. |
@@ -173,6 +173,7 @@ Movie
 └── impls:
     ├── RkyvSupport
     ├── PartitionKeySupport      — name(), get_partition_key(), ...
+    ├── KeyNaming                — a key's name from its values, its row and its archived row (#453)
     ├── TableSchemaSupport       — field roles and type validators, for SHQL
     ├── TableRowFormat           — headers()/row_values(), for shoalctl
     ├── ShoalTableSupport        — is_filtered / is_filtered_archived, swap_update / archived_len (#378)
@@ -284,8 +285,9 @@ A persistent unsorted table that names placement and order fields and a spread
 hands out), and implements `OrderedTable` on the row. Its partition identity is its placement's
 tablet over its whole key's hash, and its `ShoalUnsortedTable` impl writes each row's index entry,
 live or archived. Two keys of one tablet may share that identity, so every query its builders make, a
-get, an exists, an update and a delete, names its key's order encoding beside it as well (`KeyNames`,
-written by the generated `name_key`), and a node answers or changes only a row of the key named
+get, an exists, an update and a delete, names its key's order encoding beside it as well (~~`KeyNames`,
+written by the generated `name_key`~~ `KeyEncodings`, written by its generated `KeyNaming`), and a node
+answers or changes only a row of the key named
 ([Resolved #441](../appendix/resolved/key-named-beside-its-identity.md)). An ordered scan of one placement value starts from the table's scan:
 
 ```rust

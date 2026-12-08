@@ -334,8 +334,10 @@ Item 124, the one before them, is [resolved](resolved/unsorted-update-generation
 Items 9 and 31 were the two before it and are both [resolved](resolved-issues.md). ~~Item 441, below 285, was filed by M27's review
 (2026-11-22): a key refused as a collision is answered as the key it collided with.~~ Item 441, filed by M27's review
 (2026-11-22), is [resolved](resolved/key-named-beside-its-identity.md): a declared table's queries name their keys beside
-their identities. Item 453, below 285, is its twin on every other table, filed with that fix (2026-11-23): a key whose
-whole 64-bit hash another key's has shares its partition, and nothing refuses it.
+their identities. ~~Item 453, below 285, is its twin on every other table, filed with that fix (2026-11-23): a key whose
+whole 64-bit hash another key's has shares its partition, and nothing refuses it.~~ Item 453, its twin on every other
+table, filed with that fix (2026-11-23), is [resolved](resolved/key-named-for-every-table.md) (2026-12-08): every table's
+queries name their keys, and a sorted partition is its first key's.
 
 ~~One thread they shared is still worth pulling.~~ Both were about what happens when a copy read
 from disk meets a copy already in memory: item 31's `scan` overwrote the in-memory copy, and
@@ -379,33 +381,6 @@ given up before its hold is the load's.
 
 **The row reports before it judges since 2026-10-27**: the held put's chunks counted after each
 pass, the put's answer, and every node's reclaimer figures, when a chunk is gone.
-
-### 453. A key of an undeclared table whose whole hash another key's has shares its partition, and its insert replaces it
-
-`shoal-derive/src/traits/partition_key.rs` (`get_partition_key`, the whole key's hash), the unsorted and sorted tables'
-queries (`shoal-proto/src/shared/queries/{unsorted,sorted}.rs`) and their inserts (`shoal-core/src/server/tables/persistent/
-{unsorted,sorted}.rs`)
-
-**High, though very rare: an insert of a key whose 64-bit hash another key's has replaces that key's row without a
-word.** A table that declares no order identifies a partition by its whole key's hash, so two keys of one hash share a
-partition. An unsorted table's insert of the second replaces the first's row, and every get, update and delete of either
-then reaches whichever was written last; a sorted table keeps both keys' rows in the one partition, apart only by their
-sort keys, so a get of either answers both's rows. Nothing refuses either, since no query of such a table names its key
-beside its identity. A table of a billion partitions holds such a pair about one time in thirty-seven (n²/2⁶⁵). A
-declared table, whose identity keeps only 52 bits of its whole key's hash, refuses a colliding insert since
-[F164](../features/order-index-at-apply.md) and holds every other query to its key since
-[Resolved #441](resolved/key-named-beside-its-identity.md); this is the same defect at the full hash, on every other
-table. Filed with item 441's fix (2026-11-23), as the user decided, rather than fixed in it.
-
-**Established by reading the source.** Not reproduced: a pair of keys of one 64-bit hash is a birthday search of about
-2³² keys.
-
-**Fix direction:** item 441's mechanism for every table: an insert judged against its partition's live row's key and
-refused `KeyCollision`, and every query naming its key beside its identity, a row held to it at every read and apply. An
-undeclared row has no order encoding to be named by, so its key's archived fields, compared field by field, would name
-it, or a second hash of independent seed at a vanishing chance of its own. Every table's queries' and intents' bytes move
-with it, so `CLIENT_WIRE_VERSION` and every fingerprint move too, and a cluster's rolling upgrade needs a wire version
-under which no node logs the new form before every node reads it.
 
 ---
 
@@ -703,7 +678,11 @@ threads) every row was read back, and the evictions came to *8997 of 10000 parti
 four rows passed. In [O165](optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call)'s
 run (2026-11-29) it failed again, and **alone after too**: *8997 of 10000* on O165's tree and *8998 of 10000* on
 `e6551e46`'s, the tree before it, each with europa's tmdb node stopped. So it is no flake of the load: something on
-europa since #375's run, or in the row, makes it fail alone.
+europa since #375's run, or in the row, makes it fail alone. It failed again on
+[Resolved #453](resolved/key-named-for-every-table.md)'s tree (2026-12-08), in its binary's run and twice alone after,
+europa's tmdb node running: *9942*, *9996* and *9949 of 10000*, more than the 8,997 before. Item 453 names every get's
+keys, and the row's read-back is ten thousand gets of one key, so a slower read-back meeting more checks fits the first
+reading above; it was not run on the tree before to tell.
 
 **Established by running it** under the workspace's load and alone, on two trees. Not established: whether a slow read-back met more
 checks than the row allows for, each evicting the rows read back since the last down to the reserve again, so that

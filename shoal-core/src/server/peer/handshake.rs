@@ -179,7 +179,12 @@ impl Local {
             lane,
             wire_min: MIN_PEER_VERSION,
             wire_max: self.wire_max,
-            capabilities: CAPABILITIES,
+            // everything this build acts on, a test's stand-in for a build before item 453 less its bundles
+            capabilities: if crate::server::faults::named_bundles_withheld() {
+                CAPABILITIES & !crate::shared::protocol::peer::CAP_NAMED_BUNDLES_V1
+            } else {
+                CAPABILITIES
+            },
             schema_id: self.schema_id,
             shards: self.shards,
             slot,

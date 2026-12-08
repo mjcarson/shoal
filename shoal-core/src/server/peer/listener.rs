@@ -515,12 +515,15 @@ async fn serve_data<S: ShoalDatabase>(
     // forwards come in on this one, until the peer goes away or sends something refused; and
     // its cancels, from a peer that negotiated them (F75)
     let cancel = negotiated.has(peer::CAP_CANCEL_V1);
+    // and whether its bundles are this build's, their keys named beside their identities (item 453)
+    let named = negotiated.has(peer::CAP_NAMED_BUNDLES_V1);
     if let Err(error) = peer_rx_relay(
         &ctx,
         origin,
         conn,
         negotiated.version,
         cancel,
+        named,
         rx,
         &inflight,
     )
@@ -549,6 +552,8 @@ async fn serve_data<S: ShoalDatabase>(
 /// * `conn` - The client id this lane answers under
 /// * `version` - The wire version the hello negotiated, which a frame above is refused by
 /// * `cancel` - Whether the hello negotiated cancels, without which a cancel is refused
+/// * `named` - Whether the hello granted named bundles, without which every forward is refused by the
+///   shard it reaches ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
 /// * `rx` - The read half of the connection
 /// * `inflight` - What this connection has taken in and not yet answered
 #[allow(clippy::too_many_arguments)]
@@ -558,6 +563,7 @@ async fn peer_rx_relay<S: ShoalDatabase>(
     conn: Uuid,
     version: u8,
     cancel: bool,
+    named: bool,
     mut rx: ReadHalf<TcpStream>,
     inflight: &Rc<RefCell<Inflight>>,
 ) -> Result<(), ServerError> {
@@ -630,6 +636,7 @@ async fn peer_rx_relay<S: ShoalDatabase>(
                 entries,
                 data,
                 base,
+                named,
             })
             .await
             .is_err()

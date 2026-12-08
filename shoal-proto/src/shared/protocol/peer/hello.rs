@@ -164,6 +164,16 @@ pub const CAP_OBJECT_LANE_V1: u64 = 1 << 8;
 /// whose reader was built before it.
 pub const CAP_CANCEL_V1: u64 = 1 << 7;
 
+/// This peer reads a forwarded bundle at [`CLIENT_WIRE_VERSION`](super::super::CLIENT_WIRE_VERSION) 6, whose
+/// queries name their keys beside their identities
+/// ([item 453](../../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
+///
+/// Optional: a peer without it is still a member, and is sent no forward, nor read one from - a bundle's
+/// bytes moved with the client wire, so a build on either side of it would misread the other's. A node
+/// fails by name each share of a bundle it would send down a data lane that does not grant it, and refuses
+/// one that comes up such a lane, and a pinned wire version never takes it away from two builds that hold it.
+pub const CAP_NAMED_BUNDLES_V1: u64 = 1 << 9;
+
 /// Everything this build can act on
 pub const CAPABILITIES: u64 = CAP_FORWARD_V1
     | CAP_CONTROL_RAFT_V1
@@ -173,11 +183,13 @@ pub const CAPABILITIES: u64 = CAP_FORWARD_V1
     | CAP_READ_CONSISTENCY_V1
     | CAP_PRE_VOTE_V1
     | CAP_CANCEL_V1
-    | CAP_OBJECT_LANE_V1;
+    | CAP_OBJECT_LANE_V1
+    | CAP_NAMED_BUNDLES_V1;
 
 /// The capabilities a peer has to act on to be a member at all
 ///
-/// Every bit above but [`CAP_PRE_VOTE_V1`], [`CAP_CANCEL_V1`] and [`CAP_OBJECT_LANE_V1`]: each is what some version in [`MIN_PEER_VERSION`]`..=`[`PROTOCOL_VERSION`]
+/// Every bit above but [`CAP_PRE_VOTE_V1`], [`CAP_CANCEL_V1`], [`CAP_OBJECT_LANE_V1`] and
+/// [`CAP_NAMED_BUNDLES_V1`]: each is what some version in [`MIN_PEER_VERSION`]`..=`[`PROTOCOL_VERSION`]
 /// carries, so a peer in the range without one is a build this one does not know how to
 /// half serve, and is refused ([`PeerRefusal::CapabilityMissing`]). A capability a future
 /// build adds as optional is left out of this set and gated by `Negotiated::has` at the one

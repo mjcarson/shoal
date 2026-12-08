@@ -21,10 +21,18 @@ go through `shoal`.**
   tablet and placement rule, and the preferred leader) and `shared/routes.rs` (a client's route
   table), and since M25 `shared/scan_lanes.rs` (a scan's tablets dealt to a lane a member and taken from the
   others', X38's rule, pure and seeded by its caller), and since [Resolved #441](docs/src/appendix/resolved/key-named-beside-its-identity.md)
-  `shared/key_names.rs` (what a declared table's queries name their keys by beside their identities: **names kept by
-  identity, never by a query's position, `()` for an undeclared table so its queries' and intents' bytes never move,
-  every read and apply of a declared partition held to them, and `DECLARED_LAYOUT_VERSION` moved with any change to
-  what a declared table's queries or intents archive as**), and since F85 `shared/devices.rs` (a device's spec and report), `shared/poolmap.rs` (the
+  `shared/key_names.rs` (what ~~a declared table's~~ every table's queries name their keys by beside their identities,
+  since [Resolved #453](docs/src/appendix/resolved/key-named-for-every-table.md) every table's: **names kept by
+  identity, never by a query's position; ~~`()` for an undeclared table so its queries' and intents' bytes never move~~
+  every table's query carries `KeyEncodings`, written by `KeyNaming` (a declared table's order encoding, every other
+  table's partition fields' `OrderedKey` encodings, every partition field an `OrderedKey`); `KeyNames` is what a
+  plain intent carries, `()` for an undeclared table, so **every intent logged before item 453 keeps its bytes**
+  (`queries_and_intents_archive_to_frozen_bytes`); a key's name rides a cluster's log only in the appended `Named`
+  intent, proposed only once wire 26 is activated (`IntentForm::at`), and **apply judges by the form an entry was
+  logged in**, never by what the cluster activated since; a standalone node judges before it logs and logs plain
+  intents; every read and apply of a partition held to the names, a sorted partition its first key's; a mismatched
+  write a refusal, never "not found"; no name of an undeclared table bounded by `MAX_ORDER_KEY`; and
+  `DECLARED_LAYOUT_VERSION` moved with any change to what a declared table's queries or intents archive as**), and since F85 `shared/devices.rs` (a device's spec and report), `shared/poolmap.rs` (the
   pool map, its eras and seats), `shared/pool_placement.rs` (placement, readiness, fitted weights
   and exceptions) and `shared/rendezvous.rs` (the frozen log2 table every weighted choice reads,
   the lead score's too), and since F86 `shared/stripes.rs` (a stripe row's next states, labels and
@@ -921,7 +929,11 @@ Every frame begins with an eight byte header - version, message type, two flag b
 carries the schema fingerprint ([F10](docs/src/features/framing-and-protocol-evolution.md),
 `docs/src/architecture/wire-protocol.md`).
 
-- Client→Server: `[8-byte header][26-byte trace context, if flagged][rkyv-serialized Queries]`
+- Client→Server: `[8-byte header][26-byte trace context, if flagged][rkyv-serialized Queries]`, at
+  `CLIENT_WIRE_VERSION` 6 since [Resolved #453](docs/src/appendix/resolved/key-named-for-every-table.md), every query
+  naming its key beside its identity. **A forward carries a client's bundle whole, so it crosses only between nodes
+  whose data lane grants `CAP_NAMED_BUNDLES_V1`** (optional peer bit 9): a share for a peer up without it is failed by
+  name, one that comes up such a lane is refused, and a link that is down queues as before.
 - Server→Client: `[8-byte header][16-byte query id][48-byte session token, if flagged][16-byte leader hint, if flagged][rkyv-serialized ResponseKinds]`
 - Since [F73](docs/src/features/bodies-across-frames.md) a body longer than a frame is a stream,
   between peers that agreed to `CLIENT_CAP_STREAMS` at the hello: an opener (`Queries` or

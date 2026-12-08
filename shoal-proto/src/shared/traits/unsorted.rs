@@ -7,7 +7,14 @@ use super::{PartitionKeySupport, RkyvSupport, ShoalTableSupport};
 use crate::shared::queries::UnsortedUpdate;
 
 pub trait ShoalUnsortedTable:
-    std::fmt::Debug + Clone + ShoalTableSupport + RkyvSupport + PartitionKeySupport + Sized + DeepSizeOf
+    std::fmt::Debug
+    + Clone
+    + ShoalTableSupport
+    + RkyvSupport
+    + PartitionKeySupport
+    + crate::shared::key_names::KeyNaming
+    + Sized
+    + DeepSizeOf
 {
     ///// The updates that can be applied to this table
     //type Update: RkyvSupport + std::fmt::Debug + Clone;
@@ -86,26 +93,14 @@ pub trait ShoalUnsortedTable:
     /// their order encodings ([F163](../../../../docs/src/features/declared-order.md))
     const DECLARED_ORDER: bool = false;
 
-    /// What this table's queries name their keys by beside their identities: `()`, nothing, for a table
-    /// that declares no order, and its keys' order encodings for one that does, whose keys may share an
-    /// identity in a tablet ([item 441](../../../../docs/src/appendix/resolved/key-named-beside-its-identity.md))
+    /// What this table's plain intents name their keys by: `()`, nothing, for a table that declares no
+    /// order, whose plain intents keep the bytes they had before item 453, and its keys' order encodings
+    /// for one that does ([item 441](../../../../docs/src/appendix/resolved/key-named-beside-its-identity.md))
+    ///
+    /// Every table's queries name their keys by [`KeyEncodings`](crate::shared::key_names::KeyEncodings),
+    /// written by [`KeyNaming`](crate::shared::key_names::KeyNaming)
+    /// ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md)).
     type KeyNames: crate::shared::key_names::KeyNamesSupport;
-
-    /// Name a key by its values beside its identity, as each of this table's queries carries it
-    ///
-    /// A table that declares no order names nothing. One that does pushes the bytes
-    /// [`ShoalUnsortedTable::order_key`] writes for the key's row, whatever their length: the node
-    /// holds a write's name to an encoding's bound, since a conversion into a query cannot fail.
-    ///
-    /// # Arguments
-    ///
-    /// * `values` - The key's values
-    /// * `id` - The key's identity
-    /// * `names` - The query's names, put in order by their builder once every key is pushed
-    fn name_key(values: &Self::PartitionKey, id: u64, names: &mut Self::KeyNames) {
-        // a table that declares no order names nothing
-        let _ = (values, id, names);
-    }
 
     /// Write this row's key's order encoding, its entry's encoding without its cover or a bound
     ///

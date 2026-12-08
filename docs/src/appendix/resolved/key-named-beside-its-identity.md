@@ -108,8 +108,10 @@ live row to that name.**
 
 ## Invariants to uphold
 
-- **An undeclared table's names are zero-sized**, and a new names field goes where a zero-sized field changes no byte;
-  the frozen bytes test fails otherwise.
+- ~~**An undeclared table's names are zero-sized**, and a new names field goes where a zero-sized field changes no byte;
+  the frozen bytes test fails otherwise.~~ Since [Resolved #453](key-named-for-every-table.md) every table's queries
+  carry `KeyEncodings`; an undeclared table's **plain intents'** names are zero-sized, and every intent logged before
+  either fix keeps its bytes (`queries_and_intents_archive_to_frozen_bytes`).
 - **Names are kept by identity, never by a query's position.**
 - **A name is the bytes `order_key` writes for the key's row**, written from the key's values by the same derived code
   on a client and a node.
@@ -121,11 +123,14 @@ live row to that name.**
 
 ## Still open
 
-- **Item 453:** a table that declares no order identifies a partition by its whole key's 64-bit hash, so a colliding
-  insert silently replaces another key's row ([known issues](../known-issues.md#453-a-key-of-an-undeclared-table-whose-whole-hash-another-keys-has-shares-its-partition-and-its-insert-replaces-it)).
+- ~~**Item 453:** a table that declares no order identifies a partition by its whole key's 64-bit hash, so a colliding
+  insert silently replaces another key's row ([resolved](key-named-for-every-table.md)).~~
+  Item 453 is [resolved](key-named-for-every-table.md) (2026-12-08): every table's queries name their keys.
 - **A standalone node keeps no schema to judge its logs by.** One holding a declared table's intent logs from before
-  this fix reads them as torn and must be compacted or wiped first; pre-fix backups of a declared table do not
-  restore. Neither exists outside tests and the lab's freshly bootstrapped side clusters.
+  this fix ~~reads them as torn~~ refuses to open that table, since `scan_keys` passes an intent that does not
+  validate up rather than reading it as torn (found by item 453's review, 2026-12-08), and must be compacted or wiped
+  first; pre-fix backups of a declared table do not restore. Neither exists outside tests and the lab's freshly
+  bootstrapped side clusters.
 - **A get naming both keys of a colliding pair** answers the stored key's row at the first position its identity was
   named in, the gather ordering rows by identity.
 - **Two colliding writes in flight at once on a standalone node** keep F164's window: each is judged before the other
@@ -155,4 +160,5 @@ live row to that name.**
 - [F163](../../features/declared-order.md), the declared identity; [F164](../../features/order-index-at-apply.md),
   the collision refused at insert.
 - [Resolved #436](order-index-follows-its-merges.md), which excluded a refused write's repeats from compaction.
-- Item 453, the same defect on every other table.
+- ~~Item 453, the same defect on every other table.~~ [Resolved #453](key-named-for-every-table.md), the same defect on
+  every other table, which extends these names to every table.

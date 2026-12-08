@@ -800,3 +800,35 @@ pub fn with_devices(mut conf: Conf, devices: &[shoal::shared::devices::DeviceSpe
     }
     conf
 }
+
+/// The names a hand-built query carries of the keys it names: each candidate key whose identity it names, beside
+/// that identity, as a query's builder names them
+/// ([item 453](../../docs/src/appendix/resolved/key-named-for-every-table.md))
+///
+/// # Arguments
+///
+/// * `ids` - The identities the query names
+/// * `candidates` - The keys a test may name
+pub fn names_among<R: shoal::shared::key_names::KeyNaming>(
+    ids: &[u64],
+    candidates: &[R::PartitionKey],
+) -> shoal::shared::key_names::KeyEncodings {
+    // every candidate whose identity the query names, beside it
+    shoal::shared::key_names::name_keys::<R>(candidates.iter().filter_map(|key| {
+        let id = R::get_partition_key_from_values(key);
+        ids.contains(&id).then_some((key, id))
+    }))
+}
+
+/// The names a hand-built query of one row's key carries, beside its identity (item 453)
+///
+/// # Arguments
+///
+/// * `row` - The row whose key the query names
+pub fn row_names<R: shoal::shared::key_names::KeyNaming>(row: &R) -> shoal::shared::key_names::KeyEncodings {
+    // the row's key's name, beside the identity it hashes to
+    let id = row.get_partition_key();
+    let mut name = Vec::new();
+    row.key_name(id, &mut name);
+    shoal::shared::key_names::KeyEncodings::one(id, &name)
+}

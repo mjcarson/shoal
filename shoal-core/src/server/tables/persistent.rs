@@ -118,6 +118,57 @@ pub enum ApplyStep {
     Refused(String),
 }
 
+/// Which form of its intent a cluster's write is proposed as, by the wire its cluster has activated
+///
+/// Every copy applies a command by the form it was logged in, never by what its cluster has activated since,
+/// so every copy decides alike: a plain form is what a build before
+/// [`ROW_BOUND_WIRE_VERSION`](crate::shared::protocol::ROW_BOUND_WIRE_VERSION) reads, a bounded form carries its
+/// update's row bound ([item 378](../../../docs/src/appendix/resolved/update-row-bound.md)), and a named form
+/// carries its key's name beside its identity too, so every copy refuses a write of another key's partition
+/// ([item 453](../../../docs/src/appendix/resolved/key-named-for-every-table.md)). A standalone node judges a write
+/// before it logs it and logs the plain form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntentForm {
+    /// The intent a build before wire 25 reads, its key named in none and its update bound by none
+    Plain,
+    /// An update carries the largest row it may leave
+    Bounded(u64),
+    /// A write of a table that declares no order names its key beside its identity, and an update carries the
+    /// largest row it may leave
+    Named(u64),
+}
+
+impl IntentForm {
+    /// The form a cluster that has activated a wire version proposes its writes in
+    ///
+    /// # Arguments
+    ///
+    /// * `activated` - The wire version the cluster has activated
+    /// * `row_bound` - The largest row an update may leave on this node
+    #[must_use]
+    pub fn at(activated: u8, row_bound: u64) -> Self {
+        use crate::shared::protocol::{KEY_NAMED_WIRE_VERSION, ROW_BOUND_WIRE_VERSION};
+        // the newest form every member reads
+        if activated >= KEY_NAMED_WIRE_VERSION {
+            IntentForm::Named(row_bound)
+        } else if activated >= ROW_BOUND_WIRE_VERSION {
+            IntentForm::Bounded(row_bound)
+        } else {
+            IntentForm::Plain
+        }
+    }
+
+    /// The row bound an update of this form carries, if it carries one
+    #[must_use]
+    pub fn bound(self) -> Option<u64> {
+        // a bounded and a named form both carry it
+        match self {
+            IntentForm::Plain => None,
+            IntentForm::Bounded(bound) | IntentForm::Named(bound) => Some(bound),
+        }
+    }
+}
+
 /// What a partition read left behind for the queries that were parked on it
 ///
 /// A read has three outcomes and only two of them used to be expressible. Before this, a load

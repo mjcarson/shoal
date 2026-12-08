@@ -24,8 +24,9 @@ pub use bucket::Bucket;
 pub use ephemeral::{EphemeralSortedTable, EphemeralUnsortedTable};
 pub use partitions::{walk_validated, CheckedRecord, Look, PartitionBytes, PartitionRead, RecordBytes, SharedRecord};
 pub use persistent::{
-    intent_row, ApplyStep, PartitionLoad, PersistentSortedTable, PersistentUnsortedTable,
+    intent_row, ApplyStep, IntentForm, PartitionLoad, PersistentSortedTable, PersistentUnsortedTable,
 };
+pub(crate) use persistent::order::key_collisions;
 pub use resident::ResidentPartitions;
 
 /// Crate private internals, re-exported so the benches in `shoal/benches` can reach them

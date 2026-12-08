@@ -14,7 +14,7 @@
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::storage::FileSystem;
-use shoal::tables::{Bucket, EphemeralSortedTable, EphemeralUnsortedTable, PersistentUnsortedTable};
+use shoal::tables::{Bucket, EphemeralSortedTable, EphemeralUnsortedTable, PersistentSortedTable, PersistentUnsortedTable};
 use shoal_derive::{db, ShoalSortedTable, ShoalUnsortedTable};
 
 /// A row
@@ -131,6 +131,53 @@ pub struct BoundDb {
     /// The memos
     pub memos: PersistentUnsortedTable<Memo, FileSystem>,
 }
+
+/// A label of one name, a table of one row a partition, keyed by a string a colliding pair can share a hash of
+/// ([item 453](../../../docs/src/appendix/resolved/key-named-for-every-table.md))
+#[derive(
+    Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, Eq, DeepSizeOf,
+)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "CollideDb")]
+pub struct Label {
+    /// The name, the whole key
+    #[shoal(partition)]
+    pub name: String,
+    /// A note a write can filter on and change
+    #[shoal(filter, update)]
+    pub note: String,
+}
+
+/// A mark of one name at a time, a table of many rows a partition, keyed as a label is (item 453)
+#[derive(
+    Debug, Archive, Serialize, Deserialize, Clone, ShoalSortedTable, PartialEq, Eq, DeepSizeOf,
+)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "CollideDb")]
+pub struct Mark {
+    /// The name, the whole key
+    #[shoal(partition)]
+    pub name: String,
+    /// When, which orders a name's marks
+    #[shoal(sort)]
+    pub at: u64,
+    /// A note a write can filter on and change
+    #[shoal(filter, update)]
+    pub note: String,
+}
+
+/// The schema of the colliding keys' tests, served by a cluster built with `.schema("colliding")`, so every other
+/// test keeps `TestDb`'s tables and groups (item 453)
+#[db]
+pub struct CollideDb {
+    /// The labels
+    pub labels: PersistentUnsortedTable<Label, FileSystem>,
+    /// The marks
+    pub marks: PersistentSortedTable<Mark, FileSystem>,
+}
+
+/// Two names whose whole keys' hashes are equal, as `shoal/tests/key_collisions.rs` found and froze them
+pub const COLLIDING: (&str, &str) = ("collide/bd843ea20b2fed14", "collide/5af34fbc2ce85aaa");
 
 /// The bucket `ObjectDb` declares, which a cluster's pools bind to serve that schema
 pub const OBJECT_BUCKET: &str = "Reels";

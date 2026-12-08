@@ -70,8 +70,11 @@ Note the field name `intent_log2` and the block of commented-out `new_writer` co
 pub enum SortedIntents<T: ShoalSortedTable + RkyvSupport> {
     Insert(T),
     Delete { partition_key: u64, sort_key: T::Sort },
-    Update(SortedUpdate<T>),
-    Conditional(SortedConditional<T>), // since F68, a tablet group's log only
+    Update(SortedUpdateIntent<T>),           // its fields an update query's before item 453
+    Conditional(SortedConditionalIntent<T>), // since F68, a tablet group's log only
+    Bounded { bounded: BoundedSortedUpdate<T> },                // since item 378, boxed
+    BoundedConditional { bounded: BoundedSortedConditional<T> }, // since item 378, boxed
+    Named { named: NamedSortedIntent<T> },   // since item 453, past wire 26, boxed
 }
 ```
 
@@ -81,8 +84,11 @@ pub enum SortedIntents<T: ShoalSortedTable + RkyvSupport> {
 pub enum UnsortedIntents<T: ShoalUnsortedTable + RkyvSupport> {
     Insert(T),
     Delete { partition_key: u64, names: T::KeyNames }, // names since item 441
-    Update(UnsortedUpdate<T>),
-    Conditional(UnsortedConditional<T>), // since F68, a tablet group's log only
+    Update(UnsortedUpdateIntent<T>),           // its fields an update query's before item 453
+    Conditional(UnsortedConditionalIntent<T>), // since F68, a tablet group's log only
+    Bounded { bounded: BoundedUnsortedUpdate<T> },                // since item 378, boxed
+    BoundedConditional { bounded: BoundedUnsortedConditional<T> }, // since item 378, boxed
+    Named { named: NamedUnsortedIntent<T> },   // since item 453, past wire 26, boxed
 }
 ```
 
@@ -92,7 +98,17 @@ Both are `#[repr(u8)]`, so the discriminant is one byte. `Conditional` is append
 [F68](../features/conditional-writes.md). A delete and an update name their key beside its identity since
 [Resolved #441](../appendix/resolved/key-named-beside-its-identity.md), `()` for a table that declares no
 order, which archives to no bytes, so such a table's intents are what they were; a declared table's every
-copy holds the row it deletes or updates to the name at apply. A standalone table judges a conditional write before it
+copy holds the row it deletes or updates to the name at apply.
+
+**Every intent a build logged before [Resolved #453](../appendix/resolved/key-named-for-every-table.md) keeps its
+bytes**, so every log written before it reads the same, reef's standalone store and the tmdb cluster's WALs among
+them (`queries_and_intents_archive_to_frozen_bytes`). Every table's queries name their keys since, but a plain
+intent's payloads are intent-only structs with the query structs' old fields (`UnsortedUpdateIntent`,
+`SortedConditionalIntent`, ...), and a key's name rides only `Named`, appended and boxed: a cluster proposes one for
+a write of a table that declares no order once wire 26 is activated, its every copy judging the write by the name,
+and folds and replays it as its plain twin. A standalone table judges every write before it commits and logs the
+plain intent it decided on. A table whose intent does not validate refuses to open, which `scan_keys` reaches
+first, rather than reading it as torn. A standalone table judges a conditional write before it
 commits and logs the plain write it decided on, so its intent log never holds one. A tablet
 group's WAL does hold one, since the write is judged at apply, so the compactor and the replay
 judge it again against the partition they fold and fold it only if it held.

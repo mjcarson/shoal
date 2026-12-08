@@ -587,26 +587,43 @@ pub(crate) fn add(
             }
         }
     });
+    // a declared row names its key by its order encoding, from its key's values, its row and its archived row
+    // alike, which every query of it carries beside its identity (items 441 and 453)
+    stream.extend(quote! {
+        #[automatically_derived]
+        impl ::shoal::shared::key_names::KeyNaming for #name {
+            fn encode_key(
+                values: &<Self as ::shoal::shared::traits::PartitionKeySupport>::PartitionKey,
+                id: u64,
+                key: &mut ::std::vec::Vec<u8>,
+            ) {
+                // the key's encoding as its row's is written, whatever its length: the node holds a write's
+                // name to an encoding's bound
+                ::shoal::shared::order::start_encoding(id, key);
+                #(::shoal::shared::traits::OrderedKey::encode_ordered(#values_place, key);)*
+                #(#values_order_encodes)*
+            }
+
+            fn key_name(&self, id: u64, key: &mut ::std::vec::Vec<u8>) {
+                // the row's order encoding
+                <Self as ::shoal::shared::traits::ShoalUnsortedTable>::order_key(self, id, key);
+            }
+
+            fn key_name_archived(
+                row: &<Self as ::shoal::rkyv::Archive>::Archived,
+                id: u64,
+                key: &mut ::std::vec::Vec<u8>,
+            ) {
+                // the same bytes, read where the row lies archived
+                <Self as ::shoal::shared::traits::ShoalUnsortedTable>::order_key_archived(row, id, key);
+            }
+        }
+    });
     // the items a declared row's ShoalUnsortedTable impl gains
     quote! {
         const DECLARED_ORDER: bool = true;
 
         type KeyNames = ::shoal::shared::key_names::KeyEncodings;
-
-        fn name_key(
-            values: &<Self as ::shoal::shared::traits::PartitionKeySupport>::PartitionKey,
-            id: u64,
-            names: &mut Self::KeyNames,
-        ) {
-            // the key's encoding as its row's is written, in a buffer the thread keeps, named beside its
-            // identity whatever its length: the node holds a write's name to an encoding's bound
-            ::shoal::shared::order::with_scratch(|key| {
-                ::shoal::shared::order::start_encoding(id, key);
-                #(::shoal::shared::traits::OrderedKey::encode_ordered(#values_place, key);)*
-                #(#values_order_encodes)*
-                names.push(id, key);
-            });
-        }
 
         fn order_key(&self, id: u64, key: &mut ::std::vec::Vec<u8>) -> bool {
             // the tablet's bytes, the placement fields' encodings, then the order fields'

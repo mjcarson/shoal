@@ -9,7 +9,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::WriteCondition;
-use crate::shared::key_names::KeyNamesSupport;
+use crate::shared::key_names::KeyEncodings;
 use crate::shared::traits::{RkyvSupport, ShoalTableSupport, ShoalUnsortedTable};
 
 /// The different types of queries for a single datatype
@@ -23,9 +23,10 @@ pub enum UnsortedQuery<T: ShoalUnsortedTable + std::fmt::Debug + RkyvSupport> {
     Delete {
         /// The key of the partition to delete
         key: u64,
-        /// What its key is named by beside its identity, nothing for a table that declares no order
-        /// ([item 441](../../../../docs/src/appendix/resolved/key-named-beside-its-identity.md))
-        names: T::KeyNames,
+        /// What its key is named by beside its identity
+        /// ([item 441](../../../../docs/src/appendix/resolved/key-named-beside-its-identity.md),
+        /// [item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
+        names: KeyEncodings,
     },
     /// Update a row in a shoal
     Update(UnsortedUpdate<T>),
@@ -106,11 +107,12 @@ impl<T: ShoalUnsortedTable + std::fmt::Debug> UnsortedQuery<T> {
 
     /// Why this query's names of its keys cannot be judged, if they cannot
     ///
-    /// A declared table's query names every key it reads or writes beside its identity, in buffers that
-    /// hold together, and a write's names are no longer than an encoding's bound, since its name rides
-    /// the log. A get or an exists naming a key past the bound simply names no row a table holds. A
-    /// table that declares no order names nothing and is never refused
-    /// ([item 441](../../../../docs/src/appendix/resolved/key-named-beside-its-identity.md)).
+    /// Every table's query names every key it reads or writes beside its identity, in buffers that hold
+    /// together. A declared table's write names are no longer than an encoding's bound, since its name rides
+    /// the log; a get or an exists naming a key past the bound simply names no row a table holds. A table
+    /// that declares no order holds its names to no bound, so no key of it is refused for its length
+    /// ([item 441](../../../../docs/src/appendix/resolved/key-named-beside-its-identity.md),
+    /// [item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md)).
     pub fn names_error(&self) -> Option<crate::shared::order::OrderEntryError> {
         use crate::shared::order::{OrderEntryError, MAX_ORDER_KEY};
         // the names a query carries, the keys they must cover, and whether they ride a log
@@ -128,12 +130,12 @@ impl<T: ShoalUnsortedTable + std::fmt::Debug> UnsortedQuery<T> {
                 UnsortedWrite::Update(update) => (&update.names, update.partition_key, true),
             },
         };
-        // every key named, then a write's names held to the bound its log keeps
+        // every key named, then a declared table's write names held to the bound its log keeps
         if !names.covers(std::slice::from_ref(&key)) {
             return Some(OrderEntryError::KeyUnnamed);
         }
         let longest = names.longest();
-        (write && longest > MAX_ORDER_KEY).then_some(OrderEntryError::KeyTooLong(longest))
+        (T::DECLARED_ORDER && write && longest > MAX_ORDER_KEY).then_some(OrderEntryError::KeyTooLong(longest))
     }
 
     /// Whether this query changes the table, and so is proposed through its group's leader
@@ -190,11 +192,12 @@ pub struct UnsortedGet<R: ShoalUnsortedTable> {
     pub limit: Option<usize>,
     /// The subset of each rows fields this get is asking to be answered with
     pub projection: R::Projection,
-    /// What each key is named by beside its identity, nothing for a table that declares no order
+    /// What each key is named by beside its identity
     ///
     /// Kept by identity rather than beside each key, since a get's keys are deduplicated by identity
-    /// before a table reads them ([item 441](../../../../docs/src/appendix/resolved/key-named-beside-its-identity.md)).
-    pub names: R::KeyNames,
+    /// before a table reads them ([item 441](../../../../docs/src/appendix/resolved/key-named-beside-its-identity.md),
+    /// [item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md)).
+    pub names: KeyEncodings,
 }
 
 impl<R: ShoalUnsortedTable> UnsortedGet<R> {
@@ -261,8 +264,8 @@ pub struct UnsortedExists<R: ShoalUnsortedTable> {
     pub partition_key: u64,
     /// Any filters to apply to rows
     pub filters: Option<R::Filters>,
-    /// What its key is named by beside its identity, nothing for a table that declares no order (item 441)
-    pub names: R::KeyNames,
+    /// What its key is named by beside its identity (items 441 and 453)
+    pub names: KeyEncodings,
 }
 
 impl<R: ShoalUnsortedTable> UnsortedExists<R> {
@@ -287,11 +290,11 @@ pub struct UnsortedUpdate<T: ShoalUnsortedTable + RkyvSupport> {
     pub partition_key: u64,
     /// The updates to apply
     pub update: T::UpdateData,
-    /// What its key is named by beside its identity, nothing for a table that declares no order
+    /// What its key is named by beside its identity
     ///
-    /// Carried into a tablet group's log with the update, since every copy holds the row it updates to
-    /// the key it names at apply (item 441).
-    pub names: T::KeyNames,
+    /// Every copy holds the row it updates to the key it names at apply: a declared table's plain update
+    /// intent carries it, and every other table's named intent (items 441 and 453).
+    pub names: KeyEncodings,
 }
 
 impl<T: ShoalUnsortedTable> RkyvSupport for UnsortedUpdate<T> {}
@@ -310,8 +313,8 @@ pub enum UnsortedWrite<T: ShoalUnsortedTable + RkyvSupport> {
     Delete {
         /// The key of the partition to delete
         partition_key: u64,
-        /// What its key is named by beside its identity, nothing for a table that declares no order (item 441)
-        names: T::KeyNames,
+        /// What its key is named by beside its identity (items 441 and 453)
+        names: KeyEncodings,
     },
     /// Update the row stored under a key
     Update(UnsortedUpdate<T>),

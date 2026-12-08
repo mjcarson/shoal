@@ -846,6 +846,8 @@ fn walk_until_evicted(pool: &ShoalPool<WalkDb>, table: &str, partitions: usize) 
 /// new rows and deleted rows over the rows its archive holds
 #[tokio::test]
 async fn resident_changes_shadow_their_archives() -> Result<(), TestError> {
+    // a group's new row over its archive is let in blind, held alone in memory as the test reads it
+    blind_entry_inserts();
     let temp_dir = utils::test_dir();
     // every shard loop evicts what has been compacted, and the intent log is the default's, so
     // what is written after the restart below stays in its log, resident, until the test ends
@@ -1173,6 +1175,16 @@ async fn a_walk_needs_no_principal_on_a_standalone_node() -> Result<(), TestErro
     Ok(())
 }
 
+/// Let the entries' inserts into an evicted partition in without its read, the layout of new rows over an archive
+/// not yet read the tests below make, as every insert made before item 453 and a cluster below wire 26 still makes
+/// ([item 453](../../docs/src/appendix/resolved/key-named-for-every-table.md))
+///
+/// Process-wide but for the entries' table alone, which every test of this binary that writes into an evicted
+/// partition wants so, and which no other test of it writes but into new partitions, where it changes nothing.
+fn blind_entry_inserts() {
+    shoal::server::faults::blind_sorted_inserts(TableId::of("Entry").0, true);
+}
+
 /// Sixty groups of four entries archived and evicted by a restart, then one more row in each of the
 /// first twenty: a sorted partition written before it was read, held alone in memory over its archive
 ///
@@ -1183,6 +1195,9 @@ async fn a_walk_needs_no_principal_on_a_standalone_node() -> Result<(), TestErro
 ///
 /// * `conf` - The node's config, kept for the restarts a test makes after
 async fn partly_read_entries(conf: &shoal::server::conf::Conf) -> Result<(Shoal<WalkDbClient>, ShoalPool<WalkDb>), TestError> {
+    // an insert into an evicted partition is read first since item 453, so the entries' are let in blind, as they
+    // were before it and a cluster below wire 26 still lets them
+    blind_entry_inserts();
     let (client, pool) = utils::start_with_conf::<WalkDb>(conf.clone()).await?;
     // sixty groups of four rows, archived and evicted by a restart
     let entries: Vec<Entry> = (0..60).flat_map(|group| (0..4).map(move |seq| entry(group, seq))).collect();

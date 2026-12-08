@@ -13,6 +13,11 @@
 //! holds for its partition and no other's.** A key named twice is handed back twice, its partition
 //! asked for once a step; a key with no rows is handed back with none.
 //!
+//! **A step asks each identity under one key's name.** Two keys may share an identity, so a step ends
+//! before the first key whose identity it already asks for under another key's name, and that key
+//! starts the next step: an answer's rows of an identity are then its one key's
+//! ([item 453](../../../docs/src/appendix/resolved/key-named-for-every-table.md)).
+//!
 //! **An answer is divided between its keys only once its index describes it**: every row covered
 //! once, by a partition the step asked for, each named once. An answer that is not is refused whole,
 //! never handed out in part.
@@ -35,6 +40,7 @@ use rkyv::rancor::Strategy;
 use rkyv::Archive;
 use shoal_proto::client::{Errors, FromShoal};
 use shoal_proto::shared::protocol::ProtocolError;
+use shoal_proto::shared::key_names::KeyNaming;
 use shoal_proto::shared::traits::{PartitionKeySupport, QuerySupport};
 
 use super::{SendOptions, Shoal, ShoalResponse};
@@ -120,6 +126,8 @@ pub struct KeySteps<'c, S: QuerySupport, T: PartitionKeySupport, R> {
     client: &'c Shoal<S>,
     /// The keys not yet asked for, in the caller's order
     keys: Box<dyn Iterator<Item = T::PartitionKey> + Send + 'c>,
+    /// A key that collided with another of the step before it, which starts the next step (item 453)
+    carry: Option<T::PartitionKey>,
     /// Whether the caller's keys have run out
     keys_done: bool,
     /// What makes a step's get of the keys it names
@@ -143,7 +151,7 @@ where
     S: QuerySupport + Send + Sync,
     S::QueryKinds: Send,
     <S::ResponseKinds as Archive>::Archived: Send + Sync,
-    T: PartitionKeySupport,
+    T: PartitionKeySupport + KeyNaming,
     T::PartitionKey: Clone + Send + 'c,
     R: FromShoal<S>,
     <S::ResponseKinds as Archive>::Archived:
@@ -229,31 +237,24 @@ where
     fn fill(&mut self) {
         // every step past the window would hold its answer before the caller can take it
         while !self.keys_done && self.flight.len() < self.window {
-            // the next step's keys in the caller's order, each with the partition it hashes to
-            let keys: Vec<(T::PartitionKey, u64)> = self
-                .keys
-                .by_ref()
-                .take(self.chunk)
-                .map(|key| {
-                    let partition = T::get_partition_key_from_values(&key);
-                    (key, partition)
-                })
-                .collect();
-            // a step shorter than a chunk means the keys ran out
-            if keys.len() < self.chunk {
+            // the next step's keys in the caller's order, each with the partition it hashes to, cut before a
+            // key that collides with another of the step, and each partition named once
+            let cut = cut_step(
+                &mut self.keys,
+                &mut self.carry,
+                self.chunk,
+                |key| T::get_partition_key_from_values(key),
+                |key, partition, name| T::encode_key(key, partition, name),
+            );
+            // the keys ran out
+            if cut.done {
                 self.keys_done = true;
             }
             // no keys at all leaves nothing to ask
-            if keys.is_empty() {
+            if cut.keys.is_empty() {
                 break;
             }
-            // each partition asked once a step, however often its key was named
-            let mut asked = HashSet::with_capacity(keys.len());
-            let named: Vec<T::PartitionKey> = keys
-                .iter()
-                .filter(|(_, partition)| asked.insert(*partition))
-                .map(|(key, _)| key.clone())
-                .collect();
+            let Cut { keys, named, .. } = cut;
             // the caller's get of them, filters, projection and all
             let query = (self.get)(named);
             let client = self.client;
@@ -321,6 +322,71 @@ where
         // the steps still in flight are dropped, which cancels what each is still owed
         self.flight = FuturesOrdered::new();
     }
+}
+
+/// One step's keys, cut from the caller's
+struct Cut<K> {
+    /// The step's keys in the caller's order, each with the partition it hashes to
+    keys: Vec<(K, u64)>,
+    /// The keys its get names, each partition once
+    named: Vec<K>,
+    /// Whether the caller's keys ran out
+    done: bool,
+}
+
+/// Cut the next step's keys from the caller's: up to a chunk of them, ending before the first key whose
+/// partition the step already asks for under another key's name, which is carried to start the next step
+/// ([item 453](../../../docs/src/appendix/resolved/key-named-for-every-table.md))
+///
+/// A key named again, by the same name, shares its partition with the first, as it always has.
+///
+/// # Arguments
+///
+/// * `source` - The caller's keys not yet asked for
+/// * `carry` - A key carried from the step before, which starts this one, and where one is carried to the next
+/// * `chunk` - The most keys a step names
+/// * `identity` - A key's partition
+/// * `name` - Write a key's name beside its partition
+fn cut_step<K: Clone>(
+    source: &mut dyn Iterator<Item = K>,
+    carry: &mut Option<K>,
+    chunk: usize,
+    identity: impl Fn(&K) -> u64,
+    name: impl Fn(&K, u64, &mut Vec<u8>),
+) -> Cut<K> {
+    let mut cut = Cut {
+        keys: Vec::with_capacity(chunk),
+        named: Vec::with_capacity(chunk),
+        done: false,
+    };
+    // each partition this step asks for, and the name of the key it asks for it
+    let mut asked: HashMap<u64, Vec<u8>> = HashMap::with_capacity(chunk);
+    let mut written = Vec::new();
+    while cut.keys.len() < chunk {
+        // a key carried from the step before first, then the caller's
+        let Some(key) = carry.take().or_else(|| source.next()) else {
+            cut.done = true;
+            break;
+        };
+        let partition = identity(&key);
+        name(&key, partition, &mut written);
+        match asked.get(&partition) {
+            // a partition new to this step is named for this key
+            None => {
+                asked.insert(partition, written.clone());
+                cut.named.push(key.clone());
+                cut.keys.push((key, partition));
+            }
+            // the same key again shares it
+            Some(named) if *named == written => cut.keys.push((key, partition)),
+            // another key of its partition starts the next step
+            Some(_) => {
+                *carry = Some(key);
+                break;
+            }
+        }
+    }
+    cut
 }
 
 /// Where each partition's rows are among a get's answer, judged against what the answer holds
@@ -404,7 +470,7 @@ impl<S: QuerySupport + Sync> Shoal<S> {
         get: impl FnMut(Vec<T::PartitionKey>) -> S::QueryKinds + Send + 'c,
     ) -> KeySteps<'c, S, T, T>
     where
-        T: PartitionKeySupport + FromShoal<S>,
+        T: PartitionKeySupport + KeyNaming + FromShoal<S>,
     {
         self.step_keys_as::<T, T>(keys, get)
     }
@@ -424,12 +490,13 @@ impl<S: QuerySupport + Sync> Shoal<S> {
         get: impl FnMut(Vec<T::PartitionKey>) -> S::QueryKinds + Send + 'c,
     ) -> KeySteps<'c, S, T, R>
     where
-        T: PartitionKeySupport,
+        T: PartitionKeySupport + KeyNaming,
         R: FromShoal<S>,
     {
         KeySteps {
             client: self,
             keys: Box::new(keys.into_iter()),
+            carry: None,
             keys_done: false,
             get: Box::new(get),
             chunk: KEY_STEP_CHUNK,
@@ -452,7 +519,7 @@ mod tests {
 
     use shoal_proto::shared::protocol::ProtocolError;
 
-    use super::runs_of;
+    use super::{cut_step, runs_of};
 
     /// The partitions a get asked for
     ///
@@ -476,6 +543,42 @@ mod tests {
         // an answer of no rows and no runs is an answer too
         let none = runs_of(std::iter::empty(), 0, &asked(&[7])).expect("an empty answer is divided");
         assert!(none.is_empty());
+    }
+
+    /// A step ends before a key whose partition it already asks for under another key's name, which starts the
+    /// next step; the same key again shares its partition, and every key is cut once in the caller's order
+    /// (item 453)
+    #[test]
+    fn a_colliding_key_starts_a_step_of_its_own() {
+        // keys "a", "b" and "c" share partition 7, "z" is 9; a key's name is its bytes
+        let identity = |key: &&str| if *key == "z" { 9 } else { 7 };
+        let name = |key: &&str, _: u64, out: &mut Vec<u8>| {
+            out.clear();
+            out.extend_from_slice(key.as_bytes());
+        };
+        let mut source = ["a", "z", "a", "b", "a", "c"].into_iter();
+        let mut carry = None;
+        let mut steps = Vec::new();
+        loop {
+            let cut = cut_step(&mut source, &mut carry, 4, identity, name);
+            let keys: Vec<&str> = cut.keys.iter().map(|(key, _)| *key).collect();
+            steps.push((keys, cut.named));
+            if cut.done {
+                break;
+            }
+        }
+        assert_eq!(
+            steps,
+            vec![
+                // "a" twice shares its partition, and "b" collides with it
+                (vec!["a", "z", "a"], vec!["a", "z"]),
+                // "b" starts the next step, and "a" collides with it
+                (vec!["b"], vec!["b"]),
+                (vec!["a"], vec!["a"]),
+                // "c" is the last key, and the keys run out after it
+                (vec!["c"], vec!["c"]),
+            ]
+        );
     }
 
     /// An index that does not describe its answer, or names what the get did not ask for, is refused

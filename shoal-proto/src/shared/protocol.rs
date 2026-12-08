@@ -238,7 +238,15 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// update that would grow its row past it alike
 /// ([item 378](../../../docs/src/appendix/resolved/update-row-bound.md)). No frame moved: no node of a cluster
 /// proposes a bounded update until [`ROW_BOUND_WIRE_VERSION`] is activated, since a build before it cannot read one.
-pub const PROTOCOL_VERSION: u8 = 25;
+///
+/// Went to 26 when every table's write came to name its key beside its identity in a tablet group's log, so every
+/// copy refuses alike a write of a key whose identity another key's partition has
+/// ([item 453](../../../docs/src/appendix/resolved/key-named-for-every-table.md)). No peer frame moved: no node of
+/// a cluster proposes a named intent until [`KEY_NAMED_WIRE_VERSION`] is activated, since a build before it cannot
+/// read one, and every intent a build before it logged keeps its bytes. A bundle a client wrote crosses a forward
+/// only between nodes that grant [`peer::CAP_NAMED_BUNDLES_V1`], since its queries' bytes moved with
+/// [`CLIENT_WIRE_VERSION`].
+pub const PROTOCOL_VERSION: u8 = 26;
 
 /// The wire version a cluster has to have activated before it accepts a conditional write
 ///
@@ -345,6 +353,14 @@ pub const SNAPSHOT_PIECES_WIRE_VERSION: u8 = 24;
 /// its start.
 pub const ROW_BOUND_WIRE_VERSION: u8 = 25;
 
+/// The wire version a cluster's nodes name a write's key in its tablet group's log at: below it a write of a table
+/// that declares no order is proposed as the plain intent a build before it reads, its key named in none and
+/// applied unjudged; past it each is proposed as a named intent, carrying its update's row bound too, and every copy
+/// refuses alike a write of a key whose identity another key's live partition has
+/// ([item 453](../../../docs/src/appendix/resolved/key-named-for-every-table.md)). A read is held to its key's name
+/// on every build, and a standalone node judges every write before it logs it.
+pub const KEY_NAMED_WIRE_VERSION: u8 = 26;
+
 /// The oldest wire version a peer of this build is spoken to
 ///
 /// The floor of the range two nodes negotiate over ([F48](../../../docs/src/features/rolling-compatibility.md)):
@@ -368,7 +384,11 @@ pub const MIN_PEER_VERSION: u8 = 4;
 /// Went to 5 when every query of a bundle was archived behind a box, so the archived query enum
 /// has one size whatever tables a schema appends
 /// ([F93](../../../docs/src/features/operations-and-the-real-cluster.md)).
-pub const CLIENT_WIRE_VERSION: u8 = 5;
+///
+/// Went to 6 when every table's query came to name its key beside its identity, so every query but an insert
+/// archives to other bytes ([item 453](../../../docs/src/appendix/resolved/key-named-for-every-table.md)). A
+/// client of 5 and a server of 6 refuse each other by name, at the frame's version and the fingerprint.
+pub const CLIENT_WIRE_VERSION: u8 = 6;
 
 // the floor sits at or below the client lane, which sits at or below the newest version
 const _: () =

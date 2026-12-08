@@ -521,6 +521,7 @@ standalone node always has it.
 | 14 | reclamation and device verbs | 23 | pieces packed past 128 records |
 | 15 | schema extension | 24 | snapshot format 4, partitions in pieces |
 | | | 25 | updates bounded at apply (`RowTooLarge`) |
+| | | 26 | every table's writes named by their key (item 453) |
 
 ### Wire protocol
 
