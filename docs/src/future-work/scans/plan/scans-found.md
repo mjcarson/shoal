@@ -1388,10 +1388,14 @@ nodes:
       what: "A segment's merge runs in a task queue of its own at the write queue's 500 µs goal and gives its shard up between items in every phase, so no poll of it holds a write behind it for milliseconds."
   - id: "I428"
     title: "Item 428: a slim capture keeps every member's scan figures"
-    docs: ["../../../appendix/known-issues.md#428-a-slim-capture-keeps-every-members-scan-figures-for-every-second"]
+    status: done
+    docs: ["../../../appendix/resolved/slim-scan-figures.md"]
     description:
       why: "A slim capture keeps every member's scan figures in every second's sample, even where nothing scans, so most of a slimmed object A/B is figures no report reads."
-      what: "A slim drops the members' scan figures from its nodes' series unless the arm's series are kept, so a slim capture is small enough to commit again."
+      what: "`bench slim --drop-scans` drops every member's scan figures from the nodes' series of every arm, and the store lab's fetches pass it, so an object A/B's slim is small enough to commit again; a slim not asked is as it was."
+      details: "Reproduced on the unfixed tree: a slim kept a sample's `{\"titan\": ScanFigures { driver: .. pages: 1 ..`. The item's fix direction, dropping them unless the arm's series are kept, was rejected with the user: `ab-report.py`, `m23-report.py`, `m27-exit-report.py` and `o191-report.py` read the members' scan figures from slims, several of arms no `--keep-series` names, though the item said none did. M23's drivers capture re-slimmed by today's build is 13.4 MB, 12.0 MB of it scan figures, and 1.4 MB with `--drop-scans`. `stores-lab.sh`'s `fetch` and `ab-fetch` refuse by name an `ADM` built before the flag."
+    acceptance:
+      - unit: { text: "A slim asked drops every sample's scan figures and scan steps by shard, keeps everything else of each sample and compares as the whole capture does; a slim not asked keeps the nodes' series whole", test: "shoaladm/src/bench/store.rs::tests::slim_drops_scan_figures_when_asked", status: met }
   - id: "I433"
     title: "Item 433: a run's trailer whose footer offset and length overflowed was read"
     status: done

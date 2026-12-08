@@ -291,8 +291,9 @@ run's:
 The slim captures are committed in `shoal-spike/results/stores-ab/f155-ssd-rep3/` with every member's scan figures
 taken out of each second's sample of the nodes (`server_series[].scans`, 14.7 KB a sample, which no object report
 reads and which made each file 8.9 MB); the reports read them as they read the captures, byte for byte.
-[Item 428](../appendix/known-issues.md#428-a-slim-capture-keeps-every-members-scan-figures-for-every-second) is the
-slim's.
+~~[Item 428](../appendix/known-issues.md#428-a-slim-capture-keeps-every-members-scan-figures-for-every-second) is the
+slim's.~~ [Resolved #428](../appendix/resolved/slim-scan-figures.md) drops them in the slim itself since 2026-12-08:
+`stores-lab.sh`'s `ab-fetch` passes `bench slim --drop-scans`, so the next object A/B's slims need no script.
 
 The predictions, judged as written: (8) puts within their ranges either side at both sizes, met. (9) gets within
 their ranges either side, met.

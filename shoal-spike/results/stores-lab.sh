@@ -1398,9 +1398,18 @@ side_raw() {
     eval "printf '%s' \"\${$1:-}\""
 }
 
-# a before and after's captures slimmed into the results
+# refuses, by name, an ADM built before `bench slim --drop-scans`, which would refuse every capture
+# it was handed and leave no slim of any (item 428)
+slim_drops_scans() {
+    "$ADM" bench slim --help 2>/dev/null | grep -q -- --drop-scans \
+        || die "$ADM has no bench slim --drop-scans (item 428): build shoaladm in $WT at or after it, or name another with ADM="
+}
+
+# a before and after's captures slimmed into the results, every member's scan figures dropped from
+# the nodes' series, which no object report reads and which were most of a slim (item 428)
 cmd_ab_fetch() {
     tag=$1
+    slim_drops_scans
     mkdir -p "$OUT/stores-ab/$tag"
     for dir in "$LAB"/captures/*/"$tag"-*/; do
         [ -d "$dir" ] || continue
@@ -1410,7 +1419,7 @@ cmd_ab_fetch() {
         case ${name#"$tag"-} in
             *-*-*) continue ;;
         esac
-        "$ADM" bench slim "$dir" -o "$OUT/stores-ab/$tag/$name.json"
+        "$ADM" bench slim "$dir" --drop-scans -o "$OUT/stores-ab/$tag/$name.json"
     done
     ls "$OUT/stores-ab/$tag"
 }
@@ -1420,18 +1429,20 @@ cmd_status() {
     tail -n 5 "$LAB"/run/*.log 2>/dev/null
 }
 
-# every capture of a leg slimmed into the results, the series of the arms the charts draw kept; or
-# only the captures FETCH_ONLY names, space separated, since a leg's directory holds every before
-# and after taken on its devices too
+# every capture of a leg slimmed into the results, the series of the arms the charts draw kept and
+# every member's scan figures dropped (item 428); or only the captures FETCH_ONLY names, space
+# separated, since a leg's directory holds every before and after taken on its devices too
 cmd_fetch() {
     leg=$1
+    slim_drops_scans
     mkdir -p "$OUT/stores/$leg"
     for dir in "$LAB/captures/$leg"/*/; do
         name=$(basename "$dir")
         if [ -n "${FETCH_ONLY:-}" ]; then
             case " $FETCH_ONLY " in *" $name "*) ;; *) continue ;; esac
         fi
-        "$ADM" bench slim "$dir" --keep-series put100/s1m/c16/,get100/s1m/c16/,put100/s4k/c16/ -o "$OUT/stores/$leg/$name.json"
+        "$ADM" bench slim "$dir" --keep-series put100/s1m/c16/,get100/s1m/c16/,put100/s4k/c16/ --drop-scans \
+            -o "$OUT/stores/$leg/$name.json"
     done
 }
 

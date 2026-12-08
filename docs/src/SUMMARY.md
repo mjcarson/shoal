@@ -756,6 +756,7 @@
   - [424. A late retry of an inline put made a replaced or deleted object current again](appendix/resolved/inline-put-retry-after-replace.md)
   - [425. An inline object's write in place or append answered offset 0, not where its bytes went](appendix/resolved/inline-write-offset.md)
   - [426. A node with no object store reclaimed nothing, so its inline objects' retired ids and deleted entries were kept forever](appendix/resolved/reclaim-without-a-store.md)
+  - [428. A slim capture kept every member's scan figures for every second](appendix/resolved/slim-scan-figures.md)
   - [429. A tablet's walk that stopped at its own bound ended its scan page, as if its deadline had passed](appendix/resolved/sub-walks-to-the-pages-bound.md)
   - [430. A scan's answer with no body gave its connection's place back before it was written](appendix/resolved/empty-answers-hold-their-place.md)
   - [431. A client held no scanned row or listed entry to the tablet or the row it came under](appendix/resolved/scanned-keys-held-to-their-page.md)

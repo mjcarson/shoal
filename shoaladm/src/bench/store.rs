@@ -438,6 +438,7 @@ pub fn run_local(project: &ProjectArgs, command: BenchCommand) -> color_eyre::Re
         BenchCommand::Slim {
             capture,
             keep_series,
+            drop_scans,
             out,
             root: root_arg,
         } => {
@@ -449,14 +450,16 @@ pub fn run_local(project: &ProjectArgs, command: BenchCommand) -> color_eyre::Re
             };
             let whole = Capture::read(&path).map_err(|error| eyre!(error))?;
             let keep = keep_series.map(|super::args::List(keep)| keep).unwrap_or_default();
-            let slimmed = slim(&whole, &keep);
+            let slimmed = slim(&whole, &keep, drop_scans);
             std::fs::write(&out, serde_json::to_vec(&slimmed)?)?;
+            // say what was kept, and whether the members' scan figures went
             println!(
-                "{} ({} bytes) is {} slimmed, the series of {} arms kept",
+                "{} ({} bytes) is {} slimmed, the series of {} arms kept{}",
                 out.display(),
                 std::fs::metadata(&out)?.len(),
                 path.display(),
-                slimmed.arms.iter().filter(|arm| arm.runs.iter().any(|run| !run.series.is_empty())).count()
+                slimmed.arms.iter().filter(|arm| arm.runs.iter().any(|run| !run.series.is_empty())).count(),
+                if drop_scans { ", every member's scan figures dropped" } else { "" }
             );
         }
         run @ BenchCommand::Run(_) => return Ok(Some(run)),
@@ -473,14 +476,18 @@ pub fn run_local(project: &ProjectArgs, command: BenchCommand) -> color_eyre::Re
 /// byte totals kept so what is counted per byte sent still is ([F94](../../../docs/src/features/bench-object-endpoints.md))
 ///
 /// Every number `compare` reads comes from a run's windows, devices, memory and totals, never
-/// from its series alone, so a slim capture compares as the whole one does.
+/// from its series alone, so a slim capture compares as the whole one does. The nodes' series
+/// (`server_series`) stay whole, since the scan labs' reports read each member's scan figures
+/// from them in slims, unless `drop_scans` drops those figures from every arm's
+/// ([item 428](../../../docs/src/appendix/resolved/slim-scan-figures.md)).
 ///
 /// # Arguments
 ///
 /// * `capture` - The whole capture
 /// * `keep` - The arms whose series stay, by the start of their ids
+/// * `drop_scans` - Whether every member's scan figures are dropped from each sample of the nodes
 #[must_use]
-pub fn slim(capture: &Capture, keep: &[String]) -> Capture {
+pub fn slim(capture: &Capture, keep: &[String], drop_scans: bool) -> Capture {
     // every run's totals from its series, then the series dropped where not kept
     let mut slimmed = capture.clone();
     for arm in &mut slimmed.arms {
@@ -492,6 +499,14 @@ pub fn slim(capture: &Capture, keep: &[String]) -> Capture {
             });
             if !kept {
                 run.series.clear();
+            }
+            // and the members' scan figures and scan steps by shard, if asked, which leave the
+            // file entirely once empty
+            if drop_scans {
+                for sample in &mut run.server_series {
+                    sample.scans.clear();
+                    sample.scan_shards.clear();
+                }
             }
         }
     }
@@ -582,7 +597,7 @@ mod tests {
             verify_end: None,
             preload_sheds: std::collections::BTreeMap::new(),
         };
-        let slimmed = super::slim(&whole, &["put100/s1m/".to_string()]);
+        let slimmed = super::slim(&whole, &["put100/s1m/".to_string()], false);
         // the series of the arm named, and none of the other
         assert!(slimmed.arms[0].runs.iter().all(|run| run.series.is_empty()));
         assert!(slimmed.arms[1].runs.iter().all(|run| run.series.len() == 3));
@@ -591,6 +606,119 @@ mod tests {
         // and every metric of every arm compares as it did
         let before = shoal_loadgen::compare::compare(&whole, &whole, &[]).unwrap();
         let after = shoal_loadgen::compare::compare(&whole, &slimmed, &[]).unwrap();
+        for (arm_before, arm_after) in before.arms.iter().zip(&after.arms) {
+            assert_eq!(arm_before.metrics.len(), arm_after.metrics.len());
+            for (metric_before, metric_after) in arm_before.metrics.iter().zip(&arm_after.metrics) {
+                assert_eq!(metric_before.baseline, metric_after.candidate, "{} {}", arm_before.id, metric_before.metric);
+            }
+        }
+    }
+
+    /// A slim asked to drops every member's scan figures from each second's sample of the nodes,
+    /// and keeps everything else in them (item 428)
+    #[test]
+    fn slim_drops_scan_figures_when_asked() {
+        use shoal::shared::protocol::stats::{ObjectWork, ScanFigures, ShardScanSteps};
+        use shoal_loadgen::results::{
+            ArmResult, Capture, DatasetFacts, MemberMemory, Provenance, RunResult, ServerSample,
+        };
+        use shoal_loadgen::spec::{ArmId, BenchSpec, EventKind};
+        use shoal_loadgen::window::WindowSummary;
+        // a second of the nodes in which a driver's walk counted its pages, as an object A/B's do
+        let sample = |at_ms: u64| {
+            let mut sample = ServerSample {
+                at_ms,
+                p99_ms: Some(1.5),
+                ..ServerSample::default()
+            };
+            sample.answers_per_sec.insert("put".to_string(), 100.0);
+            sample.memory.insert(
+                "titan".to_string(),
+                MemberMemory {
+                    resident_bytes: 1 << 30,
+                    ..MemberMemory::default()
+                },
+            );
+            sample.objects.insert(
+                "titan".to_string(),
+                ObjectWork {
+                    budget_used: 4096,
+                    ..ObjectWork::default()
+                },
+            );
+            let mut figures = ScanFigures::default();
+            figures.driver.pages = at_ms / 1000 + 1;
+            sample.scans.insert("titan".to_string(), figures);
+            sample.scan_shards.insert(
+                "titan".to_string(),
+                vec![ShardScanSteps {
+                    shard: 0,
+                    cpu: Some(2),
+                    ..ShardScanSteps::default()
+                }],
+            );
+            sample
+        };
+        // one arm of two runs, as compare needs for an interval, a sample every two seconds
+        let mut run: RunResult = serde_json::from_value(serde_json::json!({
+            "run": 0, "order": 0, "started_at": "", "measured": WindowSummary::default(),
+            "warmup": WindowSummary::default(), "series": [], "ended_early": null, "feeds": {}, "wrapped": false,
+            "verify": null, "event": null, "server_series": [], "driver_cpu_peak_pct": 1.0, "progress_dropped": 0
+        }))
+        .unwrap();
+        run.server_series = (0..3).map(|second| sample(second * 2000)).collect();
+        let spec = BenchSpec {
+            runs: 2,
+            ..BenchSpec::default()
+        };
+        let whole = Capture {
+            format: shoal_loadgen::results::FORMAT,
+            label: "x".to_string(),
+            provenance: Provenance::default(),
+            spec_digest: spec.digest(),
+            spec,
+            dataset: DatasetFacts::new(Vec::new()),
+            preload: None,
+            arms: vec![ArmResult {
+                id: ArmId("put100/s4k/c1/none".to_string()),
+                workload: "put100".to_string(),
+                bundle: 1,
+                in_flight: 1,
+                overrides: None,
+                event: EventKind::None,
+                runs: vec![run.clone(), run],
+                rate: None,
+            }],
+            complete: true,
+            error: None,
+            verify_end: None,
+            preload_sheds: std::collections::BTreeMap::new(),
+        };
+        // a slim not asked keeps the nodes' series whole, scan figures and all, since the scan
+        // labs' reports read them from slims
+        let kept = super::slim(&whole, &[], false);
+        assert_eq!(kept.arms[0].runs[0].server_series, whole.arms[0].runs[0].server_series);
+        // a slim asked drops every sample's scan figures, and keeps the rest of each sample
+        let dropped = super::slim(&whole, &[], true);
+        let samples = &dropped.arms[0].runs[0].server_series;
+        assert_eq!(samples.len(), 3);
+        for (sample, kept) in samples.iter().zip(&whole.arms[0].runs[0].server_series) {
+            assert!(sample.scans.is_empty(), "{:?}", sample.scans);
+            assert!(sample.scan_shards.is_empty(), "{:?}", sample.scan_shards);
+            assert_eq!(sample.at_ms, kept.at_ms);
+            assert_eq!(sample.answers_per_sec, kept.answers_per_sec);
+            assert_eq!(sample.p99_ms, kept.p99_ms);
+            assert_eq!(sample.memory, kept.memory);
+            assert_eq!(sample.objects, kept.objects);
+        }
+        // so the file it writes names neither, where the one not asked names both
+        let written = serde_json::to_string(&dropped).unwrap();
+        assert!(!written.contains("\"scans\"") && !written.contains("\"scan_shards\""), "{written}");
+        let whole_written = serde_json::to_string(&kept).unwrap();
+        assert!(whole_written.contains("\"scans\"") && whole_written.contains("\"scan_shards\""));
+        // and every metric compares as it did
+        let before = shoal_loadgen::compare::compare(&whole, &whole, &[]).unwrap();
+        let after = shoal_loadgen::compare::compare(&whole, &dropped, &[]).unwrap();
         for (arm_before, arm_after) in before.arms.iter().zip(&after.arms) {
             assert_eq!(arm_before.metrics.len(), arm_after.metrics.len());
             for (metric_before, metric_after) in arm_before.metrics.iter().zip(&arm_after.metrics) {

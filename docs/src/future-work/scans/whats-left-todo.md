@@ -98,7 +98,8 @@ green: a merge writes a fields record beside each row of inline objects and a wa
 wire 19. Items 424 to 426, three defects of inline objects found on the way, were reproduced and fixed first, and
 item 427 filed; all four are the object storage plan's. Its lab run listed a bucket of 16 KiB objects 2.7 times as
 fast for fields alone on titan and found a put's cost within its ranges either side, and filed item 428, a slim
-capture's size, under *Found on the way, any time*. M26 waits on nothing but M25 now, which is done. ~~**Aggregates
+capture's size, under *Found on the way, any time*, fixed on 2026-12-08 by `bench slim --drop-scans`
+([Resolved #428](../../appendix/resolved/slim-scan-figures.md)). M26 waits on nothing but M25 now, which is done. ~~**Aggregates
 pushed to the shards are under way since 2026-11-17**~~ **Aggregates pushed to the shards are done** (2026-11-17,
 [F156](../../features/shard-aggregates.md)), drawn down to their steps under
 [Aggregates pushed to the shards](#aggregates-pushed-to-the-shards), with items 429 and 430, found and fixed on the

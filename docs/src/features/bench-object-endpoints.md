@@ -144,11 +144,18 @@ Shoal one only with `--allow system` and the facts that differ.
 
 ### Slim captures
 
-`shoaladm bench slim <capture> --keep-series <prefixes> -o <file>` writes a capture again with
+`shoaladm bench slim <capture> --keep-series <prefixes> [--drop-scans] -o <file>` writes a capture again with
 every run's per-second series dropped but the arms named. Each run's byte totals are kept
 (`RunResult::totals`), and every number `compare` reads is unchanged
 (`slim_keeps_every_compared_number`). A full capture of the comparison is about 9 MB, too large
 to commit; a slim one is what the comparison's charts are drawn from.
+
+The nodes' series (`server_series`) are kept whole, since the scan labs' reports read each member's scan figures from
+slims. Since [F123](walk-and-scan-counters.md) each of their
+samples carries every member's scan figures, about 15 KB a sample on three members even where nothing scans, so an
+object A/B slimmed to 8.9 MB a capture (F155's). `--drop-scans` drops them, and each member's scan steps by shard, from
+every sample of every arm, and `compare` reads none of them; `stores-lab.sh`'s `fetch` and `ab-fetch` pass it
+([Resolved #428](../appendix/resolved/slim-scan-figures.md), `slim_drops_scan_figures_when_asked`).
 
 ### The comparison's charts
 
@@ -331,6 +338,7 @@ result), ran every store end to end through the same driver:
 | `a_run_against_local_servers_writes_a_capture` | `shoaladm/src/bench/s3.rs` | `bench s3` against a store does not make its bucket, preload, run, clean up and read back, or writes a capture with a key in it |
 | `keys_never_reach_the_capture` | `shoaladm/src/bench/s3.rs` | A key reaches a spec, or a device is labelled otherwise than a pool device |
 | `slim_keeps_every_compared_number` | `shoaladm/src/bench/store.rs` | A slim capture keeps a series it was told to drop, or `compare` reads another number from it |
+| `slim_drops_scan_figures_when_asked` | `shoaladm/src/bench/store.rs` | A slim asked keeps a sample's scan figures or scan steps by shard, drops anything else of the sample, or compares differently; or a slim not asked drops them (Resolved #428) |
 | `every_fragment_renders_with_no_captures` | `shoal-bench/src/render/stores.rs` | A fragment of the set is missing, or one with nothing behind it does not say so |
 | `rendering_is_deterministic_and_themed` | `shoal-bench/src/render/stores.rs` | Two renders of the same captures differ, a verdict is misjudged, or a colour is drawn past the palette |
 | `differing_specs_refuse_to_render` | `shoal-bench/src/render/stores.rs` | Two captures of a leg that asked for other arms are drawn side by side |

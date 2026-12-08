@@ -44,6 +44,10 @@ pub enum BenchCommand {
         /// The arms whose series are kept, by the start of their ids, comma separated
         #[clap(long, value_parser = list::<String>)]
         keep_series: Option<List<String>>,
+        /// Drop every member's scan figures from each second's sample of the nodes, in every arm:
+        /// for a capture no report reads them from, such as an object A/B (item 428)
+        #[clap(long)]
+        drop_scans: bool,
         /// The file the slim capture is written to
         #[clap(long, short)]
         out: PathBuf,
