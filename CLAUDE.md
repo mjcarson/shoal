@@ -513,7 +513,7 @@ standalone node always has it.
 |---|---|---|---|
 | 7 | conditional and object writes | 16 | chunk files sized by class |
 | 8 | devices committed | 17 | restore drives fenced |
-| 9 | stripes, pinned pools, the object lane | 18 | scans (`CLIENT_CAP_SCANS`, the `scan` grant) |
+| 9 | stripes, pinned pools, the object lane | 18 | scans ([`CLIENT_CAP_SCANS`](code:shoal-proto/src/shared/protocol/scan/frames.rs::CLIENT_CAP_SCANS), the `scan` grant) |
 | 10 | moves and rebuilds | 19 | fields records |
 | 11 | scrubs | 20 | aggregates |
 | 12 | erasure coded pools | 21 | bucket listings |
