@@ -2091,6 +2091,17 @@ pub struct OrderStats {
     /// The tablets marked now, whose ordered pages are refused for now
     #[serde(default)]
     pub pending_tablets: u64,
+    /// The most runs any one index has held at once
+    /// ([O193](../../../../docs/src/appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits))
+    #[serde(default)]
+    pub runs_max: u64,
+    /// Index pages their ranges read from a device
+    /// ([item 484](../../../../docs/src/appendix/resolved/order-index-page-reads-counted.md))
+    #[serde(default)]
+    pub page_reads: u64,
+    /// Index pages their ranges found cached (item 484)
+    #[serde(default)]
+    pub page_hits: u64,
 }
 
 impl OrderStats {
@@ -2116,6 +2127,10 @@ impl OrderStats {
         self.reconciled_entries += other.reconciled_entries;
         self.mismatches += other.mismatches;
         self.pending_tablets += other.pending_tablets;
+        // the most runs is one index's most, and the pages its ranges read sum
+        self.runs_max = self.runs_max.max(other.runs_max);
+        self.page_reads += other.page_reads;
+        self.page_hits += other.page_hits;
     }
 }
 

@@ -1118,6 +1118,9 @@ impl OrderIndex {
             reconciled_entries: self.reconciled.get().1,
             mismatches: self.mismatches.get(),
             pending_tablets: self.pending.borrow().len() as u64,
+            runs_max: figures.runs_max,
+            page_reads: figures.page_reads,
+            page_hits: figures.page_hits,
         }
     }
 
@@ -1321,7 +1324,9 @@ impl OrderIndex {
         // cached, or read and kept, no borrow held across the read
         let cached = self.cache.borrow_mut().get(&(run.id, page)).cloned();
         if let Some(bytes) = cached {
+            // counted on the range and on the index alike (item 484)
             out.page_hits += 1;
+            self.figures.borrow_mut().page_hits += 1;
             return Ok(bytes);
         }
         // a scan's page reads in its place among its device's scan reads, none once its waiter gave it up
@@ -1336,7 +1341,9 @@ impl OrderIndex {
         let bytes = run.read_page(page).await;
         drop(place);
         let bytes = bytes?;
+        // counted on the range and on the index alike (item 484)
         out.page_reads += 1;
+        self.figures.borrow_mut().page_reads += 1;
         self.cache.borrow_mut().put((run.id, page), bytes.clone());
         Ok(bytes)
     }

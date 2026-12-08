@@ -1418,6 +1418,17 @@ nodes:
     description:
       why: "F162 merges by tiering, three runs a level, so a long-lived index holds 14 runs after 1,000 commits and 24 after 100,000, each a covering page's index read and a probe's false positives."
       what: "An index of many commits holds fewer runs, by a log behind its delta or lazy leveling with a size ratio, measured on X21's pages and writes legs first."
+  - id: "I484"
+    title: "Item 484: an order index's figures never counted the pages its ranges read"
+    status: done
+    needs: ["F162"]
+    docs: ["../../../appendix/resolved/order-index-page-reads-counted.md"]
+    description:
+      why: "`OrderFigures::page_reads` and `page_hits` were declared with F162 and never incremented, and `OrderStats` carried neither, so what an index's runs cost a read showed only as a scan's device bytes."
+      what: "Every page an index's range reads from a device or finds cached is counted on the index beside its range, and a node's `OrderStats` carries both and the most runs an index held."
+      details: "Found reading the order index for O193 (2026-12-08) and fixed in the same node."
+    acceptance:
+      - unit: { text: "Two ranges that read pages from the device and found them cached leave the index's figures counting each, the reads and the hits apart", test: "shoal-core/src/server/tables/storage/fs/order_index/tests.rs::an_indexs_range_reads_are_counted_in_its_figures", status: met }
   - id: "O194"
     title: "O194 A shard's allocator walks its whole heap every 10,000 slow allocations"
     optional: true

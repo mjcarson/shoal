@@ -528,6 +528,39 @@ fn a_warmed_range_read_allocates_nothing() {
     });
 }
 
+/// The index's figures count every page its ranges read from a device and every one they found cached, as each
+/// range's own counts do, so what its runs cost a read is seen on the index and not only by the scan that read it
+/// ([item 484](../../../../../../../docs/src/appendix/resolved/order-index-page-reads-counted.md))
+#[test]
+fn an_indexs_range_reads_are_counted_in_its_figures() {
+    let dir = test_dir();
+    let maps = dir.path().to_path_buf();
+    LocalExecutor::default().run(async move {
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index");
+        // a sensor's 2,000 days in each of two runs, so a range reads a page of each
+        for generation in 1..=2u64 {
+            for day in 0..2_000u32 {
+                index.put(&key(5, day), u64::from(day) + generation, &[1; 8], generation).expect("a put");
+            }
+            index.commit(Through::All).await.expect("a commit");
+        }
+        // a first range reads its pages from the device, and the same range again finds them cached
+        let (lower, upper) = (key(5, 0), key(6, 0));
+        let mut read = RangeRead::default();
+        let (mut reads, mut hits) = (0u64, 0u64);
+        for _ in 0..2 {
+            index.range(&lower, &upper, 256, &mut read).await.expect("a range");
+            reads += read.page_reads;
+            hits += read.page_hits;
+        }
+        assert!(reads > 0 && hits > 0, "{reads} pages read and {hits} found cached");
+        // the index counts what its ranges did, the reads and the hits apart
+        let figures = index.figures();
+        assert_eq!((figures.page_reads, figures.page_hits), (reads, hits), "the index's figures against its ranges'");
+        index.close().await.expect("a close");
+    });
+}
+
 /// A commit and a merge give the shard up at least once a page at a step of zero, so neither ever
 /// holds it for more than a page's work
 #[test]

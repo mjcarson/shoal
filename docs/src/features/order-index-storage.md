@@ -51,7 +51,9 @@ product's code and judge it through a lab branch.
   [Resolved #448](../appendix/resolved/order-index-merges-a-level-at-once.md) `start_merges` starts every one the rule allows, each a task
   of its own, and `end_merges` waits for them.
 - **`figures()`** counts the index's commits, merges, rewrites, runs, open generations, delta bytes, page reads and
-  yields, and since Resolved #448 the merges under way and the commits that waited for room. **`close()`** closes every file.
+  yields, and since Resolved #448 the merges under way and the commits that waited for room. Its page reads and
+  hits were declared and never counted until [Resolved #484](../appendix/resolved/order-index-page-reads-counted.md),
+  since which a node's `OrderStats` carries them and the most runs an index held. **`close()`** closes every file.
 
 ## Design choices
 
@@ -387,6 +389,7 @@ europa and titan against this index, beside the same table placed by its whole k
 | `a_ranges_copy_of_its_delta_is_held_to_what_it_can_answer` (Resolved #462) | A range of 256 copies more of a map than it can answer, its removals' share beside its live entries (1,280 before the fix) |
 | `a_range_over_a_newer_maps_removals_answers_the_whole_range` (Resolved #462) | A map's copy stopped at its live entries loses an entry a newer map's removals shadow, or a range stops without moving on |
 | `a_warmed_range_read_allocates_nothing` (Resolved #462) | A range over a map and a run into warmed buffers allocates: its run cursors made anew each range |
+| `an_indexs_range_reads_are_counted_in_its_figures` ([Resolved #484](../appendix/resolved/order-index-page-reads-counted.md)) | A range's page reads and hits are counted on its `RangeRead` alone, the index's figures left at zero |
 | `a_commit_and_a_merge_give_the_shard_up_a_page_at_a_time` | A commit or a merge writes more than a page between polls at a step of zero |
 | `a_unit_its_step_has_no_room_for_waits_for_the_next` (O196) | A unit begins where its cost leaves its step no room: with every unit costing a whole millisecond's step, 19 polls held a commit's 361 units with the old check |
 | `an_index_learns_its_units_costs_within_its_step` (O196) | A kind of unit a commit or a merge does is never learned, or is learned past the step |

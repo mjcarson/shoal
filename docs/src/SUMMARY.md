@@ -791,6 +791,7 @@
   - [474. A partition's pieces folded in one pass](appendix/resolved/pieces-folded-in-one-pass.md)
   - [476. An overlay judged with its archive](appendix/resolved/overlay-judged-with-its-archive.md)
   - [480. Long views scroll to their end](appendix/resolved/long-views-scroll-to-their-end.md)
+  - [484. An order index's page reads counted](appendix/resolved/order-index-page-reads-counted.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)
 - [Review, August 2026](appendix/review-2026-08.md)
 - [Glossary](appendix/glossary.md)
