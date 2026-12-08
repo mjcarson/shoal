@@ -162,7 +162,10 @@ waits for a merge** rather than being refused.
   - its filter and directory, about 1.7 to 1.9 bytes an input entry.
 
   At one merge a level that is about 4/3 of the largest merge's own, more for an index of updates to a small key set:
-  about 36 MB at a million keys over five full levels, beside the delta's charge alone.
+  about 36 MB at a million keys over five full levels, beside the delta's charge alone. Since
+  [O193](../optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits) such an index's oldest run
+  takes in the stretch above it, so it holds fewer levels, and fewer merges at once; but a merge into the oldest reads
+  five inputs, two blocks more.
 - **A commit's steps share the queue with every merge under way.** At nine merges a commit of 35,000 entries, about
   250 steps, waits about 50 ms longer, against commits 0.3 to 1.6 s apart on M27's exit. Not measured.
 - **A shutdown waits out every merge under way** rather than cancelling it, so a level 7 merge at a ninth of the

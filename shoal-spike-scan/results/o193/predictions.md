@@ -2,7 +2,7 @@
 
 Written on 2026-12-08, after side A's sizing round and before any run of the lazy rule, against
 [O193's acceptance](../../../docs/src/appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits).
-`inproc.sh` runs `what_an_index_of_many_commits_costs` (`shoal/tests/order_runs.rs`) on europa: a standalone node
+`inproc.sh` runs [`what_an_index_of_many_commits_costs`](code:shoal/tests/order_runs.rs::what_an_index_of_many_commits_costs) (`shoal/tests/order_runs.rs`) on europa: a standalone node
 of two shards, intent logs rotated at 16 KiB, four million writes a shape, four rounds, sides `tiered` (the rule held
 to tiering, as before O193), `lazy` (a stretch right above the oldest run taken into it once it holds a quarter of
 the oldest run's entries) and `lazy2` (at a half).
@@ -23,7 +23,7 @@ An index of `bounded` holds about 131,000 live keys, at about 157 entries a comm
 
 ## What the model says at this shape
 
-`merge::plan` over 13,500 commits of one size, every merge taken at once (my simulation, the one the plan quotes):
+[`merge::plan`](code:shoal-core/src/server/tables/storage/fs/order_index/merge.rs::plan) over 13,500 commits of one size, every merge taken at once (my simulation, the one the plan quotes):
 
 | | tiering | lazy, R = 4 | lazy, R = 2 |
 | --- | --- | --- | --- |

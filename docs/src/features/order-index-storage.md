@@ -111,6 +111,19 @@ product's code and judge it through a lab branch.
     under way leaves behind it: merges of different levels run at once, one a level, since
     [Resolved #448](../appendix/resolved/order-index-merges-a-level-at-once.md).
   - Removals are dropped only by a merge that makes the oldest run.
+- **The oldest run takes in the stretch of four right above it**
+  ([O193](../appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits), lazy leveling).
+  - Levels count merges, not entries, so by tiering alone an index gains a level each time its commits grow fourfold,
+    even once its live entries stop growing: 24 runs at the most over 100,000 commits whatever the index holds.
+  - So where the stretch the rule chooses lies right above the oldest run, no merge holds that run, the run is of a
+    higher level, and the four hold at least a quarter of its entries (`ABSORB_RATIO`), the merge takes the oldest in
+    too: five inputs, the oldest run's level kept, its removals dropped.
+  - The oldest run still joins a stretch of its own level as tiering has it, so the first merges are tiering's.
+  - An index whose live entries stop growing then stops gaining levels: with 300 commits' worth of live keys, at most
+    13 runs over 100,000 commits for about the same rewrites, in `merge.rs`'s model. While its entries keep growing it
+    holds about a run fewer, for 1.3 more rewrites an entry at 100,000 commits and 29 to 34% more over 64 to 1,000.
+  - Each rewrite of the oldest run grows it by a quarter at least, which is what bounds its rewrites, and what the cap
+    rejected below lacked.
 - **A merge walks its inputs where they lie.**
   - Each input is read 64 KiB at a time, the next block's read in flight on a task of its own while the last is
     walked.
@@ -173,7 +186,18 @@ product's code and judge it through a lab branch.
 - **A cap on the runs, the oldest absorbing the rest once they hold a quarter of it**, the plan's lazy leveling.
   Simulated over commits of one size: with levels growing as log4 of the commits, a fixed cap rewrites the oldest
   run again and again. That is 14 rewrites an entry over 1,000 commits and 161 over 10,000, where tiering rewrites
-  one 3.7 and 5.7 times.
+  one 3.7 and 5.7 times. What [O193](../appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits)
+  took is lazy leveling with a size ratio instead: the oldest takes in only the stretch right above it, and only
+  once that stretch holds a quarter of it.
+- **Leveling above level 2** (O193): levels 0 and 1 tiered, and one run a level above them, merged into as runs
+  arrive. It holds fewer runs even while an index's entries keep growing, 13 at the most over 100,000 commits and 7.7
+  on average against tiering's 24 and 12.0, but rewrites an entry about 1.9 times as often (16 against 8.6), which a
+  merge's 115 to 330 ns an entry rewritten puts on every shard's cpu.
+- **A log behind the delta** (O193), the archive map's way: each job appends and syncs its entries to a log of their
+  own rather than writing a run, and a run is written only past a size cap. At 32 commits a run it holds 8.5 runs on
+  average against 12.0 and rewrites less, but the delta keeps those commits' entries in memory, about 90 MB a table a
+  shard at X21's commits of 35,000 entries, charged to the shard beside its rows; and it adds a durable file, its
+  replay at an open below every generation, reconcile's generation 0 and a merge's own entries to order against.
 - **The map's own rule, merge while the newest holds a quarter of the next.** That is X21's 4.7 to 6.2 rewrites in
   40 s, and it grows as log1.25 of the commits.
 - **A 16 KiB write buffer.** A full buffer is a direct write submitted in the poll that filled it, ~~which cost that
@@ -204,10 +228,12 @@ product's code and judge it through a lab branch.
   generation's entry was committed to, until the install's apply reaches that generation again. M27's install must
   clear the tablet's entries first.~~ Closed by [F165](order-index-carried.md): an install makes its tablets' entries
   what it installed, committed as the newest run, before its log is applied again.
-- **The runs grow with the log of the commits.** That is three a level, 14 after 1,000 commits and 24 after 100,000.
-  ~~Three a level~~ held only where every merge was taken as its commit landed, until
-  [Resolved #447](../appendix/resolved/order-index-merges-strand-no-run.md): titan's index on M27's exit's SSD layout
-  held 51 to 60 runs.
+- **The runs grow with the log of the commits** while an index's entries do. That is three a level, 14 after
+  1,000 commits and 24 after 100,000. ~~Three a level~~ held only where every merge was taken as its commit landed,
+  until [Resolved #447](../appendix/resolved/order-index-merges-strand-no-run.md): titan's index on M27's exit's SSD
+  layout held 51 to 60 runs. Since [O193](../appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits)
+  the oldest run takes in the stretch above it, so an index whose live entries stop growing stops gaining runs; one
+  whose entries keep growing, as a table of readings that only inserts does, holds about a run fewer than before.
   A covering page reads an index page from each run whose span covers its value, and each run's filter adds its
   false positives to a probe's unknowns
   ([O193](../appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits)).
@@ -276,6 +302,11 @@ product's code and judge it through a lab branch.
 - **One merge a level at once, a level any of whose runs a merge holds passed over whole**, each merge a task of its
   own and its stretch given back on every way out; and a commit makes room in its manifest before it seals anything
   ([Resolved #448](../appendix/resolved/order-index-merges-a-level-at-once.md)).
+- **The oldest run takes in only an unheld stretch of four right above it, of a lower level than its own, holding its
+  share of it, and keeps its level**
+  ([O193](../appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits)), so levels never
+  fall and no run of the oldest's level lies newer than such a stretch. A reservation holds all five of its inputs'
+  ids, and a merge is known by its stretch's level, which a level at once and the tests' gate key on.
 
 ## Performance
 
@@ -372,6 +403,26 @@ europa and titan against this index, beside the same table placed by its whole k
   2,835.
 - **A covering ordered page** read 3.7 to 8.9 of the index's pages cold, against the spike's 2.5 to 3.1.
 
+**The oldest run taking in the stretch above it**
+([O193](../appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits), 2026-12-08), in
+process on europa: `what_an_index_of_many_commits_costs` (`shoal/tests/order_runs.rs`), a standalone node of two
+shards whose intent logs rotate at 16 KiB, four million writes making about 13,500 commits an index, four rounds a
+side, the rule held to tiering in the same binary. A covering page is each sampled sensor's first, read cold after a
+restart. Medians:
+
+| | `bounded` tiering | `bounded` lazy | `grow` tiering | `grow` lazy |
+| --- | ---: | ---: | ---: | ---: |
+| most runs an index held | 21 | 15 | 21.5 | 20.5 |
+| runs an index, mean over the load | 10.6 | 8.0 | 10.9 | 10.1 |
+| a covering page's index pages from the device | 6.7 | 2.6 | 7.0 | 5.7 |
+| covering pages a second, one in flight | 654 | 4,729 | 587 | 788 |
+| rewrites an entry | 5.32 | 6.65 | 5.87 | 6.93 |
+| writes a second | 90,491 | 91,414 | 54,626 | 56,810 |
+
+`bounded` writes random days of a fixed set, so its live entries stop growing; `grow` writes a new day every write.
+Every pair of ranges but the most runs on `grow` and the writes a second is disjoint. The record is
+[O193's](../../../shoal-spike-scan/results/o193/README.md).
+
 ## Tests
 
 | Test | What breaks if the feature is reverted |
@@ -396,10 +447,13 @@ europa and titan against this index, beside the same table placed by its whole k
 | `a_units_cost_rises_at_most_a_doubling_and_falls_an_eighth_of_the_gap`, `a_unit_fits_only_what_is_left_of_its_step` (`merge.rs`, O196) | A cost takes a stall's sample whole, passes the step, or is learned while held; or a unit begins past its step's room, or a turn shares a step |
 | `a_range_answers_as_of_its_start_under_a_commit_and_a_merge` | A range sees a commit or a merge that completed under it, or a retired run is never let go |
 | `the_longest_poll_of_a_merge_of_a_million_entries` (ignored) | A poll of a commit or a merge passes 100 µs of its own cpu, its median passes the step by half a microsecond, or its 99th percentile passes a control task's polled beside it (O196) |
-| `many_commits_rewrite_an_entry_once_a_level` (`merge.rs`) | The rule rewrites an entry more than once a level, or holds more than three runs a level |
-| `commits_landing_during_a_merge_strand_no_run` (`merge.rs`, Resolved #447) | With each merge landing a commit late, the runs pass three a level and their levels fall: 2,503 after 10,000 commits under the old rule |
-| `a_commit_during_a_merge_strands_no_run` (Resolved #447) | A commit under a merge leaves four runs of level 1 never merged: five runs at rest where two are due |
-| `one_merge_a_level_holds_the_runs_down` (`merge.rs`, [Resolved #448](../appendix/resolved/order-index-merges-a-level-at-once.md)) | `plan` takes no held runs; or merges a level at once hold more than 32 runs at a merge speed of 16 to 140 commits' entries a commit's time, a level falls, or a commit waiting at a full manifest lets the runs past it |
+| `many_commits_rewrite_an_entry_once_a_level` (`merge.rs`) | At a ratio of zero, tiering alone: the rule rewrites an entry more than once a level, or holds more than three runs a level |
+| `commits_landing_during_a_merge_strand_no_run` (`merge.rs`, Resolved #447) | With each merge landing a commit late, the runs pass three a level and their levels fall: 2,503 after 10,000 commits under the old rule; held for both rules, the oldest taking in a stretch or not (O193) |
+| `a_commit_during_a_merge_strands_no_run` (Resolved #447) | A commit under a merge leaves four runs of level 1 never merged: five runs at rest where two are due. It and the two tests of Resolved #448's row below hold their index to tiering alone (`set_absorb_ratio(0)`, a test's own), since their shapes are tiering's (O193) |
+| `one_merge_a_level_holds_the_runs_down` (`merge.rs`, [Resolved #448](../appendix/resolved/order-index-merges-a-level-at-once.md)) | `plan` takes no held runs; or merges a level at once hold more than 32 runs at a merge speed of 16 to 140 commits' entries a commit's time, a level falls, or a commit waiting at a full manifest lets the runs past it; for both rules (O193), whose slow merges pass a manifest's runs by 20,000 commits where tiering's do by 5,000 |
+| `a_bounded_index_holds_its_runs_by_its_oldest` (`merge.rs`, [O193](../appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits)) | With 300 commits' worth of live keys, the oldest run taking nothing in holds 24 runs over 100,000 commits, not 13 or fewer; or the rule takes a stretch in past its share, below a held oldest run, not right above it, or at a ratio of zero |
+| `a_stretch_above_the_oldest_run_is_taken_into_it` (O193) | Four runs of level 0 holding 1,200 entries above an oldest of 2,000 merge into a run of level 1 beside it, not into it; its removals are kept; or the shape is lost at a reopen |
+| `a_merge_into_the_oldest_under_a_commit_strands_nothing` (O193) | A commit landing while a stretch is taken into the oldest run strands a run, a level falls, or an entry is answered otherwise than the model says |
 | `a_commit_under_a_large_merge_is_merged_with_its_level`, `merges_of_two_levels_run_at_once_on_tasks_of_their_own` (Resolved #448) | Four runs of level 0 beside a merge of level 1 under way are never merged until it ends, or the merges' tasks never run two levels at once and ending them does not wait |
 | `a_commit_past_a_full_manifest_waits_for_a_merge`, `a_commit_with_nothing_to_merge_goes_on_past_its_hold`, `a_merge_dropped_or_failed_gives_its_stretch_back` (Resolved #448) | The 257th commit is refused; or a commit waits for a merge that never comes; or a merge's stretch stays held after it is dropped or fails |
 | `every_flipped_byte_of_a_page_is_refused`, `a_page_whose_checksum_passes_is_still_held_to_its_bounds` (`page.rs`) | A changed page is read, or a page that passes its checksum is read past its bounds |
@@ -415,3 +469,6 @@ europa and titan against this index, beside the same table placed by its whole k
 - [F76](../features/paged-archive-map.md), the paged archive map whose filter it reuses, and whose trailer's
   overflow its review found ([Resolved #433](../appendix/resolved/run-trailer-overflow.md)).
 - [M27](../future-work/scans/milestones.md#m27-ordered-scans-by-declared-order), whose first step it is.
+- [O193](../appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits), the oldest run taking
+  in the stretch above it, and [Resolved #484](../appendix/resolved/order-index-page-reads-counted.md), its page reads
+  counted.

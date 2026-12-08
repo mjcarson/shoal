@@ -6,9 +6,11 @@
 //! time into owned entries, so a poll ran to a millisecond and a half. Here runs merge by tiering: four
 //! of a level into one of the next, so an entry is rewritten once a level, about log4 of the commits that
 //! made it, and an index holds about three runs a level beside those a merge of their level under way waits
-//! behind. Merges of different levels run at once, one a level
-//! ([Resolved #448](../../../../../../../docs/src/appendix/resolved/order-index-merges-a-level-at-once.md)), so a
-//! large merge never holds a small one. A merge walks each input's pages where they
+//! behind; and the oldest run takes in the stretch of four right above it once they hold a quarter of it
+//! ([O193](../../../../../../../docs/src/appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits)),
+//! so an index whose live entries stop growing stops gaining levels. Merges of different levels run at once, one a
+//! level ([Resolved #448](../../../../../../../docs/src/appendix/resolved/order-index-merges-a-level-at-once.md)), so
+//! a large merge never holds a small one. A merge walks each input's pages where they
 //! lie, reads the next 64 KiB of each ahead of its walk, copies an entry's bytes only into the page it
 //! writes, and gives the shard up before any unit of its work that what such units have cost says would
 //! carry its step past [`STEP`] ([`Budget`]).
@@ -16,7 +18,9 @@
 //! A bound on the runs whatever their number of levels, a cap the oldest absorbs the rest at, was
 //! simulated and rejected: with levels growing as log4 of the commits, a fixed cap has the oldest run
 //! rewritten again and again, 14 times an entry over 1,000 commits and 161 over 10,000, where tiering
-//! rewrites one 3.7 and 5.7 times.
+//! rewrites one 3.7 and 5.7 times. The oldest run taking in a stretch is not that cap: it takes in only the
+//! stretch right above it, and only once that stretch holds a quarter of it, so each rewrite of it grows it by a
+//! quarter at least.
 
 use glommio::io::{DmaFile, ReadResult};
 use glommio::{GlommioError, Task};

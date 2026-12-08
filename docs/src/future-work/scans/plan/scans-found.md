@@ -1412,12 +1412,20 @@ nodes:
       what: "Every table's query names its key beside its identity and every read and write holds the partition's live row to it, a colliding insert refused `KeyCollision`; every intent logged today keeps its bytes, names riding forms a cluster logs past wire 26."
   - id: "O193"
     title: "O193 An order index's runs grow as the log of its commits"
+    status: done
     optional: true
     needs: ["F162"]
     docs: ["../../../appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits"]
     description:
       why: "F162 merges by tiering, three runs a level, so a long-lived index holds 14 runs after 1,000 commits and 24 after 100,000, each a covering page's index read and a probe's false positives."
-      what: "An index of many commits holds fewer runs, by a log behind its delta or lazy leveling with a size ratio, measured on X21's pages and writes legs first."
+      what: "An index's oldest run takes in the stretch of four right above it once they hold a quarter of it (lazy leveling, ratio 4), so an index whose live entries stop growing holds a bounded number of runs."
+      details: "Chosen with the user on 2026-12-08 over leveling above level 2 and a log behind the delta. In process on europa, where the live entries stop growing: 15 runs at the most against 21 and a covering page's index reads from the device at 0.39 of tiering's, for 1.25 times the rewrites, the writes a second unmoved. Its record is `shoal-spike-scan/results/o193/README.md`."
+    acceptance:
+      - unit: { text: "`plan` over 100,000 commits with a live set of 300 commits' worth holds at most 13 runs where tiering holds 24, its rewrites within 1.05 times tiering's; while the entries grow it holds no more runs than tiering, its rewrites within tiering's and 1.5; and levels never fall, with merges landing one to three commits late and a level at once at merge speeds 16 to 140", test: "shoal-core/src/server/tables/storage/fs/order_index/merge.rs::tests::a_bounded_index_holds_its_runs_by_its_oldest", status: met }
+      - integration: { text: "The real index takes a stretch of four right above its oldest run into it, dropping its removals; its ranges and probes agree with a model across commits, merges and reopens; and a commit landing under such a merge strands no run", test: "shoal-core/src/server/tables/storage/fs/order_index/tests.rs::a_stretch_above_the_oldest_run_is_taken_into_it", status: met }
+      - performance: { text: "On the harness's bounded shape the most runs an index held falls against the tiered side, the ranges apart: 15 against 21", test: "shoal/tests/order_runs.rs::what_an_index_of_many_commits_costs", status: met }
+      - performance: { text: "On the bounded shape a covering page's index pages read from the device fall against the tiered side, the ranges apart: 2.58 [2.33, 3.41] against 6.72 [5.61, 10.21]", test: "shoal/tests/order_runs.rs::what_an_index_of_many_commits_costs", status: met }
+      - performance: { text: "On the growing shape an entry's rewrites stay within 1.35 times the tiered side's, 6.93 against 5.87, and inserts a second overlap it", test: "shoal/tests/order_runs.rs::what_an_index_of_many_commits_costs", status: met }
   - id: "I484"
     title: "Item 484: an order index's figures never counted the pages its ranges read"
     status: done
