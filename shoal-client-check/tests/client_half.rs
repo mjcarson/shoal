@@ -692,7 +692,6 @@ fn a_client_compiles_a_declared_order_and_its_scan() {
     assert_eq!(Reading::SPREAD, 2);
     // and a get and a delete of a key name it beside its identity, by the bytes its row's key encodes to,
     // which a node holds the partition's row to ([item 441](../../docs/src/appendix/resolved/key-named-beside-its-identity.md))
-    use shoal::shared::key_names::KeyNamesSupport;
     use shoal::shared::queries::UnsortedQuery;
     use shoal_client_check::{OrderCheckDbQueryKinds, ReadingDelete, ReadingGet};
     let row = Reading { sensor: 7, day: 300, value: 1.0 };

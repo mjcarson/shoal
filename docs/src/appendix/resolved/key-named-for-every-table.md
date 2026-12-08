@@ -122,6 +122,44 @@ their bytes, a key is named by its fields' `OrderedKey` encodings, and a sorted 
   stats sum, and a WARN names the table and the identity at every power of two; a declared table's still count in
   its order index's `collisions`.
 
+### What it costs
+
+**On the lab** (titan, Zen1, governor `performance`, 2026-12-08): the tree before (`44a486ae`) against the fix
+(`fb0da259`), each `shoal-workload` built with znver1 and one codegen unit, a standalone node of two shards on cpus 2 and
+4, its client on 6 and 7, `/opt/shoal` wiped before every run; four rounds a side, alternating which side runs first
+(`shoal-spike-scan/results/i453/`). Medians over the rounds `[least, greatest]`:
+
+| Arm | Figure | Before (a) | After (b) | Change | Disjoint |
+| --- | --- | ---: | ---: | ---: | --- |
+| `macro/fanout/evicted/64` | wall ms | 118.3 [116.6, 118.8] | 127.8 [127.1, 129.0] | +8.1% | yes |
+| `macro/fanout/evicted/64` | get p50 µs | 665.0 [646.4, 669.7] | 774.5 [759.3, 788.7] | +16.5% | yes |
+| `macro/fanout/evicted/64` | get p99 µs | 10,783.8 [10,639.8, 11,161.3] | 11,321.1 [11,025.4, 12,119.0] | +5.0% | no |
+| `macro/get_archived` | wall ms | 1,610.1 [1,584.4, 1,699.3] | 1,691.8 [1,616.4, 1,781.4] | +5.1% | no |
+| `macro/get_archived` | get p50 µs | 521.2 [514.5, 550.2] | 544.7 [521.8, 565.9] | +4.5% | no |
+| `macro/get_archived` | get p99 µs | 1,003.4 [964.1, 1,072.9] | 1,060.4 [992.3, 1,202.3] | +5.7% | no |
+| `macro/get_resident` | wall ms | 801.3 [786.3, 824.8] | 872.7 [830.9, 911.1] | +8.9% | yes |
+| `macro/get_resident` | get p50 µs | 238.6 [236.9, 261.0] | 270.7 [239.3, 284.6] | +13.5% | no |
+| `macro/get_resident` | get p99 µs | 448.2 [426.3, 550.6] | 520.7 [474.4, 654.2] | +16.2% | no |
+| `macro/grid/sorted/r50/1024` | wall ms | 2,588.9 [2,533.2, 2,646.6] | 2,603.8 [2,569.0, 2,647.7] | +0.6% | no |
+| `macro/grid/sorted/r50/1024` | read p50 µs | 518.8 [503.9, 543.8] | 512.4 [471.4, 522.6] | -1.2% | no |
+| `macro/grid/sorted/r50/1024` | read p99 µs | 2,555.9 [2,356.4, 3,673.0] | 3,016.6 [2,366.4, 3,822.1] | +18.0% | no |
+| `macro/grid/sorted/r50/1024` | write p50 µs | 7,195.2 [7,036.7, 7,312.8] | 7,212.8 [7,104.9, 7,415.3] | +0.2% | no |
+| `macro/grid/sorted/r50/1024` | write p99 µs | 15,051.0 [14,110.8, 15,865.7] | 15,637.6 [15,152.0, 16,341.1] | +3.9% | no |
+| `macro/grid/unsorted/r50/1024` | wall ms | 2,339.0 [2,302.2, 2,366.5] | 2,344.3 [2,310.8, 2,363.1] | +0.2% | no |
+| `macro/grid/unsorted/r50/1024` | read p50 µs | 170.4 [166.8, 174.6] | 171.1 [163.3, 175.0] | +0.4% | no |
+| `macro/grid/unsorted/r50/1024` | read p99 µs | 389.2 [360.2, 394.0] | 378.2 [357.7, 408.4] | -2.8% | no |
+| `macro/grid/unsorted/r50/1024` | write p50 µs | 6,920.7 [6,636.8, 6,974.9] | 6,891.6 [6,803.3, 6,983.7] | -0.4% | no |
+| `macro/grid/unsorted/r50/1024` | write p99 µs | 14,615.0 [14,417.9, 15,208.1] | 14,357.8 [12,919.6, 16,155.4] | -1.8% | no |
+| `macro/insert_unsorted` | wall ms | 8,807.9 [7,675.2, 9,503.2] | 7,930.0 [6,365.8, 8,554.4] | -10.0% | no |
+| `macro/insert_unsorted` | insert p50 µs | 164,411.0 [121,689.0, 200,181.8] | 128,824.5 [97,887.1, 143,375.2] | -21.6% | no |
+| `macro/insert_unsorted` | insert p99 µs | 586,127.9 [517,990.9, 788,295.5] | 576,317.5 [408,163.1, 651,536.7] | -1.7% | no |
+
+- **A get pays for its names**: a resident get's run 8.9% longer and a get of 64 evicted keys' 8.1%, both disjoint, about
+  1.5 µs a get of one key and 0.3 µs a key of 64; an archived get's 5% is within its ranges. Unattributed, filed as
+  [O217](../optimizations.md#o217-a-get-pays-about-15-µs-on-a-zen1-host-for-its-keys-names).
+- **Writes moved nothing**: the grids' reads and writes and the inserts, an insert's probe of the archive map among
+  them, are within their ranges. No arm inserts into an evicted partition, so the read that asks (O216) is not measured.
+
 ## Alternatives rejected
 
 - **Moving every intent's bytes in place**, as the item's fix direction read. reef's central store on europa is a
@@ -172,8 +210,8 @@ their bytes, a key is named by its fields' `OrderedKey` encodings, and a sorted 
   named in, as for a declared table (item 441).
 - **Two colliding inserts in flight at once on a standalone node** are each judged before the other lands, F164's
   window, on every table now.
-- **The cost** of a name a key on every query and of the read before an insert is measured by the lab's before and
-  after, below once it is taken.
+- **A get pays for its names**, about 1.5 µs a get on a Zen1 host, below; filed as
+  [O217](../optimizations.md#o217-a-get-pays-about-15-µs-on-a-zen1-host-for-its-keys-names).
 
 ## Tests
 

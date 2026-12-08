@@ -7113,3 +7113,15 @@ reads its step's small records in a few runs, short of the mebibyte a cost is le
 | **Blocks** | Nothing |
 | **Tradeoff** | A first-row read is a second read path beside the whole partition's, and a name in the map is bytes a partition in every map and a format moved |
 | **Benchmark** | The lab's before and after of #453: an unsorted overwrite and a sorted insert into partitions evicted under a tight budget, before and after |
+
+### O217. A get pays about 1.5 µs on a Zen1 host for its keys' names
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, unsettled. Found by [Resolved #453](resolved/key-named-for-every-table.md)'s lab A/B (2026-12-08), which made every query name its key: nothing is built for it, and nothing waits on it |
+| **Impact** | **Measured** on titan (Zen1, `performance`, a node of two shards, four rounds a side, `shoal-spike-scan/results/i453/`): `macro/get_resident` took 8.9% longer, disjoint (801 to 873 ms for 48,000 gets of one key, about 1.5 µs a get), and `macro/fanout/evicted/64` 8.1% longer with its p50 16.5% higher, both disjoint (about 0.3 µs a key). `macro/get_archived`'s 5% is within its ranges, and the grids' reads and writes moved nothing |
+| **Difficulty** | Low to moderate, once attributed. The candidates: `KeyEncodings::narrowed`, which builds three new buffers for every shard a get is split to and every partition a get parks on, where a get of one key could keep its names whole; `name_keys`'s sort on the client; the names' deserialization; and a live row's key encoded into a buffer and compared, where an integer key could be compared in place |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | None expected: each candidate keeps the names exact |
+| **Benchmark** | `shoal-spike-scan/results/i453/ab-host.sh`'s `macro/get_resident` and `macro/fanout/evicted/64`, before and after; a profile of a resident get by its callers first (`profile-shards-with-frame-pointers`) |

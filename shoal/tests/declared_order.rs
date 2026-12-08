@@ -253,7 +253,7 @@ where
         >,
     >,
 {
-    use shoal::shared::key_names::{name_key, KeyNamesSupport};
+    use shoal::shared::key_names::name_key;
     // the row's key encoded live, and where it lies archived, the same bytes
     let id = row.get_partition_key();
     assert_eq!(R::get_partition_key_from_values(values), id, "a row and its key share an identity");
@@ -278,7 +278,7 @@ where
 /// ([item 441](../../docs/src/appendix/resolved/key-named-beside-its-identity.md))
 #[test]
 fn a_key_is_named_as_its_row_encodes_it() {
-    use shoal::shared::key_names::{name_key, name_keys, KeyNamesSupport};
+    use shoal::shared::key_names::{name_key, name_keys};
     use shoal::shared::queries::UnsortedQuery;
     // a reading, ascending at a spread of one, and a document, ascending then descending at four
     let first = named_as_its_row(&reading(7, 300), &(7, 300));
