@@ -17,7 +17,9 @@
 //! - `ORDER_RUNS_SHAPES` (`grow,bounded`): `grow` writes every sensor's next day in turn, every write a new
 //!   entry, as X21's readings are; `bounded` writes random days of a fixed set, an insert over a day or a new one
 //!   and one write in eight a delete, so the index's live entries stop growing and its removals pile up.
-//! - `ORDER_RUNS_SIDES` (`tiered`): the sides each round runs, the tree as it is.
+//! - `ORDER_RUNS_SIDES` (`tiered,lazy`): the sides each round runs: `tiered` holds every index to tiering alone, as
+//!   its merges ran before O193 (`faults::hold_lazy_merges`), `lazy` is the tree, its oldest run taking in the stretch
+//!   above it at a quarter of it, and `lazy2` the same at a half (`faults::set_absorb_ratio`).
 //! - `ORDER_RUNS_ROUNDS` (`4`), each round its shapes' sides in turn, the first side moving on by one a round.
 //! - `ORDER_RUNS_SHARDS` (`2`), `ORDER_RUNS_EXCLUDE_CORES` (the physical cores no shard takes, `12,13,14,15`) and
 //!   `ORDER_RUNS_CLIENT_CPUS` (the cpus the client's threads run on, `12,13,14`).
@@ -34,6 +36,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 use serde_json::{json, Value};
 use shoal::client::Shoal;
 use shoal::server::conf::Conf;
+use shoal::server::faults;
 use shoal::shared::identity::TableId;
 use shoal::shared::ordered::{ordered_fingerprint, OrderedSpec};
 use shoal::shared::placement::tablet_range;
@@ -116,11 +119,15 @@ impl Shape {
     }
 }
 
-/// What a run's sides are: the tree as it is
+/// What a run's sides are: the merge rule before O193, the tree, or the tree at another share
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Side {
-    /// The tree as it is
+    /// Every index held to tiering alone (`faults::hold_lazy_merges`)
     Tiered,
+    /// The tree: the oldest run takes in the stretch above it once they hold a quarter of it
+    Lazy,
+    /// The tree at a half of the oldest run (`faults::set_absorb_ratio`)
+    Lazy2,
 }
 
 impl Side {
@@ -133,6 +140,8 @@ impl Side {
         // by the names the environment uses
         match name {
             "tiered" => Some(Side::Tiered),
+            "lazy" => Some(Side::Lazy),
+            "lazy2" => Some(Side::Lazy2),
             _ => None,
         }
     }
@@ -142,15 +151,16 @@ impl Side {
         // as the environment names it
         match self {
             Side::Tiered => "tiered",
+            Side::Lazy => "lazy",
+            Side::Lazy2 => "lazy2",
         }
     }
 
     /// Arm its switches before a node starts
     fn set(self) {
-        // the tree as it is arms nothing
-        match self {
-            Side::Tiered => (),
-        }
+        // tiering alone held, or the share the oldest run takes a stretch in at
+        faults::hold_lazy_merges(self == Side::Tiered);
+        faults::set_absorb_ratio((self == Side::Lazy2).then_some(2));
     }
 }
 
@@ -616,7 +626,7 @@ fn what_an_index_of_many_commits_costs() -> Result<(), TestError> {
         .map(|name| Shape::named(name.trim()).unwrap_or_else(|| panic!("{name} is not a shape")))
         .collect();
     let sides: Vec<Side> = std::env::var("ORDER_RUNS_SIDES")
-        .unwrap_or_else(|_| "tiered".to_owned())
+        .unwrap_or_else(|_| "tiered,lazy".to_owned())
         .split(',')
         .map(|name| Side::named(name.trim()).unwrap_or_else(|| panic!("{name} is not a side")))
         .collect();
@@ -657,5 +667,8 @@ fn what_an_index_of_many_commits_costs() -> Result<(), TestError> {
             }
         }
     }
+    // every switch let go for whatever runs after
+    faults::hold_lazy_merges(false);
+    faults::set_absorb_ratio(None);
     Ok(())
 }

@@ -2428,6 +2428,53 @@ pub fn merge_yields_held() -> bool {
     MERGE_YIELDS_HELD.load(Ordering::Acquire)
 }
 
+/// Whether a test or a measurement holds every order index to tiering alone, as its merges ran before O193
+static LAZY_MERGES_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Hold every order index's merges to tiering alone, or let its oldest run take in the stretch above it again
+/// ([O193](../../../docs/src/appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits))
+///
+/// Held, no index's oldest run takes in a stretch, so one binary measures both rules. An index reads it each time it
+/// plans a merge, so a side is set before its node starts and kept until it stops. Process wide: a test that sets it
+/// runs in a binary of its own or takes a turn.
+///
+/// # Arguments
+///
+/// * `held` - Whether every index merges by tiering alone
+pub fn hold_lazy_merges(held: bool) {
+    LAZY_MERGES_HELD.store(held, Ordering::Release);
+}
+
+/// Whether a test or a measurement holds every order index to tiering alone
+#[must_use]
+pub fn lazy_merges_held() -> bool {
+    // one load
+    LAZY_MERGES_HELD.load(Ordering::Acquire)
+}
+
+/// The share of its oldest run a measurement has a stretch taken in at, in place of `ABSORB_RATIO`, zero for none
+static ABSORB_RATIO_SET: AtomicU64 = AtomicU64::new(0);
+
+/// Have every order index take a stretch into its oldest run at another share of it, or at its own again (O193)
+///
+/// For a measurement of what the share costs in rewrites against the runs it saves; an index reads it each time it
+/// plans a merge. Process wide: a test that sets it runs in a binary of its own or takes a turn.
+///
+/// # Arguments
+///
+/// * `ratio` - The share, as `ABSORB_RATIO` is one, or none for `ABSORB_RATIO`
+pub fn set_absorb_ratio(ratio: Option<u64>) {
+    ABSORB_RATIO_SET.store(ratio.unwrap_or(0), Ordering::Release);
+}
+
+/// The share of its oldest run a measurement has a stretch taken in at, if one does
+#[must_use]
+pub fn absorb_ratio() -> Option<u64> {
+    // one load, zero for none
+    let ratio = ABSORB_RATIO_SET.load(Ordering::Acquire);
+    (ratio > 0).then_some(ratio)
+}
+
 /// The merge queue's goal a measurement names in place of `steps::MERGE_GOAL`, in microseconds, zero for none
 static MERGE_GOAL_US: AtomicU64 = AtomicU64::new(0);
 

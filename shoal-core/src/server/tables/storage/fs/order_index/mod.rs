@@ -19,7 +19,9 @@
 //!   64 KiB while it walks the last ([`merge`]): no entry is ever parsed into an owned value.
 //! - **Runs merge by tiering**, four of a level into one of the next, so an entry is rewritten once a
 //!   level, about log4 of its commits, rather than the map's 4.7 to 6.2 times in X21's 40 s, and an
-//!   index holds at most three runs a level.
+//!   index holds about three runs a level; **and the oldest run takes in the stretch of four right above it** once
+//!   they hold a quarter of it, so an index whose live entries stop growing stops gaining levels
+//!   ([O193](../../../../../../../docs/src/appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits)).
 //! - **Every step holds its shard 20 µs of the wall at most** ([`merge::STEP`]): it plans each unit of its work
 //!   by what that kind has cost and gives the shard up before one that would carry it past
 //!   ([O196](../../../../../../../docs/src/appendix/optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it)).
@@ -57,7 +59,7 @@ use delta::{Cursor, DeltaTree, LeafPool};
 use filter::{key_hash, ChunkPool};
 use key::{admit, Cover, EntryRef, OrderKey, OrderValue};
 use manifest::{Manifest, MOST_RUNS};
-use merge::{merge_runs, plan, Budget, MergePlan, StepCosts, Unit};
+use merge::{merge_runs, plan, Budget, MergePlan, StepCosts, Unit, ABSORB_RATIO, MOST_INPUTS};
 use page::{PageView, PAGE};
 use run::{corrupt, is_not_found, OrderRun, RunWriter};
 
@@ -557,8 +559,9 @@ struct Reservation<I: Deref<Target = OrderIndex>> {
     index: I,
     /// The stretch it merges and the level it makes
     step: MergePlan,
-    /// Its inputs' ids, by which its stretch is given back
-    ids: [u64; FAN_IN],
+    /// Its inputs' ids, by which its stretch is given back: up to five, the oldest run's beside a stretch's four
+    /// (O193), the slots past them zero, which no run's id is
+    ids: [u64; MOST_INPUTS],
     /// Its inputs, newest first, until its merge takes them
     inputs: Vec<Rc<OrderRun>>,
     /// Whether it makes the oldest run, below which a removal hides nothing
@@ -623,7 +626,7 @@ pub struct OrderIndex {
     /// The stretches the merges under way hold, each its inputs' level and their ids: one merge a level at once, and
     /// none taking a run another holds
     /// ([Resolved #448](../../../../../../../docs/src/appendix/resolved/order-index-merges-a-level-at-once.md))
-    reserved: RefCell<Vec<(u8, [u64; FAN_IN])>>,
+    reserved: RefCell<Vec<(u8, [u64; MOST_INPUTS])>>,
     /// A place for each merge under way, so a close waits for every one
     merge_tasks: Rc<Semaphore>,
     /// Whether the index is closing, after which no merge's task starts
@@ -669,6 +672,10 @@ pub struct OrderIndex {
     /// A gate a test shuts on merges of a level and above, each waiting before its install while it is shut
     #[cfg(test)]
     merge_gate: RefCell<Option<(u8, Rc<Cell<bool>>)>>,
+    /// The share of its oldest run a test has this index take a stretch in at, in place of the process's, zero for
+    /// tiering alone, so a test of tiering's shapes is not another's process-wide switch (O193)
+    #[cfg(test)]
+    absorb_ratio: Cell<Option<u64>>,
 }
 
 impl OrderIndex {
@@ -722,6 +729,8 @@ impl OrderIndex {
             fail_merges: Cell::new(0),
             #[cfg(test)]
             merge_gate: RefCell::new(None),
+            #[cfg(test)]
+            absorb_ratio: Cell::new(None),
         };
         // the manifest's runs, each read back whole; one that cannot be read refuses the index
         let loaded = Manifest::load(&index.manifest_path()).await?;
@@ -1944,23 +1953,34 @@ impl OrderIndex {
     ///
     /// * `index` - The index, as the reservation holds it
     fn reserve_due<I: Deref<Target = OrderIndex>>(index: I) -> Option<Reservation<I>> {
+        // the share of its oldest run a stretch is taken in at, none while a measurement holds the rule to tiering
+        // alone (O193)
+        let ratio = match crate::server::faults::lazy_merges_held() {
+            true => 0,
+            false => crate::server::faults::absorb_ratio().unwrap_or(ABSORB_RATIO),
+        };
+        // or the share a test gave this index alone
+        #[cfg(test)]
+        let ratio = index.absorb_ratio.get().unwrap_or(ratio);
         // the rule over every run, each held or not by a merge under way
         let (inputs, step, into_oldest) = {
             let runs = index.runs.borrow();
             let reserved = index.reserved.borrow();
             let shape: Vec<(u8, u64)> = runs.iter().map(|run| (run.level, run.entries)).collect();
             let held: Vec<bool> = runs.iter().map(|run| reserved.iter().any(|(_, ids)| ids.contains(&run.id))).collect();
-            let step = plan(&shape, &held)?;
+            let step = plan(&shape, &held, ratio)?;
             (runs[step.from..step.to].to_vec(), step, step.to == runs.len())
         };
-        // its inputs held from every other merge until it installs them or gives up, and the merges counted
-        let mut ids = [0u64; FAN_IN];
+        // its inputs held from every other merge until it installs them or gives up, every one of them, and the
+        // merges counted; a run's id is never zero, so the slots past them hold none
+        debug_assert!(inputs.len() <= MOST_INPUTS, "a merge of {} runs", inputs.len());
+        let mut ids = [0u64; MOST_INPUTS];
         for (id, run) in ids.iter_mut().zip(&inputs) {
             *id = run.id;
         }
         let merging = {
             let mut reserved = index.reserved.borrow_mut();
-            reserved.push((inputs[0].level, ids));
+            reserved.push((step.stretch, ids));
             reserved.len() as u64
         };
         let mut figures = index.figures.borrow_mut();
@@ -2010,7 +2030,7 @@ impl OrderIndex {
         }
         // a test's gate on merges of this level holds it here, its run written and not installed
         #[cfg(test)]
-        self.wait_at_gate(step.level.saturating_sub(1)).await;
+        self.wait_at_gate(step.stretch).await;
         // installed in its inputs' place, saved first, in a step of its own
         budget.make_room(Unit::Turn).await;
         {
@@ -2300,6 +2320,23 @@ impl OrderIndex {
     #[cfg(test)]
     pub fn gate_merges(&self, level: u8, shut: Rc<Cell<bool>>) {
         *self.merge_gate.borrow_mut() = Some((level, shut));
+    }
+
+    /// Each run's level and entries, newest first, for a test that holds the rule's shapes (O193)
+    #[cfg(test)]
+    pub fn run_shape(&self) -> Vec<(u8, u64)> {
+        self.runs.borrow().iter().map(|run| (run.level, run.entries)).collect()
+    }
+
+    /// Have this index alone take a stretch into its oldest run at a share of it, zero for tiering alone, in place of
+    /// the process's (O193)
+    ///
+    /// # Arguments
+    ///
+    /// * `ratio` - The share, as `ABSORB_RATIO` is one, zero for tiering alone
+    #[cfg(test)]
+    pub fn set_absorb_ratio(&self, ratio: u64) {
+        self.absorb_ratio.set(Some(ratio));
     }
 
     /// Wait while a test's gate is shut on merges of a level

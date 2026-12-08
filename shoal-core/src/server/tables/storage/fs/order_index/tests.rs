@@ -687,6 +687,8 @@ fn a_commit_during_a_merge_strands_no_run() {
     LocalExecutor::default().run(async move {
         let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index");
         index.set_step(Duration::ZERO);
+        // tiering's shapes, the oldest run taking nothing in (O193)
+        index.set_absorb_ratio(0);
         // a generation's 500 days of its own value, committed
         let mut model = Model::new();
         let mut write = |index: &OrderIndex, generation: u64| {
@@ -732,6 +734,8 @@ fn a_commit_under_a_large_merge_is_merged_with_its_level() {
     LocalExecutor::default().run(async move {
         let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index");
         index.set_step(Duration::ZERO);
+        // tiering's shapes, the oldest run taking nothing in (O193)
+        index.set_absorb_ratio(0);
         let mut model = Model::new();
         // sixteen generations of 300 days of their own value, every four merged into a run of level 1
         for generation in 1..=16u64 {
@@ -910,6 +914,8 @@ fn merges_of_two_levels_run_at_once_on_tasks_of_their_own() {
     LocalExecutor::default().run(async move {
         let index = Rc::new(OrderIndex::open(&maps, "Shard-0").await.expect("an index"));
         index.set_step(Duration::ZERO);
+        // tiering's shapes, the oldest run taking nothing in (O193)
+        index.set_absorb_ratio(0);
         let mut model = Model::new();
         let write = |index: &OrderIndex, model: &mut Model, generation: u64| {
             for day in 0..200u32 {
@@ -953,6 +959,126 @@ fn merges_of_two_levels_run_at_once_on_tasks_of_their_own() {
         OrderIndex::start_merges(&index);
         assert_eq!(index.figures().merging, 0);
         assert!(index.merge_due().await.expect("no merge").is_none());
+        index.close().await.expect("a close");
+    });
+}
+
+/// Write a generation's puts of its own days and its removals of an older generation's, into a model too
+///
+/// # Arguments
+///
+/// * `index` - The index
+/// * `model` - The model
+/// * `generation` - The generation, whose value the puts are of
+/// * `puts` - How many days it puts
+/// * `removes` - An older generation and how many of its days it removes, if any
+fn put_and_remove(index: &OrderIndex, model: &mut Model, generation: u64, puts: u32, removes: Option<(u64, u32)>) {
+    // its own days, then the older one's removals
+    for day in 0..puts {
+        let encoding = key(generation, day);
+        index.put(&encoding, u64::from(day), &[], generation).expect("a put");
+        model.insert(encoding, Some((u64::from(day), Vec::new())));
+    }
+    if let Some((older, days)) = removes {
+        for day in 0..days {
+            let encoding = key(older, day);
+            index.remove(&encoding, generation).expect("a removal");
+            model.insert(encoding, None);
+        }
+    }
+}
+
+/// A stretch of four runs right above the oldest run, holding a quarter of its entries or more, is taken into it: the
+/// merge keeps the oldest run's level and drops the removals, and the index answers as the model does; a stretch
+/// holding less than a quarter of it is merged above it as tiering has it, and the shape survives a reopen
+/// ([O193](../../../../../../../docs/src/appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits))
+#[test]
+fn a_stretch_above_the_oldest_run_is_taken_into_it() {
+    let dir = test_dir();
+    let maps = dir.path().to_path_buf();
+    LocalExecutor::default().run(async move {
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index");
+        index.set_step(Duration::ZERO);
+        index.set_absorb_ratio(super::merge::ABSORB_RATIO);
+        let mut model = Model::new();
+        // four commits of 500 days each, merged as tiering has it into the oldest run, of level 1
+        for generation in 1..=4u64 {
+            put_and_remove(&index, &mut model, generation, 500, None);
+            index.commit(Through::Generation(generation)).await.expect("a commit");
+        }
+        index.merge_due().await.expect("a merge").expect("four of level 0 are due");
+        assert_eq!(index.run_shape(), vec![(1, 2_000)]);
+        // four more of 200 days each and 100 removals of an older generation's, 1,200 entries against its 2,000
+        for generation in 5..=8u64 {
+            put_and_remove(&index, &mut model, generation, 200, Some((generation - 4, 100)));
+            index.commit(Through::Generation(generation)).await.expect("a commit");
+        }
+        assert_eq!(index.run_shape(), vec![(0, 300), (0, 300), (0, 300), (0, 300), (1, 2_000)]);
+        // taken into the oldest run, its level kept and every removal dropped with the days it removed
+        index.merge_due().await.expect("a merge").expect("the stretch is due");
+        assert_eq!(index.run_shape(), vec![(1, 2_000 + 800 - 400)]);
+        assert!(index.merge_due().await.expect("no merge").is_none());
+        agrees(&index, &model).await;
+        // four commits of 10 days each, 40 entries against its 2,400, merged above it as tiering has it
+        for generation in 9..=12u64 {
+            put_and_remove(&index, &mut model, generation, 10, None);
+            index.commit(Through::Generation(generation)).await.expect("a commit");
+        }
+        index.merge_due().await.expect("a merge").expect("four of level 0 are due");
+        assert_eq!(index.run_shape(), vec![(1, 40), (1, 2_400)]);
+        agrees(&index, &model).await;
+        // the shape and the answers survive a reopen
+        index.close().await.expect("a close");
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index reopened");
+        assert_eq!(index.run_shape(), vec![(1, 40), (1, 2_400)]);
+        agrees(&index, &model).await;
+        index.close().await.expect("a close");
+    });
+}
+
+/// A merge taking a stretch into the oldest run while a commit lands newer than it strands nothing: the commit's run
+/// lies above the merged oldest, levels never fall, the next stretch is taken in too, and every entry is answered as
+/// the model says ([O193](../../../../../../../docs/src/appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits))
+#[test]
+fn a_merge_into_the_oldest_under_a_commit_strands_nothing() {
+    let dir = test_dir();
+    let maps = dir.path().to_path_buf();
+    LocalExecutor::default().run(async move {
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index");
+        index.set_step(Duration::ZERO);
+        index.set_absorb_ratio(super::merge::ABSORB_RATIO);
+        let mut model = Model::new();
+        // the oldest run of level 1, and a stretch of four above it holding its share
+        for generation in 1..=4u64 {
+            put_and_remove(&index, &mut model, generation, 400, None);
+            index.commit(Through::Generation(generation)).await.expect("a commit");
+        }
+        index.merge_due().await.expect("a merge").expect("four of level 0 are due");
+        for generation in 5..=8u64 {
+            put_and_remove(&index, &mut model, generation, 300, Some((generation - 4, 50)));
+            index.commit(Through::Generation(generation)).await.expect("a commit");
+        }
+        // the merge into the oldest held at its gate while a ninth commit lands newer than its inputs
+        let shut = Rc::new(Cell::new(true));
+        index.gate_merges(0, shut.clone());
+        put_and_remove(&index, &mut model, 9, 300, None);
+        let merged = index.merge_due();
+        let committed = async {
+            index.commit(Through::Generation(9)).await.expect("a commit");
+            shut.set(false);
+        };
+        let (merged, ()) = futures::join!(merged, committed);
+        assert!(merged.expect("a merge").is_some(), "the stretch was due");
+        assert_eq!(index.run_shape(), vec![(0, 300), (1, 1_600 + 1_200 - 200)]);
+        agrees(&index, &model).await;
+        // three more commits, and the four of level 0 are taken in too
+        for generation in 10..=12u64 {
+            put_and_remove(&index, &mut model, generation, 300, None);
+            index.commit(Through::Generation(generation)).await.expect("a commit");
+        }
+        while index.merge_due().await.expect("a merge").is_some() {}
+        assert_eq!(index.run_shape(), vec![(1, 2_600 + 1_200)]);
+        agrees(&index, &model).await;
         index.close().await.expect("a close");
     });
 }

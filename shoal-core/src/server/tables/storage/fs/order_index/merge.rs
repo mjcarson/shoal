@@ -44,6 +44,15 @@ pub const CHECK_ENTRIES: usize = 16;
 /// The runs of one level merged into one of the next
 pub const FAN_IN: usize = 4;
 
+/// The most runs one merge takes: a stretch of [`FAN_IN`], and the oldest run below it when it takes them in
+/// ([O193](../../../../../../../docs/src/appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits))
+pub const MOST_INPUTS: usize = FAN_IN + 1;
+
+/// How small a share of the oldest run's entries a stretch right above it may hold and still be taken into it: a
+/// quarter, so each time the oldest run is rewritten it grows by a quarter at least
+/// ([O193](../../../../../../../docs/src/appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits))
+pub const ABSORB_RATIO: u64 = 4;
+
 /// The least a cost is raised by a sample above it, a quarter microsecond, so a cost learned at nothing can
 /// still grow
 const LEARN_FLOOR_NS: u64 = 256;
@@ -341,30 +350,47 @@ pub struct MergePlan {
     pub to: usize,
     /// The level the merged run takes
     pub level: u8,
+    /// The level of the stretch of four the rule chose, one below `level` unless the oldest run takes them in
+    pub stretch: u8,
 }
 
-/// The merge an index's runs are due, if any: tiering over adjacent runs
+/// The merge an index's runs are due, if any: tiering over adjacent runs, the oldest run taking in the stretch
+/// right above it once that stretch holds its share of it
 ///
 /// The oldest four adjacent runs of the lowest level that has four make one of the next, so levels never
-/// fall from the newest run to the oldest, an index holds at most three runs a level beside the commits a
-/// merge under way waits for, and an entry is rewritten once a level. ~~The newest four of one level~~ were
+/// fall from the newest run to the oldest, ~~an index holds at most three runs a level beside the commits a
+/// merge under way waits for~~, and an entry is rewritten once a level. ~~The newest four of one level~~ were
 /// the rule until item 447: a merge runs on a task of its own, so a commit that lands while it is under way
 /// puts a run of level 0 newest, the four its install leaves of the next level were never the newest four,
 /// and every merge after made a level fall and stranded a run, past the manifest's 256 by the thousandth
 /// commit where each merge landed a commit late.
 ///
+/// **Lazy leveling** (O193). Levels count merges, not entries, so by tiering alone an index gains a level each
+/// time its commits grow fourfold, even when its live entries stop growing, and holds about three runs a level.
+/// So where the stretch chosen lies right above the oldest run, no merge holds that run, the run is of a higher
+/// level, and the stretch holds at least a `ratio`th of its entries, the merge takes the oldest run in too: five
+/// inputs, the oldest run's level kept, and its removals dropped. An index whose live entries stop growing then
+/// stops gaining levels, since its oldest run takes in each stretch that reaches it, and above the oldest run it
+/// holds about three runs a level. Each time the oldest run is rewritten it grows by its share at least, which is
+/// what bounds its rewrites, where a cap on the runs had it absorb every stretch and rewrote it ever more often
+/// (F162's alternatives). The oldest run still joins a stretch of its own level as tiering has it, so the first
+/// merges are tiering's.
+///
 /// Merges run at once, one a level: a level any of whose runs a merge under way holds is passed over whole, and no
 /// stretch holding a held run is taken (item 448). Passing over only the held runs would not do: of a level's
 /// runs, a newer four merged while its oldest four do would land a run of the next level above runs of their own,
 /// and the level would fall. A level's merge under way already takes its oldest four, so every run older than them
-/// is of a higher level, and a merge of a lower level lands newer than them.
+/// is of a higher level, and a merge of a lower level lands newer than them. A stretch taken into the oldest run
+/// holds its own level and the oldest's, and no run of the oldest's level lies newer than it.
 ///
 /// # Arguments
 ///
 /// * `runs` - Each run's level and entries, newest first
 /// * `held` - Whether a merge under way holds each run, by its place; a run past its end is held by none
+/// * `ratio` - The share of the oldest run's entries a stretch right above it takes it in at, as [`ABSORB_RATIO`]
+///   is; zero for tiering alone, as before O193
 #[must_use]
-pub fn plan(runs: &[(u8, u64)], held: &[bool]) -> Option<MergePlan> {
+pub fn plan(runs: &[(u8, u64)], held: &[bool], ratio: u64) -> Option<MergePlan> {
     // fewer than four runs merge nothing
     if runs.len() < FAN_IN {
         return None;
@@ -394,11 +420,23 @@ pub fn plan(runs: &[(u8, u64)], held: &[bool]) -> Option<MergePlan> {
                     from,
                     to: from + FAN_IN,
                     level: level.saturating_add(1),
+                    stretch: level,
                 },
             ));
         }
     }
-    chosen.map(|(_, step)| step)
+    let (_, mut step) = chosen?;
+    // a stretch right above an unheld oldest run of a higher level, holding its share of it, is taken into it
+    let oldest = runs.len() - 1;
+    if ratio > 0 && step.to == oldest && !held_at(oldest) {
+        let (oldest_level, oldest_entries) = runs[oldest];
+        let entries: u64 = runs[step.from..step.to].iter().map(|(_, entries)| *entries).sum();
+        if oldest_level > step.stretch && entries.saturating_mul(ratio) >= oldest_entries {
+            step.to = runs.len();
+            step.level = oldest_level;
+        }
+    }
+    Some(step)
 }
 
 /// A run being walked by a merge: a block of its pages in hand, the next read ahead
@@ -612,7 +650,7 @@ pub async fn merge_runs(
 
 #[cfg(test)]
 mod tests {
-    use super::{fits_in, learned, plan, StepCosts, Unit, FAN_IN, LEARN_FLOOR_NS};
+    use super::{fits_in, learned, plan, MergePlan, StepCosts, Unit, ABSORB_RATIO, FAN_IN, LEARN_FLOOR_NS, MOST_INPUTS};
 
     /// A unit's cost takes a higher sample, but at most a doubling and a quarter microsecond more, lowers by an
     /// eighth of the gap, and is held to the step
@@ -669,7 +707,8 @@ mod tests {
         assert!(!fits_in(true, 0, Unit::Merged, 1, 0));
     }
 
-    /// Tiering over many equal commits rewrites an entry once a level and holds three runs a level
+    /// Tiering over many equal commits rewrites an entry once a level and holds three runs a level, as the rule does
+    /// at a ratio of zero (O193 holds it so)
     #[test]
     fn many_commits_rewrite_an_entry_once_a_level() {
         // commits of one size, each a run of level 0, every merge the rule asks for taken at once
@@ -679,7 +718,7 @@ mod tests {
         for commits in 1..=10_000u64 {
             runs.insert(0, (0, commit));
             committed += commit;
-            while let Some(step) = plan(&runs, &[]) {
+            while let Some(step) = plan(&runs, &[], 0) {
                 let entries: u64 = runs[step.from..step.to].iter().map(|(_, entries)| *entries).sum();
                 merged += entries;
                 runs.splice(step.from..step.to, [(step.level, entries)]);
@@ -699,11 +738,11 @@ mod tests {
             }
         }
         // fewer than four of a level merge nothing, and four of one do
-        assert_eq!(plan(&[(0, 1); FAN_IN - 1], &[]), None);
-        assert_eq!(plan(&[(0, 1), (0, 1), (0, 1), (1, 1)], &[]), None);
-        assert_eq!(plan(&[(0, 1); FAN_IN], &[]).map(|step| (step.from, step.to, step.level)), Some((0, FAN_IN, 1)));
+        assert_eq!(plan(&[(0, 1); FAN_IN - 1], &[], 0), None);
+        assert_eq!(plan(&[(0, 1), (0, 1), (0, 1), (1, 1)], &[], 0), None);
+        assert_eq!(plan(&[(0, 1); FAN_IN], &[], 0).map(|step| (step.from, step.to, step.level)), Some((0, FAN_IN, 1)));
         // four of a level under a newer run of a lower one merge, the oldest four of five, the lowest level first
-        let shape = |runs: &[(u8, u64)]| plan(runs, &[]).map(|step| (step.from, step.to, step.level));
+        let shape = |runs: &[(u8, u64)]| plan(runs, &[], 0).map(|step| (step.from, step.to, step.level));
         assert_eq!(shape(&[(0, 1), (1, 1), (1, 1), (1, 1), (1, 1), (3, 1)]), Some((1, 5, 2)));
         assert_eq!(shape(&[(1, 1); 5]), Some((1, 5, 2)));
         assert_eq!(shape(&[(0, 1), (0, 1), (0, 1), (0, 1), (1, 1), (1, 1), (1, 1), (1, 1)]), Some((0, 4, 1)));
@@ -712,13 +751,14 @@ mod tests {
     /// Commits landing while a merge is under way strand no run: over 10,000 commits, with each merge installed
     /// only once `lag` more commits have landed newer than its inputs, as a merge on its own task is, the runs
     /// stay three a level and those commits, and their levels never fall from the newest to the oldest
-    /// ([item 447](../../../../../../../docs/src/appendix/known-issues.md))
+    /// ([item 447](../../../../../../../docs/src/appendix/known-issues.md)), by tiering alone and with the oldest run
+    /// taking in the stretch above it (O193)
     #[test]
     fn commits_landing_during_a_merge_strand_no_run() {
-        for lag in 1..=3u64 {
+        for (lag, ratio) in (1..=3u64).flat_map(|lag| [(lag, 0), (lag, ABSORB_RATIO)]) {
             // the runs newest first, and the merge under way: its inputs' place and the commits it waits for
             let mut runs: Vec<(u8, u64)> = Vec::new();
-            let mut merging: Option<(super::MergePlan, u64)> = None;
+            let mut merging: Option<(MergePlan, u64)> = None;
             let mut most = 0;
             for commits in 1..=10_000u64 {
                 // a commit's run lands newest, so a merge's inputs lie one further from the newest
@@ -738,7 +778,7 @@ mod tests {
                             merging = None;
                         }
                         Some(_) => break,
-                        None => match plan(&runs, &[]) {
+                        None => match plan(&runs, &[], ratio) {
                             Some(step) => merging = Some((step, lag)),
                             None => break,
                         },
@@ -749,12 +789,12 @@ mod tests {
                 most = most.max(runs.len());
                 assert!(
                     runs.len() as u64 <= 3 * levels + lag + 1,
-                    "{} runs of {levels} levels after {commits} commits, each merge landing {lag} commits late",
+                    "{} runs of {levels} levels after {commits} commits, each merge landing {lag} commits late, ratio {ratio}",
                     runs.len()
                 );
-                assert!(runs.windows(2).all(|pair| pair[0].0 <= pair[1].0), "a level fell: {runs:?}");
+                assert!(runs.windows(2).all(|pair| pair[0].0 <= pair[1].0), "a level fell at ratio {ratio}: {runs:?}");
             }
-            assert!(most <= 32, "{most} runs at the most, each merge landing {lag} commits late");
+            assert!(most <= 32, "{most} runs at the most, each merge landing {lag} commits late, ratio {ratio}");
         }
     }
 
@@ -768,13 +808,14 @@ mod tests {
     /// * `speed` - The entries every merge under way reads together in a commit's time
     /// * `commits` - How many commits' times it runs
     /// * `hold` - The runs at which a commit waits for a merge rather than landing, if any
-    fn levels_at_once(speed: u64, commits: u64, hold: Option<usize>) -> (usize, u64) {
+    /// * `ratio` - The share of the oldest run a stretch right above it is taken in at, zero for tiering alone (O193)
+    fn levels_at_once(speed: u64, commits: u64, hold: Option<usize>, ratio: u64) -> (usize, u64) {
         // a commit's time of one merge's work in units every count of merges up to sixteen divides
         const SCALE: u64 = 720_720;
         // the runs newest first as their id, level, entries and whether a merge holds them, and each merge under way
-        // as its inputs' ids, the level it makes and the work it has left
+        // as its inputs' ids, the level it makes, the level of the stretch it took and the work it has left
         let mut runs: Vec<(u64, u8, u64, bool)> = Vec::new();
-        let mut merges: Vec<([u64; FAN_IN], u8, u64)> = Vec::new();
+        let mut merges: Vec<(Vec<u64>, u8, u8, u64)> = Vec::new();
         let (mut next_id, mut most, mut landed) = (0u64, 0usize, 0u64);
         for _ in 0..commits {
             // a commit lands newest, unless it waits at the runs a manifest names
@@ -787,46 +828,49 @@ mod tests {
             if !merges.is_empty() {
                 let share = speed * SCALE / merges.len() as u64;
                 for merge in &mut merges {
-                    merge.2 = merge.2.saturating_sub(share);
+                    merge.3 = merge.3.saturating_sub(share);
                 }
             }
             loop {
                 // every merge that is done installed in its inputs' place, found by their ids
-                merges.retain(|(ids, level, left)| {
+                merges.retain(|(ids, level, _, left)| {
                     if *left > 0 {
                         return true;
                     }
                     let from = runs.iter().position(|run| run.0 == ids[0]).expect("a merge's inputs are installed");
+                    let to = from + ids.len();
                     assert!(
-                        runs[from..from + FAN_IN].iter().zip(ids).all(|(run, id)| run.0 == *id),
+                        to <= runs.len() && runs[from..to].iter().zip(ids).all(|(run, id)| run.0 == *id),
                         "a merge's inputs moved apart"
                     );
-                    let entries = runs[from..from + FAN_IN].iter().map(|run| run.2).sum();
-                    runs.splice(from..from + FAN_IN, [(next_id, *level, entries, false)]);
+                    let entries = runs[from..to].iter().map(|run| run.2).sum();
+                    runs.splice(from..to, [(next_id, *level, entries, false)]);
                     next_id += 1;
                     false
                 });
                 // then every merge the rule allows begun, its inputs held, until it allows none
                 let shape: Vec<(u8, u64)> = runs.iter().map(|run| (run.1, run.2)).collect();
                 let held: Vec<bool> = runs.iter().map(|run| run.3).collect();
-                let Some(step) = plan(&shape, &held) else {
+                let Some(step) = plan(&shape, &held, ratio) else {
                     break;
                 };
-                let mut ids = [0u64; FAN_IN];
-                for (id, run) in ids.iter_mut().zip(&mut runs[step.from..step.to]) {
-                    *id = run.0;
+                assert!(step.to - step.from <= MOST_INPUTS, "a merge of {} runs", step.to - step.from);
+                let mut ids = Vec::with_capacity(step.to - step.from);
+                for run in &mut runs[step.from..step.to] {
+                    ids.push(run.0);
                     run.3 = true;
                 }
                 let entries: u64 = runs[step.from..step.to].iter().map(|run| run.2).sum();
-                merges.push((ids, step.level, entries * SCALE));
+                merges.push((ids, step.level, step.stretch, entries * SCALE));
             }
-            // levels never falling, one merge a level, none sharing a run, and a waiting commit's bound kept
-            assert!(runs.windows(2).all(|pair| pair[0].1 <= pair[1].1), "a level fell at a merge speed of {speed}");
-            let mut levels: Vec<u8> = merges.iter().map(|(_, level, _)| *level).collect();
+            // levels never falling, one merge a stretch's level, none sharing a run, and a waiting commit's bound kept
+            assert!(runs.windows(2).all(|pair| pair[0].1 <= pair[1].1), "a level fell at a merge speed of {speed}, ratio {ratio}");
+            let mut levels: Vec<u8> = merges.iter().map(|(_, _, stretch, _)| *stretch).collect();
             levels.sort_unstable();
             levels.dedup();
             assert_eq!(levels.len(), merges.len(), "two merges of one level at once");
-            assert_eq!(runs.iter().filter(|run| run.3).count(), merges.len() * FAN_IN, "a run held by two merges or none");
+            let inputs: usize = merges.iter().map(|(ids, _, _, _)| ids.len()).sum();
+            assert_eq!(runs.iter().filter(|run| run.3).count(), inputs, "a run held by two merges or none");
             assert!(hold.is_none_or(|hold| runs.len() <= hold), "{} runs past a waiting commit's {hold:?}", runs.len());
             most = most.max(runs.len());
         }
@@ -836,23 +880,106 @@ mod tests {
     /// One merge a level at once, the merging shared among them, holds the runs down at every speed M27's exit
     /// measured, a merge reading 19 to 81 commits' entries in a commit's time, and at 16 and 140 beside them; where
     /// merges are too slow for the commits, a commit that waits at a full manifest keeps the runs within it, and the
-    /// commits still land ([item 448](../../../../../../../docs/src/appendix/known-issues.md))
+    /// commits still land ([item 448](../../../../../../../docs/src/appendix/known-issues.md)); by tiering alone and with
+    /// the oldest run taking in the stretch above it (O193)
     #[test]
     fn one_merge_a_level_holds_the_runs_down() {
         use super::super::manifest::MOST_RUNS;
-        // every commit lands, and the runs stay far within a manifest
-        for speed in [16, 19, 50, 81, 140] {
-            let (most, landed) = levels_at_once(speed, 100_000, None);
-            assert_eq!(landed, 100_000);
-            assert!(most <= 32, "{most} runs at once at a merge speed of {speed}");
+        for ratio in [0, ABSORB_RATIO] {
+            // every commit lands, and the runs stay far within a manifest
+            for speed in [16, 19, 50, 81, 140] {
+                let (most, landed) = levels_at_once(speed, 100_000, None, ratio);
+                assert_eq!(landed, 100_000);
+                assert!(most <= 32, "{most} runs at once at a merge speed of {speed}, ratio {ratio}");
+            }
+            // merges reading four commits' entries in a commit's time fall behind whatever runs at once, and pass a
+            // manifest's runs within some thousands of commits: by 5,000 with tiering alone (744 runs) and by 20,000
+            // with the oldest taking in the stretch above it (3,103, where tiering holds 5,554)
+            let (most, _) = levels_at_once(4, 20_000, None, ratio);
+            assert!(most > MOST_RUNS, "{most} runs at the most at a merge speed of 4, ratio {ratio}");
+            // a commit that waits at a full manifest keeps the runs within it, and the commits still land
+            let (most, landed) = levels_at_once(4, 100_000, Some(MOST_RUNS), ratio);
+            assert!(most <= MOST_RUNS);
+            assert!(landed >= 25_000, "{landed} commits landed in 100,000 commits' time at a merge speed of 4, ratio {ratio}");
         }
-        // merges reading four commits' entries in a commit's time fall behind whatever runs at once, and pass a
-        // manifest's runs within a few thousand commits
-        let (most, _) = levels_at_once(4, 5_000, None);
-        assert!(most > MOST_RUNS, "{most} runs at the most at a merge speed of 4");
-        // a commit that waits at a full manifest keeps the runs within it, and the commits still land
-        let (most, landed) = levels_at_once(4, 100_000, Some(MOST_RUNS));
-        assert!(most <= MOST_RUNS);
-        assert!(landed >= 25_000, "{landed} commits landed in 100,000 commits' time at a merge speed of 4");
+    }
+
+    /// The most runs, the mean runs and an entry's rewrites over `commits` commits of `commit` entries each, every merge
+    /// the rule asks for taken at once, where every commit's entries are drawn evenly from `live` keys, so a run made
+    /// of `n` entries written holds `live * (1 - e^(-n / live))` of them, or every entry new where `live` is none
+    ///
+    /// # Arguments
+    ///
+    /// * `ratio` - The share of the oldest run a stretch right above it is taken in at, zero for tiering alone
+    /// * `commits` - How many commits
+    /// * `live` - The keys every write is drawn from, if they are bounded
+    fn live_set(ratio: u64, commits: u64, live: Option<f64>) -> (usize, f64, f64) {
+        // a commit's entries, and what a run of `n` entries written holds
+        const COMMIT: f64 = 35_000.0;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let held = |written: f64| -> u64 { live.map_or(written, |live| live * (1.0 - (-written / live).exp())).round() as u64 };
+        // the runs newest first, each its level and the entries written into it
+        let mut runs: Vec<(u8, f64)> = Vec::new();
+        let (mut merged, mut most, mut summed) = (0u64, 0usize, 0usize);
+        for _ in 0..commits {
+            runs.insert(0, (0, COMMIT));
+            loop {
+                let shape: Vec<(u8, u64)> = runs.iter().map(|(level, written)| (*level, held(*written))).collect();
+                let Some(step) = plan(&shape, &[], ratio) else {
+                    break;
+                };
+                merged += shape[step.from..step.to].iter().map(|(_, entries)| *entries).sum::<u64>();
+                let written: f64 = runs[step.from..step.to].iter().map(|(_, written)| *written).sum();
+                runs.splice(step.from..step.to, [(step.level, written)]);
+            }
+            assert!(runs.windows(2).all(|pair| pair[0].0 <= pair[1].0), "a level fell at ratio {ratio}: {runs:?}");
+            most = most.max(runs.len());
+            summed += runs.len();
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let (mean, rewrites) = (summed as f64 / commits as f64, merged as f64 / (COMMIT * commits as f64));
+        (most, mean, rewrites)
+    }
+
+    /// The oldest run taking in the stretch above it holds an index's runs to its live entries, not to the log of its
+    /// commits: with every write drawn from 300 commits' worth of keys, at most 13 runs over 100,000 commits where
+    /// tiering alone holds 24, for about the same rewrites; and while its entries keep growing, no more runs than
+    /// tiering, for at most an entry and a half more rewrites. A stretch is taken in only right above an unheld oldest
+    /// run of a higher level, and only once it holds its share of it
+    /// ([O193](../../../../../../../docs/src/appendix/optimizations.md#o193-an-order-indexs-runs-grow-as-the-log-of-its-commits))
+    #[test]
+    fn a_bounded_index_holds_its_runs_by_its_oldest() {
+        // a live set of 300 commits' worth: the runs bounded, the rewrites within 5% of tiering's
+        let bounded = Some(300.0 * 35_000.0);
+        let (tiered_most, tiered_mean, tiered_rewrites) = live_set(0, 100_000, bounded);
+        let (lazy_most, lazy_mean, lazy_rewrites) = live_set(ABSORB_RATIO, 100_000, bounded);
+        assert_eq!(tiered_most, 24, "tiering held {tiered_most} runs at the most");
+        assert!(lazy_most <= 13, "{lazy_most} runs at the most, tiering {tiered_most}");
+        assert!(lazy_mean < tiered_mean * 0.7, "{lazy_mean:.1} runs on average, tiering {tiered_mean:.1}");
+        assert!(
+            lazy_rewrites <= tiered_rewrites * 1.05,
+            "an entry rewritten {lazy_rewrites:.2} times, tiering {tiered_rewrites:.2}"
+        );
+        // entries that keep growing: no more runs, and at most an entry and a half more rewrites
+        let (tiered_most, _, tiered_rewrites) = live_set(0, 100_000, None);
+        let (lazy_most, _, lazy_rewrites) = live_set(ABSORB_RATIO, 100_000, None);
+        assert!(lazy_most <= tiered_most, "{lazy_most} runs at the most, tiering {tiered_most}");
+        assert!(
+            lazy_rewrites <= tiered_rewrites + 1.5,
+            "an entry rewritten {lazy_rewrites:.2} times, tiering {tiered_rewrites:.2}"
+        );
+        // four of level 0 above an oldest run of level 1 they hold a quarter of are taken into it, keeping its level
+        let shape = |runs: &[(u8, u64)], held: &[bool]| plan(runs, held, ABSORB_RATIO).map(|step| (step.from, step.to, step.level));
+        assert_eq!(shape(&[(0, 1), (0, 1), (0, 1), (0, 1), (1, 16)], &[]), Some((0, 5, 1)));
+        assert_eq!(shape(&[(0, 1), (0, 1), (0, 1), (0, 1), (3, 4)], &[]), Some((0, 5, 3)));
+        // but not past their share of it, nor below a held one, nor at a ratio of zero
+        assert_eq!(shape(&[(0, 1), (0, 1), (0, 1), (0, 1), (1, 17)], &[]), Some((0, 4, 1)));
+        assert_eq!(shape(&[(0, 1), (0, 1), (0, 1), (0, 1), (1, 4)], &[false, false, false, false, true]), Some((0, 4, 1)));
+        assert_eq!(plan(&[(0, 1), (0, 1), (0, 1), (0, 1), (1, 4)], &[], 0).map(|step| step.to), Some(4));
+        // a stretch not right above the oldest is merged as tiering has it
+        assert_eq!(shape(&[(0, 1), (0, 1), (0, 1), (0, 1), (1, 4), (2, 16)], &[]), Some((0, 4, 1)));
+        // and an oldest run of the stretch's own level joins it as tiering has it
+        assert_eq!(shape(&[(1, 4), (1, 4), (1, 4), (1, 4)], &[]), Some((0, 4, 2)));
+        assert_eq!(plan(&[(0, 1), (0, 1), (0, 1), (0, 1), (1, 4)], &[], ABSORB_RATIO).map(|step| step.stretch), Some(0));
     }
 }
