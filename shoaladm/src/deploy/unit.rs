@@ -20,6 +20,20 @@ use super::render::Layout;
 /// the lab ran to find this, would leave a node past its budget unable to evict its way back.
 pub const ALLOCATOR_PURGE_DELAY_MS: u32 = 100;
 
+/// How many of a thread's slow-path allocations a node's allocator makes between two collections of
+/// that thread's whole heap: mimalloc's `generic_collect`, read from the node's environment as it
+/// starts ([O194](../../../docs/src/appendix/optimizations.md))
+///
+/// mimalloc runs `mi_heap_collect` from its slow path every 10,000 such allocations by default, and
+/// the collection visits every page the thread's heap holds, inside whichever of a shard's polls
+/// allocated: on a loaded shard in process on europa some thirty a second, about 600 µs each and up to
+/// 3.8 ms (2026-11-20). mimalloc clamps the option to 1,000,000, a hundred times rarer, which left
+/// a shard 21 or 22 collections in a run of a minute. A thread still frees a page it emptied itself as
+/// it empties; what waits longer is a block another thread freed, until the next collection or an
+/// allocation that scans its size's queue, measured on each node's resident set and evictions beside
+/// the lab's cell before every node took it.
+pub const ALLOCATOR_GENERIC_COLLECT: u32 = 1_000_000;
+
 /// Render a node's unit file
 ///
 /// # Arguments
@@ -57,10 +71,12 @@ pub fn render(inventory: &Inventory, node: &Node, server: &str, user: &str) -> S
         _ => String::new(),
     };
     // its allocator purges freed memory rarely enough to stay off a shard's steps, often enough for
-    // its memory checks (item 353)
+    // its memory checks (item 353), and walks a thread's whole heap at mimalloc's rarest (O194)
     let allocator = format!(
         "# the allocator hands freed pages back {ALLOCATOR_PURGE_DELAY_MS} ms after they empty, not mimalloc's 10, off a shard's steps (item 353)\n\
-         Environment=MIMALLOC_PURGE_DELAY={ALLOCATOR_PURGE_DELAY_MS}\n"
+         Environment=MIMALLOC_PURGE_DELAY={ALLOCATOR_PURGE_DELAY_MS}\n\
+         # and collects a thread's whole heap every {ALLOCATOR_GENERIC_COLLECT} slow allocations, not mimalloc's 10,000, off a shard's polls (O194)\n\
+         Environment=MIMALLOC_GENERIC_COLLECT={ALLOCATOR_GENERIC_COLLECT}\n"
     );
     // a node sharing its machine is named, since the machine runs one unit for each
     let described = if node.colocated {
@@ -164,14 +180,13 @@ mod tests {
         )), "{unit}");
     }
 
-    /// Every node's allocator hands freed pages back to the kernel 100 ms after they empty rather than
-    /// mimalloc's 10 ms, whatever else its deployment names, colocated or alone
-    /// ([item 353](../../../docs/src/appendix/resolved/capture-allocations.md))
-    #[test]
-    fn every_unit_runs_its_allocator_at_a_longer_purge_delay() {
-        // a node alone, plaintext, and one sharing its machine
+    /// The units of a node alone, one whose deployment's lanes are plaintext, and one sharing its
+    /// machine, each rendered for the test binary as its program
+    fn units_alone_plaintext_and_colocated() -> [String; 3] {
+        // the test binary stands in for the node program
         let server = std::env::current_exe().expect("the test binary");
         let name = server.file_name().unwrap().to_str().unwrap().to_string();
+        // one node's unit from a deployment's extra keys and its nodes
         let unit = |extra: &str, nodes: &str, node: &str| {
             let inventory: Inventory = serde_yaml::from_str(&format!(
                 "server: {}\nname: lab\nreplication_factor: 1\n{extra}nodes:\n{nodes}",
@@ -180,6 +195,7 @@ mod tests {
             .unwrap();
             render(&inventory, &inventory.node(node).unwrap(), &name, "ops")
         };
+        // a node alone, plaintext, and one sharing its machine
         let alone = unit("", "  - {name: a, address: 10.0.0.1}\n", "a");
         let plaintext = unit("plaintext_lanes: true\n", "  - {name: a, address: 10.0.0.1}\n", "a");
         let colocated = unit(
@@ -188,13 +204,50 @@ mod tests {
              - {name: b, address: 127.0.0.12, ssh: europa, resources: {cores: 2, control_core: 2}}\n",
             "b",
         );
-        for unit in [&alone, &plaintext, &colocated] {
+        [alone, plaintext, colocated]
+    }
+
+    /// Assert a unit sets one variable of its environment exactly once, to the value given, in the
+    /// service the node runs as and before the node starts
+    ///
+    /// # Arguments
+    ///
+    /// * `unit` - The rendered unit
+    /// * `variable` - The variable's name
+    /// * `value` - The value the unit must give it
+    fn assert_set_once_before_start(unit: &str, variable: &str, value: &str) {
+        // once, at the value given
+        let line = format!("Environment={variable}={value}\n");
+        assert_eq!(unit.matches(&line).count(), 1, "{unit}");
+        assert_eq!(unit.matches(&format!("Environment={variable}=")).count(), 1, "{unit}");
+        // in the service the node runs as, before it starts
+        let service = unit.find("[Service]").expect("a service section");
+        let set = unit.find(&line).expect("the variable");
+        let started = unit.find("ExecStart=").expect("a start");
+        assert!(service < set && set < started, "{unit}");
+    }
+
+    /// Every node's allocator hands freed pages back to the kernel 100 ms after they empty rather than
+    /// mimalloc's 10 ms, whatever else its deployment names, colocated or alone
+    /// ([item 353](../../../docs/src/appendix/resolved/capture-allocations.md))
+    #[test]
+    fn every_unit_runs_its_allocator_at_a_longer_purge_delay() {
+        // a node alone, plaintext, and one sharing its machine
+        for unit in units_alone_plaintext_and_colocated() {
             // once, in the service the node runs as, before it starts
-            assert_eq!(unit.matches("Environment=MIMALLOC_PURGE_DELAY=100\n").count(), 1, "{unit}");
-            let service = unit.find("[Service]").expect("a service section");
-            let set = unit.find("Environment=MIMALLOC_PURGE_DELAY=").expect("the delay");
-            let started = unit.find("ExecStart=").expect("a start");
-            assert!(service < set && set < started, "{unit}");
+            assert_set_once_before_start(&unit, "MIMALLOC_PURGE_DELAY", "100");
+        }
+    }
+
+    /// Every node's allocator collects its heap once every 1,000,000 of its slow allocations,
+    /// mimalloc's ceiling, rather than every 10,000, whatever else its deployment names, colocated or
+    /// alone ([O194](../../../docs/src/appendix/optimizations.md))
+    #[test]
+    fn every_unit_collects_its_allocators_heap_at_its_ceiling() {
+        // a node alone, plaintext, and one sharing its machine
+        for unit in units_alone_plaintext_and_colocated() {
+            // once, in the service the node runs as, before it starts
+            assert_set_once_before_start(&unit, "MIMALLOC_GENERIC_COLLECT", "1000000");
         }
     }
 
