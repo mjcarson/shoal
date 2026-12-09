@@ -14,9 +14,9 @@ the cell is measured. Planned on 2026-12-09 with the user, and built in this ord
 1. **O194's acceptance** put on its reef node before any code. The memory gate is 5% at the medians, the user's
    choice, and the user also asked for a second leg under memory pressure.
 2. **The change**, `c0f9742c`:
-   - every unit `shoaladm` renders sets `Environment=MIMALLOC_GENERIC_COLLECT=1000000` (`ALLOCATOR_GENERIC_COLLECT`),
+   - every unit `shoaladm` renders sets `Environment=MIMALLOC_GENERIC_COLLECT=1000000` ([`ALLOCATOR_GENERIC_COLLECT`](code:shoaladm/src/deploy/unit.rs::ALLOCATOR_GENERIC_COLLECT)),
      beside item 353's purge delay;
-   - [`every_unit_collects_its_allocators_heap_at_its_ceiling`](code:shoaladm/src/deploy/unit.rs::every_unit_collects_its_allocators_heap_at_its_ceiling)
+   - [`every_unit_collects_its_allocators_heap_at_its_ceiling`](code:shoaladm/src/deploy/unit.rs::tests::every_unit_collects_its_allocators_heap_at_its_ceiling)
      holds the line to once, in the service before the start, for a node alone, plaintext and colocated.
 3. **[The predictions](predictions.md)**, written before any run.
 4. **On the lab**, the reference cell alone (`../m23-lab.sh`, `CELL_ONLY=1`, `CELL_ARMS=rw50,insert100`), at the cell's
@@ -159,6 +159,26 @@ Medians over the four side-rounds a side, the range beside each ([every figure](
 | 3. At 6 GiB no node evicts for its memory | none on either side | yes |
 | 4. Both legs: inserts a second within 5%, insert and get p99 within `max(1.10 ×, + 0.1 ms)` | 0.996 to 1.034 and 0.982 to 1.011 | yes |
 | 5. Under pressure each host's partitions evicted at most 5% above side A's | 0.973 to 1.031 over both arms, every eviction counted whatever began it | yes |
+
+## The predictions
+
+[Written before any run](predictions.md), and not amended. Held:
+
+1. **`env.txt` showed the setting each side ran**: 10000 on every node of side A's rounds, from the drop-in over the
+   unit's, and 1000000 on every node of side B's, both legs, `MIMALLOC_PURGE_DELAY=100` on all.
+3. **No eviction at 6 GiB** on either side.
+5. **The insert p99.9 the same at 6 GiB**: 1.009 on insert100 and 1.000 on rw50, the ranges overlapping. It did not
+   fall: the cell's tail there is the drives' flushes.
+6. **Evictions under pressure within 5%**: 0.973 to 1.031 over both arms on each host.
+7. **The resident sets under pressure the same within 2%**: 1.008 to 1.016 loaded.
+
+Missed, both by the 6 GiB leg's drive drift, which put more rows on side B:
+
+2. **Resident sets at 6 GiB within 3%**: 1.018 on europa, but 1.034 to 1.044 on hyperion and titan, though within the
+   5% gate. Beyond the rows and indexes they were 0.905 to 1.033, the drift's extra rows taken out.
+4. **The rate and p99 within 2% at 6 GiB**: the p99s were (0.982 to 1.011), but rw50's inserts a second were 1.034,
+   side B's rounds 2 and 3 having run before the drives settled. At 1350 MiB, its rounds steady, every rate and p99
+   was within 1%.
 
 ## What it does not show
 
