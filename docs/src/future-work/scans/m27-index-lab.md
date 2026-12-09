@@ -504,7 +504,9 @@ as often as the index, 5.28 against 1.40, since it misses its caches on every lo
 - **In process alone.** Every leg ran a cluster of one in the driver's process, as X21's did; no side cluster ran, since
   the step was held to the line in process, and replication's own costs are X21's record.
 - **The allocator's settings are the lab's, not a node's.** Every side of the third run ran mimalloc's collection at its
-  ceiling and its purge off, which no deployed node does; a node's polls meet both until O194 and O195 are taken.
+  ceiling and its purge off, ~~which no deployed node does; a node's polls meet both until O194 and O195 are taken~~
+  the first of which every deployed node runs since O194 was applied (2026-12-09); a node's polls meet the purge's
+  bursts until O195 is taken.
 - ~~**The floor is measured, not named.** The control shows a stall of about 50 µs on both hosts that no kernel event
   traced explains; judged per arm, the clause holds the index's longest poll to the control's longest, not to a cause.~~
   **On europa the floor is named, not its trigger.** It is a stall of the host's memory, met on both CCDs at once

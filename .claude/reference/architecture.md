@@ -398,7 +398,12 @@ go through `shoal`.**
   a directory of its own and listeners on its own address, refused by name if their cpus, roots or
   devices overlap; a node alone keeps `shoal-<cluster>`. Since item 353's fix every unit runs its allocator at
   `MIMALLOC_PURGE_DELAY=100` (`ALLOCATOR_PURGE_DELAY_MS`): **never `-1`**, since a node's budget is judged on its
-  resident memory every 250 ms, and a delay past that check would let a node evict again before its last eviction showed
+  resident memory every 250 ms, and a delay past that check would let a node evict again before its last eviction showed.
+  Since O194 (2026-12-09) every unit also runs `MIMALLOC_GENERIC_COLLECT=1000000` (`ALLOCATOR_GENERIC_COLLECT`),
+  mimalloc's clamp: its periodic walk of a thread's whole heap, at the default 10,000 slow allocations, ran inside a
+  shard's polls some thirty times a second for about 600 µs. **Never drop or lower it**: a loaded shard's polls carry
+  the walks again. What a rarer walk defers is blocks other threads freed, and beside the cell a node held no more for
+  it (`shoal-spike-scan/results/o194/`)
 - **shoalctl** - The terminal UI, a library entered by `shoalctl::cli::main_blocking::<DbClient>()`
   and a binary that builds that program for the project's schema and runs it (F63). Depends on
   `shoaladm` for the cluster tab's model and for connecting to a deployed cluster; links no engine

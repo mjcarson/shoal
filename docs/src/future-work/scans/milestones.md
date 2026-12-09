@@ -457,8 +457,10 @@ index's own work, traced before the exit~~ traced on 2026-11-22 to europa's memo
 X21's load and meets a control that reads memory more often than the index
 ([Resolved #434](../../appendix/resolved/memory-wide-stalls.md)). **The exit's step clause is judged against both controls**,
 the ALU control's and a memory control's longest stretch over the same rounds, as decided with the user; against them
-europa's `insert256` held, 122 µs against 144. The exit's step clause, judged on a node, meets the allocator's
-long polls too, unless O194 and O195 are taken first.
+europa's `insert256` held, 122 µs against 144. ~~The exit's step clause, judged on a node, meets the allocator's
+long polls too, unless O194 and O195 are taken first.~~ **O194 was applied on 2026-12-09**: every node runs the
+allocator's periodic collection at its ceiling. The exit's step clause, judged on a node, meets the purge's bursts
+too, unless O195 is taken first.
 
 **Under way since 2026-11-22**, its plan approved with the user the same day and drawn down to its steps under
 [Finishing M27](whats-left-todo.md#finishing-m27). Four things were decided with it: only a persistent unsorted table

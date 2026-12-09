@@ -1439,11 +1439,19 @@ nodes:
       - unit: { text: "Two ranges that read pages from the device and found them cached leave the index's figures counting each, the reads and the hits apart", test: "shoal-core/src/server/tables/storage/fs/order_index/tests.rs::an_indexs_range_reads_are_counted_in_its_figures", status: met }
   - id: "O194"
     title: "O194 A shard's allocator walks its whole heap every 10,000 slow allocations"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations"]
     description:
       why: "mimalloc collects a thread's whole heap every 10,000 slow-path allocations, which on a loaded lab shard was some thirty walks a second of about 600 µs each, inside whatever poll allocated, the order index's longest among them."
-      what: "Every node runs mimalloc's periodic collection at its ceiling, a hundred times rarer, once its memory beside the cell is measured; M27's first step ran its lab that way already."
+      what: "Every unit shoaladm renders runs mimalloc's periodic collection at its ceiling, a hundred times rarer, measured beside the lab's cell to hold no more memory and evict no more than mimalloc's default."
+      details: "Planned with the user on 2026-12-09. The unit line as item 353's purge delay was placed, then the lab's reference cell at one build, side A put back to mimalloc's default by the drop-in, at 6 GiB and at 1350 MiB a node, the memory gate 5% at the medians, the user's choice. The record is `shoal-spike-scan/results/o194/README.md`."
+    acceptance:
+      - unit: { text: "Every unit shoaladm renders sets `Environment=MIMALLOC_GENERIC_COLLECT=1000000` once, in its service before its start, for a node alone, plaintext or colocated", test: "shoaladm/src/deploy/unit.rs::every_unit_collects_its_allocators_heap_at_its_ceiling", status: met }
+      - performance: { text: "On the lab cell at 6 GiB each host's resident set, loaded and at rest, is at most 5% above the default side's at the medians: 1.018 to 1.044, the ranges overlapping, and 0.905 to 1.033 beyond the rows and indexes", status: met }
+      - performance: { text: "On the lab cell at 6 GiB no node evicts a partition for its memory on either side", status: met }
+      - performance: { text: "On both legs the cell's inserts a second stay within 5% of the default side's, and its insert and get p99 within max(1.10 × default, default + 0.1 ms) at the medians: 0.996 to 1.034 and 0.982 to 1.011", status: met }
+      - performance: { text: "On the pressured leg the partitions each host evicts for its memory are at most 5% above the default side's at the medians: 0.973 to 1.031 over both arms", status: met }
   - id: "O195"
     title: "O195 A shard returns what it freed to the kernel in bursts of milliseconds"
     optional: true
@@ -1512,6 +1520,9 @@ nodes:
     description:
       why: "`maintenance_suspends_automatic_removal` kills node one and node zero still saw it `up` after 30 s, with the fixture's storage on the Optane's XFS, twice; on btrfs it passes in 17 s. `removal_grace_survives_control_leader_restart` fails there the same way, twice alone."
       what: "Why node zero's detector never judged the killed member down there is known from its children's logs, and fixed or the row made to wait on what it needs."
+      details: "`docs/src/appendix/flaky-tests.md` counts `removal_grace_survives_control_leader_restart` at 23 runs and `maintenance_suspends_automatic_removal` at 5 before 2026-12-09, each failing alone on the Optane and passing alone on btrfs. `removal_grace_survives_control_leader_restart` failed again in O194's workspace run (2026-12-09, `/optane/shoal-target` at `c0f9742c`)."
+    acceptance:
+      - integration: "Both rows pass every workspace run at six threads in `/optane/shoal-target`, and alone there"
   - id: "I460"
     title: "Item 460: shoaladm's metadata test assumes a target directory named target"
     docs: ["../../../appendix/known-issues.md#460-shoaladms-metadata-test-assumes-a-target-directory-named-target"]
@@ -1538,10 +1549,11 @@ nodes:
     title: "Item 466: two snapshot rows' setup writes are refused NotLeader under the workspace's load"
     docs: ["../../../appendix/known-issues.md#466-two-snapshot-rows-setup-writes-are-refused-notleader-under-the-workspaces-load"]
     description:
-      why: "`snapshot_duplicates_and_resume_are_safe` and `snapshot_install_is_atomic_at_every_crash_point` each failed twice in four workspace runs at six threads, a setup write answered `NotLeader` before the row's first check, and passed alone each time."
-      what: "Whether a fixture setup write refused `NotLeader` before it was written is one the setup should send again is known, and the two rows' setup rides out a link reset or a moved lead under load."
+      why: "`snapshot_duplicates_and_resume_are_safe`, `snapshot_install_is_atomic_at_every_crash_point` and `a_move_asked_again_rebuilds_its_learner_from_nothing` fail before their first check, a setup write answered `NotLeader` after a link reset or a moved lead, in most workspace runs at six threads, and the first fails alone too."
+      what: "Whether a fixture setup write refused `NotLeader` before it was written is one the setup should send again is known, and all three rows' setup rides out a link reset or a moved lead, so they pass every workspace run."
+      details: "Filed 2026-11-27 at each snapshot row's second failure, in X44's workspace run. Item 466 took in a third row of the kind on 2026-11-29, `a_move_asked_again_rebuilds_its_learner_from_nothing`, a write of its notes through node zero refused before its first move; `flaky-tests.md` counts it at eight runs before 2026-12-09. Since O167's run (2026-11-29) `snapshot_duplicates_and_resume_are_safe` also fails alone, 2 of 5 on its tree, so it is not only the load's. In O194's workspace run (2026-12-09, `/optane/shoal-target` at `c0f9742c`) both `snapshot_duplicates_and_resume_are_safe` and `a_move_asked_again_rebuilds_its_learner_from_nothing` failed again."
     acceptance:
-      - integration: "Both rows pass every workspace run at six threads in `/optane/shoal-target` over several runs"
+      - integration: "All three rows pass every workspace run at six threads in `/optane/shoal-target` over several runs"
   - id: "I467"
     title: "Item 467: a covering page on titan's mixed layout reads at a fifteenth of the SSD layout's rate"
     docs: ["../../../appendix/known-issues.md#467-a-covering-page-on-titans-mixed-layout-reads-at-a-fifteenth-of-the-ssd-layouts-rate"]
@@ -1588,11 +1600,11 @@ nodes:
     title: "Item 473: rows read back past a node's floor under the workspace's load are evicted past the row's bound"
     docs: ["../../../appendix/known-issues.md#473-rows-read-back-past-a-nodes-floor-under-the-workspaces-load-are-evicted-past-the-rows-bound"]
     description:
-      why: "`resident_floor::a_node_past_its_floor_holds_its_rows_to_a_reserve` failed once under the workspace's load: every row was read back, but 8,997 of 10,000 partitions were evicted over the read-back, past its bound of seven tenths, and it passed alone after."
-      what: "Whether a slow read-back only met more checks than the row allows for, or a pass evicted past three fifths of the reserve Resolved #338 holds it to, is known, and the row or the reserve is mended."
-      details: "Filed 2026-11-29 by Resolved #375's workspace run. The next failure must keep each pass's evictions with its pressure across the read-back."
+      why: "`resident_floor::a_node_past_its_floor_holds_its_rows_to_a_reserve` evicts 8,997 to 9,997 of 10,000 partitions over its read-back, past its bound of seven tenths, in every workspace run since Resolved #375's, and alone after on the Optane and btrfs since O165's, so it is no flake of the load."
+      what: "Whether a slow read-back only meets more checks than the row allows for, counting a partition twice, or a pass evicts past three fifths of the reserve Resolved #338 holds it to, is known, and the row or the reserve fixed so it passes."
+      details: "Filed 2026-11-29 by Resolved #375's workspace run. Failing alone since O165's run (8,997 and 8,998 on two trees), on Resolved #453's tree (9,942 to 9,996), in O193's (9,997, alone after on btrfs 9,969), and again in O194's workspace run (2026-12-09, `c0f9742c`). The next failure must keep each pass's evictions with its pressure (`resident_passes`, `floor_passes`, by shard) across the read-back, which the row reads only before and after it."
     acceptance:
-      - integration: "`a_node_past_its_floor_holds_its_rows_to_a_reserve` passes every workspace run at six threads in `/optane/shoal-target` over several runs, or what it found is attributed"
+      - integration: "`a_node_past_its_floor_holds_its_rows_to_a_reserve` passes every workspace run at six threads in `/optane/shoal-target` and alone, or what it found is attributed and fixed"
   - id: "I474"
     title: "Item 474: a merge folded a partition's pieces one at a time"
     status: done

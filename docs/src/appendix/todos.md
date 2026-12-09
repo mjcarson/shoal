@@ -4170,11 +4170,13 @@ F162 is kept at apply since F164 and read by every ordered scan since F166 to F1
   lives on the lab branch `m27-index-lab-i434` alone (`spike::mem_control`), so whatever harness the exit runs carries
   it, 160 dependent loads through a 64 MiB ring every millisecond, about 20 µs on europa.
 - **The allocator's long polls at M27's exit.** The exit judges W12's line on a node, which runs mimalloc's periodic
-  collection and its purge at their defaults. In M27's first step those held polls 0.6 to 3.7 ms, in whatever poll
-  allocated or freed. Unless
-  [O194](optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations) and
-  [O195](optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds) are taken first,
-  the exit's step clause meets them, the index's or not.
+  ~~collection and its purge at their defaults~~ purge at its default and, since
+  [O194](optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations) was applied on
+  2026-12-09, its periodic collection at its ceiling. In M27's first step those held polls 0.6 to 3.7 ms, in whatever
+  poll allocated or freed. ~~Unless O194 and O195 are taken first, the exit's step clause meets them, the index's or
+  not.~~ Unless [O195](optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds)
+  is taken first, the exit's step clause meets the purge's bursts, the index's polls or not; a collection still comes
+  once every few seconds a shard.
 
 ## An in-process A/B built with one codegen unit
 

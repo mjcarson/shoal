@@ -1323,6 +1323,21 @@ BIG_ONLY=1 AB_SIDES=1 AB_A=$PWD/target/lab/o181-ab/wt-before AB_B=$PWD/target/la
 LAB=target/lab/o181 OUT=../shoal-benchmarks/shoal-spike-scan/results/o181 BUILD=$PWD/target/lab/o181-ab/wt-after \
     sh shoal-spike-scan/results/m23-lab.sh fetch
 python3 -I shoal-spike-scan/results/ab-report.py big ../shoal-benchmarks/shoal-spike-scan/results/o181/m23 > shoal-spike-scan/results/o181/report.md
+# O194 (2026-12-09): every unit at mimalloc's periodic collection's ceiling (MIMALLOC_GENERIC_COLLECT=1000000), judged on
+# each node's resident set and evictions beside the cell. One build at the change, both sides: side A takes mimalloc's
+# 10,000 back through the drop-in NODE_ENV writes, whose Environment= overrides the unit's, and every node's env.txt shows
+# which ran. Run once at the cell's 6 GiB and once pressed (NODE_MEMORY under the cell's peak, a LAB of its own), each with
+# a quick pass first, its captures moved aside after its fetch. LAB and BUILD absolute (`build` cds into BUILD). The
+# predictions are shoal-spike-scan/results/o194/predictions.md and the record shoal-spike-scan/results/o194/README.md
+L=$PWD/target/lab/o194
+LAB=$L BUILD=$L/wt sh shoal-spike-scan/results/m23-lab.sh build      # and snapshot, check
+LAB=$L BUILD=$L/wt CELL_ONLY=1 CELL_ARMS=rw50,insert100 AB_A=$L/wt AB_B=$L/wt AB_A_ENV="MIMALLOC_GENERIC_COLLECT=10000" \
+    OUT=../shoal-benchmarks/shoal-spike-scan/results/o194/lab sh shoal-spike-scan/results/m23-lab.sh start   # QUICK=1 first
+LAB=$PWD/target/lab/o194-pressed NODE_MEMORY=<MiB> BUILD=$L/wt CELL_ONLY=1 CELL_ARMS=rw50,insert100 AB_A=$L/wt AB_B=$L/wt \
+    AB_A_ENV="MIMALLOC_GENERIC_COLLECT=10000" OUT=../shoal-benchmarks/shoal-spike-scan/results/o194/lab-pressed \
+    sh shoal-spike-scan/results/m23-lab.sh start
+python3 -I shoal-spike-scan/results/cell-ab-report.py ../shoal-benchmarks/shoal-spike-scan/results/o194/lab/cell \
+    > shoal-spike-scan/results/o194/lab-report.md                       # and lab-pressed into lab-pressed-report.md
 cargo test -p shoal-core --lib --features loop-profile loop_profile
 # and a shard's tick and a sealed segment's sweep timed by their parts in that build (O160): the tick a kind of its own
 # (`message:Tick`) and each of its steps a `tick:*` part, a sweep's parts named by whoever asked, `sealed:*` for a sealed

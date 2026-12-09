@@ -262,7 +262,11 @@ target/deploy/release/shoal-benchctl bootstrap -i shoaladm/inventories/lab.yml
   100 µs on its own cpu at mimalloc's 10 ms ([item 353](../appendix/resolved/capture-allocations.md)). **Never `-1`**, which the lab ran
   to find it: freed memory would never leave the resident set a node's budget is judged on
   ([Resolved #149](../appendix/resolved/node-memory-budget.md)), and a node past it could not evict its
-  way back.
+  way back. Since 2026-12-09 `Environment=MIMALLOC_GENERIC_COLLECT=1000000` too
+  (`ALLOCATOR_GENERIC_COLLECT`), mimalloc's ceiling: its periodic walk of a thread's whole heap, every
+  10,000 slow allocations by default, held a loaded shard's polls about 600 µs some thirty times a
+  second ([O194](../appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations)),
+  and beside the lab's cell a node at the ceiling held no more memory and evicted no more.
 - **A system user of the node's own.** io_uring charges the memory a ring locks to the user
   that created it and checks it against the caller's `RLIMIT_MEMLOCK`. The unit's
   `LimitMEMLOCK=infinity` lets the node lock what it needs, and that total is then charged to

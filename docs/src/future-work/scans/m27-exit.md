@@ -62,7 +62,8 @@ rounds, on the index's part, `on` against `off`, with `on` against `placed` reco
 X21's rule 2 is read again on the pages leg. Every side ran under the allocator's two lab settings, its periodic
 collection at its ceiling and its purge off ([O194](../../appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations),
 [O195](../../appendix/optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds)),
-which no deployed node takes.
+~~which no deployed node takes~~ the first of which every deployed node takes since O194 was applied on 2026-12-09, and
+the second none.
 
 **On the side cluster**, by W7 as M25's and M26's rounds were: the cell's read and insert p99 over a whole read's own
 seconds within `max(1.10 × before, before + 0.1 ms)` of the window before it, at the medians; no eviction pass begun by

@@ -122,8 +122,15 @@ node's unit runs its allocator with `MIMALLOC_PURGE_DELAY=100`: mimalloc hands a
 back to the kernel 100 ms after it empties rather than 10, since each hand-back waits for every cpu's
 TLB inside whichever shard step runs next ([item 353](../appendix/resolved/capture-allocations.md)), and 100 ms is still under one of a
 node's 250 ms memory checks, which judge its budget on its resident memory
-([Resolved #149](../appendix/resolved/node-memory-budget.md)). A node run by hand keeps mimalloc's
-own 10 ms unless its environment names another.
+([Resolved #149](../appendix/resolved/node-memory-budget.md)). Since 2026-12-09 it also runs
+`MIMALLOC_GENERIC_COLLECT=1000000`, the most mimalloc allows: mimalloc walks a thread's whole heap
+once every that many of its slow allocations rather than every 10,000, and each walk runs inside
+whichever of a shard's polls allocated, about 600 µs some thirty times a second on a loaded shard
+([O194](../appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations)).
+Beside the lab's cell a node at the ceiling held no more memory beyond what its engine counts, and
+evicted no more under pressure. ~~A node run by hand keeps mimalloc's own 10 ms unless its
+environment names another.~~ A node run by hand keeps mimalloc's own 10 ms and 10,000 unless its
+environment names others.
 
 ## Three configurations
 

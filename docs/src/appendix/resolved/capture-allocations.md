@@ -209,6 +209,9 @@ out, and every round records each node's environment (`env.txt`).
   [O147](../optimizations.md#o147-each-shards-io_uring-workers-run-on-the-shards-own-cpu), whose
   preemptions a step past 100 µs by the wall alone is
 - [Resolved #149](node-memory-budget.md), the memory check a purge delay has to stay inside
+- [O194](../optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations), the
+  allocator's other setting every unit names beside the purge delay since 2026-12-09, its periodic collection at
+  mimalloc's ceiling
 - [Resolved #351](the-cells-fall-is-the-drives.md), the drives' two states every run's cell and scan follow
 - [O154](../optimizations.md#o154-a-captures-view-allocates-nothing-on-the-loop), what is left
 - [M23's exit](../../future-work/scans/m23-exit.md) and [Finishing M23](../../future-work/scans/whats-left-todo.md#finishing-m23)
