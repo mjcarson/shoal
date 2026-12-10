@@ -1,0 +1,48 @@
+// O195: what empties the pages a node's threads later hand back to the kernel (docs/src/appendix/optimizations.md,
+// O195). mimalloc v2 schedules a purge of a page's span when the page empties back to its segment
+// (`_mi_segment_page_free`), and returns it once the delay has passed, inside whatever allocation or free next
+// touches the segment; so the madvise's own caller is only where the burst lands, and the free that emptied the page
+// is what made it. Each emptied page is summed by the user stack that emptied it, weighed by its bytes: a page's
+// slices (`mi_page_t::slice_count`, its first field) of 64 KiB each. The program needs frame pointers (Rust's
+// -Cforce-frame-pointers=yes, and mimalloc's C built with -fno-omit-frame-pointer).
+//
+// $1 the node's pid, $2 a mask of the cpus whose threads are counted, $3 the seconds to run, $4 unused (the gap the
+// burst traces take), $5 the program's path, which the probe is attached to.
+//
+// Every 5 s, while the process lives so its stacks resolve, a line `T <at>` (the monotonic clock's milliseconds) and
+// then the two maps, each emptied after:
+//
+//   @freed_bytes[<stack>]: <bytes>    the bytes of the pages emptied
+//   @freed_pages[<stack>]: <pages>    how many pages
+
+BEGIN
+{
+    @ticks = 0;
+}
+
+// a page emptied back to its segment by a thread of the node's on a counted cpu, its span's purge scheduled
+uprobe:$5:_mi_segment_page_free
+/pid == $1 && ((1 << cpu) & $2)/
+{
+    $bytes = (uint64)(*(uint32 *)arg0) * 65536;
+    @freed_bytes[ustack] = sum($bytes);
+    @freed_pages[ustack] = count();
+}
+
+// the maps every 5 s, so a stack is resolved while its process lives
+interval:s:5
+{
+    printf("T %llu\n", nsecs / 1000000);
+    print(@freed_bytes);
+    print(@freed_pages);
+    clear(@freed_bytes);
+    clear(@freed_pages);
+    @ticks += 5;
+    if (@ticks >= $3) { exit(); }
+}
+
+END
+{
+    // nothing printed at exit: what the process frees as it exits is no poll's
+    clear(@freed_bytes); clear(@freed_pages); clear(@ticks);
+}

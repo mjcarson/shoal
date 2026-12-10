@@ -155,6 +155,44 @@ deployed node does after its start. This is filed as
 beside O157's choice to keep huge pages. The shorter merge polls, a few milliseconds on every side, are O192's
 (O214 and O215 follow them).
 
+## Which frees make the bursts (2026-12-10, after the sweep)
+
+Asked at the stop, the user chose to trace the frees before choosing a lever. Both traces ran `d100` twice on a
+build with frame pointers (`-Cforce-frame-pointers=yes`, mimalloc's C with `-fno-omit-frame-pointer`, target
+`/optane/shoal-target-fp`, sha256 `8dc0e86c…`), by the same script (`TRACE=`, `BUILDS=v2`). The window's 5 s blocks
+were kept, and the process's exit left out.
+
+**Where a burst lands is not what made it.** [`o195-burst-callers.bt`](../o195-burst-callers.bt) summed each
+return's time by its user stack ([the report](callers-report.md)). mimalloc returns a segment's due ranges inside
+whatever allocation or free next touches the segment. So the stacks of the returns inside long bursts are the
+shard's ordinary work, none above a quarter of the long bursts' return time:
+
+- an intent deserialized in an apply, 23%;
+- the resident partitions' hash map rehashing as it grows, 16%;
+- a partition's `into_records`, 8%;
+- then openraft's waits, a vector's growth, an intent's serialization, `build_intent`, a merge job's drop and the
+  WAL's slot B-tree.
+
+**What empties the pages is the shard's whole churn.** [`o195-page-frees.bt`](../o195-page-frees.bt) probed
+`_mi_segment_page_free`, where a page empties back to its segment and its purge is scheduled, and weighed each page
+by its slices of 64 KiB ([the report](frees-report.md)). Over the two windows the four shards emptied 35.5 GiB in
+281,948 pages, about ten times what the purge returned (75 MiB a second), since most of it is used again within the
+delay. By the code whose free emptied the page, by bytes:
+
+| Family | Its frames | Share of bytes emptied |
+| --- | --- | ---: |
+| Merges | `FileSystemCompactor::write_partition`, `apply_intents`, `load_partitions_for_…`, a `MergeCursor` dropped | about 29% |
+| The apply path's intents | an intent deserialized, serialized and built (`build_intent`) | about 22% |
+| The shard's loop | `Shard::start`'s own frames, its frees inlined and unnamed | 12% |
+| Eviction | `Shard::mark_evictable_step` | 10% |
+| The WAL | its writer, and its slots' B-tree | about 8% |
+| The paged index | `PagedIndex::commit` | 4% |
+| The resident partitions' map | `HashMap::insert` growing its table | 3.5% |
+
+No few structures dropped whole make the bursts: the largest family, the merges, is under a third of what empties.
+Keeping memory in use, as F136 did for a capture's collections, would take a change in each of half a dozen places
+and still leave the rest. What returns it in bursts is the allocator's purge of whatever a segment emptied.
+
 ## The predictions
 
 [Written before any run](predictions.md), with an addendum before the sweep for the change of measure.
@@ -186,8 +224,9 @@ Missed:
 - **The cell beside it**, and a node's memory after a peak it does not reach again.
 - **A warm heap.** Each run is a process of its own, so its heap starts cold and grows to the budget inside the run,
   faulting in far more fresh memory than a deployed node does after its start.
-- **Which frees make the bursts.** The trace names no caller. A burst of about a segment, freed together, suggests a
-  structure dropped whole: a merge job's buffers, a run's directory, or eviction's partitions.
+- ~~**Which frees make the bursts.** The trace names no caller. A burst of about a segment, freed together, suggests a
+  structure dropped whole: a merge job's buffers, a run's directory, or eviction's partitions.~~ Traced after the
+  sweep: the shard's whole churn, above.
 
 ## What is left to choose
 
@@ -199,9 +238,10 @@ The options:
   `[patch.crates-io]`, as the glommio, openraft and base2histogram forks are. A cap on one segment's purge would not
   bound a poll's burst: a poll that frees across segments purges each one it touches. So the fork would hold what is
   due beyond a budget for a later free or allocation, or for a purge the node schedules between its polls.
-- **The frees themselves.** If the bursts come from a few structures dropped whole, keeping their memory in use, as
+- ~~**The frees themselves.** If the bursts come from a few structures dropped whole, keeping their memory in use, as
   F136 did for a capture's collections, would spread or avoid the returns without the allocator's help. A trace of the
   callers of a long burst's first return finds them. That needs a build with frame pointers
-  (`profile-shards-with-frame-pointers`).
+  (`profile-shards-with-frame-pointers`).~~ Traced, at the user's choice: what empties is the shard's whole churn, the
+  merges under a third of it, so no few structures can be kept in use instead.
 - **`off` beside the cell.** In process it held no more memory at the budget. Whether a deployed node may run it is
   the cell's question at 6 GiB and under pressure, and a node's after a peak.

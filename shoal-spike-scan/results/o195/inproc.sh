@@ -12,6 +12,10 @@
 #   QUICK=1 sh inproc.sh          # one round, a 3 s warmup and an 8 s window, to prove every side runs
 #   sh inproc.sh                  # four rounds of every side, the order moving on by one a round
 #   SIDES=d100,x0 ROUNDS=8 NAME=pair sh inproc.sh
+#   OUT=<dir> TARGET=/optane/shoal-target-fp BUILDS=v2 SIDES=d100 ROUNDS=2 NAME=callers \
+#       TRACE=shoal-spike-scan/results/o195-burst-callers.bt \
+#       RUSTFLAGS="-Ctarget-cpu=native -Cforce-frame-pointers=yes" CFLAGS=-fno-omit-frame-pointer sh inproc.sh
+#                                 # the bursts' callers, on a build with frame pointers
 #
 # The sides (every one at MIMALLOC_GENERIC_COLLECT=1000000, as deployed since O194, and MIMALLOC_VERBOSE=1, so its
 # output holds the options mimalloc took):
@@ -39,6 +43,11 @@ NAME=${NAME:-runs}
 # the gap past which a thread's next return begins a burst of its own, µs: mimalloc's returns of one segment's ranges
 # follow each other with a bitmask's iteration between
 GAP_US=${GAP_US:-20}
+# the trace each run takes, its arguments the run's pid, the cpus, its seconds, the gap and the run's program:
+# o195-bursts.bt's bursts, o195-burst-callers.bt's stacks of the returns, or o195-page-frees.bt's of the pages emptied
+TRACE=${TRACE:-shoal-spike-scan/results/o195-bursts.bt}
+# the builds made, of mimalloc v2 and v3; RUSTFLAGS and CFLAGS reach both from the environment
+BUILDS=${BUILDS:-v2 v3}
 # every cpu but the client's (12 to 15) and their siblings (28 to 31): the node's shards, its control core and the
 # io-wq workers beside them; bpftrace itself runs on 11 and 27 and is no thread of the node's
 MASK=268374015
@@ -90,10 +99,10 @@ restore() {
     note "restored: governor $(cat /sys/devices/system/cpu/cpu1/cpufreq/scaling_governor), shoal-tmdb $(systemctl is-active shoal-tmdb), reef $(systemctl is-active reef)"
 }
 cd "$REPO"
-note "$NAME at $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- shoal shoal-core shoal-proto shoal-derive || echo " with changes, diff sha256 $(git diff HEAD -- shoal shoal-core shoal-proto shoal-derive | sha256sum | cut -c1-16)"): sides $SIDES, depth $DEPTH, $ROUNDS rounds, ${WARMUP}s + ${SECS}s, rest ${REST}s, gap ${GAP_US} µs, reef $(systemctl is-active reef)"
+note "$NAME at $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- shoal shoal-core shoal-proto shoal-derive || echo " with changes, diff sha256 $(git diff HEAD -- shoal shoal-core shoal-proto shoal-derive | sha256sum | cut -c1-16)"): sides $SIDES, depth $DEPTH, $ROUNDS rounds, ${WARMUP}s + ${SECS}s, rest ${REST}s, gap ${GAP_US} µs, trace $TRACE, builds $BUILDS, RUSTFLAGS ${RUSTFLAGS:-none}, CFLAGS ${CFLAGS:-none}, reef $(systemctl is-active reef)"
 # the two binaries, built before anything is held, each copied aside: mimalloc v2 as every node links it, and v3
 mkdir -p "$OUT/bin"
-for build in v2 v3; do
+for build in $BUILDS; do
     features=
     [ "$build" = v3 ] && features="--features mimalloc/v3"
     # shellcheck disable=SC2086
@@ -134,7 +143,7 @@ while [ "$round" -le "$ROUNDS" ]; do
         pid=$!
         sleep 0.2
         sudo -n BPFTRACE_PERF_RB_PAGES=1024 taskset -c "$TRACE_CPUS" bpftrace -q -o "$run.trace" \
-            shoal-spike-scan/results/o195-bursts.bt "$pid" "$MASK" "$TRACE_SECS" "$GAP_US" > "$run.bterr" 2>&1 &
+            "$TRACE" "$pid" "$MASK" "$TRACE_SECS" "$GAP_US" "$(side_bin "$side")" > "$run.bterr" 2>&1 &
         tracer=$!
         # the tracer attached once it has printed its first second, at most 30 s
         waited=0

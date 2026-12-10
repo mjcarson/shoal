@@ -1,0 +1,72 @@
+// O195: who frees what a node's threads hand back to the kernel in bursts (docs/src/appendix/optimizations.md,
+// O195). A *return* is a madvise of MADV_DONTNEED (4) or MADV_FREE (8), or a munmap; a *burst* a thread's returns
+// each begun within the gap of the last one's end, as o195-bursts.bt counts them. Each return's time is summed by the
+// user stack that made it: every return's, and apart those made inside a burst already past 100 µs, which are what
+// hold a poll. Their callers are the frees and allocations mimalloc purged inside, so the program needs frame pointers
+// (Rust's -Cforce-frame-pointers=yes, and mimalloc's C built with -fno-omit-frame-pointer).
+//
+// $1 the node's pid, $2 a mask of the cpus whose threads are counted, $3 the seconds to run, $4 the gap in µs that
+// ends a burst.
+//
+// Every 5 s, while the process lives so its stacks resolve, a line `T <at>` (the monotonic clock's milliseconds) and
+// then the two maps, each emptied after:
+//
+//   @inlong[<stack>]: <µs>    returns made inside a burst already past 100 µs
+//   @all[<stack>]: <µs>       every return
+
+BEGIN
+{
+    @ticks = 0;
+}
+
+// a return of the node's on a counted cpu, begun
+tracepoint:syscalls:sys_enter_madvise
+/pid == $1 && ((1 << cpu) & $2) && (args.behavior == 4 || args.behavior == 8)/
+{
+    @at[tid] = nsecs;
+}
+
+tracepoint:syscalls:sys_enter_munmap
+/pid == $1 && ((1 << cpu) & $2)/
+{
+    @at[tid] = nsecs;
+}
+
+// a return ended: its burst begun again past the gap, and its time summed by its stack
+tracepoint:syscalls:sys_exit_madvise,
+tracepoint:syscalls:sys_exit_munmap
+/@at[tid]/
+{
+    $start = @at[tid];
+    $us = (nsecs - $start) / 1000;
+    // a burst begun by this return when it began past the gap of the last one's end
+    if (@bend[tid] == 0 || $start - @bend[tid] > $4 * 1000) {
+        @bstart[tid] = $start;
+    }
+    @bend[tid] = nsecs;
+    // its time, by its stack, and apart when its burst has run past 100 µs
+    @all[ustack] = sum($us);
+    if (nsecs - @bstart[tid] > 100000) {
+        @inlong[ustack] = sum($us);
+    }
+    delete(@at, tid);
+}
+
+// the maps every 5 s, so a stack is resolved while its process lives
+interval:s:5
+{
+    printf("T %llu\n", nsecs / 1000000);
+    print(@inlong);
+    print(@all);
+    clear(@inlong);
+    clear(@all);
+    @ticks += 5;
+    if (@ticks >= $3) { exit(); }
+}
+
+END
+{
+    // nothing printed at exit: what the process returned as it exits is no poll's
+    clear(@inlong); clear(@all);
+    clear(@at); clear(@bstart); clear(@bend); clear(@ticks);
+}
