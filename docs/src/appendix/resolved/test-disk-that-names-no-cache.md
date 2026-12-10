@@ -135,4 +135,5 @@ The cache test now passes in `target/` on btrfs, in `/optane/shoal-target` on XF
 - [Item 252](../known-issues.md), the same test failing under `SHOAL_TEST_ROTATIONAL=1`, of which this fixes
   the cache test's half.
 - Items 456, 458 and 460, filed in the same workspace run on the Optane
-  ([Resolved #456](apply-batch-held-to-its-bound.md), [known issues](../known-issues.md)).
+  ([Resolved #456](apply-batch-held-to-its-bound.md), [Resolved #458](start-rotated-log-merged.md),
+  [known issues](../known-issues.md)).

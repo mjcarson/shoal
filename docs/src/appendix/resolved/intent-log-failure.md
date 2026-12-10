@@ -172,7 +172,7 @@ the same background task and the same `record_error` a device error does.
 | `an_unsorted_log_that_fails_a_write_answers_what_it_cannot_know` (`shoal/tests/intent_log_failure.rs`) | The sweep returns the write's `EIO`, which ends the shard. Without `fail_all`, the insert behind the failure is never answered. Without the commit check, a later write is staged into the dead log instead of being refused. |
 | `a_sorted_log_that_fails_an_fdatasync_answers_what_it_cannot_know` | The flush returns the sync's `EIO`, and the sorted table's sweep is left unhandled. |
 | `a_failed_log_shuts_down_and_replays_its_durable_prefix` | The shutdown syncs the failed log and fails. A restart that replayed past the hole would bring back the write that never landed. |
-| `a_rotation_whose_fdatasync_fails_fails_the_log_where_it_is` | The rotation's `refresh` error ends the shard, or a failed rotation leaves a renamed log behind. |
+| `a_rotation_whose_fdatasync_fails_fails_the_log_where_it_is` | The rotation's `refresh` error ends the shard, or a failed rotation leaves a renamed log behind. It waits for the start's own rotated logs to be merged first, so any rotated log after the fault is the failed rotation's ([Resolved #458](start-rotated-log-merged.md)). |
 | `a_failure_is_sticky_and_freezes_the_watermark` (`stream_tests.rs`) | Taking the error forgets the failure, so the next write syncs again, or a completion after the failed write moves the watermark past it. |
 | `a_failed_log_answers_what_is_past_its_watermark` (`storage.rs`) | `fail_all` answers a durable write, drops one, or answers at the wrong index. |
 

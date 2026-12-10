@@ -928,27 +928,6 @@ segments held.
 **Fix direction:** read why a forced purge leaves the oldest segments held on the Optane, from the children's logs of
 a failing run (`SHOAL_CHILD_LOG`, a targeted run), before deciding whether the bound or the row is wrong.
 
-### 458. The failed-rotation test finds the start's own rotated log gone between its two reads on XFS
-
-`shoal/tests/intent_log_failure.rs`, `a_rotation_whose_fdatasync_fails_fails_the_log_where_it_is`
-
-**Low until its cause is known: a test that fails where the start's own rotation leaves a log for a moment.** The test
-reads the rotated logs under its root once the tables are open (`before`), fails the next rotation's `fdatasync`, and
-asserts the rotated logs are as they were. On the Optane's XFS the second read found none, so the first held a log
-the start had rotated and something took between the two reads. Its comment says the start's rotation left nothing
-behind, which holds on btrfs, where it passes alone.
-
-**Established by running it** (2026-11-26) in the workspace run in `/optane/shoal-target`, again alone there, and
-alone in `target/` on btrfs:
-
-```text
-thread 'a_rotation_whose_fdatasync_fails_fails_the_log_where_it_is' panicked at shoal/tests/intent_log_failure.rs:301:9:
-a failed rotation left a rotated log behind: []
-```
-
-**Fix direction:** say what the first read held and what took it; then either wait for the start's rotated logs to
-be compacted before the fault, or assert only that the failed rotation added none.
-
 ### 459. `maintenance_suspends_automatic_removal` never sees its killed member down with its storage on the Optane
 
 `shoal/tests/cluster_fixture.rs`, `maintenance_suspends_automatic_removal`; the leader's detector

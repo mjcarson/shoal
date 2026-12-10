@@ -275,6 +275,34 @@ fn rotated_logs(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     found
 }
 
+/// Wait until every rotated log the tables' start left is merged and removed, for at most ten seconds
+///
+/// Each table's start rotates its log whatever it holds and hands the rotated file to its compactor, which removes it
+/// once merged, in the merge queue's turns between this executor's other work. A read of the directory just after
+/// the open finds it or not by how fast the device answers
+/// ([Resolved #458](../../docs/src/appendix/resolved/start-rotated-log-merged.md)).
+///
+/// # Arguments
+///
+/// * `root` - The directory the tables' logs are under
+async fn start_logs_merged(root: &std::path::Path) -> Outcome {
+    // how long the start's merges may take before waiting on them is a failure
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        // the rotated logs still waiting for their merge
+        let left = rotated_logs(root);
+        if left.is_empty() {
+            return Ok(());
+        }
+        check!(
+            std::time::Instant::now() < deadline,
+            "the start's rotated logs were never merged: {left:?}"
+        );
+        // give the merge queue the executor, since reading the directory never yields it
+        shoal::glommio::timer::sleep(Duration::from_millis(5)).await;
+    }
+}
+
 /// A test body, handed the config its tables are built with
 type Body =
     Box<dyn FnOnce(Conf) -> std::pin::Pin<Box<dyn std::future::Future<Output = Outcome>>> + Send>;
@@ -773,8 +801,9 @@ fn a_rotation_whose_fdatasync_fails_fails_the_log_where_it_is() {
                 .path
                 .clone();
             let mut tables = Tables::open(&conf).await?;
-            // the startup's own rotation left nothing behind
-            let before = rotated_logs(&root);
+            // each table's start rotated its log and handed it to its compactor, which removes it once merged: wait
+            // for both, so a rotated log found after the fault is the failed rotation's own (Resolved #458)
+            start_logs_merged(&root).await?;
             // a write staged in the log, whose rotation's fdatasync then fails
             check!(
                 insert_unsorted(&mut tables, "lost").await.is_none(),
@@ -796,12 +825,12 @@ fn a_rotation_whose_fdatasync_fails_fails_the_log_where_it_is() {
                     && released_code(&released[0]) == Some(ErrorCode::OutcomeUnknown),
                 "the insert behind the failed rotation was answered {released:?}"
             );
-            // the log was not renamed, and is never due to rotate again: no rotated log is there that was not before,
-            // the startup's own one perhaps merged and gone meanwhile, since its merge runs in the merge queue (O192)
+            // the log was not renamed, and is never due to rotate again: no rotated log is there at all, the start's
+            // having gone before the fault
             let after = rotated_logs(&root);
             check!(
-                after.iter().all(|log| before.contains(log)),
-                "a failed rotation left a rotated log behind: {after:?}, where {before:?} were before it"
+                after.is_empty(),
+                "a failed rotation left a rotated log behind: {after:?}"
             );
             check!(
                 !tables.db.unsorted.compaction_due(),

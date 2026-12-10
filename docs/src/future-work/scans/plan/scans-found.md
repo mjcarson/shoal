@@ -1574,10 +1574,15 @@ nodes:
       - integration: { text: "The cache test passes under `SHOAL_TEST_ROTATIONAL=1`, every device a stand-in disk", test: "shoal/tests/devices.rs::rotational_device_with_its_cache_on_is_refused", status: met }
   - id: "I458"
     title: "Item 458: the failed-rotation test finds the start's rotated log gone on XFS"
-    docs: ["../../../appendix/known-issues.md#458-the-failed-rotation-test-finds-the-starts-own-rotated-log-gone-between-its-two-reads-on-xfs"]
+    status: done
+    docs: ["../../../appendix/resolved/start-rotated-log-merged.md"]
     description:
       why: "`a_rotation_whose_fdatasync_fails_fails_the_log_where_it_is` reads a rotated log the start left, gone by its second read, on the Optane's XFS, so it fails there and passes on btrfs."
       what: "What took the start's rotated log is known, and the test judges only what its failed rotation left."
+      details: "Every persistent table's start rotates its log whatever it holds and hands the rotated file to its compactor, which removes it in the merge queue once merged. O192 (238e5801) loosened the assertion to \"no rotated log that was not there before\"; this node found the cause, waits for the start's rotated logs to go before the fault, and asserts the failed rotation left none."
+    acceptance:
+      - integration: { text: "On the Optane's XFS and on btrfs the start's rotated logs are merged and removed within 10 s, and the failed rotation leaves no rotated log behind, alone five times on each", test: "shoal/tests/intent_log_failure.rs::a_rotation_whose_fdatasync_fails_fails_the_log_where_it_is", status: met }
+      - integration: { text: "The whole intent_log_failure binary passes on the Optane's XFS and on btrfs", test: "shoal/tests/intent_log_failure.rs", status: met }
   - id: "I459"
     title: "Item 459: a killed member never seen down with the fixture's storage on the Optane"
     docs: ["../../../appendix/known-issues.md#459-maintenance_suspends_automatic_removal-never-sees-its-killed-member-down-with-its-storage-on-the-optane"]

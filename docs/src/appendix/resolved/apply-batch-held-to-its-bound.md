@@ -136,4 +136,5 @@ Optane:  16 batches, at most 4 applies a batch and 3 a part, 3 at once, the long
 - [F91](../../features/rotational-devices.md), whose applier this is.
 - [X7](../../object-storage/device-store-hdd.md#10-reads-and-stages-beside-applies), which found a batch whole in
   flight kept a disk's offer and a read's wait rose with the batch.
-- Items 457, 458 and 460, filed in the same workspace run on the Optane ([known issues](../known-issues.md)).
+- Items 457, 458 and 460, filed in the same workspace run on the Optane ([Resolved #457](test-disk-that-names-no-cache.md),
+  [Resolved #458](start-rotated-log-merged.md), [known issues](../known-issues.md)).
