@@ -798,7 +798,9 @@ async fn aggregate_whole_timed(
 
 /// An aggregate's pages are its principal's as a scan's of rows are: one asking eight pages at once beside
 /// another principal's scan of rows is held to its share of the shard's scan class, and each reads the
-/// table whole ([F156](../../docs/src/features/shard-aggregates.md), [F148](../../docs/src/features/scan-shares.md))
+/// table whole ([F156](../../docs/src/features/shard-aggregates.md), [F148](../../docs/src/features/scan-shares.md));
+/// since O198 the aggregate's pages past the class wait in the shard's queue, and the scan's page is placed
+/// ahead of them, ~~where they were shed for their share~~
 #[tokio::test]
 async fn an_aggregate_is_held_to_its_principals_share_beside_a_scan() -> Result<(), TestError> {
     let _turn = turn();
@@ -840,8 +842,9 @@ async fn an_aggregate_is_held_to_its_principals_share_beside_a_scan() -> Result<
     assert_eq!(total.sum(FilmAggregate::Year), Some(Number::Int(years)));
     assert_eq!(ids_once(&got_right), expected);
     let figures = client_figures(&pool);
-    // the aggregate gave places way to the scan waiting, and neither waited for the other to end
-    assert!(figures.shed_share > 0, "an aggregate asking eight pages at once was never held to its share: {figures:?}");
+    // the scan's pages were placed ahead of the aggregate's queued before them, and neither waited for
+    // the other to end (O198: ~~the aggregate's pages were shed for their share~~)
+    assert!(figures.placed_ahead > 0, "an aggregate asking eight pages at once was never held to its share: {figures:?}");
     assert!(
         first_right < last_left && first_left < last_right,
         "one principal's pages kept the class until they ended: {figures:?}"
@@ -855,10 +858,10 @@ async fn an_aggregate_is_held_to_its_principals_share_beside_a_scan() -> Result<
 /// ([F148](../../docs/src/features/scan-shares.md))
 ///
 /// A node of one executor, whose scan class reads two pages at once. Alone, a principal's scan is never
-/// shed for its share. Side by side, one principal asks eight pages at once and the other one, so the
-/// first holds the class but for the other's one place, and asks again while the other waits: its pages
-/// are shed for its share, each scan's pages come while the other's still come, and each hands out every
-/// film once. Two principals asking two pages each proved nothing under load (the After M24 exit's
+/// held for its share. Side by side, one principal asks eight pages at once and the other one, so the
+/// first holds the class but for the other's one place, and its pages past the class wait in the shard's
+/// queue: the other's page is placed ahead of them (~~its pages are shed for its share~~ before O198),
+/// each scan's pages come while the other's still come, and each hands out every film once. Two principals asking two pages each proved nothing under load (the After M24 exit's
 /// workspace run): a class's two pages ending together passed to the waiting principal whole, in turns,
 /// and the share shed nothing because nobody asked while another waited; and they took turns as well
 /// with the share turned off, since each was as likely to ask first.
@@ -898,6 +901,7 @@ async fn two_principals_share_a_shards_scan_class() -> Result<(), TestError> {
     assert_eq!(ids_once(&scan_whole(&left).await?), expected);
     let alone = client_figures(&pool);
     assert_eq!(alone.shed_share, 0, "a lone principal was shed for its share");
+    assert_eq!(alone.placed_ahead, 0, "a lone principal's page was placed ahead of its own queued before it");
     // side by side, one asking eight pages at once and the other one, and each reads the table whole
     let (timed_left, timed_right) = tokio::join!(scan_whole_timed(&left, 8), scan_whole_timed(&right, 1));
     let (got_left, first_left, last_left) = timed_left?;
@@ -905,9 +909,9 @@ async fn two_principals_share_a_shards_scan_class() -> Result<(), TestError> {
     assert_eq!(ids_once(&got_left), expected);
     assert_eq!(ids_once(&got_right), expected);
     let figures = client_figures(&pool);
-    // the principal asking eight pages at once gave places way to the one waiting
+    // the page of the principal asking one was placed ahead of those of the one asking eight (O198)
     assert!(
-        figures.shed_share > alone.shed_share,
+        figures.placed_ahead > alone.placed_ahead,
         "a principal asking eight pages at once beside one asking one was never held to its share: {figures:?}"
     );
     // and neither waited for the other's scan to end before its own pages came
@@ -1016,6 +1020,229 @@ async fn a_principals_new_scans_are_never_held_by_its_scans_that_never_ask_again
     // every one-page scan answered within its patience, and the driven scan read every film once
     assert_eq!(waited.len(), 10, "{waited:?}");
     assert_eq!(ids_once(&driven?), expected);
+    drop(pool);
+    Ok(())
+}
+
+/// A node's scan figures, its shards' summed
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn node_scan_figures(pool: &ShoalPool<DriveDb>) -> ScanFigures {
+    let mut figures = ScanFigures::default();
+    for answer in pool
+        .read_verb(None, shoal::server::replication::ReadVerb::Walks)
+        .expect("the shards answered")
+    {
+        let shard: ScanFigures = serde_json::from_value(answer.expect("a shard's figures")).expect("figures read back");
+        figures.absorb(&shard);
+    }
+    figures
+}
+
+/// A node of one executor whose scan class reads one page at once, its films loaded, and that place held
+/// by a page whose reads are held: the node, a client of it and its address, and the held page's task
+///
+/// # Arguments
+///
+/// * `temp_dir` - Where the node keeps its files
+async fn one_place_held(
+    temp_dir: &tempfile::TempDir,
+) -> Result<(ShoalPool<DriveDb>, Arc<Shoal<DriveDbClient>>, String, JoinHandle<Result<(), Errors>>), TestError> {
+    use shoal::server::conf::Scans;
+    use shoal::shared::protocol::admin::WalkClass;
+    let mut conf = utils::build_config(temp_dir).scans(Scans::default().pages_in_flight(1));
+    conf.resources.cores = Some(1);
+    let mut pool = ShoalPool::<DriveDb>::start(conf)?;
+    let addr = pool.ready(utils::READY_TIMEOUT)?.to_string();
+    let client = Arc::new(Shoal::<DriveDbClient>::new(&addr).await?);
+    let rows: Vec<Film> = (0..300).map(|id| film(id, 200)).collect();
+    load(&client, &rows).await?;
+    // the class's one place held by a page whose reads are held
+    faults::hold_walk_reads(TableId::of("Film").0, WalkClass::Scan, true);
+    let holder = {
+        let client = client.clone();
+        tokio::spawn(async move { client.ask_scan_page(&film_page()).await.map(|_| ()) })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while faults::walk_reads_waiting() == 0 {
+        assert!(Instant::now() < deadline, "the held page never reached its reads");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    Ok((pool, client, addr, holder))
+}
+
+/// Wait until a node's shards have queued this many scan pages for a place since they started
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `pages` - How many
+async fn until_queued(pool: &ShoalPool<DriveDb>, pages: u64) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while node_scan_figures(pool).client.queued < pages {
+        assert!(Instant::now() < deadline, "only {} pages were queued", node_scan_figures(pool).client.queued);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A page that finds its shard's scan class full waits in the shard's queue for a place, its first draw
+/// given back while it waits, and is answered once a place frees, never shed
+/// ([O198](../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
+///
+/// One place held: a second page, of a scan of its own, is queued and reaches no read, and the node's scan
+/// budget holds the held page's draws alone meanwhile. Once the hold is let go both are answered, the second
+/// counted queued and its wait counted, and nothing shed. Before O198 the second page was shed by name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_past_its_shards_places_waits_and_starts_as_one_frees() -> Result<(), TestError> {
+    use shoal::shared::protocol::admin::WalkClass;
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (pool, client, _addr, holder) = one_place_held(&temp_dir).await?;
+    let held = node_scan_figures(&pool);
+    // a second page waits in the queue rather than being shed
+    let queued = {
+        let client = client.clone();
+        tokio::spawn(async move { client.ask_scan_page(&film_page()).await.map(|_| ()) })
+    };
+    until_queued(&pool, 1).await;
+    let waiting = node_scan_figures(&pool);
+    assert!(!queued.is_finished(), "a page past the class was answered while the class was held");
+    assert_eq!(faults::walk_reads_waiting(), 1, "a queued page reached its reads");
+    // its first draw given back while it waits: the budget holds the held page's draws alone
+    assert_eq!(waiting.budget_used, held.budget_used, "a queued page held its first draw: {waiting:?}");
+    // once the hold is let go both are answered, the second never shed
+    faults::hold_walk_reads(TableId::of("Film").0, WalkClass::Scan, false);
+    holder.await.expect("the held page's task")?;
+    queued.await.expect("the queued page's task")?;
+    let after = node_scan_figures(&pool);
+    assert_eq!((after.client.queued, after.client.shed), (1, 0), "{after:?}");
+    assert!(after.client.queued_us > 0, "a queued page's wait was not counted: {after:?}");
+    drop(pool);
+    Ok(())
+}
+
+/// A queued page whose client cancels it, or whose connection ends, holds no place in the queue and is
+/// never started ([O198](../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
+///
+/// One place held, and the queue's four places filled: two pages whose asks are dropped, which cancels
+/// them, and two of a second connection whose asks are dropped with it, which ends it. Four pages after
+/// them take the queue's places, asked again if they find it full before the shard has heard the others
+/// went, and once the hold is let go they and the held page are answered, the four gone counted given up
+/// and never read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_page_cancelled_holds_no_slot() -> Result<(), TestError> {
+    use shoal::shared::protocol::admin::WalkClass;
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (pool, client, addr, holder) = one_place_held(&temp_dir).await?;
+    // two pages of this connection queued, and two of another's
+    let mut gone: Vec<JoinHandle<Result<(), Errors>>> = (0..2)
+        .map(|_| {
+            let client = client.clone();
+            tokio::spawn(async move { client.ask_scan_page(&film_page()).await.map(|_| ()) })
+        })
+        .collect();
+    let other = Arc::new(Shoal::<DriveDbClient>::new(&addr).await?);
+    for _ in 0..2 {
+        let other = other.clone();
+        gone.push(tokio::spawn(async move { other.ask_scan_page(&film_page()).await.map(|_| ()) }));
+    }
+    drop(other);
+    until_queued(&pool, 4).await;
+    let before = node_scan_figures(&pool);
+    // every one of them dropped: this connection's cancelled, and the other connection closed with its last
+    for task in gone {
+        task.abort();
+        let _ = task.await;
+    }
+    // four pages after them take the queue's places, asked again while the shard has not heard yet
+    let patience = Duration::from_secs(5);
+    let mut next = Vec::new();
+    for _ in 0..4 {
+        let began = Instant::now();
+        loop {
+            // how many were queued before it asks, so its own queuing is seen whenever it lands
+            let queued = node_scan_figures(&pool).client.queued;
+            let client = client.clone();
+            let asked = tokio::spawn(async move { client.ask_scan_page(&film_page()).await.map(|_| ()) });
+            // queued, or shed for a full queue and asked again a moment later
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let finished = loop {
+                if node_scan_figures(&pool).client.queued > queued {
+                    break false;
+                }
+                if asked.is_finished() {
+                    break true;
+                }
+                assert!(Instant::now() < deadline, "a page was neither queued nor answered");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            };
+            if !finished {
+                next.push(asked);
+                break;
+            }
+            match asked.await.expect("the page's task") {
+                Err(Errors::Server {
+                    code: ErrorCode::Shedding,
+                    ..
+                }) if began.elapsed() < patience => tokio::time::sleep(Duration::from_millis(20)).await,
+                other => panic!("a page after the gone ones was answered {other:?} after {:?}", began.elapsed()),
+            }
+        }
+    }
+    assert_eq!(faults::walk_reads_waiting(), 1, "a queued page reached its reads");
+    // once the hold is let go the held page and the four after the gone ones are answered
+    faults::hold_walk_reads(TableId::of("Film").0, WalkClass::Scan, false);
+    holder.await.expect("the held page's task")?;
+    for page in next {
+        page.await.expect("a queued page's task")?;
+    }
+    let after = node_scan_figures(&pool);
+    // the four gone pages counted given up, and none of them read: five pages answered in all
+    assert_eq!(after.scan.abandoned - before.scan.abandoned, 4, "{after:?}");
+    assert_eq!(after.client.answered, 5, "{after:?}");
+    drop(pool);
+    Ok(())
+}
+
+/// A page past a shard's queue is shed by name, the class's pages and the queue's named in its refusal, and
+/// the pages queued keep their places ([O198](../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
+///
+/// One place held and four pages queued: a sixth page, of a scan that asks for the first time, is ranked
+/// behind every queued one at the queue's door and shed. Once the hold is let go the held page and the
+/// four queued are answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_past_the_queue_is_shed_by_name() -> Result<(), TestError> {
+    use shoal::shared::protocol::admin::WalkClass;
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (pool, client, _addr, holder) = one_place_held(&temp_dir).await?;
+    let queued: Vec<JoinHandle<Result<(), Errors>>> = (0..4)
+        .map(|_| {
+            let client = client.clone();
+            tokio::spawn(async move { client.ask_scan_page(&film_page()).await.map(|_| ()) })
+        })
+        .collect();
+    until_queued(&pool, 4).await;
+    // the next is shed, naming the class's pages and the queue's
+    match client.ask_scan_page(&film_page()).await {
+        Err(Errors::Server {
+            code: ErrorCode::Shedding,
+            msg,
+            ..
+        }) => assert!(msg.contains("reading 1 scan pages and holds 4 more waiting for a place"), "{msg}"),
+        other => panic!("a page past the queue was answered {:?}", other.map(|_| ())),
+    }
+    faults::hold_walk_reads(TableId::of("Film").0, WalkClass::Scan, false);
+    holder.await.expect("the held page's task")?;
+    for page in queued {
+        page.await.expect("a queued page's task")?;
+    }
+    let after = node_scan_figures(&pool);
+    assert_eq!((after.client.queued, after.client.answered, after.client.shed), (4, 5, 1), "{after:?}");
+    assert_eq!(after.scan.shed_full, 1, "{after:?}");
     drop(pool);
     Ok(())
 }

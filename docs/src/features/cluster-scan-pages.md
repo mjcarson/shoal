@@ -32,7 +32,8 @@ On the executor hosting a page's tablets, before the page takes a place in its s
   once. At `Quorum` a group the page names no floor for takes the group's barrier; one it names a floor for is read as
   at `One`.
 - **What has to be waited for is waited for off the loop, before the page holds anything.** The page is shed now if its
-  class is full, so a barrier is not taken for a page the class could not take, or if its shard holds four times its
+  class is full and its queue too ([O198](../appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard); ~~if its class is full~~ before it), so a barrier is not taken for a page the
+  class could not take, or if its shard holds four times its
   class's pages waiting already, or its principal half of those
   ([Resolved #405](../appendix/resolved/scan-waits-shared.md)); otherwise it gives its first draw back and a task waits
   on every group at once (`wait_for_copies`, `reads::scan_wait_on_group`): a barrier within the page's deadline,
@@ -97,8 +98,9 @@ capture of the group in the page is at or past.
 
 ## Limitations
 
-- **A page whose class filled while it waited is shed when it comes back**, its barriers taken for nothing, and takes
-  them again when it is asked again.
+- ~~**A page whose class filled while it waited is shed when it comes back**, its barriers taken for nothing, and takes
+  them again when it is asked again.~~ Since [O198](../appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard) it waits in its shard's queue for a place and never waits on its
+  floors again; it is shed only if the queue is full and its door ranks it behind every page there.
 - ~~**A cluster's page asked by a client that knows no cluster**, the M24 driver's, is answered, but its driver neither
   sends floors nor reads the groups it is told; the driver over a cluster is M25's next steps.~~ Since
   [F153](cluster-scan-driver.md) a client's driver over a cluster sends each group's floor and reads the groups and

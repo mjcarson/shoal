@@ -7997,6 +7997,12 @@ where
             }
             #[cfg(feature = "loop-profile")]
             self.loop_profile.mark("loop:idle-steps", &mut profiled);
+            // a scan place freed by the last message or a step, a walk's among them, goes to the page
+            // waiting for one in this shard's queue before the loop waits again; most often none waits
+            // ([O198](../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
+            if !self.walks.place_queue.is_empty() {
+                self.place_next();
+            }
             // wait for a message on our mesh
             let msg = self.shard_local_rx.recv().await?;
             // the wait for it is the loop's own idle time, and how long what it carries waited (O140)

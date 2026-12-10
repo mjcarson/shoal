@@ -62,7 +62,7 @@ use crate::server::budget::{Budget, Permit, DRAW_WAIT};
 use crate::server::database::ShoalDatabase;
 use crate::server::messages::{ReadWaits, ServerMsg};
 use crate::server::replication::{DataConfig, GroupMachine};
-use crate::server::scan_shares::{GaveWay, HeldBytes, ScanPrincipal, PRINCIPAL_HELD_SHARE};
+use crate::server::scan_shares::{HeldBytes, ScanPrincipal, Waiter, PRINCIPAL_HELD_SHARE};
 use crate::server::scans::{OwedPage, PageWatch};
 use crate::server::faults;
 use crate::server::step_clock::{PolledCpu, StepPolls, StepTime};
@@ -651,6 +651,21 @@ pub struct ScanCall {
     /// its host by the task that waited, so a page waits once at most
     /// ([F152](../../../../docs/src/features/cluster-scan-pages.md))
     pub waited: Option<Waited>,
+    /// What a page that waited in its host's queue for a place came to once it was given one: posted
+    /// back to its host by the task that drew its first draw again, so it takes the place held for it
+    /// ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
+    pub placed: Option<Placed>,
+}
+
+/// What a page taken from its host's queue came to as its first draw was drawn again off the loop
+/// ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
+#[derive(Debug, Default)]
+pub struct Placed {
+    /// Why the page is refused: its draw shed, which its host answers and counts as any refusal
+    pub refusal: Option<WalkRefusal>,
+    /// Whether its waiter gave it up or its client cancelled it or left, which its host counts as given
+    /// up and answers nobody
+    pub abandoned: bool,
 }
 
 /// What a cluster's page waited for at its host before its tablets were read
@@ -2518,6 +2533,9 @@ where
             self.walks.count_refusal(WalkClass::Scan, &refusal);
             let _ = reply.try_send(Err(refusal));
         }
+        // a place the page gave back or never took goes to the page waiting for one that the share ranks
+        // first ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
+        self.place_next();
     }
 
     /// Route and admit a scan's page, handing its tablets to a task in the scan queue
@@ -2540,6 +2558,26 @@ where
                 return Err(refusal);
             }
         }
+        // a page taken from the queue gives the place held for it back here, and takes it again where a
+        // page takes its place, nothing on this loop running between; one given up or shed while its
+        // draw was drawn again, or one that has to wait on its floors first, leaves it for the next page
+        // waiting, which `handle_scan` places, and comes back as any page does
+        // ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
+        let placed = match call.placed.take() {
+            None => false,
+            Some(mut placed) => {
+                self.walks.placing = self.walks.placing.saturating_sub(1);
+                self.walks.shares.release(&call.principal, call.scan);
+                if placed.abandoned {
+                    self.walks.count_abandoned(WalkClass::Scan);
+                    return Ok(());
+                }
+                if let Some(refusal) = placed.refusal.take() {
+                    return Err(refusal);
+                }
+                true
+            }
+        };
         // a node that answers no scan says so by name, before anything is drawn or read (F116)
         if !self.walks.scans_enabled() {
             return Err(WalkRefusal::new(
@@ -2672,8 +2710,8 @@ where
         // at `Quorum`, past a barrier a group, each tablet's copy judged before an empty one is
         // called finished; what has to be waited for is, off the loop, before the page takes a place
         // ([F152](../../../../docs/src/features/cluster-scan-pages.md))
-        let (copies, groups) = match self.replication.is_some() {
-            false => (Vec::new(), Vec::new()),
+        let (copies, groups, judged) = match self.replication.is_some() {
+            false => (Vec::new(), Vec::new(), None),
             true => match self.page_copies(&call, table, &mut mine, &mut refusals) {
                 PageCopies::Ready {
                     copies,
@@ -2681,24 +2719,9 @@ where
                     not_voter,
                     floors_refused,
                 } => {
-                    self.walks.client.not_voter += not_voter;
-                    self.walks.client.floors_refused += floors_refused;
-                    // what the page waited for, counted once it is admitted, the groups its first
-                    // judgment refused at once among them (Resolved #407)
-                    if let Some(waited) = &call.waited {
-                        let figures = &mut self.walks.client;
-                        figures.floors_refused += waited.floors_refused;
-                        figures.barriers += waited.waits.barriers;
-                        figures.barrier_hops += waited.waits.barrier_hops;
-                        figures.barriers_failed += waited.barriers_failed;
-                        figures.barrier_us += waited.waits.barrier_ns / 1_000;
-                        figures.floor_waits += waited.floor_waits;
-                        figures.floor_waits_given_up += waited.floors_given_up;
-                        figures.floor_wait_us += waited.waits.apply_ns / 1_000;
-                    }
                     // refusals among admission's, in tablet order, as the answer's map reads them
                     refusals.sort_by_key(|refusal| refusal.tablet);
-                    (copies, groups)
+                    (copies, groups, Some((not_voter, floors_refused)))
                 }
                 PageCopies::Wait {
                     waits,
@@ -2707,45 +2730,32 @@ where
                 } => return self.wait_for_copies(call, waits, failed, floors_refused),
             },
         };
-        // a shard reads a few scan pages at once and sheds the rest (F116), the principal and the
-        // scan shed counted as waiting for a place (F148, item 446)
-        let now = Instant::now();
-        if let Some(admits) = self.walks.full(WalkClass::Scan) {
-            self.walks.shares.shed(&call.principal, call.scan, now);
-            return Err(WalkRefusal::shed(
-                ErrorCode::Shedding,
-                format!("this shard is reading {admits} scan pages already"),
-                super::walk::ShedCause::Full,
-            ));
+        // a shard reads a few scan pages at once (F116), and holds those past them waiting on it for a
+        // place, each taking a freed place in the order the share ranks them, so no place idles while a
+        // page waits for one (O198); ~~it shed the rest, and a freed place was held for the principal
+        // (F148) or the scan (item 446) shed longest ago until it asked again~~. A page placed from the
+        // queue takes the place held for it, and one finding a place free with nothing queued takes it
+        if !placed && (self.walks.full(WalkClass::Scan).is_some() || !self.walks.place_queue.is_empty()) {
+            return self.queue_scan(call);
         }
-        // a free place, which the page's principal gives way to another waiting here that holds no
-        // more places than it, so one tenant's scans never take every place others ask for (F148),
-        // and its scan to another of its principal's by the same rule, so the scan whose page just
-        // ended never takes back every place it frees from the scans shed beside it (item 446), but
-        // only to one that asked again since it was first shed, so a scan shed once and gone holds
-        // nothing (item 463)
-        match self.walks.shares.admit(&call.principal, call.scan, now) {
-            Ok(()) => {}
-            Err(GaveWay::Share) => {
-                return Err(WalkRefusal::shed(
-                    ErrorCode::Shedding,
-                    format!(
-                        "{} holds its share of this shard's scan class while another principal waits for a place",
-                        call.principal
-                    ),
-                    super::walk::ShedCause::Share,
-                ));
-            }
-            Err(GaveWay::Turn) => {
-                return Err(WalkRefusal::shed(
-                    ErrorCode::Shedding,
-                    format!(
-                        "this shard's scan class gives its free place to another of {}'s scans, which waited for it longer",
-                        call.principal
-                    ),
-                    super::walk::ShedCause::Turn,
-                ));
-            }
+        self.walks.shares.take(&call.principal, call.scan);
+        // what its copies' judgment refused, counted once it is admitted, and what the page waited for,
+        // the groups its first judgment refused at once among them (Resolved #407); never for a judgment
+        // of a page that was queued after it (O198)
+        if let Some((not_voter, floors_refused)) = judged {
+            self.walks.client.not_voter += not_voter;
+            self.walks.client.floors_refused += floors_refused;
+        }
+        if let Some(waited) = &call.waited {
+            let figures = &mut self.walks.client;
+            figures.floors_refused += waited.floors_refused;
+            figures.barriers += waited.waits.barriers;
+            figures.barrier_hops += waited.waits.barrier_hops;
+            figures.barriers_failed += waited.barriers_failed;
+            figures.barrier_us += waited.waits.barrier_ns / 1_000;
+            figures.floor_waits += waited.floor_waits;
+            figures.floor_waits_given_up += waited.floors_given_up;
+            figures.floor_wait_us += waited.waits.apply_ns / 1_000;
         }
         // a tablet that holds nothing is finished here, by its table's counts, and read by no page
         let read: Vec<u16> = mine
@@ -2753,12 +2763,12 @@ where
             .copied()
             .filter(|tablet| self.tables.tablet_holds(table, *tablet))
             .collect();
-        // a page that waited still ends its deadline from its first admission (Resolved #407)
-        let admitted = call
-            .waited
-            .as_ref()
-            .and_then(|waited| waited.began)
-            .unwrap_or_else(Instant::now);
+        // a page that waited still ends its deadline from its first admission (Resolved #407), and one
+        // placed from the queue from its place, however long it waited there (O198)
+        let admitted = match placed {
+            true => Instant::now(),
+            false => call.waited.as_ref().and_then(|waited| waited.began).unwrap_or_else(Instant::now),
+        };
         let task = PageTask::<D> {
             ask: call.ask,
             mine,
@@ -3047,15 +3057,20 @@ where
         failed: BTreeSet<GroupId>,
         floors_refused: u64,
     ) -> Result<(), WalkRefusal> {
-        // a page its class could not take now is shed before it waits, its principal and its scan
-        // counted waiting
+        // a page its class could neither take now nor queue is shed before it waits, its scan counted
+        // waiting; one its class can queue waits, and is queued or placed when it comes back ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
         if let Some(admits) = self.walks.full(WalkClass::Scan) {
-            self.walks.shares.shed(&call.principal, call.scan, Instant::now());
-            return Err(WalkRefusal::shed(
-                ErrorCode::Shedding,
-                format!("this shard is reading {admits} scan pages already"),
-                super::walk::ShedCause::Full,
-            ));
+            let queued = self.walks.place_queue.len();
+            if queued >= self.walks.queue_bound() {
+                let now = Instant::now();
+                let since = self.walks.shares.waited_since(&call.principal, call.scan, now).unwrap_or(now);
+                self.walks.shares.shed(&call.principal, call.scan, since, now);
+                return Err(WalkRefusal::shed(
+                    ErrorCode::Shedding,
+                    format!("this shard is reading {admits} scan pages and holds {queued} more waiting for a place"),
+                    super::walk::ShedCause::Full,
+                ));
+            }
         }
         // and so is one past what the shard holds waiting, which a floor raised by hand would fill, or
         // past its principal's half of them, so one tenant never takes every waiting place (#405), a
@@ -3198,6 +3213,127 @@ where
         Ok(())
     }
 
+    /// Hold a scan page that found its class full waiting on this shard for a place, its first draw given
+    /// back, or judge it at the queue's door if the queue is full: it displaces the page the door ranks
+    /// last where it ranks ahead of it, which is shed by name, and is shed itself otherwise
+    /// ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
+    ///
+    /// # Arguments
+    ///
+    /// * `call` - The page
+    fn queue_scan(&mut self, mut call: ScanCall) -> Result<(), WalkRefusal> {
+        // a page that is gone holds no place in the queue
+        self.walks.sweep_queue();
+        let now = Instant::now();
+        // a scan shed for a full queue lately waits from its first shed
+        let since = self.walks.shares.waited_since(&call.principal, call.scan, now).unwrap_or(now);
+        if self.walks.place_queue.len() >= self.walks.queue_bound() {
+            let arriving = Waiter {
+                principal: &call.principal,
+                scan: call.scan,
+                since,
+            };
+            let displaced = self.walks.shares.door(queue_waiters(&self.walks.place_queue), arriving);
+            let Some(at) = displaced else {
+                // ranked behind every page queued: shed, its scan counted waiting from its first shed
+                self.walks.shares.shed(&call.principal, call.scan, since, now);
+                return Err(WalkRefusal::shed(
+                    ErrorCode::Shedding,
+                    format!(
+                        "this shard is reading {} scan pages and holds {} more waiting for a place",
+                        self.walks.admits(WalkClass::Scan),
+                        self.walks.place_queue.len()
+                    ),
+                    super::walk::ShedCause::Full,
+                ));
+            };
+            // the page the door ranked last gives its place in the queue up, and is shed by name, its scan
+            // counted waiting from when its page was queued
+            if let Some(out) = self.walks.place_queue.remove(at) {
+                self.walks.shares.shed(&out.call.principal, out.call.scan, out.since, now);
+                let refusal = WalkRefusal::shed(
+                    ErrorCode::Shedding,
+                    "this shard's scan queue gave the page's place in it to a page that waited longer, or whose principal or scan holds fewer places",
+                    super::walk::ShedCause::Displaced,
+                );
+                self.walks.count_refusal(WalkClass::Scan, &refusal);
+                let _ = out.call.reply.try_send(Err(refusal));
+            }
+        }
+        // its first draw goes back while it waits, and is drawn again once it has its place
+        let first = call.permit.take().map(|permit| permit.bytes());
+        // it moved: its waiter's patience starts again
+        if let Some(watch) = &call.progress {
+            watch.progressed();
+        }
+        self.walks.client.queued += 1;
+        self.walks.place_queue.push_back(super::walk::QueuedPage {
+            call,
+            first,
+            queued: now,
+            since,
+        });
+        Ok(())
+    }
+
+    /// Give every free place of the scan class to the page waiting for one that the share ranks first,
+    /// held for it while a task draws its first draw again off the loop and posts it back, which takes
+    /// the place then; pages that are gone are let go of first
+    /// ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
+    pub(super) fn place_next(&mut self) {
+        // most often nothing waits
+        while !self.walks.place_queue.is_empty() && self.walks.full(WalkClass::Scan).is_none() {
+            self.walks.sweep_queue();
+            let Some((at, passed)) = self.walks.shares.next(queue_waiters(&self.walks.place_queue)) else {
+                return;
+            };
+            let Some(page) = self.walks.place_queue.remove(at) else {
+                return;
+            };
+            // its place held for it, by its principal and its scan, until it is posted back
+            self.walks.shares.take(&page.call.principal, page.call.scan);
+            self.walks.placing += 1;
+            let figures = &mut self.walks.client;
+            figures.placed_ahead += u64::from(passed);
+            let waited = u64::try_from(page.queued.elapsed().as_micros()).unwrap_or(u64::MAX);
+            figures.queued_us = figures.queued_us.saturating_add(waited);
+            let budget = self.scans.budget.clone();
+            let loop_tx = self.shard_local_tx.clone();
+            let super::walk::QueuedPage { mut call, first, .. } = page;
+            glommio::spawn_local(async move {
+                // the page given up by its waiter, or unasked by its client's cancel or end
+                let watch = call.progress.clone();
+                let gone = move || {
+                    watch
+                        .as_deref()
+                        .is_some_and(|watch| watch.is_abandoned() || watch.is_unasked())
+                };
+                let mut placed = Placed::default();
+                if !gone() {
+                    // it moved: its waiter's patience starts again
+                    if let Some(watch) = &call.progress {
+                        watch.progressed();
+                    }
+                    // its first draw again, in its turn; a shed draw is its host's to answer and count
+                    if let Some(bytes) = first {
+                        match budget.draw_until(bytes, DRAW_WAIT, &gone).await {
+                            Ok(permit) => call.permit = Some(permit),
+                            Err(shed) => placed.refusal = Some(super::walk::scan_refusal(shed, None)),
+                        }
+                    }
+                }
+                placed.abandoned = gone();
+                // back to this loop, which takes the place held for it
+                call.placed = Some(placed);
+                let reply = call.reply.clone();
+                if loop_tx.send(ServerMsg::Scan(Box::new(call))).await.is_err() {
+                    let _ = reply.try_send(Err(WalkRefusal::new(ErrorCode::Unavailable, "the shard's loop is gone")));
+                }
+            })
+            .detach();
+        }
+    }
+
     /// Hand a scan's page to the executor hosting its lowest tablet
     ///
     /// # Arguments
@@ -3245,8 +3381,10 @@ where
         }
         // and what it kept and let go unused, whatever it came to (O191)
         self.walks.count_kept_dropped(scanned.kept_dropped);
-        // and its principal's place with it (F148), and its scan's (item 446)
+        // and its principal's place with it (F148), and its scan's (item 446), which goes to the page
+        // waiting for one that the share ranks first ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
         self.walks.shares.release(&scanned.principal, scanned.scan);
+        self.place_next();
         // a page its waiter gave up answers nobody, its draws dropping with it here (item 355)
         if scanned.watch.as_deref().is_some_and(PageWatch::is_abandoned) {
             self.walks.count_abandoned(WalkClass::Scan);
@@ -3263,6 +3401,20 @@ where
         }
         let _ = scanned.reply.try_send(scanned.outcome);
     }
+}
+
+/// The pages of a shard's queue for a place in its scan class as the share reads them
+/// ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
+///
+/// # Arguments
+///
+/// * `queue` - The pages waiting, in the order they were queued
+fn queue_waiters(queue: &std::collections::VecDeque<super::walk::QueuedPage>) -> impl Iterator<Item = Waiter<'_>> + Clone + '_ {
+    queue.iter().map(|queued| Waiter {
+        principal: &queued.call.principal,
+        scan: queued.call.scan,
+        since: queued.since,
+    })
 }
 
 /// How many pages one connection may have in flight on the shard coordinating it, which both
@@ -3812,6 +3964,8 @@ where
                         scan: page.scan,
                         holder,
                         waited: None,
+                        // and waiting in no queue yet (O198)
+                        placed: None,
                     };
                     if loop_tx.send(ServerMsg::Scan(Box::new(call))).await.is_err() {
                         Some(Err(WalkRefusal::new(ErrorCode::Unavailable, "the shard's loop is gone")))

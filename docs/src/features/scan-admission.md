@@ -35,7 +35,10 @@ count part of the protocol a driver obeys, to be fixed once, before clients exis
 - **A count a class.** A page is admitted by its class's count on the executor hosting its tablet:
   `PAGES_IN_FLIGHT`, two, for a driver's, `scans.pages_in_flight` for a scan's. A page past it is
   refused `Shedding`, saying `this shard is reading 2 scan pages already`. The other class's pages
-  are not counted against it.
+  are not counted against it. Since [O198](../appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard) **a client's scan page past the count waits in its shard's
+  queue for a place**, four a place, its first draw given back, and is refused only past the queue,
+  *this shard is reading 2 scan pages and holds 8 more waiting for a place*; an admin walk asked as a
+  scan's page is still refused at the count.
 - **Scans off.** A node whose `scans.enabled` is false refuses a scan's page `InvalidRequest`,
   `this node answers no scan's pages`, which a scan does not ask again; its drivers' walks go on.
 - **A scan's page is held to 4 MiB** (`SCAN_MAX_BYTES`), whatever its `bytes`: once its reads wait
@@ -51,7 +54,7 @@ count part of the protocol a driver obeys, to be fixed once, before clients exis
   ```yaml
   scans:
     enabled: true          # default; whether this node answers a scan's pages at all
-    pages_in_flight: 2     # default; scan pages one shard reads at once before it sheds another
+    pages_in_flight: 2     # default; scan pages one shard reads at once; four a place more wait (O198)
   ```
 
   A node refuses at start `pages_in_flight: 0` while scans are answered, naming `scans.enabled` as

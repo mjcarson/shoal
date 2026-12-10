@@ -1,24 +1,30 @@
 //! A scan's share a principal ([F148](../../../docs/src/features/scan-shares.md))
 //!
-//! A shard reads a few pages of its clients' scans at once, its scan class, and sheds the rest; a
+//! A shard reads a few pages of its clients' scans at once, its scan class, queues a few more and sheds the rest; a
 //! node's scan budget holds every page's buffers, and every answer's until it is written. Without a
 //! count a principal, one tenant's scans can take every place in every shard's class, and one
 //! tenant's connections that read nothing can hold the budget every other tenant's pages need. This
 //! is where both are shared out:
 //!
-//! - **a shard's scan class, fairly when principals contend** ([`FairShare`]): a principal takes a
-//!   free place unless another principal was shed there lately and holds no more places than it,
-//!   in which case it gives the place way, the one waiting longest first. A lone tenant is never
-//!   held for its share, and contending tenants take turns;
+//! - **a shard's scan class, fairly when principals contend** ([`FairShare`]): a page that finds the
+//!   class full waits in the shard's queue, and a freed place goes to the queued page whose principal
+//!   holds the fewest places, the one waiting longest first, so contending tenants take turns and a lone
+//!   tenant is never held for its share
+//!   ([O198](../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard));
+//!   ~~a principal takes a free place unless another principal was shed there lately and holds no more
+//!   places than it, in which case it gives the place way~~, F148's rule before O198, which held the
+//!   place free until the shed principal asked again;
 //! - **and fairly among one principal's scans** ([item 446](../../../docs/src/appendix/resolved/scans-served-in-turn.md)):
-//!   by the same rule a level down, a scan, known by the identity every page of it carries, gives a
-//!   free place way to another scan of its principal shed there lately that holds no more places than
-//!   it and has asked again since it was first shed
-//!   ([item 463](../../../docs/src/appendix/resolved/scan-turn-after-asking-again.md)). A scan whose
-//!   page just ended asks again at once, and without this took back every place it freed from the
-//!   scans shed beside it, which waited out their patience; and a scan shed once that never asked
-//!   again held its turn, so a principal asking each page under a new scan's identity was shed by its
-//!   own shed scans for as long as it asked;
+//!   by the same rule a level down, among a principal's queued pages the one whose scan, known by the
+//!   identity every page of it carries, holds the fewest places takes the freed place, so a scan whose
+//!   page just ended and asks again at once waits behind the scans queued beside it. ~~A scan gave a free
+//!   place way to another of its principal's shed there lately that asked again since
+//!   ([item 463](../../../docs/src/appendix/resolved/scan-turn-after-asking-again.md))~~, which left the
+//!   place idle for up to a client's shed wait at every handoff, until O198;
+//! - **the queue's door, fairly when it is full** ([`FairShare::door`]): a page finding the queue full
+//!   displaces the queued page ranked last where it ranks ahead of it, by its principal's places held
+//!   and queued, then its scan's, then how long it waited; a lone principal may fill the queue, and a
+//!   scan shed for a full queue is ranked by when it was first shed when it asks again;
 //! - **a node's scan budget, held unwritten at most half by one principal** ([`PrincipalHolds`],
 //!   [`HeldBytes`]): what a principal's answered pages hold while their answers wait to be written is
 //!   counted, and its next page is shed while that is half the budget or more.
@@ -34,14 +40,13 @@
 //! **A principal's place in a shard's class is taken where the page's place is, and given back where
 //! the page's is**, on every way out, so the count never drifts from the class's.
 //!
-//! **A principal yields only to one that waits**: shed at this shard within [`FAIR_SHARE_WAIT`],
-//! longer than a client waits before asking a shed page again. A principal nobody contends with is
-//! never shed for its share. **A scan yields only to a scan of its own principal that waits**, by the
-//! same bound, **and that asked again since it was first shed** (item 463), so a place held for a scan
-//! that stopped asking is idle no longer than that, a scan shed once and gone holds none, and a scan
-//! alone on its shard is never shed for its turn. **Every shed of a scan is counted through
-//! [`FairShare::shed`]**, the class's full one and both of `admit`'s, since a scan's ask again is seen
-//! only there.
+//! **A place is never held free while a page waits for one**: a shard takes a place only for a page
+//! that finds the class with room and nothing queued, or for the page [`FairShare::next`] ranks first
+//! among those queued (O198). ~~A principal yields only to one that waits, and a scan only to a scan of
+//! its own principal that waits and asked again since it was first shed (item 463).~~
+//!
+//! **A scan shed for a full queue waits at most [`FAIR_SHARE_WAIT`]**, longer than a client waits
+//! before asking a shed page again, so a scan that stops asking is forgotten and ranks no page.
 //!
 //! **A scan's place is counted under the identity its pages carry**, the same on every page of it
 //! (`ScanPage::scan`), and taken and given back with its principal's.
@@ -49,7 +54,6 @@
 //! **What an answer holds is counted against its principal until the answer is written or dropped**,
 //! by a guard ([`HeldBytes`]) the answer's body holds beside its draws, never by a pair of calls.
 
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -115,15 +119,15 @@ impl std::fmt::Display for ScanPrincipal {
     }
 }
 
-/// How long a principal shed by a shard's scan class is counted as waiting there: past the longest a
-/// client waits before it asks a shed page again, a quarter second, and a round trip beside it
+/// How long a scan shed by a shard's scan class, its queue full, is counted as waiting there: past the
+/// longest a client waits before it asks a shed page again, a quarter second, and a round trip beside it
 pub const FAIR_SHARE_WAIT: Duration = Duration::from_millis(500);
 
-/// A principal shed by a shard's scan class lately
+/// A scan shed by a shard's scan class lately, its queue full
 #[derive(Debug, Clone, Copy)]
 struct Waiting {
-    /// When it was first shed, since it last took a place, which decides who of those holding as
-    /// many places waited longest
+    /// When it was first shed, since it last took a place, which its page is ranked by at the queue's
+    /// door when it asks again
     since: Instant,
     /// When it was last shed, which decides whether it still waits
     last: Instant,
@@ -133,26 +137,16 @@ struct Waiting {
 /// ([item 446](../../../docs/src/appendix/resolved/scans-served-in-turn.md))
 type ScanKey = (ScanPrincipal, Uuid);
 
-/// A scan shed by a shard's scan class lately
+/// A page waiting in a shard's queue for a place in its scan class, as the share ranks it
+/// ([O198](../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
 #[derive(Debug, Clone, Copy)]
-struct ScanWaiting {
-    /// When it was first and last shed, as a principal's are
-    waited: Waiting,
-    /// Whether it asked again since it was first shed, which its turn needs: a scan shed once that
-    /// never asks again holds no place for itself
-    /// ([item 463](../../../docs/src/appendix/resolved/scan-turn-after-asking-again.md))
-    asked_again: bool,
-}
-
-/// Why a shard's scan class gave a free place way to another
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GaveWay {
-    /// To another principal waiting there that holds no more places than this one
-    /// ([F148](../../../docs/src/features/scan-shares.md))
-    Share,
-    /// To another scan of the same principal waiting there that holds no more places than this one
-    /// ([item 446](../../../docs/src/appendix/resolved/scans-served-in-turn.md))
-    Turn,
+pub struct Waiter<'a> {
+    /// Who the page is for
+    pub principal: &'a ScanPrincipal,
+    /// The scan it is of
+    pub scan: Uuid,
+    /// When it began waiting: as it was queued, or as its scan was first shed for a full queue
+    pub since: Instant,
 }
 
 /// One shard's scan class shared out among the principals asking it for pages, and among each
@@ -161,12 +155,11 @@ pub enum GaveWay {
 pub struct FairShare {
     /// The places each principal holds in the class
     holding: HashMap<ScanPrincipal, usize>,
-    /// The principals the class shed lately
-    waiting: HashMap<ScanPrincipal, Waiting>,
     /// The places each scan holds in the class (item 446)
     scans: HashMap<ScanKey, usize>,
-    /// The scans the class shed lately (item 446), and whether each asked again since (item 463)
-    scans_waiting: HashMap<ScanKey, ScanWaiting>,
+    /// The scans the class shed lately, its queue full, which their pages are ranked by at its door
+    /// when they ask again (O198)
+    scans_waiting: HashMap<ScanKey, Waiting>,
 }
 
 impl FairShare {
@@ -191,93 +184,165 @@ impl FairShare {
         self.scans.get(&(who.clone(), scan)).copied().unwrap_or(0)
     }
 
-    /// Whether a scan takes a free place of the class, which it and its principal then hold
+    /// Take a free place of the class for a scan, which it and its principal then hold, and which it
+    /// waits for no more
     ///
-    /// The scan gives the place way, and is counted as waiting itself, to a principal waiting here
-    /// that holds no more places than its own, the one waiting longest first (F148); and failing
-    /// that to another scan of its own principal waiting here that holds no more places than it and
-    /// has asked again since it was first shed, the one waiting longest first (items 446 and 463).
+    /// A shard takes a place for a page only where nothing waits in its queue, or for the page its queue
+    /// ranks first ([`FairShare::next`]), so a place is never held free for a page that is not there
+    /// ([O198](../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard)).
     ///
     /// # Arguments
     ///
     /// * `who` - The scan's principal
     /// * `scan` - The scan's identity, the same on every page of it
-    /// * `now` - The time now
-    ///
-    /// # Errors
-    ///
-    /// Why the place was given way: to another principal, or to another of this principal's scans.
-    pub fn admit(&mut self, who: &ScanPrincipal, scan: Uuid, now: Instant) -> Result<(), GaveWay> {
-        // a principal or a scan shed longer ago than a retry takes waits no more
-        let waits = |waiting: &Waiting| now.saturating_duration_since(waiting.last) < FAIR_SHARE_WAIT;
-        self.waiting.retain(|_, waiting| waits(waiting));
-        self.scans_waiting.retain(|_, waiting| waits(&waiting.waited));
-        // this principal's standing: the places it holds, and how long it has waited if it has
-        let holds = self.holds(who);
-        let since = self.waiting.get(who).map_or(now, |waiting| waiting.since);
-        // another waiting that holds fewer, or as many and has waited longer, takes this place
-        let yields = self
-            .waiting
-            .iter()
-            .any(|(other, waiting)| other != who && (self.holds(other), waiting.since) < (holds, since));
-        if yields {
-            self.shed(who, scan, now);
-            return Err(GaveWay::Share);
-        }
-        // and this scan's among its principal's: another of its scans waiting that holds fewer, or as
-        // many and has waited longer, takes it, so the scan whose page just ended never takes back
-        // every place it frees (item 446); but only one that asked again since it was first shed, so a
-        // scan shed once that never comes back holds nothing for itself, and a principal asking each
-        // page under a new scan's identity is never shed by the ones it asked before (item 463)
-        let key = (who.clone(), scan);
-        let scan_holds = self.scans.get(&key).copied().unwrap_or(0);
-        let scan_since = self.scans_waiting.get(&key).map_or(now, |waiting| waiting.waited.since);
-        let turn = self.scans_waiting.iter().any(|((principal, other), waiting)| {
-            principal == who
-                && *other != scan
-                && waiting.asked_again
-                && (self.scan_holds(principal, *other), waiting.waited.since) < (scan_holds, scan_since)
-        });
-        if turn {
-            self.shed(who, scan, now);
-            return Err(GaveWay::Turn);
-        }
-        // taken: held by the principal and the scan, and neither waiting any more
+    pub fn take(&mut self, who: &ScanPrincipal, scan: Uuid) {
+        // held by the principal and the scan, and the scan waiting no more
         *self.holding.entry(who.clone()).or_insert(0) += 1;
-        self.waiting.remove(who);
+        let key = (who.clone(), scan);
         self.scans_waiting.remove(&key);
         *self.scans.entry(key).or_insert(0) += 1;
-        Ok(())
     }
 
-    /// Count a scan and its principal as waiting: the class shed its page, full or for a share
+    /// The page of a shard's queue that takes the next free place: the one whose principal holds the
+    /// fewest places, then among that principal's the one whose scan holds the fewest, ties to the one
+    /// waiting longest; F148's share among principals and item 446's turn among a principal's scans,
+    /// judged among the pages that wait rather than between asks
+    /// ([O198](../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
     ///
-    /// A scan shed again while it waits has asked again since it was first shed, which its turn needs
-    /// ([item 463](../../../docs/src/appendix/resolved/scan-turn-after-asking-again.md)).
+    /// Returns its position in the queue, and whether a page queued before it waits still, which it
+    /// passed by the share's rule; none for an empty queue.
+    ///
+    /// # Arguments
+    ///
+    /// * `waiters` - The pages waiting, in the order they were queued
+    #[must_use]
+    pub fn next<'a, I>(&self, waiters: I) -> Option<(usize, bool)>
+    where
+        I: Iterator<Item = Waiter<'a>> + Clone,
+    {
+        // each principal ranked by the places it holds, then by its page waiting longest
+        let principal_since = |who: &ScanPrincipal| {
+            waiters
+                .clone()
+                .filter(|waiter| waiter.principal == who)
+                .map(|waiter| waiter.since)
+                .min()
+        };
+        let (at, _) = waiters
+            .clone()
+            .enumerate()
+            .min_by_key(|(at, waiter)| {
+                (
+                    self.holds(waiter.principal),
+                    principal_since(waiter.principal),
+                    self.scan_holds(waiter.principal, waiter.scan),
+                    waiter.since,
+                    *at,
+                )
+            })?;
+        Some((at, at > 0))
+    }
+
+    /// Which page a page finding a shard's queue full displaces, if any: the queued page ranked last,
+    /// where the arriving page ranks ahead of it
+    /// ([O198](../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
+    ///
+    /// A page is ranked by its principal's places held and queued, then by its scan's, then by how long
+    /// it has waited, the arriving page counted as though queued. Between principals, it displaces the
+    /// last page of the principal holding and queuing the most, where its own principal holds and
+    /// queues fewer. Within its principal, it displaces the principal's last page where its scan holds
+    /// and queues fewer, or as many and waited longer. So a lone principal may fill the queue, another
+    /// principal's pages take their share of it back, and a scan shed for a full queue takes its place
+    /// in it ahead of scans queued since it first asked; one asking for the first time is shed instead.
+    ///
+    /// # Arguments
+    ///
+    /// * `waiters` - The pages waiting, in the order they were queued
+    /// * `arriving` - The page that found the queue full
+    #[must_use]
+    pub fn door<'a, I>(&self, waiters: I, arriving: Waiter<'_>) -> Option<usize>
+    where
+        I: Iterator<Item = Waiter<'a>> + Clone,
+    {
+        // a principal's and a scan's places held and pages queued, the arriving page among them as
+        // though it were queued
+        let principal_load = |who: &ScanPrincipal| {
+            self.holds(who) + waiters.clone().filter(|waiter| waiter.principal == who).count()
+        };
+        let scan_load = |who: &ScanPrincipal, scan: Uuid| {
+            self.scan_holds(who, scan)
+                + waiters
+                    .clone()
+                    .filter(|waiter| waiter.principal == who && waiter.scan == scan)
+                    .count()
+        };
+        let rank = |waiter: &Waiter<'_>| {
+            (
+                principal_load(waiter.principal),
+                scan_load(waiter.principal, waiter.scan),
+                waiter.since,
+            )
+        };
+        let mine = (
+            principal_load(arriving.principal) + 1,
+            scan_load(arriving.principal, arriving.scan) + 1,
+            arriving.since,
+        );
+        // the last page of the principal holding and queuing the most, if that is another principal
+        // and the arriving one's holds and queues fewer
+        let last = waiters
+            .clone()
+            .enumerate()
+            .max_by_key(|(at, waiter)| (rank(waiter), *at));
+        if let Some((at, waiter)) = last {
+            if waiter.principal != arriving.principal && mine.0 < rank(&waiter).0 {
+                return Some(at);
+            }
+        }
+        // else the principal's own last page, where the arriving page's scan holds and queues fewer, or
+        // as many and waited longer
+        let own = waiters
+            .clone()
+            .enumerate()
+            .filter(|(_, waiter)| waiter.principal == arriving.principal)
+            .max_by_key(|(at, waiter)| (rank(waiter).1, rank(waiter).2, *at))?;
+        let (at, waiter) = own;
+        let theirs = rank(&waiter);
+        ((mine.1, mine.2) < (theirs.1, theirs.2)).then_some(at)
+    }
+
+    /// Count a scan as waiting: the class shed its page with its queue full, or displaced it from the
+    /// queue, so its page is ranked at the door by when it first waited when it asks again
+    ///
+    /// # Arguments
+    ///
+    /// * `who` - The scan's principal
+    /// * `scan` - The scan's identity
+    /// * `since` - When its page began waiting
+    /// * `now` - The time now
+    pub fn shed(&mut self, who: &ScanPrincipal, scan: Uuid, since: Instant, now: Instant) {
+        // it waits from its first shed, or from when its page was queued if earlier, and its last moves on
+        let waiting = self
+            .scans_waiting
+            .entry((who.clone(), scan))
+            .or_insert(Waiting { since, last: now });
+        waiting.since = waiting.since.min(since);
+        waiting.last = now;
+    }
+
+    /// When a scan began waiting, if it was shed lately, its queue full; a scan shed longer ago than a
+    /// retry takes waits no more
     ///
     /// # Arguments
     ///
     /// * `who` - The scan's principal
     /// * `scan` - The scan's identity
     /// * `now` - The time now
-    pub fn shed(&mut self, who: &ScanPrincipal, scan: Uuid, now: Instant) {
-        // the principal waits from its first shed, and its last moves on
-        let waiting = self.waiting.entry(who.clone()).or_insert(Waiting { since: now, last: now });
-        waiting.last = now;
-        // and so does the scan, which once already waiting has asked again
-        match self.scans_waiting.entry((who.clone(), scan)) {
-            Entry::Occupied(mut entry) => {
-                let waiting = entry.get_mut();
-                waiting.waited.last = now;
-                waiting.asked_again = true;
-            }
-            Entry::Vacant(entry) => {
-                entry.insert(ScanWaiting {
-                    waited: Waiting { since: now, last: now },
-                    asked_again: false,
-                });
-            }
-        }
+    pub fn waited_since(&mut self, who: &ScanPrincipal, scan: Uuid, now: Instant) -> Option<Instant> {
+        // those that stopped asking forgotten, so the map holds only scans still asking
+        self.scans_waiting
+            .retain(|_, waiting| now.saturating_duration_since(waiting.last) < FAIR_SHARE_WAIT);
+        self.scans_waiting.get(&(who.clone(), scan)).map(|waiting| waiting.since)
     }
 
     /// Give a scan's place back, and its principal's, as its page ends
@@ -301,12 +366,6 @@ impl FairShare {
                 self.scans.remove(&key);
             }
         }
-    }
-
-    /// How many principals the class shed lately, which a node's figures carry
-    #[must_use]
-    pub fn waiting(&self) -> usize {
-        self.waiting.len()
     }
 
     /// How many scans the class shed lately, and how many scans hold places, which a test reads
@@ -440,7 +499,8 @@ impl Drop for HeldBytes {
 
 #[cfg(test)]
 mod tests {
-    use super::{FairShare, GaveWay, HeldBytes, PrincipalHolds, ScanPrincipal, FAIR_SHARE_WAIT};
+    use super::{FairShare, HeldBytes, PrincipalHolds, ScanPrincipal, Waiter, FAIR_SHARE_WAIT};
+    use std::collections::VecDeque;
     use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
     use uuid::Uuid;
@@ -457,234 +517,259 @@ mod tests {
     /// One scan of each principal, as F148's rows have it: every page of a principal is one scan
     const ONE: Uuid = Uuid::from_u128(1);
 
-    /// A lone principal takes every place it asks for, its own sheds never holding it back
+    /// A page in a model's queue: whose it is, and when it began waiting
+    #[derive(Debug, Clone, Copy)]
+    struct Queued {
+        /// The asker's position among the model's askers
+        asker: usize,
+        /// When it began waiting
+        since: Instant,
+        /// The handoff it was queued at
+        at: usize,
+    }
+
+    /// A model's queue as the share reads it
+    ///
+    /// # Arguments
+    ///
+    /// * `askers` - Every asker's principal and scan
+    /// * `queue` - The pages waiting, in the order they were queued
+    fn waiters<'a>(
+        askers: &'a [(ScanPrincipal, Uuid)],
+        queue: &'a [Queued],
+    ) -> impl Iterator<Item = Waiter<'a>> + Clone + 'a {
+        queue.iter().map(|queued| Waiter {
+            principal: &askers[queued.asker].0,
+            scan: askers[queued.asker].1,
+            since: queued.since,
+        })
+    }
+
+    /// What a model's class of places and queue came to: how many places each asker took, the most
+    /// handoffs a page waited in the queue before it took one, and how many pages were placed ahead of a
+    /// page queued before them
+    #[derive(Debug)]
+    struct Turns {
+        /// The places each asker took
+        taken: Vec<usize>,
+        /// The most handoffs a queued page waited before it was placed
+        longest: usize,
+        /// The pages placed ahead of a page queued before them
+        ahead: usize,
+    }
+
+    /// Asks of a class of `places` with a queue of `bound` by several, one a principal or one a scan,
+    /// as a shard serves them since O198: the place held longest ends, the freed place goes at once to
+    /// the page the share ranks first, then the scan that freed it asks again, as a scan whose page just
+    /// ended does, and every one neither holding nor queued asks again too, as a shed scan does after its
+    /// wait; a page finding the class free and nothing queued takes its place, one finding the queue
+    /// with room waits in it, and one finding it full is judged at its door. A thousand handoffs.
+    ///
+    /// # Arguments
+    ///
+    /// * `askers` - Who asks: each one's principal and scan
+    /// * `places` - The class's places
+    /// * `bound` - The queue's bound
+    fn queued_turns(askers: &[(ScanPrincipal, Uuid)], places: usize, bound: usize) -> Turns {
+        let mut share = FairShare::default();
+        let mut now = Instant::now();
+        let mut taken = vec![0usize; askers.len()];
+        // the holders, the one holding longest first, and the queue in the order it was filled
+        let mut held: VecDeque<usize> = VecDeque::new();
+        let mut queue: Vec<Queued> = Vec::new();
+        let (mut longest, mut ahead) = (0usize, 0usize);
+        // one asker's ask: a place, the queue, or the door
+        let ask = |asker: usize,
+                   handoff: usize,
+                   now: Instant,
+                   share: &mut FairShare,
+                   held: &mut VecDeque<usize>,
+                   queue: &mut Vec<Queued>,
+                   taken: &mut Vec<usize>| {
+            let (who, scan) = &askers[asker];
+            if held.len() < places && queue.is_empty() {
+                share.take(who, *scan);
+                held.push_back(asker);
+                taken[asker] += 1;
+                return;
+            }
+            let since = share.waited_since(who, *scan, now).unwrap_or(now);
+            if queue.len() < bound {
+                queue.push(Queued { asker, since, at: handoff });
+                return;
+            }
+            let arriving = Waiter { principal: who, scan: *scan, since };
+            match share.door(waiters(askers, queue), arriving) {
+                Some(at) => {
+                    let out = queue.remove(at);
+                    let (who, scan) = &askers[out.asker];
+                    share.shed(who, *scan, out.since, now);
+                    queue.push(Queued { asker, since, at: handoff });
+                }
+                None => share.shed(who, *scan, since, now),
+            }
+        };
+        // every one asks once, in order
+        for asker in 0..askers.len() {
+            ask(asker, 0, now, &mut share, &mut held, &mut queue, &mut taken);
+        }
+        for handoff in 1..=1_000 {
+            now += Duration::from_millis(1);
+            // the place held longest ends, and goes to the page the share ranks first
+            let freeing = held.pop_front().expect("the class is full");
+            let (who, scan) = &askers[freeing];
+            share.release(who, *scan);
+            if let Some((at, passed)) = share.next(waiters(askers, &queue)) {
+                let placed = queue.remove(at);
+                let (who, scan) = &askers[placed.asker];
+                share.take(who, *scan);
+                held.push_back(placed.asker);
+                taken[placed.asker] += 1;
+                longest = longest.max(handoff - placed.at);
+                ahead += usize::from(passed);
+            }
+            // never a place free while a page waits for one
+            assert!(queue.is_empty() || held.len() == places, "a place was free while a page waited");
+            // the scan that freed it asks again at once, then every one neither holding nor queued
+            ask(freeing, handoff, now, &mut share, &mut held, &mut queue, &mut taken);
+            for asker in 0..askers.len() {
+                if !held.contains(&asker) && !queue.iter().any(|queued| queued.asker == asker) {
+                    ask(asker, handoff, now, &mut share, &mut held, &mut queue, &mut taken);
+                }
+            }
+            assert_eq!(held.len(), places, "a freed place was taken by nobody");
+        }
+        Turns { taken, longest, ahead }
+    }
+
+    /// A lone principal takes every place it asks for, and its pages past them wait in the queue and take
+    /// each place freed in the order they came
     #[test]
     fn a_lone_principal_takes_every_place() {
         let mut share = FairShare::default();
         let now = Instant::now();
         let alone = named("alone");
-        assert!(share.admit(&alone, ONE, now).is_ok());
-        assert!(share.admit(&alone, ONE, now).is_ok());
-        // shed for a full class, it is the only one waiting, and takes the next free place
-        share.shed(&alone, ONE, now);
-        share.release(&alone, ONE);
-        assert!(share.admit(&alone, ONE, now).is_ok());
+        share.take(&alone, ONE);
+        share.take(&alone, ONE);
         assert_eq!(share.holds(&alone), 2);
+        // its pages of other scans queued behind the class, the one queued first placed first
+        let askers: Vec<_> = (0..3u128).map(|scan| (alone.clone(), Uuid::from_u128(10 + scan))).collect();
+        let queue: Vec<_> = (0..3)
+            .map(|asker| Queued { asker, since: now + Duration::from_millis(asker as u64), at: 0 })
+            .collect();
+        share.release(&alone, ONE);
+        assert_eq!(share.next(waiters(&askers, &queue)), Some((0, false)));
     }
 
-    /// A principal holding places gives a free one way to another that waits holding fewer, and the
-    /// two take turns from there
+    /// A freed place goes to the queued page of the principal holding the fewest places, ahead of pages
+    /// queued before it; F148's share, judged among the pages that wait
     #[test]
-    fn a_holder_gives_way_to_a_principal_waiting_with_fewer() {
+    fn a_freed_place_goes_to_the_principal_holding_fewest() {
         let mut share = FairShare::default();
         let now = Instant::now();
         let (a, b) = (named("a"), named("b"));
-        // a fills a class of two, and b is shed for it
-        assert!(share.admit(&a, ONE, now).is_ok());
-        assert!(share.admit(&a, ONE, now).is_ok());
-        share.shed(&b, ONE, now);
-        // a's page ends: its next ask gives the place to b, which takes it
+        // a fills a class of two, a page of a's is queued, and then one of b's
+        share.take(&a, ONE);
+        share.take(&a, ONE);
+        let askers = vec![(a.clone(), Uuid::from_u128(2)), (b.clone(), ONE)];
+        let queue = vec![
+            Queued { asker: 0, since: now, at: 0 },
+            Queued { asker: 1, since: now + Duration::from_millis(1), at: 0 },
+        ];
+        // a's page ends: b, holding none, takes the place, passing a's page queued before it
         share.release(&a, ONE);
-        assert_eq!(share.admit(&a, ONE, now + Duration::from_millis(1)), Err(GaveWay::Share));
-        assert!(share.admit(&b, ONE, now + Duration::from_millis(2)).is_ok());
-        assert_eq!((share.holds(&a), share.holds(&b)), (1, 1));
-        // each holding one: b's page ends, and holding fewer than a, which still waits, b takes the
-        // place back; they hold the class evenly
-        share.release(&b, ONE);
-        assert!(share.admit(&b, ONE, now + Duration::from_millis(3)).is_ok());
-        assert_eq!((share.holds(&a), share.holds(&b)), (1, 1));
+        assert_eq!(share.next(waiters(&askers, &queue)), Some((1, true)));
     }
 
-    /// Asks of a class of two by several, one a principal or one a scan: each round every one not
-    /// holding asks while the class is full and is shed, as a shed scan asks again after its wait
-    /// (item 463), then the place held longest ends and its holder frees it, and every one not holding
-    /// asks in turn from the one that freed it, that one first, as a scan whose page just ended asks
-    /// again at once; a thousand rounds, and how many places each took
-    ///
-    /// # Arguments
-    ///
-    /// * `askers` - Who asks: each one's principal and scan
-    fn turns(askers: &[(ScanPrincipal, Uuid)]) -> Vec<usize> {
-        let mut share = FairShare::default();
-        let mut now = Instant::now();
-        let count = askers.len();
-        let mut taken = vec![0usize; count];
-        // the holders, the one holding longest first
-        let mut held = std::collections::VecDeque::new();
-        // the first two hold the class, the rest shed for it
-        for (index, (who, scan)) in askers.iter().enumerate() {
-            match index < 2 {
-                true => {
-                    assert!(share.admit(who, *scan, now).is_ok());
-                    held.push_back(index);
-                    taken[index] += 1;
-                }
-                false => share.shed(who, *scan, now),
-            }
-        }
-        for _ in 0..1_000 {
-            now += Duration::from_millis(1);
-            // every one not holding asks again while the class is full, and is shed
-            for (index, (who, scan)) in askers.iter().enumerate() {
-                if !held.contains(&index) {
-                    share.shed(who, *scan, now);
-                }
-            }
-            // the place held longest ends
-            let freeing = held.pop_front().expect("the class is full");
-            let (who, scan) = &askers[freeing];
-            share.release(who, *scan);
-            // and every one not holding asks for it, the one that freed it first
-            for offset in 0..count {
-                let index = (freeing + offset) % count;
-                if held.contains(&index) {
-                    continue;
-                }
-                let (who, scan) = &askers[index];
-                if share.admit(who, *scan, now).is_ok() {
-                    held.push_back(index);
-                    taken[index] += 1;
-                    break;
-                }
-            }
-            assert_eq!(held.len(), 2, "a freed place was taken by nobody");
-        }
-        taken
-    }
-
-    /// Three principals on a class of two each take a place in turn: a freed place goes to the one
-    /// waiting longest, never back to the one that freed it while another waits
+    /// Three principals on a class of two each take a place in turn, a freed place never going back to
+    /// the principal that freed it while another waits
     #[test]
     fn three_principals_on_a_class_of_two_take_turns() {
-        let taken = turns(&[(named("a"), ONE), (named("b"), ONE), (named("c"), ONE)]);
-        assert!(taken.iter().all(|taken| *taken >= 200), "a principal starved: {taken:?}");
+        let turns = queued_turns(&[(named("a"), ONE), (named("b"), ONE), (named("c"), ONE)], 2, 8);
+        assert!(turns.taken.iter().all(|taken| *taken >= 300), "a principal starved: {turns:?}");
     }
 
-    /// Six scans of one principal on a class of two each take a place in turn, as six principals'
-    /// would: a scan whose page ends and asks again at once never takes back the place it freed while
-    /// a scan of its principal waits ([item 446](../../../docs/src/appendix/resolved/scans-served-in-turn.md))
+    /// Sixteen scans of one principal on a class of two with a queue of eight each take places in turn,
+    /// no place is free while a page waits, and a page queued takes a place within the queue's length of
+    /// handoffs; and an unauthenticated client's scans alike
+    /// ([item 446](../../../docs/src/appendix/resolved/scans-served-in-turn.md),
+    /// [O198](../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
     #[test]
     fn one_principals_scans_on_a_class_of_two_take_turns() {
-        let tenant = named("tenant");
-        let askers: Vec<_> = (0..6u128).map(|scan| (tenant.clone(), Uuid::from_u128(scan + 1))).collect();
-        let taken = turns(&askers);
-        assert!(taken.iter().all(|taken| *taken >= 100), "a scan starved: {taken:?}");
-        // and an unauthenticated client's scans are shared out alike
-        let askers: Vec<_> = (0..6u128).map(|scan| (ScanPrincipal::Anonymous, Uuid::from_u128(scan + 1))).collect();
-        let taken = turns(&askers);
-        assert!(taken.iter().all(|taken| *taken >= 100), "an anonymous scan starved: {taken:?}");
-    }
-
-    /// A scan gives a free place way to another of its principal's that waits holding fewer, and is
-    /// counted waiting itself, so the two take the class in turn; a scan of another principal is the
-    /// share's to judge, never the turn's
-    #[test]
-    fn a_scan_gives_way_to_another_of_its_principals_waiting_with_fewer() {
-        let mut share = FairShare::default();
-        let now = Instant::now();
-        let tenant = named("tenant");
-        let (x, y) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        // x holds the class's one place, and y is shed for it and asks again while it is full
-        assert!(share.admit(&tenant, x, now).is_ok());
-        share.shed(&tenant, y, now);
-        share.shed(&tenant, y, now + Duration::from_millis(1));
-        // x's page ends and x asks again at once: it gives the place way to y, waiting holding none
-        share.release(&tenant, x);
-        assert_eq!(share.admit(&tenant, x, now + Duration::from_millis(1)), Err(GaveWay::Turn));
-        assert_eq!(share.scans(), (2, 0), "both scans wait, and neither holds a place");
-        // y asks within its shed wait and takes it, and x asks again while y holds it; then x, waiting
-        // longer than y holding as many
-        assert!(share.admit(&tenant, y, now + Duration::from_millis(5)).is_ok());
-        share.shed(&tenant, x, now + Duration::from_millis(5));
-        share.release(&tenant, y);
-        assert_eq!(share.admit(&tenant, y, now + Duration::from_millis(6)), Err(GaveWay::Turn));
-        assert!(share.admit(&tenant, x, now + Duration::from_millis(7)).is_ok());
-        assert_eq!((share.scan_holds(&tenant, x), share.scan_holds(&tenant, y)), (1, 0));
-        assert_eq!(share.holds(&tenant), 1);
-        // a principal of its own is not held by the tenant's waiting scan's turn: it is judged by the
-        // share, and the tenant holds a place already
-        let other = named("other");
-        assert!(share.admit(&other, y, now + Duration::from_millis(8)).is_ok());
-    }
-
-    /// A scan that stops asking waits no longer than a retry takes, so a place held for it goes back
-    /// to whichever scan asks once it has gone quiet, and a scan that holds places never yields to one
-    /// that holds more
-    #[test]
-    fn a_scan_that_stops_asking_holds_no_place() {
-        let mut share = FairShare::default();
-        let now = Instant::now();
-        let tenant = named("tenant");
-        let (x, gone, wide) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
-        // a scan shed and asking again once more before it goes quiet
-        share.shed(&tenant, gone, now);
-        share.shed(&tenant, gone, now + Duration::from_millis(2));
-        assert_eq!(share.admit(&tenant, x, now + Duration::from_millis(10)), Err(GaveWay::Turn));
-        // a retry later than the wait, and no scan waits: x takes the place
-        assert!(share.admit(&tenant, x, now + FAIR_SHARE_WAIT + Duration::from_millis(3)).is_ok());
-        assert_eq!(share.scans(), (0, 1), "a scan waits only until it takes a place");
-        // a scan holding two places waits for a third, asking again: x, holding one, never gives way
-        // to it
-        let later = now + FAIR_SHARE_WAIT + Duration::from_millis(4);
-        assert!(share.admit(&tenant, wide, later).is_ok());
-        assert!(share.admit(&tenant, wide, later).is_ok());
-        share.shed(&tenant, wide, later);
-        share.shed(&tenant, wide, later + Duration::from_millis(1));
-        assert!(share.admit(&tenant, x, later + Duration::from_millis(1)).is_ok());
-        assert_eq!(share.holds(&tenant), 4);
-    }
-
-    /// A scan shed once that never asks again holds no turn, so a principal asking each page under a
-    /// new scan's identity is never shed by the ones it asked before; a scan that asked again since it
-    /// was shed holds its turn as before ([item 463](../../../docs/src/appendix/resolved/scan-turn-after-asking-again.md))
-    #[test]
-    fn a_scan_shed_once_and_gone_holds_no_turn() {
-        let mut share = FairShare::default();
-        let mut now = Instant::now();
-        let tenant = named("tenant");
-        // a class of one held, and twenty new scans of its principal each asking once while it is full
-        let holder = Uuid::from_u128(1);
-        assert!(share.admit(&tenant, holder, now).is_ok());
-        for scan in 0..20u128 {
-            now += Duration::from_millis(5);
-            share.shed(&tenant, Uuid::from_u128(100 + scan), now);
+        for tenant in [named("tenant"), ScanPrincipal::Anonymous] {
+            let askers: Vec<_> = (0..16u128).map(|scan| (tenant.clone(), Uuid::from_u128(scan + 1))).collect();
+            let turns = queued_turns(&askers, 2, 8);
+            // a thousand handoffs over sixteen scans: about sixty each
+            assert!(turns.taken.iter().all(|taken| *taken >= 30), "a scan starved: {turns:?}");
+            assert!(turns.longest <= 8, "a queued page waited past the queue's length: {turns:?}");
         }
-        // the place freed, a new scan of the principal takes it, none of those before it asking again
-        share.release(&tenant, holder);
-        now += Duration::from_millis(5);
-        let first = Uuid::from_u128(200);
-        assert_eq!(share.admit(&tenant, first, now), Ok(()), "a new scan gave way to scans that never asked again");
-        // and so does each new scan after it, asked 20 ms apart, each freeing its place as it ends
-        share.release(&tenant, first);
-        for scan in 1..20u128 {
-            now += Duration::from_millis(20);
-            let next = Uuid::from_u128(200 + scan);
-            assert_eq!(share.admit(&tenant, next, now), Ok(()), "new scan {scan} gave way to scans that never asked again");
-            share.release(&tenant, next);
-        }
-        // a scan shed and then asking again while the class is full holds its turn over a new scan
-        let held = Uuid::from_u128(300);
-        let waiter = Uuid::from_u128(301);
-        assert!(share.admit(&tenant, held, now).is_ok());
-        share.shed(&tenant, waiter, now + Duration::from_millis(1));
-        share.shed(&tenant, waiter, now + Duration::from_millis(3));
-        share.release(&tenant, held);
-        assert_eq!(share.admit(&tenant, Uuid::from_u128(302), now + Duration::from_millis(4)), Err(GaveWay::Turn));
-        assert!(share.admit(&tenant, waiter, now + Duration::from_millis(6)).is_ok());
     }
 
-    /// A principal that stops asking waits no longer than a retry takes, so a place goes back to
-    /// whoever asks once it has gone quiet
+    /// Two principals, one asking eight scans at once and the other one, split a class of two: the one
+    /// asking one takes a place whenever its page ends and asks again, ahead of the other's queued pages
     #[test]
-    fn a_principal_that_stops_asking_waits_no_more() {
+    fn two_principals_split_a_class_of_two() {
+        let mut askers: Vec<_> = (0..8u128).map(|scan| (named("wide"), Uuid::from_u128(scan + 1))).collect();
+        askers.push((named("narrow"), ONE));
+        let turns = queued_turns(&askers, 2, 8);
+        // the narrow principal takes a place every third handoff, since its page asks again only after its
+        // freed place went to a queued page, and each scan of the wide one about one in twelve
+        assert!(turns.taken[8] >= 300, "the narrow principal was held to less than its share: {turns:?}");
+        assert!(turns.ahead > 0, "no page was placed ahead of one queued before it: {turns:?}");
+    }
+
+    /// A page finding a lone principal's queue full is shed at the door when its scan asks for the first
+    /// time, and displaces the page queued last when its scan was shed for a full queue before that page
+    /// was queued
+    #[test]
+    fn a_scan_shed_for_a_full_queue_is_ranked_by_its_first_shed() {
         let mut share = FairShare::default();
         let now = Instant::now();
-        let (a, gone) = (named("a"), named("gone"));
-        share.shed(&gone, ONE, now);
-        assert_eq!(share.admit(&a, ONE, now + Duration::from_millis(10)), Err(GaveWay::Share));
-        // a retry later than the wait, and nobody waits: a takes the place, and waits no more either
-        assert!(share.admit(&a, ONE, now + FAIR_SHARE_WAIT + Duration::from_millis(1)).is_ok());
-        assert_eq!(share.waiting(), 0, "a principal waits only until it takes a place");
+        let tenant = named("tenant");
+        // a full queue of eight scans, queued a millisecond apart
+        let askers: Vec<_> = (0..8u128).map(|scan| (tenant.clone(), Uuid::from_u128(scan + 1))).collect();
+        let queue: Vec<_> = (0..8)
+            .map(|asker| Queued { asker, since: now + Duration::from_millis(asker as u64 + 1), at: 0 })
+            .collect();
+        // a scan asking for the first time is shed
+        let fresh = Waiter { principal: &tenant, scan: Uuid::from_u128(100), since: now + Duration::from_millis(9) };
+        assert_eq!(share.door(waiters(&askers, &queue), fresh), None);
+        // one shed before the queue filled, asking again within a retry's wait, displaces the page queued last
+        let early = Uuid::from_u128(200);
+        share.shed(&tenant, early, now, now);
+        let since = share.waited_since(&tenant, early, now + Duration::from_millis(10)).expect("it waits");
+        assert_eq!(since, now);
+        let again = Waiter { principal: &tenant, scan: early, since };
+        assert_eq!(share.door(waiters(&askers, &queue), again), Some(7));
+        // and a scan that stops asking is forgotten past a retry's wait
+        let later = now + FAIR_SHARE_WAIT + Duration::from_millis(1);
+        assert_eq!(share.waited_since(&tenant, early, later), None);
+        assert_eq!(share.scans(), (0, 0));
+    }
+
+    /// A page finding the queue full displaces another principal's last page where its own principal
+    /// holds and queues fewer, and a scan holding a place already gives its queued page up to a scan of
+    /// its principal holding none
+    #[test]
+    fn the_door_takes_back_a_principals_share_and_a_scans_turn() {
+        let mut share = FairShare::default();
+        let now = Instant::now();
+        let (wide, narrow) = (named("wide"), named("narrow"));
+        // wide holds both places and fills the queue
+        share.take(&wide, Uuid::from_u128(1));
+        share.take(&wide, Uuid::from_u128(2));
+        let askers: Vec<_> = (0..8u128).map(|scan| (wide.clone(), Uuid::from_u128(scan + 1))).collect();
+        let queue: Vec<_> = (0..8)
+            .map(|asker| Queued { asker, since: now + Duration::from_millis(asker as u64), at: 0 })
+            .collect();
+        // narrow, holding and queuing nothing, displaces the page wide's are ranked last by, though it
+        // asks last: the page of scan 2, which holds a place already and was queued after scan 1's
+        let arriving = Waiter { principal: &narrow, scan: ONE, since: now + Duration::from_millis(20) };
+        assert_eq!(share.door(waiters(&askers, &queue), arriving), Some(1));
+        // and among wide's own pages, those of the scans holding a place go first: a fresh scan of wide's,
+        // holding none, displaces the queued page of scan 2, which holds one
+        let fresh = Waiter { principal: &wide, scan: Uuid::from_u128(50), since: now + Duration::from_millis(20) };
+        assert_eq!(share.door(waiters(&askers, &queue), fresh), Some(1));
     }
 
     /// A principal's count is one for all its connections while any holds it, and forgotten once

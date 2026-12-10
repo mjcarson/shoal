@@ -698,10 +698,12 @@ pub enum ShedCause {
     /// Its principal held its share of its shard's scan class while another waited
     /// ([F148](../../../../docs/src/features/scan-shares.md))
     Share,
-    /// Its scan held as many places of its shard's scan class as another scan of its principal that
-    /// waited longer, whose turn the free place was
-    /// ([item 446](../../../../docs/src/appendix/resolved/scans-served-in-turn.md))
-    Turn,
+    /// It waited in its shard's queue for a place in the scan class, and a page the queue's door ranked
+    /// ahead of it took its place in the queue
+    /// ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard));
+    /// ~~its scan gave a free place way to another of its principal's scans that waited longer (`Turn`,
+    /// item 446)~~, which the queue's own order does since O198
+    Displaced,
 }
 
 impl WalkRefusal {
@@ -1148,6 +1150,42 @@ pub(super) struct Walks {
     /// The tablets of this shard's scan pages captured ahead of their walks, each page's in the order it
     /// asks them, in one deque the shard keeps so a step that takes some asks the allocator for none (O174)
     ahead: std::collections::VecDeque<Ahead>,
+    /// The scan pages that found the scan class full, waiting on this shard for a place in the order
+    /// they were queued, each its first draw given back
+    /// ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
+    pub(super) place_queue: std::collections::VecDeque<QueuedPage>,
+    /// How many places of the scan class are held for pages taken from the queue, from their place until
+    /// their task is spawned or they give it back, which count against the class (O198)
+    pub(super) placing: usize,
+}
+
+/// How many scan pages a shard holds waiting for a place in its scan class for each of its places
+/// ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard)),
+/// as many as it holds waiting on floors and barriers
+const QUEUED_PER_PLACE: usize = 4;
+
+/// A scan page waiting on its shard for a place in the scan class
+/// ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
+pub(super) struct QueuedPage {
+    /// The page, its first draw given back
+    pub(super) call: super::scan::ScanCall,
+    /// The bytes of its first draw, drawn again off the loop once it has its place
+    pub(super) first: Option<u64>,
+    /// When it was queued, which how long it waited is counted from
+    pub(super) queued: Instant,
+    /// When it began waiting: as it was queued, or as its scan was first shed for a full queue, which
+    /// the share ranks it by
+    pub(super) since: Instant,
+}
+
+impl QueuedPage {
+    /// Whether the page is gone: its waiter gave it up, or its client cancelled it or left
+    pub(super) fn is_gone(&self) -> bool {
+        self.call
+            .progress
+            .as_deref()
+            .is_some_and(|watch| watch.is_abandoned() || watch.is_unasked())
+    }
 }
 
 /// How many pages waiting on floors and barriers a shard holds for each place in its scan class
@@ -1198,7 +1236,29 @@ impl Walks {
             next_page: 0,
             // room for a full run of each page the scan class reads at once (O174)
             ahead: std::collections::VecDeque::with_capacity(AHEAD_TABLETS * scans.pages_in_flight.max(1)),
+            // room for every page it may queue, so queuing one asks the allocator for none (O198)
+            place_queue: std::collections::VecDeque::with_capacity(QUEUED_PER_PLACE * scans.pages_in_flight.max(1)),
+            placing: 0,
         }
+    }
+
+    /// How many scan pages this shard holds waiting for a place at most: four a place
+    /// ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
+    pub(super) fn queue_bound(&self) -> usize {
+        QUEUED_PER_PLACE * self.scans.pages_in_flight.max(1)
+    }
+
+    /// Let go of every page waiting for a place that is gone, its waiter having given it up or its client
+    /// cancelled it or left, each counted given up and answered by nobody, so a gone page holds no place in
+    /// the queue past the next page that asks for one or the next place that frees (O198)
+    pub(super) fn sweep_queue(&mut self) {
+        // most often nothing waits, or nothing waiting is gone
+        if !self.place_queue.iter().any(QueuedPage::is_gone) {
+            return;
+        }
+        let before = self.place_queue.len();
+        self.place_queue.retain(|queued| !queued.is_gone());
+        self.figures.scan.abandoned += (before - self.place_queue.len()) as u64;
     }
 
     /// A number for a scan page over several tablets admitted on this shard, which its walks name it by
@@ -1377,15 +1437,15 @@ impl Walks {
             self.client.shed_share += 1;
             return;
         }
-        // and one shed for another of its principal's scans' turn too (item 446)
-        if refusal.shed == Some(ShedCause::Turn) {
-            self.client.shed_turn += 1;
+        // and one displaced from its shard's queue by a page its door ranked ahead (O198)
+        if refusal.shed == Some(ShedCause::Displaced) {
+            self.client.queue_displaced += 1;
             return;
         }
         let figures = self.class_figures(class);
         match refusal.shed {
             Some(ShedCause::Full) => figures.shed_full += 1,
-            Some(ShedCause::Budget | ShedCause::Share | ShedCause::Turn) => (),
+            Some(ShedCause::Budget | ShedCause::Share | ShedCause::Displaced) => (),
             None => figures.refused += 1,
         }
     }
@@ -1553,7 +1613,7 @@ impl Walks {
     /// # Arguments
     ///
     /// * `class` - The class
-    fn admits(&self, class: WalkClass) -> usize {
+    pub(super) fn admits(&self, class: WalkClass) -> usize {
         match class {
             WalkClass::Driver => PAGES_IN_FLIGHT,
             WalkClass::Scan => self.scans.pages_in_flight,
@@ -1570,8 +1630,9 @@ impl Walks {
         // waiting for its capture count from their admission (F117)
         let waiting = match class {
             WalkClass::Driver => 0,
-            // a scan's page over several tablets is one page, whichever of its tablets it reads (F141)
-            WalkClass::Scan => self.queued + self.pages,
+            // a scan's page over several tablets is one page, whichever of its tablets it reads (F141), and
+            // a place held for a page taken from the queue is one too until its task is spawned (O198)
+            WalkClass::Scan => self.queued + self.pages + self.placing,
         };
         waiting
             + self

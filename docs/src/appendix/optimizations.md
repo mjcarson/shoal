@@ -6890,13 +6890,37 @@ reads its step's small records in a few runs, short of the mebibyte a cost is le
 
 | | |
 | --- | --- |
-| **Rank** | **optional**, not scheduled. Found fixing [item 446](resolved/scans-served-in-turn.md) (2026-11-26), whose other direction it was. The user chose the turn among a principal's scans instead |
-| **Impact** | **Not measured.** Since item 446's fix, a place freed while one principal's scans outnumber a shard's places is held for the scan shed longest ago, and others are shed meanwhile. It is idle until that scan asks again, up to its shed wait of 250 ms (`SHED_WAIT_MAX`) at every handoff: about a tenth of a place on pages of a second, as a device's share holds a scan to, and more on short pages. A page held on the shard and started as a place frees would leave no place idle |
-| **Difficulty** | Moderate. A page that finds its class full waits on its shard's loop, in the order the turns choose, and starts as a place frees. A queued page has drawn its first chunk of the scan budget, up to a mebibyte by default (`SCAN_DEFAULT_ANSWER_BYTES`). It gives that draw back while it waits and draws it again off the loop once its place is held, as a cluster's page waiting on its floors does ([F152](../features/cluster-scan-pages.md)). Its deadline counts from its place and its waiter's patience is renewed. Past the queue's bound a page is shed as now, and the turns hold the queue's door as they hold the class's |
+| **Rank** | ~~**optional**, not scheduled. Found fixing [item 446](resolved/scans-served-in-turn.md) (2026-11-26), whose other direction it was. The user chose the turn among a principal's scans instead~~ **Applied** (2026-12-10), as planned with the user: measured first in process, and built because sixteen scans past a shard's two places read under 0.8 times the pages of two, by three orders of magnitude. Found fixing [item 446](resolved/scans-served-in-turn.md) (2026-11-26), whose other direction it was |
+| **Impact** | ~~**Not measured.**~~ **Measured in process** (2026-12-10, below): before it, on one shard of two places, sixteen fresh ordered scans of one principal at once read 16.6 resident covering pages a second [14.8, 20.4] where two read 26,166 [25,487, 26,605], 0.0006 times, and 13.8 resident pages of whole rows [13.0, 15.9] where two read 7,923, 0.0017 times; their page p99 was 2.0 s. As filed: Since item 446's fix, a place freed while one principal's scans outnumber a shard's places is held for the scan shed longest ago, and others are shed meanwhile. It is idle until that scan asks again, up to its shed wait of 250 ms (`SHED_WAIT_MAX`) at every handoff: about a tenth of a place on pages of a second, as a device's share holds a scan to, and more on short pages. A page held on the shard and started as a place frees would leave no place idle |
+| **Difficulty** | Moderate, as built below, which follows this sketch but for the door: since the user chose it on 2026-12-10 a lone principal may fill the queue, and a page finding it full displaces the page ranked last where it ranks ahead. As filed: A page that finds its class full waits on its shard's loop, in the order the turns choose, and starts as a place frees. A queued page has drawn its first chunk of the scan budget, up to a mebibyte by default (`SCAN_DEFAULT_ANSWER_BYTES`). It gives that draw back while it waits and draws it again off the loop once its place is held, as a cluster's page waiting on its floors does ([F152](../features/cluster-scan-pages.md)). Its deadline counts from its place and its waiter's patience is renewed. Past the queue's bound a page is shed as now, and the turns hold the queue's door as they hold the class's |
 | **Depends on** | Nothing |
 | **Blocks** | Nothing |
 | **Tradeoff** | State a page held on every shard, each a principal's waiting places bounded as F152's waits are ([Resolved #405](resolved/scan-waits-shared.md)), and a cancel or a connection's end that has to find a queued page. Taken only once a measurement shows the idle places costing a scan's rate |
-| **Benchmark** | More scans than a shard's places, at short pages and at paced ones: `scans_past_a_shards_places_are_served_in_turn` (`shoal/tests/ordered_pages.rs`) timed, and the bench's scans at `--scan-streams` past a shard's `scans.pages_in_flight` |
+| **Benchmark** | More scans than a shard's places, at short pages and at paced ones: `scans_past_a_shards_places_are_served_in_turn` (`shoal/tests/ordered_pages.rs`) timed, and the bench's scans at `--scan-streams` past a shard's `scans.pages_in_flight`. As run: `what_scans_past_a_shards_places_read` (`shoal/tests/ordered_pages.rs`, ignored), one shard of two places, 1 to 16 fresh ordered scans at once, entries and whole rows, resident and after a restart, by `shoal-spike-scan/results/o198/inproc.sh` and `report.py` |
+
+**As built** (2026-12-10). A page that finds its shard's scan class full, or a place free with pages already
+queued, waits in the shard's place queue (`Walks::place_queue`, four a place, `QUEUED_PER_PLACE`), its first draw
+given back and its waiter's patience renewed (`Shard::queue_scan`, `shard/scan.rs`). Every freed place, whatever
+freed it, goes before the loop waits again to the queued page `FairShare::next` ranks first: the principal holding
+the fewest places, then within it the scan holding the fewest, ties to the page waiting longest. That page's place is
+held for it (`placing`, counted in the class) while a task draws its first draw again off the loop and posts it back
+(`ScanCall::placed`), which takes the place; a page given up meanwhile, or whose draw is shed, gives it back for the
+next. Its deadline counts from its place. A page finding the queue full is judged at its door (`FairShare::door`): it
+displaces the queued page ranked last, by its principal's places held and queued, then its scan's, then how long it
+has waited, where it ranks ahead of it, and is shed otherwise, *this shard is reading 2 scan pages and holds 8 more
+waiting for a place*. A scan shed so is remembered for `FAIR_SHARE_WAIT` and ranked by its first shed when it asks
+again. Pages that are gone, cancelled, given up or of a connection that ended, leave the queue at the next page that
+asks for a place or the next place that frees, counted given up and answered by nobody. A cluster's page that must
+wait on its floors is shed before it waits only if its class and its queue are both full.
+
+`FairShare::admit`, its give-way (`GaveWay`), `ShedCause::Turn` and item 463's `asked_again` are gone: the share's
+rule and item 446's turn are judged among the pages that wait, so no place is held for a scan that is not there.
+`ScanPageFigures` gains `queued`, `placed_ahead` (placed ahead of a page queued before it, the share and the turn at
+work), `queue_displaced` and `queued_us`; `shed_turn` is counted no more. F148's two integration rows judge the share
+by `placed_ahead` where they judged it by `shed_share`.
+
+Not built: an admin walk asked as a scan's page is never queued; it is shed at a full class as before, and takes a
+free place even while pages wait, as an operator's walk.
 
 ### O199. A shard's tick builds its whole replication report on the loop
 

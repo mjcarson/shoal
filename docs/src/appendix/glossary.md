@@ -639,6 +639,13 @@ steps a background read takes on the loop, run only while no message waits. A dr
 in the medium queue as before. See also [F116](../features/scan-admission.md)'s admission class, a
 scan's own count of pages.
 
+**Place queue** — A table shard's clients' scan pages that found its scan class full, four a place, each
+waiting with its first draw given back; a freed place goes to the queued page whose principal, then
+scan, holds the fewest places, the one waiting longest first, and a page finding the queue full is
+judged at its door
+([O198](optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard)). Not the scan
+class's task queue, which runs pages that hold a place.
+
 **Merge queue** — A table shard's fourth task queue, `MergePriority:{shard}`, which every one of its
 tables' compactors runs in: medium's 500 shares at a 500 µs goal, the write queue's own (`steps::MERGE_GOAL`)
 ([O192](optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll)). Every loop

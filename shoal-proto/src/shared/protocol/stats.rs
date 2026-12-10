@@ -2244,9 +2244,25 @@ pub struct ScanPageFigures {
     pub shed_held: u64,
     /// Of the pages shed, those whose scan gave a free place of its shard's scan class way to another
     /// of its principal's scans that waited longer
-    /// ([item 446](../../../../docs/src/appendix/resolved/scans-served-in-turn.md))
+    /// ([item 446](../../../../docs/src/appendix/resolved/scans-served-in-turn.md)); ~~counted~~ none since
+    /// O198, whose queue takes the turn among the pages that wait, so a figure read from an older node
     #[serde(default)]
     pub shed_turn: u64,
+    /// The pages that found their shard's scan class full and waited in its queue for a place, their
+    /// first draw given back meanwhile
+    /// ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
+    #[serde(default)]
+    pub queued: u64,
+    /// Of the pages placed from a shard's queue, those placed ahead of a page queued before them, their
+    /// principal or their scan holding fewer places: F148's share and item 446's turn at work (O198)
+    #[serde(default)]
+    pub placed_ahead: u64,
+    /// The pages displaced from a full queue by a page its door ranked ahead of them, and shed (O198)
+    #[serde(default)]
+    pub queue_displaced: u64,
+    /// Microseconds the pages placed from a shard's queue waited in it (O198)
+    #[serde(default)]
+    pub queued_us: u64,
     /// The read barriers a cluster's pages took, one a group a page named no floor for at `Quorum`
     /// ([F152](../../../../docs/src/features/cluster-scan-pages.md))
     pub barriers: u64,
@@ -2309,6 +2325,10 @@ impl ScanPageFigures {
         self.shed_share += other.shed_share;
         self.shed_held += other.shed_held;
         self.shed_turn += other.shed_turn;
+        self.queued += other.queued;
+        self.placed_ahead += other.placed_ahead;
+        self.queue_displaced += other.queue_displaced;
+        self.queued_us += other.queued_us;
         self.barriers += other.barriers;
         self.barrier_hops += other.barrier_hops;
         self.barriers_failed += other.barriers_failed;

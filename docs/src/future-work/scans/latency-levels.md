@@ -35,7 +35,7 @@ waits. What does not give way is the device and the link.
 | An object executor's cpu | Three queues at a 100 µs goal; a rebuild, a move and a scrub wait for their slice's foreground and recovery | Partly |
 | A device | F119's ceiling, its trickle while a foreground read is in flight, F128's share of busy time, sixteen scan reads in flight | **No** |
 | A link | F147's quarter of the link, set on each socket by `SO_MAX_PACING_RATE` | **No** |
-| A shard's places and the scan budget | Two scan pages in flight a shard, drawn in turn, shares by principal ([F148](../../features/scan-shares.md)) | Yes, ~~though a shed page is not served in turn~~ a freed place held for the scan of its principal shed there longest ago since [Resolved #446](../../appendix/resolved/scans-served-in-turn.md) |
+| A shard's places and the scan budget | Two scan pages in flight a shard, drawn in turn, shares by principal ([F148](../../features/scan-shares.md)) | Yes, ~~though a shed page is not served in turn~~ ~~a freed place held for the scan of its principal shed there longest ago since [Resolved #446](../../appendix/resolved/scans-served-in-turn.md)~~ a page past the places waiting on the shard, a freed place going to the queued page whose principal, then scan, holds the fewest, since [O198](../../appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard) |
 
 ## glommio's rings and queues, read for this
 
@@ -153,10 +153,11 @@ doubling the cell's read p99, so that case is X43's too.
 ### Places and memory
 
 A shard's scan places are kept by level, so a Standard scan never waits for a place behind Bulk pages, and within a
-level a freed place goes to the scan shed there longest ago that asked again since, as item 446's fix gives it among one
-principal's scans ([Resolved #446](../../appendix/resolved/scans-served-in-turn.md),
-[Resolved #463](../../appendix/resolved/scan-turn-after-asking-again.md)). The scan budget's draws are served in turn by
-level, then by arrival.
+level a freed place goes to the queued page whose principal, then scan, holds the fewest places, as
+[O198](../../appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard) gives it, so a level
+keeps a queue of its own ([Resolved #446](../../appendix/resolved/scans-served-in-turn.md); ~~to the scan shed there longest
+ago that asked again since, [Resolved #463](../../appendix/resolved/scan-turn-after-asking-again.md)~~ until O198). The scan
+budget's draws are served in turn by level, then by arrival.
 
 ### The object store
 

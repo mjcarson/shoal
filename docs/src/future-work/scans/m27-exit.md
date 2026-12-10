@@ -398,7 +398,7 @@ M27 is delivered. These are put to the user:
 - **Item 448**, the merges one at a time, which within hours at the exit's loads would refuse a declared table's commits
   and end its compactor on a shard: to fix within M27. Fixed since ([Resolved #448](../../appendix/resolved/order-index-merges-a-level-at-once.md)).
 - **Item 446**, scans past a shard's places: which of its two fixes. The turn among a principal's scans, chosen with the
-  user on 2026-11-26 and built since ([Resolved #446](../../appendix/resolved/scans-served-in-turn.md)); the queue on the shard is [O198](../../appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard), not taken.
+  user on 2026-11-26 and built since ([Resolved #446](../../appendix/resolved/scans-served-in-turn.md)); the queue on the shard is [O198](../../appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard), ~~not taken~~ taken since (2026-12-10).
 - **Prediction 14**, the Zen1 hosts' preempted captures, M23's residual: record as missed.
 - **Item 461**, a step of 256 entries past 100 µs on its own cpu at most once a read on europa, found by
   [Resolved #455](../../appendix/resolved/ordered-chunks-placed-apart.md)'s attribution once no step placed a chunk:

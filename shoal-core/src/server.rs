@@ -1159,8 +1159,9 @@ where
             // their scans took turns (item 446)
             scan: uuid::Uuid::nil(),
             holder: scan_shares::ScanPrincipal::Internal,
-            // and waiting on nothing yet (F152)
+            // and waiting on nothing yet (F152), nor in any queue (O198)
             waited: None,
+            placed: None,
         })))
         .map_err(|_| ServerError::ShardFailed {
             shard: 0,

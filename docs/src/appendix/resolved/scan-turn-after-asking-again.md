@@ -112,6 +112,11 @@ then on, as under #446. A scan shed once and gone holds nothing.
 
 ## Still open
 
+**Since [O198](../optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard) (2026-12-10) nothing here holds.** A freed place goes only to a page waiting in the shard's queue, so no
+scan holds a turn it is not there to take, and `asked_again` is gone with `admit`. A scan shed for a full queue is
+remembered for `FAIR_SHARE_WAIT` only to rank its next page at the queue's door, and forgotten if it stops asking.
+What follows was open until then.
+
 - **A scan that asked again and then went away holds its turn** for up to 500 ms after its last shed, as under #446:
   for instance, a driven scan whose patience ran out while shed, or whose caller dropped it. Its principal's other
   scans give way to it until then. This forms no chain, since a scan they shed holds no turn until it asks again.
@@ -126,7 +131,7 @@ then on, as under #446. A scan shed once and gone holds nothing.
 
 | Test | What breaks if the fix is reverted |
 | --- | --- |
-| `a_scan_shed_once_and_gone_holds_no_turn` (`shoal-core`'s `server::scan_shares`) | Twenty new scans are each shed once while a class of one is held, and the first new scan after the place frees gives way to them: `Err(Turn)` |
+| ~~`a_scan_shed_once_and_gone_holds_no_turn` (`shoal-core`'s `server::scan_shares`)~~ | ~~Twenty new scans are each shed once while a class of one is held, and the first new scan after the place frees gives way to them: `Err(Turn)`~~; gone with `admit` since O198, whose `a_scan_shed_for_a_full_queue_is_ranked_by_its_first_shed` forgets a scan that stopped asking |
 | `a_principals_new_scans_are_never_held_by_its_scans_that_never_ask_again` (`shoal/tests/scans.rs`) | Ten one-page scans of a principal, each ask a new scan's, beside its driven scan on a class of one: the first is shed for its patience of 5 s, *gives its free place to another of an unauthenticated client's scans* |
 | `one_principals_waits_never_take_every_waiting_place` (`shoal/tests/cluster_fixture.rs`) | Not broken by a revert: bob now asks again under one scan, which never gives way to itself. It is the row the regression was found by, and now asks as a client does |
 
@@ -134,7 +139,8 @@ then on, as under #446. A scan shed once and gone holds nothing.
 `a_scan_that_stops_asking_holds_no_place`) now have their waiting scans ask again while the class is full, as a scan
 the driver reads does. With the turn rule turned off, `one_principals_scans_on_a_class_of_two_take_turns` still
 starves `[501, 501, 0, 0, 0, 0]`. `scans_past_a_shards_places_are_served_in_turn` (`ordered_pages.rs`) passes in
-49.26 s, as it did.
+49.26 s, as it did. Since [O198](../optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard) those
+model rows are the queue's, and `a_scan_shed_once_and_gone_holds_no_turn` went with `admit`.
 
 ## Related
 

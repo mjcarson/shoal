@@ -647,7 +647,9 @@ async fn a_page_ends_at_its_deadline_with_what_it_covered() -> Result<(), TestEr
 }
 
 /// A page is one page of the scan class whichever of its tablets it is reading: a shard reads as
-/// many as it admits and sheds the next by name
+/// many as it admits, and holds the next waiting in its queue for a place, which it takes once one frees
+/// ([O198](../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard));
+/// ~~and sheds the next by name~~ before O198
 #[tokio::test]
 async fn a_scan_page_is_one_page_of_its_class() -> Result<(), TestError> {
     let _turn = turn();
@@ -666,16 +668,19 @@ async fn a_scan_page_is_one_page_of_its_class() -> Result<(), TestError> {
         assert!(Instant::now() < deadline, "two pages never reached their reads");
         std::thread::sleep(Duration::from_millis(1));
     }
-    // a third is shed by the class's count, though each page reads one tablet at a time
-    let third = pool.scan_page(ScanAsk::of(table, TabletSet::all()))?;
-    let refusal = third.expect_err("a third page was admitted past the class's count");
-    assert_eq!(refusal.code, ErrorCode::Shedding);
-    // a walk's page of the class is shed beside them too, and a driver's is not
+    // a third waits in the shard's queue past the class's count, though each page reads one tablet at a
+    // time, and reaches no read while the two hold the class (O198)
+    let third = pool.ask_scan(ScanAsk::of(table, TabletSet::all()))?;
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(third.is_empty(), "a third page was answered past the class's count");
+    assert_eq!(faults::walk_reads_waiting(), 2, "a third page was read past the class's count");
+    // a walk's page of the class is shed beside them, never queued, and a driver's is not
     let walk = pool.walk(shoal::server::shard::walk::WalkAsk::tablet(table, 0).as_scan())?;
     assert_eq!(walk.expect_err("a scan's walk page was admitted").code, ErrorCode::Shedding);
     assert!(pool.walk(shoal::server::shard::walk::WalkAsk::tablet(table, 0))?.is_ok());
     faults::hold_walk_reads(table.0, WalkClass::Scan, false);
-    for waiting in [first, second] {
+    // once the two are answered, the third takes its place and is read whole
+    for waiting in [first, second, third] {
         let read = waiting
             .recv_timeout(Duration::from_secs(30))
             .expect("the page was answered")
