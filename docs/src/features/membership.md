@@ -143,8 +143,13 @@ own, and a leader held `Down` in the record commits itself `Up`, since nobody el
 sequence is above the last from the same run; a replayed or reordered one is counted as
 `stale_ignored` and changes nothing, and one from an older run is answered fenced. A new leader
 seeds every up member with the expected pace and a grace of five intervals, so the election
-calls nobody down and a member that never reports to it is suspected once the grace has
-passed. A dead shard is reported and committed separately as `ReportShards`, so a member with
+calls nobody down and ~~a member that never reports to it is suspected once the grace has
+passed~~ a member it inherited that never reports to it is suspected once the grace has passed.
+That held only for the members it inherited: one that joined after the election was held only
+from its first report, and one killed before it stayed `up` while that leader led. Since
+[#459](../appendix/resolved/unreported-member-never-judged.md) the leader seeds every up member
+it holds no evidence about on every judging tick, so a member that joined after the election and
+never reported is suspected after the same grace. A dead shard is reported and committed separately as `ReportShards`, so a member with
 a dead shard stays `Up` with that shard marked failed. The control thread pings every member at
 `transport.ping_interval` into a local reachability view that is reported and never proposed,
 which closes [item 96](../appendix/resolved/ping-interval-consumer.md).

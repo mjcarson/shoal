@@ -1585,13 +1585,14 @@ nodes:
       - integration: { text: "The whole intent_log_failure binary passes on the Optane's XFS and on btrfs", test: "shoal/tests/intent_log_failure.rs", status: met }
   - id: "I459"
     title: "Item 459: a killed member never seen down with the fixture's storage on the Optane"
-    docs: ["../../../appendix/known-issues.md#459-maintenance_suspends_automatic_removal-never-sees-its-killed-member-down-with-its-storage-on-the-optane"]
+    status: done
+    docs: ["../../../appendix/resolved/unreported-member-never-judged.md"]
     description:
       why: "`maintenance_suspends_automatic_removal` kills node one and node zero still saw it `up` after 30 s, with the fixture's storage on the Optane's XFS, twice; on btrfs it passes in 17 s. `removal_grace_survives_control_leader_restart` fails there the same way, twice alone."
       what: "Why node zero's detector never judged the killed member down there is known from its children's logs, and fixed or the row made to wait on what it needs."
-      details: "`docs/src/appendix/flaky-tests.md` counts `removal_grace_survives_control_leader_restart` at 23 runs and `maintenance_suspends_automatic_removal` at 5 before 2026-12-09, each failing alone on the Optane and passing alone on btrfs. `removal_grace_survives_control_leader_restart` failed again in O194's workspace run (2026-12-09, `/optane/shoal-target` at `c0f9742c`)."
+      details: "The control leader's detector held a member that joined after its election only from that member's first status report, so one killed before its first report tick was never called down while that leader led. Both rows kill node one about 130 ms after it joins, inside its first 200 or 250 ms interval in most runs on the Optane, where the start takes half a second. The leader now seeds every up member it holds no evidence about on every judging tick (`seed_unheard`), and `a_member_that_never_reported_is_called_down` makes the silence without the race, through `faults::withhold_reports`."
     acceptance:
-      - integration: "Both rows pass every workspace run at six threads in `/optane/shoal-target`, and alone there"
+      - integration: { text: "Both rows pass every workspace run at six threads in `/optane/shoal-target`, and alone there", test: "shoal/tests/cluster_fixture.rs", status: met }
   - id: "I460"
     title: "Item 460: shoaladm's metadata test assumes a target directory named target"
     docs: ["../../../appendix/known-issues.md#460-shoaladms-metadata-test-assumes-a-target-directory-named-target"]

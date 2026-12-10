@@ -276,6 +276,26 @@ pub fn named_bundles_withheld() -> bool {
     NAMED_BUNDLES_WITHHELD.load(Ordering::Relaxed)
 }
 
+/// Whether this process's control member sends the leader no status report
+static REPORTS_WITHHELD: AtomicBool = AtomicBool::new(false);
+
+/// Withhold every status report this process's control member would send the leader, or send them again, so a
+/// test's member joins and is never heard from, as one killed before its first report is
+/// ([item 459](../../../docs/src/appendix/resolved/unreported-member-never-judged.md))
+///
+/// # Arguments
+///
+/// * `withheld` - Whether the reports are withheld
+pub fn withhold_reports(withheld: bool) {
+    REPORTS_WITHHELD.store(withheld, Ordering::Relaxed);
+}
+
+/// Whether this process's control member withholds its status reports: one load while nothing is armed
+#[must_use]
+pub fn reports_withheld() -> bool {
+    REPORTS_WITHHELD.load(Ordering::Relaxed)
+}
+
 /// Read a fault as a test spells it: `torn <bytes>`, `full <bytes>` or `lost`
 ///
 /// # Arguments

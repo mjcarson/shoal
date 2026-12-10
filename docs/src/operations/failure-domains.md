@@ -242,7 +242,9 @@ flowchart TB
 
 **The phi-accrual detector** runs on the control leader. Each member reports every 500 ms, and the
 leader keeps its last hundred intervals. It commits a member `Down` once the suspicion that the
-next report is this late, phi, passes 8 (C3).
+next report is this late, phi, passes 8 (C3). A member it has never heard from, such as one that
+joined after its election and died before its first report, gets five intervals' grace and is then
+judged the same way ([Resolved #459](../appendix/resolved/unreported-member-never-judged.md)).
 - **A node that comes back inside the grace** keeps every copy it held and catches up from the
   retained log, or from a snapshot per group once it is past it. It leads again only when an
   election or the leadership handback gives it a group back.

@@ -142,7 +142,10 @@ from an older run is answered fenced (`fresh_failure_reports_do_not_mask_shard_f
 member with fewer than `min_samples` (5) arrivals is judged with the expected interval standing
 in for the ones it never sent ([item 101](../appendix/resolved/short-lived-member-detection.md)),
 and a new leader seeds every up member with the expected pace and a grace of five intervals so
-an election is not evidence. The next fresh report from a `Down` member proposes `SetHealth Up`.
+an election is not evidence. Since [item 459](../appendix/resolved/unreported-member-never-judged.md)
+the leader also seeds, on every judging tick, any up member it holds no evidence about, so a member
+that joined after the election and died before its first report is judged as one it inherited
+would be, where before it was never called down while that leader led. The next fresh report from a `Down` member proposes `SetHealth Up`.
 `ReportShards` carries a dead shard beside the health, so a healthy control ping never masks
 one; the leader also pings every member at `transport.ping_interval` into a local reachability
 view that is never proposed. Only the leader's detector view means anything.

@@ -99,6 +99,11 @@ pub struct ChildRequest {
     /// ([Resolved #100](../../../docs/src/appendix/resolved/clone-fencing-under-load.md))
     #[serde(default)]
     pub observe_hold_ms: Option<u64>,
+    /// Whether the child's control member withholds every status report from the leader, so it
+    /// joins and is never heard from
+    /// ([item 459](../../../docs/src/appendix/resolved/unreported-member-never-judged.md))
+    #[serde(default)]
+    pub withhold_reports: bool,
     /// The data and control ports of a server with no staged cluster, from the fixture's block
     ///
     /// Without these such a node kept the cluster block's defaults, 12001 and 12002, which a
@@ -153,6 +158,9 @@ pub struct ChildOverrides {
     pub rehome_crash_at: Option<String>,
     /// How long to hold the control member's first observation of itself back, in milliseconds
     pub observe_hold_ms: Option<u64>,
+    /// Whether to withhold every status report the control member would send the leader
+    /// ([item 459](../../../docs/src/appendix/resolved/unreported-member-never-judged.md))
+    pub withhold_reports: bool,
     /// The newest wire version the node advertises: a pin, the build's newest, or as staged
     ///
     /// `Some(Some(v))` pins, `Some(None)` lifts the staged pin, `None` keeps the staging.
@@ -625,6 +633,7 @@ impl Node {
             cluster,
             rehome_crash_at: overrides.rehome_crash_at,
             observe_hold_ms: overrides.observe_hold_ms,
+            withhold_reports: overrides.withhold_reports,
             ports,
             object_cpu,
             devices,

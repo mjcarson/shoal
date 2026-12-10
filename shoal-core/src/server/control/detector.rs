@@ -12,7 +12,11 @@
 //! node; a replayed or reordered report is counted and ignored, and never resets the clock. A
 //! new leader starts with no evidence: every member is seeded with the expected interval and a
 //! grace period, so a member that never reports to it is suspected after the grace and nobody is
-//! called down for the election itself.
+//! called down for the election itself. A member the leader first sees in the state after that,
+//! one that joined after the election and has not reported, is seeded the same way when it is first
+//! judged: the detector held such a member only from its first report, so one killed before it was
+//! never called down while that leader led
+//! ([Resolved #459](../../../../docs/src/appendix/resolved/unreported-member-never-judged.md)).
 //!
 //! A member with fewer than `min_samples` observed intervals is judged with the expected
 //! interval standing in for the missing ones, so a member that falls silent after its first
@@ -111,11 +115,12 @@ impl Detector {
         self.members.clear();
     }
 
-    /// Seed a member a new leader has no evidence about
+    /// Seed a member a leader has no evidence about: one it inherited at its election, or one that
+    /// joined after and has not reported to it (item 459)
     ///
     /// The member gets `min_samples` intervals at the expected pace and a grace period, so it is
     /// suspected only once it has been silent for the grace and then as long as any member would
-    /// be, and never merely for the time an election took.
+    /// be, and never merely for the time an election took. A member already held keeps what is held.
     ///
     /// # Arguments
     ///

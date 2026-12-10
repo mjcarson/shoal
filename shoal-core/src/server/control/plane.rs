@@ -3741,15 +3741,13 @@ impl Core {
             self.capacity.clear();
             self.stats.clear();
             self.last_plan = None;
-            let now = Instant::now();
-            for (node, member) in &self.machine.state().members {
-                if *node != self.node
-                    && member.health == MemberHealth::Up
-                    && member.phase != MemberPhase::Removed
-                {
-                    self.detector.seed(*node, member.record.incarnation, now);
-                }
-            }
+            // every up member it inherits, seeded with a grace
+            seed_unheard(
+                &mut self.detector,
+                &self.machine.state(),
+                self.node,
+                Instant::now(),
+            );
         } else if was_leader && !self.is_leader {
             // a leader stepping down hears nobody's capacity or figures from now on, so it keeps
             // none of what it heard ([Resolved #232](../../../../docs/src/appendix/resolved/former-leader-capacity.md))
@@ -4094,6 +4092,11 @@ impl Core {
             }
             return;
         }
+        // a test's member that withholds its reports is never heard from, as one killed before its
+        // first is (item 459)
+        if crate::server::faults::reports_withheld() {
+            return;
+        }
         let _ = self.send_report(self.member.incarnation, None);
     }
 
@@ -4139,16 +4142,15 @@ impl Core {
                 gap_ms = u64::try_from(gap.as_millis()).unwrap_or(u64::MAX)
             );
             self.detector.reset();
-            for (node, member) in &state.members {
-                if *node != self.node
-                    && member.health == MemberHealth::Up
-                    && member.phase != MemberPhase::Removed
-                {
-                    self.detector.seed(*node, member.record.incarnation, now);
-                }
-            }
+            seed_unheard(&mut self.detector, &state, self.node, now);
             return;
         }
+        // a member this leader has never heard from - one that joined after its election and has not
+        // reported yet, or never will since it died first - is given the grace a new leader gives
+        // the members it inherits, and is judged at the expected pace once that has passed: the
+        // detector held a member only once it reported, so one killed before its first report
+        // was up for as long as this node led (item 459)
+        seed_unheard(&mut self.detector, &state, self.node, now);
         for node in self.detector.suspects(now) {
             if node == self.node {
                 continue;
@@ -6069,6 +6071,34 @@ async fn write_here(
                     "writing to the control log: {error}"
                 )))
             }
+        }
+    }
+}
+
+/// Seed every up member a leader's detector holds no evidence about
+///
+/// A member is held once it reports, and seeded with the expected pace and a grace of five
+/// intervals otherwise: when this node becomes leader, when its own loop stood still, and on every
+/// judging tick for a member it first sees in the state, so a member that joined after the
+/// election and never reported is suspected after the same grace as any other
+/// ([Resolved #459](../../../../docs/src/appendix/resolved/unreported-member-never-judged.md)). A
+/// member the detector holds keeps its evidence, since a seed does nothing to one.
+///
+/// # Arguments
+///
+/// * `detector` - The leader's detector
+/// * `state` - The applied state, whose members are judged
+/// * `me` - This node, which never judges itself
+/// * `now` - The moment the grace starts from
+fn seed_unheard(detector: &mut Detector, state: &ControlState, me: NodeId, now: Instant) {
+    for (node, member) in &state.members {
+        // never the leader itself, which judges nobody by its own silence; never a member held
+        // down, whose next fresh report is what brings it up; and never a removed one
+        if *node != me
+            && member.health == MemberHealth::Up
+            && member.phase != MemberPhase::Removed
+        {
+            detector.seed(*node, member.record.incarnation, now);
         }
     }
 }

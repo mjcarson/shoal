@@ -103,4 +103,6 @@ grace test produces; the padding covers both.
 
 [F39. Membership](../../features/membership.md), whose detector this is;
 [F42. Primary failover](../../features/primary-failover.md), whose grace test found it;
-[C3. Membership](../../distributed/membership.md).
+[C3. Membership](../../distributed/membership.md);
+[Resolved #459](unreported-member-never-judged.md), a member silent before its first report rather than its fifth,
+which a leader elected before it joined never held.

@@ -2012,7 +2012,23 @@ impl Cluster {
     ///
     /// * `id` - Its id
     pub fn start_deferred(&mut self, id: usize) -> Result<(), FixtureError> {
+        self.start_deferred_with(id, ChildOverrides::default())
+    }
+
+    /// Start a node the builder deferred, with what its child arms before its pool starts
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - Its id
+    /// * `overrides` - What the child arms, such as reports withheld
+    ///   ([item 459](../../../docs/src/appendix/resolved/unreported-member-never-judged.md))
+    pub fn start_deferred_with(
+        &mut self,
+        id: usize,
+        overrides: ChildOverrides,
+    ) -> Result<(), FixtureError> {
         assert!(self.nodes[id].is_none(), "node {id} is already started");
+        // the node's lease and staging, as the builder planned them
         let allocation = self.plan.nodes[id].1.clone();
         let staged = self.staged.get(id).cloned();
         let mut node = Node::spawn_with(
@@ -2024,7 +2040,7 @@ impl Cluster {
             None,
             staged,
             None,
-            ChildOverrides::default(),
+            overrides,
         )?;
         node.wait_ready(self.ready_timeout)?;
         self.plan.endpoints[id] = node.endpoints.clone();

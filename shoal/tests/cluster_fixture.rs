@@ -1763,6 +1763,11 @@ async fn cluster_server_child() {
     if let Some(ms) = request.observe_hold_ms {
         shoal::server::control::plane::hold_observe(ms);
     }
+    // a member that withholds its status reports, so the leader never hears from it, as from one
+    // killed before its first (item 459)
+    if request.withhold_reports {
+        shoal::server::faults::withhold_reports(true);
+    }
     // a node standing in for a build before item 453, its hellos withholding its named bundles before it dials
     // or answers a peer
     if request.cluster.as_ref().is_some_and(|staged| staged.withhold_named_bundles) {
@@ -17803,6 +17808,46 @@ async fn remove_without_replacement_capacity_stays_blocked() -> Result<(), Fixtu
     cluster.wait_voters(0, 3)?;
     assert_eq!(voter_indices(&mut cluster, 0)?, vec![0, 1, 3]);
     for id in [0, 1, 3] {
+        assert_eq!(cluster.node(id).failure(), None, "node {id} died");
+    }
+    Ok(())
+}
+
+/// A member that joins under a standing control leader and never reports to it is called down
+/// ([Resolved #459](../../docs/src/appendix/resolved/unreported-member-never-judged.md))
+///
+/// The leader's detector held a member only once it became leader, once its own loop stood still, or
+/// once the member's first report came, so a member that joined after the election and died before
+/// its first report was `up` for as long as that leader led: item 459's two rows killed node one
+/// about 130 ms after it joined, inside its first 200 or 250 ms report interval. Node two here joins
+/// under node zero's lead and withholds every report, which is the same silence with no race in it;
+/// it is called down, and node one, which reports, stays up.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_that_never_reported_is_called_down() -> Result<(), FixtureError> {
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .initialize(false)
+        .deferred_from(2)
+        .detector_interval_ms(200)
+        .start()
+        .await?;
+    // a control leader stands before node two exists, so no election seeds node two
+    let every: Vec<usize> = (0..2).collect();
+    cluster.wait_leader_among(0, &every, Duration::from_secs(30))?;
+    // node two joins and is never heard from
+    let overrides = cluster::ChildOverrides {
+        withhold_reports: true,
+        ..cluster::ChildOverrides::default()
+    };
+    cluster.start_deferred_with(2, overrides)?;
+    cluster.wait_joined(&[2])?;
+    // the leader calls it down after a new member's grace, as it would a member it held at its election
+    let down = wait_member_state(&mut cluster, 0, 2, "down", Duration::from_secs(10))?;
+    assert_eq!(down["health"], "down", "{down}");
+    // and the member that reports is up all the while
+    let up = member_view(&mut cluster, 0, 1)?;
+    assert_eq!(up["state_name"], "up", "{up}");
+    for id in 0..3 {
         assert_eq!(cluster.node(id).failure(), None, "node {id} died");
     }
     Ok(())
