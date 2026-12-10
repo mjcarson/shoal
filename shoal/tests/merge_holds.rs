@@ -20,6 +20,12 @@
 //! `MERGE_HOLD_SEGMENT` (the WAL segment in bytes, the product's unless set), `MERGE_HOLD_ROW` (a row's body in
 //! bytes, `1000`) and `MERGE_HOLD_LABEL` (the host, `europa`). A round runs its sides in turn, the first side
 //! moving on by one a round.
+//!
+//! Since [O195](../../docs/src/appendix/optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds)
+//! a run's line also carries its window on the monotonic clock (`window_mono_ns`), which a trace of the process's
+//! `madvise` is cut to, the process's resident set at the window's start, end and peak (read each second), and its
+//! minor faults a second and cpu an insert across the window; the run's line names every `MIMALLOC_*` setting it
+//! was started with. O195 runs it one run a process, each with the allocator's settings of a side.
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
@@ -430,6 +436,52 @@ fn poll_fields(polls: &MergePolls, line: &mut serde_json::Map<String, Value>) {
     line.insert("long_polls".into(), Value::Object(long));
 }
 
+/// The monotonic clock's nanoseconds, the clock a bpftrace's `nsecs` reads, so a trace is cut to a run's window
+/// (O195)
+fn mono_ns() -> u64 {
+    // SAFETY: a zeroed timespec is a valid value of a plain C struct, which the call fills
+    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+    // SAFETY: the clock is one every Linux has, and the pointer is to a timespec that lives across the call
+    let _ = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    // seconds and nanoseconds as one count
+    u64::try_from(now.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(now.tv_nsec).unwrap_or(0)
+}
+
+/// What the whole process has used so far: its cpu, user and system, in microseconds, and its minor faults
+/// (O195)
+fn process_usage() -> (u64, u64) {
+    // SAFETY: a zeroed rusage is a valid value of a plain C struct, which the call fills
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: RUSAGE_SELF names this process, and the pointer is to a rusage that lives across the call
+    let _ = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    // a timeval as microseconds
+    let us = |time: libc::timeval| u64::try_from(time.tv_sec).unwrap_or(0) * 1_000_000 + u64::try_from(time.tv_usec).unwrap_or(0);
+    (us(usage.ru_utime) + us(usage.ru_stime), u64::try_from(usage.ru_minflt).unwrap_or(0))
+}
+
+/// The process's resident bytes, `/proc/self/statm`'s second field, what a node's budget is judged by (item 149),
+/// none where it cannot be read (O195)
+fn resident_bytes() -> Option<u64> {
+    // the resident pages, at the page size
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;
+    // SAFETY: sysconf reads a constant of the system
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    Some(pages * u64::try_from(page).ok()?)
+}
+
+/// Bytes as mebibytes
+///
+/// # Arguments
+///
+/// * `bytes` - The bytes
+fn mib(bytes: u64) -> f64 {
+    // a float's precision is plenty for a resident set
+    #[allow(clippy::cast_precision_loss)]
+    let mib = bytes as f64 / (1024.0 * 1024.0);
+    mib
+}
+
 /// A quantile of latencies sorted, in microseconds
 ///
 /// # Arguments
@@ -503,9 +555,22 @@ async fn one_run(run: &Run, side: Side, depth: usize, round: u64, label: &str) -
     faults::reset_merge_polls();
     let began = Instant::now();
     measuring.store(true, Ordering::Relaxed);
-    tokio::time::sleep(Duration::from_secs(run.secs)).await;
+    // the window's bounds on the monotonic clock, the process's use and its resident set at its start (O195)
+    let window_start = mono_ns();
+    let (cpu_start, faults_start) = process_usage();
+    let resident_start = resident_bytes().unwrap_or(0);
+    let mut resident_peak = resident_start;
+    // the window a second at a time, the resident set read after each
+    for _ in 0..run.secs {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        resident_peak = resident_peak.max(resident_bytes().unwrap_or(0));
+    }
     measuring.store(false, Ordering::Relaxed);
     let secs = began.elapsed().as_secs_f64();
+    // the window's end, and what the process used across it
+    let window_end = mono_ns();
+    let (cpu_end, faults_end) = process_usage();
+    let resident_end = resident_bytes().unwrap_or(0);
     let polls = faults::merge_polls();
     stop_inserts.store(true, Ordering::Relaxed);
     let mut took = Vec::new();
@@ -535,6 +600,17 @@ async fn one_run(run: &Run, side: Side, depth: usize, round: u64, label: &str) -
     line.insert("insert_p999_us".into(), json!(quantile_us(&took, 0.999)));
     line.insert("insert_max_us".into(), json!(quantile_us(&took, 1.0)));
     line.insert("failed".into(), json!(failed.load(Ordering::Relaxed)));
+    // the window's bounds, the process's resident set, faults and cpu across it (O195)
+    line.insert("window_mono_ns".into(), json!([window_start, window_end]));
+    line.insert("resident_mib_start".into(), json!(mib(resident_start)));
+    line.insert("resident_mib_end".into(), json!(mib(resident_end)));
+    line.insert("resident_mib_peak".into(), json!(mib(resident_peak.max(resident_end))));
+    #[allow(clippy::cast_precision_loss)]
+    let faults_per_sec = faults_end.saturating_sub(faults_start) as f64 / secs;
+    line.insert("minor_faults_per_sec".into(), json!(faults_per_sec));
+    #[allow(clippy::cast_precision_loss)]
+    let cpu_per_insert = cpu_end.saturating_sub(cpu_start) as f64 / (took.len().max(1) as f64);
+    line.insert("cpu_us_per_insert".into(), json!(cpu_per_insert));
     poll_fields(&polls, &mut line);
     println!("MERGE_HOLD {}", Value::Object(line));
     stop(client, pool).await?;
@@ -579,11 +655,15 @@ fn what_a_merge_holds() -> Result<(), TestError> {
         })
         .build()?;
     let governor = std::fs::read_to_string("/sys/devices/system/cpu/cpu1/cpufreq/scaling_governor").unwrap_or_default();
+    // every setting of the allocator's this process was started with, by its name (O195)
+    let settings: serde_json::Map<String, Value> =
+        std::env::vars().filter(|(name, _)| name.starts_with("MIMALLOC_")).map(|(name, value)| (name, json!(value))).collect();
     println!(
         "MERGE_HOLD_RUN {}",
         json!({
             "allocator": if choice() == MIMALLOC { "mimalloc" } else { "system" },
             "purge_delay": std::env::var("MIMALLOC_PURGE_DELAY").ok(),
+            "allocator_settings": settings,
             "governor": governor.trim(),
             "client_cpus": client_cpus,
             "shards": run.shards,

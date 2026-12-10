@@ -1454,11 +1454,21 @@ nodes:
       - performance: { text: "On the pressured leg the partitions each host evicts for its memory are at most 5% above the default side's at the medians: 0.973 to 1.031 over both arms", status: met }
   - id: "O195"
     title: "O195 A shard returns what it freed to the kernel in bursts of milliseconds"
+    status: in-progress
     optional: true
     docs: ["../../../appendix/optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds"]
     description:
       why: "mimalloc returns a thread's freed memory once its 100 ms delay passes, every range due at once, which on a loaded lab shard was 24 to 55 bursts past 100 µs in 42 s, up to 3.7 ms, inside whatever poll freed, the order index's reap and sync among them."
       what: "A node returns freed memory without holding a shard's poll for milliseconds, by a purge it schedules between polls, smaller bursts, MADV_FREE or mimalloc v3, measured on its resident set beside the cell; M27's first step's last run had it off."
+      details: "Planned with the user on 2026-12-10: a sweep in process on europa (`what_a_merge_holds`, 256 in flight, one run a process, `o195-bursts.bt`), each side a setting of mimalloc's (100 ms, off, `PURGE_EXTEND_DELAY=0`, 50, 25 and 10 ms, `MADV_FREE`, no huge pages, v3 at 1 s and at 100 ms); a stop for the user to choose the lever; then the lever in every deployed node and the lab's cell at 6 GiB and 1350 MiB as for O194, the Zen1 shards' bursts traced beside it. A burst is a thread's returns back to back, each begun within 20 µs of the last one's end. Swept on 2026-12-10: no setting but the purge off met the gate. The record is `shoal-spike-scan/results/o195/README.md`."
+    acceptance:
+      - feature: "The sweep in process on europa is recorded in `shoal-spike-scan/results/o195/`: every side's bursts of returns past 100 µs and the longest, its returns a second, faults and TLB shootdowns, its resident set, its inserts a second and its merge polls, four rounds a side at 256 in flight"
+      - performance: "In process on europa at 256 in flight, the lever taken holds every shard's bursts of returns (madvise and munmap back to back) under 500 µs in every round, and those past 100 µs a run at most a quarter of 100 ms's at the medians (o195-burst-longest-us, o195-bursts-past-100)"
+      - unit: "Every node shoaladm deploys runs the lever taken, held by a test of what it renders or links"
+      - performance: "On the lab cell at 6 GiB each host's resident set, loaded and at rest, is at most 5% above side A's at the medians, and no node evicts a partition for its memory on either side (o195-rss-loaded, o195-rss-rest)"
+      - performance: "On both legs the cell's inserts a second stay within 5% of side A's, and its insert and get p99 within max(1.10 × side A's, side A's + 0.1 ms) at the medians (o195-inserts, o195-insert-p99, o195-get-p99)"
+      - performance: "On the pressured leg at 1350 MiB the partitions each host evicts for its memory are at most 5% above side A's at the medians (o195-evicted-pressed)"
+      - performance: "On titan and hyperion beside the cell the shards' bursts of returns past 100 µs and their TLB shootdowns a second are not above side A's: side B's median within side A's range or below it (`o195-bursts.bt` by `m23-lab.sh`'s `ALLOCTRACE=1`)"
   - id: "O198"
     title: "O198 A page past a shard's scan places waits on the shard"
     optional: true
@@ -1789,6 +1799,16 @@ nodes:
     description:
       why: "With a step after every item, 0.3 to 1% of a merge's polls still ran 1.0 to 1.5 ms of their own cpu at 256 in flight, mostly user time with an involuntary switch each, as if the preempt timer's completion were seen late, and a rare poll held tens of ms."
       what: "Where the merge queue's timer completion waits is known, and a merge's polls end within its goal and an item on a saturated shard, or the reason they cannot is recorded."
+  - id: "O218"
+    title: "O218 A shard's poll faults in huge pages for tens of milliseconds"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o218-a-shards-poll-faults-in-huge-pages-for-tens-of-milliseconds"]
+    description:
+      why: "In process on europa a merge poll held its shard 45 to 151 ms, nearly all the kernel's with hundreds to thousands of faults inside, in 16 of 20 runs on mimalloc's huge-page arenas, and none past 3.8 ms without them."
+      what: "What holds those polls is attributed (THP compaction in a fault is the suspect, not established) and either a lever bounds them beside the cell's tails or O157's choice to keep huge pages is confirmed."
+      details: "Found by O195's sweep (2026-12-10, `shoal-spike-scan/results/o195/README.md`), each run a process of its own, so its heap started cold. In the same run as a 70 ms merge poll an arena's reservation, `madvise(MADV_HUGEPAGE)` of 1 GiB, took 66.9 ms on a shard's cpu, likely waiting for the mmap lock behind the same fault. europa runs THP `madvise` with `defrag` at `madvise`. Bears on O157 (huge pages measured and kept, 2026-11-06, since without them the foreground's tails lost on the lab)."
+    acceptance:
+      - feature: "The long polls are attributed: `/proc/vmstat`'s compaction and THP fault counters around each run and a long poll's kernel stack, in the same harness at 100 ms with and without huge pages"
 ---
 # Found on the way, any time
 

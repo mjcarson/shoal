@@ -1,0 +1,157 @@
+// O195: the bursts in which a node's threads hand memory back to the kernel (docs/src/appendix/optimizations.md,
+// O195). mimalloc returns a segment's expired ranges one madvise after another inside the poll that comes due, so
+// what holds a poll is the run of them, not any one call: M27's first step met 31 MADV_DONTNEEDs back to back in one
+// poll of 1,359 µs. A *return* is a madvise of MADV_DONTNEED (4) or MADV_FREE (8), or a munmap; a *burst* is a
+// thread's returns each begun within the gap of the last one's end.
+//
+// $1 the node's pid, $2 a mask of the cpus whose threads are counted, $3 the seconds to run, $4 the gap in µs that
+// ends a burst. Every time is in microseconds and every `at` in milliseconds of the monotonic clock.
+//
+// A line for each burst past 50 µs from its first call's start to its last call's end, once a later return or the
+// trace's end closes it:
+//
+//   b <at> <span> <busy> <cpu> <calls> <bytes> <kind>   ended at `at`; `busy` is the calls' own time, `cpu` the
+//                                                       burst's first call's, `kind` its first call's: d (DONTNEED),
+//                                                       f (FREE) or u (munmap)
+//
+// a line for each other madvise past 50 µs (an arena's MADV_HUGEPAGE as it is reserved, say):
+//
+//   o <at> <us> <cpu> <behaviour> <bytes>
+//
+// and a line a second: the wall's unix second and the monotonic `at`, read together, then
+//
+//   B <bursts closed> <over 100 µs> <over 500 µs> <longest span>
+//   R <returns> <bytes returned> <their time> <the longest one>
+//   O <other madvises> <the longest>
+//   T <taken> <sent>                    TLB shootdowns the counted cpus took from another cpu and sent, of any process
+//   Q <faults>                          page faults the node's threads took on them
+//
+// The second's figures are kept in plain maps a CPU may race another on. A lost count is noise here.
+
+BEGIN
+{
+    @secs = 0;
+}
+
+// a return of the node's on a counted cpu, begun: its kind and its length kept for its end
+tracepoint:syscalls:sys_enter_madvise
+/pid == $1 && ((1 << cpu) & $2) && (args.behavior == 4 || args.behavior == 8)/
+{
+    @at[tid] = nsecs;
+    @kind[tid] = args.behavior;
+    @len[tid] = args.len_in;
+}
+
+// a munmap of the node's on a counted cpu
+tracepoint:syscalls:sys_enter_munmap
+/pid == $1 && ((1 << cpu) & $2)/
+{
+    @at[tid] = nsecs;
+    @kind[tid] = 0;
+    @len[tid] = args.len;
+}
+
+// any other madvise of the node's on a counted cpu, timed alone
+tracepoint:syscalls:sys_enter_madvise
+/pid == $1 && ((1 << cpu) & $2) && args.behavior != 4 && args.behavior != 8/
+{
+    @oat[tid] = nsecs;
+    @obeh[tid] = args.behavior;
+    @olen[tid] = args.len_in;
+}
+
+tracepoint:syscalls:sys_exit_madvise
+/@oat[tid]/
+{
+    $us = (nsecs - @oat[tid]) / 1000;
+    if ($us > 50) {
+        printf("o %llu %llu %d %d %llu\n", nsecs / 1000000, $us, cpu, @obeh[tid], @olen[tid]);
+    }
+    @on += 1;
+    if ($us > @omax) { @omax = $us; }
+    delete(@oat, tid);
+    delete(@obeh, tid);
+    delete(@olen, tid);
+}
+
+// a return ended: the thread's burst closed first if this one began past the gap, then this one added to it
+tracepoint:syscalls:sys_exit_madvise,
+tracepoint:syscalls:sys_exit_munmap
+/@at[tid]/
+{
+    $start = @at[tid];
+    $us = (nsecs - $start) / 1000;
+    // the burst before it, closed and counted, when this return began past the gap
+    if (@bend[tid] != 0 && $start - @bend[tid] > $4 * 1000) {
+        $span = (@bend[tid] - @bstart[tid]) / 1000;
+        if ($span > 50) {
+            printf("b %llu %llu %llu %d %llu %llu %s\n", @bend[tid] / 1000000, $span, @bbusy[tid] / 1000, @bcpu[tid],
+                @bcalls[tid], @bbytes[tid], @bkind[tid] == 4 ? "d" : (@bkind[tid] == 8 ? "f" : "u"));
+        }
+        @bn += 1;
+        if ($span > 100) { @bover += 1; }
+        if ($span > 500) { @bover5 += 1; }
+        if ($span > @bmax) { @bmax = $span; }
+        @bend[tid] = 0;
+    }
+    // a new burst, begun by this return
+    if (@bend[tid] == 0) {
+        @bstart[tid] = $start;
+        @bcpu[tid] = cpu;
+        @bkind[tid] = @kind[tid];
+        @bcalls[tid] = 0;
+        @bbytes[tid] = 0;
+        @bbusy[tid] = 0;
+    }
+    // this return in its burst
+    @bend[tid] = nsecs;
+    @bcalls[tid] += 1;
+    @bbytes[tid] += @len[tid];
+    @bbusy[tid] += nsecs - $start;
+    // and in its second
+    @rn += 1;
+    @rbytes += @len[tid];
+    @rsum += $us;
+    if ($us > @rmax) { @rmax = $us; }
+    delete(@at, tid);
+    delete(@kind, tid);
+    delete(@len, tid);
+}
+
+// a TLB shootdown a counted cpu took from another cpu (TLB_REMOTE_SHOOTDOWN), or sent (TLB_REMOTE_SEND_IPI)
+tracepoint:tlb:tlb_flush
+/((1 << cpu) & $2) && (args.reason == 1 || args.reason == 4)/
+{
+    if (args.reason == 1) { @taken += 1; } else { @sent += 1; }
+}
+
+// a page fault of the node's on a counted cpu
+tracepoint:exceptions:page_fault_user
+/pid == $1 && ((1 << cpu) & $2)/
+{
+    @faults += 1;
+}
+
+// a line a second, every figure started again after it
+interval:s:1
+{
+    time("%s");
+    printf(" %llu B %d %d %d %d R %d %llu %d %d O %d %d T %d %d Q %d\n", nsecs / 1000000,
+        @bn, @bover, @bover5, @bmax, @rn, @rbytes, @rsum, @rmax, @on, @omax, @taken, @sent, @faults);
+    @bn = 0; @bover = 0; @bover5 = 0; @bmax = 0;
+    @rn = 0; @rbytes = 0; @rsum = 0; @rmax = 0;
+    @on = 0; @omax = 0;
+    @taken = 0; @sent = 0; @faults = 0;
+    @secs += 1;
+    if (@secs >= $3) { exit(); }
+}
+
+END
+{
+    // nothing printed at exit but the lines above; a burst still open is left uncounted
+    clear(@at); clear(@kind); clear(@len); clear(@oat); clear(@obeh); clear(@olen);
+    clear(@bstart); clear(@bend); clear(@bcpu); clear(@bkind); clear(@bcalls); clear(@bbytes); clear(@bbusy);
+    clear(@bn); clear(@bover); clear(@bover5); clear(@bmax);
+    clear(@rn); clear(@rbytes); clear(@rsum); clear(@rmax);
+    clear(@on); clear(@omax); clear(@taken); clear(@sent); clear(@faults); clear(@secs);
+}
