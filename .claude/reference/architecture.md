@@ -811,6 +811,16 @@ go through `shoal`.**
   past `node_memory` by no more than the evictable rows hold runs as #149's did. A node whose resident set at ready,
   less its rows and with object work and scans carved out, reaches `node_memory` is refused by name
   (`Resources::check_floor`, before the object executors start)
+- Since [O198](docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard) **a
+  client's scan page that finds its shard's scan class full waits in the shard's place queue** (`Walks::place_queue`,
+  four a place), its first draw given back, and a freed place goes to the page `FairShare::next` ranks first: the
+  principal holding the fewest places, then its scan holding the fewest, the one waiting longest. **A place is never
+  held free while a page waits in the queue**: a page takes a place only where one is free and nothing is queued, or
+  as the queue's pick, which holds its place (`placing`, counted in the class) while a task draws its first draw again
+  off the loop and posts it back (`ScanCall::placed`); `place_next` runs after every scan message, after every
+  `handle_scanned` and before the loop waits again, so a place an admin walk frees is placed too. A page finding the
+  queue full is judged at its door (`FairShare::door`), and gone pages are swept at the next ask or freed place.
+  `FairShare::admit`'s give-way and #463's `asked_again` are gone with it.
 - Since [F117](docs/src/features/scan-class.md) a table shard has a third queue, the scan queue (100 shares, 100 us),
   where a scan's walk page reads in 64 KiB steps, and its loop a second inbox (`shard/idle.rs`) whose steps run only
   while no message waits, or one at most every 10 ms and fifty of its holds. **A scan page's copy, boundary and
@@ -1055,7 +1065,7 @@ tracing:
   level: Info                  # Trace/Debug/Info/Warn/Error/Off
 scans:                         # F116: a scan's walk pages, admitted apart from the drivers'
   enabled: true
-  pages_in_flight: 2
+  pages_in_flight: 2           # O198: four a place more wait in the shard's place queue
   ceiling: 100MiB              # F119: a second, every shard's scans of one device together
   trickle: 2MiB                # F119: a second, while a foreground read is in flight on the device
   device_time: 75ms            # F128: a device's busy time a second its scans take, at what their reads show a byte costs

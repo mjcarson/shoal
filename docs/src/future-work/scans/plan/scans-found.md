@@ -1471,12 +1471,66 @@ nodes:
       - performance: { text: "On titan and hyperion beside the cell the shards' bursts of returns past 100 µs and their TLB shootdowns a second are not above side A's: not run", status: unmet }
   - id: "O198"
     title: "O198 A page past a shard's scan places waits on the shard"
+    status: done
     optional: true
     needs: ["I446"]
     docs: ["../../../appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard"]
     description:
       why: "Since item 446's fix a place freed while one principal's scans outnumber a shard's places is held for the scan shed longest ago, idle until that scan asks again, up to a 250 ms shed wait at every handoff."
-      what: "A page that finds its shard's scan class full waits on the shard, its first draw given back, and starts as a place frees, so no place idles between turns; taken only once the idle places are measured costing a scan's rate."
+      what: "A page that finds its shard's scan class full waits in the shard's place queue, four a place, its first draw given back, and takes a freed place in the share's order, so no place idles while a page waits; a full queue's door displaces the page it ranks last. Applied on 2026-12-10, once measured."
+      details: "Planned with the user on 2026-12-10. M27's exit again read 106 covering pages a second at 16 ordered scans in flight on europa's SSD against 642 at one, never attributed. First an in-process measurement (`what_scans_past_a_shards_places_read`, ignored, one shard of two places, 1 to 16 fresh ordered scans of one principal in flight, resident and archived); the queue was built only if, resident, 16 at once read under 0.8 times the pages a second of 2 at once, and it read 0.0006 times. The queue holds 4 pages a place; its door is fair by the share's rule, so a lone principal may fill it and a page finding it full displaces the one ranked last if that ranks behind it. A freed place goes to the queued page whose principal, then scan, holds the fewest places (`FairShare::next`), so `admit`'s give-way and item 463's `asked_again` are gone. Before and after in process on europa only, as the user chose: 16 at once reads 1.34 times two's resident covering pages, but its page p99 is 44 times two's p50, since six are shed past the queue, which O220 files. The record is `shoal-spike-scan/results/o198/README.md`."
+    acceptance:
+      - perf: { text: "In process on europa, on one shard of two places, 16 ordered scans of one principal at once read at least 0.9 times the pages a second of 2 at once, resident, at the medians of four rounds (o198-resident-16-over-2)", metric: o198-resident-16-over-2, at-least: 0.9 }
+      - perf: { text: "The same, archived after a restart with every partition read from the device (o198-archived-16-over-2)", metric: o198-archived-16-over-2, at-least: 0.9 }
+      - perf: { text: "At 16 at once and resident, the page p99 is at most 2 x (16/2) times the page p50 at 2 at once, so no page waits past twice its fair turn (o198-resident-p99-over-turn)", metric: o198-resident-p99-over-turn, at-most: 16 }
+      - unit: { text: "The queue's model: sixteen scans of one principal on a class of two with a queue of eight leave no place free while a page is queued, every scan takes a place within a queue's length of handoffs, and two principals split the places", test: "shoal-core/src/server/scan_shares.rs::one_principals_scans_on_a_class_of_two_take_turns", status: met }
+      - unit: { text: "A page finding the queue full displaces the queued page the share's rule ranks last, if that page ranks behind it, and is shed as today otherwise", test: "shoal-core/src/server/scan_shares.rs::the_door_takes_back_a_principals_share_and_a_scans_turn", status: met }
+      - integration: { text: "A scan page that finds its shard's class full is queued, not shed, gives its first draw back while it waits, and is answered once a place frees", test: "shoal/tests/scans.rs::a_page_past_its_shards_places_waits_and_starts_as_one_frees", status: met }
+      - integration: { text: "A queued page its client cancels, or whose connection ends, holds no queue slot and is never started", test: "shoal/tests/scans.rs::a_queued_page_cancelled_holds_no_slot", status: met }
+      - integration: { text: "Item 446's six ordered scans over one place a shard still all read every row, the time its scans take printed before and after", test: "shoal/tests/ordered_pages.rs::scans_past_a_shards_places_are_served_in_turn", status: met }
+    performance:
+      labels: ["48887fa2", "O198"]
+      note: "In process on europa, `what_scans_past_a_shards_places_read` (ignored, `shoal/tests/ordered_pages.rs`) in each side's release build: one standalone shard at its default two scan places on cpu 8, the client on cpus 12 to 14, 64 sensors of 100 days on the Optane, each unit a fresh ordered scan of one sensor's days, 10 s arms, the governor powersave, the tmdb node running. Sides A B B A, each run a process of two rounds, four rounds a side; each ratio taken within a round, its median and range. Resident and after a restart that evicts every partition; covering pages are the index's entries alone. Whole rows met criteria 1 and 2 too: 1.06 [1.06, 1.08] resident and 0.95 [0.90, 1.01] archived. The p99 over two's p50 was 19.0 for resident whole rows."
+      metrics:
+        - name: Resident covering pages, 16 at once over 2
+          key: o198-resident-16-over-2
+          better: higher
+          before: [0.0007, 0.0006, 0.0007]
+          after: [1.3379, 1.3162, 1.3647]
+        - name: Resident whole rows, 16 at once over 2
+          key: o198-resident-rows-16-over-2
+          better: higher
+          before: [0.0016, 0.0015, 0.0018]
+          after: [1.0647, 1.0639, 1.079]
+        - name: Archived covering pages, 16 at once over 2
+          key: o198-archived-16-over-2
+          better: higher
+          before: [0.0007, 0.0007, 0.0007]
+          after: [1.3167, 1.3007, 1.3491]
+        - name: Archived whole rows, 16 at once over 2
+          key: o198-archived-rows-16-over-2
+          better: higher
+          before: [0.0269, 0.0255, 0.0296]
+          after: [0.9452, 0.9015, 1.0069]
+        - name: Resident covering pages, 16 at once, page p99 over 2's p50
+          key: o198-resident-p99-over-turn
+          better: lower
+          before: [28779.5, 23007.6, 30707.8]
+          after: [44.3, 43.2, 45.3]
+        - name: Resident covering pages a second, 16 at once
+          key: o198-resident-pages-16
+          better: higher
+          before: [18.4, 16.7, 18.7]
+          after: [35345.1, 35163.1, 35482.7]
+  - id: "O220"
+    title: "O220 A page shed past a shard's place queue waits out its client's shed wait"
+    optional: true
+    needs: ["O198"]
+    docs: ["../../../appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait"]
+    description:
+      why: "Since O198 a shard queues four pages a place; sixteen scans on two places leave six shed at the queue's door, each asking again after a 2 to 250 ms client wait: page p99 3.26 ms, 44 times two's p50."
+      what: "A page past the place queue waits no longer than the queue takes to drain, by a longer queue, a client wait kept short after a full queue's shed, or the door saying how long to wait."
+      details: "Found by O198's in-process measurement on europa (2026-12-10), the criterion it missed: one shard of two places, sixteen fresh ordered scans of one principal at once, about 8,900 door sheds a 10 s arm; whole rows' p99 was 19 times, and where a device's share binds 7.8 times."
   - id: "O199"
     title: "O199 A shard's tick builds its whole replication report"
     optional: true

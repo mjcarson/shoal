@@ -464,6 +464,7 @@ nodes:
     description:
       why: "Since Resolved #446 a shed scan keeps its turn for 500 ms after its last shed even if it never asks again, so a principal asking each page under a new scan's identity is shed by its own shed scans for as long as it keeps asking: the #405 fixture row fails 6 of 20 runs alone."
       what: "A scan holds a turn only once it has asked again since it was first shed, so a scan shed once and gone holds none and a principal's new scans are never shed by its own earlier asks; the principal's share is unchanged, as the user chose on 2026-11-26."
+      details: "Since O198 (2026-12-10) a freed place goes only to a page waiting in the shard's queue, so no scan holds a turn it is not there to take: `admit`, `asked_again` and the unit row's test `a_scan_shed_once_and_gone_holds_no_turn` are gone. The two integration rows still pass on the queue."
     acceptance:
       - integration: { text: "`one_principals_waits_never_take_every_waiting_place` passes every run alone and at six threads, its bob asking under one scan's identity as a client does", test: "shoal/tests/cluster_fixture.rs::one_principals_waits_never_take_every_waiting_place", status: met }
       - integration: { text: "A principal's one-page scans, each a new scan, are each answered within their patience beside its other waiting scans", test: "shoal/tests/scans.rs::a_principals_new_scans_are_never_held_by_its_scans_that_never_ask_again", status: met }

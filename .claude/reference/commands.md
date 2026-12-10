@@ -2476,15 +2476,31 @@ cargo test -p shoal --test ordered_pages -- an_ordered_pages_index_reads_are_pac
 cargo test -p shoal --test tablet_walk a_scans_map_reads_are_paced_by_the_device_the_map_lies_on
 # and one principal's scans past a shard's places served in turn (Resolved #446): a scan, known by the identity its pages
 # carry, gives a free place way to another of its principal's waiting with no more places, F148's share a level down, a
-# shed for it counted as `shed_turn`; the share's model, and six ordered scans of whole rows over one place a shard
+# shed for it counted as `shed_turn` (until O198, below); the share's model, and six ordered scans of whole rows over one
+# place a shard, which prints its scans' own time since O198
 cargo test -p shoal-core --lib scan_shares
 cargo test -p shoal --test ordered_pages scans_past_a_shards_places_are_served_in_turn
 # and a scan's turn held only once it asked again since it was first shed (Resolved #463): a scan shed once and gone holds
 # none, so a principal asking each page under a new scan's identity is never shed by its own earlier asks; the share's
 # model, one-page scans each a new scan beside a driven one on one place, and #405's row asking again under one scan
-cargo test -p shoal-core --lib scan_shares::tests::a_scan_shed_once_and_gone_holds_no_turn
 cargo test -p shoal --test scans a_principals_new_scans_are_never_held_by_its_scans_that_never_ask_again
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 one_principals_waits_never_take_every_waiting_place
+# and a page past a shard's scan places waits on the shard for one (O198), which replaced both: four a place in the shard's
+# place queue, its first draw given back, a freed place going to the page whose principal then scan holds the fewest
+# (`FairShare::next`), a full queue's door displacing the page ranked last (`FairShare::door`); `admit`, its give-way and
+# #463's `asked_again` are gone with `a_scan_shed_once_and_gone_holds_no_turn`. The model (sixteen scans on two places,
+# the door, two principals), the queue's rows on one place held, and F148's rows judged by `placed_ahead`
+cargo test -p shoal-core --lib scan_shares
+cargo test -p shoal --test scans -- a_page_past_its_shards_places_waits_and_starts_as_one_frees \
+    a_queued_page_cancelled_holds_no_slot a_page_past_the_queue_is_shed_by_name two_principals_share_a_shards_scan_class \
+    an_aggregate_is_held_to_its_principals_share_beside_a_scan
+# and its measurement, printed rather than judged: one shard of two places, 1 to 16 fresh ordered scans at once, entries and
+# whole rows, resident and after a restart, the shard kept off cores 0-7 and the client on 12-14 (cpu 15 is reef's).
+# inproc.sh runs a side's release test binary a process a run, the sides alternating; report.py reads them side by side
+SHOAL_ORDERED_DIR=/optane/o198 SHOAL_ORDERED_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal \
+    --test ordered_pages -- --ignored --nocapture what_scans_past_a_shards_places_read
+SIDES="before=<binary> after=<binary>" RUNS=2 ROUNDS=2 NAME=ab sh shoal-spike-scan/results/o198/inproc.sh
+python3 -I shoal-spike-scan/results/o198/report.py ../shoal-benchmarks/shoal-spike-scan/results/o198/inproc/ab
 # and what a device's scans teach it (Resolved #449): every scan read charged to its pace and taught by the whole blocks
 # it touches, each the larger of its map's alignment and 4 KiB (`DEVICE_BLOCK`), a wave's second of pace counted in
 # them, and an ordered page's index reads holding places among its device's scan reads (`RangeRead::read_through`).
