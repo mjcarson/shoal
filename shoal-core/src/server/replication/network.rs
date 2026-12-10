@@ -32,12 +32,12 @@ use std::time::{Duration, Instant};
 use futures_channel::oneshot;
 use glommio::io::BufferedFile;
 use openraft::error::{RPCError, ReplicationClosed, StreamingError, Unreachable};
-use openraft::network::RPCOption;
+use openraft::network::{Backoff, RPCOption};
 use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, SnapshotResponse, VoteRequest, VoteResponse,
 };
 use openraft::type_config::alias::{SnapshotOf, VoteOf};
-use openraft::{OptionalSend, RaftNetworkFactory, RaftNetworkV2};
+use openraft::{Config, OptionalSend, RaftNetworkFactory, RaftNetworkV2};
 use tracing::{event, Level};
 use uuid::Uuid;
 
@@ -782,6 +782,16 @@ impl SnapshotHolds {
     pub fn forced_done(&self, group: GroupId) {
         self.forcing.borrow_mut().remove(&group);
         self.forced.borrow_mut().remove(&group);
+    }
+
+    /// Whether the retention sweep's forced snapshot and purge of a group are in flight
+    ///
+    /// # Arguments
+    ///
+    /// * `group` - The group
+    #[must_use]
+    pub fn forcing(&self, group: GroupId) -> bool {
+        self.forcing.borrow().contains(&group)
     }
 
     /// Whether a group's snapshot may be built now, deferring it if a hold says not
@@ -1898,6 +1908,19 @@ impl RaftNetworkFactory<DataConfig> for GroupNetwork {
                 target,
                 network: self.network.clone(),
             },
+            snapshots: false,
+        }
+    }
+
+    /// A client a snapshot is sent to a member through, which keeps openraft's own backoff
+    async fn new_snapshot_client(&mut self, target: ShardAddr, _node: &ShardAddr) -> Self::Network {
+        GroupPeer {
+            group: self.group,
+            peer: ShardPeer {
+                target,
+                network: self.network.clone(),
+            },
+            snapshots: true,
         }
     }
 }
@@ -1947,10 +1970,52 @@ pub struct GroupPeer {
     group: GroupId,
     /// The peer
     peer: ShardPeer,
+    /// Whether snapshots are sent through this peer, whose retries keep openraft's own backoff
+    snapshots: bool,
 }
 
 impl RaftNetworkV2<DataConfig> for GroupPeer {
     type SnapshotData = SnapshotData;
+
+    /// How long replication to a failing member waits before it tries again
+    ///
+    /// The appends wait openraft's own backoff, doubling from 200 ms to a second, except while
+    /// the retention sweep's forced snapshot and purge of this group are in flight. Then they
+    /// wait a heartbeat interval, a tenth of the failover base and never under 10 ms. openraft
+    /// sleeps the backoff after the leader has counted the append's range as in flight, which
+    /// holds back every purge into that range until the append fails. So at openraft's pace a cut
+    /// member held a leader's forced purge, and its sealed WAL past `retained_bytes`, for seconds
+    /// ([item 464](../../../../docs/src/appendix/resolved/cut-member-holds-forced-purge.md)).
+    /// Each retry reads its batch of entries before it sleeps, up to `append_batch_bytes`, so
+    /// the heartbeat's pace is kept to the moments a forced purge waits on it. The member's link
+    /// already redials at its floor for the heartbeats, so those retries add no dial. An answer
+    /// from the member clears the backoff.
+    ///
+    /// A snapshot peer keeps openraft's backoff. Each retry of a failed transfer asks the shard
+    /// loop for a cut and asks the receiver to begin, and a busy receiver is asked again only
+    /// once the backoff has passed (item 257).
+    fn backoff(&self) -> Option<Backoff> {
+        // a snapshot's retries are openraft's
+        if self.snapshots {
+            return None;
+        }
+        // a tenth of the failover base, as the groups' heartbeats are, never under 10 ms
+        let heartbeat = (self.peer.network.append_floor() / 10).max(Duration::from_millis(10));
+        // openraft's own pace, the groups' configuration's, which a forced purge interrupts
+        // without moving it on
+        let mut usual = Config::default().build_backoff();
+        let holds = self.peer.network.snapshot_holds();
+        let group = self.group;
+        Some(Backoff::new(std::iter::from_fn(move || {
+            // each retry's wait judged as it is taken: a force that began during a wait
+            // shortens the next
+            if holds.forcing(group) {
+                Some(heartbeat)
+            } else {
+                usual.next()
+            }
+        })))
+    }
 
     /// Append entries: serialize, send, deserialize the response
     async fn append_entries(
@@ -2214,6 +2279,7 @@ impl GroupPeer {
         GroupPeer {
             group,
             peer: ShardPeer::new(target, network),
+            snapshots: true,
         }
     }
 
@@ -2968,5 +3034,79 @@ mod tests {
         }
         // nothing left is nothing handed on, not an underflow
         assert_eq!(hop_budget(Duration::ZERO), Duration::ZERO);
+    }
+
+    /// A failing member's appends are tried again every heartbeat interval while a forced purge
+    /// of their group is in flight, and at openraft's own pace otherwise, as its snapshots are
+    ///
+    /// openraft's own backoff doubles from 200 ms to a second, and is slept after the leader
+    /// counted the append's range as in flight, which holds back every purge into it: a cut
+    /// member held a leader's forced purge, and its sealed WAL, for seconds
+    /// ([item 464](../../../../docs/src/appendix/resolved/cut-member-holds-forced-purge.md)).
+    #[test]
+    fn a_failing_members_appends_are_tried_every_heartbeat_while_forced() {
+        use crate::shared::identity::{ClusterId, GroupId, NodeId, ShardAddr};
+        use openraft::{AsyncRuntime as _, RaftNetworkFactory as _, RaftNetworkV2 as _};
+        let cluster = ClusterId::mint();
+        let me = NodeId::mint();
+        let peer = NodeId::mint();
+        let mut runtime = crate::server::control::runtime::GlommioRuntime::new(1);
+        runtime.block_on(async move {
+            // the peer at an address nothing answers on
+            let map = crate::server::map::MapCell::new(std::sync::Arc::new(one_peer(
+                cluster, peer, 9, 1,
+            )));
+            let network = a_network(map, me, cluster);
+            let holds = network.snapshot_holds();
+            let member = ShardAddr::new(peer, 0);
+            let group = GroupId(1);
+            // openraft's own pace, which the groups are configured with
+            let usual: Vec<Duration> = openraft::Config::default()
+                .build_backoff()
+                .take(6)
+                .collect();
+            // a tenth of the failover base, as the heartbeats are, at the default base, a longer
+            // one and one under the floor
+            for (base, interval) in [(1_000u64, 100u64), (5_000, 500), (50, 10)] {
+                network.set_failover_base(base);
+                let mut factory = super::GroupNetwork {
+                    group,
+                    network: network.clone(),
+                };
+                // the client openraft appends through, at openraft's pace while nothing is forced
+                let appends = factory.new_client(member, &member).await;
+                let mut backoff = appends
+                    .backoff()
+                    .expect("the replication network's own backoff, not openraft's");
+                let first: Vec<Duration> = backoff.by_ref().take(3).collect();
+                assert_eq!(
+                    first,
+                    usual[..3],
+                    "unforced at a failover base of {base} ms"
+                );
+                // a heartbeat interval every retry while the group's forced purge is in flight
+                assert!(holds.force(group), "no force of the group was in flight");
+                let forced: Vec<Duration> = backoff.by_ref().take(16).collect();
+                assert_eq!(
+                    forced,
+                    vec![Duration::from_millis(interval); 16],
+                    "forced at a failover base of {base} ms"
+                );
+                // and openraft's pace again once it ends, from where it was
+                holds.forced_done(group);
+                let after: Vec<Duration> = backoff.take(3).collect();
+                assert_eq!(
+                    after,
+                    usual[3..6],
+                    "after the force at a failover base of {base} ms"
+                );
+                // the client openraft sends snapshots through keeps openraft's backoff
+                let snapshots = factory.new_snapshot_client(member, &member).await;
+                assert!(
+                    snapshots.backoff().is_none(),
+                    "a snapshot's retries are paced as an append's at a failover base of {base} ms"
+                );
+            }
+        });
     }
 }

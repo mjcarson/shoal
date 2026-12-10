@@ -1531,6 +1531,14 @@ nodes:
       why: "Since O198 a shard queues four pages a place; sixteen scans on two places leave six shed at the queue's door, each asking again after a 2 to 250 ms client wait: page p99 3.26 ms, 44 times two's p50."
       what: "A page past the place queue waits no longer than the queue takes to drain, by a longer queue, a client wait kept short after a full queue's shed, or the door saying how long to wait."
       details: "Found by O198's in-process measurement on europa (2026-12-10), the criterion it missed: one shard of two places, sixteen fresh ordered scans of one principal at once, about 8,900 door sheds a 10 s arm; whole rows' p99 was 19 times, and where a device's share binds 7.8 times."
+  - id: "O221"
+    title: "O221 A failing member's append reads its batch of entries at every retry"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o221-a-failing-members-append-reads-its-batch-of-entries-at-every-retry"]
+    description:
+      why: "openraft reads an append's batch of entries, up to 8 MiB, before it sleeps its backoff, so a cut member still fed from the log is read a batch for at every retry: once a second a group, ten while a forced purge waits."
+      what: "A retry to a member that does not answer reads no batch of entries until it is about to send to a member that answers."
+      details: "Found by item 464's fix (2026-12-10), which keeps a heartbeat's pace of retries to the moments a forced purge waits on them because of this cost. Argued, not measured."
   - id: "O199"
     title: "O199 A shard's tick builds its whole replication report"
     optional: true
@@ -1607,12 +1615,14 @@ nodes:
       - unit: { text: "The test passes with `CARGO_TARGET_DIR` a relative directory and a directory that does not exist, and fails when `locate` names any other directory than the one cargo was given", test: "shoaladm/src/project.rs::project::tests::cargo_metadata_is_read", status: met }
   - id: "I464"
     title: "Item 464: a cut follower's leader holds almost every sealed WAL segment past its budget on the Optane"
-    docs: ["../../../appendix/known-issues.md#464-a-cut-followers-leader-holds-almost-every-sealed-wal-segment-past-its-budget-with-the-fixture-on-the-optane"]
+    status: done
+    docs: ["../../../appendix/resolved/cut-member-holds-forced-purge.md"]
     description:
       why: "`retention_and_recovery_memory_are_bounded` cuts a follower and writes 16 MB through its leader under a 4 MiB `retained_bytes`; with the fixture on the Optane's XFS the sealed WAL reached 15 to 16 MB though 18 purges were forced, failing alone 2 of 3 runs and 2 of 4 at the commit before, passing on btrfs."
       what: "Why a forced purge leaves the oldest segments held on the faster device is known from a failing run's child logs, and the bound F43 promises holds there, or the row judges what it is meant to."
+      details: "Cause, read from a failing run's child logs (2026-12-10): openraft holds a leader's purge back while a member's log range is in flight, and a cut member's range stayed in flight through openraft's retry backoff (200 ms doubling to 1 s, slept after the range is marked) and through commit syncs, taken at random, whose failures it never reports, so a leader group's first forced purge after the cut waited up to 3.3 s, about 10 MB at the Optane's 3 MB a second. Fixed in two places, as decided with the user: in the openraft fork a replication task takes a pending command before a commit sync, and `GroupPeer::backoff` retries a failing member's appends every heartbeat interval while a forced purge of their group is in flight, keeping openraft's pace otherwise since a retry reads its batch of entries first (O221). Eight runs of eight passed alone on the Optane, peaking at 6.31 to 7.36 MB against the bound of 12.58."
     acceptance:
-      - integration: "`retention_and_recovery_memory_are_bounded` passes alone on the Optane's XFS as on btrfs, its leader's sealed WAL under three times its budget"
+      - integration: { text: "`retention_and_recovery_memory_are_bounded` passes alone on the Optane's XFS as on btrfs, its leader's sealed WAL under three times its budget", test: "shoal/tests/cluster_fixture.rs::retention_and_recovery_memory_are_bounded", status: met }
   - id: "I465"
     title: "Item 465: a polled read through device-mapper oopsed Ubuntu's 7.0.0-34 kernel"
     docs: ["../../../appendix/known-issues.md#465-a-polled-read-through-device-mapper-oopsed-ubuntus-700-34-kernel"]

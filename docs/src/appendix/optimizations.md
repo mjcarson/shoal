@@ -7185,3 +7185,15 @@ free place even while pages wait, as an operator's walk.
 | **Blocks** | Nothing |
 | **Tradeoff** | A longer queue holds more pages a shard, each with no draw but its connection's place, and lengthens the wait of the page queued last; a shorter client wait asks more often while the queue is full |
 | **Benchmark** | `what_scans_past_a_shards_places_read` (`shoal/tests/ordered_pages.rs`, ignored) at 16 and past, by `shoal-spike-scan/results/o198/inproc.sh`: the page p99 against two at once's p50, and the door's sheds |
+
+### O221. A failing member's append reads its batch of entries at every retry
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, not scheduled. Found by [Resolved #464](resolved/cut-member-holds-forced-purge.md) (2026-12-10), which kept a heartbeat's pace of retries to the moments a forced purge waits on them because of it |
+| **Impact** | **Argued, not measured.** openraft's replication task builds each append before it sleeps its backoff: it reads the batch of entries after the member's matching point, up to `append_batch_bytes` (8 MiB) or 300 entries, from the log cache or the segment, then sleeps, then sends, and the send to a cut member fails (`StreamState::next_request`, `../openraft/src/replication/stream_state.rs`). So a member that is down is read a batch for at every retry: about once a second a group at openraft's pace, and ten times a second while a forced purge of its group is in flight. It lasts until the leader purges past the member and feeds it a snapshot instead, which past a forced purge is at once and otherwise takes `retained_entries` (100,000) more of the group's writes. A batch of entries written before the member went down is likely out of the 16 MiB log cache and read from the segment |
+| **Difficulty** | M, in the openraft fork: sleep the backoff before reading the batch, so a retry reads only when it is about to send; or send a request that carries no entries first after a failure, and read the batch only once the member answers |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | Sleeping before the read lengthens nothing a reachable member waits for, since a member that answers clears the backoff; a probe first adds a round trip to every retry that reaches the member |
+| **Benchmark** | The WAL reads of a node with one member's lanes cut under writes, counted over a minute, before and after |

@@ -187,7 +187,14 @@ fits and, for each group with frames in them that is compacted past the segment 
 purged past it, asks openraft to snapshot at its checkpoint and purge through it
 (`enforce_retention`, `SnapshotStats::forced`, a `WARN` with the lag each time). The entries
 budget is a preference and the bytes budget is a bound. A member behind the forced purge point
-falls to the snapshot path; nothing pins the leader's log for a follower. ~~A group a member is
+falls to the snapshot path. ~~Nothing pins the leader's log for a follower.~~ A leader's purge waits
+while a member's log range is in flight, which for a cut member lasted through openraft's retry
+backoff, a second a round, and through commit syncs whose failures it never reports: a leader
+group's first forced purge after a cut waited seconds. Since
+[#464](../appendix/resolved/cut-member-holds-forced-purge.md) a replication task takes a pending
+command before a commit sync (the openraft fork), and a failing member's appends retry every
+heartbeat interval while a forced purge of their group is in flight, so that purge waits at most the
+backoff the member's task had begun, a second, and one heartbeat. ~~A group a member is
 taking a snapshot of is forced like any other~~ Since [#188](../appendix/resolved/forced-purge-outruns-snapshot.md)
 a group a member is taking a snapshot of is passed over while the sealed bytes are within
 `hold_bytes` past the budget, and a forced purge stops at the dropped segment's last frame for the

@@ -10778,11 +10778,13 @@ async fn snapshot_duplicates_and_resume_are_safe() -> Result<(), FixtureError> {
 ///
 /// Node two's lanes are cut both ways and the leader takes wide writes well past
 /// `retained_bytes`, at a segment size that makes the budget four segments. The sealed WAL
-/// on the leader stays under twice the budget, since every sweep past it forces the groups
-/// pinning the oldest segments to snapshot and purge; the leader's memory grows by less than
-/// a bound; writes keep committing on the majority throughout. Healed, node two is behind
-/// the forced purge point, installs snapshots, and converges
-/// ([F43](../../docs/src/features/node-recovery.md)).
+/// on the leader stays under three times the budget, since every sweep past it forces the
+/// groups pinning the oldest segments to snapshot and purge, and the cut member holds none of
+/// those purges through openraft's backoff
+/// ([item 464](../../docs/src/appendix/resolved/cut-member-holds-forced-purge.md)); the
+/// leader's memory grows by less than a bound; writes keep committing on the majority
+/// throughout. Healed, node two is behind the forced purge point, installs snapshots, and
+/// converges ([F43](../../docs/src/features/node-recovery.md)).
 #[tokio::test(flavor = "multi_thread")]
 async fn retention_and_recovery_memory_are_bounded() -> Result<(), FixtureError> {
     let mut cluster = Cluster::builder()
@@ -10817,17 +10819,22 @@ async fn retention_and_recovery_memory_are_bounded() -> Result<(), FixtureError>
     }
     let rss_before = cluster.node(0).rss_kib();
     let wal_dir = cluster.dir(0).join("wal").join("Shard-0");
-    let sealed_bytes = |dir: &std::path::Path| -> u64 {
-        std::fs::read_dir(dir)
+    // the WAL's bytes and its number of segments, the active one among them
+    let wal_held = |dir: &std::path::Path| -> (u64, usize) {
+        let sizes: Vec<u64> = std::fs::read_dir(dir)
             .into_iter()
             .flatten()
             .flatten()
             .filter(|entry| entry.file_name().to_string_lossy().ends_with(".wal"))
             .filter_map(|entry| entry.metadata().ok().map(|meta| meta.len()))
-            .sum()
+            .collect();
+        (sizes.iter().sum(), sizes.len())
     };
     let wide = "r".repeat(20_000);
     let mut most_held = 0u64;
+    // what the WAL held after each sweep, so a failure says how it got there (item 464)
+    let started = std::time::Instant::now();
+    let mut trajectory: Vec<String> = Vec::new();
     for key in 24_100..24_900u64 {
         write_note_eventually(
             &addr0,
@@ -10839,20 +10846,39 @@ async fn retention_and_recovery_memory_are_bounded() -> Result<(), FixtureError>
         if key % 25 == 0 {
             // a sweep every so often, and the budget judged after it
             let _ = cluster.node_mut(0).command("COMPACT")?;
-            most_held = most_held.max(sealed_bytes(&wal_dir));
+            let (held, segments) = wal_held(&wal_dir);
+            most_held = most_held.max(held);
+            trajectory.push(format!(
+                "{:.1}s key {key}: {held} bytes in {segments}",
+                started.elapsed().as_secs_f64()
+            ));
         }
     }
     let _ = cluster.node_mut(0).command("COMPACT")?;
     std::thread::sleep(Duration::from_secs(2));
     let _ = cluster.node_mut(0).command("COMPACT")?;
-    most_held = most_held.max(sealed_bytes(&wal_dir));
+    let (held, segments) = wal_held(&wal_dir);
+    most_held = most_held.max(held);
+    trajectory.push(format!(
+        "{:.1}s after: {held} bytes in {segments}",
+        started.elapsed().as_secs_f64()
+    ));
     let stats = snapshots_of(&mut cluster, 0)?;
+    // the peak said whether the row passes, so a run's margin can be read
+    eprintln!(
+        "retention: peak {most_held} bytes against a {} byte budget in {:.1}s, {} purges forced",
+        4 * 1024 * 1024,
+        started.elapsed().as_secs_f64(),
+        stats["forced"]
+    );
     // sixteen megabytes of rows went through a four megabyte budget of one megabyte segments:
-    // the WAL never held more than twice the budget and the active segment, and purges were forced
+    // the WAL never held more than three times the budget, which leaves it what is written while
+    // a force is in flight, and purges were forced
     assert!(
         most_held <= 3 * 4 * 1024 * 1024,
-        "the sealed WAL on the leader reached {most_held} bytes against a {} byte budget: {stats}",
-        4 * 1024 * 1024
+        "the sealed WAL on the leader reached {most_held} bytes against a {} byte budget: {stats}\n{}",
+        4 * 1024 * 1024,
+        trajectory.join("\n")
     );
     assert!(
         stats["forced"].as_u64().unwrap_or(0) >= 1,
