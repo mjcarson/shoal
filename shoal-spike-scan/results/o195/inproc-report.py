@@ -15,6 +15,8 @@ back, which is what holds a poll. For each side, the median and range over its r
 - every other madvise past 50 µs (an arena's MADV_HUGEPAGE as it is reserved) and the longest;
 - the node's faults a second on those cpus and the process's minor faults;
 - the TLB shootdowns those cpus took and sent a second, of any process;
+- the partitions the node evicted for its memory, its eviction passes and its checks past its floor (since O195's
+  lever was chosen; none for older runs);
 - the process's resident set at the window's end and its peak;
 - the inserts a second, their p99 and p99.9, the merge polls past 100 µs and the longest by its own cpu;
 - the process's cpu an insert;
@@ -128,6 +130,11 @@ def one_run(path):
         "process's minor faults a second": run["minor_faults_per_sec"],
         "TLB shootdowns taken a second": total("T", 0) / secs,
         "TLB shootdowns sent a second": total("T", 1) / secs,
+        "partitions evicted for memory a run": sum(run.get("evictions", {}).get(name, 0)
+                                                   for name in ("budget_partitions", "resident_partitions", "floor_partitions")),
+        "eviction passes a run": sum(run.get("evictions", {}).get(name, 0)
+                                     for name in ("budget_passes", "resident_passes", "floor_passes")),
+        "checks past the floor a run": run.get("evictions", {}).get("floor_checks", 0),
         "resident at the window's end, MiB": run["resident_mib_end"],
         "resident at its peak, MiB": run["resident_mib_peak"],
         "inserts a second": run["insert_per_sec"],

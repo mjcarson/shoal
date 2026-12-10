@@ -24,8 +24,10 @@
 //! Since [O195](../../docs/src/appendix/optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds)
 //! a run's line also carries its window on the monotonic clock (`window_mono_ns`), which a trace of the process's
 //! `madvise` is cut to, the process's resident set at the window's start, end and peak (read each second), and its
-//! minor faults a second and cpu an insert across the window; the run's line names every `MIMALLOC_*` setting it
-//! was started with. O195 runs it one run a process, each with the allocator's settings of a side.
+//! minor faults a second and cpu an insert across the window, and what the node evicted across it; the run's line
+//! names every `MIMALLOC_*` setting it was started with. `MERGE_HOLD_NODE_MEMORY` (unset, none) is a node memory
+//! its resident set is judged against (`faults::override_node_memory`), which a cluster of one in a test has none of.
+//! O195 runs it one run a process, each with the allocator's settings of a side.
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
@@ -470,6 +472,53 @@ fn resident_bytes() -> Option<u64> {
     Some(pages * u64::try_from(page).ok()?)
 }
 
+/// The eviction figures every shard of a node reports, summed over its shards, by name (O195)
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn eviction_figures(pool: &ShoalPool<MergeDb>) -> serde_json::Map<String, Value> {
+    use shoal::server::replication::ReadVerb;
+    // the figures a node's memory begins and holds back
+    let names = [
+        "budget_passes",
+        "budget_partitions",
+        "resident_passes",
+        "resident_partitions",
+        "cache_yields",
+        "floor_checks",
+        "floor_passes",
+        "floor_partitions",
+    ];
+    // each shard's answer, summed by name; a shard that does not answer counts nothing
+    let answers = pool.read_verb(None, ReadVerb::Evictions).unwrap_or_default();
+    names
+        .iter()
+        .map(|name| {
+            let sum: u64 = answers.iter().filter_map(|answer| answer.as_ref().ok()).map(|answer| answer[*name].as_u64().unwrap_or(0)).sum();
+            ((*name).to_owned(), json!(sum))
+        })
+        .collect()
+}
+
+/// What a node's eviction figures moved by across a window, by name (O195)
+///
+/// # Arguments
+///
+/// * `before` - The figures as the window began
+/// * `after` - The figures as it ended
+fn evictions_across(before: &serde_json::Map<String, Value>, after: &serde_json::Map<String, Value>) -> Value {
+    // each figure's change, never below none
+    let moved: serde_json::Map<String, Value> = after
+        .iter()
+        .map(|(name, value)| {
+            let was = before.get(name).and_then(Value::as_u64).unwrap_or(0);
+            (name.clone(), json!(value.as_u64().unwrap_or(0).saturating_sub(was)))
+        })
+        .collect();
+    Value::Object(moved)
+}
+
 /// Bytes as mebibytes
 ///
 /// # Arguments
@@ -560,6 +609,8 @@ async fn one_run(run: &Run, side: Side, depth: usize, round: u64, label: &str) -
     let (cpu_start, faults_start) = process_usage();
     let resident_start = resident_bytes().unwrap_or(0);
     let mut resident_peak = resident_start;
+    // the node's eviction figures as the window begins
+    let evictions_start = eviction_figures(&pool);
     // the window a second at a time, the resident set read after each
     for _ in 0..run.secs {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -571,6 +622,7 @@ async fn one_run(run: &Run, side: Side, depth: usize, round: u64, label: &str) -
     let window_end = mono_ns();
     let (cpu_end, faults_end) = process_usage();
     let resident_end = resident_bytes().unwrap_or(0);
+    let evictions_end = eviction_figures(&pool);
     let polls = faults::merge_polls();
     stop_inserts.store(true, Ordering::Relaxed);
     let mut took = Vec::new();
@@ -611,6 +663,8 @@ async fn one_run(run: &Run, side: Side, depth: usize, round: u64, label: &str) -
     #[allow(clippy::cast_precision_loss)]
     let cpu_per_insert = cpu_end.saturating_sub(cpu_start) as f64 / (took.len().max(1) as f64);
     line.insert("cpu_us_per_insert".into(), json!(cpu_per_insert));
+    // what the node evicted across the window, by what began it
+    line.insert("evictions".into(), evictions_across(&evictions_start, &evictions_end));
     poll_fields(&polls, &mut line);
     println!("MERGE_HOLD {}", Value::Object(line));
     stop(client, pool).await?;
@@ -636,6 +690,12 @@ fn what_a_merge_holds() -> Result<(), TestError> {
         warmup: number("MERGE_HOLD_WARMUP", 10),
         secs: number("MERGE_HOLD_SECS", 30),
     };
+    // the node's memory its resident set is judged against, where one is named, for every run of the process: a
+    // cluster of one in a test checks none of its own (O195)
+    let node_memory = std::env::var("MERGE_HOLD_NODE_MEMORY").ok().map(|named| {
+        shoal::server::conf::Resources::default().memory(named.as_str()).expect("a node memory").memory
+    });
+    faults::override_node_memory(node_memory);
     let depths: Vec<usize> = list("MERGE_HOLD_DEPTHS", "32,256");
     let rounds = number("MERGE_HOLD_ROUNDS", 8);
     let sides: Vec<Side> = std::env::var("MERGE_HOLD_SIDES")
@@ -664,6 +724,7 @@ fn what_a_merge_holds() -> Result<(), TestError> {
             "allocator": if choice() == MIMALLOC { "mimalloc" } else { "system" },
             "purge_delay": std::env::var("MIMALLOC_PURGE_DELAY").ok(),
             "allocator_settings": settings,
+            "node_memory": node_memory,
             "governor": governor.trim(),
             "client_cpus": client_cpus,
             "shards": run.shards,

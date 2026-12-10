@@ -358,6 +358,14 @@ CELL_REST=${CELL_REST:-60}
 # groups still starting read as none (Resolved #137). A clean stop seals and merges nothing, so the node
 # replays what a killed one would
 CELL_RESTART=${CELL_RESTART:-}
+# O195 (2026-12-10): ALLOCTRACE set, a cell side-round traces every host's node through its cell capture with
+# o195-bursts.bt, pinned to SAMPLER_CPU, into the round's mem directory (bursts-<host>.trace): each burst of the node's
+# returns to the kernel (MADV_DONTNEED, MADV_FREE and munmap back to back, each begun within 20 us of the last one's
+# end) past 50 us, and a line a second of its bursts, returns, TLB shootdowns and faults. o195/lab-alloc-report.py
+# reads them by host and side
+ALLOCTRACE=${ALLOCTRACE:-}
+ALLOCTRACE_BT=$(dirname "$0")/o195-bursts.bt
+ALLOCTRACERS=""
 RESTART_SECS=${RESTART_SECS:-240}
 RESTART_AT=${RESTART_AT:-40}
 # the cell's first rows alone, and a few seconds of reads once they are in
@@ -945,6 +953,8 @@ cell_round() {
         samplers_start "$ce_dir" $(($(date +%s) + 1800)) "$SAMPLER_CPU"
     fi
     dev_snap "$ce_dir/devices.txt" capture
+    # O195's trace of every node's returns to the kernel through the cell's arms
+    [ -n "$ALLOCTRACE" ] && alloctrace_start "$ce_dir"
     capture "$ce_prefix-cell" "--preloaded --yes-events --workloads $CELL_ARMS --bundles 1 --tables Cell:1 --on-exhaust wrap --duration $ce_secs --warmup $ce_warm --runs 1 $(rates_for "$CELL_ARMS")" "$CELL_PRELOAD"
     # and hyperion restarted under the cell, timed to caught up (O149)
     if [ -n "$CELL_RESTART" ]; then
@@ -958,6 +968,7 @@ cell_round() {
         grep -q '^exit 0$' "$ce_dir/restart.txt" || die "hyperion's restart under the cell did not catch up: $ce_dir/restart.txt"
     fi
     kill_tree "$ce_stats"
+    alloctrace_stop
     dev_snap "$ce_dir/devices.txt" end
     kernel_clean "$ce_prefix"
     if [ -n "$AB_A_WAL$AB_B_WAL" ] || hosts_moved; then
@@ -1048,6 +1059,41 @@ samplers_stop() {
     for sp_pid in $SAMPLERS; do kill_tree "$sp_pid"; done
     for sp_pid in $SAMPLERS; do wait "$sp_pid" 2>/dev/null; done
     SAMPLERS=""
+}
+
+# O195's tracer started on every host's node, pinned to SAMPLER_CPU, into a directory: every thread of the node
+# counted, on any cpu, its output each host's bursts-<host>.trace; ALLOCTRACERS keeps the local processes that carry
+# them, which alloctrace_stop ends
+alloctrace_start() {
+    at_dir=$1
+    mkdir -p "$at_dir"
+    ALLOCTRACERS=""
+    for at_host in $HOSTS; do
+        # the node by its program serving, never a shell or a bench whose command line names it
+        at_pid=$(on "$at_host" 'pgrep -f "[x]16-node serve" | head -1')
+        [ -n "$at_pid" ] || die "no node on $at_host for the allocator's trace"
+        if [ "$at_host" = europa ]; then
+            sudo -n taskset -c "$SAMPLER_CPU" bpftrace -q --no-warnings "$ALLOCTRACE_BT" "$at_pid" 4294967295 3600 20 \
+                > "$at_dir/bursts-$at_host.trace" 2>&1 &
+        else
+            scp -q "$ALLOCTRACE_BT" "$at_host:/tmp/o195-bursts.bt" || die "the allocator's trace did not copy to $at_host"
+            ssh -o BatchMode=yes "$at_host" "sudo -n taskset -c $SAMPLER_CPU bpftrace -q --no-warnings /tmp/o195-bursts.bt \
+                $at_pid 4294967295 3600 20" > "$at_dir/bursts-$at_host.trace" 2>&1 &
+        fi
+        ALLOCTRACERS="$ALLOCTRACERS $!"
+    done
+    # every tracer's probes attached before the capture starts
+    sleep 10
+}
+
+# every host's tracer of O195 ended, its script removed from the host; loudly and never fatal, since a trap runs it
+alloctrace_stop() {
+    [ -n "$ALLOCTRACE" ] || return 0
+    for as_host in $HOSTS; do
+        on "$as_host" 'sudo -n pkill -INT -x bpftrace; rm -f /tmp/o195-bursts.bt' || echo "the allocator's trace on $as_host did not stop" >&2
+    done
+    for as_pid in $ALLOCTRACERS; do wait "$as_pid" 2>/dev/null; done
+    ALLOCTRACERS=""
 }
 
 # item 353's sampler started on every host, pinned to SAMPLER_CPU, into a directory, each ending at
@@ -2020,7 +2066,7 @@ cmd_run() {
     CURRENT=
     FALL_MADE=""
     SAMPLERS=""
-    trap 'samplers_stop; fall_clean; teardown; waldev_clean; mixed_clean; node_env_gone; nic_restore; poll_restore; restore' EXIT
+    trap 'samplers_stop; alloctrace_stop; fall_clean; teardown; waldev_clean; mixed_clean; node_env_gone; nic_restore; poll_restore; restore' EXIT
     trap 'exit 143' INT TERM
     # every drive a run moves put in the run's own state first (X44), the hosts held again as each boots
     poll_begin
@@ -2168,6 +2214,10 @@ cmd_start() {
     cp "$SAMPLER" "$LAB/run/m23-fall-sample.sh"
     cp "$CPU_SAMPLER" "$LAB/run/m23-cpu-sample.sh"
     cp "$DEV_SNAP" "$LAB/run/m23-dev-snap.sh"
+    if [ -n "$ALLOCTRACE" ]; then
+        [ -s "$ALLOCTRACE_BT" ] || die "no allocator's trace at $ALLOCTRACE_BT"
+        cp "$ALLOCTRACE_BT" "$LAB/run/o195-bursts.bt"
+    fi
     # refusing a manual stop or restart, as the stores legs' units do (Resolved #306), with a user
     # unit's open files raised past its soft 1024
     sudo systemd-run --unit=m23-lab --collect -p User="$(id -un)" -p Group="$(id -gn)" \
@@ -2187,6 +2237,7 @@ cmd_start() {
         --setenv=AB_A_SEGMENT="$AB_A_SEGMENT" --setenv=AB_B_SEGMENT="$AB_B_SEGMENT" --setenv=SEGMENT="$SEGMENT" \
         --setenv=CELL_RESTART="$CELL_RESTART" --setenv=RESTART_SECS="$RESTART_SECS" --setenv=RESTART_AT="$RESTART_AT" \
         --setenv=CELL_ARMS="$CELL_ARMS" --setenv=CELL_SECS="$CELL_SECS" --setenv=CELL_REST="$CELL_REST" \
+        --setenv=ALLOCTRACE="$ALLOCTRACE" \
         --setenv=LOAD_ONLY="${LOAD_ONLY:-}" --setenv=LOAD_ROUNDS="$LOAD_ROUNDS" \
         --setenv=KEYWORD_ONLY="${KEYWORD_ONLY:-}" --setenv=KEYWORD_ROUNDS="$KEYWORD_ROUNDS" \
         --setenv=BIG_ONLY="${BIG_ONLY:-}" --setenv=BIG_ROUNDS="$BIG_ROUNDS" \

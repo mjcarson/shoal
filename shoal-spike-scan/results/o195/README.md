@@ -193,6 +193,42 @@ No few structures dropped whole make the bursts: the largest family, the merges,
 Keeping memory in use, as F136 did for a capture's collections, would take a change in each of half a dozen places
 and still leave the rest. What returns it in bursts is the allocator's purge of whatever a segment emptied.
 
+## The purge off at a node's memory (2026-12-10, after the user chose it for the lab)
+
+Asked again, the user chose to take the purge off onto the lab's cell. Before that, the harness was given what a
+cluster of one in a test lacks:
+
+- **A node memory** for its resident set to be judged against: `MERGE_HOLD_NODE_MEMORY`, through
+  `faults::override_node_memory`.
+- **The node's eviction figures** across the window, from each shard's `Evictions` read verb.
+
+The sweep's node had no node memory, so it evicted nothing on any side. The two runs a side with the figures alone
+(`evictions/`) confirmed it: no eviction pass on either side, at 6.3 to 6.5 GiB.
+
+At a node memory of 4 GiB, under the 6.3 to 6.5 GiB a run reaches, two runs a side (`pressed/`):
+
+| Figure | `d100` | `off` |
+| --- | ---: | ---: |
+| eviction passes a run | 11.5 [9, 14] | 171.5 [171, 172] |
+| partitions evicted for memory a run | 2,912,907 [2,294,594, 3,531,220] | 4,956,671 [4,923,081, 4,990,261] |
+| checks past the node's floor a run | 0 | 151.5 [151, 152] |
+| resident at the window's end, MiB | 4,041 [3,942, 4,140] | 4,166 [4,164, 4,168] |
+| bursts past 100 µs a run | 326 [312, 340] | 0 |
+| minor faults a second | 16,157 | 30 |
+| inserts a second | 120,098 | 122,764 |
+| insert p99.9, ms | 11.29 | 14.58 |
+| longest merge poll by its cpu, µs | 2,773 [2,120, 3,426] | 1,212 [1,141, 1,283] |
+
+**With the purge off, a node past its memory evicts at every check and sits past its floor.** What an eviction frees
+is never returned, so the resident set never falls. Each shard evicts at every check, 250 ms apart: 171.5 passes a
+run against 11.5, and 1.70 times the partitions. Within a few seconds every check finds the node past its floor,
+holding its evictable rows to their reserve. The inserts do not show it, since nothing here reads: a node that keeps
+nothing cached would serve its reads from its disks. O195's sixth criterion allows 5% more evictions under pressure.
+So the purge off fails it in process by 70%, and the lab's 1350 MiB leg was not run.
+
+**O218's long merge polls were absent at 4 GiB on both sides**, `d100` included (2.1 to 3.4 ms). The heap is capped
+there and fresh memory is no longer faulted in as it grows, which fits O218's suspicion of faults on huge pages.
+
 ## The predictions
 
 [Written before any run](predictions.md), with an addendum before the sweep for the change of measure.
@@ -243,5 +279,6 @@ The options:
   callers of a long burst's first return finds them. That needs a build with frame pointers
   (`profile-shards-with-frame-pointers`).~~ Traced, at the user's choice: what empties is the shard's whole churn, the
   merges under a third of it, so no few structures can be kept in use instead.
-- **`off` beside the cell.** In process it held no more memory at the budget. Whether a deployed node may run it is
-  the cell's question at 6 GiB and under pressure, and a node's after a peak.
+- ~~**`off` beside the cell.** In process it held no more memory at the budget. Whether a deployed node may run it is
+  the cell's question at 6 GiB and under pressure, and a node's after a peak.~~ Chosen, then measured in process at
+  a node memory first: past its memory it evicts at every check and sits past its floor, 1.70 times the partitions.
