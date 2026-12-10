@@ -1144,6 +1144,8 @@ async fn scans_past_a_shards_places_are_served_in_turn() -> Result<(), TestError
     }
     let client = std::sync::Arc::new(client);
     let mut tasks = Vec::new();
+    // the scans' own time, apart from writing the rows and waiting for them to leave memory (O198)
+    let scans_began = Instant::now();
     for sensor in want.keys().copied() {
         let client = client.clone();
         tasks.push(tokio::spawn(async move {
@@ -1161,8 +1163,199 @@ async fn scans_past_a_shards_places_are_served_in_turn() -> Result<(), TestError
         match task.await.expect("a scan's task") {
             Ok((sensor, rows, took)) => {
                 assert_eq!(rows, want[&sensor], "sensor {sensor}'s rows, in {took:?}");
+                eprintln!("sensor {sensor}: its scan in {took:?}");
             }
             Err(error) => panic!("a scan past its shard's places was starved: {error:?}"),
+        }
+    }
+    eprintln!("every scan past its shard's places read in {:?}", scans_began.elapsed());
+    pool.exit()?;
+    Ok(())
+}
+
+/// The value at a share of a sorted list of times, the last for a share of one
+///
+/// # Arguments
+///
+/// * `sorted` - The times in microseconds, ascending
+/// * `share` - The share, from 0 to 1
+fn percentile(sorted: &[u64], share: f64) -> u64 {
+    // nothing timed reads as zero
+    if sorted.is_empty() {
+        return 0;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
+    let at = ((sorted.len() - 1) as f64 * share).round() as usize;
+    sorted[at.min(sorted.len() - 1)]
+}
+
+/// One arm of `what_scans_past_a_shards_places_read`: fresh ordered scans of one sensor each, some at once,
+/// the sensors taken in turn, for some seconds; the pages answered, each page's time in microseconds, and
+/// the pages that failed
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `rows` - Whether a scan reads whole rows rather than its index's entries
+/// * `in_flight` - The scans at once
+/// * `sensors` - The sensors, each a scan's whole range
+/// * `days` - The days each sensor holds, which every scan reads
+/// * `secs` - The arm's seconds
+async fn places_arm(
+    client: &Client,
+    rows: bool,
+    in_flight: usize,
+    sensors: &[u64],
+    days: u32,
+    secs: u64,
+) -> Result<(u64, Vec<u64>, u64, f64), TestError> {
+    use futures::StreamExt;
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(secs);
+    // the sensors in turn, round and round, no new scan asked past the arm's seconds
+    let results = futures::stream::iter(sensors.iter().copied().cycle())
+        .take_while(|_| futures::future::ready(Instant::now() <= deadline))
+        .map(|sensor| async move {
+            let asked = Instant::now();
+            let scan = ReadingScan::under(ReadingPlacement { sensor });
+            // one scan of the sensor's whole range, its entries or its whole rows, every one read
+            let read = async {
+                let mut read = 0u32;
+                if rows {
+                    let mut stream = client.ordered_rows(scan.rows())?.start().await?;
+                    while let Some(row) = stream.next().await {
+                        row?;
+                        read += 1;
+                    }
+                } else {
+                    let mut stream = client.ordered(scan).start().await?;
+                    while let Some(entry) = stream.next().await {
+                        entry?;
+                        read += 1;
+                    }
+                }
+                Ok::<u32, Errors>(read)
+            };
+            let outcome = read.await;
+            (outcome, u64::try_from(asked.elapsed().as_micros()).unwrap_or(u64::MAX))
+        })
+        .buffer_unordered(in_flight)
+        .collect::<Vec<_>>()
+        .await;
+    let elapsed = started.elapsed().as_secs_f64();
+    // every page read whole, a failed one counted and the arm going on
+    let (mut pages, mut times, mut failed) = (0u64, Vec::with_capacity(results.len()), 0u64);
+    for (outcome, took) in results {
+        match outcome {
+            Ok(read) => {
+                assert_eq!(read, days, "a scan read part of its sensor");
+                pages += 1;
+                times.push(took);
+            }
+            Err(error) => {
+                eprintln!("a scan failed: {error:?}");
+                failed += 1;
+            }
+        }
+    }
+    times.sort_unstable();
+    Ok((pages, times, failed, elapsed))
+}
+
+/// What scans past a shard's scan places read: `SENSORS` sensors' `DAYS` days (64 and 100 unless set) on a node
+/// of one shard at its default two places, each sensor's days read whole as a fresh ordered scan of one page,
+/// `IN_FLIGHT` of them at once (`1,2,4,8,16` unless set) for `SECS` seconds an arm (10 unless set), their
+/// index's entries and their whole rows, resident and after a restart that evicts every row, `ROUNDS` times (4
+/// unless set), the arms' order turned by the round. Each arm's pages a second, its page p50 and p99 and the
+/// shard's sheds, printed rather than judged, for O198's before and after: a scan past the places is shed, and
+/// a place freed while one waits is held for it until it asks again
+/// ([O198](../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard)).
+/// Its storage is under `SHOAL_ORDERED_DIR`, and its shard is placed by the physical cores
+/// `SHOAL_ORDERED_EXCLUDE_CORES` keeps it off, which a taskset does not do:
+/// `SHOAL_ORDERED_DIR=/optane/o198 SHOAL_ORDERED_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p
+/// shoal --test ordered_pages -- --ignored --nocapture what_scans_past_a_shards_places_read`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement of what scans past a shard's places read, printed rather than judged"]
+async fn what_scans_past_a_shards_places_read() -> Result<(), TestError> {
+    let knob = |name: &str, default: u64| std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
+    let (sensors, days) = (knob("SENSORS", 64), u32::try_from(knob("DAYS", 100)).unwrap_or(100));
+    let (secs, rounds) = (knob("SECS", 10), knob("ROUNDS", 4));
+    let in_flight: Vec<usize> = std::env::var("IN_FLIGHT")
+        .ok()
+        .map(|list| list.split(',').filter_map(|n| n.trim().parse().ok()).collect())
+        .unwrap_or_else(|| vec![1, 2, 4, 8, 16]);
+    // under the directory named, or cargo's own
+    let temp_dir = match std::env::var("SHOAL_ORDERED_DIR") {
+        Ok(dir) => {
+            std::fs::create_dir_all(&dir)?;
+            tempfile::TempDir::new_in(dir)?
+        }
+        Err(_) => utils::test_dir(),
+    };
+    // one shard, at its default two scan places, placed off the cores named; resident: room for every row;
+    // archived: started again evicting what it archived
+    let exclude: Vec<usize> = std::env::var("SHOAL_ORDERED_EXCLUDE_CORES")
+        .map(|list| list.split(',').filter_map(|core| core.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    let conf = |evicting: bool| {
+        let mut conf = utils::build_config(&temp_dir);
+        conf.resources.cores = Some(1);
+        conf.resources.exclude_cores.clone_from(&exclude);
+        conf.resources.memory = if evicting { 1 } else { 2 << 30 };
+        conf
+    };
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf(false)).await?;
+    // every sensor's days, a bundle of 1,024 rows at a time
+    let named: Vec<u64> = (100..100 + sensors).collect();
+    let rows: Vec<(u64, u32)> = named.iter().flat_map(|sensor| (0..days).map(move |day| (*sensor, day))).collect();
+    for chunk in rows.chunks(1_024) {
+        let mut bundle = client.query();
+        for (sensor, day) in chunk {
+            bundle = bundle.add(reading(*sensor, *day, i64::from(*day)));
+        }
+        let mut answers = client.send(bundle).await?;
+        while let Some(answer) = answers.next().await? {
+            assert!(answer.error().is_none(), "a write was refused");
+        }
+    }
+    println!(
+        "| State | Way | In flight | Round | Seconds | Pages | Pages a second | Page p50 µs | Page p99 µs | Failed | Shed | Shed full | Shed turn | Shed share |"
+    );
+    println!("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+    let (mut client, mut pool) = (client, pool);
+    for state in ["resident", "archived"] {
+        if state == "archived" {
+            pool.exit()?;
+            drop(client);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            (client, pool) = utils::start_with_conf::<PageDb>(conf(true)).await?;
+            for sensor in &named {
+                wait_evicted(&client, bounds(*sensor, None, true).tablet().expect("a tablet")).await;
+            }
+        }
+        for round in 0..rounds {
+            for (way, whole) in [("covering", false), ("rows", true)] {
+                // each arm's place turned by the round, so none always runs first
+                for at in 0..in_flight.len() {
+                    let width = in_flight[(at + usize::try_from(round).unwrap_or(0)) % in_flight.len()];
+                    let before = figures(&pool);
+                    let (pages, times, failed, elapsed) = places_arm(&client, whole, width, &named, days, secs).await?;
+                    let after = figures(&pool);
+                    #[allow(clippy::cast_precision_loss)]
+                    let rate = pages as f64 / elapsed;
+                    println!(
+                        "| {state} | {way} | {width} | {round} | {elapsed:.3} | {pages} | {rate:.1} | {} | {} | {failed} | {} | {} | {} | {} |",
+                        percentile(&times, 0.5),
+                        percentile(&times, 0.99),
+                        after.client.shed - before.client.shed,
+                        after.scan.shed_full - before.scan.shed_full,
+                        after.client.shed_turn - before.client.shed_turn,
+                        after.client.shed_share - before.client.shed_share,
+                    );
+                    // a rest, so one arm's sheds never run into the next
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+            }
         }
     }
     pool.exit()?;
