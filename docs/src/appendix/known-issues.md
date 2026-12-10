@@ -928,24 +928,6 @@ segments held.
 **Fix direction:** read why a forced purge leaves the oldest segments held on the Optane, from the children's logs of
 a failing run (`SHOAL_CHILD_LOG`, a targeted run), before deciding whether the bound or the row is wrong.
 
-### 460. shoaladm's metadata test assumes a target directory named `target`
-
-`shoaladm/src/project.rs`, `project::tests::cargo_metadata_is_read`
-
-**Low: a unit test that fails under any `CARGO_TARGET_DIR` of another name.** It asserts that the project's
-`target_directory`, which `cargo metadata` reports, ends in a directory named `target`. Under
-`CARGO_TARGET_DIR=/optane/shoal-target` it is that directory:
-
-```text
-thread 'project::tests::cargo_metadata_is_read' panicked at shoaladm/src/project.rs:724:9:
-"/optane/shoal-target"
-```
-
-**Established by running it** (2026-11-26) there, and alone in `target/`, where it passes.
-
-**Fix direction:** assert the directory `CARGO_TARGET_DIR` names where it is set, and `target` under the workspace root
-where it is not.
-
 ### 432. A fixture cluster's initialization under load finds no control leader for fifteen seconds, both voters reachable
 
 `shoal/tests/cluster_fixture.rs`, the fixture's start (`the initialization was not applied`); the control group

@@ -712,7 +712,8 @@ fn main() {}
         assert_eq!(describe(&dir, true).lib_crate().as_deref(), Some("demo"));
     }
 
-    /// The metadata of this very crate reads back, and names no library for a workspace root
+    /// The metadata of this very crate reads back, naming the target directory cargo was given,
+    /// and names no library for a workspace root
     #[test]
     fn cargo_metadata_is_read() {
         let here = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -721,7 +722,15 @@ fn main() {}
         assert!(project.lib.is_some());
         assert!(project.dependencies.iter().any(|dependency| dependency.name == "shoal"));
         assert!(project.shoal_dependency().unwrap().path.is_some());
-        assert!(project.target_directory.ends_with("target"), "{:?}", project.target_directory);
+        // locate resolves the directory it is given, so expect paths from the resolved one
+        let resolved = here.canonicalize().unwrap();
+        // cargo builds where CARGO_TARGET_DIR names, a relative one taken from the directory
+        // metadata ran in, and in `target` under the workspace root where it is not set
+        let expected = match std::env::var_os("CARGO_TARGET_DIR") {
+            Some(named) => resolved.join(named),
+            None => resolved.parent().unwrap().join("target"),
+        };
+        assert_eq!(project.target_directory, expected);
         // the workspace root is a workspace, not a package
         let root = here.parent().unwrap();
         let error = Project::locate(root).unwrap_err().to_string();

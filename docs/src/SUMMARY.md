@@ -787,6 +787,7 @@
   - [457. A test's disk that names no write cache](appendix/resolved/test-disk-that-names-no-cache.md)
   - [458. The start's rotated log merged before a failed rotation](appendix/resolved/start-rotated-log-merged.md)
   - [459. A member never heard from, never judged](appendix/resolved/unreported-member-never-judged.md)
+  - [460. The metadata test expects the target directory cargo was given](appendix/resolved/metadata-test-target-directory.md)
   - [461. An ordered page's entries handed out in place](appendix/resolved/ordered-entries-handed-out-in-place.md)
   - [462. An ordered range's copy held to what it can answer](appendix/resolved/ordered-range-copy-held-to-its-answer.md)
   - [463. A shed scan holds its turn only once it asks again](appendix/resolved/scan-turn-after-asking-again.md)

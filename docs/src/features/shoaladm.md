@@ -249,7 +249,7 @@ build costs is the engine's compile time; nothing here changes what a node does 
 | Test | Where | What breaks if this is reverted |
 | --- | --- | --- |
 | `one_database_is_found_in_main`, `two_databases_need_a_name`, `halves_and_privacy_are_judged`, `declared_modules_are_followed`, `the_library_is_the_fallback` | `shoaladm/src/project.rs` | A database is not found, two are guessed between, a client half or a private struct is deployed, a module is not followed, or a library schema is missed |
-| `cargo_metadata_is_read` | `shoaladm/src/project.rs` | This crate's own metadata stops reading back, or a workspace root or a bare directory is taken for a project |
+| `cargo_metadata_is_read` | `shoaladm/src/project.rs` | This crate's own metadata stops reading back, the target directory it names is not the one cargo was given ([Resolved #460](../appendix/resolved/metadata-test-target-directory.md)), or a workspace root or a bare directory is taken for a project |
 | `the_manifest_carries_the_projects_dependencies`, `the_tools_come_from_beside_shoal` | `shoaladm/src/build.rs` | A path, git, registry, renamed, optional or targeted dependency is written wrongly, a dev dependency leaks in, the features or the patch table are dropped, a tool is sourced from somewhere other than beside `shoal`, or one the project already has is added twice |
 | `the_sources_name_the_database` | `shoaladm/src/build.rs` | A wrapper names the wrong type, or a library schema is included by path |
 | `a_main_included_by_path_keeps_its_modules` | `shoaladm/src/build.rs` | cargo itself: a `main.rs` schema's `mod x;` stops resolving under `src/` |

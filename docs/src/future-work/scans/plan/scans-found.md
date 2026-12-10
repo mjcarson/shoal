@@ -1595,10 +1595,16 @@ nodes:
       - integration: { text: "Both rows pass every workspace run at six threads in `/optane/shoal-target`, and alone there", test: "shoal/tests/cluster_fixture.rs", status: met }
   - id: "I460"
     title: "Item 460: shoaladm's metadata test assumes a target directory named target"
-    docs: ["../../../appendix/known-issues.md#460-shoaladms-metadata-test-assumes-a-target-directory-named-target"]
+    status: done
+    docs: ["../../../appendix/resolved/metadata-test-target-directory.md"]
     description:
       why: "`project::tests::cargo_metadata_is_read` asserts the target directory is named `target`, so it fails under any `CARGO_TARGET_DIR` of another name, such as `/optane/shoal-target`."
       what: "The test asserts the directory `CARGO_TARGET_DIR` names where it is set, and passes under any target directory."
+      details: "The test now expects exactly the directory cargo was given: `CARGO_TARGET_DIR` joined to the crate's canonical directory (cargo takes a relative one from where metadata runs), else `target` under the workspace root. A target directory named by `CARGO_BUILD_TARGET_DIR` or a config's `build.target-dir` still fails it; neither is set."
+    acceptance:
+      - unit: { text: "The test passes under `CARGO_TARGET_DIR=/optane/shoal-target`, where it failed before", test: "shoaladm/src/project.rs::project::tests::cargo_metadata_is_read", status: met }
+      - unit: { text: "The test passes with no `CARGO_TARGET_DIR`, cargo building in the repository's `target/`", test: "shoaladm/src/project.rs::project::tests::cargo_metadata_is_read", status: met }
+      - unit: { text: "The test passes with `CARGO_TARGET_DIR` a relative directory and a directory that does not exist, and fails when `locate` names any other directory than the one cargo was given", test: "shoaladm/src/project.rs::project::tests::cargo_metadata_is_read", status: met }
   - id: "I464"
     title: "Item 464: a cut follower's leader holds almost every sealed WAL segment past its budget on the Optane"
     docs: ["../../../appendix/known-issues.md#464-a-cut-followers-leader-holds-almost-every-sealed-wal-segment-past-its-budget-with-the-fixture-on-the-optane"]
