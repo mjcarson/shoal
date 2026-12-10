@@ -399,6 +399,9 @@ go through `shoal`.**
   devices overlap; a node alone keeps `shoal-<cluster>`. Since item 353's fix every unit runs its allocator at
   `MIMALLOC_PURGE_DELAY=100` (`ALLOCATOR_PURGE_DELAY_MS`): **never `-1`**, since a node's budget is judged on its
   resident memory every 250 ms, and a delay past that check would let a node evict again before its last eviction showed.
+  Measured by O195 (2026-12-10, in process at a node memory of 4 GiB): with `-1` a node past its memory evicts at every
+  check and sits past its floor, 1.70 times the partitions, since its resident set never falls. No other setting of
+  mimalloc's bounds the purge's bursts of 1 to 2.5 ms either, v3 included (`shoal-spike-scan/results/o195/`).
   Since O194 (2026-12-09) every unit also runs `MIMALLOC_GENERIC_COLLECT=1000000` (`ALLOCATOR_GENERIC_COLLECT`),
   mimalloc's clamp: its periodic walk of a thread's whole heap, at the default 10,000 slow allocations, ran inside a
   shard's polls some thirty times a second for about 600 µs. **Never drop or lower it**: a loaded shard's polls carry

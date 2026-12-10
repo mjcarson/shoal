@@ -199,7 +199,7 @@ Asked again, the user chose to take the purge off onto the lab's cell. Before th
 cluster of one in a test lacks:
 
 - **A node memory** for its resident set to be judged against: `MERGE_HOLD_NODE_MEMORY`, through
-  `faults::override_node_memory`.
+  [`faults::override_node_memory`](code:shoal-core/src/server/faults.rs::override_node_memory).
 - **The node's eviction figures** across the window, from each shard's `Evictions` read verb.
 
 The sweep's node had no node memory, so it evicted nothing on any side. The two runs a side with the figures alone
@@ -264,10 +264,22 @@ Missed:
   structure dropped whole: a merge job's buffers, a run's directory, or eviction's partitions.~~ Traced after the
   sweep: the shard's whole churn, above.
 
-## What is left to choose
+## What was decided
 
-The sweep's lever was to be taken onto the lab next. None meets the gate, so the choice is the user's (2026-12-10).
-The options:
+**Closed as measured and not taken** (2026-12-10, the user's choice). No setting of mimalloc's bounds a burst, and the
+purge off, the only one that met the gate, evicts at every check past a node's memory. The purge stays at 100 ms
+in every unit. The purge budget is filed as
+[O219](../../../docs/src/appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget), and the long merge polls
+on huge pages as O218. No lab leg was run, so O195's criteria past the first are unmet.
+
+| Criterion | Reading | Met |
+| --- | --- | --- |
+| 1. The sweep recorded, every side's bursts, returns, faults, shootdowns, resident set, inserts and merge polls | this record, [the report](inproc-report.md) | yes |
+| 2. The lever taken holds every burst under 500 µs, and those past 100 µs at most a quarter of 100 ms's | no setting but the purge off met it, and the purge off was not taken | no |
+| 3. Every deployed node runs the lever, held by a test | no lever was taken | no |
+| 4. to 7. The lab's cell at 6 GiB and 1350 MiB, and the Zen1 shards' bursts beside it | not run: no lever was taken (`m23-lab.sh` has `ALLOCTRACE=1` for whoever runs them) | no |
+
+The options as they stood at each stop, in order:
 
 - **Record O195 as measured and not taken.** No v2 setting and no v3 bounds a burst.
 - **A purge a thread spends from a budget**, in a fork of `libmimalloc-sys` beside the repo through

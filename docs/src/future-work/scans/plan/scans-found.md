@@ -1454,21 +1454,21 @@ nodes:
       - performance: { text: "On the pressured leg the partitions each host evicts for its memory are at most 5% above the default side's at the medians: 0.973 to 1.031 over both arms", status: met }
   - id: "O195"
     title: "O195 A shard returns what it freed to the kernel in bursts of milliseconds"
-    status: in-progress
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds"]
     description:
       why: "mimalloc returns a thread's freed memory once its 100 ms delay passes, every range due at once, which on a loaded lab shard was 24 to 55 bursts past 100 µs in 42 s, up to 3.7 ms, inside whatever poll freed, the order index's reap and sync among them."
-      what: "A node returns freed memory without holding a shard's poll for milliseconds, by a purge it schedules between polls, smaller bursts, MADV_FREE or mimalloc v3, measured on its resident set beside the cell; M27's first step's last run had it off."
-      details: "Planned with the user on 2026-12-10: a sweep in process on europa (`what_a_merge_holds`, 256 in flight, one run a process, `o195-bursts.bt`), each side a setting of mimalloc's (100 ms, off, `PURGE_EXTEND_DELAY=0`, 50, 25 and 10 ms, `MADV_FREE`, no huge pages, v3 at 1 s and at 100 ms); a stop for the user to choose the lever; then the lever in every deployed node and the lab's cell at 6 GiB and 1350 MiB as for O194, the Zen1 shards' bursts traced beside it. A burst is a thread's returns back to back, each begun within 20 µs of the last one's end. Swept on 2026-12-10: no setting but the purge off met the gate. The record is `shoal-spike-scan/results/o195/README.md`."
+      what: "Measured, not taken: no setting of mimalloc's (shorter delays, no extended delay, MADV_FREE, no huge pages, v3) bounds a shard's bursts, and the purge off, the only one under the gate, evicts at every check past a node's memory; the purge stays at 100 ms, and a purge budget in a fork is O219."
+      details: "Planned with the user on 2026-12-10: a sweep in process on europa (`what_a_merge_holds`, 256 in flight, one run a process, `o195-bursts.bt`), each side a setting of mimalloc's (100 ms, off, `PURGE_EXTEND_DELAY=0`, 50, 25 and 10 ms, `MADV_FREE`, no huge pages, v3 at 1 s and at 100 ms); a stop for the user to choose the lever; then the lever beside the lab's cell. A burst is a thread's returns back to back, each begun within 20 µs of the last one's end. Swept: at 100 ms 231 bursts past 100 µs a 30 s run, the longest 1.0 to 2.5 ms, and only the purge off met the gate. Traced at the user's choice: a burst lands in whatever allocation or free next touches a due segment, and what empties the pages is the shard's whole churn. Chosen for the lab, the purge off was first measured in process at a node memory of 4 GiB: it evicted at every check (171.5 passes a run against 11.5, 1.70 times the partitions), so the user closed O195 as measured and not taken. The record is `shoal-spike-scan/results/o195/README.md`."
     acceptance:
-      - feature: "The sweep in process on europa is recorded in `shoal-spike-scan/results/o195/`: every side's bursts of returns past 100 µs and the longest, its returns a second, faults and TLB shootdowns, its resident set, its inserts a second and its merge polls, four rounds a side at 256 in flight"
-      - performance: "In process on europa at 256 in flight, the lever taken holds every shard's bursts of returns (madvise and munmap back to back) under 500 µs in every round, and those past 100 µs a run at most a quarter of 100 ms's at the medians (o195-burst-longest-us, o195-bursts-past-100)"
-      - unit: "Every node shoaladm deploys runs the lever taken, held by a test of what it renders or links"
-      - performance: "On the lab cell at 6 GiB each host's resident set, loaded and at rest, is at most 5% above side A's at the medians, and no node evicts a partition for its memory on either side (o195-rss-loaded, o195-rss-rest)"
-      - performance: "On both legs the cell's inserts a second stay within 5% of side A's, and its insert and get p99 within max(1.10 × side A's, side A's + 0.1 ms) at the medians (o195-inserts, o195-insert-p99, o195-get-p99)"
-      - performance: "On the pressured leg at 1350 MiB the partitions each host evicts for its memory are at most 5% above side A's at the medians (o195-evicted-pressed)"
-      - performance: "On titan and hyperion beside the cell the shards' bursts of returns past 100 µs and their TLB shootdowns a second are not above side A's: side B's median within side A's range or below it (`o195-bursts.bt` by `m23-lab.sh`'s `ALLOCTRACE=1`)"
+      - feature: { text: "The sweep in process on europa is recorded in `shoal-spike-scan/results/o195/`: every side's bursts of returns past 100 µs and the longest, its returns a second, faults and TLB shootdowns, its resident set, its inserts a second and its merge polls, four rounds a side at 256 in flight", test: "shoal-spike-scan/results/o195/inproc.sh", status: met }
+      - performance: { text: "In process on europa at 256 in flight, the lever taken holds every shard's bursts of returns (madvise and munmap back to back) under 500 µs in every round, and those past 100 µs a run at most a quarter of 100 ms's at the medians: no setting met it but the purge off, which was not taken", status: unmet }
+      - unit: { text: "Every node shoaladm deploys runs the lever taken, held by a test of what it renders or links: no lever was taken", status: unmet }
+      - performance: { text: "On the lab cell at 6 GiB each host's resident set, loaded and at rest, is at most 5% above side A's at the medians, and no node evicts a partition for its memory on either side: not run", status: unmet }
+      - performance: { text: "On both legs the cell's inserts a second stay within 5% of side A's, and its insert and get p99 within max(1.10 × side A's, side A's + 0.1 ms) at the medians: not run", status: unmet }
+      - performance: { text: "On the pressured leg at 1350 MiB the partitions each host evicts for its memory are at most 5% above side A's at the medians: not run; in process at a 4 GiB node memory the purge off evicted 1.70 times the partitions", status: unmet }
+      - performance: { text: "On titan and hyperion beside the cell the shards' bursts of returns past 100 µs and their TLB shootdowns a second are not above side A's: not run", status: unmet }
   - id: "O198"
     title: "O198 A page past a shard's scan places waits on the shard"
     optional: true
@@ -1809,6 +1809,17 @@ nodes:
       details: "Found by O195's sweep (2026-12-10, `shoal-spike-scan/results/o195/README.md`), each run a process of its own, so its heap started cold. In the same run as a 70 ms merge poll an arena's reservation, `madvise(MADV_HUGEPAGE)` of 1 GiB, took 66.9 ms on a shard's cpu, likely waiting for the mmap lock behind the same fault. europa runs THP `madvise` with `defrag` at `madvise`. Bears on O157 (huge pages measured and kept, 2026-11-06, since without them the foreground's tails lost on the lab)."
     acceptance:
       - feature: "The long polls are attributed: `/proc/vmstat`'s compaction and THP fault counters around each run and a long poll's kernel stack, in the same harness at 100 ms with and without huge pages"
+  - id: "O219"
+    title: "O219 A thread's purge spends from a budget"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget"]
+    description:
+      why: "mimalloc v2 returns every expired range of a due segment at once inside whatever allocation or free touches it, so a shard's polls carry bursts of returns of 1 to 2.5 ms, and no setting of mimalloc's bounds them (O195)."
+      what: "Each thread's purge spends from a budget renewed with time, what is due beyond it left for a later free or allocation, so no poll carries a burst past its budget while a node past its memory still sees its eviction return what it freed."
+      details: "Filed by O195 (2026-12-10), closed as measured and not taken, as what is left of it. A fork of `libmimalloc-sys` cloned beside the repo through `[patch.crates-io]`, as the glommio, openraft and base2histogram forks are. A cap on one segment's purge would not bound a poll, which purges every due segment it touches; the budget has to return memory as fast as eviction frees it, or a node past its memory evicts again before its last eviction shows, as the purge off did."
+    acceptance:
+      - performance: "In process on europa at 256 in flight (O195's `inproc.sh`), every shard's bursts of returns stay under 500 µs in every round and those past 100 µs a run are at most a quarter of 100 ms's at the medians"
+      - performance: "In process at a node memory under the run's peak, the partitions evicted for memory are at most 5% above 100 ms's and no check finds the node past its floor that 100 ms's did not"
 ---
 # Found on the way, any time
 
