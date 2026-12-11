@@ -46,7 +46,9 @@ encoding handed out, entries in chunks of kind 5, and capability bit 7 behind wi
   judged by its group on a cluster ([F152](cluster-scan-pages.md)). A tablet marked for its entries to be made again
   ([F165](order-index-carried.md)) is refused `Unavailable` at admission and ends the page where it stood if it is marked
   during it, a step read across the mark let go (since [Resolved #438](../appendix/resolved/ordered-page-steps-held-to-their-work.md)).
-  The index is read 256 entries a step (32 for whole rows), each step's index pages read off the device
+  The index is read ~~256 entries a step (32 for whole rows)~~ at most 256 entries a step (32 for whole rows) since
+  [Resolved #468](../appendix/resolved/ordered-index-steps-by-their-cost.md), as many as 50 µs holds at what a key has
+  cost the index's steps (`KeyCost`, at least 16), each step's index pages read off the device
   counted as the page's work and paced by the device after the step (`OrderIndex::pace`, ~~its archive map's~~ the
   device its maps lie on since [Resolved #443](../appendix/resolved/ordered-index-paced-by-its-own-device.md): the
   archives' device paced it, a disk's share for an SSD's reads), each
@@ -149,8 +151,8 @@ encoding handed out, entries in chunks of kind 5, and capability bit 7 behind wi
 
 ## Performance
 
-A page of entries reads the index alone: 256 entries a step, copied from the delta and read from the runs' cached
-pages, and no partition (`a_covering_page_reads_no_partition` holds it to none). A page of whole rows ~~costs a walk an
+A page of entries reads the index alone: ~~256 entries a step~~ up to 256 entries a step, as many as 50 µs holds at
+what a key has cost (Resolved #468), copied from the delta and read from the runs' cached pages, and no partition (`a_covering_page_reads_no_partition` holds it to none). A page of whole rows ~~costs a walk an
 entry~~ costs a walk a step of 32 entries since O197, whose figures are on its entry. Their figures on the lab are taken
 at M27's exit, and again at its exit on its fixes. Each hold of a page's core by a step of its index is timed since
 [item 450](../appendix/resolved/ordered-index-steps-counted.md), a step clock's three system calls a hold, whose
@@ -162,7 +164,11 @@ resident step 15.9 to 18.4 µs on its own cpu on average against 31.4 to 33.6 be
 can still pass 100 µs on its own cpu~~ Since [Resolved #462](../appendix/resolved/ordered-range-copy-held-to-its-answer.md)
 a range copies of each delta map only what it can answer, and a page's range read and chunks are its shard thread's from
 page to page: a resident step takes 9.3 to 11.9 µs on its own cpu on average, a resident range read 11.3 µs against 23.8,
-and no hold of 48 reads on europa passed 100 µs on its own cpu, a run's first read's longest 51.2 µs.
+and no hold of 48 reads on europa passed 100 µs on its own cpu, a run's first read's longest 51.2 µs. ~~On the Zen1
+hosts a step of 256 passes 100 µs~~ Since [Resolved #468](../appendix/resolved/ordered-index-steps-by-their-cost.md) a
+range's merge searches each run's page once as it takes it, where it searched every run's page for every entry it took,
+about 40 ns a key a run on europa and 130 to 160 on titan, and a step takes the entries 50 µs holds at what a key has cost:
+its figures are on that page.
 
 ## Tests
 

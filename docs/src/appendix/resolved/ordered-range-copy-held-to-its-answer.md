@@ -166,7 +166,7 @@ No archived byte, frame or figure moved.
   [M27's exit again](../../future-work/scans/m27-exit.md#before-m27-is-delivered) reads the index steps on the lab.~~
   **Read on the lab** by [M27's exit again](../../future-work/scans/m27-exit-again.md#the-scan-steps) (2026-11-28): on titan and hyperion 0.35% to 1.9% of
   an ordered read's index steps passed 100 µs on their own cpu, on europa under 0.015%
-  ([item 468](../known-issues.md#468-an-ordered-pages-index-step-holds-a-zen1-hosts-core-past-100-µs-on-its-own-cpu-about-once-in-a-hundred)), whose part of a step is not known.
+  ([item 468](../resolved/ordered-index-steps-by-their-cost.md)), ~~whose part of a step is not known~~ **resolved** by [#468](ordered-index-steps-by-their-cost.md): the range's merge searched every run's page for every entry it took, and a step now takes what 50 µs holds at what a key has cost. A resident index of hundreds of open generations still copies every map's share ([item 486](../known-issues.md#486-a-range-over-an-index-of-many-open-generations-copies-every-maps-share-past-100-µs-a-step-from-a-few-maps-on-a-zen1-core)).
 - **A shard's first ordered page still grows its buffers**, once a shard's life, and a page beside another on the same
   shard grows its own.
 

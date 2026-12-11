@@ -76,6 +76,20 @@ const CACHE_PAGES: usize = 512;
 /// The removals a range passes over before it stops and says where to resume
 const REMOVALS_A_RANGE: usize = 1024;
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread's ranges searched a run's page for their lower bound, for the test that holds a
+    /// range's merge to one search a page it takes
+    /// ([item 468](../../../../../../../docs/src/appendix/resolved/ordered-index-steps-by-their-cost.md))
+    static LOWER_BOUNDS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many times this thread's ranges have searched a run's page for their lower bound
+#[cfg(test)]
+pub(crate) fn lower_bounds() -> u64 {
+    LOWER_BOUNDS.with(Cell::get)
+}
+
 /// The generations a delta holds open past which it warns that its compactions are behind (F164)
 const OPEN_GENERATIONS_WARN: u64 = 64;
 
@@ -306,6 +320,75 @@ pub struct RangeRead {
     /// reads, set by a scan's page and kept from range to range; none for a range nothing paces
     /// ([item 449](../../../../../../../docs/src/appendix/resolved/scan-cost-taught-by-device-bytes.md))
     places: Option<(Arc<TablePace>, Option<Arc<PageWatch>>)>,
+}
+
+/// What a key an ordered page's index step looks at has cost its shard, learned from the steps' own cpu, so a step
+/// takes as many entries as its time holds on this host and over this index's runs and maps, rather than a fixed
+/// count whatever they cost
+/// ([item 468](../../../../../../../docs/src/appendix/resolved/ordered-index-steps-by-their-cost.md))
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct KeyCost {
+    /// Nanoseconds a key, once a step has shown it
+    nanos: Option<u64>,
+}
+
+impl KeyCost {
+    /// The fewest keys a hold must have looked at to teach what a key costs: fewer say more about the step's seek of
+    /// each run and its copy of each map, paid once a step, than about a key
+    pub const LEARNED_KEYS: u64 = 16;
+
+    /// The most a hold may move what a key costs to, as a multiple of what it was: a hold a stall stretched teaches
+    /// at most four times, so one stall never holds every step after it at its fewest
+    pub const RISE: u64 = 4;
+
+    /// What a key costs, in nanoseconds, if a step has shown it
+    #[must_use]
+    pub fn nanos(&self) -> Option<u64> {
+        self.nanos
+    }
+
+    /// The most entries a step takes: as many as its time holds at what a key has cost, a test's cost before the
+    /// steps', at least `least` and at most `most`, or `most` before a step has shown it
+    ///
+    /// # Arguments
+    ///
+    /// * `time` - How long a step may hold its shard
+    /// * `least` - The fewest a step takes however dear its keys
+    /// * `most` - The most a step ever takes
+    #[must_use]
+    pub fn entries(&self, time: Duration, least: u64, most: u64) -> u64 {
+        // a test's cost first, then what the steps have shown
+        let Some(nanos) = crate::server::faults::index_key_cost().or(self.nanos) else {
+            return most;
+        };
+        let time = u64::try_from(time.as_nanos()).unwrap_or(u64::MAX);
+        (time / nanos.max(1)).clamp(least.min(most), most)
+    }
+
+    /// Learn what a key costs from a hold that read its whole range and handed it out: the first such hold says it,
+    /// and each after moves it a quarter of the way, a slow one counted at most [`KeyCost::RISE`] times what it was
+    ///
+    /// A hold's own cpu teaches it, never its wall: a hold its thread was preempted in did no more work a key.
+    ///
+    /// # Arguments
+    ///
+    /// * `cpu_ns` - How long the hold held its shard on its thread's own cpu
+    /// * `keys` - The keys its range looked at, live and removed
+    pub fn learn(&mut self, cpu_ns: u64, keys: u64) {
+        // too few keys say more about the step's seeks and copies than about a key
+        if keys < Self::LEARNED_KEYS {
+            return;
+        }
+        let shown = (cpu_ns / keys).max(1);
+        self.nanos = Some(match self.nanos {
+            // a quarter of the way, a slow hold held to a rise
+            Some(cost) => {
+                let shown = shown.min(cost.saturating_mul(Self::RISE));
+                (cost.saturating_mul(3).saturating_add(shown) / 4).max(1)
+            }
+            None => shown,
+        });
+    }
 }
 
 /// One entry of the delta a range copied before it awaited anything
@@ -639,6 +722,8 @@ pub struct OrderIndex {
     step: Cell<Duration>,
     /// What each kind of a step's units has cost, learned by its budgets and kept between them
     costs: Cell<StepCosts>,
+    /// What a key its ordered pages' steps look at has cost, learned by those steps and kept between pages (item 468)
+    key_cost: Cell<KeyCost>,
     /// Its figures
     figures: RefCell<OrderFigures>,
     /// The shard's memory the delta is charged to, beside its rows, once its table names it
@@ -713,6 +798,7 @@ impl OrderIndex {
             warned_runs: Cell::new(None),
             step: Cell::new(STEP),
             costs: Cell::new(StepCosts::SEED),
+            key_cost: Cell::new(KeyCost::default()),
             figures: RefCell::new(OrderFigures::default()),
             memory: RefCell::new(None),
             charged: Cell::new(0),
@@ -1066,6 +1152,27 @@ impl OrderIndex {
         self.costs.set(costs);
     }
 
+    /// What a key its ordered pages' steps look at has cost, as those steps have taught it
+    /// ([item 468](../../../../../../../docs/src/appendix/resolved/ordered-index-steps-by-their-cost.md))
+    #[must_use]
+    pub fn key_cost(&self) -> KeyCost {
+        self.key_cost.get()
+    }
+
+    /// Teach what a key its ordered pages' steps look at costs, from a hold that read its whole range and handed it
+    /// out (item 468)
+    ///
+    /// # Arguments
+    ///
+    /// * `cpu_ns` - How long the hold held its shard on its thread's own cpu
+    /// * `keys` - The keys its range looked at, live and removed
+    pub fn learn_key_cost(&self, cpu_ns: u64, keys: u64) {
+        // learned on a copy, then kept
+        let mut cost = self.key_cost.get();
+        cost.learn(cpu_ns, keys);
+        self.key_cost.set(cost);
+    }
+
     /// Charge the delta's bytes to a shard's memory, beside its table's rows, from now on
     ///
     /// The delta cannot be evicted: only a commit frees it, so a shard past its memory sees it as
@@ -1369,11 +1476,9 @@ impl OrderIndex {
             if cursor.done {
                 return Ok(());
             }
-            // the page in hand, from its first entry at or above the lower bound
+            // the page in hand, at an entry at or above the lower bound since it was taken
             if let Some(bytes) = &cursor.bytes {
-                let view = PageView::trusted(bytes);
-                cursor.at = cursor.at.max(view.lower_bound(lower));
-                if cursor.at < view.len() {
+                if cursor.at < PageView::trusted(bytes).len() {
                     return Ok(());
                 }
                 cursor.page += 1;
@@ -1386,7 +1491,13 @@ impl OrderIndex {
                 return Ok(());
             }
             let run = cursor.run.clone();
-            cursor.bytes = Some(self.page(&run, cursor.page, out).await?);
+            let bytes = self.page(&run, cursor.page, out).await?;
+            // searched for its first entry at or above the lower bound once, as it is taken, never again for each
+            // entry the range takes: only the run's first page holds any below it (item 468)
+            #[cfg(test)]
+            LOWER_BOUNDS.with(|count| count.set(count.get() + 1));
+            cursor.at = PageView::trusted(&bytes).lower_bound(lower);
+            cursor.bytes = Some(bytes);
         }
     }
 
@@ -1606,9 +1717,14 @@ impl OrderIndex {
                     }
                 }
             }
+            // every run whose head is at the encoding moves past it, the newest's entry answered if the delta's was
+            // not; only a cursor that moved can have stepped past its page, so only it is filled, never every run's
+            // for every entry taken
+            // ([item 468](../../../../../../../docs/src/appendix/resolved/ordered-index-steps-by-their-cost.md))
+            let mut filled = Ok(());
             for cursor in &mut cursors {
-                if let Some((key, entry)) = cursor.head() {
-                    if key == taken.as_slice() {
+                let moved = match cursor.head() {
+                    Some((key, entry)) if key == taken.as_slice() => {
                         if winner.is_none() {
                             match entry {
                                 EntryRef::Live { id, cover } => {
@@ -1618,16 +1734,17 @@ impl OrderIndex {
                                 EntryRef::Removed => winner = Some((0, true)),
                             }
                         }
-                        cursor.at += 1;
+                        true
                     }
-                }
-            }
-            // a cursor that stepped past its page reads its next
-            let mut filled = Ok(());
-            for cursor in &mut cursors {
-                filled = self.fill(cursor, lower, out).await;
-                if filled.is_err() {
-                    break;
+                    _ => false,
+                };
+                // a cursor that stepped past its page reads its next
+                if moved {
+                    cursor.at += 1;
+                    filled = self.fill(cursor, lower, out).await;
+                    if filled.is_err() {
+                        break;
+                    }
                 }
             }
             if filled.is_err() {

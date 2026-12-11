@@ -21,7 +21,7 @@ use shoal::shared::protocol::scan::{
     SCAN_MAX_ANSWER_BYTES,
 };
 use shoal::server::tables::walk::ordered::CHUNK_BYTES;
-use shoal::shared::protocol::stats::{ScanFigures, StepFigures, StepKind, WalkClassFigures};
+use shoal::shared::protocol::stats::{OrderStats, ScanFigures, StepFigures, StepKind, WalkClassFigures};
 use shoal::shared::traits::{QuerySupport, RkyvSupport};
 use shoal::storage::FileSystem;
 use shoal::tables::PersistentUnsortedTable;
@@ -70,11 +70,13 @@ const DAYS: u32 = 200;
 /// Held by each row for its whole length: a stretch of the index's steps is process wide
 static SERIAL: Mutex<()> = Mutex::new(());
 
-/// Take a row's turn, whichever row before it panicked, with no index step nor chunk's placement stretched
+/// Take a row's turn, whichever row before it panicked, with no index step nor chunk's placement stretched and no
+/// cost a key said
 fn turn() -> MutexGuard<'static, ()> {
     let turn = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
     faults::stretch_steps(StepKind::Index, None);
     faults::stretch_chunk_places(None);
+    faults::fix_index_key_cost(None);
     turn
 }
 
@@ -438,7 +440,9 @@ async fn a_chunks_placement_is_a_step_of_its_own() -> Result<(), TestError> {
     write_long(&client).await?;
     let full = entries_a_chunk(&client, LONG_SENSOR).await?;
     assert!(full > 256 && full < LONG_DAYS / 2, "{full} entries a chunk");
-    // every range read and every placement held on the thread's own cpu, inside their steps
+    // every range read and every placement held on the thread's own cpu, inside their steps, a key said to cost a
+    // nanosecond so the stretches teach no step to take fewer entries than it ever does (item 468)
+    faults::fix_index_key_cost(Some(Duration::from_nanos(1)));
     faults::stretch_steps(StepKind::Index, Some((PART_STRETCH, faults::Stretch::Spin)));
     faults::stretch_chunk_places(Some((PART_STRETCH, faults::Stretch::Spin)));
     let stretch = u64::try_from(PART_STRETCH.as_nanos()).expect("a stretch's nanoseconds fit");
@@ -487,9 +491,63 @@ async fn a_chunks_placement_is_a_step_of_its_own() -> Result<(), TestError> {
     Ok(())
 }
 
+/// An ordered page's index step takes no more entries than a step's time holds at what a key has cost: a host or an
+/// index whose keys cost more takes fewer a step, at least the fewest a step takes, and one whose keys cost little
+/// takes as many as a step ever does
+/// ([item 468](../../docs/src/appendix/resolved/ordered-index-steps-by-their-cost.md))
+#[tokio::test]
+async fn an_index_steps_entries_follow_what_a_key_has_cost() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start_with_conf::<StepDb>(utils::build_config(&temp_dir)).await?;
+    write_long(&client).await?;
+    // a key said to cost 2 us: a step of 50 us takes 25 of them, so the long sensor's days take 120 steps at least
+    faults::fix_index_key_cost(Some(Duration::from_micros(2)));
+    let (before, after, entries, answers) = read_stretched(&client, &pool, LONG_SENSOR, 4_096).await?;
+    assert_eq!(entries, u64::from(LONG_DAYS), "every day handed out once, in order");
+    assert_eq!(answers.len(), 1, "the long sensor fits one page");
+    let dear = after.all.steps - before.all.steps;
+    assert!(dear >= u64::from(LONG_DAYS) / 25, "{dear} index steps for {LONG_DAYS} entries at 25 a step");
+    // a key said to cost 20 us: a step takes the fewest a step ever does, 16, never none
+    faults::fix_index_key_cost(Some(Duration::from_micros(20)));
+    let (before, after, entries, _) = read_stretched(&client, &pool, LONG_SENSOR, 4_096).await?;
+    assert_eq!(entries, u64::from(LONG_DAYS), "every day handed out once at the fewest a step");
+    let fewest = after.all.steps - before.all.steps;
+    assert!(fewest >= u64::from(LONG_DAYS) / 16, "{fewest} index steps for {LONG_DAYS} entries at 16 a step");
+    assert!(fewest <= u64::from(LONG_DAYS) / 16 * 2, "{fewest} index steps: a step took fewer than 16");
+    // a key said to cost a nanosecond: a step takes as many as a step ever does, 256
+    faults::fix_index_key_cost(Some(Duration::from_nanos(1)));
+    let (before, after, entries, _) = read_stretched(&client, &pool, LONG_SENSOR, 4_096).await?;
+    assert_eq!(entries, u64::from(LONG_DAYS), "every day handed out once at the most a step");
+    let cheap = after.all.steps - before.all.steps;
+    assert!(cheap < u64::from(LONG_DAYS) / 25, "{cheap} index steps for {LONG_DAYS} entries at 256 a step");
+    faults::fix_index_key_cost(None);
+    pool.exit()?;
+    Ok(())
+}
+
+/// Each shard's order index figures of the readings
+/// ([item 468](../../docs/src/appendix/resolved/ordered-index-steps-by-their-cost.md))
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn order_stats(pool: &ShoalPool<StepDb>) -> Vec<OrderStats> {
+    // a shard's answer each, read back
+    pool.replication_verb(shoal::server::replication::ReplicationVerb::OrderStats { table: TableId::of("Reading") })
+        .expect("the shards answered")
+        .into_iter()
+        .filter_map(|answer| answer.ok().and_then(|json| serde_json::from_value::<OrderStats>(json).ok()))
+        .collect()
+}
+
 /// What an ordered page of entries' index steps cost on their shard, each hold of its core by the wall and on
 /// its own cpu, over a sensor of 50,000 days read in pages of 4,096 entries, before and after a restart, which
 /// reads its runs: a timing, ignored, run in release where `SHOAL_ORDERED_DIR` names a filesystem
+///
+/// `SHOAL_ORDERED_LOG` sets the intent logs' size in bytes, each rotation's job one commit of the index, so a
+/// small one gives the index many runs, as a node loaded through large logs has a few
+/// ([item 468](../../docs/src/appendix/resolved/ordered-index-steps-by-their-cost.md)).
 #[tokio::test]
 #[ignore = "a timing, run in release"]
 async fn what_an_index_step_costs() -> Result<(), TestError> {
@@ -502,7 +560,15 @@ async fn what_an_index_step_costs() -> Result<(), TestError> {
         }
         Err(_) => utils::test_dir(),
     };
-    let conf = || utils::build_config(&temp_dir);
+    // the intent logs' size, if one is named: a small one commits the index often
+    let log = std::env::var("SHOAL_ORDERED_LOG").ok().and_then(|log| log.parse::<u64>().ok());
+    let conf = || {
+        let mut conf = utils::build_config(&temp_dir);
+        if let Some(log) = log {
+            conf.storage.default.filesystem.latency_sensitive.intent_log_size = log;
+        }
+        conf
+    };
     let (client, pool) = utils::start_with_conf::<StepDb>(conf()).await?;
     // one sensor's 50,000 days, a bundle of 1,024 rows at a time
     let days: Vec<u32> = (0..50_000).collect();
@@ -521,22 +587,37 @@ async fn what_an_index_step_costs() -> Result<(), TestError> {
             assert!(answer.error().is_none(), "a write was refused");
         }
     }
-    // each read of every day, its index's steps beside what it handed out
+    // each read of every day, its index's steps beside what it handed out, what a key they looked at cost, and
+    // what the steps past 100 us looked at (item 468)
     #[allow(clippy::cast_precision_loss)]
     let measure = |label: &str, before: &ScanFigures, after: &ScanFigures, entries: u64| {
         let (now, then) = (after.scan.indexes, before.scan.indexes);
         let steps = (now.all.steps - then.all.steps).max(1);
+        let long = (now.long.steps - then.long.steps).max(1);
         println!(
             "{label}: {entries} entries in {} pages, {steps} index steps: {:.1} us mean by the wall, {:.1} us on \
-             their own cpu, {} past 100 us by the wall and {} on their cpu, the longest {:.1} us",
+             their own cpu, {:.0} ns a key on their cpu, {} past 100 us by the wall and {} on their cpu, those \
+             {:.1} us and {:.1} keys each, the longest {:.1} us",
             after.scan.pages - before.scan.pages,
             (now.all.wall_ns - then.all.wall_ns) as f64 / steps as f64 / 1_000.0,
             (now.all.cpu_ns - then.all.cpu_ns) as f64 / steps as f64 / 1_000.0,
+            (now.all.cpu_ns - then.all.cpu_ns) as f64 / (now.all.keys - then.all.keys).max(1) as f64,
             now.past[0] - then.past[0],
             now.past_cpu[0] - then.past_cpu[0],
+            (now.long.cpu_ns - then.long.cpu_ns) as f64 / long as f64 / 1_000.0,
+            (now.long.keys - then.long.keys) as f64 / long as f64,
             now.longest.wall_ns as f64 / 1_000.0,
         );
     };
+    // each shard's runs and open generations, which a step's merge reads across
+    let shape = |label: &str, pool: &ShoalPool<StepDb>| {
+        let stats = order_stats(pool);
+        let runs: Vec<u64> = stats.iter().map(|stats| stats.runs).collect();
+        let open: Vec<u64> = stats.iter().map(|stats| stats.open_generations).collect();
+        let commits: Vec<u64> = stats.iter().map(|stats| stats.commits).collect();
+        println!("{label}: runs {runs:?}, open generations {open:?}, commits {commits:?}");
+    };
+    shape("loaded", &pool);
     for round in 0..3 {
         let before = figures(&pool);
         let (entries, _) = read(&client, &bounds(9, false), 4_096).await?;
@@ -546,6 +627,7 @@ async fn what_an_index_step_costs() -> Result<(), TestError> {
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     // its rows archived by the next start's merge, its index read from its runs
     let (client, pool) = utils::start_with_conf::<StepDb>(conf()).await?;
+    shape("restarted", &pool);
     for round in 0..3 {
         let before = figures(&pool);
         let (entries, _) = read(&client, &bounds(9, false), 4_096).await?;

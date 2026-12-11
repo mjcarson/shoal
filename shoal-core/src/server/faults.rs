@@ -1284,6 +1284,31 @@ pub fn encode_row_cost() -> Option<u64> {
     (nanos > 0).then_some(nanos)
 }
 
+/// What a test says one key an ordered page's index step looks at costs, in nanoseconds, none at zero
+static INDEX_KEY_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// Say what one key an ordered page's index step looks at costs, so a test knows how many entries a step takes,
+/// or let each index size its pages' steps by what they have shown a key costs again
+/// ([item 468](../../../docs/src/appendix/resolved/ordered-index-steps-by-their-cost.md)).
+/// Process wide, so a test that says it takes its turn with every other row of its binary.
+///
+/// # Arguments
+///
+/// * `cost` - What a key costs, none to go back to what the steps show
+pub fn fix_index_key_cost(cost: Option<std::time::Duration>) {
+    // a cost said is at least a nanosecond, so none stays zero
+    let nanos = cost.map_or(0, |cost| u64::try_from(cost.as_nanos()).unwrap_or(u64::MAX).max(1));
+    INDEX_KEY_NANOS.store(nanos, Ordering::Release);
+}
+
+/// What a test says one key an ordered page's index step looks at costs, in nanoseconds, if it says
+#[must_use]
+pub fn index_key_cost() -> Option<u64> {
+    // nothing said: one load
+    let nanos = INDEX_KEY_NANOS.load(Ordering::Acquire);
+    (nanos > 0).then_some(nanos)
+}
+
 /// How long a test says an encode step's copy may hold its loop, in nanoseconds; zero for the
 /// engine's own `ENCODE_COPY_TIME`
 static ENCODE_COPY_NANOS: AtomicU64 = AtomicU64::new(0);

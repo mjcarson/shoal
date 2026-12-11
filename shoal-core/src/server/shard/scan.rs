@@ -806,6 +806,10 @@ struct StepTally {
     /// The bytes of the chunks' roots it serialized, which a long hold's event names and no figure counts
     /// ([item 455](../../../../docs/src/appendix/resolved/ordered-chunks-placed-apart.md))
     placed: Cell<u64>,
+    /// The keys of a range it read whole, no page of it off a device, so its hold read and handed out the range
+    /// with nothing awaited between: what teaches the index what a key costs
+    /// ([item 468](../../../../docs/src/appendix/resolved/ordered-index-steps-by-their-cost.md))
+    whole: Cell<u64>,
 }
 
 impl StepTally {
@@ -846,6 +850,20 @@ impl StepTally {
     fn take_placed(&self) -> u64 {
         self.placed.take()
     }
+
+    /// Count a range read whole in this hold, no page of it read off a device (item 468)
+    ///
+    /// # Arguments
+    ///
+    /// * `keys` - The live entries and the removals it passed over
+    fn read_whole(&self, keys: u64) {
+        self.whole.set(self.whole.get().saturating_add(keys));
+    }
+
+    /// Take the keys of the ranges read whole since the last take
+    fn take_whole(&self) -> u64 {
+        self.whole.take()
+    }
 }
 
 /// Where an ordered page's index steps run, which a long one's event names
@@ -865,7 +883,9 @@ struct StepAt {
 /// Count one hold of an ordered page's core by a step of its index among the page's index steps, with what
 /// the step looked at and handed out since the hold before it, and say so at DEBUG if it held its core past
 /// W12's 100 µs, naming its table and tablet and the bytes of any chunk's root it serialized, never an encoding
-/// ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md))
+/// ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md)); a hold that read its whole
+/// range teaches the index what a key costs
+/// ([item 468](../../../../docs/src/appendix/resolved/ordered-index-steps-by-their-cost.md))
 ///
 /// # Arguments
 ///
@@ -873,10 +893,16 @@ struct StepAt {
 /// * `tally` - What the step looked at and handed out since the last hold was counted
 /// * `time` - The hold, as its clock read it
 /// * `at` - Where the step ran
-fn count_index_step(held: &mut WalkClassFigures, tally: &StepTally, time: StepTime, at: &StepAt) {
+/// * `index` - The index the step read, which a whole range's hold teaches
+fn count_index_step(held: &mut WalkClassFigures, tally: &StepTally, time: StepTime, at: &StepAt, index: &OrderIndex) {
     // the hold as a step of the index's kind, with what was counted since the last
     let (keys, rows, bytes) = tally.take();
     let placed = tally.take_placed();
+    // a range read whole in the hold teaches what a key costs on its own cpu (item 468)
+    let whole = tally.take_whole();
+    if whole > 0 {
+        index.learn_key_cost(time.cpu_ns, whole);
+    }
     let sample = time.sample(keys, rows, bytes);
     held.step(StepKind::Index, &sample);
     // a long one said by what held it and where, as a walk's long step is
@@ -989,6 +1015,16 @@ const ORDERED_STEP: u64 = 256;
 /// The entries an ordered page of whole rows reads its index by a step, their partitions one walk
 /// ([O197](../../../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone))
 const ORDERED_ROWS_STEP: u64 = 32;
+
+/// How long an ordered page's index step may hold its shard at what a key has cost its index: half of W12's 100 µs,
+/// as an encode step's [`ENCODE_TIME`](super::walk::ENCODE_TIME) is, so a step at its cost a key has room for a
+/// key dearer than it was taught
+/// ([item 468](../../../../docs/src/appendix/resolved/ordered-index-steps-by-their-cost.md))
+pub const INDEX_STEP_TIME: std::time::Duration = std::time::Duration::from_micros(50);
+
+/// The fewest entries an ordered page's index step takes however dear its keys: a step seeks each run and copies
+/// each map once, so fewer would spend more of a page on those (item 468)
+const INDEX_STEP_LEAST: u64 = 16;
 
 /// The work an ordered page counts for each removal its index's range passed over: a short entry's bytes,
 /// so a range of nothing but removals is held to the page's work as entries are
@@ -1675,6 +1711,9 @@ impl<D: ShoalDatabase> PageTask<D> {
                                     .saturating_sub(page.rows + chunks.len() as u64)
                                     .max(1);
                                 let per_step = if whole_rows { ORDERED_ROWS_STEP } else { ORDERED_STEP };
+                                // as many as the step's time holds at what a key has cost this index, so a slower
+                                // host or an index of more runs takes fewer a step (item 468)
+                                let per_step = index.key_cost().entries(INDEX_STEP_TIME, INDEX_STEP_LEAST, per_step);
                                 // truncation cannot happen: the step is a few hundred entries at most
                                 #[allow(clippy::cast_possible_truncation)]
                                 let limit = rows_left.min(per_step) as usize;
@@ -1689,8 +1728,12 @@ impl<D: ShoalDatabase> PageTask<D> {
                                 }
                                 // a test's stretch of the step, inside the hold that read its range
                                 faults::stretch_step(StepKind::Index);
-                                // what the step looked at: its live entries and the removals it passed over
+                                // what the step looked at: its live entries and the removals it passed over, and, for a
+                                // range no page of which was read off a device, what teaches its index a key's cost
                                 tally.looked(range.len() as u64 + range.removed);
+                                if range.page_reads == 0 {
+                                    tally.read_whole(range.len() as u64 + range.removed);
+                                }
                                 // a tablet marked while the step read is read no further and the step's entries let
                                 // go, since they may be entries its archives no longer hold (Resolved #438)
                                 if index.is_pending(tablet) {
@@ -1755,7 +1798,7 @@ impl<D: ShoalDatabase> PageTask<D> {
                         }
                     }
                 });
-                StepPolls::new(step, |time| count_index_step(&mut held, &tally, time, &step_at)).await
+                StepPolls::new(step, |time| count_index_step(&mut held, &tally, time, &step_at, &index)).await
             };
             if let Some(read) = ended {
                 break 'steps read;
@@ -1826,7 +1869,7 @@ impl<D: ShoalDatabase> PageTask<D> {
             outcome => {
                 self.steps.offer().await;
                 let step = std::pin::pin!(self.place_last(outcome, chunks, page, &given_up, &tally));
-                StepPolls::new(step, |time| count_index_step(&mut held, &tally, time, &step_at)).await
+                StepPolls::new(step, |time| count_index_step(&mut held, &tally, time, &step_at, &index)).await
             }
         };
         // the page's index steps, counted on its shard's loop as its task ends whatever it came to, and whether it was

@@ -528,6 +528,86 @@ fn a_warmed_range_read_allocates_nothing() {
     });
 }
 
+/// A range's merge over many runs searches each run's page for its lower bound once, as it takes the page, never
+/// again for each entry it takes: a step's cost a key is then its runs' heads, not their pages' searches
+/// ([item 468](../../../../../../../docs/src/appendix/resolved/ordered-index-steps-by-their-cost.md))
+#[test]
+fn a_ranges_merge_positions_each_page_once() {
+    let dir = test_dir();
+    let maps = dir.path().to_path_buf();
+    LocalExecutor::default().run(async move {
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index");
+        // eight runs, each a sensor's every eighth day from its own offset, so a range's entries come from all of them
+        // in turn, and no merge started
+        for run in 0..8u32 {
+            for day in (run..16_000u32).step_by(8) {
+                index.put(&key(5, day), u64::from(day), &[1; 8], u64::from(run) + 1).expect("a put");
+            }
+            index.commit(Through::All).await.expect("a commit");
+        }
+        assert_eq!(index.figures().runs, 8, "eight runs and no merge");
+        // a first range caches the pages it reads; the same range again reads every page cached
+        let (lower, upper) = (key(5, 0), key(6, 0));
+        let mut read = RangeRead::default();
+        index.range(&lower, &upper, 256, &mut read).await.expect("a range");
+        let before = super::lower_bounds();
+        index.range(&lower, &upper, 256, &mut read).await.expect("a range");
+        let searched = super::lower_bounds() - before;
+        let days: Vec<u64> = (0..read.len()).map(|at| read.id(at)).collect();
+        assert_eq!(days, (0..256u64).collect::<Vec<_>>());
+        assert_eq!(read.page_reads, 0, "every page was cached");
+        // a page a run's cursor takes searched once: each run's first page and at most one after it
+        let pages = read.page_hits;
+        assert!(
+            searched <= pages,
+            "a range of 256 over eight runs searched their pages {searched} times for {pages} pages taken"
+        );
+        index.close().await.expect("a close");
+    });
+}
+
+/// What a key an ordered page's step looks at costs is learned from the holds that read a whole range: the first says
+/// it, each after moves it a quarter of the way, a slow one at most four times what it was, and a hold of fewer than
+/// sixteen keys says nothing; a step then takes what its time holds at that cost, between its fewest and its most
+/// ([item 468](../../../../../../../docs/src/appendix/resolved/ordered-index-steps-by-their-cost.md))
+#[test]
+fn an_index_steps_key_cost_is_learned_a_quarter_at_a_time() {
+    use super::KeyCost;
+    let time = Duration::from_micros(50);
+    // nothing shown: a step takes its most
+    let mut cost = KeyCost::default();
+    assert_eq!(cost.nanos(), None);
+    assert_eq!(cost.entries(time, 16, 256), 256);
+    // a hold of fifteen keys says nothing, the first of sixteen or more says it whole
+    cost.learn(1_500_000, 15);
+    assert_eq!(cost.nanos(), None, "fifteen keys say more about a step's seeks than a key");
+    cost.learn(25_600, 256);
+    assert_eq!(cost.nanos(), Some(100));
+    assert_eq!(cost.entries(time, 16, 256), 256, "500 keys in 50 us, held to the most a step takes");
+    // a slow hold counted at most four times what a key cost, a quarter of the way
+    cost.learn(256_000_000, 256);
+    assert_eq!(cost.nanos(), Some((300 + 400) / 4));
+    // holds at 1 us a key bring it there, a step then taking 50
+    for _ in 0..40 {
+        cost.learn(256_000, 256);
+    }
+    let nanos = cost.nanos().expect("a cost");
+    assert!((990..=1_000).contains(&nanos), "{nanos} ns a key after forty holds at 1,000");
+    assert_eq!(cost.entries(time, 16, 256), 50_000 / nanos);
+    // a key dearer than the step's time over sixteen: the step takes its fewest, never fewer
+    for _ in 0..40 {
+        cost.learn(2_560_000, 256);
+    }
+    assert_eq!(cost.entries(time, 16, 256), 16);
+    // and a page of whole rows' smaller most bounds it as well
+    assert_eq!(cost.entries(time, 16, 8), 8);
+    // cheap holds bring it back down a quarter of the way at a time
+    for _ in 0..60 {
+        cost.learn(2_560, 256);
+    }
+    assert_eq!(cost.entries(time, 16, 256), 256, "{:?} ns a key after cheap holds", cost.nanos());
+}
+
 /// The index's figures count every page its ranges read from a device and every one they found cached, as each
 /// range's own counts do, so what its runs cost a read is seen on the index and not only by the scan that read it
 /// ([item 484](../../../../../../../docs/src/appendix/resolved/order-index-page-reads-counted.md))

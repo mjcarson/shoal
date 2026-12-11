@@ -758,35 +758,37 @@ asked_again: 0, hosted_elsewhere: 0, cut: 0, dropped: 0, refused: 0, streams: 6,
 node's own copy at `One` (`read_note_with`), and keep its child logs on its next failure (`SHOAL_CHILD_LOG_TESTS`) to see which
 copy the page was dealt to.
 
-### 468. An ordered page's index step holds a Zen1 host's core past 100 µs on its own cpu about once in a hundred
+### 486. A range over an index of many open generations copies every map's share, past 100 µs a step from a few maps on a Zen1 core
 
-`shoal-core/src/server/shard/scan.rs` (`read_ordered`, a step's range read and its hand-out),
-`server/tables/storage/fs/order_index/mod.rs` (`RangeRead`), `server/tables/walk/ordered.rs` (`OrderedChunks`)
+`shoal-core/src/server/tables/storage/fs/order_index/mod.rs` (`begin_range`)
 
-**Low: a scan's step past the shard's 100 µs bound on the lab's slower hosts, which the cell beside it did not show.**
-[M27's exit again](../future-work/scans/m27-exit-again.md#the-side-cluster) (2026-11-28) counted an ordered page's
-index steps (`indexes`, [Resolved #450](resolved/ordered-index-steps-counted.md)) on the side cluster `m27`, four rounds.
-On titan and hyperion, 0.35% to 1.9% of each capture's index steps passed 100 µs on their own cpu:
+**Low: an ordered page's first steps over a resident index whose compactions trail its writes hold a Zen1 core for
+hundreds of microseconds.** A range copies each delta map's share before it awaits anything, as many live entries as
+it answers or as many removals as it passes over
+([Resolved #462](resolved/ordered-range-copy-held-to-its-answer.md)), then sorts the copies, so a step's copy is its
+maps times its limit. Item 468's timing (`what_an_index_step_costs`) found it twice, each time right after its load:
 
-- **alone**, after a read of rows, 674 to 1,360 of 99,656 to 128,065 a member;
-- **after a restart**, 429 to 1,040 of 100,559 to 126,235;
-- **beside the cell's read of entries**, 135 to 729 of 30,110 to 43,125.
+- **A few maps on titan.** At 256 KiB intent logs the index held 6 to 9 open generations as its first read began, and
+  170 holds of that read passed 100 µs on their own cpu with no key counted: each a range's first hold, which copied
+  1,644 entries of 6.4 maps on average (2,304 of 9 at most) in 223 µs (306 to 416 µs at 9), then waited for a run's
+  page off the device. Europa's same read had none past 100 µs.
+- **Hundreds of maps on both hosts.** At 16 KiB logs the index held 223 to 276 open generations, and a range of 256
+  copied 16,000 to 23,500 entries, 1.1 to 1.3 ms on europa and 2.9 to 3.9 ms on titan.
 
-Europa's were 11 at most of 53,274 to 99,709, under 0.015%. Most of the Zen1 hosts' steps past 100 µs by the wall
-passed it on their own cpu too (titan's 1,360 of 1,394 alone), so they are the core's own work, not the preemption
-[item 353](resolved/capture-allocations.md) left on these hosts. The cell's read p99 beside the read of entries held W7's clause in every round, 1.04 times its before.
+**What Resolved #468 does for it.** A step takes the entries its time holds at what a key has cost
+([Resolved #468](resolved/ordered-index-steps-by-their-cost.md)), and the copy is in a key's cost wherever a range is
+read in one hold: later reads at 256 KiB logs passed 100 µs on titan no more. But a range whose first hold waits for a
+page off its device teaches nothing, so the first read after a load copies at whatever size its index last learned,
+and an index of hundreds of maps copies sixteen of each even at a step's fewest, about 4,300 entries at 270, not timed.
 
-- **Why the Zen1 hosts.** An entry's index work at apply on titan is 2.1 times europa's (2,372 against 1,143 ns, the
-  exit's timed leg). [Resolved #461](resolved/ordered-entries-handed-out-in-place.md) and
-  [#462](resolved/ordered-range-copy-held-to-its-answer.md) were measured on europa alone, where a step of 256 entries
-  took about half what it had.
-- **Established by the run's records**, each member's step figures over each capture. Which part of a step holds the
-  core, its range read or its hand-out, is not known: the side cluster counts steps, not their parts.
+**Established by running it**, in process on europa and titan (2026-12-11, the lab branch `i468-lab`, a print of each
+hold past 100 µs with its range's copy). Not established: how many open generations a node's index holds under a real
+write load. X21's titan pages leg peaked at 18; the side cluster `m27` wrote nothing to its declared table while it
+read it, so it never met this.
 
-**Fix direction:** time a step's parts on a Zen1 host with `what_an_index_step_costs` (`ordered_steps.rs`, ignored),
-built for znver1 as F162's titan figures were. Then take fewer entries a step there, learned from what a step has cost,
-as [O196](optimizations.md#o196-an-order-indexs-step-runs-on-past-its-20-µs-where-its-host-stalls-it) plans the index's own work, or end a step by
-its clock.
+**Fix direction:** copy the range's least entries over every map together, a merge of the maps' cursors on the loop
+before any await, so a copy is about what the range can answer whatever its maps, in key order and needing no sort; or
+stop each map's copy at the least encoding another stopped short at, since the range answers nothing past it.
 
 ### 432. A fixture cluster's initialization under load finds no control leader for fifteen seconds, both voters reachable
 

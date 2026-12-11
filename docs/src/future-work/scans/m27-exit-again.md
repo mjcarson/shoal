@@ -41,7 +41,8 @@ judged as the first run was and set beside it:
 - **Of sixteen predictions eight held, six missed and two held in part**, and the run found two items:
   - titan's covering pages on a mixed layout are paced far under their share (item 467, [since
     resolved](../../appendix/resolved/scan-cost-taught-by-device-wakes.md));
-  - on the Zen1 hosts an index step passes 100 µs on its own cpu about once in a hundred (item 468).
+  - on the Zen1 hosts an index step passes 100 µs on its own cpu about once in a hundred (item 468, [since
+    resolved](../../appendix/resolved/ordered-index-steps-by-their-cost.md)).
 
   M27 is not delivered until the user has decided on the misses ([below](#before-m27-is-delivered)).
 
@@ -354,7 +355,7 @@ An ordered page's index steps are counted since [Resolved #450](../../appendix/r
 | Captures' and encodes' steps past 100 µs on their own cpu | 0 | 0 | 0 | 0 |
 
 **The index's long steps are the Zen1 hosts' own**
-([item 468](../../appendix/known-issues.md#468-an-ordered-pages-index-step-holds-a-zen1-hosts-core-past-100-µs-on-its-own-cpu-about-once-in-a-hundred)).
+([item 468](../../appendix/resolved/ordered-index-steps-by-their-cost.md)).
 - *Where.* On titan and hyperion 0.35% to 1.9% of a capture's index steps passed 100 µs on their own cpu, on europa
   under 0.015%: 11 at most of 53,274 to 99,709 a capture.
 - *Why it is no preemption.* Nearly every one past 100 µs by the wall passed it on its own cpu too.
@@ -436,7 +437,7 @@ capture's and encode's on its own cpu.
 | Item | What | Where it stands |
 | --- | --- | --- |
 | [467](../../appendix/resolved/scan-cost-taught-by-device-wakes.md) | A covering page on titan's day-major mixed layout reads 624 entries a second, a fifteenth of the SSD layout's, its SSD busy 8 to 14 ms a second | ~~Open, Low: its cause not traced~~ Resolved (2026-12-11): the 970 EVO's wakes taught its pace, and no longer do |
-| [468](../../appendix/known-issues.md#468-an-ordered-pages-index-step-holds-a-zen1-hosts-core-past-100-µs-on-its-own-cpu-about-once-in-a-hundred) | An ordered page's index step holds a Zen1 host's core past 100 µs on its own cpu, 0.35% to 1.9% of its steps | Open, Low: which part of a step is not known |
+| [468](../../appendix/resolved/ordered-index-steps-by-their-cost.md) | An ordered page's index step holds a Zen1 host's core past 100 µs on its own cpu, 0.35% to 1.9% of its steps | ~~Open, Low: which part of a step is not known~~ Resolved (2026-12-11): a range's merge searched every run's page for every entry it took, and a step now takes what 50 µs holds at what a key has cost |
 
 The lab branch's phases of the index's long polls are not measured as the first run's were, since each timed future
 now keeps its own ([above](#the-step-clause)).
@@ -456,7 +457,10 @@ The index's own part of a write is where the first run left it, at the clauses' 
 Three costs are left, and each is the product's pace or the lab's slower hosts:
 - **The share's cost to the cell beside a long read of whole rows**: 1.19 times its read p99, 0.028 ms past W7's
   budget, the scans busy within their share.
-- **An index step of 256 entries on a Zen1 core**, past 100 µs about once in a hundred (item 468).
+- ~~**An index step of 256 entries on a Zen1 core**, past 100 µs about once in a hundred (item 468).~~ A range's merge
+  that searched every run's page for every entry it took, cheaper since
+  [Resolved #468](../../appendix/resolved/ordered-index-steps-by-their-cost.md), its steps held to 50 µs at what a key
+  has cost.
 - ~~**What titan's SSD is taught on a mixed layout** (item 467).~~ Its wakes, which teach it nothing since [Resolved #467](../../appendix/resolved/scan-cost-taught-by-device-wakes.md).
 
 ## Before M27 is delivered

@@ -2574,6 +2574,21 @@ cargo test -p shoal-core --lib -- a_warmed_steps_hand_out_asks_the_allocator_for
 cargo test -p shoal-core --lib -- a_ranges_copy_of_its_delta_is_held_to_what_it_can_answer \
     a_range_over_a_newer_maps_removals_answers_the_whole_range a_warmed_range_read_allocates_nothing \
     a_shards_next_ordered_page_takes_the_last_ones_buffers
+# and a range's merge searching each run's page once, as its cursor takes it, filling only the cursors that moved, and an
+# index step taking the entries 50 µs holds at what a key has cost its index (`KeyCost`, Resolved #468)
+cargo test -p shoal-core --lib -- a_ranges_merge_positions_each_page_once an_index_steps_key_cost_is_learned_a_quarter_at_a_time
+cargo test -p shoal --test ordered_steps an_index_steps_entries_follow_what_a_key_has_cost
+# item 468's timing on a lab host: `what_an_index_step_costs` built for znver1, SHOAL_ORDERED_LOG the intent logs' size
+# (a small one gives the index runs: 262144 about three, 16384 five or six), run by shoal-spike-scan/results/i468/host.sh
+# in a unit on the host, which holds its tmdb node, timers and governor and puts them back; BINS turns two binaries ABBA
+# by round. The throwaway attribution was the lab branch i468-lab in target/lab/i468/wt (never merged): each range's parts
+# on the thread's cpu clock and each hold past 100 µs printed (`I468HOLD`). Records go to
+# ../shoal-benchmarks/shoal-spike-scan/results/i468/<NAME>/<host>
+CARGO_TARGET_DIR=$PWD/target/lab/i468/znver1 RUSTFLAGS="-C target-cpu=znver1" cargo test --release -p shoal --test ordered_steps --no-run
+scp <binary> titan:/var/tmp/i468/<name> && scp shoal-spike-scan/results/i468/host.sh titan:/var/tmp/i468/
+ssh titan 'sudo systemd-run --unit=i468 --collect -p User=$(id -un) -p LimitNOFILE=524288 -p LimitMEMLOCK=infinity \
+    --setenv=DIR=/var/tmp/i468 --setenv=BINS="before after" --setenv="LOGS=default 262144 16384" --setenv=ROUNDS=4 \
+    --setenv=NAME=ab --setenv=DATA=/xfs/i468 sh /var/tmp/i468/host.sh'   # DATA=/optane/i468 on europa
 # M27's exit on the lab (2026-11-22): X21's legs in process again on the product's index, its lab branch m27-exit-lab in
 # target/lab/m27-exit/wt (never merged: spike.rs's switches, controls and poll figures, the `off` side leaving the index
 # unopened, X21's driver on the product's ordered scan), made at the exit's commit by its apply script, sides placed, off

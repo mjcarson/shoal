@@ -1653,6 +1653,15 @@ nodes:
     acceptance:
       - integration: "Why the follower's copy was not quarantined within 30 s under load is established from a failing run's child logs or a reproduction"
       - integration: "`a_segment_merge_onto_a_corrupt_record_has_its_copy_repaired` passes every workspace run at six threads in `/optane/shoal-target` over several runs"
+  - id: "I486"
+    title: "Item 486: a range over an index of many open generations copies every map's share, past 100 µs a step from a few maps on a Zen1 core"
+    docs: ["../../../appendix/known-issues.md#486-a-range-over-an-index-of-many-open-generations-copies-every-maps-share-past-100-µs-a-step-from-a-few-maps-on-a-zen1-core"]
+    description:
+      why: "A range copies each delta map's share before it awaits anything and sorts the copies, so a step's copy is its maps times its limit: right after a load, 6 to 9 open generations made a range's first hold copy 1,644 to 2,304 entries in 223 to 416 µs on titan, and 223 to 276 made 16,000 to 23,500, 1.1 to 1.3 ms on europa and 2.9 to 3.9 ms on titan."
+      what: "An ordered page's step copies about what its range can answer however many open generations its index holds, so no step's copy holds a Zen1 core past 100 µs."
+      details: "Filed 2026-12-11 by I468, found by `what_an_index_step_costs` right after its load, its standalone node's compactions behind its intent logs' rotations. I468's learned step size takes the copy into a key's cost wherever a range is read in one hold, but a range whose first hold waits for a page off its device teaches nothing, and at hundreds of maps a step's fewest, 16 a map, is still about 4,300 entries. How many open generations a real node's index holds is not established; X21's titan pages leg peaked at 18. Fix direction: copy the range's least entries over every map together, a merge of the maps' cursors needing no sort, or stop each map's copy at the least encoding another stopped short at."
+    acceptance:
+      - perf: "In process on titan, the first read after a load of an index of 6 to 9 open generations, and any read of one of more than 200, holds no step past 100 µs on its own cpu"
   - id: "I467"
     title: "Item 467: a covering page on titan's mixed layout reads at a fifteenth of the SSD layout's rate"
     status: done
@@ -1672,10 +1681,12 @@ nodes:
         - { name: "day-major SSD, covering entries a second", key: "covering-ssd-entries", better: higher, before: [9224, 9063, 9388], after: [25292, 25087, 25533] }
   - id: "I468"
     title: "Item 468: an ordered page's index step holds a Zen1 host's core past 100 µs on its own cpu about once in a hundred"
-    docs: ["../../../appendix/known-issues.md#468-an-ordered-pages-index-step-holds-a-zen1-hosts-core-past-100-µs-on-its-own-cpu-about-once-in-a-hundred"]
+    status: in-progress
+    docs: ["../../../appendix/resolved/ordered-index-steps-by-their-cost.md"]
     description:
       why: "On the side cluster `m27`, 0.35% to 1.9% of an ordered read's index steps on titan and hyperion passed 100 µs on their own cpu, europa's under 0.015%; Resolved #461 and #462 were measured on europa alone."
       what: "Which part of an index step holds a Zen1 core is known, and a step there takes no more entries than its host does in 100 µs, so no index step passes the bound on its own cpu."
+      details: "Cause, found 2026-12-11 on the lab branch `i468-lab`: a range's merge filled every run's cursor after every entry it took, each fill searching its page for the lower bound, so a key cost every run a binary search, about 40 ns a run on europa and 130 to 160 on titan; a step of 256 over three runs held titan's core 147 µs. The fix: a page is searched once as its cursor takes it and only a moved cursor is filled (`fill`, `finish_range`), and a step takes what 50 µs holds at what a key has cost its index, at least 16 (`KeyCost`, `INDEX_STEP_TIME`). Runs in `shoal-spike-scan/results/i468/`."
     acceptance:
       - perf: "On M27's exit side cluster, no index step of an ordered read past 100 µs on its own cpu on titan or hyperion in any round"
   - id: "I469"
