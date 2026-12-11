@@ -168,7 +168,8 @@ and no hold of 48 reads on europa passed 100 µs on its own cpu, a run's first r
 hosts a step of 256 passes 100 µs~~ Since [Resolved #468](../appendix/resolved/ordered-index-steps-by-their-cost.md) a
 range's merge searches each run's page once as it takes it, where it searched every run's page for every entry it took,
 about 40 ns a key a run on europa and 130 to 160 on titan, and a step takes the entries 50 µs holds at what a key has cost:
-its figures are on that page.
+its figures are on that page. On M27's exit side cluster 1 to 18 steps a capture of a read of entries still pass 100 µs
+on their own cpu on the Zen1 hosts, where 135 to 1,357 did ([item 487](../appendix/known-issues.md#487-an-ordered-reads-index-steps-on-a-zen1-host-still-pass-100-µs-on-their-own-cpu-a-few-times-in-a-hundred-thousand)).
 
 ## Tests
 

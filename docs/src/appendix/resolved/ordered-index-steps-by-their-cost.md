@@ -124,44 +124,94 @@ with only its count of page searches (`lower_bounds`, a test's).
 
 No archived byte, frame or figure moved.
 
-**Measured** (2026-12-11) by the same timing at the fix (`0d6ab693`) and at the commit before it (`3db44109`, with
-only the timing's harness added, the lab branch `i468-before`), each built for znver1 in a worktree of its own, four
-rounds ABBA on titan and on europa, each host's tmdb node, timers and governor held. Medians over the rounds, the range
-in brackets; a later read is each run's second and third, the first reading its pages off the device. The records are
-in `../shoal-benchmarks/shoal-spike-scan/results/i468/ab`, the whole report in
-[ab-report.md](../../../../shoal-spike-scan/results/i468/ab-report.md):
+**Measured** (2026-12-11) by the same timing at the fix as it stands (`43f82639`) and at the commit before it
+(`3db44109`, with only the timing's harness added, the lab branch `i468-before`), each built for znver1 in a worktree of
+its own, four rounds ABBA on titan and on europa, each host's tmdb node, timers and governor held. Medians over the
+rounds, the range in brackets; a first read reads its pages off the device, and a later read is each run's second and
+third. The records are in `../shoal-benchmarks/shoal-spike-scan/results/i468/ab2`, the whole report in
+[ab2-report.md](../../../../shoal-spike-scan/results/i468/ab2-report.md):
 
 | Host | Index, read | Runs | Cost a key, ns: before / fix | Mean step on its own cpu, µs: before / fix | Steps a read: before / fix | Steps past 100 µs on their own cpu: before / fix |
 | --- | --- | ---: | --- | --- | --- | --- |
-| titan | after a restart, 256 KiB logs, later | 3 | 710 [611, 721] / 287 [280, 300] | 107 [92, 109] / 36.5 [35.9, 38.1] | 331 / 394 [389, 402] | 187 [178, 188] / **0** |
-| titan | after a restart, 16 KiB logs, later | 5 | 950 [826, 1,053] / 418 [401, 468] | 143 [125, 159] / 39.5 [39.3, 41.6] | 331 / 528 [509, 563] | 195 / **0** [0, 1] |
-| titan | after a restart, 16 KiB logs, first | 5 | 1,078 [1,053, 1,093] / 458 [424, 477] | 65.5 [64.4, 66.2] / 28.1 [26.2, 28.9] | 822 / 814 | 250 [227, 272] / 1 [0, 1] |
-| titan | resident, 256 KiB logs, later | 2 to 5 | 634 [628, 704] / 356 [353, 432] | 95.4 [45.6, 98.7] / 38.3 [30.8, 38.8] | 332 / 462 | 179 [49, 181] / **0** [0, 2] |
-| titan | resident, 256 KiB logs, first | 2 to 5 | 1,027 [924, 1,313] / 744 [548, 890] | 62.4 [56.4, 79.1] / 45.2 [33.4, 53.7] | 824 / 824 | 152 [127, 184] / 124 [3, 138] |
-| titan | resident, no run, later | 0 | 143 [139, 147] / 148 [144, 152] | 21.6 [21.0, 22.2] / 22.2 [21.4, 23.0] | 331 / 332 | 0 / 0 |
-| europa | after a restart, 256 KiB logs, later | 2 to 3 | 200 [199, 201] / 77 [73, 82] | 30.1 [29.7, 30.4] / 11.6 [11.0, 12.4] | 331 / 331 | 0 / 0 |
-| europa | after a restart, 16 KiB logs, later | 7 | 248 [247, 254] / 92 [91, 94] | 37.5 [37.2, 38.3] / 13.9 [13.8, 14.2] | 332 / 331 | 0 / 0 |
-| europa | resident, no run, later | 0 | 62.5 [56, 63] / 59.5 [53, 63] | 9.4 [8.5, 9.6] / 9.0 [8.0, 9.5] | 331 / 331 | 0 / 0 |
+| titan | after a restart, 256 KiB logs, first | 2 to 3 | 752 [629, 851] / 366 [364, 374] | 45.1 [38.0, 50.4] / 18.8 [18.7, 19.0] | 834 / 975 | 29 [7, 44] / **0** |
+| titan | after a restart, 256 KiB logs, later | 2 to 3 | 640 [513, 720] / 284 [278, 292] | 97 [78, 108] / 36.2 [36.0, 36.7] | 331 / 390 | 186 [178, 187] / **0** |
+| titan | after a restart, 16 KiB logs, first | 4 to 5 | 1,072 [985, 1,087] / 449 [424, 477] | 65.0 [60.6, 66.3] / 21.1 [20.6, 21.7] | 822 / 1,064 | 254 [166, 257] / **0** [0, 1] |
+| titan | after a restart, 16 KiB logs, later | 4 to 5 | 956 [837, 1,063] / 382 [352, 403] | 144 [126, 160] / 39.0 [38.2, 39.4] | 331 / 490 | 195 / **0** |
+| titan | resident, 256 KiB logs, first | 2 to 5 | 923 [844, 1,353] / 680 [434, 941] | 56.3 [51.1, 82.0] / 25.6 [20.6, 29.5] | 822 / 1,316 | 140 [99, 167] / **1** [0, 1] |
+| titan | resident, 256 KiB logs, later | 2 to 5 | 624 [496, 892] / 344 [338, 422] | 74.8 [34.2, 97.9] / 37.9 [19.0, 38.1] | 332 / 455 | 178 [34, 183] / **0** [0, 1] |
+| titan | resident, no run, later | 0 | 146 [142, 151] / 148 [144, 154] | 22.1 [21.5, 22.8] / 22.3 [21.3, 23.3] | 331 / 331 | 0 / 0 |
+| europa | after a restart, 256 KiB logs, later | 2 to 3 | 180 [161, 201] / 75.5 [71, 82] | 27.0 [24.3, 30.3] / 11.4 [10.8, 12.4] | 331 / 331 | 0 / 0 |
+| europa | after a restart, 16 KiB logs, later | 7 | 254 [243, 262] / 94 [91, 100] | 38.2 [36.8, 39.6] / 14.2 [13.8, 15.0] | 331 / 331 | 0 / 0 |
+| europa | resident, no run, later | 0 | 59.5 [53, 64] / 59.5 [57, 64] | 9.0 [8.1, 9.7] / 9.0 [8.6, 9.6] | 331 / 331 | 0 / 0 |
 
-- **After a restart, the side cluster's case, no step of titan's later reads passed 100 µs on its own cpu**, where
-  187 and 195 a read had, and a key cost 0.40 and 0.44 of what it did. Its steps take fewer entries than 256 there,
-  394 and 528 a read where every read took 331.
-- **Europa's steps stayed at 256**, 331 a read, a key costing 0.38 and 0.37 of what it did over runs.
-- **With no run nothing moved**: titan's 148 ns a key against 143, the ranges overlapping, and europa's the same.
-- **The first read after a load still held 124 steps past 100 µs on titan**, each a range's first hold copying the
-  delta's maps before it waited for a page off the device (item 486).
+- **No step of titan's reads passed 100 µs on its own cpu after a restart**, first or later, where 29 to 254 a read
+  had, and in its resident reads one at most. A key cost 0.40 to 0.49 of what it did, and its steps took fewer entries
+  than 256, 390 to 1,316 steps a read where a read took 331 to 834.
+- **Europa's steps stayed at 256**, 331 a read, a key costing 0.37 to 0.42 of what it did over runs.
+- **With no run nothing moved**: titan's 148 ns a key against 146 and europa's the same.
+- **The first read after a load** passed 100 µs once at most on titan, where 140 a read had: its steps' copies of the
+  delta's few open maps are in what a key costs since a step learns over all its holds.
+- **The fix as it first stood** (`0d6ab693`, learning only from a hold that read its whole range) made the same later
+  reads as clean, and left a first read's steps at 256 until its pages were cached: 124 steps past 100 µs in the first
+  resident read on titan (the first A/B's records, `ab`, [ab-report.md](../../../../shoal-spike-scan/results/i468/ab-report.md)).
 
 **What it costs on an index of hundreds of open generations.** At 16 KiB logs, resident, the timing's index held 223
 to 276 open generations (item 486). Its steps learned their fewest entries, 16, and each still copied sixteen of every
 map:
 
-- *Titan's holds shortened*: a later read's mean step went from 2,225 µs to 357, its first read's from 1,621 to 452.
-- *But more of them passed 100 µs*: 2,844 of 3,308 a later read against 199 of 358 (europa 2,089 of 3,135 against 192
-  of 344).
-- *And a read cost more*: about 1.3 to 1.8 times the cpu, from the medians of steps and their means.
+- *Its holds shortened*: titan's mean step went from 2,292 µs to 347 in a later read and from 1,702 to 360 in a first.
+- *But more of them passed 100 µs*: on titan 2,842 of about 3,300 steps a read against about 200 of 350 to 500, on
+  europa about 2,100 of 3,200 against 192 of 350 to 550.
+- *And a read cost more*: about 1.4 times the cpu on titan and 2.1 on europa, from the medians of steps and their means.
 
 A step's copy there is its maps times its limit, so a smaller limit buys a shorter hold at more copies an entry. Item
 486's fix, one copy over the maps together, removes it.
+
+**On M27's exit side cluster** (2026-12-11, 19:47 to 22:38 UTC), the criterion's own measure: the side cluster `m27`
+built at `43f82639` by `m27-exit-lab.sh` on M27's exit's dataset, four rounds, each host's tmdb node, timers and
+governor held. Each arm's last server sample less its first, from
+`../shoal-benchmarks/shoal-spike-scan/results/i468/side/captures`, set beside the table above; the whole report is
+[side-steps.md](../../../../shoal-spike-scan/results/i468/side-steps.md), and M27's exit report over the same captures
+[side-report.md](../../../../shoal-spike-scan/results/i468/side-report.md):
+
+| Arm | Host | Mean index step on its own cpu, µs | Keys a step | Cost a key on its own cpu, ns | Steps past 100 µs on their own cpu a capture: keys each, µs each |
+| --- | --- | ---: | ---: | ---: | --- |
+| `alone`, entries | europa | 6.5 to 6.8 | 63 to 64 | 104 to 105 | 0 to 1 |
+| `alone`, entries | titan | 15.1 to 15.7 | 48 to 51 | 309 to 319 | 1 to 2: 0 to 170 keys, 78 to 148 µs |
+| `alone`, entries | hyperion | 14.9 to 15.7 | 47 to 50 | 310 to 322 | 1 to 2: 0 to 86 keys, 80 to 492 µs |
+| `fresh`, entries | titan | 15.3 to 15.7 | 47 to 53 | 299 to 322 | 4 to 16: 35 to 94 keys, 132 to 170 µs |
+| `fresh`, entries | hyperion | 14.9 to 15.5 | 49 to 50 | 307 to 312 | 2 to 13: 36 to 200 keys, 133 to 169 µs |
+| beside the cell, entries, three rounds | titan | 15.6 to 16.9 | 28 to 33 | 498 to 552 | 10 to 13: 43 to 82 keys, 111 to 242 µs |
+| beside the cell, entries, two rounds | hyperion | 16.1 to 16.5 | 30 to 31 | 542 to 544 | 15 to 18: 40 to 58 keys, 94 to 166 µs |
+
+- **162 of 2,354,694 index steps on titan and hyperion passed 100 µs on their own cpu, 0.0069%**, where 16,995 of
+  2,259,855 had, 0.75%. A capture of a read of entries had 1 to 18 a member (median 9) where it had 135 to 1,357
+  (median 736.5); one of whole rows 0 to 2 where 0 to 17.
+- **A key cost the Zen1 hosts 299 to 322 ns** on reads of entries where it cost 535 to 589, and a step 15 µs on its
+  own cpu where 29 to 33. Europa's key cost 102 to 105 ns where 145 to 150. Most steps there are still split by a page
+  read off the device or a chunk's placement: about 50 keys a step, where 50 µs at 310 ns a key would take about 160.
+- **The criterion is not met.** Every capture of a read of entries had a step past 100 µs on its own cpu on each Zen1
+  member that read it. They averaged 35 to 200 keys and 94 to 242 µs a capture, and some counted no key at all,
+  a hold that finished no range: a range's first hold before it waited for a page, a chunk's placement, which is timed as an index step too, or a hand-out after the pace's wait. The longest, after a restart on titan,
+  looked at 160 keys in 242 µs on its own cpu, 1.5 µs a key, five times the mean a step is sized by, with no fault and
+  no switch. What else such a step does is not in the
+  captures: filed as
+  [item 487](../known-issues.md#487-an-ordered-reads-index-steps-on-a-zen1-host-still-pass-100-µs-on-their-own-cpu-a-few-times-in-a-hundred-thousand).
+- **Beside the cell the member that read the ordered read's tablets differed by round**: both Zen1 hosts in round 4,
+  titan alone in rounds 1 and 2 and hyperion alone in round 3, where the first run had both in every round.
+- **Beside the read of entries the cell did a little better**, every round's range apart from the first run's: its
+  read p99 during the read 3.10 ms [3.04, 3.15] where 3.27 [3.22, 3.37], its insert p99 over the mean of before and
+  after 1.01 where 1.04, and 1,740 inserts and reads a second where 1,710 and 1,720.
+- **Beside the cell, the ordered read of whole rows was slower**: 250 rows a second [168, 410] where it read 891
+  [733, 1,060], and so fewer steps of every kind in the capture. Its devices' cost a byte, carried over from the read of
+  entries before it, was never taught down (item 488). #468 changes neither the pace nor a step of whole rows, 21.3
+  keys a step there against 22.8; the first run is about forty commits before `43f82639`, Resolved #467's among them.
+- **Every other figure apart from the first run's** is an index step's own count, or a device's scan pace, most of them
+  beside that rows read, or europa's leaders answering no page of the ordered kind alone where 17 to 195 a capture had (which member
+  answers is the client's choice at `One`).
+- **The fix as it first stood** (`0d6ab693`), one quick round there of shorter arms, had 11 steps past 100 µs
+  on titan and 4 on hyperion in the read after a restart, of 22,935 and 17,108, and 12 on titan beside the cell: the
+  records are `side-quick`, the table [side-quick-steps.md](../../../../shoal-spike-scan/results/i468/side-quick-steps.md).
 
 ## Alternatives rejected
 
@@ -189,15 +239,24 @@ A step's copy there is its maps times its limit, so a smaller limit buys a short
 
 ## Still open
 
-- **Beside the cell's read, the Zen1 hosts' long steps had about 30 keys each**, 110 to 128 µs: not full steps. Not
-  attributed: the side cluster's declared table had no write while it read, so they were not the delta's copy, and a
+- **On M27's exit side cluster, 1 to 18 index steps a capture of a read of entries still pass 100 µs on their own cpu
+  on the Zen1 hosts**, the longest at five times what a key costs on average, so I468's criterion, none in any round,
+  is not met. Not attributed
+  ([item 487](../known-issues.md#487-an-ordered-reads-index-steps-on-a-zen1-host-still-pass-100-µs-on-their-own-cpu-a-few-times-in-a-hundred-thousand)).
+- ~~**Beside the cell's read, the Zen1 hosts' long steps had about 30 keys each**, 110 to 128 µs: not full steps.~~
+  Beside the cell 10 to 18 a capture remain, 40 to 82 keys each at 94 to 242 µs, where 135 to 729 had: item 487 with
+  the rest. The side cluster's declared table had no write while it read, so they are not the delta's copy, and a
   range's keys are counted in its last hold, so a hold that merged before waiting for a page counts none.
 - **A resident index of many open generations** copies every map's share a step, past 100 µs on titan from a few maps
   in the first read after a load
   ([item 486](../known-issues.md#486-a-range-over-an-index-of-many-open-generations-copies-every-maps-share-past-100-µs-a-step-from-a-few-maps-on-a-zen1-core)).
-- **On an index of hundreds of open generations a read costs more cpu**, 1.3 to 1.8 times, in more steps past 100 µs,
+- **On an index of hundreds of open generations a read costs more cpu**, 1.4 to 2.1 times, in more steps past 100 µs,
   each shorter (*Evidence*), until item 486 is fixed.
-- **No side-cluster figure yet.** The criterion is judged on M27's exit side cluster, four rounds.
+- ~~**No side-cluster figure yet.**~~ Measured on M27's exit side cluster, four rounds (*Evidence*).
+- **Beside the cell, M27's ordered read of whole rows reads 250 rows a second where it read 891**, its devices'
+  learned cost a byte never taught down from the read of entries before it
+  ([item 488](../known-issues.md#488-an-ordered-read-of-whole-rows-beside-the-cell-keeps-the-cost-a-byte-a-read-of-entries-taught-its-devices-and-reads-a-quarter-of-its-rows)).
+  Not this fix's, by what it changes; found by its side cluster.
 
 ## Tests
 
@@ -222,3 +281,7 @@ A step's copy there is its maps times its limit, so a smaller limit buys a short
   own commits and merges planned by their units' costs.
 - [F162](../../features/order-index-storage.md), the index and its range read, and
   [F166](../../features/ordered-pages.md), the ordered page.
+- [Item 486](../known-issues.md#486-a-range-over-an-index-of-many-open-generations-copies-every-maps-share-past-100-µs-a-step-from-a-few-maps-on-a-zen1-core),
+  [item 487](../known-issues.md#487-an-ordered-reads-index-steps-on-a-zen1-host-still-pass-100-µs-on-their-own-cpu-a-few-times-in-a-hundred-thousand)
+  and [item 488](../known-issues.md#488-an-ordered-read-of-whole-rows-beside-the-cell-keeps-the-cost-a-byte-a-read-of-entries-taught-its-devices-and-reads-a-quarter-of-its-rows),
+  filed by it, and [Resolved #467](scan-cost-taught-by-device-wakes.md), the wake rule item 488 may be.

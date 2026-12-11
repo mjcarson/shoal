@@ -1659,9 +1659,27 @@ nodes:
     description:
       why: "A range copies each delta map's share before it awaits anything and sorts the copies, so a step's copy is its maps times its limit: right after a load, 6 to 9 open generations made a range's first hold copy 1,644 to 2,304 entries in 223 to 416 µs on titan, and 223 to 276 made 16,000 to 23,500, 1.1 to 1.3 ms on europa and 2.9 to 3.9 ms on titan."
       what: "An ordered page's step copies about what its range can answer however many open generations its index holds, so no step's copy holds a Zen1 core past 100 µs."
-      details: "Filed 2026-12-11 by I468, found by `what_an_index_step_costs` right after its load, its standalone node's compactions behind its intent logs' rotations. I468's learned step size takes the copy into a key's cost wherever a range is read in one hold, but a range whose first hold waits for a page off its device teaches nothing, and at hundreds of maps a step's fewest, 16 a map, is still about 4,300 entries. How many open generations a real node's index holds is not established; X21's titan pages leg peaked at 18. Fix direction: copy the range's least entries over every map together, a merge of the maps' cursors needing no sort, or stop each map's copy at the least encoding another stopped short at."
+      details: "Filed 2026-12-11 by I468, found by `what_an_index_step_costs` right after its load, its standalone node's compactions behind its intent logs' rotations. I468's learned step size takes the copy into what a key costs, so the first read after the load at 256 KiB logs passed 100 µs on titan once at most where 140 a read had; but at hundreds of maps a step's fewest, 16 a map, is still about 4,300 entries: there I468 made each hold shorter (titan's mean step 2,292 µs to 347) but more of them pass 100 µs (2,842 a read against about 200) and a read costs 1.4 times the cpu on titan and 2.1 on europa. How many open generations a real node's index holds is not established; X21's titan pages leg peaked at 18. Fix direction: copy the range's least entries over every map together, a merge of the maps' cursors needing no sort, or stop each map's copy at the least encoding another stopped short at."
     acceptance:
       - perf: "In process on titan, the first read after a load of an index of 6 to 9 open generations, and any read of one of more than 200, holds no step past 100 µs on its own cpu"
+  - id: "I487"
+    title: "Item 487: an ordered read's index steps on a Zen1 host still pass 100 µs on their own cpu a few times in a hundred thousand"
+    docs: ["../../../appendix/known-issues.md#487-an-ordered-reads-index-steps-on-a-zen1-host-still-pass-100-µs-on-their-own-cpu-a-few-times-in-a-hundred-thousand"]
+    description:
+      why: "On M27's exit side cluster at I468's fix, 1 to 18 index steps a capture of a read of entries on titan and hyperion still passed 100 µs on their own cpu, the longest 160 keys in 242 µs, five times the mean a key a step is sized by."
+      what: "What such a step spends its time on is known, and no index step of an ordered read on a Zen1 host passes 100 µs on its own cpu on M27's exit side cluster."
+      details: "Filed 2026-12-11 by I468. Its side cluster at `43f82639`, four rounds: 162 of 2,354,694 index steps on the Zen1 hosts past 100 µs on their own cpu, where 16,995 of 2,259,855 had before I468. Alone 1 or 2 a capture (some counting no key, 78 to 492 µs: a range's first hold, a chunk's placement or a hand-out after the pace's wait), after a restart 2 to 16 (35 to 200 keys, 132 to 170 µs), beside the cell 10 to 18 (40 to 82 keys, 94 to 242 µs). The longest, after a restart on titan, looked at 160 keys in 242 µs with no fault and no switch. Not the delta's copy (item 486): the declared table took no write while it was read. Fix direction: attribute first, with a lab branch printing each index hold past 100 µs with its parts on the thread's cpu clock (as `i468-lab`'s `I468HOLD` did in process) in the side cluster's `m27-node`, one quick round; if the merge, `finish_range` reads its clock every 16 entries and stops at the step's time."
+    acceptance:
+      - perf: "On M27's exit side cluster, four rounds, no index step of an ordered read past 100 µs on its own cpu on titan or hyperion in any round (index-steps-past-100us-cpu)"
+  - id: "I488"
+    title: "Item 488: an ordered read of whole rows beside the cell keeps the cost a byte a read of entries taught its devices, and reads a quarter of its rows"
+    docs: ["../../../appendix/known-issues.md#488-an-ordered-read-of-whole-rows-beside-the-cell-keeps-the-cost-a-byte-a-read-of-entries-taught-its-devices-and-reads-a-quarter-of-its-rows"]
+    description:
+      why: "On M27's exit side cluster at `43f82639` the ordered read of whole rows beside the cell read 250 rows a second where M27's exit again read 891, its devices keeping the 150 to 260 ns a byte the read of entries before it taught them, where they had relearned 23 to 40 within a minute."
+      what: "A read of whole rows beside the cell teaches its devices what its own reads cost, and reads at its share's pace, as M27's exit again's did."
+      details: "Filed 2026-12-11 by I468, whose side cluster found it. Hyperion's cost a byte stayed at 101 to 204 ns through every round's rows read (164 at its end, the rounds' median), titan's through round 1's; their devices were busy for their scans 13 and 13.4 ms a second where 44.1 and 25.6 had been, of a share of 75. Alone its rows a second did not move. Suspected, not established: Resolved #467's wake rule (`e7a35dc1`, a read after 50 ms idle with no foreground read in flight teaches nothing), since a read paced at several times its cost leaves its device idle between its reads. No side cluster ran between M27's exit again and `43f82639`, about forty engine commits apart; I468 changes neither the pace nor a step of whole rows (21.3 keys a step against 22.8). Fix direction: count the reads each window sets aside as wakes, run the side cluster's rows capture at `e7a35dc1` and the commit before it, and if it is the wake rule let a window learn from reads placed while a take waited for the share."
+    acceptance:
+      - perf: "On M27's exit side cluster, four rounds, the ordered read of whole rows beside the cell reads within the range M27's exit again read, 733 to 1,060 rows a second (rows-beside-cell-a-second)"
   - id: "I467"
     title: "Item 467: a covering page on titan's mixed layout reads at a fifteenth of the SSD layout's rate"
     status: done
@@ -1681,14 +1699,22 @@ nodes:
         - { name: "day-major SSD, covering entries a second", key: "covering-ssd-entries", better: higher, before: [9224, 9063, 9388], after: [25292, 25087, 25533] }
   - id: "I468"
     title: "Item 468: an ordered page's index step holds a Zen1 host's core past 100 µs on its own cpu about once in a hundred"
-    status: in-progress
+    status: done
     docs: ["../../../appendix/resolved/ordered-index-steps-by-their-cost.md"]
     description:
       why: "On the side cluster `m27`, 0.35% to 1.9% of an ordered read's index steps on titan and hyperion passed 100 µs on their own cpu, europa's under 0.015%; Resolved #461 and #462 were measured on europa alone."
       what: "Which part of an index step holds a Zen1 core is known, and a step there takes no more entries than its host does in 100 µs, so no index step passes the bound on its own cpu."
-      details: "Cause, found 2026-12-11 on the lab branch `i468-lab`: a range's merge filled every run's cursor after every entry it took, each fill searching its page for the lower bound, so a key cost every run a binary search, about 40 ns a run on europa and 130 to 160 on titan; a step of 256 over three runs held titan's core 147 µs. The fix: a page is searched once as its cursor takes it and only a moved cursor is filled (`fill`, `finish_range`), and a step takes what 50 µs holds at what a key has cost its index, at least 16 (`KeyCost`, `INDEX_STEP_TIME`). Runs in `shoal-spike-scan/results/i468/`."
+      details: "Cause, found 2026-12-11 on the lab branch `i468-lab`: a range's merge filled every run's cursor after every entry it took, each fill searching its page for the lower bound, so a key cost every run a binary search, about 40 ns a run on europa and 130 to 160 on titan; a step of 256 over three runs held titan's core 147 µs. The fix (`0d6ab693`, `43f82639`): a page is searched once as its cursor takes it and only a moved cursor is filled (`fill`, `finish_range`), and a step takes what 50 µs holds at what a key has cost its index, learned over all of a step's holds on their own cpu, at least 16 (`KeyCost`, `INDEX_STEP_TIME`). On M27's exit side cluster at `43f82639`, four rounds, 162 of 2,354,694 index steps on the Zen1 hosts passed 100 µs on their own cpu where 16,995 of 2,259,855 had: 1 to 18 a capture of a read of entries remain, so the criterion is not met; they are item 487. The side cluster also found item 488. Runs in `shoal-spike-scan/results/i468/`."
     acceptance:
-      - perf: "On M27's exit side cluster, no index step of an ordered read past 100 µs on its own cpu on titan or hyperion in any round"
+      - perf: { text: "On M27's exit side cluster, no index step of an ordered read past 100 µs on its own cpu on titan or hyperion in any round", metric: "index-steps-past-100us-cpu", at-most: 0 }
+    performance:
+      labels: ["M27's exit again", "The fix"]
+      note: "M27's exit side cluster `m27`, four rounds each, each arm's last server sample less its first, the median of the captures with their range. Before: M27's exit again (2026-11-28). After: `43f82639` (2026-12-11), built by `m27-exit-lab.sh` on M27's exit's dataset, each host's tmdb node, timers and governor held. Steps past 100 µs are a capture's of a read of entries on one Zen1 member that read it; a key's cost and a step's mean are the reads of entries alone and after a restart."
+      metrics:
+        - { name: "index steps past 100 µs on their own cpu, a capture of a read of entries on titan or hyperion", key: "index-steps-past-100us-cpu", better: lower, before: [736.5, 135, 1357], after: [9, 1, 18] }
+        - { name: "cost a key of an index step on its own cpu, titan and hyperion, ns", key: "index-step-ns-a-key", better: lower, before: [563, 534.7, 588.6], after: [311.6, 298.9, 322] }
+        - { name: "mean index step on its own cpu, titan and hyperion, µs", key: "index-step-mean-cpu-us", better: lower, before: [30.5, 28.8, 32.8], after: [15.4, 14.9, 15.7] }
+        - { name: "cost a key of an index step on its own cpu, europa, ns", key: "index-step-ns-a-key-europa", better: lower, before: [148.6, 144.6, 149.8], after: [103.8, 101.5, 105.4] }
   - id: "I469"
     title: "Item 469: several groups quarantined at once on one leader are repaired 30 s apart"
     docs: ["../../../appendix/known-issues.md#469-several-groups-quarantined-at-once-on-one-leader-are-repaired-thirty-seconds-apart"]

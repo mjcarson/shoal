@@ -2589,6 +2589,14 @@ scp <binary> titan:/var/tmp/i468/<name> && scp shoal-spike-scan/results/i468/hos
 ssh titan 'sudo systemd-run --unit=i468 --collect -p User=$(id -un) -p LimitNOFILE=524288 -p LimitMEMLOCK=infinity \
     --setenv=DIR=/var/tmp/i468 --setenv=BINS="before after" --setenv="LOGS=default 262144 16384" --setenv=ROUNDS=4 \
     --setenv=NAME=ab --setenv=DATA=/xfs/i468 sh /var/tmp/i468/host.sh'   # DATA=/optane/i468 on europa
+# I468's criterion on M27's exit side cluster (2026-12-11): m27-exit-lab.sh with BUILD a clean worktree at the fix, M27's
+# exit's dataset, its own LAB and OUT (snapshot, build, check, QUICK=1 start, start in a unit, status, fetch, verify);
+# steps.py reads each arm's index steps by member (the server series are cumulative: an arm's last sample less its first)
+LAB=$PWD/target/lab/i468/side BUILD=$PWD/target/lab/i468/after DATASET=$PWD/target/lab/m27-exit/side/dataset \
+    OUT=../shoal-benchmarks/shoal-spike-scan/results/i468/side sh shoal-spike-scan/results/m27-exit-lab.sh start
+python3 -I shoal-spike-scan/results/i468/steps.py ../shoal-benchmarks/shoal-spike-scan/results/i468/side/captures [--summary]
+python3 -I shoal-spike-scan/results/m27-exit-report.py ../shoal-benchmarks/shoal-spike-scan/results/i468/side/captures \
+    --again --before ../shoal-benchmarks/shoal-spike-scan/results/m27-exit-again/captures   # side-report.md
 # M27's exit on the lab (2026-11-22): X21's legs in process again on the product's index, its lab branch m27-exit-lab in
 # target/lab/m27-exit/wt (never merged: spike.rs's switches, controls and poll figures, the `off` side leaving the index
 # unopened, X21's driver on the product's ordered scan), made at the exit's commit by its apply script, sides placed, off
