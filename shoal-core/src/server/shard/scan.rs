@@ -806,10 +806,12 @@ struct StepTally {
     /// The bytes of the chunks' roots it serialized, which a long hold's event names and no figure counts
     /// ([item 455](../../../../docs/src/appendix/resolved/ordered-chunks-placed-apart.md))
     placed: Cell<u64>,
-    /// The keys of a range it read whole, no page of it off a device, so its hold read and handed out the range
-    /// with nothing awaited between: what teaches the index what a key costs
+    /// The keys of the range the step read, once it has read it: what teaches the index what a key costs
     /// ([item 468](../../../../docs/src/appendix/resolved/ordered-index-steps-by-their-cost.md))
-    whole: Cell<u64>,
+    read: Cell<u64>,
+    /// The step's holds of its core so far on their own cpu, its waits for its devices never among them, so a range
+    /// whose pages were read off a device teaches what its whole read cost and not its last hold's share (item 468)
+    step_cpu_ns: Cell<u64>,
 }
 
 impl StepTally {
@@ -851,18 +853,36 @@ impl StepTally {
         self.placed.take()
     }
 
-    /// Count a range read whole in this hold, no page of it read off a device (item 468)
+    /// Begin a step: nothing it read nor held yet (item 468)
+    fn begin_step(&self) {
+        self.read.set(0);
+        self.step_cpu_ns.set(0);
+    }
+
+    /// Count the range the step read, once it has read it (item 468)
     ///
     /// # Arguments
     ///
     /// * `keys` - The live entries and the removals it passed over
-    fn read_whole(&self, keys: u64) {
-        self.whole.set(self.whole.get().saturating_add(keys));
+    fn read_range(&self, keys: u64) {
+        self.read.set(self.read.get().saturating_add(keys));
     }
 
-    /// Take the keys of the ranges read whole since the last take
-    fn take_whole(&self) -> u64 {
-        self.whole.take()
+    /// Add a hold of the step's core, and once the step has read its range take what its holds came to on their own
+    /// cpu with the range's keys, which teach its index what a key costs (item 468)
+    ///
+    /// # Arguments
+    ///
+    /// * `cpu_ns` - The hold on its thread's own cpu
+    fn held(&self, cpu_ns: u64) -> Option<(u64, u64)> {
+        // the hold added to the step's, and the step's taken once its range is read
+        let step = self.step_cpu_ns.get().saturating_add(cpu_ns);
+        self.step_cpu_ns.set(step);
+        let keys = self.read.take();
+        (keys > 0).then(|| {
+            self.step_cpu_ns.set(0);
+            (step, keys)
+        })
     }
 }
 
@@ -883,8 +903,8 @@ struct StepAt {
 /// Count one hold of an ordered page's core by a step of its index among the page's index steps, with what
 /// the step looked at and handed out since the hold before it, and say so at DEBUG if it held its core past
 /// W12's 100 µs, naming its table and tablet and the bytes of any chunk's root it serialized, never an encoding
-/// ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md)); a hold that read its whole
-/// range teaches the index what a key costs
+/// ([item 450](../../../../docs/src/appendix/resolved/ordered-index-steps-counted.md)); a step that has read its range
+/// teaches the index what a key cost over all of its holds
 /// ([item 468](../../../../docs/src/appendix/resolved/ordered-index-steps-by-their-cost.md))
 ///
 /// # Arguments
@@ -893,15 +913,15 @@ struct StepAt {
 /// * `tally` - What the step looked at and handed out since the last hold was counted
 /// * `time` - The hold, as its clock read it
 /// * `at` - Where the step ran
-/// * `index` - The index the step read, which a whole range's hold teaches
+/// * `index` - The index the step read, which a step that read its range teaches
 fn count_index_step(held: &mut WalkClassFigures, tally: &StepTally, time: StepTime, at: &StepAt, index: &OrderIndex) {
     // the hold as a step of the index's kind, with what was counted since the last
     let (keys, rows, bytes) = tally.take();
     let placed = tally.take_placed();
-    // a range read whole in the hold teaches what a key costs on its own cpu (item 468)
-    let whole = tally.take_whole();
-    if whole > 0 {
-        index.learn_key_cost(time.cpu_ns, whole);
+    // a step that has read its range teaches what a key cost over its holds on their own cpu, its waits for its
+    // devices never among them (item 468)
+    if let Some((step_cpu_ns, keys)) = tally.held(time.cpu_ns) {
+        index.learn_key_cost(step_cpu_ns, keys);
     }
     let sample = time.sample(keys, rows, bytes);
     held.step(StepKind::Index, &sample);
@@ -1673,6 +1693,8 @@ impl<D: ShoalDatabase> PageTask<D> {
             // reads a range and places a chunk (item 455)
             let ended = {
                 let step = std::pin::pin!(async {
+                    // nothing read nor held yet in this step, so its holds alone teach its range's cost (item 468)
+                    tally.begin_step();
                     'step: {
                         // a tablet whose entries are being made again from its archives is read no further (F165)
                         if index.is_pending(tablet) {
@@ -1728,12 +1750,10 @@ impl<D: ShoalDatabase> PageTask<D> {
                                 }
                                 // a test's stretch of the step, inside the hold that read its range
                                 faults::stretch_step(StepKind::Index);
-                                // what the step looked at: its live entries and the removals it passed over, and, for a
-                                // range no page of which was read off a device, what teaches its index a key's cost
+                                // what the step looked at, its live entries and the removals it passed over, which with
+                                // its holds' cpu teach its index a key's cost
                                 tally.looked(range.len() as u64 + range.removed);
-                                if range.page_reads == 0 {
-                                    tally.read_whole(range.len() as u64 + range.removed);
-                                }
+                                tally.read_range(range.len() as u64 + range.removed);
                                 // a tablet marked while the step read is read no further and the step's entries let
                                 // go, since they may be entries its archives no longer hold (Resolved #438)
                                 if index.is_pending(tablet) {
@@ -4118,11 +4138,35 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{hand_out, last_not_refused, HandedOut};
+    use super::{hand_out, last_not_refused, HandedOut, StepTally};
     use crate::server::alloc_count::allocations_of;
     use crate::server::tables::storage::fs::order_index::RangeRead;
     use crate::server::tables::walk::ordered::OrderedChunks;
     use crate::shared::placement::tablet_range;
+
+    /// A step that read its range teaches its index what a key cost over every hold of the step, those before a wait
+    /// for its devices among them, and once only; a step that read no range teaches nothing, and the next step begins
+    /// from nothing
+    /// ([item 468](../../../../docs/src/appendix/resolved/ordered-index-steps-by-their-cost.md))
+    #[test]
+    fn a_step_teaches_a_keys_cost_over_all_its_holds() {
+        let tally = StepTally::default();
+        // a step whose range read waited twice for its device: three holds, the keys counted in the last
+        tally.begin_step();
+        assert_eq!(tally.held(10_000), None, "no range read yet");
+        assert_eq!(tally.held(20_000), None, "no range read yet");
+        tally.read_range(256);
+        assert_eq!(tally.held(30_000), Some((60_000, 256)), "every hold of the step teaches");
+        // its hand-out after a wait for its pace teaches nothing more
+        assert_eq!(tally.held(5_000), None);
+        // a placement's step reads no range, and teaches nothing
+        tally.begin_step();
+        assert_eq!(tally.held(40_000), None);
+        // the next step begins from nothing, the placement's hold not among its own
+        tally.begin_step();
+        tally.read_range(100);
+        assert_eq!(tally.held(12_000), Some((12_000, 100)));
+    }
 
     /// A step of an ordered page of entries hands its range of 256 entries out asking the allocator for nothing once
     /// its chunks have been gathered and placed before, whatever chunk it hands them into: its entries are copied back

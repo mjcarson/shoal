@@ -365,14 +365,16 @@ impl KeyCost {
         (time / nanos.max(1)).clamp(least.min(most), most)
     }
 
-    /// Learn what a key costs from a hold that read its whole range and handed it out: the first such hold says it,
-    /// and each after moves it a quarter of the way, a slow one counted at most [`KeyCost::RISE`] times what it was
+    /// Learn what a key costs from a step that read its range: the first such step says it, and each after moves it
+    /// a quarter of the way, a slow one counted at most [`KeyCost::RISE`] times what it was
     ///
-    /// A hold's own cpu teaches it, never its wall: a hold its thread was preempted in did no more work a key.
+    /// Its holds' own cpu teaches it, never their wall nor the step's waits for its devices between them: a hold its
+    /// thread was preempted in did no more work a key, and a range whose pages were read off a device did no more on
+    /// its core for the wait.
     ///
     /// # Arguments
     ///
-    /// * `cpu_ns` - How long the hold held its shard on its thread's own cpu
+    /// * `cpu_ns` - How long the step's holds held its shard on its thread's own cpu, together
     /// * `keys` - The keys its range looked at, live and removed
     pub fn learn(&mut self, cpu_ns: u64, keys: u64) {
         // too few keys say more about the step's seeks and copies than about a key
@@ -1159,12 +1161,11 @@ impl OrderIndex {
         self.key_cost.get()
     }
 
-    /// Teach what a key its ordered pages' steps look at costs, from a hold that read its whole range and handed it
-    /// out (item 468)
+    /// Teach what a key its ordered pages' steps look at costs, from a step that read its range (item 468)
     ///
     /// # Arguments
     ///
-    /// * `cpu_ns` - How long the hold held its shard on its thread's own cpu
+    /// * `cpu_ns` - How long the step's holds held its shard on its thread's own cpu, together
     /// * `keys` - The keys its range looked at, live and removed
     pub fn learn_key_cost(&self, cpu_ns: u64, keys: u64) {
         // learned on a copy, then kept

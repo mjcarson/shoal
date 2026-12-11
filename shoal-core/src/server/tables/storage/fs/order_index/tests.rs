@@ -566,8 +566,8 @@ fn a_ranges_merge_positions_each_page_once() {
     });
 }
 
-/// What a key an ordered page's step looks at costs is learned from the holds that read a whole range: the first says
-/// it, each after moves it a quarter of the way, a slow one at most four times what it was, and a hold of fewer than
+/// What a key an ordered page's step looks at costs is learned from the steps that read their range: the first says
+/// it, each after moves it a quarter of the way, a slow one at most four times what it was, and a step of fewer than
 /// sixteen keys says nothing; a step then takes what its time holds at that cost, between its fewest and its most
 /// ([item 468](../../../../../../../docs/src/appendix/resolved/ordered-index-steps-by-their-cost.md))
 #[test]
@@ -578,7 +578,7 @@ fn an_index_steps_key_cost_is_learned_a_quarter_at_a_time() {
     let mut cost = KeyCost::default();
     assert_eq!(cost.nanos(), None);
     assert_eq!(cost.entries(time, 16, 256), 256);
-    // a hold of fifteen keys says nothing, the first of sixteen or more says it whole
+    // a step of fifteen keys says nothing, the first of sixteen or more says it whole
     cost.learn(1_500_000, 15);
     assert_eq!(cost.nanos(), None, "fifteen keys say more about a step's seeks than a key");
     cost.learn(25_600, 256);
