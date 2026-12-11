@@ -280,7 +280,8 @@ own when it is taken up ([the milestones page](milestones.md#beside-the-gates)):
   block's stretch of a tablet at the cost of a merge's memory and its pause.
 - **Polled NVMe queues** on a host, so glommio's poll ring takes the reads without an interrupt each. **Priced by
   [X44](host-settings-priced.md) (2026-11-27): nothing measurable for a scan or the cell, 3% more node cpu a
-  partition, and an oops of Ubuntu's 7.0.0-34 through an LVM volume** (item 465).
+  partition, and an oops of Ubuntu's 7.0.0-34 through an LVM volume** (item 465,
+  [since resolved](../../appendix/resolved/polled-reads-through-device-mapper.md): glommio never polls one).
 - **The WAL on a device of its own**, the `latency_sensitive` root apart from the archives', which
   takes factor A away at a device's cost. **Priced by X44: a whole scan of `Big` beside the cell 0.55 times as long, on
   a device whose flushes cost nothing, an upper bound.**

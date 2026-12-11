@@ -1625,12 +1625,14 @@ nodes:
       - integration: { text: "`retention_and_recovery_memory_are_bounded` passes alone on the Optane's XFS as on btrfs, its leader's sealed WAL under three times its budget", test: "shoal/tests/cluster_fixture.rs::retention_and_recovery_memory_are_bounded", status: met }
   - id: "I465"
     title: "Item 465: a polled read through device-mapper oopsed Ubuntu's 7.0.0-34 kernel"
-    docs: ["../../../appendix/known-issues.md#465-a-polled-read-through-device-mapper-oopsed-ubuntus-700-34-kernel"]
+    status: done
+    docs: ["../../../appendix/resolved/polled-reads-through-device-mapper.md"]
     description:
       why: "Glommio polls every DMA read of a file whose device reads `io_poll` 1, an LVM volume's included; on Ubuntu's 7.0.0-34 a polled read's completion through device-mapper dereferenced NULL in `dm_io_acct`, killed a shard thread in the kernel and hung its node."
       what: "Either glommio never polls a stacked device, or which kernels poll through device-mapper safely is known and an operator is told, with a reproducer outside Shoal kept for the kernel's fix."
+      details: "Cause, read in upstream v7.0's source and tested with `i465-repro.sh` (fio alone) on titan and hyperion (2026-12-10 and 11): io_uring's first issue marks a polled bio `REQ_NOWAIT`; dm-linear's clone of a read past the 970 EVO's 128 KiB request cap must be split, and a `REQ_NOWAIT` bio is ended `EAGAIN` instead; `__dm_io_complete` then hands the bio to `md->work` to submit again and accounts against it after, when it may be freed with its `bi_bdev` cleared. Reading files on XFS, 7.0.0-34 and -38 oopsed both hosts within 3 s after thousands of `dm_wq_work` runs, 7.0.0-34 ran 30 minutes clean with no read past 128 KiB, and 7.0.0-42, -44 and -48, past Ubuntu 7.0.0-41's iomap fix, ran 30 minutes clean. Reading the volume itself through `block/fops.c` (`RAW=1`), 7.0.0-48 still oopsed within 1 s, and ran clean with no read past 128 KiB, so no kernel tested is cleared. Fixed in the glommio fork's `a063f96`, decided with the user: `BlockDevice::polls` refuses any stacked device, and Tuning tells the operator. Every run is in `../shoal-benchmarks/shoal-spike-scan/results/x44/kernel/repro/runs.txt`."
     acceptance:
-      - integration: "A reproducer outside Shoal, an `O_DIRECT` IOPOLL read load through XFS on dm-linear over a polled NVMe drive, oopses the kernels it names and runs clean on the ones it clears"
+      - integration: { text: "A reproducer outside Shoal, an `O_DIRECT` IOPOLL read load through XFS on dm-linear over a polled NVMe drive, oopses the kernels it names and runs clean on the ones it clears", test: "shoal-spike-scan/results/x44/kernel/i465-repro.sh", status: met }
   - id: "I466"
     title: "Item 466: two snapshot rows' setup writes are refused NotLeader under the workspace's load"
     docs: ["../../../appendix/known-issues.md#466-two-snapshot-rows-setup-writes-are-refused-notleader-under-the-workspaces-load"]

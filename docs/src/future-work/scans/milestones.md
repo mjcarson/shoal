@@ -598,7 +598,8 @@ were worked through (2026-11-08 and 09) with the rest of the plan's *After M23, 
   the rebuilt walk, where runs cut the ring's share of a node's samples from about a quarter to under
   a tenth. **Priced** as [X44](host-settings-priced.md) on 2026-11-27.
   - *Polling.* It bought nothing measurable, cost 3% more node cpu a partition, and oopsed Ubuntu's 7.0.0-34 through
-    an LVM volume (item 465).
+    an LVM volume (item 465,
+    [since resolved](../../appendix/resolved/polled-reads-through-device-mapper.md): glommio never polls one).
   - *The WAL apart.* It cut a whole scan of `Big` beside the cell to 0.55 times as long and the cell's insert p99 to
     a quarter, the scan's share leaving the cell's reads where they were.
   - *Neither is Shoal's to set:* [Tuning](../../operations/tuning.md) says what to do with each.

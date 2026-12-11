@@ -5,8 +5,9 @@
 
 **The verdict.**
 - **Polled NVMe queues: measured, not worth taking.** They bought a scan and the reference cell nothing measurable,
-  and cost 3% more node cpu a partition. On Ubuntu's 7.0.0-34 a polled read through an LVM volume oopsed the kernel
-  ([item 465](../../appendix/known-issues.md#465-a-polled-read-through-device-mapper-oopsed-ubuntus-700-34-kernel)).
+  and cost 3% more node cpu a partition. On Ubuntu's 7.0.0-34 a polled read through an LVM volume oopsed the kernel,
+  and glommio has since stopped polling any device-mapper volume
+  ([Resolved #465](../../appendix/resolved/polled-reads-through-device-mapper.md)).
 - **The WAL on a device of its own: worth taking wherever a host has the device.**
   - With the cell's flushes off the drive a scan reads, a whole scan of `Big` beside the cell took 0.55 times as long.
   - `Big` scanned beside nothing but a light paced stream read 1.42 times as fast.
@@ -112,9 +113,12 @@ interrupt-driven queues than it had, which is O171's cost.
   - *Where it did not happen.* titan, the same machine and kernel at the same moment, and europa's Optane, which has no
     device-mapper above it, logged nothing.
   - *What is kept.* The report and the setup are kept for a fix (`shoal-spike-scan/results/x44/kernel/`), and Shoal's
-    side is [item 465](../../appendix/known-issues.md#465-a-polled-read-through-device-mapper-oopsed-ubuntus-700-34-kernel).
+    side was item 465, now [resolved](../../appendix/resolved/polled-reads-through-device-mapper.md):
+    glommio never polls a stacked device since. A reproducer outside Shoal oopsed 7.0.0-34 and 7.0.0-38 within three
+    seconds reading files on XFS, and ran 7.0.0-42, -44 and -48 clean so, but still oopsed 7.0.0-48 reading the
+    volume itself.
   - *On 7.0.0-44.* The same side-round ran clean in the third quick pass, and every one of the twelve rounds ran clean
-    on it.
+    on it: glommio's DMA files are XFS's, whose polled reads 7.0.0-41 and later no longer mark `REQ_NOWAIT`.
 - **Every device-mapper volume polls once its drive does.** Each one on a Zen1 host reads `io_poll` 1 once its drive
   has poll queues, `/` among them.
 - **The reboots renumber the Zen1 hosts' NIC interrupts.** Their cpu lists are unchanged, so the only difference
@@ -205,8 +209,10 @@ too.
     a second. The pace binds the scan at its share of the device's time, and a read saved its interrupt saves a few
     µs of a read that takes about a hundred.
   - *What it costs.* The executors spin while reads are in flight, and that cost 3% more node cpu a partition.
-  - *Where the risk is.* Polling through device-mapper oopsed Ubuntu's 7.0.0-34 (item 465), so on an LVM root it
-    needs a kernel known to poll there safely.
+  - *Where the risk is.* ~~Polling through device-mapper oopsed Ubuntu's 7.0.0-34 (item 465), so on an LVM root it
+    needs a kernel known to poll there safely.~~ Glommio never polls a device-mapper volume since
+    [Resolved #465](../../appendix/resolved/polled-reads-through-device-mapper.md), so on an LVM root polling reaches none
+    of a node's files.
   - *How it is set.* It is set at boot, never by a live reset.
 - **A WAL on a device of its own buys both.**
   - *Where a host has the device.* Point `latency_sensitive` at it and leave `throughput_sensitive` with the archives.
@@ -228,7 +234,9 @@ too.
   boot.
 - **One poll queue count.** `nvme.poll_queues=4` was the only count measured.
 - **Polled through device-mapper on one kernel only.** The Zen1 hosts' archives are on LVM, so polling was measured
-  through dm-linear on 7.0.0-44 alone, and europa's Optane, a partition, beside them.
+  through dm-linear on 7.0.0-44 alone, and europa's Optane, a partition, beside them. Since
+  [Resolved #465](../../appendix/resolved/polled-reads-through-device-mapper.md) glommio never polls an LVM volume, so
+  side B cannot be run again on these hosts as it was: a polled side now needs the archives on a plain partition.
 - **The cell is offered a fixed load, not run as a closed loop**, unlike every M23 and M25 round before it. A side
   that answers faster carries no more load here, which is the comparison asked for, but these figures are not those
   rounds'.
@@ -239,9 +247,9 @@ too.
 
 - **A controller reset does not add poll queues on these hosts' kernel** (7.0). `poll_queues` is writable, but a
   reset keeps the queue count the drive was probed at, so an operator must set it at boot or bind the drive again.
-- **[Item 465](../../appendix/known-issues.md#465-a-polled-read-through-device-mapper-oopsed-ubuntus-700-34-kernel)**:
-  on Ubuntu's 7.0.0-34 a polled read through a device-mapper volume oopsed the kernel, and glommio polls any file
-  whose device reads `io_poll` 1, an LVM volume's included.
+- **[Resolved #465](../../appendix/resolved/polled-reads-through-device-mapper.md)**:
+  on Ubuntu's 7.0.0-34 a polled read through a device-mapper volume oopsed the kernel, and glommio ~~polls any file
+  whose device reads `io_poll` 1, an LVM volume's included~~ never polls a stacked device since.
 - **[F170](../../features/bench-offered-rate.md)**: the bench's main load could not be offered a rate, so two sides
   that answer at different speeds never carried one load. Built for this run.
 - **A null_blk polls by default**, and europa's Optane gives interrupt-driven queues up for poll queues where the 970

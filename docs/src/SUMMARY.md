@@ -792,6 +792,7 @@
   - [462. An ordered range's copy held to what it can answer](appendix/resolved/ordered-range-copy-held-to-its-answer.md)
   - [463. A shed scan holds its turn only once it asks again](appendix/resolved/scan-turn-after-asking-again.md)
   - [464. A forced purge no longer waits out a cut member's backoff](appendix/resolved/cut-member-holds-forced-purge.md)
+  - [465. Glommio no longer polls a device-mapper volume](appendix/resolved/polled-reads-through-device-mapper.md)
   - [474. A partition's pieces folded in one pass](appendix/resolved/pieces-folded-in-one-pass.md)
   - [476. An overlay judged with its archive](appendix/resolved/overlay-judged-with-its-archive.md)
   - [480. Long views scroll to their end](appendix/resolved/long-views-scroll-to-their-end.md)

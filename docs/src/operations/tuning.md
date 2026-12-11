@@ -219,9 +219,24 @@ reference cell was offered one load on every side, beside whole scans of a table
     node cpu a partition: glommio's executors spin while polled reads are in flight.
   - *How they are set.* They must be set when the drive is probed, which for a root drive means the kernel's command
     line and a reboot. A controller reset keeps the queues it was probed at.
-  - *The risk on LVM.* With the archives on an LVM volume, a polled read crashed Ubuntu's 7.0.0-34 kernel in
-    device-mapper ([item 465](../appendix/known-issues.md#465-a-polled-read-through-device-mapper-oopsed-ubuntus-700-34-kernel)).
-    7.0.0-44 ran clean through the run, but one clean run is not a clearance.
+  - ~~*The risk on LVM.* With the archives on an LVM volume, a polled read crashed Ubuntu's 7.0.0-34 kernel in
+    device-mapper. 7.0.0-44 ran clean through the run, but one clean run is not a clearance.~~
+  - *On LVM, Shoal never polls.* Glommio never polls a stacked device, an LVM or md volume or a partition of one,
+    whatever its drive was booted with ([Resolved #465](../appendix/resolved/polled-reads-through-device-mapper.md)).
+    Poll queues reach only archives on a plain partition.
+  - *Other programs on the host.* A polled read through device-mapper that the drive must split, past its request
+    size, oopses the kernel when the read is marked `REQ_NOWAIT`. The thread dies holding an RCU read lock, which
+    stalls the host until it is powered off. Under a reproducer
+    (`shoal-spike-scan/results/x44/kernel/i465-repro.sh`):
+    - Ubuntu's 7.0.0-34 and 7.0.0-38 oopsed within three seconds reading files on XFS on LVM.
+    - 7.0.0-42, 7.0.0-44 and 7.0.0-48 ran those reads 30 minutes clean on two hosts each, since 7.0.0-41's "iomap:
+      don't make REQ_POLLED imply REQ_NOWAIT".
+    - 7.0.0-48 still oopsed within a second reading the LVM volume itself (`O_DIRECT` on `/dev/mapper/...`), whose
+      polled reads the block layer still marks `REQ_NOWAIT`.
+
+    **No kernel tested is cleared to poll through device-mapper.** Boot poll queues only where nothing polls an LVM
+    or other device-mapper volume. A program that must poll files on XFS over LVM needs 7.0.0-41 or later, and
+    never polls the volume itself.
 
 ## What none of this can tell you
 

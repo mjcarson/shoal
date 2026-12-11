@@ -333,8 +333,8 @@ latency need among a few levels in place of a scan's fixed pace. Nothing of it i
 **Reported 2026-11-27** ([the record](host-settings-priced.md)), twelve side-rounds on the lab. The two levers came
 out differently.
 - **Polled NVMe queues: measured, not worth taking.** They bought a scan and the reference cell nothing measurable and
-  cost 3% more node cpu a partition. On Ubuntu's 7.0.0-34 a polled read through an LVM volume oopsed the kernel
-  ([item 465](../../appendix/known-issues.md#465-a-polled-read-through-device-mapper-oopsed-ubuntus-700-34-kernel)).
+  cost 3% more node cpu a partition. On Ubuntu's 7.0.0-34 a polled read through an LVM volume oopsed the kernel, and
+  glommio never polls a device-mapper volume since ([Resolved #465](../../appendix/resolved/polled-reads-through-device-mapper.md)).
 - **The WAL on a device of its own: worth taking where a host has one.** With the cell's flushes off the scan's
   drive, a whole scan of `Big` beside the cell took 0.55 times as long, `Big` beside a light paced stream read 1.42
   times as fast, and the cell's insert p99 fell to a quarter or less. The cell's reads beside the scan did not move.

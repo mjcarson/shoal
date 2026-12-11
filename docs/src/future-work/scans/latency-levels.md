@@ -43,7 +43,9 @@ The question put with the proposal was whether a level could be a glommio latenc
 current head (`4fb93d2`):
 
 - **An executor has three rings, chosen by a request's kind, never by its task queue** (`Reactor::ring_for_source`,
-  `sys/uring.rs`). Disk reads and writes go to the poll ring if their device polls and to the main ring otherwise;
+  `sys/uring.rs`). Disk reads and writes go to the poll ring if their device polls and to the main ring otherwise
+  (since the fork's `a063f96` a stacked device, an LVM volume's, never polls: [Resolved
+  #465](../../appendix/resolved/polled-reads-through-device-mapper.md));
   socket receives, accepts and connects go to the latency ring; everything else to the main ring. A source carries
   `IoRequirements`, a latency, which nothing reads to choose a ring. glommio keeps busy requests off the latency ring on
   purpose: "the more request we issue there, the less effective it becomes".
