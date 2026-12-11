@@ -116,7 +116,7 @@ refused:
 europa's tmdb node stopped). It ran 3,597 tests, of which six failed, every one known:
 
 - items 456, 457 and 460, and both of item 459's rows, which fail alone on the Optane as they did before;
-- `snapshot_install_is_atomic_at_every_crash_point`, a setup write refused under load (item 466), passing alone after
+- `snapshot_install_is_atomic_at_every_crash_point`, a setup write refused under load ([item 466](setup-writes-asked-again.md)), passing alone after
   in 36.7 s ([Tests That Fail Under Load](../flaky-tests.md)).
 
 ## The fix

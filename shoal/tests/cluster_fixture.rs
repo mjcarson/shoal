@@ -6297,6 +6297,41 @@ fn wait_map_settled(
     }
 }
 
+/// How long a row's setup write is asked again while its answer says to (item 466)
+///
+/// A write sent through a node whose group is led elsewhere is hopped once to the leader, and the
+/// hop is refused `NotLeader`, nothing appended, when its link closes before it is written, the
+/// leader has been silent past a second, the lead moves again before it lands, or it lands in an
+/// election. A client asks that again under one identity; so does a row's setup, for as long as
+/// `write_note_eventually` waits out an election
+/// ([Resolved #466](../../docs/src/appendix/resolved/setup-writes-asked-again.md)).
+const SETUP_RETRY_WINDOW: Duration = Duration::from_secs(15);
+
+/// The options a row's setup write is sent with: asked again under one identity while the
+/// answer says to, as a client sends a write it means to land
+///
+/// For a write a row needs to have landed, never one whose refusal the row is about
+/// ([Resolved #466](../../docs/src/appendix/resolved/setup-writes-asked-again.md)).
+fn setup_send() -> shoal::client::SendOptions {
+    shoal::client::SendOptions::new().retry(SETUP_RETRY_WINDOW)
+}
+
+/// Say on a row's output that a setup write landed only once it was asked again
+///
+/// A row's output is shown when it fails, or with `--nocapture`: a refusal ridden out beside a
+/// failure is worth seeing there ([Resolved #466](../../docs/src/appendix/resolved/setup-writes-asked-again.md)).
+///
+/// # Arguments
+///
+/// * `what` - What was written
+/// * `tries` - How many tries its answer took
+fn say_retried(what: &str, tries: u32) {
+    // one try is the usual case, and says nothing
+    if tries > 1 {
+        eprintln!("{what} landed at try {tries}, asked again after a refusal by name");
+    }
+}
+
 /// Write one note through a node, trying again by name while its group is between leaders
 ///
 /// A write proposed in the middle of an election is refused `NotLeader`, one proposed to a
@@ -6577,6 +6612,57 @@ async fn write_notes_batch(addr: &str, keys: &[u64], text: &str) -> Result<(), F
     Ok(())
 }
 
+/// Write many notes through a node in one bundle, asked again under one identity while the
+/// answer says to
+///
+/// `write_notes_batch` sends its bundle as a stream, which never asks again, so a note hopped to a
+/// leader that moved or went silent fails the row. This sends it as a collected send with
+/// `setup_send()`'s budget: every note of a try applied answers its first result to the next, so
+/// the bundle lands once ([Resolved #466](../../docs/src/appendix/resolved/setup-writes-asked-again.md)).
+///
+/// # Arguments
+///
+/// * `addr` - The endpoint
+/// * `keys` - The keys
+/// * `text` - The text every note gets
+async fn write_notes_batch_eventually(
+    addr: &str,
+    keys: &[u64],
+    text: &str,
+) -> Result<(), FixtureError> {
+    let client = pinned(addr)
+        .await
+        .map_err(|error| FixtureError::NotReady(format!("{error:?}")))?;
+    // one bundle of every note, as write_notes_batch builds it
+    let mut queries = client.query();
+    for key in keys {
+        queries = queries.add(Note {
+            key: *key,
+            text: text.to_string(),
+        });
+    }
+    // collected, so a try refused by name is sent again under the same identity
+    let answers = client
+        .exec_with(queries, &setup_send())
+        .await
+        .map_err(|error| {
+            FixtureError::NotReady(format!("a note in the batch was refused: {error:?}"))
+        })?;
+    // every answer of a collected send took the same tries
+    if let Some(first) = answers.first() {
+        say_retried(&format!("a batch of {} notes through {addr}", keys.len()), first.attempts());
+    }
+    // every note answered, each a success: a collected send returns none that failed
+    if answers.len() != keys.len() {
+        return Err(FixtureError::NotReady(format!(
+            "{} of {} notes were answered",
+            answers.len(),
+            keys.len()
+        )));
+    }
+    Ok(())
+}
+
 /// The sealed segments a node's shards are still compacting, ascending
 ///
 /// # Arguments
@@ -6757,6 +6843,10 @@ fn applied_by_group(view: &serde_json::Value, table: &str) -> std::collections::
 /// both tables on the survivors ([F43](../../docs/src/features/node-recovery.md)). Needs
 /// `checkpoint_entries` and `retained_entries` shortened enough that the writes pass them.
 ///
+/// Every write is asked again while it is refused by name: a write of a group the killed node led
+/// is hopped to it until the group elects again, and the hop is refused `NotLeader`
+/// ([Resolved #466](../../docs/src/appendix/resolved/setup-writes-asked-again.md)).
+///
 /// # Arguments
 ///
 /// * `cluster` - The cluster
@@ -6790,14 +6880,19 @@ async fn leave_behind_purge(
         .await?;
     }
     let client = pinned(&addr).await.map_err(ok)?;
+    // each row asked again under its identity while a group the killed node led elects again
     for key in from..from + count {
-        client
-            .send_one(Row {
-                key,
-                data: format!("{text}-{key}"),
-            })
+        let answer = client
+            .send_one_with(
+                Row {
+                    key,
+                    data: format!("{text}-{key}"),
+                },
+                &setup_send(),
+            )
             .await
             .map_err(ok)?;
+        say_retried(&format!("row {key} through {addr}"), answer.attempts());
     }
     wait_purged_past(
         cluster,
@@ -10365,23 +10460,32 @@ async fn snapshot_install_is_atomic_at_every_crash_point() -> Result<(), Fixture
         .await?;
     let ok = |error: shoal::client::Errors| FixtureError::NotReady(format!("{error:?}"));
     let addr0 = cluster.node(0).endpoints.client.to_string();
-    // a base every node holds, so every group is led before anything is killed
+    // a base every node holds, so every group is led before anything is killed; each write
+    // asked again while the leads settle after the start, as a client would
     let client = pinned(&addr0).await.map_err(ok)?;
     for key in 19_990..20_000u64 {
-        client
-            .send_one(Note {
-                key,
-                text: format!("base-{key}"),
-            })
+        let note = client
+            .send_one_with(
+                Note {
+                    key,
+                    text: format!("base-{key}"),
+                },
+                &setup_send(),
+            )
             .await
             .map_err(ok)?;
-        client
-            .send_one(Row {
-                key,
-                data: format!("base-{key}"),
-            })
+        say_retried(&format!("base note {key}"), note.attempts());
+        let row = client
+            .send_one_with(
+                Row {
+                    key,
+                    data: format!("base-{key}"),
+                },
+                &setup_send(),
+            )
             .await
             .map_err(ok)?;
+        say_retried(&format!("base row {key}"), row.attempts());
     }
     wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
     wait_digests_equal(&mut cluster, &[0, 1, 2], "Row", Duration::from_secs(30))?;
@@ -10621,23 +10725,32 @@ async fn snapshot_duplicates_and_resume_are_safe() -> Result<(), FixtureError> {
         .await?;
     let ok = |error: shoal::client::Errors| FixtureError::NotReady(format!("{error:?}"));
     let addr0 = cluster.node(0).endpoints.client.to_string();
-    // a base every node holds, so every group is led before anything is killed
+    // a base every node holds, so every group is led before anything is killed; each write
+    // asked again while the leads settle after the start, as a client would
     let client = pinned(&addr0).await.map_err(ok)?;
     for key in 21_990..22_000u64 {
-        client
-            .send_one(Note {
-                key,
-                text: format!("base-{key}"),
-            })
+        let note = client
+            .send_one_with(
+                Note {
+                    key,
+                    text: format!("base-{key}"),
+                },
+                &setup_send(),
+            )
             .await
             .map_err(ok)?;
-        client
-            .send_one(Row {
-                key,
-                data: format!("base-{key}"),
-            })
+        say_retried(&format!("base note {key}"), note.attempts());
+        let row = client
+            .send_one_with(
+                Row {
+                    key,
+                    data: format!("base-{key}"),
+                },
+                &setup_send(),
+            )
             .await
             .map_err(ok)?;
+        say_retried(&format!("base row {key}"), row.attempts());
     }
     wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
     wait_digests_equal(&mut cluster, &[0, 1, 2], "Row", Duration::from_secs(30))?;
@@ -14950,7 +15063,8 @@ async fn a_move_asked_again_rebuilds_its_learner_from_nothing() -> Result<(), Fi
     let (key, group) = key_led_by(&mut cluster, "Note", 2, 17_500)?;
     let keys = note_keys_in_group(&mut cluster, &group, 17_500, 30)?;
     assert!(keys.contains(&key));
-    write_notes_batch(&addr0, &keys, "first").await?;
+    // every note hops to node two, so each is asked again if the lead moves under load
+    write_notes_batch_eventually(&addr0, &keys, "first").await?;
     // the spare's segments held from its compactor, so what its copy takes stays ahead of its
     // checkpoint without more writes racing the move to its end
     cluster.node_mut(3).command("HOLD_COMPACTION")?;
@@ -14986,8 +15100,8 @@ async fn a_move_asked_again_rebuilds_its_learner_from_nothing() -> Result<(), Fi
     }
     let (last, checkpoint) = note_log(&mut cluster)?;
     assert!(checkpoint < last, "the spare's copy checkpointed everything: {checkpoint} of {last}");
-    // more rows while it is cut off, which the retry has to bring it
-    write_notes_batch(&addr0, &keys, "second").await?;
+    // more rows while it is cut off, which the retry has to bring it, asked again as the first were
+    write_notes_batch_eventually(&addr0, &keys, "second").await?;
     // it fails at its timeout, and the record ends without publishing
     let record = wait_move_done_via(&mut cluster, 0, op, Duration::from_secs(60))?;
     assert!(record["outcome"]["Failed"].is_object(), "{record}");

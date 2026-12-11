@@ -96,4 +96,6 @@ went through.
 - [Resolved #129](overload-sheds.md), the shed a filler met.
 - [Resolved #116](map-version-test-snapshot.md), item 118's shape: a version read once and taken
   for the current one.
+- [Resolved #466](setup-writes-asked-again.md): three more rows' setup writes, refused `NotLeader` by a hop that
+  never wrote them, sent with the client's own retry under one identity.
 - [Tests That Fail Under Load](../flaky-tests.md).
