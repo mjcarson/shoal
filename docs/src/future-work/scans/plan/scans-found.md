@@ -1655,12 +1655,21 @@ nodes:
       - integration: "`a_segment_merge_onto_a_corrupt_record_has_its_copy_repaired` passes every workspace run at six threads in `/optane/shoal-target` over several runs"
   - id: "I467"
     title: "Item 467: a covering page on titan's mixed layout reads at a fifteenth of the SSD layout's rate"
+    status: done
     docs: ["../../../appendix/resolved/scan-cost-taught-by-device-wakes.md"]
     description:
       why: "On titan's day-major mixed layout, the index and maps on the 970 EVO and the archives on the disk, archived covering pages read 624 entries a second where the SSD layout's read 9,224, the SSD busy 8 to 14 ms a second against the scans' share of 75."
-      what: "Why titan's SSD is paced at a cost a byte several times its reads' busy time on a mixed layout, after arms that read the disk, is known, and a covering page there reads at its SSD's share."
+      what: "A read that may be waking a solid state device teaches its pace nothing, so the 970 EVO's 14 ms wakes between a page's disk seeks no longer set its cost, and a covering page on the mixed layout reads at its SSD's share."
+      details: "Cause, found 2026-12-11 on the lab branch `i467-lab`: under the kernel's default power state transitions the 970 EVO takes about 14 ms to answer a read after 300 ms idle (about 100 µs awake), and an ordered page of whole rows leaves it idle between its disk seeks, so a third of the post-restart check's index and map reads were wakes and the first window taught the SSD 942 ns a byte. The fix (`scans.rs`: `WAKE_GAP`, `TablePace::place`): a read placed after the device's scans left it idle 50 ms with no foreground read in flight, and every read placed before that one ends, is charged and counted busy but teaches nothing; a rotational disk's every read teaches. Runs in `shoal-spike-scan/results/i467/`."
     acceptance:
-      - perf: "On X21's pages leg on titan, an archived covering page on the day-major mixed layout reads within 0.8 of the SSD layout's entries a second, one in flight"
+      - perf: { text: "On X21's pages leg on titan, an archived covering page on the day-major mixed layout reads within 0.8 of the SSD layout's entries a second, one in flight", metric: "covering-mixed-over-ssd", at-least: 0.8 }
+    performance:
+      labels: ["M27's exit again", "The fix"]
+      note: "X21's pages leg in process on titan, archived covering pages one in flight, entries a second at the median of four rounds with their range. Before: M27's exit again (`f364a106`, 2026-11-27). After: the fix `e7a35dc1` on the lab branch `5c43a9c5` (2026-12-11), day-major SSD and mixed layouts turned by round, `performance` governor, tmdb node and timers held. The ratio's range is the rounds' own pairs."
+      metrics:
+        - { name: "mixed over SSD, covering entries a second", key: "covering-mixed-over-ssd", better: higher, before: [0.068, 0.057, 0.148], after: [0.918, 0.900, 1.096] }
+        - { name: "day-major mixed, covering entries a second", key: "covering-mixed-entries", better: higher, before: [624, 535, 1344], after: [23230, 22972, 27827] }
+        - { name: "day-major SSD, covering entries a second", key: "covering-ssd-entries", better: higher, before: [9224, 9063, 9388], after: [25292, 25087, 25533] }
   - id: "I468"
     title: "Item 468: an ordered page's index step holds a Zen1 host's core past 100 µs on its own cpu about once in a hundred"
     docs: ["../../../appendix/known-issues.md#468-an-ordered-pages-index-step-holds-a-zen1-hosts-core-past-100-µs-on-its-own-cpu-about-once-in-a-hundred"]

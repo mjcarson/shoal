@@ -95,6 +95,17 @@ branch counts every scan read's place by its kind and logs every window a device
 
 The test above passes after it: the two wakes taught nothing, and the mebibyte read awake taught about 4 ms.
 
+**Measured on titan** (2026-12-11), X21's pages leg on the fix (`e7a35dc1`, lab `5c43a9c5`), day-major SSD and mixed
+layouts, four rounds each, the `performance` governor, the tmdb node and maintenance timers held
+([shoal-spike-scan/results/i467](../../../../shoal-spike-scan/results/i467/README.md)):
+
+- Every round's check set about 90 index and 80 map reads aside as wakes, and taught the SSD 32 to 38 ns a byte,
+  where it taught 942 before.
+- Archived covering pages, one in flight, read **23,230 entries a second** [22,972, 27,827] on the mixed layout and
+  **25,292** [25,087, 25,533] on the SSD layout: **0.918** of it, where M27's exit again read 0.068 (624 against 9,224).
+- Both layouts' covering pages are now held at the share: the SSD busy about 75 ms a second for them at 34 to 35 ns a
+  byte.
+
 ## Alternatives rejected
 
 - **Turning the lab's power states off** (`pm_qos_latency_tolerance_us` 0 on the 970 EVOs), with no change to Shoal.

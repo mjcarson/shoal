@@ -88,7 +88,10 @@ def main():
             if row.get("leg") not in ("pages", "pace"):
                 continue
             kinds = row.get("pace_ssd_kinds", {})
-            by_kind = ", ".join(f"{name} {kind['reads']} ({kind['mean_us']:.0f} µs)" for name, kind in kinds.items())
+            by_kind = ", ".join(
+                f"{name} {kind['reads']} ({kind['mean_us']:.0f} µs" + (f", {kind['woken']} woken)" if kind.get("woken") else ")")
+                for name, kind in kinds.items()
+            )
             rate = f"{row['rows_per_sec']:,.0f}" if "rows_per_sec" in row else ""
             print(f"| {row.get('round')} | {stretch_name(row)} | {rate} | {ns_byte(row.get('pace_ssd_cost_end_ps', 0))} | "
                   f"{ns_byte(row.get('pace_disk_cost_end_ps', 0))} | {len(row.get('pace_ssd_learned', []))} | {by_kind} |")
