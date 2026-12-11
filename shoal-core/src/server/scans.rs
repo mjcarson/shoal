@@ -32,6 +32,14 @@
 //! **At most a bound of every shard's scan reads is in flight on a device at once**, and the time
 //! any one is in flight is the scans' busy time on it, which their cost a byte is learned from.
 //!
+//! **No read that may be waking a solid state device teaches it what a byte costs**
+//! ([item 467](../../../docs/src/appendix/resolved/scan-cost-taught-by-device-wakes.md)): one placed
+//! after its device's scans left it idle [`WAKE_GAP`] or longer with no foreground read in flight on
+//! it, and every one placed before that read ends, is charged and counted busy as any read is, but
+//! neither its time nor its bytes are in the window its cost is learned from. A drive that sleeps
+//! after a tenth of a second idle takes as long to wake as a disk's seek, and its scans' sparse reads
+//! would teach it that.
+//!
 //! **A device serves its scans' waiting takes, and their reads waiting for a place, in the order
 //! they came** ([item 355](../../../docs/src/appendix/resolved/scan-pages-served-in-turn.md)): only
 //! the head of each queue asks, and it keeps its turn through its own waits, so no page is passed
@@ -73,6 +81,14 @@ pub const LEARN_BYTES: u64 = 1 << 20;
 /// The most times what a byte cost in one window is counted past what it was learned to cost, so
 /// one window slowed by something other than the scans' reads moves it at most 1.75 times (F128)
 pub const LEARN_RISE: u64 = 4;
+
+/// How long a solid state device's scans must have left it idle, with no foreground read in flight
+/// on it, before a scan read placed on it is taken for one that may be waking it, whose time teaches
+/// nothing ([item 467](../../../docs/src/appendix/resolved/scan-cost-taught-by-device-wakes.md))
+///
+/// Under the gap a 970 EVO's 4 KiB reads answer in about 120 µs at their median; at 120 ms idle they
+/// took 0.4 ms, and from 300 ms about 14 ms, its deepest power state's exit.
+pub const WAKE_GAP: Duration = Duration::from_millis(50);
 
 /// What a pace's ceiling or trickle holds at most: a tenth of a second's worth, so a scan that
 /// waited never reads a second's worth at its device's speed, and never less than one credit
@@ -266,6 +282,12 @@ pub struct TablePace {
     take_waits: AtomicU64,
     /// How long the takes that waited for it waited, in nanoseconds (O155)
     take_wait_ns: AtomicU64,
+    /// Whether a scan read placed after it was left idle may be waking it, whose time teaches
+    /// nothing: a solid state device's, never a rotational disk's, which wakes from no idle a scan
+    /// leaves it in ([item 467](../../../docs/src/appendix/resolved/scan-cost-taught-by-device-wakes.md))
+    wakes: bool,
+    /// The scan reads placed on it that may have been waking it (item 467)
+    woken: AtomicU64,
 }
 
 /// The scans' reads in flight on one device, and what they have shown it costs since it was
@@ -274,11 +296,19 @@ pub struct TablePace {
 struct Busy {
     /// The scan reads in flight now
     in_flight: u64,
-    /// When the busy time was last added up
+    /// Those of them that may be waking the device, whose time and bytes no window learns from
+    /// ([item 467](../../../docs/src/appendix/resolved/scan-cost-taught-by-device-wakes.md))
+    waking: u64,
+    /// Whether a read placed now may still be waiting for the device to wake: from a waking read's
+    /// placement on an idle device until the first waking read ends, which the device answered awake
+    /// (item 467)
+    wake_open: bool,
+    /// When the busy time was last added up, which while no read is in flight is when the last ended
     since: Instant,
-    /// The busy time since the cost was last learned
+    /// The busy time since the cost was last learned, while a read not waking the device was in
+    /// flight (item 467)
     time: Duration,
-    /// The bytes read in it
+    /// The bytes read in it, by reads not waking the device
     bytes: u64,
     /// The most scan reads that were ever in flight on it at once (item 346)
     peak: u64,
@@ -292,12 +322,15 @@ pub struct ScanRead {
     pace: Arc<TablePace>,
     /// What the read reads
     bytes: u64,
+    /// Whether it may be waking the device, so its time and bytes teach nothing
+    /// ([item 467](../../../docs/src/appendix/resolved/scan-cost-taught-by-device-wakes.md))
+    waking: bool,
 }
 
 impl Drop for ScanRead {
     /// The read is done, on every way out
     fn drop(&mut self) {
-        self.pace.end_read(self.bytes, Instant::now());
+        self.pace.end_place(self.bytes, Instant::now(), self.waking);
     }
 }
 
@@ -345,6 +378,8 @@ impl TablePace {
             cost: AtomicU64::new(0),
             busy: Mutex::new(Busy {
                 in_flight: 0,
+                waking: 0,
+                wake_open: false,
                 since: Instant::now(),
                 time: Duration::ZERO,
                 bytes: 0,
@@ -359,7 +394,36 @@ impl TablePace {
             read_wait_ns: AtomicU64::new(0),
             take_waits: AtomicU64::new(0),
             take_wait_ns: AtomicU64::new(0),
+            wakes: false,
+            woken: AtomicU64::new(0),
         }
+    }
+
+    /// The same pace, its reads after the device was left idle taken for ones that may be waking it
+    /// or not: a solid state device's are, a rotational disk's never
+    /// ([item 467](../../../docs/src/appendix/resolved/scan-cost-taught-by-device-wakes.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `wakes` - Whether the device may sleep when its scans leave it idle
+    #[must_use]
+    pub fn with_wakes(mut self, wakes: bool) -> Self {
+        self.wakes = wakes;
+        self
+    }
+
+    /// Whether a scan read placed after the device was left idle is taken for one that may be
+    /// waking it (item 467)
+    #[must_use]
+    pub fn wakes(&self) -> bool {
+        self.wakes
+    }
+
+    /// The scan reads placed on the device that may have been waking it, whose time taught nothing
+    /// (item 467)
+    #[must_use]
+    pub fn wake_reads(&self) -> u64 {
+        self.woken.load(Ordering::Relaxed)
     }
 
     /// The device, by its number
@@ -563,13 +627,16 @@ impl TablePace {
         let turn = self.places.enter();
         // when it began to wait, if it had to, which the device's figures count (O155)
         let mut waiting: Option<Instant> = None;
+        // placed, and whether it may be waking the device (item 467), or given up
         let placed = loop {
             // a page nobody waits for any more reads nothing more (item 355)
             if watch.is_some_and(PageWatch::is_abandoned) {
-                break false;
+                break None;
             }
-            if turn.is_mine() && self.start_read(Instant::now()) {
-                break true;
+            if turn.is_mine() {
+                if let Some(waking) = self.place(Instant::now()) {
+                    break Some(waking);
+                }
             }
             waiting.get_or_insert_with(Instant::now);
             glommio::timer::sleep(SLOT_POLL).await;
@@ -581,44 +648,96 @@ impl TablePace {
             self.read_wait_ns
                 .fetch_add(u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
         }
-        if !placed {
-            return None;
-        }
+        let waking = placed?;
         Some(ScanRead {
             pace: self.clone(),
             bytes,
+            waking,
         })
     }
 
     /// Count a scan's read in flight on the device if there is room for it, adding up the busy
-    /// time to now first
+    /// time to now first, for a test that holds no place
     ///
     /// # Arguments
     ///
     /// * `now` - The time now
+    #[cfg(test)]
     fn start_read(&self, now: Instant) -> bool {
+        // placed or not, whether it may be waking the device aside
+        self.place(now).is_some()
+    }
+
+    /// Count a scan's read in flight on the device if there is room for it, adding up the busy
+    /// time to now first, and say whether it may be waking the device
+    /// ([item 467](../../../docs/src/appendix/resolved/scan-cost-taught-by-device-wakes.md))
+    ///
+    /// A read placed on a device that may sleep, after its scans left it idle [`WAKE_GAP`] or longer
+    /// with no foreground read in flight on it, may be waking it; so may every read placed before the
+    /// first such read ends, since each waits for the same wake. Returns none at the bound.
+    ///
+    /// # Arguments
+    ///
+    /// * `now` - The time now
+    fn place(&self, now: Instant) -> Option<bool> {
         let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
         // at the bound, nothing more is issued until one ends
         if busy.in_flight >= self.reads_bound {
-            return false;
+            return None;
         }
+        // on an idle device, the time since its last scan read ended, which no foreground read in
+        // flight shortens; beside reads in flight, whether they still wait for it to wake
+        let waking = if busy.in_flight == 0 {
+            let idle = now.saturating_duration_since(busy.since);
+            let asleep = self.wakes && idle >= WAKE_GAP && !self.busy();
+            busy.wake_open = asleep;
+            asleep
+        } else {
+            busy.wake_open
+        };
         self.add_busy(&mut busy, now);
         busy.in_flight += 1;
         busy.peak = busy.peak.max(busy.in_flight);
-        true
+        if waking {
+            busy.waking += 1;
+            self.woken.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(waking)
     }
 
     /// Count a scan's read done, its bytes toward what a byte of the device costs, learned again
-    /// once the window holds a mebibyte
+    /// once the window holds a mebibyte, for a test's read placed on a device that never sleeps
     ///
     /// # Arguments
     ///
     /// * `bytes` - What it read
     /// * `now` - The time now
+    #[cfg(test)]
     fn end_read(&self, bytes: u64, now: Instant) {
+        // a read that woke nothing
+        self.end_place(bytes, now, false);
+    }
+
+    /// Count a scan's read done, its bytes toward what a byte of the device costs unless it may
+    /// have been waking the device, learned again once the window holds a mebibyte
+    /// ([item 467](../../../docs/src/appendix/resolved/scan-cost-taught-by-device-wakes.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - What it read
+    /// * `now` - The time now
+    /// * `waking` - Whether it was placed as one that may be waking the device
+    fn end_place(&self, bytes: u64, now: Instant, waking: bool) {
         let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
         self.add_busy(&mut busy, now);
         busy.in_flight = busy.in_flight.saturating_sub(1);
+        // a waking read's end says the device answered awake, so no read placed after it waits for
+        // the wake, and its bytes are no part of the window, as its time was not
+        if waking {
+            busy.waking = busy.waking.saturating_sub(1);
+            busy.wake_open = false;
+            return;
+        }
         busy.bytes += bytes;
         // only a window of a mebibyte or more is learned from
         if busy.bytes < LEARN_BYTES {
@@ -646,10 +765,13 @@ impl TablePace {
     /// * `busy` - The device's reads in flight and busy time, locked
     /// * `now` - The time now
     fn add_busy(&self, busy: &mut Busy, now: Instant) {
-        // any read in flight makes the device busy for the scans, however many are
+        // any read in flight makes the device busy for the scans, however many are; the window
+        // learns only the time a read not waking the device was in flight (item 467)
         if busy.in_flight > 0 {
             let passed = now.saturating_duration_since(busy.since);
-            busy.time += passed;
+            if busy.in_flight > busy.waking {
+                busy.time += passed;
+            }
             self.busy_ns
                 .fetch_add(u64::try_from(passed.as_nanos()).unwrap_or(u64::MAX), Ordering::Relaxed);
         }
@@ -961,14 +1083,21 @@ impl Paces {
         if let Some(pace) = devices.iter().find(|pace| pace.device == device) {
             return Some(pace.clone());
         }
-        let pace = Arc::new(TablePace::new(
-            device,
-            self.shards,
-            self.ceiling,
-            self.trickle,
-            self.device_time,
-            self.device_reads,
-        ));
+        // a device that is no rotational disk may sleep when its scans leave it idle, so its reads
+        // after that may be waking it (item 467): read once, as the pace is made
+        let rotational = super::devices::probe::probe(path).is_ok_and(|facts| facts.rotational)
+            || super::devices::probe::test_rotational();
+        let pace = Arc::new(
+            TablePace::new(
+                device,
+                self.shards,
+                self.ceiling,
+                self.trickle,
+                self.device_time,
+                self.device_reads,
+            )
+            .with_wakes(!rotational),
+        );
         devices.push(pace.clone());
         Some(pace)
     }
@@ -1037,7 +1166,7 @@ impl ScanResources {
 
 #[cfg(test)]
 mod tests {
-    use super::{burst_of, PagePace, Paces, TablePace, CREDIT, LEARN_BYTES};
+    use super::{burst_of, PagePace, Paces, TablePace, CREDIT, LEARN_BYTES, WAKE_GAP};
     use glommio::LocalExecutorBuilder;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -1369,5 +1498,86 @@ mod tests {
             .expect("an executor")
             .join()
             .expect("the test ran");
+    }
+
+    /// A solid state device's scans that read it a few at a time between long idles, as an ordered
+    /// page of whole rows does on a mixed layout, teach it what its reads cost awake, never what its
+    /// wakes cost
+    /// ([item 467](../../../docs/src/appendix/resolved/scan-cost-taught-by-device-wakes.md))
+    ///
+    /// Each round leaves the device idle past a wake's gap, then one small read takes fourteen
+    /// milliseconds, a 970 EVO's wake from its deepest power state, and two large reads take a
+    /// millisecond each, awake. Taught every read, the device learned what its wakes cost too.
+    #[test]
+    fn a_read_that_wakes_its_device_teaches_it_nothing() {
+        // a device a temporary directory is on, which no test's override calls a disk
+        if super::super::devices::probe::test_rotational() {
+            return;
+        }
+        let dir = std::env::temp_dir();
+        if super::super::devices::probe::probe(&dir).is_ok_and(|facts| facts.rotational) {
+            return;
+        }
+        LocalExecutorBuilder::default()
+            .spawn(move || async move {
+                let paces = Paces::new(1, 1 << 30, 1 << 30, Duration::from_millis(75), 4);
+                let pace = paces.of(&dir).expect("a device");
+                // two rounds: an idle past the gap, a wake, then half a mebibyte read awake
+                for _ in 0..2 {
+                    glommio::timer::sleep(Duration::from_millis(80)).await;
+                    let wake = pace.read(4096, None).await.expect("a place");
+                    glommio::timer::sleep(Duration::from_millis(14)).await;
+                    drop(wake);
+                    for _ in 0..2 {
+                        let read = pace.read(256 << 10, None).await.expect("a place");
+                        glommio::timer::sleep(Duration::from_millis(1)).await;
+                        drop(read);
+                    }
+                }
+                // a mebibyte read awake in about four milliseconds, a timer's slack aside, where the
+                // wakes' twenty-eight would have made it seven times that
+                let cost = pace.time_of(LEARN_BYTES);
+                assert!(cost > 0, "a mebibyte read awake taught the device no cost");
+                assert!(
+                    cost < 10_000_000,
+                    "the device learned that a mebibyte costs {cost} ns: its wakes taught it"
+                );
+            })
+            .expect("an executor")
+            .join()
+            .expect("the test ran");
+    }
+
+    /// Every read placed while a waking read is in flight waits for the same wake and teaches
+    /// nothing, the first placed after it ends teaches; a foreground read in flight says the device is
+    /// awake; and a rotational disk is never taken to be waking, its seeks taught as they are
+    /// ([item 467](../../../docs/src/appendix/resolved/scan-cost-taught-by-device-wakes.md))
+    #[test]
+    fn a_wake_holds_the_reads_placed_during_it_and_no_more() {
+        let pace = TablePace::new(7, 1, 1 << 30, 1 << 30, Duration::from_millis(75), 4).with_wakes(true);
+        // idle past the gap: the first read may be waking it, and the one placed beside it waits too
+        let start = Instant::now() + WAKE_GAP;
+        assert_eq!(pace.place(start), Some(true));
+        assert_eq!(pace.place(start + Duration::from_micros(10)), Some(true));
+        // the first answers after fourteen milliseconds, the device awake, and what is placed now teaches
+        pace.end_place(4096, start + Duration::from_millis(14), true);
+        assert_eq!(pace.place(start + Duration::from_millis(14)), Some(false));
+        pace.end_place(4096, start + Duration::from_millis(15), true);
+        pace.end_place(LEARN_BYTES, start + Duration::from_millis(16), false);
+        // the window learned only the awake read's two milliseconds, the first of them beside a waking
+        // read still in flight, over its mebibyte
+        let learned = pace.time_of(LEARN_BYTES);
+        assert!((1_999_000..=2_001_000).contains(&learned), "a mebibyte costs {learned} ns");
+        assert_eq!(pace.wake_reads(), 2);
+        // a foreground read in flight says the device is awake, however long its scans left it
+        let later = start + Duration::from_secs(1);
+        let foreground = pace.foreground(0);
+        assert_eq!(pace.place(later), Some(false));
+        pace.end_place(4096, later, false);
+        drop(foreground);
+        // a rotational disk's read after any idle is taught as it is
+        let disk = TablePace::new(8, 1, 1 << 30, 1 << 30, Duration::from_millis(75), 4).with_wakes(false);
+        assert_eq!(disk.place(Instant::now() + Duration::from_secs(1)), Some(false));
+        assert!(!disk.wakes() && pace.wakes());
     }
 }

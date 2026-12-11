@@ -1655,7 +1655,7 @@ nodes:
       - integration: "`a_segment_merge_onto_a_corrupt_record_has_its_copy_repaired` passes every workspace run at six threads in `/optane/shoal-target` over several runs"
   - id: "I467"
     title: "Item 467: a covering page on titan's mixed layout reads at a fifteenth of the SSD layout's rate"
-    docs: ["../../../appendix/known-issues.md#467-a-covering-page-on-titans-mixed-layout-reads-at-a-fifteenth-of-the-ssd-layouts-rate"]
+    docs: ["../../../appendix/resolved/scan-cost-taught-by-device-wakes.md"]
     description:
       why: "On titan's day-major mixed layout, the index and maps on the 970 EVO and the archives on the disk, archived covering pages read 624 entries a second where the SSD layout's read 9,224, the SSD busy 8 to 14 ms a second against the scans' share of 75."
       what: "Why titan's SSD is paced at a cost a byte several times its reads' busy time on a mixed layout, after arms that read the disk, is known, and a covering page there reads at its SSD's share."

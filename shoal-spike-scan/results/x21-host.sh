@@ -9,6 +9,8 @@
 #   timed    insert100 on and probe with each apply's index work timed, MIX_ROUNDS rounds
 #   pages    the pages leg's four layouts (day ssd, day mixed, day disk, sensor mixed), PAGE_ROUNDS rounds; PAGE_LAYOUTS
 #            names some by their place in that list (comma separated, 0 day ssd), all four unless it is set
+#            I467: PAGE_ARMS runs only the archived arms it names, in its order (name:in_flight, comma separated:
+#            covering:1,each:16), and PAGE_SKIP_CHECK=1 reads nothing between the restarts and them
 #   trace    item 434: insert256 on and off, TRACE_ROUNDS rounds, each run with a tracer beside it as TRACE_PLAN says
 #            (events: bpftrace's interrupts, softirqs, vectors, timers, task work and syscalls on the shards' cpus,
 #            the cpus' SMIs and the APU's clocks each second; probes: probe.c on spare cpus of both CCDs, timing
@@ -463,8 +465,14 @@ for leg in $LEGS; do
                 i=0
                 while [ $i -lt "$pl_count" ]; do
                     set -- $(combo "$(echo $PAGE_LAYOUTS | cut -d' ' -f$(( (r - 1 + i) % pl_count + 1 )))")
+                    # I467: the archived arms named alone and in order (PAGE_ARMS, name:in_flight a comma apart), and
+                    # no check of the index before them (PAGE_SKIP_CHECK)
+                    pg_extra=""
+                    [ -n "${PAGE_ARMS:-}" ] && pg_extra="--archived-arms $PAGE_ARMS"
+                    [ -n "${PAGE_SKIP_CHECK:-}" ] && pg_extra="$pg_extra --skip-check"
+                    # shellcheck disable=SC2086
                     run "pages-$1-$2" pages --dir "$SSD/p" --disk-dir "$HDD/p" --disk-device "$DISK" \
-                        --layout "$1" --place "$2" --round $r
+                        --layout "$1" --place "$2" --round $r $pg_extra
                     i=$((i + 1))
                 done
                 r=$((r + 1))

@@ -39,7 +39,8 @@ judged as the first run was and set beside it:
 - **The reference cell is unchanged** on titan from the first exit's build to this one, every figure of three arms
   within.
 - **Of sixteen predictions eight held, six missed and two held in part**, and the run found two items:
-  - titan's covering pages on a mixed layout are paced far under their share (item 467);
+  - titan's covering pages on a mixed layout are paced far under their share (item 467, [since
+    resolved](../../appendix/resolved/scan-cost-taught-by-device-wakes.md));
   - on the Zen1 hosts an index step passes 100 µs on its own cpu about once in a hundred (item 468).
 
   M27 is not delivered until the user has decided on the misses ([below](#before-m27-is-delivered)).
@@ -235,16 +236,22 @@ maps lie and the archives do not.
   - *On europa*: about 64,000 on the SSD and day-major mixed layouts alike, and 72,745 sensor-major. Before #449 the
     mixed layouts' SSD was taught nothing by the index's reads, and read 290,170 and 345,687.
 - **Titan's day-major mixed covering page read 624 entries a second, a fifteenth of the same page on its SSD layout**
-  ([item 467](../../appendix/known-issues.md#467-a-covering-page-on-titans-mixed-layout-reads-at-a-fifteenth-of-the-ssd-layouts-rate)).
-  It read about as many index pages a page from the same SSD, 6.5 to 7.2, so 39 to 92 of them a second, the SSD busy 8
-  to 14 ms a second against the share's 75.
+  ([item 467](../../appendix/resolved/scan-cost-taught-by-device-wakes.md), since resolved).
+  It read about as many index pages a page from the same SSD, 6.5 to 7.2, so 39 to 92 of them a second, ~~the SSD busy 8
+  to 14 ms a second against the share's 75~~ the whole drive's busy time 8 to 14 ms a second, its root's I/O with it,
+  where the share is 75.
   - *Its rounds' resident covering pages*, before the restarts, read 5,367 a second [3,836, 9,020], where the SSD
     layout's read 8,340.
-  - *The archived covering pages* run last in a round, after `each`, `keys-ordered` and `keys-placed` read the disk with
-    the maps and the index on the SSD.
+  - *The archived covering pages* run ~~last in a round~~ after the index's check of whole rows, and in most rounds
+    after `each`, `keys-ordered` and `keys-placed` read the disk with the maps and the index on the SSD.
   - *Sensor-major*, whose `each` reads the disk a third as often a partition, read 4,315, between.
   - *Europa*, the same layouts in the same order, shows none of it.
-  - So the SSD's cost a byte was learned high on that layout; the cause is not traced.
+  - So the SSD's cost a byte was learned high on that layout; ~~the cause is not traced~~. **The cause, found since**
+    (2026-12-11): the 970 EVO sleeps when left idle and takes about 14 ms to answer the read that wakes it, and the
+    check's pages of whole rows left it idle between their disk seeks, so a third of their index and map reads were
+    wakes. The first window after the restart taught the SSD 942 ns a byte, and the covering pages paced at it read too
+    slowly to unlearn it. Since [Resolved #467](../../appendix/resolved/scan-cost-taught-by-device-wakes.md) a read that
+    may be waking a solid state device teaches it nothing.
 
 ## The side cluster
 
@@ -411,7 +418,7 @@ following or not.
 **Prediction 7** asked O197 to lift a disk's whole rows past a seek a partition. Day-major each partition's record lies
 apart, and a step's records read in one wave are still a seek each. Titan's disk layout read 4.2 index pages a page,
 where the first run's read 10.4, so its entries read more than the range. Titan's day-major mixed layout read a
-seventh of its floor (item 467).
+seventh of its floor (item 467, [since resolved](../../appendix/resolved/scan-cost-taught-by-device-wakes.md)).
 
 **Prediction 8** held its clause and missed its rate: beside the cell, the Zen1 SSDs teach a scan's reads seven times
 the cost they teach alone, and the share binds.
@@ -428,7 +435,7 @@ capture's and encode's on its own cpu.
 
 | Item | What | Where it stands |
 | --- | --- | --- |
-| [467](../../appendix/known-issues.md#467-a-covering-page-on-titans-mixed-layout-reads-at-a-fifteenth-of-the-ssd-layouts-rate) | A covering page on titan's day-major mixed layout reads 624 entries a second, a fifteenth of the SSD layout's, its SSD busy 8 to 14 ms a second | Open, Low: its cause not traced |
+| [467](../../appendix/resolved/scan-cost-taught-by-device-wakes.md) | A covering page on titan's day-major mixed layout reads 624 entries a second, a fifteenth of the SSD layout's, its SSD busy 8 to 14 ms a second | ~~Open, Low: its cause not traced~~ Resolved (2026-12-11): the 970 EVO's wakes taught its pace, and no longer do |
 | [468](../../appendix/known-issues.md#468-an-ordered-pages-index-step-holds-a-zen1-hosts-core-past-100-µs-on-its-own-cpu-about-once-in-a-hundred) | An ordered page's index step holds a Zen1 host's core past 100 µs on its own cpu, 0.35% to 1.9% of its steps | Open, Low: which part of a step is not known |
 
 The lab branch's phases of the index's long polls are not measured as the first run's were, since each timed future
@@ -450,7 +457,7 @@ Three costs are left, and each is the product's pace or the lab's slower hosts:
 - **The share's cost to the cell beside a long read of whole rows**: 1.19 times its read p99, 0.028 ms past W7's
   budget, the scans busy within their share.
 - **An index step of 256 entries on a Zen1 core**, past 100 µs about once in a hundred (item 468).
-- **What titan's SSD is taught on a mixed layout** (item 467).
+- ~~**What titan's SSD is taught on a mixed layout** (item 467).~~ Its wakes, which teach it nothing since [Resolved #467](../../appendix/resolved/scan-cost-taught-by-device-wakes.md).
 
 ## Before M27 is delivered
 
@@ -477,7 +484,7 @@ the user before M27 is delivered. These are put to the user:
 - **One cluster, one declared table, one row size**, as the first run's: a read of whole rows beside the cell still
   cannot finish within 1,200 s, 21% to 30% of its rows handed out.
 - **The in-process archived covering pages run after the arms that read whole rows**, as in the first run, so their
-  pace is what those arms taught (item 467 on titan).
+  pace is what those arms taught (item 467 on titan, [since resolved](../../appendix/resolved/scan-cost-taught-by-device-wakes.md)).
 - **The writes report's delta peak is negative still** (`-31.9` and `-85.3` MiB on europa's `on`), the first run's lab
   figure's bug; nothing is judged on it.
 - **Two runs on two days** set the declared sides' figures beside each other on europa, so a change of a few percent

@@ -237,6 +237,17 @@ reference cell was offered one load on every side, beside whole scans of a table
     **No kernel tested is cleared to poll through device-mapper.** Boot poll queues only where nothing polls an LVM
     or other device-mapper volume. A program that must poll files on XFS over LVM needs 7.0.0-41 or later, and
     never polls the volume itself.
+- **Know what your SSD's power states cost a sparse read.** Under the kernel's default autonomous power state
+  transitions (`nvme_core.default_ps_max_latency_us`, 100 ms), the lab's 970 EVO answers a 4 KiB read in about
+  120 µs while kept busy, about 0.4 ms after 120 ms idle, and about 14 ms after 300 ms or more, a disk seek's time
+  ([Resolved #467](../appendix/resolved/scan-cost-taught-by-device-wakes.md)).
+  - *What Shoal does about it.* A scan read placed on a solid state device its scans left idle 50 ms or more, with no
+    foreground read in flight, may be waking it, and teaches the device's pace nothing. A rotational disk's reads always
+    teach.
+  - *What it still costs.* A get of an archived row on a drive left idle pays the wake itself, and so does a scan's
+    sparse read. Where those latencies matter more than the drive's idle power, turn the states off for the drive
+    (`echo 0 > /sys/class/nvme/nvme0/power/pm_qos_latency_tolerance_us`, or `nvme_core.default_ps_max_latency_us=0` on
+    the kernel's command line). The lab leaves them on, so its figures are a default host's.
 
 ## What none of this can tell you
 

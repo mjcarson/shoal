@@ -1,0 +1,55 @@
+// I467: where a shard thread of the in-process X21 driver waits off its cpu, and what each device's requests take
+//
+// Run on a lab host while X21's pages leg reads whole rows from the disk with its index and maps on the SSD:
+//
+//   sudo bpftrace offcpu.bt > offcpu.txt
+//
+// - every stretch past 2 ms a shard thread (comm unnamed-N, the driver's glommio executors) spent off its cpu, by
+//   its state as it left (1 sleeping, 2 uninterruptible) and its kernel stack, with how long each was;
+// - each block device's requests from issue to completion, in µs, so an SSD read that took a disk seek's time can be
+//   told from one the drive answered at once but its thread saw late.
+
+tracepoint:sched:sched_switch
+/strncmp(args.prev_comm, "unnamed", 7) == 0 && args.prev_state != 0/
+{
+    // a shard thread leaving its cpu to wait: when, in what state, and from where
+    @off[args.prev_pid] = nsecs;
+    @state[args.prev_pid] = args.prev_state;
+    @stack[args.prev_pid] = kstack(14);
+}
+
+tracepoint:sched:sched_switch
+/@off[args.next_pid]/
+{
+    // back on a cpu: a wait past 2 ms counted by its state and stack, its length in µs
+    $took = (nsecs - @off[args.next_pid]) / 1000;
+    if ($took > 2000) {
+        @long_us[@state[args.next_pid], @stack[args.next_pid]] = hist($took);
+    }
+    delete(@off[args.next_pid]);
+    delete(@state[args.next_pid]);
+    delete(@stack[args.next_pid]);
+}
+
+tracepoint:block:block_rq_issue
+{
+    // a request issued to its device
+    @issued[args.dev, args.sector] = nsecs;
+}
+
+tracepoint:block:block_rq_complete
+/@issued[args.dev, args.sector]/
+{
+    // and done: its time by its device, major << 20 | minor
+    @rq_us[args.dev] = hist((nsecs - @issued[args.dev, args.sector]) / 1000);
+    delete(@issued[args.dev, args.sector]);
+}
+
+END
+{
+    // what is left in flight is not printed
+    clear(@off);
+    clear(@state);
+    clear(@stack);
+    clear(@issued);
+}

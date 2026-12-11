@@ -117,6 +117,10 @@ busy time, learned a cost, and then waited for their share.
   wave there.
 - **A learned cost outlives the scans that taught it.** [W43](../../future-work/scans/latency-levels.md) asks whether a
   scan's pace should bind at all while nothing else uses its device.
+- **A device's wakes taught it too.** A solid state drive left idle between a page's reads answered its next in a disk
+  seek's time, and on titan's mixed layout that taught the SSD forty times its cost. Since
+  [Resolved #467](scan-cost-taught-by-device-wakes.md) a read that may be waking a device that is no rotational disk
+  teaches nothing.
 - ~~**Not yet measured on the lab.** `m27-exit-again` runs the side cluster's rounds on the fixes: ordered scans alone as
   fast after a read of whole rows as after a restart, and no device past its share in a read's first minutes.~~
   **Measured on the lab** by [M27's exit again](../../future-work/scans/m27-exit-again.md#ordered-scans-alone) (2026-11-28), four rounds on the side

@@ -4218,3 +4218,16 @@ its devices, and its listings of resident rows ran in the load's short arm, judg
   side cluster.
 - **Why not yet.** The loop's added cost a row is a loaded row's under F158, and the shard thread's whole cost a row
   falls. Nothing waits on it.
+
+## A node's scan figures a device at a time
+
+Left by [Resolved #467](resolved/scan-cost-taught-by-device-wakes.md) (2026-12-11). A node's scan figures sum every
+device's busy time and waits, and carry only its dearest device's learned cost (`ScanFigures::cost_ps`). On a node
+whose index and maps lie on an SSD and its archives on a disk, that is the disk's, so the SSD's cost, which item 467
+found learned forty times too high, was in no record. It took a lab branch counting every device's pace to see it.
+
+- **What it would be.** Each device's pace in a node's figures, by its number or root: its learned cost, its scans'
+  busy time, its reads and takes that waited, and the reads taken for wakes (`TablePace::wake_reads`).
+- **Why not yet.** `ScanFigures` is one flat record every shard reports alike, merged by sum and maximum, and a list of
+  devices is a new shape for it, the stats TUI and the bench's reports. Nothing judged by a node's own figures waits
+  on it.
