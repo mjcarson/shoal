@@ -1857,13 +1857,14 @@ nodes:
       - integration: { text: "An in-process timing on europa reports the cpu each of its shards ran on, and none of them is a cpu the deployed tmdb node pins", test: "shoal/tests/fields_records.rs::what_a_listing_reads_an_entry", status: met }
   - id: "I473"
     title: "Item 473: rows read back past a node's floor under the workspace's load are evicted past the row's bound"
-    docs: ["../../../appendix/known-issues.md#473-rows-read-back-past-a-nodes-floor-under-the-workspaces-load-are-evicted-past-the-rows-bound"]
+    status: done
+    docs: ["../../../appendix/resolved/floor-read-back-bound.md"]
     description:
       why: "`resident_floor::a_node_past_its_floor_holds_its_rows_to_a_reserve` evicts 8,997 to 9,997 of 10,000 partitions over its read-back, past its bound of seven tenths, in every workspace run since Resolved #375's, and alone after on the Optane and btrfs since O165's, so it is no flake of the load."
       what: "Whether a slow read-back only meets more checks than the row allows for, counting a partition twice, or a pass evicts past three fifths of the reserve Resolved #338 holds it to, is known, and the row or the reserve fixed so it passes."
-      details: "Filed 2026-11-29 by Resolved #375's workspace run. Failing alone since O165's run (8,997 and 8,998 on two trees), on Resolved #453's tree (9,942 to 9,996), in O193's (9,997, alone after on btrfs 9,969), and again in O194's workspace run (2026-12-09, `c0f9742c`). The next failure must keep each pass's evictions with its pressure (`resident_passes`, `floor_passes`, by shard) across the read-back, which the row reads only before and after it."
+      details: "Filed 2026-11-29 by Resolved #375's workspace run. Failing alone since O165's run (8,997 and 8,998 on two trees), on Resolved #453's tree (9,942 to 9,996), in O193's (9,997, alone after on btrfs 9,969), and again in O194's workspace run (2026-12-09, `c0f9742c`). The next failure must keep each pass's evictions with its pressure (`resident_passes`, `floor_passes`, by shard) across the read-back, which the row reads only before and after it. Resolved 2026-12-12 (Resolved #473): the row's bound, not the reserve. A debug read-back of about 790 ms met three memory checks, each pass evicting the rows it had still to read, which it loaded again; every pass left three fifths of the reserve. The row now judges the read-back by the eviction list it leaves (`ReadVerb::Evictions` reports it); the read-back's slowdown since #338 is O226."
     acceptance:
-      - integration: "`a_node_past_its_floor_holds_its_rows_to_a_reserve` passes every workspace run at six threads in `/optane/shoal-target` and alone, or what it found is attributed and fixed"
+      - integration: { text: "`a_node_past_its_floor_holds_its_rows_to_a_reserve` passes every workspace run at six threads in `/optane/shoal-target` and alone, or what it found is attributed and fixed", test: "shoal/tests/resident_floor.rs::a_node_past_its_floor_holds_its_rows_to_a_reserve", status: met }
   - id: "I474"
     title: "Item 474: a merge folded a partition's pieces one at a time"
     status: done
@@ -2114,6 +2115,16 @@ nodes:
       details: "Found by I471's attribution (2026-12-12): 503 to 504 merge polls past 100 µs in 12 walk pages of a 64 MiB partition, about 100 µs of each look its rkyv validation. A bound of 256 KiB quadruples a partition's records and moves the benchmark config; skipping validation makes a wrongly written archive undefined behaviour rather than a refusal (F4, Resolved #368 and #470). rkyv offers no validation in steps. Taken up apart from I471 with the user."
     acceptance:
       - perf: "In page_holds' walk path no merge poll held most by look passes 100 µs (walk-long-polls)"
+  - id: "O226"
+    title: "O226 A get of archived partitions loads 2.2 times slower in a debug build than at Resolved #338, about 15% in release"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o226-a-get-of-archived-partitions-loads-22-times-slower-in-a-debug-build-than-at-resolved-338-about-15-in-release"]
+    description:
+      why: "A get of 1,000 archived partitions on one shard took 35 to 40 ms in a debug build at Resolved #338's commit and 76 to 81 ms on 2026-12-12, and 7.2 to 8.1 ms in release against 8.9 to 9.1; nothing says which change slowed it."
+      what: "The change that slowed a get's load of an archived partition since Resolved #338 is named, and its cost taken back or kept with a reason."
+      details: "Found by I473's attribution (2026-12-12): `resident_floor`'s first `read_all`, after a restart, timed a get at a time at `9a5fd046` and `8cb6ec87` on the Optane, three rounds a side alternating, europa's tmdb node running. In debug about 40 µs more a partition, which took item 473's read-back past the 250 ms memory check every run; in release about 1.2 µs. Not bisected; a sibling worktree's debug build of the row takes about a minute."
+    acceptance:
+      - perf: "A get of 1,000 archived partitions in release takes no longer than at Resolved #338's commit, or the cost is attributed and kept on purpose (archived-get-ms)"
 ---
 # Found on the way, any time
 

@@ -798,6 +798,7 @@
   - [468. An ordered page's index steps sized by their cost](appendix/resolved/ordered-index-steps-by-their-cost.md)
   - [469. A leader asks for its stalled copies' repairs in turn](appendix/resolved/stalled-copies-asked-in-turn.md)
   - [472. In-process timings placed off pinned cores](appendix/resolved/timings-placed-off-pinned-cores.md)
+  - [473. A read-back past the floor judged by the list it leaves](appendix/resolved/floor-read-back-bound.md)
   - [474. A partition's pieces folded in one pass](appendix/resolved/pieces-folded-in-one-pass.md)
   - [476. An overlay judged with its archive](appendix/resolved/overlay-judged-with-its-archive.md)
   - [480. Long views scroll to their end](appendix/resolved/long-views-scroll-to-their-end.md)

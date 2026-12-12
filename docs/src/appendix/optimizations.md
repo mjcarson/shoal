@@ -7379,3 +7379,15 @@ p999 39.5 against 39.3.
 | **Blocks** | Item 471, with O223 and O224 |
 | **Tradeoff** | As in its difficulty |
 | **Benchmark** | `page_holds`, `PAGE_HOLD_PATHS=walk`: no merge poll held most by `look` past 100 µs; for a smaller bound, `PAGE_HOLD_BOUNDS=256` beside 1024 |
+
+### O226. A get of archived partitions loads 2.2 times slower in a debug build than at Resolved #338, about 15% in release
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, not scheduled. Found by [Resolved #473](resolved/floor-read-back-bound.md)'s attribution (2026-12-12) |
+| **Impact** | **Measured, not attributed.** A get of 1,000 archived partitions of 1 KiB rows on one shard (`resident_floor`'s first `read_all`, after a restart; the Optane; europa with its tmdb node running; three rounds a side, alternating) took 35 to 40 ms in a debug build at `9a5fd046` (Resolved #338, 2026-11-05) and 76 to 81 ms at `8cb6ec87` (2026-12-12), and 7.2 to 8.1 ms in release against 8.9 to 9.1, the intervals disjoint. In release that is about 1.2 µs more a partition loaded; in debug about 40 µs, which took item 473's read-back past the 250 ms memory check every run. Nothing outside a test has been seen to suffer it |
+| **Difficulty** | Low to find, unknown to fix: a bisect of the same timing between the two commits, debug and release, the row's binary built at each in a sibling worktree with its own target dir (about a minute a debug build) |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing: item 473's row no longer rests on the read-back's speed |
+| **Tradeoff** | Unknown until attributed; a part of the debug build's slowdown may be checks a release build compiles away |
+| **Benchmark** | `resident_floor`'s first `read_all` timed a get at a time at both commits, debug and release; once attributed, a get-heavy workload of archived partitions on the lab as an A/B |

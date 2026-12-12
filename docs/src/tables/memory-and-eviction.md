@@ -36,7 +36,10 @@ four times what it was. Past `node_memory` by no more
 than the node's evictable rows hold, a pass runs as #149 has it. Past it by more, the node is **past
 its floor**: the check is counted (`floor_checks`) and warned of every ten seconds at most, and each
 shard holds its evictable rows to a **reserve** of an eighth of its budget, a pass above it
-(`floor_passes`) leaving three fifths of the reserve. A node whose resident set at ready, less its
+(`floor_passes`) leaving three fifths of the reserve. A read of more rows than the reserve holds, in
+order, loads every one of them from disk there: a pass between its gets evicts the least recently used,
+which are the rows it has still to reach ([Resolved #473](../appendix/resolved/floor-read-back-bound.md)).
+A node whose resident set at ready, less its
 rows and with object work and scans carved out, already reaches `node_memory` is refused by name
 before it is called ready.
 

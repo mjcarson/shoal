@@ -819,7 +819,9 @@ pub enum ReadVerb {
     /// How many gathers are resident, and the read counters
     Gathers,
     /// The eviction passes this shard ran, by what began them, and what they evicted
-    /// ([F104](../../../../docs/src/features/memory-in-a-capture.md)), for a test on a standalone node
+    /// ([F104](../../../../docs/src/features/memory-in-a-capture.md)), for a test on a standalone node;
+    /// with what its eviction list names now, `evictable_partitions` and `evictable_bytes`
+    /// ([item 473](../../../../docs/src/appendix/resolved/floor-read-back-bound.md))
     Evictions,
     /// The writes this shard shed, by what shed each
     /// ([item 357](../../../../docs/src/appendix/resolved/preload-sheds-waited-out.md)), for a test on a

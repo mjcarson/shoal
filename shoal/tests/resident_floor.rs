@@ -9,13 +9,16 @@
 //! node in process past its floor by moving its memory under it through
 //! `faults::override_node_memory`, which is process wide, so they run in a binary of their own,
 //! one at a time. A compacted segment's evictable marking, which reads a process wide count of
-//! its steps, runs here for the same reason (O159).
+//! its steps, runs here for the same reason (O159). A read-back past the floor is judged by the
+//! eviction list it leaves, since the checks it meets evict the rows it has still to read
+//! ([item 473](../../docs/src/appendix/resolved/floor-read-back-bound.md)).
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::client::Shoal;
 use shoal::server::conf::Conf;
 use shoal::server::faults;
+use shoal::server::memory;
 use shoal::server::replication::ReadVerb;
 use shoal::server::shard::EVICTED_PARTITIONS;
 use shoal::storage::FileSystem;
@@ -24,7 +27,7 @@ use shoal::ShoalPool;
 use shoal_derive::{db, ShoalUnsortedTable};
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 mod utils;
@@ -157,6 +160,108 @@ async fn read_all(client: &Shoal<FloorDbClient>) -> Result<u64, TestError> {
     Ok(found)
 }
 
+/// What a node's eviction figures and lists held at one moment of a read-back (item 473)
+#[derive(Debug, Clone, Copy)]
+struct Sample {
+    /// How long into the read-back it was taken, in milliseconds
+    ms: u128,
+    /// The passes begun past the floor
+    floor_passes: u64,
+    /// The partitions those passes evicted
+    floor_partitions: u64,
+    /// The passes begun by the process's resident memory
+    resident_passes: u64,
+    /// The partitions every shard of the process has evicted, under any pressure
+    evicted: u64,
+    /// The partitions the shards' eviction lists name
+    evictable_partitions: u64,
+    /// What those partitions hold, as their tables charged them
+    evictable_bytes: u64,
+}
+
+impl Sample {
+    /// Read a node's eviction figures and lists now
+    ///
+    /// # Arguments
+    ///
+    /// * `pool` - The node
+    /// * `start` - When the read-back began
+    fn take(pool: &ShoalPool<FloorDb>, start: Instant) -> Self {
+        // every shard's figures in one ask, so a sample costs the read-back one message a shard
+        let answers: Vec<serde_json::Value> = pool
+            .read_verb(None, ReadVerb::Evictions)
+            .expect("the shards answered")
+            .into_iter()
+            .map(|answer| answer.expect("a shard's evictions"))
+            .collect();
+        // one figure summed over the shards, zero where a build names none
+        let sum = |figure: &str| -> u64 { answers.iter().map(|answer| answer[figure].as_u64().unwrap_or(0)).sum() };
+        Sample {
+            ms: start.elapsed().as_millis(),
+            floor_passes: sum("floor_passes"),
+            floor_partitions: sum("floor_partitions"),
+            resident_passes: sum("resident_passes"),
+            evicted: evicted(),
+            evictable_partitions: sum("evictable_partitions"),
+            evictable_bytes: sum("evictable_bytes"),
+        }
+    }
+}
+
+/// A read-back's samples, a line each, for a failure's message
+///
+/// # Arguments
+///
+/// * `trace` - The samples, in the order they were taken
+fn render(trace: &[Sample]) -> String {
+    // one line a sample, its figures by name
+    trace
+        .iter()
+        .map(|sample| {
+            format!(
+                "\n  {:>5} ms: floor passes {} evicting {}, resident passes {}, evicted {}, listed {} holding {}",
+                sample.ms,
+                sample.floor_passes,
+                sample.floor_partitions,
+                sample.resident_passes,
+                sample.evicted,
+                sample.evictable_partitions,
+                sample.evictable_bytes
+            )
+        })
+        .collect()
+}
+
+/// Read every row back as `read_all` does, and sample the node's evictions before it and after each get
+///
+/// # Arguments
+///
+/// * `client` - The node's client
+/// * `pool` - The node
+async fn read_all_traced(
+    client: &Shoal<FloorDbClient>,
+    pool: &ShoalPool<FloorDb>,
+) -> Result<(u64, Vec<Sample>, Instant), TestError> {
+    // the rows found, and the node's figures as the read-back went
+    let mut found = 0u64;
+    let start = Instant::now();
+    let mut trace = vec![Sample::take(pool, start)];
+    let keys: Vec<u64> = (0..ROWS).collect();
+    for chunk in keys.chunks(1_000) {
+        // a thousand keys a get
+        let get = BlobGet::new(chunk.to_vec());
+        let mut answers = client.send(client.query().add(get)).await?;
+        while let Some(answer) = answers.next().await? {
+            if let Some(rows) = answer.access::<Blob>()? {
+                found += rows.len() as u64;
+            }
+        }
+        // and what the node had evicted and still listed once it answered
+        trace.push(Sample::take(pool, start));
+    }
+    Ok((found, trace, start))
+}
+
 /// One of a node's eviction figures, summed over its shards; zero where a build names none
 ///
 /// # Arguments
@@ -193,6 +298,12 @@ fn resident_bytes() -> usize {
 /// that floor: it evicts what its evictable rows hold above three fifths of it, once, and nothing
 /// after while they stay under it, though every check still finds the node past its memory and
 /// counts so. Read back, the rows are evicted to the reserve again, and no further.
+///
+/// The read-back meets a check about every quarter second, and a debug build's ten gets take
+/// longer than that: a pass between two of its gets evicts the least recently used rows, which are
+/// the ones it has still to read, and it loads them again. So what it evicts is bounded by what it
+/// loaded, not by one pass's share, and "no further" is read from the eviction list it leaves,
+/// never under three fifths of the reserve less a row (item 473).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_past_its_floor_holds_its_rows_to_a_reserve() -> Result<(), TestError> {
     let _turn = turn();
@@ -210,10 +321,12 @@ async fn a_node_past_its_floor_holds_its_rows_to_a_reserve() -> Result<(), TestE
     let (quiet_from, floor_passes) = (evicted(), figure(&pool, "floor_passes"));
     tokio::time::sleep(Duration::from_secs(1)).await;
     let quiet = (evicted() - quiet_from, figure(&pool, "floor_passes") - floor_passes);
-    // every row read back past the floor, then a settle
+    // every row read back past the floor, sampled a get at a time, then a settle
     let again_from = evicted();
-    assert_eq!(read_all(&client).await?, ROWS, "a row past the floor was not read back");
+    let (found, mut trace, start) = read_all_traced(&client, &pool).await?;
+    assert_eq!(found, ROWS, "a row past the floor was not read back");
     tokio::time::sleep(Duration::from_secs(1)).await;
+    trace.push(Sample::take(&pool, start));
     let again = evicted() - again_from;
     faults::override_node_memory(None);
     // no pass begun to bring the node under, which its rows never could
@@ -231,10 +344,34 @@ async fn a_node_past_its_floor_holds_its_rows_to_a_reserve() -> Result<(), TestE
     assert!(first_checks >= 2, "only {first_checks} checks found the node past its floor");
     // nothing more while the rows stay under it
     assert_eq!(quiet, (0, 0), "a node under its reserve evicted (partitions, passes) {quiet:?}");
-    // and rows read back are evicted to it again, no further
+    // the read-back's samples, kept with any failure's output: before its first get, and after the settle
+    eprintln!("the read-back past the floor:{}", render(&trace));
+    let (from, to) = (trace[0], trace[trace.len() - 1]);
+    // rows read back are evicted again, never by a pass begun by the node's resident memory
+    assert!(again > 0, "rows read back past the floor were never evicted:{}", render(&trace));
+    assert_eq!(
+        to.resident_passes, from.resident_passes,
+        "the read-back met passes by the node's resident memory:{}",
+        render(&trace)
+    );
+    // and every pass the read-back met left three fifths of the reserve, so the list it leaves holds
+    // at least that less the row a pass stopped at, and no more than the reserve the settle's checks
+    // hold it to; a row taken at twice the mean charge, since rows' charges differ by a few bytes
+    let reserve = memory::reserve(SHARD_MEMORY) as u64;
+    let row = 2 * to.evictable_bytes / to.evictable_partitions.max(1);
     assert!(
-        again > 0 && again <= ROWS * 7 / 10,
-        "rows read back past the floor lost {again} of {ROWS} partitions"
+        to.evictable_bytes + row > reserve / 5 * 3 && to.evictable_bytes <= reserve,
+        "rows read back past the floor were evicted to {} bytes, outside three fifths of a reserve of {reserve} \
+         and the reserve:{}",
+        to.evictable_bytes,
+        render(&trace)
+    );
+    // each partition evicted at most once for each time it was listed: before the read-back, or
+    // loaded by it, which reads every key once
+    assert!(
+        again <= from.evictable_partitions + ROWS - to.evictable_partitions,
+        "rows read back past the floor lost {again} of {ROWS} partitions, more than were listed or loaded:{}",
+        render(&trace)
     );
     pool.exit()?;
     drop(client);

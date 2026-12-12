@@ -220,7 +220,7 @@ eviction list (12 to 13 MiB). "Unnamed" is the resident set less all four, which
 
 | Test | Where | Breaks if |
 | --- | --- | --- |
-| `a_node_past_its_floor_holds_its_rows_to_a_reserve` | `shoal/tests/resident_floor.rs` | A node past its floor evicts at every check again, evicts below its reserve, or stops counting the checks |
+| `a_node_past_its_floor_holds_its_rows_to_a_reserve` | `shoal/tests/resident_floor.rs` | A node past its floor evicts at every check again, evicts below its reserve, or stops counting the checks. Since [Resolved #473](floor-read-back-bound.md) a read-back past the floor is judged by the eviction list it leaves, not by one pass's share, since the checks a slow read-back meets evict the rows it has still to read: it breaks if a pass evicts past three fifths of the reserve or the settle leaves the list over it |
 | `a_node_its_rows_can_bring_under_still_evicts_them` | same | The floor's judgement swallows a pass the node's rows could bring it under with (#149's) |
 | `a_node_whose_floor_leaves_its_rows_nothing_refuses_to_start` | same | A node whose floor fills its memory starts, or is refused without naming the setting and its resident set |
 | `a_node_past_its_floor_evicts_only_above_its_reserve` | `shoal-core/src/server/memory.rs` | The judgement past the floor evicts at or under the reserve, or a pass there leaves anything but three fifths of it |

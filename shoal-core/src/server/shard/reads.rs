@@ -751,8 +751,22 @@ where
                 .detach();
                 Ok(serde_json::json!({ "releasing": held }))
             }
-            // the eviction passes this shard ran, by what began them
-            ReadVerb::Evictions => Ok(serde_json::to_value(self.evictions).unwrap_or_default()),
+            // the eviction passes this shard ran, by what began them, and what its eviction list names
+            // now, so a test can read what a pass past the floor left (item 473)
+            ReadVerb::Evictions => {
+                // the passes, as the node's figures count them
+                let mut figures = serde_json::to_value(self.evictions).unwrap_or_default();
+                // and the list's partitions and what they hold, as their tables charged them
+                let (partitions, bytes) = {
+                    let lru = self.lru.borrow();
+                    (lru.len(), lru.bytes())
+                };
+                if let Some(map) = figures.as_object_mut() {
+                    map.insert("evictable_partitions".into(), partitions.into());
+                    map.insert("evictable_bytes".into(), bytes.into());
+                }
+                Ok(figures)
+            }
             // the writes this shard shed, by what shed each, read on its own thread (item 357)
             ReadVerb::WriteSheds => Ok(serde_json::to_value(crate::server::sheds::figures()).unwrap_or_default()),
             // what this shard's walk pages did, the node's scan budget and pace as it reads them (F130)
