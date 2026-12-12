@@ -203,11 +203,12 @@ sets `storage.default.filesystem.throughput_sensitive.archive_pass_interval` on 
   ([Resolved #361](lost-archive-skipped.md)).
 - **Two copies of three that lost the same records** leave no trusted majority, and their repair is
   `Unresolved` for an operator, as any quarantine without one is.
-- **Several groups quarantined at once on one leader are repaired 30 s apart**:
-  [item 469](../known-issues.md#469-several-groups-quarantined-at-once-on-one-leader-are-repaired-thirty-seconds-apart),
-  found by the leader's row. `repair_stalled_copies` proposes each due group's repair at one map version,
+- ~~**Several groups quarantined at once on one leader are repaired 30 s apart**:
+  item 469, found by the leader's row. `repair_stalled_copies` proposes each due group's repair at one map version,
   so every proposal after the first is refused stale and waits out its retry. One lost file quarantines
-  every group its shard hosts, so this fix makes it matter.
+  every group its shard hosts, so this fix makes it matter.~~ Resolved by
+  [Resolved #469](stalled-copies-asked-in-turn.md): a shard asks for one group's repair at a time and reads each
+  answer, and an ask refused stale is asked again once its map has moved past it.
 
 ## Tests
 

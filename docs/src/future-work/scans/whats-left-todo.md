@@ -1367,9 +1367,11 @@ never repaired from its peers. It waits on no gate. It is fixed (2026-11-28): a 
 cut that meets the lost file quarantines the copy `Unreadable`, and a scrub's digest counts the lost
 records, resident ones too, so its group's leader repairs it with no operator, and its box is green
 ([Resolved #363](../../appendix/resolved/lost-archive-repaired.md)).
-[Item 469](../../appendix/known-issues.md#469-several-groups-quarantined-at-once-on-one-leader-are-repaired-thirty-seconds-apart)
-was found by its leader's row: a shard that leads several groups quarantined at once repairs them 30 s
-apart, every proposal after the first refused at a stale version. It waits on no gate.
+Item 469 was found by its leader's row: a shard that leads several groups quarantined at once repairs them
+30 s apart, every proposal after the first refused at a stale version. It waits on no gate. It is fixed
+(2026-12-11): a shard asks for one group's repair at a time and reads each answer, and an ask refused stale
+is asked again once its map has moved past it, and its box is green
+([Resolved #469](../../appendix/resolved/stalled-copies-asked-in-turn.md)).
 [Item 370](../../appendix/resolved/scan-partition-past-its-budget.md) and
 [item 371](../../appendix/resolved/scan-page-over-dead-partitions.md) were found by reading the walk while
 [X19](spikes.md#x19-the-edges) was planned (2026-11-07): a partition past half the scan budget, which a

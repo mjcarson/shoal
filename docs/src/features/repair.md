@@ -143,7 +143,9 @@ copy **stalls**:
   false, stalled: true` in the report. A stalled start keeps its slot with no handle
   (`start_failed`) and still answers its repair's snapshot, quarantine, applied and digest RPCs.
 - The group's leader proposes a `Repair` of the group as the process (principal
-  `stalled-copy`, at most every 30 s per group) when a member is committed `Unreadable`. The
+  `stalled-copy`, at most every 30 s per group) when a member is committed `Unreadable`. A shard
+  asks for one group at a time and reads each answer; an ask refused for a stale version is asked
+  again once its map has moved past it ([Resolved #469](../appendix/resolved/stalled-copies-asked-in-turn.md)). The
   judge makes every stalled member a target without comparing it, and it is installed from the
   leader like any target, restarted with no handle to stop if its start stalled.
 - `cluster.repair.unreadable: false` leaves the copy stalled and quarantined for an operator's

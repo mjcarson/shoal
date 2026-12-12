@@ -27,7 +27,7 @@ use crate::server::control::repair::{
     DigestSummary, GroupRepair, Quarantine, QuarantineAction, QuarantineReason, RepairMode,
     RepairOutcome, RepairPhase,
 };
-use crate::server::control::types::{ControlCommand, ControlResponse};
+use crate::server::control::types::{ControlCommand, ControlResponse, RefusalKind};
 use crate::server::database::ShoalDatabase;
 use crate::server::messages::ServerMsg;
 use crate::server::replication::{
@@ -202,7 +202,10 @@ pub async fn scrub_group<D: ShoalDatabase>(
 
 /// The least time between two repairs a leader asks for the same stalled member's group
 ///
-/// A repair that failed - the member out of reach, say - is asked for again after this.
+/// A repair that failed - the member out of reach, say - is asked for again after this. An ask
+/// refused for a version the cluster had moved past is not: it is asked again once the asking
+/// shard's map has moved past that version
+/// ([Resolved #469](../../../../docs/src/appendix/resolved/stalled-copies-asked-in-turn.md)).
 pub const STALL_REPAIR_RETRY: Duration = Duration::from_secs(30);
 
 /// The directory under `wal/Shard-N/` a quarantined copy's marker lives in
@@ -1399,6 +1402,14 @@ where
     /// its leader asks for a `Repair` of the group as the process, once a group has no repair
     /// or move open and at most every [`STALL_REPAIR_RETRY`]
     /// ([Resolved #160](../../../../docs/src/appendix/resolved/unreadable-partition-stalls-one-copy.md)).
+    ///
+    /// One group is asked for at a time, and its answer read before the next: every ask is written
+    /// against the map's version, which the one before it moves, so several asked in one pass
+    /// were all refused stale but the first and waited out their retry. The next ask waits for the
+    /// map to reach the version the last answer said the cluster was at, and an ask refused stale,
+    /// by anything committed before it, is asked again once the map has moved past the version it
+    /// was refused at, not after the retry
+    /// ([Resolved #469](../../../../docs/src/appendix/resolved/stalled-copies-asked-in-turn.md)).
     pub(super) fn repair_stalled_copies(&mut self) {
         let enabled = self
             .conf
@@ -1413,10 +1424,16 @@ where
         let Some(control) = self.control.clone() else {
             return;
         };
+        let loop_tx = self.shard_local_tx.clone();
         let now = Instant::now();
         let Some(replication) = self.replication.as_mut() else {
             return;
         };
+        // one ask at a time: the next waits for this one's answer, and for the map to reach the
+        // version that answer said the cluster was at, where an ask can land
+        if replication.stall_repair_asking.is_some() || map.version < replication.stall_repair_floor {
+            return;
+        }
         let mut due = Vec::new();
         for (group, slot) in &replication.groups {
             // only a group's leader asks
@@ -1450,22 +1467,94 @@ where
             }
             due.push((*group, slot.spec.table, slot.spec.tablets.first().copied().unwrap_or(0)));
         }
-        for (group, table, tablet) in due {
-            replication.next_stall_repair.insert(group, now + STALL_REPAIR_RETRY);
-            let (reply, _rx) = kanal::bounded(1);
-            let command = ControlCommand::Repair {
-                op: Uuid::new_v4(),
-                principal: "stalled-copy".to_string(),
-                expected_version: map.version,
-                table,
-                tablet: Some(tablet),
-                mode: RepairMode::Repair,
-                source: None,
-                release: false,
-            };
-            event!(Level::WARN, msg = "asking for the repair of a member that stalled on an unreadable partition", group = %group, table = %table);
-            let _ = control.try_send(ControlRequest::Propose { command, reply });
+        // the least group first, so every pass takes the groups in one order
+        let Some((group, table, tablet)) = due.into_iter().min_by_key(|(group, _, _)| *group) else {
+            return;
+        };
+        replication.next_stall_repair.insert(group, now + STALL_REPAIR_RETRY);
+        let version = map.version;
+        let (reply, answer) = kanal::bounded(1);
+        let command = ControlCommand::Repair {
+            op: Uuid::new_v4(),
+            principal: "stalled-copy".to_string(),
+            expected_version: version,
+            table,
+            tablet: Some(tablet),
+            mode: RepairMode::Repair,
+            source: None,
+            release: false,
+        };
+        event!(Level::WARN, msg = "asking for the repair of a member that stalled on an unreadable partition", group = %group, table = %table, version);
+        if control.try_send(ControlRequest::Propose { command, reply }).is_err() {
+            // nothing will answer, so nothing is waited on; the retry asks again
+            event!(Level::WARN, msg = "an ask for a stalled member's repair was not proposed", group = %group);
+            return;
         }
+        replication.stall_repair_asking = Some(group);
+        // the answer is read, where it used to be dropped unread and a stale refusal waited out
+        // the retry, and handed back to the shard's loop
+        let answer = answer.to_async();
+        glommio::spawn_local(async move {
+            // the version the cluster is at, by the answer, and whether to ask again soon
+            let (floor, stale) = match answer.recv().await {
+                Ok(Ok(ControlResponse::Applied { topology_version })) => (topology_version, false),
+                Ok(Ok(ControlResponse::Refused {
+                    kind: RefusalKind::StaleVersion,
+                    ..
+                })) => {
+                    event!(Level::INFO, msg = "an ask for a stalled member's repair was written at a version passed, and is asked again", group = %group, version);
+                    (version.saturating_add(1), true)
+                }
+                Ok(Ok(other)) => {
+                    event!(Level::WARN, msg = "an ask for a stalled member's repair was refused", group = %group, answer = ?other);
+                    (version, false)
+                }
+                Ok(Err(error)) => {
+                    event!(Level::WARN, msg = "an ask for a stalled member's repair was not proposed", group = %group, %error);
+                    (version, false)
+                }
+                Err(_) => {
+                    event!(Level::WARN, msg = "an ask for a stalled member's repair was dropped unanswered", group = %group);
+                    (version, false)
+                }
+            };
+            let _ = loop_tx
+                .send(ServerMsg::StallRepairAnswered {
+                    group,
+                    floor,
+                    stale,
+                })
+                .await;
+        })
+        .detach();
+    }
+
+    /// Take the control plane's answer to this shard's ask for a stalled member's repair
+    ///
+    /// The next group is asked for once this shard's map reaches the version the answer said the
+    /// cluster was at. A group refused for a version the cluster had moved past is asked again
+    /// then too, not after the retry; every other answer leaves its group to the retry
+    /// ([Resolved #469](../../../../docs/src/appendix/resolved/stalled-copies-asked-in-turn.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `group` - The group asked for
+    /// * `floor` - The least version the cluster is at, by the answer
+    /// * `stale` - Whether it was refused for a version the cluster had moved past
+    pub(super) fn handle_stall_repair_answered(&mut self, group: GroupId, floor: u64, stale: bool) {
+        if let Some(replication) = self.replication.as_mut() {
+            // the ask is answered, so another may go once the map has caught up with it
+            if replication.stall_repair_asking == Some(group) {
+                replication.stall_repair_asking = None;
+            }
+            replication.stall_repair_floor = replication.stall_repair_floor.max(floor);
+            // a stale refusal is asked again at the next version, not after the retry
+            if stale {
+                replication.next_stall_repair.remove(&group);
+            }
+        }
+        // the next group, or this one again, if the map has moved
+        self.repair_stalled_copies();
     }
 
     /// Propose a scheduled scrub of every group this shard leads that is due one

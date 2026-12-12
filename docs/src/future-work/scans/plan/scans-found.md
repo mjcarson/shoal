@@ -1717,12 +1717,14 @@ nodes:
         - { name: "cost a key of an index step on its own cpu, europa, ns", key: "index-step-ns-a-key-europa", better: lower, before: [148.6, 144.6, 149.8], after: [103.8, 101.5, 105.4] }
   - id: "I469"
     title: "Item 469: several groups quarantined at once on one leader are repaired 30 s apart"
-    docs: ["../../../appendix/known-issues.md#469-several-groups-quarantined-at-once-on-one-leader-are-repaired-thirty-seconds-apart"]
+    status: done
+    docs: ["../../../appendix/resolved/stalled-copies-asked-in-turn.md"]
     description:
       why: "A shard leading several groups whose copies are committed `Unreadable` proposes each group's repair at one map version, so every proposal after the first is refused stale and waits out the 30 s retry; one lost archive quarantines every group its shard hosts."
-      what: "Every group a shard leads with a copy quarantined `Unreadable` is repaired as soon as the repair before it is committed, not 30 s later."
+      what: "A shard asks for one stalled member's repair at a time and reads every answer, and an ask refused for a stale version is asked again once its map has moved past it, so every group it leads with a copy quarantined `Unreadable` is repaired in seconds, not 30 s apart."
+      details: "Resolved 2026-12-11: `repair_stalled_copies` asks for the least due group alone, nothing while an ask is unanswered (`stall_repair_asking`); a task reads the answer and hands it to the shard's loop (`StallRepairAnswered`); the next ask waits for the map to reach the version the answer named (`stall_repair_floor`), and a `StaleVersion` refusal clears the group's retry, so it is asked again then. The control state applies nothing differently, so no wire version moves."
     acceptance:
-      - integration: "Two groups one node leads, quarantined `Unreadable` at once, are both repaired well inside 30 s"
+      - integration: { text: "Two groups one node leads, quarantined `Unreadable` at once, are both repaired well inside 30 s", test: "shoal/tests/cluster_fixture.rs::stalled_copies_of_two_groups_one_node_leads_are_repaired_together", status: met }
   - id: "I471"
     title: "Item 471: a page's merge polls hold their shard past 100 µs about forty times a 64 MiB page"
     docs: ["../../../appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page"]

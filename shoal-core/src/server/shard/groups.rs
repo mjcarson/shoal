@@ -718,6 +718,15 @@ pub(super) struct Replication<D: ShoalDatabase> {
     /// When each group this shard leads may next ask for the repair of a stalled member
     /// ([Resolved #160](../../../../docs/src/appendix/resolved/unreadable-partition-stalls-one-copy.md))
     pub(super) next_stall_repair: HashMap<GroupId, Instant>,
+    /// The group whose stalled member's repair this shard asked for and has had no answer on
+    ///
+    /// One at a time, so the next is written at the version the one before it moved to
+    /// ([Resolved #469](../../../../docs/src/appendix/resolved/stalled-copies-asked-in-turn.md)).
+    pub(super) stall_repair_asking: Option<GroupId>,
+    /// The least map version this shard's next ask for a stalled member's repair may be written
+    /// against: the version its last answer said the cluster had reached, so no ask is written
+    /// where it is sure to be refused stale
+    pub(super) stall_repair_floor: u64,
     /// The digest task of each group's newest scrub still reading its cut, with its operation
     /// and index, so a newer scrub of the group cancels it
     /// ([Resolved #164](../../../../docs/src/appendix/resolved/replayed-scrub-cuts.md))
@@ -896,6 +905,8 @@ where
             driven: HashMap::new(),
             next_scrub: HashMap::new(),
             next_stall_repair: HashMap::new(),
+            stall_repair_asking: None,
+            stall_repair_floor: 0,
             digest_tasks: HashMap::new(),
             driving_moves: HashSet::new(),
             driven_moves: HashMap::new(),

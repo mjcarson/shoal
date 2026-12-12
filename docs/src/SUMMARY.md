@@ -796,6 +796,7 @@
   - [466. Setup writes refused by a hop are asked again](appendix/resolved/setup-writes-asked-again.md)
   - [467. A device's scan cost no longer taught by its wakes](appendix/resolved/scan-cost-taught-by-device-wakes.md)
   - [468. An ordered page's index steps sized by their cost](appendix/resolved/ordered-index-steps-by-their-cost.md)
+  - [469. A leader asks for its stalled copies' repairs in turn](appendix/resolved/stalled-copies-asked-in-turn.md)
   - [474. A partition's pieces folded in one pass](appendix/resolved/pieces-folded-in-one-pass.md)
   - [476. An overlay judged with its archive](appendix/resolved/overlay-judged-with-its-archive.md)
   - [480. Long views scroll to their end](appendix/resolved/long-views-scroll-to-their-end.md)

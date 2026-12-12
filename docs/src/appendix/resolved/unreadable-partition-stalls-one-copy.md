@@ -79,7 +79,10 @@ shard and node do not.
   judgement to do so, since the copy said so of itself. The group's leader proposes that `Repair`
   itself (`repair_stalled_copies`, as the process, at most every 30 s per group) for any group
   with a member committed `Unreadable`. `cluster.repair.unreadable: false` turns that off, and
-  then the copy waits for an operator's `Repair`.
+  then the copy waits for an operator's `Repair`. Since [Resolved #469](stalled-copies-asked-in-turn.md)
+  a shard asks for one group at a time and reads each answer, and an ask refused for a stale version
+  is asked again once its map has moved past it, not after the 30 s; ~~every due group was asked for in
+  one pass, and all but the first were refused stale and waited out the retry~~.
 - **The install restarts the copy.** `restart_group_for_install` starts a stalled copy with no
   handle to stop, clears the stall with the new `MachineState`, and clears `core_dead`. A new
   handle clears `core_dead` in `handle_group_up` too: it used to outlive the core it described.

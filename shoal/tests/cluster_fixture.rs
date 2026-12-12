@@ -24830,6 +24830,176 @@ async fn a_leader_that_lost_an_archive_hands_its_lead_on_and_is_repaired() -> Re
     Ok(())
 }
 
+/// Wait until the committed state names every one of some groups among a member's quarantined copies
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `node` - The member
+/// * `groups` - The groups, as the groups view numbers them
+/// * `within` - How long to wait
+fn wait_copies_quarantined(
+    cluster: &mut Cluster,
+    node: usize,
+    groups: &[u64],
+    within: Duration,
+) -> Result<serde_json::Value, FixtureError> {
+    let deadline = std::time::Instant::now() + within;
+    let id = cluster.node_ids()[node].clone();
+    loop {
+        // the member's record as node zero's committed state holds it
+        let members = cluster.members(0)?;
+        let member = members["members"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|member| member["record"]["node"] == id)
+            .cloned()
+            .unwrap_or_default();
+        // every group named among its quarantined copies
+        let named = groups.iter().all(|group| {
+            member["quarantined"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|copy| copy["group"].as_u64() == Some(*group))
+        });
+        if named {
+            return Ok(member);
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(FixtureError::NotReady(format!(
+                "node {node}'s committed quarantines never named every group of {groups:x?}: {member}"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The copies of two groups one node leads, stalled on unreadable partitions at once, are both repaired
+/// well inside the 30 s a refused ask waits (item 469)
+///
+/// Node zero's lead weight puts every Note group's lead on it, and node one's copies of two of
+/// them are stalled together, each on a corrupt record an update has to read, as
+/// `an_unreadable_partition_stalls_one_copy_and_repairs_it` stalls one. Before item 469 the leader's
+/// shard asked for both repairs in one pass at the map's one version: the first moved the version,
+/// the second was refused stale with nobody reading the refusal, and it was asked again only after
+/// `STALL_REPAIR_RETRY`, 30 s on. Now a shard asks for one at a time and reads each answer, and a
+/// stale refusal is asked again once its map has moved past it, so both are lifted in seconds.
+#[tokio::test(flavor = "multi_thread")]
+async fn stalled_copies_of_two_groups_one_node_leads_are_repaired_together(
+) -> Result<(), FixtureError> {
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .lane_links(true)
+        .checkpoint_entries(8)
+        .retained_entries(64)
+        .write_timeout(Duration::from_secs(3))
+        .repair_timeout(Duration::from_secs(30))
+        .query_deadline(Duration::from_secs(3))
+        .lead_weight(0, 1000)
+        .lead_weight(1, 1)
+        .lead_weight(2, 1)
+        .start()
+        .await?;
+    let ok = |error: shoal::client::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let addr0 = cluster.node(0).endpoints.client.to_string();
+    let client = pinned(&addr0).await.map_err(ok)?;
+    let hashed = |key: u64| {
+        <Note as shoal::shared::traits::PartitionKeySupport>::get_partition_key_from_values(&key)
+    };
+    seed_checkpointed_notes(&mut cluster, &client, 35_000..35_060).await?;
+    // two Note groups node zero leads, once the balancer has handed it their leads
+    let leader_id = cluster.node_ids()[0].clone();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let led: Vec<u64> = loop {
+        let view = groups_of(&mut cluster, 0)?;
+        let led: Vec<u64> = view["shards"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|shard| shard["groups"].as_array().into_iter().flatten())
+            .filter(|group| group["table_name"] == "Note" && group["leader"]["node"] == leader_id)
+            .filter_map(|group| group["group"].as_u64())
+            .collect();
+        if led.len() >= 2 {
+            break led;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "node zero, at a lead weight of 1000, never led two Note groups: {view}"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    let groups = [led[0], led[1]];
+    // a seeded key of each, whose record node one's copy is made unable to read
+    let mut keys = Vec::with_capacity(2);
+    for group in groups {
+        let key = first_key_of(&mut cluster, &format!("{group:016x}"), 35_000..35_060)?;
+        keys.push(key);
+    }
+    for key in &keys {
+        let answer = cluster
+            .node_mut(1)
+            .command(&format!("CORRUPT Note {:016x}", hashed(*key)))?;
+        assert_eq!(answer["ok"]["fault"], "corrupt", "{answer}");
+    }
+    // an update of each through node zero at once: node one's applies of both have to read a
+    // corrupt record, so both of its copies stall together; each asked again under its identity
+    // if a lead moved under it
+    let update = |key: u64| cluster::schema::NoteUpdate {
+        partition_key: key,
+        text: Some(format!("updated-{key}")),
+    };
+    let options = setup_send();
+    let (first, second) = tokio::join!(
+        client.send_one_with(update(keys[0]), &options),
+        client.send_one_with(update(keys[1]), &options)
+    );
+    say_retried("the first update", first.map_err(ok)?.attempts());
+    say_retried("the second update", second.map_err(ok)?.attempts());
+    // both copies committed quarantined as unreadable, node one still serving
+    let quarantined = wait_copies_quarantined(&mut cluster, 1, &groups, Duration::from_secs(30));
+    assert_eq!(cluster.node(1).failure(), None, "node one stopped");
+    let member = quarantined?;
+    assert!(
+        member["quarantined"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .all(|copy| copy["reason"] == "Unreadable"),
+        "{member}"
+    );
+    // node zero repairs both with nobody asking, the second well inside the 30 s a refused ask
+    // waited before item 469
+    let stalled = Instant::now();
+    wait_member_quarantined(&mut cluster, 1, false, Duration::from_secs(90))?;
+    let took = stalled.elapsed();
+    assert!(
+        took < Duration::from_secs(20),
+        "node one's two stalled copies took {took:?} to be repaired: the second waited out the retry"
+    );
+    let view = groups_of(&mut cluster, 1)?;
+    assert_eq!(view["quarantined"], 0, "{view}");
+    assert!(
+        view["snapshots"]["installed"].as_u64().unwrap_or(0) >= 2,
+        "both copies were not installed onto node one: {}",
+        view["snapshots"]
+    );
+    // the repaired copies serve both updates, and hold what their peers hold
+    let addr1 = cluster.node(1).endpoints.client.to_string();
+    for key in &keys {
+        wait_note_routed(&addr1, *key, &format!("updated-{key}"), Duration::from_secs(20)).await?;
+    }
+    wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
+    for id in 0..3 {
+        assert_eq!(cluster.node(id).failure(), None, "node {id} died");
+    }
+    eprintln!("node one's two stalled copies were repaired in {took:?}");
+    Ok(())
+}
+
 /// Every `.snap` file under a backup directory
 ///
 /// # Arguments

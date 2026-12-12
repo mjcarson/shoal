@@ -8450,6 +8450,13 @@ where
                 ServerMsg::RepairDone { op, group, phase } => {
                     self.handle_repair_done(op, group, phase)
                 }
+                // an answer to this shard's ask for a stalled member's repair, so the next is asked
+                // ([Resolved #469](../../../docs/src/appendix/resolved/stalled-copies-asked-in-turn.md))
+                ServerMsg::StallRepairAnswered {
+                    group,
+                    floor,
+                    stale,
+                } => self.handle_stall_repair_answered(group, floor, stale),
                 // a backup driver or a restore driver finished with a group
                 // ([F49](../../../docs/src/features/backup-and-recovery.md))
                 ServerMsg::BackupDone { op, group, phase, retry } => {

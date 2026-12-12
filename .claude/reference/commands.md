@@ -243,6 +243,11 @@ cargo test -p shoal-core --lib an_archive_missing_from_disk_is_not_known_after_r
 cargo test -p shoal-core --lib -- a_cut_of_a_lost_archive_counts_its_records_as_failures \
     a_cut_never_takes_an_archive_a_pass_removed_for_a_loss
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 lost_an_archive
+# a shard leading several groups whose copies stalled at once asks for one repair at a time and reads each answer, an
+# ask refused stale asked again once its map moves past that version: node zero's lead weight puts every Note group's
+# lead on it, and node one's copies of two stall together and are both lifted in seconds, where the second waited out
+# the 30 s retry (Resolved #469)
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 stalled_copies_of_two_groups
 # sort keys of any type (Resolved #42, #207): every key shape a sorted table may order by - integers, a uuid, an
 # option, a tuple of fields, a schema's own type - resident, archived and over a restart, a partition walked in
 # pieces by an integer key, and SHQL naming a composite key by a point on every field; `SortKey`'s archived order

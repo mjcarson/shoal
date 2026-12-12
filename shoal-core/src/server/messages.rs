@@ -1085,6 +1085,17 @@ where
         /// The phase it committed last, which the map may not carry yet
         phase: crate::server::control::repair::RepairPhase,
     },
+    /// The control plane answered a shard's ask for the repair of a group's stalled member
+    /// ([Resolved #469](../../../docs/src/appendix/resolved/stalled-copies-asked-in-turn.md))
+    StallRepairAnswered {
+        /// The group
+        group: crate::shared::identity::GroupId,
+        /// The least version the cluster is at, by the answer: the next ask is written against no
+        /// older one
+        floor: u64,
+        /// Whether it was refused for a version the cluster had moved past
+        stale: bool,
+    },
     /// A backup driver finished with a group, for whatever reason
     /// ([F49](../../../docs/src/features/backup-and-recovery.md))
     BackupDone {
@@ -1470,6 +1481,9 @@ impl<D: ShoalDatabase> ServerMsg<D> {
             }
             ServerMsg::LostRecords { .. } => return Err("A lost record is the compacting shard's"),
             ServerMsg::RepairDone { .. } => return Err("A repair driver is one shard's"),
+            ServerMsg::StallRepairAnswered { .. } => {
+                return Err("An ask for a stalled member's repair is the asking shard's")
+            }
             ServerMsg::BackupDone { .. } => return Err("A backup driver is one shard's"),
             ServerMsg::RestoreDone { .. } => return Err("A restore driver is one shard's"),
             ServerMsg::ArchiveDone { .. } => return Err("An archive's restore driver is one shard's"),
