@@ -44,6 +44,8 @@ use rkyv::{Archive, Place, Serialize};
 
 use super::{WalkedKind, WalkedPartition};
 use crate::server::budget::{Budget, Permit, Shed, DRAW_WAIT};
+use crate::server::faults::{self, PollPart};
+use crate::server::step_clock::enter_poll_part;
 use crate::server::steps::{Steps, STEP};
 use crate::server::ServerError;
 use crate::shared::partitions::{ArchivedPartition, PartitionValidator, PartitionedRow};
@@ -597,6 +599,8 @@ where
     // every partition before this tablet's is whole in the body, which a shed is cut back to (item 389)
     body.mark_whole(None);
     for (at, partition) in partitions.iter().enumerate() {
+        // the partition's rows read, for a test that records a long poll's parts (item 471)
+        enter_poll_part(PollPart::Rows);
         let key = partition.key;
         if body.last_read != Some(key) {
             body.partitions_read += 1;
@@ -649,13 +653,19 @@ where
         // a row held to the filter on the loop has no partition's pieces to read (O188)
         let walked = if partition.kind == WalkedKind::Partition { pieces } else { 0 };
         for (index, piece) in partition.pieces().enumerate().take(walked) {
+            // the piece's validation, its count and its rows each a part of a long poll a test records,
+            // and a test may lengthen the task's poll at each piece (item 471)
+            enter_poll_part(PollPart::Validate);
+            faults::stretch_page_poll(faults::PagePoll::Task);
             // the piece as its table's archived partition where it lies: validated only if no look the
             // walk took at it kept that it was, as a copy it hands out or a piece a fold made
             // ([O173](../../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
             let archived = piece.archived::<R::Partition>().map_err(|error| named(key, error))?;
             // about what one of its rows holds, which a chunk is filled by
+            enter_poll_part(PollPart::Count);
             let live = archived.live_values().count().max(1) as u64;
             let each = (piece.len() as u64 / live).max(1);
+            enter_poll_part(PollPart::Rows);
             for row in archived.live_values() {
                 body.rows_read += 1;
                 // every row read is a step's work, kept or not: a filter that keeps little never
@@ -764,6 +774,8 @@ where
     for<'b> P: Serialize<RootSerializer<'b>>,
 {
     let (kept, spare) = kept;
+    // the chunk drawn, serialized and placed, for a test that records a long poll's parts (item 471)
+    enter_poll_part(PollPart::Chunk);
     // the body as it stood before the chunk, which a partition that ended inside it is cut back past
     let before = body.state(None);
     if let Err(shed) = flush(&chunk, through, body, budget, steps, given_up).await? {
@@ -797,6 +809,8 @@ where
         // vectors left for the next
         None => chunk.recycle(spare),
     }
+    // back to the rows the chunk was gathered from (item 471)
+    enter_poll_part(PollPart::Rows);
     Ok(Ok(()))
 }
 

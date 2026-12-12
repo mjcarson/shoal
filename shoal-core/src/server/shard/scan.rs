@@ -65,7 +65,7 @@ use crate::server::replication::{DataConfig, GroupMachine};
 use crate::server::scan_shares::{HeldBytes, ScanPrincipal, Waiter, PRINCIPAL_HELD_SHARE};
 use crate::server::scans::{OwedPage, PageWatch};
 use crate::server::faults;
-use crate::server::step_clock::{PolledCpu, StepPolls, StepTime};
+use crate::server::step_clock::{enter_poll_part, PolledCpu, StepPolls, StepTime};
 use crate::server::steps::Steps;
 use crate::shared::protocol::stats::{PollHolds, StepKind, WalkClassFigures, STEP_BOUNDS_US};
 use crate::server::tables::walk::aggregate::AggregateBody;
@@ -2209,6 +2209,9 @@ impl<D: ShoalDatabase> PageTask<D> {
         page: &mut ScanRead,
         left: Option<u64>,
     ) -> Result<WalkedTablet, Stop> {
+        // the walk set up, asked for and its answer taken onto the page, for a test that records a long
+        // poll's parts (item 471)
+        enter_poll_part(faults::PollPart::Walk);
         // what the page has left of its rows, and of its answer and its work together
         let rows_left = u64::from(self.ask.rows).saturating_sub(page.rows).max(1);
         // the most partitions a walk holds: an aggregate's hands out none, so its walk is bounded by its bytes
@@ -2556,8 +2559,14 @@ impl<D: ShoalDatabase> PageTask<D> {
             }
             page.bytes = body.len();
             page.rows = body.rows();
-            // the partitions and what they drew go with the tablet's page, here
-            return Ok(read.next);
+            // the partitions and what they drew go with the tablet's page, here, as the release's part of
+            // a long poll a test records (item 471)
+            enter_poll_part(faults::PollPart::Release);
+            let next = read.next;
+            drop(read);
+            // and back to the walk's part (item 471)
+            enter_poll_part(faults::PollPart::Walk);
+            return Ok(next);
         }
         page.bytes = page.bytes.saturating_add(read.bytes);
         page.rows = page
@@ -2873,7 +2882,7 @@ where
                 // the task's own cpu read across its polls alone, its waits for its walks never
                 // counted as its work (F157), its polls by the wall (item 375), and what an ordered
                 // page counted of itself (item 450)
-                let ((outcome, ordered, kept_dropped), holds) = PolledCpu::new(Box::pin(task.run())).await;
+                let ((outcome, ordered, kept_dropped), holds) = PolledCpu::of(faults::PolledKind::Task, Box::pin(task.run())).await;
                 let _ = loop_tx
                     .send(ServerMsg::Scanned(Box::new(Scanned {
                         reply,

@@ -23,10 +23,17 @@
 //! does not, since an executor pins itself wherever its node's conf says). `PAGE_HOLD_TRACE` has each
 //! arm run `sudo -n bpftrace` on the shard's own thread alone, which names the thread that ran on its
 //! cpu just before the shard had it back after waiting past 0.3 ms.
+//!
+//! Since [item 471](../../docs/src/appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page)
+//! each arm records its pages' merge and task polls past 100 µs over its window beside them
+//! (`faults::record_long_polls`), split by the wall into the parts their work ran, and sets each beside
+//! the get in flight across its end on the same monotonic clock: whether a get waited for it, and for
+//! how long.
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::server::conf::Conf;
+use shoal::server::faults::{self, LongPoll, PollPart, PolledKind};
 use shoal::server::shard::walk::WalkAsk;
 use shoal::shared::identity::TableId;
 use shoal::shared::placement::tablet_of;
@@ -993,6 +1000,133 @@ fn holds(before: &WalkClassFigures, after: &WalkClassFigures) -> String {
     )
 }
 
+/// The kinds of a page's work whose long polls an arm records, with the name its rows give each
+const POLLED: [(PolledKind, &str); 2] = [(PolledKind::Merge, "merges"), (PolledKind::Task, "tasks")];
+
+/// The long polls of a page's merges and tasks over a window, by the part that held each the most and
+/// each part's mean, as item 353 split a capture
+/// ([item 471](../../docs/src/appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page))
+///
+/// # Arguments
+///
+/// * `label` - The arm's label
+/// * `polls` - The long polls recorded over the window
+fn print_long_polls(label: &str, polls: &[LongPoll]) {
+    for (kind, name) in POLLED {
+        let of: Vec<&LongPoll> = polls.iter().filter(|poll| poll.kind == kind).collect();
+        if of.is_empty() {
+            println!("\n{label}, long polls of its {name}: none recorded");
+            continue;
+        }
+        // how many each part held the most of, and each part's wall summed
+        let mut held_by = [0usize; faults::POLL_PARTS];
+        let mut walls = [0u64; faults::POLL_PARTS];
+        for poll in &of {
+            held_by[poll.held_by().index()] += 1;
+            for part in PollPart::ALL {
+                walls[part.index()] += poll.parts[part.index()];
+            }
+        }
+        let count = of.len() as u64;
+        // only the parts that ran in any of them, the rest left out of the row
+        let held: Vec<String> = PollPart::ALL
+            .iter()
+            .filter(|part| held_by[part.index()] > 0)
+            .map(|part| format!("{} {}", part.name(), held_by[part.index()]))
+            .collect();
+        let means: Vec<String> = PollPart::ALL
+            .iter()
+            .filter(|part| walls[part.index()] > 0)
+            .map(|part| format!("{} {}", part.name(), walls[part.index()] / count / 1_000))
+            .collect();
+        let longest = of.iter().map(|poll| poll.wall_ns).max().unwrap_or(0) / 1_000;
+        let wall_us = of.iter().map(|poll| poll.wall_ns).sum::<u64>() / count / 1_000;
+        let cpu_us = of.iter().map(|poll| poll.cpu_ns).sum::<u64>() / count / 1_000;
+        let faults: u64 = of.iter().map(|poll| poll.kernel.minor_faults + poll.kernel.major_faults).sum();
+        let preempted: u64 = of.iter().map(|poll| poll.kernel.involuntary_switches).sum();
+        let blocked: u64 = of.iter().map(|poll| poll.kernel.voluntary_switches).sum();
+        println!(
+            "\n{label}, long polls of its {name}: {} past 100 µs, mean {wall_us} µs by the wall and {cpu_us} µs on its cpu, longest {longest} µs; held most by: {}; mean µs by part: {}; {faults} faults, {preempted} involuntary switches, {blocked} voluntary",
+            of.len(),
+            held.join(", "),
+            means.join(", "),
+        );
+    }
+}
+
+/// Whether a get waited for a page's long polls: for each, the get in flight across its end, which was
+/// sent before the poll ended and answered after it, on the same monotonic clock, and how long it had
+/// been waiting for the poll by then; and the gets in flight across a long poll's end set beside every
+/// other get of the window
+/// ([item 471](../../docs/src/appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page))
+///
+/// A get on the shard's one connection is answered before the next is sent, so at most one is in flight
+/// at any time. One sent before the poll began was already waiting when it began; one sent inside it
+/// arrived on its socket while the poll held the thread, where nothing preempts it.
+///
+/// # Arguments
+///
+/// * `label` - The arm's label
+/// * `polls` - The long polls recorded over the window
+/// * `gets` - The gets over the same window, in the order they were sent
+fn print_waiting(label: &str, polls: &[LongPoll], gets: &[Get]) {
+    // the gets in flight across any long poll's end, by their place, whatever the poll's kind
+    let mut across = vec![false; gets.len()];
+    for (kind, name) in POLLED {
+        let mut long = 0usize;
+        let mut waiting = 0usize;
+        let mut before = 0usize;
+        let mut waited: Vec<u64> = Vec::new();
+        for poll in polls.iter().filter(|poll| poll.kind == kind) {
+            long += 1;
+            let end = poll.ended_ns();
+            // the last get sent before the poll ended, which is the only one that can be in flight then
+            let at = gets.partition_point(|get| get.start < end);
+            let Some(place) = at.checked_sub(1) else {
+                continue;
+            };
+            let get = gets[place];
+            if get.end <= end {
+                continue;
+            }
+            waiting += 1;
+            across[place] = true;
+            if get.start < poll.began_ns {
+                before += 1;
+            }
+            // how long it had waited for the poll when the poll ended
+            waited.push((end - get.start.max(poll.began_ns)) / 1_000);
+        }
+        waited.sort_unstable();
+        let rank = |quantile: f64| -> u64 {
+            // the nearest rank of the sorted waits, or nothing for none
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss)]
+            let at = ((waited.len().saturating_sub(1)) as f64 * quantile).round() as usize;
+            waited.get(at).copied().unwrap_or(0)
+        };
+        println!(
+            "\n{label}, gets waiting on its {name}' long polls: {waiting} of {long} long polls had a get in flight across their end, {before} of them sent before the poll began; each had waited for the poll {} µs at the median, {} µs at p99, {} µs at most",
+            rank(0.5),
+            rank(0.99),
+            rank(1.0),
+        );
+    }
+    // the gets that were in flight across a long poll's end, beside the rest
+    let stuck: Vec<Get> = gets.iter().zip(&across).filter(|(_, across)| **across).map(|(get, _)| *get).collect();
+    let rest: Vec<Get> = gets.iter().zip(&across).filter(|(_, across)| !**across).map(|(get, _)| *get).collect();
+    println!(
+        "\n{label}, gets across a long poll's end: {} gets, p50 {} µs, p99 {} µs, max {} µs; every other get beside: {} gets, p50 {} µs, p99 {} µs, max {} µs",
+        stuck.len(),
+        quantile(&stuck, 0.5),
+        quantile(&stuck, 0.99),
+        quantile(&stuck, 1.0),
+        rest.len(),
+        quantile(&rest, 0.5),
+        quantile(&rest, 0.99),
+        quantile(&rest, 1.0),
+    );
+}
+
 /// The arms this run reads, from the environment
 struct Arms {
     /// The partitions' sizes, in MiB
@@ -1263,9 +1397,11 @@ async fn arm(arms: &Arms, mebibytes: usize, kibibytes: usize, path: &str) -> Res
     let alone_from = now_ns();
     let alone = time_gets(&client, "cell", 3).await?;
     let alone_to = now_ns();
-    // then beside the pages, the shard's figures read either side
+    // then beside the pages, the shard's figures read either side, and the pages' long polls recorded
+    // by their parts (item 471)
     let figures_before = walks(&pool);
     let evicted_before = evicted(&pool);
+    faults::record_long_polls(true);
     let beside_from = now_ns();
     let gets = tokio::spawn({
         let (client, secs) = (client.clone(), arms.secs);
@@ -1315,6 +1451,12 @@ async fn arm(arms: &Arms, mebibytes: usize, kibibytes: usize, path: &str) -> Res
     }
     let beside = gets.await.expect("the gets' task")?;
     let beside_to = now_ns();
+    // the long polls that lay inside the window, read before the recording stops, which clears it
+    let long_polls: Vec<LongPoll> = faults::long_polls()
+        .into_iter()
+        .filter(|poll| poll.began_ns >= beside_from && poll.ended_ns() <= beside_to)
+        .collect();
+    faults::record_long_polls(false);
     let figures_after = walks(&pool);
     let evicted_after = evicted(&pool);
     drop(kept);
@@ -1352,6 +1494,8 @@ async fn arm(arms: &Arms, mebibytes: usize, kibibytes: usize, path: &str) -> Res
         cost.per_page(cost.involuntary),
     );
     println!("\n{label}, its scan pages: {}", holds(&figures_before.scan, &figures_after.scan));
+    print_long_polls(&label, &long_polls);
+    print_waiting(&label, &long_polls, &beside);
     println!("\n{label}, partitions its shard's budget evicted beside the cell: {}", evicted_after - evicted_before);
     print_slow(&format!("{label}, alone"), &samples, cpu, &alone, &waits);
     print_foreign(&format!("{label}, alone"), &samples, cpu, alone_from, alone_to);

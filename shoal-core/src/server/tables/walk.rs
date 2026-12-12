@@ -68,7 +68,8 @@ use crate::server::budget::{Budget, Permit, Shed, DRAW_WAIT};
 use crate::server::errors::ShoalError;
 use crate::server::faults;
 use crate::server::scans::{PagePace, PageWatch, ScanRead, TablePace};
-use crate::server::step_clock::CaptureClock;
+use crate::server::faults::PollPart;
+use crate::server::step_clock::{enter_poll_part, CaptureClock};
 use crate::server::steps::{Steps, STEP};
 use crate::server::tables::partitions::{
     ArchivedMaybeRow, RecordBytes, SharedRecord, SortedPartition, UnsortedPartition, PIECE_CLOCK_ROWS,
@@ -3870,6 +3871,9 @@ impl PendingWalk {
             if pace.as_ref().is_some_and(PagePace::abandoned) {
                 return Err(given_up());
             }
+            // the partition's heads taken, and the wave planned for it, for a test that records a long
+            // poll's parts (item 471)
+            enter_poll_part(PollPart::Heads);
             // a test may lengthen the merge's poll at each partition it takes (item 375)
             faults::stretch_page_poll(faults::PagePoll::Merge);
             // the smaller of the two heads; a key both hold is the resident one's
@@ -3930,6 +3934,8 @@ impl PendingWalk {
                             return self.short(page, key, &shed, draws, pace.as_ref());
                         }
                     }
+                    // the readers' answers taken onto their partitions until this one's is in (item 471)
+                    enter_poll_part(PollPart::Answers);
                     self.reads.wait_front().await?;
                 }
                 self.reads.pop()
@@ -3966,6 +3972,7 @@ impl PendingWalk {
             // a page that may cut a partition judges this one before anything of it is read or
             // encoded: it ends the page, is handed out whole as every partition was, or is handed
             // out part way here, with where it was cut (F142)
+            enter_poll_part(PollPart::Fit);
             let mut made = None;
             let mut cut: Option<Position> = None;
             let mut cut_read = 0u64;
@@ -4022,6 +4029,8 @@ impl PendingWalk {
             }
             let (captured, chain, state) = match captured {
                 Some(Captured::Planned { estimate, .. }) => {
+                    // a planned resident partition encoded in its steps (item 471)
+                    enter_poll_part(PollPart::Resident);
                     page.planned += 1;
                     // an earlier step's answer, if it took this partition beside its own (F137); one that
                     // needs no fold is the partition's capture as it stands, taken here as the step would
@@ -4061,6 +4070,8 @@ impl PendingWalk {
                     }
                 }
             }
+            // what the merge reads itself drawn, paced and read, as its read's part (item 471)
+            enter_poll_part(PollPart::Read);
             // a scan page draws a record's bytes before it is read, a whole, shared or counted copy's
             // archive unread; a partition its reader read was drawn with its wave, and one it hands out
             // where its read put it draws nothing more
@@ -4169,6 +4180,8 @@ impl PendingWalk {
                     page.resident += 1;
                     handled = bytes.len();
                     if strip {
+                        // the resident copy's tombstones folded out (item 471)
+                        enter_poll_part(PollPart::Fold);
                         made_by((self.fold)(key, None, Some(&bytes))?, key)?.map(Handed::whole)
                     } else {
                         Some(Handed::Whole(rows, RecordBytes::from(bytes)))
@@ -4204,6 +4217,8 @@ impl PendingWalk {
                     };
                     page.resident += 1;
                     handled = bytes.len() + read.as_ref().map_or(0, |read| read.len());
+                    // its new rows folded over what its archive holds (item 471)
+                    enter_poll_part(PollPart::Fold);
                     made_by((self.fold)(key, read.as_mut().map(Look::record), Some(&bytes))?, key)?.map(Handed::whole)
                 }
                 // a partition only its archive holds, as the page's reader read it or read now: its
@@ -4270,6 +4285,8 @@ impl PendingWalk {
                     return Err(ServerError::GlommioGeneric("a planned partition's step planned it again".into()));
                 }
             };
+            // the partition handed out and counted, from its step on (item 471)
+            enter_poll_part(PollPart::HandOut);
             // the work counted into a step, which a scan's page yields at (F117)
             steps.take(handled).await;
             // where its bytes came from, as a scan's answer says (F141)
@@ -5697,13 +5714,17 @@ impl PendingWalk {
         mut record: B,
         draws: Option<&mut PageDraws>,
     ) -> Result<Result<Option<(u32, RecordBytes)>, Shed>, ServerError> {
-        // the record validated, unless a look kept that it was, and its live rows counted
+        // the record validated, unless a look kept that it was, and its live rows counted, as the look's
+        // part of a long poll a test records (item 471)
+        enter_poll_part(PollPart::Look);
         match (self.fold)(key, Some(record.look()), None)? {
             // every row live: the record as it lies
             Some(Folded::AsItLies(live)) => Ok(Ok(Some((live, record.handed_out())))),
             // a tombstone among its rows, which no merge writes: its live rows copied out once the page
             // has drawn the copy, which is never larger than the record
             Some(Folded::Strip) => {
+                // the strip's part of a long poll a test records (item 471)
+                enter_poll_part(PollPart::Strip);
                 if B::COPY_DRAWN_AT_FOLD {
                     if let Some(draws) = draws {
                         if let Err(shed) = draws.cover(record.len() as u64).await {
@@ -5758,6 +5779,8 @@ impl PendingWalk {
         // each record of its base given back once the fold has read past it, and each piece drawn as
         // it is made (O168)
         let room = FoldRoom::new(draws, self.record_needs(read.chain.base_records()), reads);
+        // its fragments folded over its base, for a test that records a long poll's parts (item 471)
+        enter_poll_part(PollPart::Fold);
         let folded = (self.pieces)(key, vec![part], Some(read), steps, room).await?;
         Ok(folded)
     }

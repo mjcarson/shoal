@@ -1849,6 +1849,15 @@ cargo test -p shoal --test bounded_records -- a_merge_rewrites_only a_full_chain
     a_conditional_write_is_judged a_partition_over_several_archives a_pass_moves_only
 PAGE_HOLD_PATHS=merge PAGE_HOLD_EXCLUDE_CORES=0,1,2,3,4,5,6,7 SHOAL_PAGE_HOLD_DIR=/optane/o167 SHOAL_PAGE_HOLD_ALLOCATOR=mimalloc \
     MIMALLOC_PURGE_DELAY=100 taskset -c 9-14 cargo test --release -p shoal --test page_holds -- --ignored --nocapture
+# and a page's merge and task polls past 100 µs are recorded by their parts while a test records them (item 471):
+# `faults::record_long_polls` keeps each as a `LongPoll` (its kind, its start on the monotonic clock, its wall split by
+# `step_clock::enter_poll_part` into heads, answers, fit, resident, read, look, strip, fold, hand-out for a merge and walk,
+# validate, count, rows, chunk, release for a task), one load a poll and an entry while none does; `PolledCpu::of` polls
+# the two. Every `page_holds` arm records over its window beside the pages and prints the long polls by the part that held
+# each, and each beside the get in flight across its end: whether a get waited for it, and how long
+cargo test -p shoal --test scan_encodes a_long_polls_parts_are_recorded
+PAGE_HOLD_EXCLUDE_CORES=0,1,2,3,4,5,6,7 SHOAL_PAGE_HOLD_DIR=/optane/i471 SHOAL_PAGE_HOLD_ALLOCATOR=mimalloc MIMALLOC_PURGE_DELAY=100 \
+    taskset -c 9-14 cargo test --release -p shoal --test page_holds -- --ignored --nocapture
 # and a fold over a partition's fragments reads its base a record at a time, letting each record go and giving its read's
 # room back once it has read past it, the fragments alone held to its end, so its page draws its read and one record's room
 # (`fold_room`) where it drew a copy of the whole (O168): **a fold's pieces are drawn through its `FoldRoom` as each is

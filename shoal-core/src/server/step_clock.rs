@@ -46,12 +46,23 @@
 //! clock can span it. Each poll of it is a step of its own ([`StepPolls`]), its clock started as the poll
 //! begins and stopped as it returns, so the invariant above holds of it: a poll never spans an await that
 //! waited, and an await that did not wait is the work it was.
+//!
+//! **A long poll's parts are timed only while a test records them**
+//! ([item 471](../../../docs/src/appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page)):
+//! a page's merge and task say where each part of their work begins ([`enter_poll_part`]), and a
+//! poll of one ([`PolledCpu::of`]) splits its wall among the parts it ran. Until a test records, an
+//! entry and a poll each cost one load of the recording's flag. A part's clock is started at the
+//! poll's own wall and stopped at its end, so a poll's parts sum to its wall. The part a poll was in
+//! when it returned pending is the part its next poll resumes in, so work cut by a yield is its
+//! part's on both sides of it, never the rest's.
 
+use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use crate::server::faults::{self, LongPoll, PollPart, PolledKind, POLL_PARTS};
 use crate::shared::protocol::stats::{CapturePart, CaptureParts, KernelEvents, PollHolds, StepSample, STEP_BOUNDS_US};
 
 /// The cpu time the calling thread has spent since it began, in nanoseconds, or none if the kernel
@@ -261,6 +272,146 @@ fn poll_timed<F: Future + Unpin>(inner: &mut F, context: &mut Context<'_>) -> (P
     (polled, PollTime { wall_ns, cpu_ns })
 }
 
+/// The clock of the poll a test records the parts of, on its thread, while one is running
+/// ([item 471](../../../docs/src/appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page))
+#[derive(Debug, Clone, Copy)]
+struct PartClock {
+    /// When the part running began by the wall, or the poll did
+    last: Instant,
+    /// The part running
+    current: PollPart,
+    /// Each part's wall so far, in nanoseconds, in the order of [`PollPart::ALL`]
+    parts: [u64; POLL_PARTS],
+}
+
+impl PartClock {
+    /// Count the wall since the running part began as its own, up to an instant
+    ///
+    /// # Arguments
+    ///
+    /// * `now` - The instant
+    fn count_to(&mut self, now: Instant) {
+        // the running part's wall since it began or the poll did, never negative
+        let took = u64::try_from(now.saturating_duration_since(self.last).as_nanos()).unwrap_or(u64::MAX);
+        self.parts[self.current.index()] = self.parts[self.current.index()].saturating_add(took);
+        self.last = now;
+    }
+}
+
+thread_local! {
+    /// The parts' clock of the poll running on this thread, if a test records them; a shard's
+    /// executor runs one task's poll at a time, so one clock a thread is enough
+    static PART_CLOCK: RefCell<Option<PartClock>> = const { RefCell::new(None) };
+}
+
+/// Say that a part of a page's merge or task work begins here, so the wall from here until the next
+/// part begins or the poll returns is this part's; nothing, at one load, unless a test records long
+/// polls
+/// ([item 471](../../../docs/src/appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page))
+///
+/// An entry outside a recorded poll, in a future no [`PolledCpu::of`] polls, does nothing.
+///
+/// # Arguments
+///
+/// * `part` - The part that begins
+pub fn enter_poll_part(part: PollPart) {
+    // nothing recorded: one load
+    if !faults::long_polls_recorded() {
+        return;
+    }
+    // the running part's wall counted up to here, and this part running from here
+    PART_CLOCK.with(|clock| {
+        if let Some(clock) = clock.borrow_mut().as_mut() {
+            clock.count_to(Instant::now());
+            clock.current = part;
+        }
+    });
+}
+
+/// The monotonic clock, in nanoseconds, which a test's clients read too
+fn monotonic_ns() -> u64 {
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: the clock is one every Linux has, and the pointer is to a timespec that lives across the
+    // call; the call writes nothing else
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    // a monotonic clock is never negative
+    u64::try_from(now.tv_sec)
+        .unwrap_or(0)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(u64::try_from(now.tv_nsec).unwrap_or(0))
+}
+
+/// Poll a future once as [`poll_timed`] does, its wall split into the parts its work ran, and keep
+/// the poll if it held its thread past 100 µs by the wall
+/// ([item 471](../../../docs/src/appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page))
+///
+/// Only while a test records long polls: the thread's counters and the monotonic clock are read
+/// before the wall, so neither read is inside it, and the parts' clock is started at the wall's own
+/// start and stopped at its end, so the parts tile the wall. A clock already running on the thread is
+/// put back after.
+///
+/// # Arguments
+///
+/// * `kind` - Whose poll it is
+/// * `part` - The part the future's last poll returned in, which this one resumes in, and where the
+///   part this one returns in is left
+/// * `inner` - The future
+/// * `context` - The poll's context
+fn poll_parts<F: Future + Unpin>(
+    kind: PolledKind,
+    part: &mut PollPart,
+    inner: &mut F,
+    context: &mut Context<'_>,
+) -> (Poll<F::Output>, PollTime) {
+    // outside the wall: what the kernel had done to the thread, and when the poll began for a client
+    let kernel = thread_kernel_events();
+    let began_ns = monotonic_ns();
+    // the wall first, the parts' clock at the same instant in the part the last poll left, then the cpu
+    let wall = Instant::now();
+    let outer = PART_CLOCK.with(|clock| {
+        clock.borrow_mut().replace(PartClock {
+            last: wall,
+            current: *part,
+            parts: [0; POLL_PARTS],
+        })
+    });
+    let began = thread_cpu_ns();
+    let polled = Pin::new(inner).poll(context);
+    // the cpu first at the end, then the wall, so both intervals end inside it
+    let ended = thread_cpu_ns();
+    let end = Instant::now();
+    let wall_ns = u64::try_from(end.saturating_duration_since(wall).as_nanos()).unwrap_or(u64::MAX);
+    // the part running counted to the wall's end, and left for the next poll to resume in
+    let mut clock = PART_CLOCK.with(|clock| std::mem::replace(&mut *clock.borrow_mut(), outer));
+    if let Some(clock) = clock.as_mut() {
+        clock.count_to(end);
+        *part = clock.current;
+    }
+    // the thread's own share of the poll, never past its wall; the wall itself if either read failed
+    let cpu_ns = match (began, ended) {
+        (Some(began), Some(ended)) => ended.saturating_sub(began).min(wall_ns),
+        _ => wall_ns,
+    };
+    // a poll past the first bound is kept
+    if wall_ns / 1_000 > STEP_BOUNDS_US[0] {
+        let parts = clock.map_or([0; POLL_PARTS], |clock| clock.parts);
+        // what the kernel did inside it, read after the wall as a long step's is
+        let kernel = match (kernel, thread_kernel_events()) {
+            (Some(began), Some(ended)) => events_between(&began, &ended),
+            _ => KernelEvents::default(),
+        };
+        faults::keep_long_poll(LongPoll {
+            kind,
+            began_ns,
+            wall_ns,
+            cpu_ns,
+            parts,
+            kernel,
+        });
+    }
+    (polled, PollTime { wall_ns, cpu_ns })
+}
+
 /// How long one poll of a future held its thread by the wall, and its thread's own cpu in it
 /// ([Resolved #375](../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md))
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -283,6 +434,10 @@ pub struct PolledCpu<F> {
     inner: F,
     /// Its polls so far: their own cpu, those past each bound and the longest
     holds: PollHolds,
+    /// Whose work it is, if a test may record its long polls by their parts
+    kind: Option<PolledKind>,
+    /// The part its last recorded poll returned in, which its next resumes in
+    part: PollPart,
 }
 
 impl<F: Future + Unpin> PolledCpu<F> {
@@ -296,6 +451,26 @@ impl<F: Future + Unpin> PolledCpu<F> {
         PolledCpu {
             inner,
             holds: PollHolds::default(),
+            kind: None,
+            part: PollPart::Rest,
+        }
+    }
+
+    /// Time a page's merge's or task's own cpu and its polls, and, while a test records long polls,
+    /// keep each past 100 µs by the wall split into the parts its work marks
+    /// ([item 471](../../../docs/src/appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page))
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - Whose work it is
+    /// * `inner` - The future, boxed if it is not `Unpin`
+    #[must_use]
+    pub fn of(kind: PolledKind, inner: F) -> Self {
+        PolledCpu {
+            inner,
+            holds: PollHolds::default(),
+            kind: Some(kind),
+            part: PollPart::Rest,
         }
     }
 }
@@ -313,7 +488,11 @@ impl<F: Future + Unpin> Future for PolledCpu<F> {
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         // nothing in it is pinned in place: the inner future is Unpin
         let this = self.get_mut();
-        let (polled, time) = poll_timed(&mut this.inner, context);
+        // split into its parts while a test records a page's long polls, timed as always otherwise
+        let (polled, time) = match this.kind {
+            Some(kind) if faults::long_polls_recorded() => poll_parts(kind, &mut this.part, &mut this.inner, context),
+            _ => poll_timed(&mut this.inner, context),
+        };
         this.holds.count(time.wall_ns, time.cpu_ns);
         match polled {
             Poll::Ready(output) => Poll::Ready((output, this.holds)),

@@ -1523,13 +1523,16 @@ pub enum PagePoll {
     Merge,
     /// A wave reader, once at each read it issues
     Reader,
+    /// A scan page's task, once at each piece of a partition it encodes rows from
+    /// ([item 471](../../../docs/src/appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page))
+    Task,
 }
 
 /// Whether a test lengthens any page's polls off its loop, so the check costs one load until it does
 static PAGE_POLLS_STRETCHED: AtomicBool = AtomicBool::new(false);
 
-/// How each part's polls are lengthened, the merge's first and a reader's second
-static PAGE_POLL_STRETCHES: Mutex<[Option<(std::time::Duration, Stretch)>; 2]> = Mutex::new([None, None]);
+/// How each part's polls are lengthened: the merge's first, a reader's second and a task's third
+static PAGE_POLL_STRETCHES: Mutex<[Option<(std::time::Duration, Stretch)>; 3]> = Mutex::new([None, None, None]);
 
 /// Where a part's stretch is kept
 ///
@@ -1540,11 +1543,14 @@ fn page_poll_slot(part: PagePoll) -> usize {
     match part {
         PagePoll::Merge => 0,
         PagePoll::Reader => 1,
+        PagePoll::Task => 2,
     }
 }
 
-/// Lengthen a poll of every walk page's merge at each partition it takes, or of its readers at each
-/// read they issue, inside the poll; or stop ([Resolved #375](../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md))
+/// Lengthen a poll of every walk page's merge at each partition it takes, of its readers at each
+/// read they issue, or of a scan page's task at each piece it encodes rows from, inside the poll; or
+/// stop ([Resolved #375](../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md),
+/// [item 471](../../../docs/src/appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page))
 ///
 /// A page's merge and its readers run in their shard's scan or medium queue, apart from its loop's
 /// steps, so a test sees their long polls counted by the wall as a step's are. Process wide, as every
@@ -1581,6 +1587,215 @@ pub fn stretch_page_poll(part: PagePoll) {
         Some((_, Stretch::Touch(bytes))) => touch_fresh_pages(bytes),
         None => (),
     }
+}
+
+/// Whose poll a long poll a test recorded was: a walk page's merge or a scan page's task
+/// ([item 471](../../../docs/src/appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PolledKind {
+    /// A walk page's merge, in its shard's scan or medium queue
+    Merge,
+    /// A scan page's task, in its shard's scan queue
+    Task,
+}
+
+/// The parts a long poll of a page's merge or task is split into by the wall, each the time from where
+/// its work entered the part to where it entered the next or the poll returned
+/// ([item 471](../../../docs/src/appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page))
+///
+/// A poll resumes in the part its last poll returned in, so work a yield cuts is its part's on both
+/// sides of the yield. [`PollPart::Rest`] is what a future's work did before it first entered a part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PollPart {
+    /// A merge's heads taken: its resident and archived heads, the map's entries read for them and
+    /// the reads planned for the next partitions
+    Heads,
+    /// A merge's wait for its front partition's read: the readers' answers taken onto their partitions
+    Answers,
+    /// A merge's fit of a partition into its page, and the cut of one that does not fit whole
+    Fit,
+    /// A merge's encode of a planned resident partition, in its steps on the loop
+    Resident,
+    /// A merge's own read of an archived partition's chain, outside its readers
+    Read,
+    /// A merge's look at one archived record: validated, unless a look kept that it was, and its live
+    /// rows counted
+    Look,
+    /// A merge's copy of a record's live rows, when a tombstone lies among them
+    Strip,
+    /// A merge's fold of a resident partition, an overlay or a chain's fragments over its base
+    Fold,
+    /// A merge's hand-out of a partition into its page, and the page's own counts of it
+    HandOut,
+    /// A task's walk: its answer taken onto the page, and the next walk set up and asked for
+    Walk,
+    /// A task's validation of a piece no look kept as validated
+    Validate,
+    /// A task's count of a piece's live rows
+    Count,
+    /// A task's rows held to the filter and gathered into a chunk
+    Rows,
+    /// A task's chunk written into the page's answer: drawn, serialized and placed
+    Chunk,
+    /// A task's release of a walk's partitions and permits once its rows are in the answer
+    Release,
+    /// What no part named: a future's work before it first entered one
+    Rest,
+}
+
+/// How many parts a long poll is split into
+pub const POLL_PARTS: usize = 16;
+
+impl PollPart {
+    /// Every part, in the order a long poll keeps them
+    pub const ALL: [PollPart; POLL_PARTS] = [
+        PollPart::Heads,
+        PollPart::Answers,
+        PollPart::Fit,
+        PollPart::Resident,
+        PollPart::Read,
+        PollPart::Look,
+        PollPart::Strip,
+        PollPart::Fold,
+        PollPart::HandOut,
+        PollPart::Walk,
+        PollPart::Validate,
+        PollPart::Count,
+        PollPart::Rows,
+        PollPart::Chunk,
+        PollPart::Release,
+        PollPart::Rest,
+    ];
+
+    /// Where a long poll keeps this part's time
+    #[must_use]
+    pub const fn index(self) -> usize {
+        // the variants are numbered in the order of ALL
+        self as usize
+    }
+
+    /// The part's name, as a figure's column says it
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            PollPart::Heads => "heads",
+            PollPart::Answers => "answers",
+            PollPart::Fit => "fit",
+            PollPart::Resident => "resident",
+            PollPart::Read => "read",
+            PollPart::Look => "look",
+            PollPart::Strip => "strip",
+            PollPart::Fold => "fold",
+            PollPart::HandOut => "hand-out",
+            PollPart::Walk => "walk",
+            PollPart::Validate => "validate",
+            PollPart::Count => "count",
+            PollPart::Rows => "rows",
+            PollPart::Chunk => "chunk",
+            PollPart::Release => "release",
+            PollPart::Rest => "rest",
+        }
+    }
+}
+
+/// One poll of a page's merge or task that held its thread past 100 µs by the wall, split into its
+/// parts, while a test recorded them
+/// ([item 471](../../../docs/src/appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LongPoll {
+    /// Whose poll it was
+    pub kind: PolledKind,
+    /// When it began on the monotonic clock, in nanoseconds, so a test can set it beside what its
+    /// clients saw on the same clock
+    pub began_ns: u64,
+    /// How long it held its thread by the wall, in nanoseconds
+    pub wall_ns: u64,
+    /// Its thread's own cpu in it, never past its wall, in nanoseconds
+    pub cpu_ns: u64,
+    /// Its wall by part, in nanoseconds, in the order of [`PollPart::ALL`], which sum to its wall
+    pub parts: [u64; POLL_PARTS],
+    /// The faults its thread took and the times it was switched off its cpu inside it
+    pub kernel: crate::shared::protocol::stats::KernelEvents,
+}
+
+impl LongPoll {
+    /// When it ended on the monotonic clock, in nanoseconds
+    #[must_use]
+    pub fn ended_ns(&self) -> u64 {
+        // its start and its wall, which no poll takes past the clock's range
+        self.began_ns.saturating_add(self.wall_ns)
+    }
+
+    /// The part that held the most of it, its rest among them
+    #[must_use]
+    pub fn held_by(&self) -> PollPart {
+        // the first of the largest, so a tie names the part marked first
+        let mut most = PollPart::Rest;
+        let mut held = 0;
+        for part in PollPart::ALL {
+            if self.parts[part.index()] > held {
+                held = self.parts[part.index()];
+                most = part;
+            }
+        }
+        most
+    }
+}
+
+/// The most long polls one recording keeps, so a test that never drains them holds a bounded list:
+/// under 40 MiB of them
+const LONG_POLLS_KEPT: usize = 200_000;
+
+/// Whether a test records long polls, so a poll and each entry of a part cost one load until one does
+static LONG_POLLS_RECORDED: AtomicBool = AtomicBool::new(false);
+
+/// The long polls recorded since the recording began or was last drained
+static LONG_POLLS: Mutex<Vec<LongPoll>> = Mutex::new(Vec::new());
+
+/// Record every page's merge and task polls past 100 µs by the wall, split into their parts, or stop;
+/// what was recorded before is cleared either way
+/// ([item 471](../../../docs/src/appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page))
+///
+/// Process wide, as every stretch is, so a test that records keeps its binary or a serial lock.
+///
+/// # Arguments
+///
+/// * `record` - Whether to record
+pub fn record_long_polls(record: bool) {
+    // the list cleared before the flag is set, so a recording begins empty
+    let mut polls = LONG_POLLS.lock().unwrap_or_else(PoisonError::into_inner);
+    polls.clear();
+    LONG_POLLS_RECORDED.store(record, Ordering::Release);
+}
+
+/// Whether a test records long polls: one load
+#[must_use]
+pub fn long_polls_recorded() -> bool {
+    // one load
+    LONG_POLLS_RECORDED.load(Ordering::Acquire)
+}
+
+/// Keep one long poll, if a test records them and the recording has room
+///
+/// # Arguments
+///
+/// * `poll` - The poll
+pub fn keep_long_poll(poll: LongPoll) {
+    // a poll that ended as the recording stopped is not kept
+    if !long_polls_recorded() {
+        return;
+    }
+    let mut polls = LONG_POLLS.lock().unwrap_or_else(PoisonError::into_inner);
+    if polls.len() < LONG_POLLS_KEPT {
+        polls.push(poll);
+    }
+}
+
+/// Take every long poll recorded so far, leaving the recording running and empty
+#[must_use]
+pub fn long_polls() -> Vec<LongPoll> {
+    // the list swapped out under its lock
+    std::mem::take(&mut *LONG_POLLS.lock().unwrap_or_else(PoisonError::into_inner))
 }
 
 /// Whether a test lengthens any timed part of a capture, so the check costs one load until it does

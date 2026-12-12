@@ -14,7 +14,8 @@
 //! a row stretches one part of a capture, through `faults::stretch_capture_part`; and since
 //! [F137](../../docs/src/features/encode-steps-together.md) a row sets the copy's deadline, through
 //! `faults::fix_encode_copy_time`, so a build's speed decides nothing a step of several partitions
-//! takes.
+//! takes; and since [item 471](../../docs/src/appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page)
+//! a row records a page's long polls by their parts, through `faults::record_long_polls`.
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
@@ -91,6 +92,8 @@ fn turn() -> MutexGuard<'static, ()> {
     }
     faults::stretch_page_polls(faults::PagePoll::Merge, None);
     faults::stretch_page_polls(faults::PagePoll::Reader, None);
+    faults::stretch_page_polls(faults::PagePoll::Task, None);
+    faults::record_long_polls(false);
     turn
 }
 
@@ -520,6 +523,7 @@ async fn a_pages_long_polls_off_its_loop_are_counted() -> Result<(), TestError> 
             let (now, then) = match part {
                 faults::PagePoll::Merge => (after.polls.merges, before.polls.merges),
                 faults::PagePoll::Reader => (after.polls.readers, before.polls.readers),
+                faults::PagePoll::Task => (after.polls.tasks, before.polls.tasks),
             };
             let past: Vec<u64> = now.past.iter().zip(then.past).map(|(now, then)| now - then).collect();
             assert!(past[0] >= 1, "{part:?}, {stretch:?}: no poll past 100 µs counted: {past:?}");
@@ -541,6 +545,110 @@ async fn a_pages_long_polls_off_its_loop_are_counted() -> Result<(), TestError> 
     assert_eq!(group_of(&driver), expected);
     assert!(after.driver.polls.merges.past[1] > before.driver.polls.merges.past[1], "{:?}", after.driver.polls);
     assert_eq!(after.scan.polls.merges.past, before.scan.polls.merges.past, "a driver's poll counted as a scan's");
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// The monotonic clock in nanoseconds, which a long poll's start is said on
+fn monotonic_ns() -> u64 {
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: the clock is one every Linux has, and the call writes the struct it is handed alone
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+    // a monotonic clock is never negative
+    u64::try_from(now.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(now.tv_nsec).unwrap_or(0)
+}
+
+/// Find the long poll of a kind a stretch held, and check it was split into its parts as it ran: the
+/// stretched part held the most and at least the stretch, every part sums to its wall, and it lay
+/// inside the window it ran in
+///
+/// # Arguments
+///
+/// * `polls` - The long polls recorded over the window
+/// * `kind` - Whose poll the stretch held
+/// * `part` - The part the stretch runs in
+/// * `held` - How long the stretch held it
+/// * `window` - When the window began and ended on the monotonic clock
+fn stretched_poll(
+    polls: &[faults::LongPoll],
+    kind: faults::PolledKind,
+    part: faults::PollPart,
+    held: Duration,
+    window: (u64, u64),
+) {
+    let held_ns = u64::try_from(held.as_nanos()).expect("a short hold");
+    // the poll the stretch held, of its kind, in the part it runs in
+    let poll = polls
+        .iter()
+        .find(|poll| poll.kind == kind && poll.parts[part.index()] >= held_ns)
+        .unwrap_or_else(|| panic!("no {kind:?} poll held {part:?} for {held:?}: {polls:?}"));
+    assert_eq!(poll.held_by(), part, "{kind:?}: the stretched part held the most: {poll:?}");
+    // its parts tile its wall, so none of its time is lost or counted twice
+    let parts: u64 = poll.parts.iter().sum();
+    assert_eq!(parts, poll.wall_ns, "{kind:?}: the parts sum to the wall: {poll:?}");
+    assert!(poll.wall_ns >= held_ns, "{kind:?}: the poll held at least its stretch: {poll:?}");
+    // and it ran inside the window, on the clock its clients read
+    assert!(
+        poll.began_ns >= window.0 && poll.ended_ns() <= window.1,
+        "{kind:?}: the poll lay inside its window {window:?}: {poll:?}"
+    );
+}
+
+/// A page's merge's and its task's polls past 100 µs are recorded split into their parts while a test
+/// records them, the part a stretch ran in holding it, and nothing is recorded while none does
+/// ([item 471](../../docs/src/appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_polls_parts_are_recorded() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = utils::build_single_shard_config(&temp_dir);
+    // the group, archived by a start's merge and left on disk by the next, so a page reads it in a
+    // wave, merges it and, for a client, encodes its rows on its task
+    let (client, pool) = utils::start_with_conf::<EncodeDb>(conf.clone()).await?;
+    let rows: Vec<Entry> = (0..ROWS).map(|seq| entry(seq, 1)).collect();
+    write(&client, &rows).await?;
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<EncodeDb>(conf.clone()).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    pool.exit()?;
+    drop(client);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (client, pool) = utils::start_with_conf::<EncodeDb>(conf).await?;
+    let expected: BTreeMap<String, Entry> = rows.iter().map(|row| (row.seq.clone(), row.clone())).collect();
+    // long enough on its cpu that no part's own work in a debug build outlasts it
+    let held = Duration::from_millis(3);
+    // a merge held while nothing records keeps nothing
+    faults::stretch_page_polls(faults::PagePoll::Merge, Some((held, faults::Stretch::Spin)));
+    let unrecorded = page(&pool, WalkClass::Scan);
+    assert_eq!(group_of(&unrecorded), expected, "the unrecorded page's rows");
+    assert!(faults::long_polls().is_empty(), "a long poll kept while no test recorded");
+    // a merge held at its heads while a test records: its poll kept, the heads holding it
+    faults::record_long_polls(true);
+    let from = monotonic_ns();
+    let scan = page(&pool, WalkClass::Scan);
+    let to = monotonic_ns();
+    faults::stretch_page_polls(faults::PagePoll::Merge, None);
+    assert_eq!(group_of(&scan), expected, "the recorded page's rows");
+    stretched_poll(&faults::long_polls(), faults::PolledKind::Merge, faults::PollPart::Heads, held, (from, to));
+    // a client's scan's task held at a piece's validation: its poll kept, the validation holding it
+    faults::stretch_page_polls(faults::PagePoll::Task, Some((held, faults::Stretch::Spin)));
+    let from = monotonic_ns();
+    let mut scanned = Vec::new();
+    let mut pages = client.scan(EntryScan::new()).start().await?;
+    while let Some(page) = pages.next_page().await {
+        scanned.extend(page?);
+    }
+    drop(pages);
+    let to = monotonic_ns();
+    faults::stretch_page_polls(faults::PagePoll::Task, None);
+    // what was kept read before the recording stops, which clears it
+    let polls = faults::long_polls();
+    faults::record_long_polls(false);
+    let scanned: BTreeMap<String, Entry> = scanned.into_iter().map(|row| (row.seq.clone(), row)).collect();
+    assert_eq!(scanned, expected, "the client's scan's rows");
+    stretched_poll(&polls, faults::PolledKind::Task, faults::PollPart::Validate, held, (from, to));
     pool.exit()?;
     drop(client);
     Ok(())
