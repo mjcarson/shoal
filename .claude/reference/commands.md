@@ -1354,6 +1354,14 @@ cargo test -p shoal --features loop-profile --test cluster_fixture -- --test-thr
 # build), the two counters it reads in place of a copy or a walk, and the usage version a group's sum is kept against
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_replication_view_holds_each_shards_own_groups
 cargo test -p shoal-core --lib -- a_groups_usage_summed_in_place the_delta_heap_kept a_maps_usage_version control::stats::
+# and its lab A/B (2026-12-12): the cell alone side against side, both sides `loop-profile` builds (`cargo build --release -p
+# shoal-spike-scan --features loop-profile` in each worktree, znver1, into its own target/deploy, one after the other), A at the
+# parts alone (e9248cb2) and B at the steps (c866ad9d); o199-report.py prints each member's report hold (A's tick:report, B's
+# step:report), its parts and the tick, side against side. A quick pass of each B first (QUICK=1), its captures moved aside
+L=$PWD/target/lab/o199
+LAB=$L BUILD=$L/wt-a CELL_ONLY=1 AB_A=$L/wt-a AB_B=$L/wt-b AB_ORDER="A B B A A B B A" \
+    OUT=../shoal-benchmarks/shoal-spike-scan/results/o199/lab sh shoal-spike-scan/results/m23-lab.sh start
+python3 -I shoal-spike-scan/results/o199-report.py target/lab/o199/captures
 # O156 (2026-11-05): a sorted table's reads keyed by a padded string and by an integer, twelve arms
 # `macro/sort_key/{padded,u64}/{get,range,walk}/{resident,evicted}`, run on a Zen1 host as "Before and after on the lab"
 # has it by o156-host.sh copied there beside the znver1 shoal-workload and its scratch conf, read by o156-report.py

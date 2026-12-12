@@ -66,7 +66,8 @@ does not serve is refused by name, the same way `SetTableReadPolicy` refuses it.
  run_apply ── count_write ──▶ Replication.writes[group]     (a u64 add per applied row)
                                      │
             replication_report ──────┤ GroupReport.writes, .partitions, .bytes
-                                     ▼       (the archive map walk already paid for bytes)
+                                     ▼       (each group's tablets summed from the map's counters,
+                                              again only once they moved: O199)
                   control thread: self.replication[shard]
                                      │  every ReportTick (failure_detector.interval_ms)
                   NodeStatsTracker::tick ── Δcounters / Δt ──▶ EWMA 10s / 60s / 300s

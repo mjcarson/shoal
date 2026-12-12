@@ -307,8 +307,10 @@ node agreed about decides how fast a leader is missed. The fixture sets it to a 
   [#146](../appendix/resolved/apply-wait-on-a-lagging-copy.md)).
 - **`All` is judged from metrics.** The proposer polls the group's replication progress until
   every voter's matched index covers the entry; it is correct and it is a poll.
-- **The report a peer's control plane folds is at most a tick behind its shards**, and the
-  benchmark harness reads it two ticks after the run, so a replica's `lag_end` is where it was
+- **The report a peer's control plane folds is at most ~~a tick~~ a tick and its report's steps
+  behind its shards**: since [O199](../appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop) a tick only starts a shard's report, which is built sixteen
+  groups a step on the loop's second inbox and sent at its last step, a few milliseconds after the
+  tick on a loop with queries waiting. The benchmark harness reads it two ticks after the run, so a replica's `lag_end` is where it was
   a moment after the client stopped rather than at the instant.
 - **`overhead/nodes/3` is not `overhead/nodes/1` plus two nodes**: the machine leaves eleven
   free cores, so three nodes run three shards each where the one-node arm runs twelve. The

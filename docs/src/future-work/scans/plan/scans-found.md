@@ -1541,12 +1541,55 @@ nodes:
       details: "Found by item 464's fix (2026-12-10), which keeps a heartbeat's pace of retries to the moments a forced purge waits on them because of this cost. Argued, not measured."
   - id: "O199"
     title: "O199 A shard's tick builds its whole replication report"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop"]
     description:
       why: "Every tick builds every group's replication report on a shard's loop, openraft's metrics cloned, compares it whole and sends a clone: 415 µs of a Zen1 shard's 450 µs tick."
-      what: "A tick builds only what moved, or reports at most once a second, so it holds a Zen1 shard's loop for a few tens of microseconds."
-      details: "Found by O160's measurement (2026-11-28). Part of the figure is the attribution build's own loop profile, which rides the report."
+      what: "A tick only starts its report, which is built 16 groups a step on the loop's second inbox, each group's usage summed again only once its table's map changed, and sent behind an `Arc`, so the report holds a Zen1 shard's loop about 32 µs a step at the mean where it held it 466 in one."
+      details: "Found by O160's measurement (2026-11-28). The first fix (`5f350668`, the report built in place and sent by `Arc`) took a Zen1 shard's tick:report from about 420 µs to about 240 in a quick lab pass, the rest memory-bound in every group's cold state; the user chose to cache usage and build in steps (2026-12-12, `c866ad9d`)."
+    acceptance:
+      - unit: { text: "A paged index's delta bytes, kept by every change, equal a pass over its delta through applies, replacements, removals and a flush", test: "shoal-core/src/server/tables/storage/fs/index/mod.rs::tests::the_delta_heap_kept_by_every_change_equals_a_pass", status: met }
+      - unit: { text: "A group's tablet usage summed in place equals the sums over a copy of its table's usage", test: "shoal-core/src/server/tables/storage/fs/map.rs::tests::a_groups_usage_summed_in_place_equals_the_copys", status: met }
+      - unit: { text: "A map's usage version moves with every change to its counters and nothing else, and a map opened again never takes its last one's", test: "shoal-core/src/server/tables/storage/fs/map.rs::tests::a_maps_usage_version_moves_with_every_change_and_is_its_own", status: met }
+      - integration: { text: "Every `report:*` part of a tick's report is counted once each step that builds it, and every step's whole hold, in a `loop-profile` build", test: "shoal/tests/cluster_fixture.rs::a_ticks_and_a_sealed_segments_parts_are_counted", status: met }
+      - integration: { text: "The control thread's replication view holds each shard's groups as that shard's own report has them", test: "shoal/tests/cluster_fixture.rs::a_replication_view_holds_each_shards_own_groups", status: met }
+      - perf: { text: "The report's hold on a Zen1 shard in the cell's rw50, its tick's and its steps' at the mean, is at most 60 µs in a `loop-profile` build, where it was 466 in one (report-hold-us)", metric: report-hold-us, at-most: 60 }
+      - feature: { text: "The before and after is recorded on O199's entry, side-rounds of the cell alone on the `m23` side cluster", test: "shoal-spike-scan/results/o199/report.md", status: met }
+    performance:
+      labels: ["Whole a tick", "In steps"]
+      note: "The cell alone on the `m23` side cluster (2026-12-12), eight side-rounds A B B A A B B A of `loop-profile` builds, A at `e9248cb2` (the report timed by its parts, built whole each tick) and B at `c866ad9d`; titan and hyperion (Zen1, 7.0.0-48) and europa (7.0.0-44) at `performance`. Each figure is `rw50`'s, the median of a side's four rounds' means over its 120 s measured, every shard of a member summed, with their range; every range is disjoint from the other side's. The report's hold is A's `tick:report` and B's `step:report`, the mean over all of a report's steps. B's last step alone sums its parts to 61.8 µs on titan and 62.6 on hyperion, 30 and 31 of them the loop profile's own figures, which only this attribution build carries: about 32 in a product build. The cell's read p99 and p999 do not separate. Record: `shoal-spike-scan/results/o199/report.md`."
+      metrics:
+        - name: The report's hold on a Zen1 shard, titan (µs)
+          key: report-hold-us
+          unit: µs
+          better: lower
+          before: [466.2, 447.9, 470.3]
+          after: [31.7, 31.0, 32.1]
+        - name: The report's hold on a Zen1 shard, hyperion (µs)
+          key: report-hold-us-hyperion
+          unit: µs
+          better: lower
+          before: [479.2, 478.7, 480.2]
+          after: [31.5, 31.2, 31.7]
+        - name: The report's hold, europa (µs)
+          key: report-hold-us-europa
+          unit: µs
+          better: lower
+          before: [180.0, 174.6, 188.6]
+          after: [11.2, 10.8, 11.3]
+        - name: The tick's hold, titan (µs)
+          key: message-tick-us
+          unit: µs
+          better: lower
+          before: [501.9, 482.5, 505.4]
+          after: [44.3, 42.9, 44.8]
+        - name: The tick's hold, hyperion (µs)
+          key: message-tick-us-hyperion
+          unit: µs
+          better: lower
+          before: [515.5, 515.2, 515.9]
+          after: [45.0, 43.7, 45.5]
   - id: "O200"
     title: "O200 A segment's hand-off finds and sorts its frames in one step"
     optional: true

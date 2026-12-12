@@ -6014,7 +6014,9 @@ Three things follow.
   tick, openraft's whole metrics cloned among it, compares the whole with the last one sent and sends a clone when anything
   moved, which under writes is every tick ([O199](#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop)). In this build the report also carries the shard's loop
   profile, about 63 kinds a shard, built, compared and cloned with it, so part of `tick:report` is the measurement's own;
-  how much is not separated here.
+  how much is not separated here. [O199](#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop)
+  took it (2026-12-12): its parts put the loop profile's own at 25 µs of a Zen1 shard's 415, and a tick now only
+  starts its report, built in steps of a few tens of microseconds.
 - **A sealed segment's hold is its hand-off, and the sweep between messages pays it as often.** Finding and sorting a
   40 MiB segment's 35,000 frames is 96% of a sealed segment on the Zen1 hosts. Europa's sealed segment is 4.8 µs only
   because none of its segments is resolved at its seal (`count:sealed-segments` 0): every one of its six hand-offs a window
@@ -6926,13 +6928,55 @@ free place even while pages wait, as an operator's walk.
 
 | | |
 | --- | --- |
-| **Rank** | **optional**, not scheduled. Found by [O160](#o160-a-shards-tick-and-a-sealed-segment-hold-a-zen1-shards-loop-for-up-to-two-milliseconds)'s measurement (2026-11-28) |
-| **Impact** | Measured, by O160's parts on the lab: building the report is 92% of a tick, 415 µs at the mean on a Zen1 shard of 72 groups and 169 µs on europa's of 60, the tick in the 1,024 and 512 µs buckets at the p99, twice a second on every shard. A read that arrives behind it waits up to a millisecond. In that `loop-profile` build the report carries the shard's loop profile too, so part of the figure is the measurement's own, not separated |
-| **Difficulty** | S to M. `maybe_report_replication` (`shoal-core/src/server/shard/groups.rs`) calls `replication_report` on every tick. That builds a `GroupReport` for every group the shard hosts (openraft's whole `RaftMetrics` cloned, the table's name made a `String`, its tablets and members cloned, its tablets' usage summed) beside the shard's other figures, compares the whole with the last report sent and sends a clone when anything moved, which under writes is every tick. A report rebuilt only for the groups whose figures moved, or built at most once a second, or the metrics read in place rather than cloned, would each take most of it |
+| **Rank** | ~~**optional**, not scheduled~~ **applied** (2026-12-12, `5f350668` and `c866ad9d`): a tick only starts its report, which is built sixteen groups a step on the loop's second inbox, so the report holds a Zen1 shard's loop 32 µs at the mean where it held it 466 in one, measured on the lab. Found by [O160](#o160-a-shards-tick-and-a-sealed-segment-hold-a-zen1-shards-loop-for-up-to-two-milliseconds)'s measurement (2026-11-28) |
+| **Impact** | ~~Measured, by O160's parts on the lab: building the report is 92% of a tick, 415 µs at the mean on a Zen1 shard of 72 groups and 169 µs on europa's of 60, the tick in the 1,024 and 512 µs buckets at the p99, twice a second on every shard. A read that arrives behind it waits up to a millisecond. In that `loop-profile` build the report carries the shard's loop profile too, so part of the figure is the measurement's own, not separated~~ **Measured, before and after** (below): in the cell's `rw50` the report's hold went from 466 µs (titan), 479 (hyperion) and 180 (europa) at the mean, one hold a tick, to steps of 31.7, 31.5 and 11.2, each in the 128 µs bucket at the p99 or under; the tick from about 505 µs to 45 on a Zen1 shard. The cell's read p99 and p999 do not move |
+| **Difficulty** | ~~S to M. `maybe_report_replication` (`shoal-core/src/server/shard/groups.rs`) calls `replication_report` on every tick. That builds a `GroupReport` for every group the shard hosts (openraft's whole `RaftMetrics` cloned, the table's name made a `String`, its tablets and members cloned, its tablets' usage summed) beside the shard's other figures, compares the whole with the last report sent and sends a clone when anything moved, which under writes is every tick. A report rebuilt only for the groups whose figures moved, or built at most once a second, or the metrics read in place rather than cloned, would each take most of it~~ M, as built. A report built in place and sent behind an `Arc` (`5f350668`) took it only from about 420 µs to 240 on a Zen1 shard, since every group's state and its tablets' counters are read cold each tick; summing a group's usage only once its table's map moved and building the report in steps (`c866ad9d`) took the rest. See *What was built* below |
 | **Depends on** | Nothing |
 | **Blocks** | Nothing |
-| **Tradeoff** | The control thread folds these reports into the view an admin read and the planner see, kept "at most a tick behind the shard". A report sent less often makes that view staler, and a report kept in parts has to stay equal to the whole one it replaces |
-| **Benchmark** | The cell alone side against side (`CELL_ONLY`), `loop-profile` builds at O160's commit and after: `tick:report` and `message:Tick` by member, then the cell's read p99 and p999 beside its inserts in product builds, since the attribution build's report is the larger |
+| **Tradeoff** | ~~The control thread folds these reports into the view an admin read and the planner see, kept "at most a tick behind the shard". A report sent less often makes that view staler, and a report kept in parts has to stay equal to the whole one it replaces~~ The report is still started every tick, but lands a tick and its steps behind the shard: a few milliseconds where queries wait, as the second inbox runs a step ahead of a waiting message only every 10 ms or fifty of its holds. A group added below a stepped report's cursor waits for the next tick's, and one removed is reported once more. Every step's state is read when the step runs, so a report's groups are not one instant's |
+| **Benchmark** | The cell alone side against side (`CELL_ONLY`), `loop-profile` builds at O160's commit and after: `tick:report` and `message:Tick` by member, then the cell's read p99 and p999 beside its inserts in product builds, since the attribution build's report is the larger. ~~then the cell's read p99 and p999 beside its inserts in product builds~~ The user chose the `loop-profile` A/B alone (2026-12-12), since the tick was under a tenth of a percent of a shard's time: its cell's read figures do not separate, as expected, and no product build was run |
+
+**What was built** (2026-12-12). O199's parts timed `tick:report` first (`e9248cb2`, a `loop-profile` build's
+`report:*` kinds, [Observability](../operations/observability.md), "Parts of a hold"), and on a Zen1 shard of 72
+groups in `rw50` put it at 133 µs for each table's tablet usage, copied whole and summed (`report:usage`), 184 for
+building every group's report (`report:groups`), 74 for sending a deep copy and freeing the last report sent
+(`report:send`), 29 for the loop profile's own figures (`report:profile`), and 16, 11, 6 and 5 for the shard's other
+figures, the indexes' bytes, the comparison and the stripe groups. Then:
+
+- **Built in place** (`5f350668`): each group's usage summed under the archive map's borrow
+  (`ArchiveMap::usage_over`), the map's index bytes read from a count of its delta's heap that every apply and flush
+  keeps (`PagedIndex::delta_heap`, no walk of up to 16,384 entries), openraft's metrics read under the watch's borrow
+  rather than cloned, the table's name made once a group, the WAL's segments counted without copies, and the report
+  sent behind an `Arc` the shard keeps as its last one and the control thread stores, copied out only when readiness
+  or the `Replication` admin read folds it. A quick pass took `tick:report` to 237 µs (titan) and 249 (hyperion):
+  the send's 54 µs went, but summing in place was still 72 and the groups' reports 104, every group's state and about
+  10,000 counter lines read cold, which a Zen1 core pays in misses to memory.
+- **Built in steps** (`c866ad9d`): a tick only starts the report (`maybe_report_replication`), which the loop's
+  second inbox builds sixteen groups a step (`IdleStep::Report`, `Shard::report_step`, `REPORT_STEP`), in id order
+  behind a cursor, then the shard's own figures, the comparison and the send in a last step of their own; a report
+  still building at the next tick is left to finish. Each group's usage is summed again only once its table's map
+  changed, against the map's usage version (`ArchiveMap::usage_version`: the map's number among every map the process
+  made and its count of changes). A report asked for is built whole, as before.
+
+**Measured** (2026-12-12) on the lab: the cell alone on the `m23` side cluster, eight side-rounds A B B A A B B A of
+`loop-profile` builds, A at `e9248cb2` and B at `c866ad9d`, titan and hyperion on 7.0.0-48 and europa on 7.0.0-44,
+the governors at `performance` ([the record](../../../shoal-spike-scan/results/o199/report.md), its data in
+`../shoal-benchmarks` at the same path). Each figure is the median of a side's four rounds' means with their range,
+every shard of a member summed; every range below is disjoint from the other side's.
+
+| `rw50`, at the mean | titan A | titan B | hyperion A | hyperion B | europa A | europa B |
+| --- | --- | --- | --- | --- | --- | --- |
+| The report's hold: A's `tick:report`, B's `step:report` | 466 [448, 470] µs | 31.7 [31.0, 32.1] µs | 479 [479, 480] µs | 31.5 [31.2, 31.7] µs | 180 [175, 189] µs | 11.2 [10.8, 11.3] µs |
+| its p99 | 1,024 µs's bucket | 128 µs's | 1,024 µs's | 128 µs's | 512 µs's | 32 µs's |
+| The tick (`message:Tick`) | 502 µs | 44.3 µs | 516 µs | 45.0 µs | 191 µs | 13.9 µs |
+| `report:usage`, B's a step | 133 µs | 1.9 µs | 138 µs | 1.9 µs | 72 µs | 0.4 µs |
+| `report:groups`, B's a step of sixteen | 184 µs | 21.9 µs | 190 µs | 21.2 µs | 60 µs | 6.9 µs |
+| `report:send` | 74 µs | 6.6 µs | 76 µs | 6.5 µs | 22 µs | 1.7 µs |
+
+`read100` is the same within a few microseconds. B's last step sums its parts to 61.8 µs on titan and 62.6 on hyperion,
+30 and 31 of them the loop profile's own figures, which only this attribution build carries: about 32 in a product
+build. The cell's read p99 and p999 and its rates are within each other's ranges on both arms; `rw50`'s insert p999
+alone is disjoint, 39.8 ms against 38.8.
 
 ### O200. A segment's hand-off finds and sorts every frame on the loop in one step
 

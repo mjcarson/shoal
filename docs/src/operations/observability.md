@@ -572,14 +572,17 @@ cargo build --release -p shoal-spike-scan --features loop-profile   # the m23 si
   every sweep) and their frames (`count:sealed-frames`, `count:sweep-frames`, only when one was
   handed) beside them. Since
   [O199](../appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop)
-  `tick:report` is split into the replication report's own eight parts, each counted on every tick of
-  a cluster's shard, sent or not: `report:usage` (each table's tablet usage read), `report:groups`
-  (every hosted group's report built), `report:recovery` (the stripe groups' records and scrubs, by
-  pool), `report:index` (the bytes the archive maps', the tables' and the WAL's indexes hold),
-  `report:profile` (the loop profile's own figures, which only this build carries), `report:shard`
-  (every other shard figure), `report:compare` (the report held against the last one sent) and
-  `report:send` (the report handed to the control thread, and the last one let go). A report built on
-  request, the fixture's or an admin read's, is timed by none of them.
+  the replication report is timed by its own eight parts. A tick only starts it (`tick:report`), and it
+  is built a step at a time on the loop's second inbox, each step's whole hold counted as `step:report`:
+  a step that builds the next sixteen groups' reports counts `report:usage` (their tablets' usage, summed
+  again only where their table's map changed) and `report:groups` (their reports built), and the last
+  step counts `report:recovery` (the stripe groups' records and scrubs, by pool), `report:index` (the
+  bytes the archive maps', the tables' and the WAL's indexes hold), `report:profile` (the loop profile's
+  own figures, which only this build carries), `report:shard` (every other shard figure),
+  `report:compare` (the report held against the last one sent) and `report:send` (the report handed to
+  the control thread, and the last one let go), sent or not. ~~Each counted on every tick, in one hold~~
+  (O199's first commit, `e9248cb2`, which the lab's side A ran). A report built on request, the
+  fixture's or an admin read's, is built whole and timed by none of them.
 - **Where it is read.** Each shard's figures ride its replication report and a node's `NodeStats`
   (`loop_profile`, absent without the feature), so `stats --json --watch 1` against a cluster keeps a
   second-by-second record. `shoal-spike-scan/results/loop-profile-report.py` takes the change over each

@@ -1528,8 +1528,9 @@ list rather than from the diff:
   node where `nodes/1` runs twelve, because the machine has eleven free cores; a `nodes/1`
   twin at three shards would make the series a series.
 - **A live fold of the replication report.** A peer's control plane folds what its shards sent
-  on the last tick, so an admin read is a tick behind; the harness sleeps two ticks before it
-  reads. A read that asks the shards would be exact.
+  on the last tick, so an admin read is a tick behind, and since
+  [O199](optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop) the
+  steps a report is built in besides; the harness sleeps two ticks before it reads. A read that asks the shards would be exact.
 - **`All` from a notification rather than a poll.** The proposer polls the group's metrics
   until every voter's matched index covers the entry; correct, and a poll.
 - **A unit test of the command encoding across the two storage engines.** It holds by
