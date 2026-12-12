@@ -511,6 +511,23 @@ fn nanos_between(from: Instant, to: Instant) -> u64 {
     u64::try_from(to.saturating_duration_since(from).as_nanos()).unwrap_or(u64::MAX)
 }
 
+/// The bytes a delta change's chain holds on the heap beside its entry: its pieces and fragments
+///
+/// A change's chain never grows once it is in the delta, behind its `Rc`, so what it counts when
+/// it goes in is what it counts when it leaves
+/// ([O199](../../../../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop)).
+///
+/// # Arguments
+///
+/// * `change` - The change
+fn heap_bytes(change: &Change) -> usize {
+    // a removal holds no chain, and a chain's fields record is held inline
+    change.chain().map_or(0, |chain| {
+        (chain.pieces.capacity() + chain.fragments.capacity())
+            * std::mem::size_of::<super::map::ArchiveEntry>()
+    })
+}
+
 /// Sort some inclusive key ranges and join those that touch
 ///
 /// # Arguments
@@ -553,6 +570,11 @@ pub struct PagedIndex {
     /// shares rather than clones on the loop
     /// ([O154](../../../../../../../docs/src/appendix/optimizations.md#o154-a-captures-view-allocates-nothing-on-the-loop))
     delta: RefCell<BTreeMap<u64, Rc<Change>>>,
+    /// The bytes the delta's chains hold on the heap beside their entries, each set change's
+    /// pieces and fragments, kept by every change to the delta so its size is read without a
+    /// walk of it
+    /// ([O199](../../../../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop))
+    delta_heap: Cell<usize>,
     /// The runs, newest first; a lookup or a scan takes this handle and keeps it
     runs: RefCell<Rc<Vec<Rc<Run>>>>,
     /// The id the next run is written under
@@ -612,6 +634,7 @@ impl PagedIndex {
             temp_path,
             conf: conf.clone(),
             delta: RefCell::new(BTreeMap::new()),
+            delta_heap: Cell::new(0),
             runs: RefCell::new(Rc::new(runs)),
             next_run: Cell::new(highest),
             cache: RefCell::new(PageCache::new(conf.page_cache_bytes)),
@@ -803,7 +826,13 @@ impl PagedIndex {
     /// * `change` - Its chain, or that it was removed
     pub fn apply(&self, key: u64, change: Change) {
         // behind an `Rc` of its own, which a scan's copy shares (O154)
-        self.delta.borrow_mut().insert(key, Rc::new(change));
+        let change = Rc::new(change);
+        let added = heap_bytes(&change);
+        let replaced = self.delta.borrow_mut().insert(key, change);
+        // the heap the delta holds moves by the change less what it replaced (O199)
+        let taken = replaced.as_deref().map_or(0, heap_bytes);
+        self.delta_heap
+            .set((self.delta_heap.get() + added).saturating_sub(taken));
     }
 
     /// What the delta holds for a key, if anything
@@ -1111,6 +1140,9 @@ impl PagedIndex {
         for (key, change) in changes {
             if delta.get(&key) == Some(&change) {
                 delta.remove(&key);
+                // and its heap with it (O199)
+                self.delta_heap
+                    .set(self.delta_heap.get().saturating_sub(heap_bytes(&change)));
             }
         }
         Ok(())
@@ -1222,21 +1254,14 @@ impl PagedIndex {
     #[must_use]
     pub fn resident_bytes(&self) -> usize {
         // a delta entry is its key and change in a B-tree node, and its pieces and fragments on
-        // the heap
+        // the heap, which every change to the delta keeps a count of (O199)
         let delta = self.delta.borrow();
         // and since O154 the change behind its `Rc`, with the `Rc`'s two counts
         let per_entry = std::mem::size_of::<(u64, Rc<Change>)>()
             + 16
             + std::mem::size_of::<Change>()
             + 2 * std::mem::size_of::<usize>();
-        let fragments: usize = delta
-            .values()
-            .filter_map(|change| change.chain())
-            .map(|chain| {
-                (chain.pieces.capacity() + chain.fragments.capacity())
-                    * std::mem::size_of::<super::map::ArchiveEntry>()
-            })
-            .sum();
+        let fragments = self.delta_heap.get();
         let runs: usize = self
             .runs
             .borrow()
@@ -1244,6 +1269,14 @@ impl PagedIndex {
             .map(|run| run.resident_bytes())
             .sum();
         delta.len() * per_entry + fragments + runs + self.cache.borrow().bytes() + self.scan_cache.borrow().bytes()
+    }
+
+    /// The heap the delta's chains hold, counted by one pass over the delta
+    ///
+    /// What the count every change keeps has to equal, for a test that it never drifts.
+    #[cfg(test)]
+    fn delta_heap_by_pass(&self) -> usize {
+        self.delta.borrow().values().map(|change| heap_bytes(change)).sum()
     }
 
     /// How many pages are cached
@@ -1421,6 +1454,57 @@ mod tests {
         fn done(&mut self, _bytes: u64) {
             self.done += 1;
         }
+    }
+
+    /// The heap the delta's chains hold, kept by every change to the delta, equals a pass over it
+    /// ([O199](../../../../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop))
+    ///
+    /// A tick's replication report walked every delta entry for its pieces' and fragments'
+    /// capacities, up to 16,384 a table; the count is now kept as the delta changes. It holds
+    /// through sets of chains of every length, a longer chain set over a shorter, a removal over a
+    /// chain and a chain over a removal, a commit that takes everything it wrote off, and sets
+    /// after it.
+    #[test]
+    fn the_delta_heap_kept_by_every_change_equals_a_pass() {
+        LocalExecutor::default().run(async {
+            let dir = test_dir();
+            let index = open(dir.path(), &ArchiveMapConf::builder()).await;
+            let archive = Uuid::new_v4();
+            // a chain with so many pieces and fragments, its fragments' room larger than they are
+            let long = |at: u64, pieces: u64, fragments: u64| {
+                let mut long = chain(key(at), archive, at);
+                long.pieces = (0..pieces).map(|n| chain(key(at), archive, n * 128).base).collect();
+                long.fragments = Vec::with_capacity(usize::try_from(fragments).unwrap() + 3);
+                long.fragments
+                    .extend((0..fragments).map(|n| chain(key(at), archive, 9_000 + n * 128).base));
+                long
+            };
+            let check = |what: &str| {
+                assert_eq!(index.delta_heap.get(), index.delta_heap_by_pass(), "after {what}");
+            };
+            assert_eq!(index.delta_heap.get(), 0, "an empty delta holds nothing");
+            // chains of every length, a single record's among them
+            for at in 0..200u64 {
+                index.apply(key(at), Change::Set(long(at, at % 4, at % 3)));
+            }
+            check("sets");
+            assert!(index.delta_heap.get() > 0, "no chain held a piece");
+            // a longer chain over one, a removal over a chain, and a chain over the removal
+            index.apply(key(5), Change::Set(long(5, 9, 9)));
+            index.apply(key(6), Change::Removed);
+            check("a removal over a chain");
+            index.apply(key(6), Change::Set(long(6, 2, 7)));
+            index.apply(key(7), Change::Removed);
+            check("replacements");
+            // a commit writes the delta to a run and takes what it wrote off
+            index.commit(MapState::default()).await.expect("a commit");
+            check("a commit");
+            assert_eq!(index.delta_heap.get(), 0, "a committed delta still held its chains");
+            // and a change after it is counted again
+            index.apply(key(1), Change::Set(long(1, 3, 3)));
+            index.apply(key(2), Change::Set(long(2, 0, 0)));
+            check("sets after the commit");
+        });
     }
 
     /// A walk's view stepped with no await where its cursors have the next entry at hand hands out what

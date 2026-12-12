@@ -40,7 +40,8 @@ mod tests;
 use compactor::FileSystemCompactor;
 use index::Probe;
 pub use map::{
-    record_checksum, ArchiveMap, ChainEntry, ChainRead, CheckFn, FoldFn, Loadable, OpenArchive, RecordRead, TabletUsage,
+    record_checksum, ArchiveMap, ChainEntry, ChainRead, CheckFn, FoldFn, GroupUsage, Loadable, OpenArchive, RecordRead,
+    TabletUsage,
     MAX_BASE_RECORDS, UNPACKED_BASE_RECORDS,
 };
 use reader::IntentLogReader;

@@ -23,6 +23,7 @@
 //! [`GroupReport::writes`]: crate::server::replication::GroupReport::writes
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use std::time::Instant;
 
 use tracing::instrument;
@@ -471,7 +472,7 @@ impl NodeStatsTracker {
         node: NodeId,
         now: Instant,
         now_ms: u64,
-        shards: &BTreeMap<usize, ShardReplication>,
+        shards: &BTreeMap<usize, Arc<ShardReplication>>,
         free_bytes: u64,
     ) -> NodeStats {
         // the interval since the tick before, or none on the first
@@ -1207,13 +1208,27 @@ mod tests {
         }
     }
 
+    /// Shards' reports by shard, each shared as a shard shares the report it sends its control
+    /// thread ([O199](../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop))
+    ///
+    /// # Arguments
+    ///
+    /// * `reports` - Each shard and its report
+    fn shared<const N: usize>(reports: [(usize, ShardReplication); N]) -> BTreeMap<usize, Arc<ShardReplication>> {
+        // each report behind an `Arc` of its own
+        reports
+            .into_iter()
+            .map(|(shard, report)| (shard, Arc::new(report)))
+            .collect()
+    }
+
     /// One shard's report holding some groups
     ///
     /// # Arguments
     ///
     /// * `groups` - The groups
-    fn shards(groups: Vec<GroupReport>) -> BTreeMap<usize, ShardReplication> {
-        BTreeMap::from([(
+    fn shards(groups: Vec<GroupReport>) -> BTreeMap<usize, Arc<ShardReplication>> {
+        shared([(
             0,
             ShardReplication {
                 shard: 0,
@@ -1404,7 +1419,7 @@ mod tests {
     ///
     /// * `gets` - Each shard's gets answered since it started
     /// * `micros` - What each timed get waited, in microseconds
-    fn answering(gets: [u64; 2], micros: u64) -> BTreeMap<usize, ShardReplication> {
+    fn answering(gets: [u64; 2], micros: u64) -> BTreeMap<usize, Arc<ShardReplication>> {
         use crate::server::shard::meter::bucket_of;
         (0..2)
             .map(|shard| {
@@ -1423,7 +1438,7 @@ mod tests {
                     queries,
                     ..ShardReplication::default()
                 };
-                (shard, report)
+                (shard, Arc::new(report))
             })
             .collect()
     }
@@ -1510,7 +1525,7 @@ mod tests {
                         },
                         ..ShardReplication::default()
                     };
-                    (shard, report)
+                    (shard, Arc::new(report))
                 })
                 .collect::<BTreeMap<_, _>>()
         };
@@ -1566,7 +1581,7 @@ mod tests {
                         },
                         ..ShardReplication::default()
                     };
-                    (shard, report)
+                    (shard, Arc::new(report))
                 })
                 .collect::<BTreeMap<_, _>>()
         };
@@ -1724,7 +1739,7 @@ mod tests {
                 ..ShardReplication::default()
             }
         };
-        let shards = BTreeMap::from([(0, report(4, 90, 1 << 20)), (1, report(6, 2_000, 3 << 20))]);
+        let shards = shared([(0, report(4, 90, 1 << 20)), (1, report(6, 2_000, 3 << 20))]);
         let stats = NodeStatsTracker::default().tick(NodeId(Uuid::new_v4()), Instant::now(), 1, &shards, 0);
         // the pages summed by class, the steps past each bound with them, the longest kept
         assert_eq!((stats.scans.scan.pages, stats.scans.driver.pages), (10, 2));
@@ -1764,7 +1779,7 @@ mod tests {
             }
         };
         // three shards: one held past 100 µs with faults, one past it with none, one unpinned
-        let shards = BTreeMap::from([
+        let shards = shared([
             (0, report(0, Some(2), 180, 12)),
             (1, report(1, Some(5), 260, 0)),
             (2, report(2, None, 40, 0)),
@@ -1786,7 +1801,7 @@ mod tests {
             ..ShardReplication::default()
         };
         driver.scans.driver.step(StepKind::Encode, &StepSample { wall_ns: 500_000, cpu_ns: 500_000, ..StepSample::default() });
-        let stats = NodeStatsTracker::default().tick(NodeId(Uuid::new_v4()), Instant::now(), 1, &BTreeMap::from([(0, driver)]), 0);
+        let stats = NodeStatsTracker::default().tick(NodeId(Uuid::new_v4()), Instant::now(), 1, &shared([(0, driver)]), 0);
         assert!(stats.scan_steps_by_shard.is_empty());
         assert_eq!(stats.scans.driver.encodes.past[0], 1);
         // a node whose shard took only an ordered page's index steps keeps it by shard, its steps summed
@@ -1797,7 +1812,7 @@ mod tests {
             ..ShardReplication::default()
         };
         ordered.scans.scan.step(StepKind::Index, &StepSample { wall_ns: 150_000, cpu_ns: 140_000, ..StepSample::default() });
-        let stats = NodeStatsTracker::default().tick(NodeId(Uuid::new_v4()), Instant::now(), 1, &BTreeMap::from([(1, ordered)]), 0);
+        let stats = NodeStatsTracker::default().tick(NodeId(Uuid::new_v4()), Instant::now(), 1, &shared([(1, ordered)]), 0);
         let kept = &stats.scan_steps_by_shard;
         assert_eq!(kept.len(), 1);
         assert_eq!((kept[0].shard, kept[0].cpu, kept[0].indexes.steps, kept[0].indexes.past_cpu), (1, Some(4), 1, 1));
@@ -1827,7 +1842,7 @@ mod tests {
                 ..ShardReplication::default()
             }
         };
-        let shards = BTreeMap::from([
+        let shards = shared([
             (0, report(MemoryPressure::Budget, 2)),
             (1, report(MemoryPressure::Resident, 9)),
         ]);
@@ -1854,7 +1869,7 @@ mod tests {
                 ..ShardReplication::default()
             }
         };
-        let shards = BTreeMap::from([
+        let shards = shared([
             (0, report(&[WriteShedCause::Gate, WriteShedCause::Gate, WriteShedCause::Gate])),
             (1, report(&[WriteShedCause::ForwardQueue, WriteShedCause::Gate])),
         ]);
@@ -1863,7 +1878,7 @@ mod tests {
         assert_eq!((stats.write_sheds.gate, stats.write_sheds.forward_queue), (4, 1));
         assert_eq!(stats.write_sheds.total(), 5);
         // and shards that shed nothing make a node that shed nothing
-        let quiet = BTreeMap::from([(0, report(&[])), (1, report(&[]))]);
+        let quiet = shared([(0, report(&[])), (1, report(&[]))]);
         let stats = NodeStatsTracker::default().tick(NodeId(Uuid::new_v4()), Instant::now(), 1, &quiet, 0);
         assert!(stats.write_sheds.is_zero());
     }

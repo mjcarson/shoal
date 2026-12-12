@@ -60,7 +60,7 @@ use crate::server::replication::{
 };
 use crate::server::ring::Ring;
 use crate::server::stage_profile::{StageDurability, StageOp, Stamp};
-use crate::server::tables::storage::fs::TabletUsage;
+use crate::server::tables::storage::fs::GroupUsage;
 use crate::server::tables::ApplyStep;
 use crate::server::wal::{
     Checkpoint, GroupCheckpoint, GroupRetries, GroupStore, MemoryWal, Retries, RetriesEncoder,
@@ -270,6 +270,9 @@ pub(super) struct Group<D: ShoalDatabase> {
     pub(super) spec: GroupSpec,
     /// The table it serves, in the schema's naming
     pub(super) table: D::TableNames,
+    /// That table's name as the schema spells it, made once for every report to copy
+    /// ([O199](../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop))
+    pub(super) table_name: String,
     /// Its handle, once the task that builds it has posted it
     pub(super) raft: Option<Raft<DataConfig, GroupMachine<D>>>,
     /// What the loop and the group's state machine share
@@ -708,7 +711,10 @@ pub(super) struct Replication<D: ShoalDatabase> {
     /// ([Resolved #109](../../../../docs/src/appendix/resolved/volatile-majority-loss.md))
     pub(super) held_volatile: HashSet<GroupId>,
     /// The last report the control thread was sent, so an unchanged one is not sent again
-    pub(super) last_report: Option<ShardReplication>,
+    ///
+    /// Shared with the control thread, which keeps the same report, so a send copies none of it
+    /// ([O199](../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop)).
+    pub(super) last_report: Option<Arc<ShardReplication>>,
     /// Whether the groups are being stopped
     pub(super) stopping: bool,
     /// When this shard began leading each group it leads, for the settle before it hands one
@@ -1241,6 +1247,7 @@ where
             let group = Group {
                 spec: spec.clone(),
                 table,
+                table_name: table.to_string(),
                 raft: None,
                 state,
                 store: store.clone(),
@@ -3983,48 +3990,30 @@ where
             };
         };
         let node = self.node_id();
-        // the bytes and partitions each table's archives hold per tablet, read once for every
-        // group of it
-        let tablet_usage: std::collections::HashMap<D::TableNames, TabletUsage> = replication
+        // the bytes, partitions and chains each group's tablets hold in its table's archives,
+        // summed in place from the map's counters, in the groups' order (O199)
+        let usages: Vec<GroupUsage> = replication
             .groups
             .values()
-            .map(|slot| slot.table)
-            .collect::<std::collections::HashSet<_>>()
-            .into_iter()
-            .map(|table| (table, self.table_map.tablet_usage(table)))
+            .map(|slot| self.table_map.group_usage(slot.table, &slot.spec.tablets))
             .collect();
         parts.mark("report:usage");
-        // a figure per tablet summed over the tablets a group serves
-        let over_tablets = |per_tablet: &[u64], tablets: &[u16]| -> u64 {
-            tablets
-                .iter()
-                .map(|tablet| per_tablet.get(usize::from(*tablet)).copied().unwrap_or(0))
-                .sum()
-        };
         let groups = replication
             .groups
             .values()
-            .map(|slot| {
+            .zip(&usages)
+            .map(|(slot, usage)| {
                 let state = slot.state.borrow();
-                let usage = tablet_usage.get(&slot.table);
-                let bytes = usage.map_or(0, |usage| over_tablets(&usage.bytes, &slot.spec.tablets));
-                let partitions = usage.map_or(0, |usage| {
-                    over_tablets(&usage.partitions, &slot.spec.tablets)
-                });
-                let chained = usage.map_or(0, |usage| {
-                    over_tablets(&usage.chained, &slot.spec.tablets)
-                });
-                let metrics = slot
-                    .raft
-                    .as_ref()
-                    .map(|raft| raft.metrics().borrow_watched().clone());
+                // openraft's metrics read where they are, never cloned (O199)
+                let receiver = slot.raft.as_ref().map(|raft| raft.metrics());
+                let metrics = receiver.as_ref().map(|receiver| receiver.borrow_watched());
                 let leader = metrics
                     .as_ref()
                     .and_then(|metrics| metrics.current_leader.clone());
                 GroupReport {
                     group: slot.spec.id,
                     table: slot.spec.table,
-                    table_name: slot.table.to_string(),
+                    table_name: slot.table_name.clone(),
                     tablets: u32::try_from(slot.spec.tablets.len()).unwrap_or(u32::MAX),
                     tablet_ids: slot.spec.tablets.clone(),
                     members: slot.spec.members.clone(),
@@ -4057,7 +4046,7 @@ where
                         .unwrap_or_default(),
                     learner: slot.spec.learner,
                     quarantined: state.quarantined.map(|quarantine| quarantine.reason),
-                    bytes,
+                    bytes: usage.bytes,
                     core_dead: slot.core_dead.clone(),
                     stalled: state.stalled.is_some(),
                     floor: replication
@@ -4068,8 +4057,8 @@ where
                         .as_ref()
                         .map(|metrics| metrics.current_term)
                         .unwrap_or(0),
-                    partitions,
-                    chained,
+                    partitions: usage.partitions,
+                    chained: usage.chained,
                     writes: replication
                         .writes
                         .get(&slot.spec.id)
@@ -4084,7 +4073,6 @@ where
         let mut recovery = self.meta_client.recovered();
         {
             let map = self.map.get();
-            let node = self.node_id();
             // each bucket's stripe table, and the pool it is bound to (F89)
             let stripe_tables: HashMap<TableId, String> = map
                 .objects
@@ -4095,11 +4083,9 @@ where
                     Some((TableId::of(ops.stripe_table()), binding.pool.clone()))
                 })
                 .collect();
-            for slot in replication.groups.values() {
-                let leads = slot.raft.as_ref().is_some_and(|raft| {
-                    raft.metrics().borrow_watched().current_leader == Some(slot.spec.me(node))
-                });
-                if !leads {
+            // each group's lead as its report just read it, in the same order (O199)
+            for (slot, report) in replication.groups.values().zip(&groups) {
+                if !report.is_leader {
                     continue;
                 }
                 let state = slot.state.borrow();
@@ -4181,7 +4167,7 @@ where
             memory_budget: u64::try_from(self.memory_budget).unwrap_or(u64::MAX),
             pending_bytes: groups.iter().map(|group| group.pending_bytes).sum(),
             volatile_bytes: replication.volatile.bytes(),
-            segments: replication.wal.segments().len(),
+            segments: replication.wal.segment_count(),
             // what the WAL has synced, for a node's sync and byte rates
             wal_syncs: replication.wal.synced_batches(),
             wal_bytes: replication.wal.synced_bytes(),
@@ -4565,14 +4551,16 @@ where
         let mut parts = ReportParts::timed();
         let report = self.build_replication_report(&mut parts);
         let replication = self.replication.as_mut().expect("still here");
-        let unchanged = replication.last_report.as_ref() == Some(&report);
+        let unchanged = replication.last_report.as_deref() == Some(&report);
         parts.mark("report:compare");
-        // sent only when something in it moved
+        // sent only when something in it moved, shared with the control thread rather than
+        // copied for it (O199)
         if !unchanged {
             if let Some(control) = &self.control {
+                let report = Arc::new(report);
                 if control
                     .try_send(crate::server::control::ControlRequest::Replication(
-                        report.clone(),
+                        Arc::clone(&report),
                     ))
                     .is_ok()
                 {

@@ -14926,6 +14926,98 @@ async fn a_ticks_and_a_sealed_segments_parts_are_counted() -> Result<(), Fixture
     Ok(())
 }
 
+/// Every shard's groups in a node's replication view, by shard, for two views to be held together
+///
+/// # Arguments
+///
+/// * `view` - A node's replication view: its shards' own reports, or the folded copy readiness holds
+fn groups_by_shard(view: &serde_json::Value) -> Vec<(u64, serde_json::Value)> {
+    // each shard's groups, in shard order whatever order the view lists them in
+    let mut shards: Vec<(u64, serde_json::Value)> = view["shards"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|shard| (shard["shard"].as_u64().unwrap_or(u64::MAX), shard["groups"].clone()))
+        .collect();
+    shards.sort_by_key(|(shard, _)| *shard);
+    shards
+}
+
+/// The control thread's replication view holds each shard's groups as the shard's own report has
+/// them
+/// ([O199](../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop))
+///
+/// A tick's report is built in place, openraft's metrics and the archive maps' counters read where
+/// they are, and shared with the control thread behind an `Arc`, which readiness and the
+/// `Replication` admin read copy out when they fold it. Written to and left to settle, every node's
+/// readiness view holds each of its shards' groups figure by figure as the shard reports them on
+/// request, leaders' and followers' copies alike, within a few ticks; and the copies name their
+/// table as the schema spells it, know their leader, and hold every row archived on every member.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replication_view_holds_each_shards_own_groups() -> Result<(), FixtureError> {
+    // three members, so each group has a leader's copy and followers'; a tick every 300 ms
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(2))
+        .replication_factor(3)
+        .query_deadline(Duration::from_secs(3))
+        .start()
+        .await?;
+    cluster.wait_voters(0, 3)?;
+    // rows through node zero on every copy, archived everywhere, so the groups are up, led, have
+    // applied something and hold bytes in their tables' archives
+    let addr = cluster.node(0).endpoints.client.to_string();
+    for key in 43_000..43_040u64 {
+        write_note_eventually(&addr, key, "settled", Duration::from_secs(30)).await?;
+    }
+    wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
+    for node in 0..3 {
+        compact_now(&mut cluster, node, "Note")?;
+    }
+    for node in 0..3 {
+        // the control thread's copy is up to a tick behind its shards, so it is held to them once
+        // both stop moving
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let own = loop {
+            let own = groups_by_shard(&groups_of(&mut cluster, node)?);
+            let readiness = cluster.node_mut(node).command("READINESS")?;
+            let folded = groups_by_shard(&readiness["ok"]["data"]["replication"]);
+            if !own.is_empty() && own == folded {
+                break own;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "node {node}'s readiness never held its shards' groups as they report them:\n{folded:?}\nagainst\n{own:?}"
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        // and what it holds is the groups': each names its table and knows a leader
+        let groups: Vec<&serde_json::Value> = own
+            .iter()
+            .flat_map(|(_, groups)| groups.as_array().into_iter().flatten())
+            .collect();
+        assert!(!groups.is_empty(), "node {node} reported no group");
+        assert!(
+            groups.iter().any(|group| group["table_name"] == "Note"),
+            "node {node} named no group's table Note: {groups:?}"
+        );
+        // its Note groups' archives, summed in place over their tablets, hold the rows
+        let archived: u64 = groups
+            .iter()
+            .filter(|group| group["table_name"] == "Note")
+            .map(|group| group["partitions"].as_u64().unwrap_or(0))
+            .sum();
+        assert_eq!(archived, 40, "node {node}'s Note groups hold other than the 40 rows archived: {groups:?}");
+        for group in &groups {
+            assert!(
+                !group["table_name"].as_str().unwrap_or_default().is_empty(),
+                "node {node} named no table for {group}"
+            );
+            assert!(!group["leader"].is_null(), "node {node} knew no leader of {group}");
+        }
+    }
+    Ok(())
+}
+
 /// Each shard's snapshot bytes sent so far, by the shard's place in the node's report
 ///
 /// # Arguments

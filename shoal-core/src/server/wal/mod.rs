@@ -1901,6 +1901,15 @@ impl ShardWal {
         self.inner.borrow().segments.values().cloned().collect()
     }
 
+    /// How many segments there are, none of them copied
+    ///
+    /// What `segments().len()` gives, for a report that wants only the count
+    /// ([O199](../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop)).
+    #[must_use]
+    pub fn segment_count(&self) -> usize {
+        self.inner.borrow().segments.len()
+    }
+
     /// Forget a group's log whole: a marker frame, then its state and every segment's memory of it
     ///
     /// A retired copy's log is dead history: its frames stay in the sealed segments until they

@@ -882,6 +882,17 @@ pub struct TabletUsage {
     pub chained: Vec<u64>,
 }
 
+/// What a table's archives hold over a set of its tablets, summed: a group's share of them
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GroupUsage {
+    /// The archived bytes of every partition of those tablets
+    pub bytes: u64,
+    /// How many archived partitions those tablets hold
+    pub partitions: u64,
+    /// How many of them are chains, a base with fragments over it
+    pub chained: u64,
+}
+
 impl TabletUsage {
     /// Nothing held on any tablet
     #[must_use]
@@ -890,6 +901,27 @@ impl TabletUsage {
             bytes: vec![0u64; crate::server::ring::TABLET_COUNT],
             partitions: vec![0u64; crate::server::ring::TABLET_COUNT],
             chained: vec![0u64; crate::server::ring::TABLET_COUNT],
+        }
+    }
+
+    /// What these tablets hold, summed, a tablet past the counters counting nothing
+    ///
+    /// # Arguments
+    ///
+    /// * `tablets` - The tablets to sum over
+    #[must_use]
+    pub fn over(&self, tablets: &[u16]) -> GroupUsage {
+        // a figure per tablet summed over the tablets asked for
+        let sum = |per_tablet: &[u64]| -> u64 {
+            tablets
+                .iter()
+                .map(|tablet| per_tablet.get(usize::from(*tablet)).copied().unwrap_or(0))
+                .sum()
+        };
+        GroupUsage {
+            bytes: sum(&self.bytes),
+            partitions: sum(&self.partitions),
+            chained: sum(&self.chained),
         }
     }
 
@@ -2116,6 +2148,20 @@ impl ArchiveMap {
     #[must_use]
     pub fn tablet_usage(&self) -> TabletUsage {
         self.usage.borrow().clone()
+    }
+
+    /// What the archives hold over a set of tablets, summed in place from the counters
+    ///
+    /// What `tablet_usage` summed over the same tablets gives, with nothing copied: a tick's
+    /// replication report reads every group's share this way
+    /// ([O199](../../../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop)).
+    ///
+    /// # Arguments
+    ///
+    /// * `tablets` - The tablets to sum over
+    #[must_use]
+    pub fn usage_over(&self, tablets: &[u16]) -> GroupUsage {
+        self.usage.borrow().over(tablets)
     }
 
     /// The bytes and partitions the archives hold per tablet, counted by one pass over the map
@@ -3584,6 +3630,74 @@ mod tests {
                 Some(vec![at(200)])
             );
             loaded.close_all().await.expect("a close");
+        });
+    }
+
+    /// A group's share of a table's tablet usage, summed in place from the counters, equals the
+    /// sums over a copy of them
+    /// ([O199](../../../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop))
+    ///
+    /// A tick's replication report copied every table's three counters of 4,096 tablets and summed
+    /// each group's tablets over the copy; it now sums them under the map's borrow. Every set of
+    /// tablets a group may serve sums the same either way, past partitions added, a chain, a
+    /// second partition on a tablet and one removed.
+    #[test]
+    fn a_groups_usage_summed_in_place_equals_the_copys() {
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let conf = table_conf(&temp_dir, ArchiveMapConf::default()).await;
+            committed(&conf, &[]).await;
+            let archive = Uuid::new_v4();
+            let map = ArchiveMap::new("Shard-0", "T", &conf).await.expect("a map");
+            // a partition on each of the first forty tablets, of sizes that tell them apart
+            let at = |key: u64, offset: u64, size: usize| ArchiveEntry {
+                key,
+                archive,
+                offset,
+                size,
+            };
+            for tablet in 0..40u64 {
+                let key = tablet << 52;
+                let size = usize::try_from(100 + tablet).unwrap();
+                map.set_partition(key, at(key, tablet * 4096, size), None);
+            }
+            // a second partition on tablet 7, a chain on tablet 9 and tablet 11's removed
+            map.set_partition((7 << 52) | 1, at((7 << 52) | 1, 200_000, 64), None);
+            let held = map.chain_of(9 << 52).await.expect("a lookup");
+            let chain = ChainEntry {
+                base: at(9 << 52, 9 * 4096, 109),
+                pieces: Vec::new(),
+                fragments: vec![at(9 << 52, 300_000, 32)],
+                fields: None,
+            };
+            map.set_chain(chain, held.as_ref());
+            let held = map.chain_of(11 << 52).await.expect("a lookup");
+            map.remove_partition(11 << 52, held.as_ref());
+            // every set a group may serve: none, one, a run, scattered, every tablet, and one past
+            // the counters, which counts nothing
+            let all: Vec<u16> = (0..u16::try_from(crate::server::ring::TABLET_COUNT).unwrap()).collect();
+            let sets: [&[u16]; 6] = [&[], &[7], &[5, 6, 7, 8, 9, 10, 11, 12], &[0, 9, 11, 39, 40], &all, &[9, 4096]];
+            let copy = map.tablet_usage();
+            for tablets in sets {
+                // what the replication report summed over a copy before O199
+                let sum = |per_tablet: &[u64]| -> u64 {
+                    tablets
+                        .iter()
+                        .map(|tablet| per_tablet.get(usize::from(*tablet)).copied().unwrap_or(0))
+                        .sum()
+                };
+                let in_place = map.usage_over(tablets);
+                assert_eq!(in_place.bytes, sum(&copy.bytes), "bytes over {tablets:?}");
+                assert_eq!(in_place.partitions, sum(&copy.partitions), "partitions over {tablets:?}");
+                assert_eq!(in_place.chained, sum(&copy.chained), "chains over {tablets:?}");
+            }
+            // and the figures are the partitions' own: tablet 7's two, 9's chain, 11's none
+            assert_eq!(map.usage_over(&[7]).partitions, 2);
+            assert_eq!(map.usage_over(&[7]).bytes, 107 + 64);
+            assert_eq!(map.usage_over(&[9]).chained, 1);
+            assert_eq!(map.usage_over(&[9]).bytes, 109 + 32);
+            assert_eq!(map.usage_over(&[11]), super::GroupUsage::default());
+            map.close_all().await.expect("a close");
         });
     }
 

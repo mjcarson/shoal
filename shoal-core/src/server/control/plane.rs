@@ -270,7 +270,7 @@ pub enum ControlRequest {
     /// A shard died
     ShardHealth(ShardHealthEvent),
     /// A shard's tablet groups, as it last reported them
-    Replication(crate::server::replication::ShardReplication),
+    Replication(std::sync::Arc<crate::server::replication::ShardReplication>),
     /// A node's own proposal - a repair driver's progress - answered with what it came to
     /// ([F44](../../../../docs/src/features/repair.md))
     Propose {
@@ -1414,7 +1414,7 @@ struct Core {
     /// The members whose health this leader is proposing, so one verdict is in flight per member
     health_in_flight: BTreeSet<NodeId>,
     /// What every shard last reported about its tablet groups, by shard
-    replication: BTreeMap<usize, crate::server::replication::ShardReplication>,
+    replication: BTreeMap<usize, std::sync::Arc<crate::server::replication::ShardReplication>>,
     /// The migration settings, for the disk reserve a plan respects
     migration: Migration,
     /// The rebalance settings, for the caps and the interval a plan is driven at
@@ -1632,8 +1632,9 @@ impl Core {
                     })
                 },
                 shards_failed: self.shards_failed.clone(),
+                // each shard's report copied out of what it shares with its shard, only when read
                 replication: crate::server::replication::NodeReplication::fold(
-                    self.replication.values().cloned().collect(),
+                    self.replication.values().map(|report| (**report).clone()).collect(),
                 ),
                 pools: self.pool_readiness(),
             },
@@ -2336,7 +2337,8 @@ impl Core {
             }
             ControlRequest::Admin(call) => self.handle_admin(call),
             ControlRequest::Replication(report) => {
-                // the newest report per shard is what readiness folds
+                // the newest report per shard is what readiness folds, kept as its shard shares it
+                // (O199)
                 self.replication.insert(report.shard, report);
                 // the quarantined copies across every shard, for the next report
                 self.quarantined = self.quarantined_copies();
@@ -2834,8 +2836,9 @@ impl Core {
                 return;
             }
             AdminKind::Replication => {
+                // each shard's report copied out of what it shares with its shard, only when read
                 let folded = crate::server::replication::NodeReplication::fold(
-                    self.replication.values().cloned().collect(),
+                    self.replication.values().map(|report| (**report).clone()).collect(),
                 );
                 let _ = call.reply.send(answer(Ok(AdminOutcome::Read(
                     serde_json::to_value(folded).unwrap_or_default(),

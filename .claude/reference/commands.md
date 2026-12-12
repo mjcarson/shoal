@@ -1348,6 +1348,11 @@ cargo test -p shoal-core --lib --features loop-profile loop_profile
 # (`message:Tick`) and each of its steps a `tick:*` part, a sweep's parts named by whoever asked, `sealed:*` for a sealed
 # segment's message and `sweep:*` for every other
 cargo test -p shoal --features loop-profile --test cluster_fixture -- --test-threads 6 a_ticks_and_a_sealed
+# O199 (2026-12-12): the tick's replication report timed by its eight `report:*` parts in that build, each held to the tick's
+# count by the same row; the report built in place and sent behind an `Arc`, the control thread's view held to each shard's
+# own report (any build), and the two counters it reads in place of a copy or a walk
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_replication_view_holds_each_shards_own_groups
+cargo test -p shoal-core --lib -- a_groups_usage_summed_in_place the_delta_heap_kept control::stats::
 # O156 (2026-11-05): a sorted table's reads keyed by a padded string and by an integer, twelve arms
 # `macro/sort_key/{padded,u64}/{get,range,walk}/{resident,evicted}`, run on a Zen1 host as "Before and after on the lab"
 # has it by o156-host.sh copied there beside the znver1 shoal-workload and its scratch conf, read by o156-report.py
