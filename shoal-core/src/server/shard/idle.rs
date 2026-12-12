@@ -37,6 +37,14 @@ pub const FORCED_DUTY: u32 = 50;
 /// 110 µs, near the scan queue's 100 µs goal.
 pub const MARK_STEP: usize = 256;
 
+/// How many groups' reports one step of a tick's replication report builds
+///
+/// A group's report cost about 2.5 µs on a Zen1 shard of 72 groups, its tablets' usage and its
+/// state read cold every tick, so the whole report held the loop about 250 µs a tick: 16 a step
+/// hold it about 40 µs
+/// ([O199](../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop)).
+pub const REPORT_STEP: usize = 16;
+
 /// One step a background read takes on the loop
 ///
 /// Generic over the schema's table names, which a marking step carries.
@@ -55,6 +63,9 @@ pub enum IdleStep<T> {
         /// The partitions still to mark
         partitions: Vec<u64>,
     },
+    /// The next step of a tick's replication report, whose build the shard's replication holds
+    /// (O199)
+    Report,
 }
 
 /// The steps waiting for the loop, and when one may next run ahead of a waiting message

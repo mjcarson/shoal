@@ -882,6 +882,23 @@ pub struct TabletUsage {
     pub chained: Vec<u64>,
 }
 
+/// The maps made in this process so far, so each map's usage counters are versioned apart from
+/// every other's, a map made again in a dropped one's place among them
+static USAGE_MAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Which state a map's usage counters are in: the map, and how many changes it has made to them
+///
+/// Two versions are equal only when they are one map's counters unchanged, so a sum taken over
+/// them at one version holds while the version does
+/// ([O199](../../../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsageVersion {
+    /// The map, numbered apart from every other map this process made
+    map: u64,
+    /// How many changes it has made to its counters
+    changes: u64,
+}
+
 /// What a table's archives hold over a set of its tablets, summed: a group's share of them
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GroupUsage {
@@ -1278,6 +1295,10 @@ pub struct ArchiveMap {
     /// of partitions a few times a second was a shard core's work for nothing
     /// ([O57](../../../../../../docs/src/appendix/optimizations.md#o57-tablet-bytes-are-rescanned-from-the-whole-archive-map-on-every-report)).
     usage: RefCell<TabletUsage>,
+    /// This map's number among every map this process made, for its counters' versions (O199)
+    usage_map: u64,
+    /// How many changes this map has made to its usage counters, which every change moves (O199)
+    usage_changes: Cell<u64>,
     /// The bytes of live records each archive holds, their prefixes included, kept as it changes
     ///
     /// What an archive pass orders the archives by. It was counted by a pass over the whole
@@ -1376,6 +1397,8 @@ impl ArchiveMap {
             maps_pace: OnceCell::new(),
             fields_gate: OnceCell::new(),
             usage: RefCell::new(usage),
+            usage_map: USAGE_MAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            usage_changes: Cell::new(0),
             archive_bytes: RefCell::new(state.archive_bytes.into_iter().collect()),
             loaded_archives: RefCell::new(HashMap::with_capacity(1000)),
             closed: Cell::new(false),
@@ -1592,7 +1615,9 @@ impl ArchiveMap {
             ),
             Probe::Unknown => (),
         }
-        // the old chain's figures off its tablet and its archives
+        // the old chain's figures off its tablet and its archives, and the counters' version moved
+        // with them (O199)
+        self.usage_changes.set(self.usage_changes.get() + 1);
         {
             let mut usage = self.usage.borrow_mut();
             if let Some(old) = old {
@@ -2162,6 +2187,17 @@ impl ArchiveMap {
     #[must_use]
     pub fn usage_over(&self, tablets: &[u16]) -> GroupUsage {
         self.usage.borrow().over(tablets)
+    }
+
+    /// Which state the usage counters are in, so a sum taken over them is taken again only once
+    /// they changed
+    /// ([O199](../../../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop))
+    #[must_use]
+    pub fn usage_version(&self) -> UsageVersion {
+        UsageVersion {
+            map: self.usage_map,
+            changes: self.usage_changes.get(),
+        }
     }
 
     /// The bytes and partitions the archives hold per tablet, counted by one pass over the map
@@ -3698,6 +3734,58 @@ mod tests {
             assert_eq!(map.usage_over(&[9]).bytes, 109 + 32);
             assert_eq!(map.usage_over(&[11]), super::GroupUsage::default());
             map.close_all().await.expect("a close");
+        });
+    }
+
+    /// A map's usage version moves with every change to its counters and with nothing else, and a
+    /// map opened again never takes its last one's
+    /// ([O199](../../../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop))
+    ///
+    /// A tick's replication report sums a group's tablets again only once its table's version moved,
+    /// so a change that moved none would leave a group's figures stale, and a map made in a dropped
+    /// one's place at the same count would have its sums taken for the old map's.
+    #[test]
+    fn a_maps_usage_version_moves_with_every_change_and_is_its_own() {
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let conf = table_conf(&temp_dir, ArchiveMapConf::default()).await;
+            committed(&conf, &[]).await;
+            let archive = Uuid::new_v4();
+            let map = ArchiveMap::new("Shard-0", "T", &conf).await.expect("a map");
+            let at = |key: u64, offset: u64| ArchiveEntry {
+                key,
+                archive,
+                offset,
+                size: 100,
+            };
+            // reads move nothing
+            let opened = map.usage_version();
+            let _ = map.tablet_usage();
+            let _ = map.usage_over(&[1, 2]);
+            let _ = map.chain_of(1 << 52).await.expect("a lookup");
+            assert_eq!(map.usage_version(), opened, "a read moved the version");
+            // a set, a replacement and a removal each move it
+            map.set_partition(1 << 52, at(1 << 52, 0), None);
+            let set = map.usage_version();
+            assert_ne!(set, opened, "a set left the version");
+            let held = map.chain_of(1 << 52).await.expect("a lookup");
+            map.set_partition(1 << 52, at(1 << 52, 4096), held.as_ref());
+            let replaced = map.usage_version();
+            assert_ne!(replaced, set, "a replacement left the version");
+            let held = map.chain_of(1 << 52).await.expect("a lookup");
+            map.remove_partition(1 << 52, held.as_ref());
+            let removed = map.usage_version();
+            assert_ne!(removed, replaced, "a removal left the version");
+            // a commit writes the counters it has, and moves them not at all
+            map.commit().await.expect("a commit");
+            assert_eq!(map.usage_version(), removed, "a commit moved the version");
+            map.close_all().await.expect("a close");
+            // the same table's map opened again is a map of its own, at no version the last one had
+            let reopened = ArchiveMap::new("Shard-0", "T", &conf).await.expect("a map");
+            for before in [opened, set, replaced, removed] {
+                assert_ne!(reopened.usage_version(), before, "a map opened again took its last one's version");
+            }
+            reopened.close_all().await.expect("a close");
         });
     }
 

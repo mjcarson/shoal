@@ -60,7 +60,7 @@ use crate::server::replication::{
 };
 use crate::server::ring::Ring;
 use crate::server::stage_profile::{StageDurability, StageOp, Stamp};
-use crate::server::tables::storage::fs::GroupUsage;
+use crate::server::tables::storage::fs::{GroupUsage, UsageVersion};
 use crate::server::tables::ApplyStep;
 use crate::server::wal::{
     Checkpoint, GroupCheckpoint, GroupRetries, GroupStore, MemoryWal, Retries, RetriesEncoder,
@@ -187,6 +187,23 @@ pub(super) struct ReportParts {
     at: Option<Instant>,
 }
 
+/// A tick's replication report while it is built a step at a time on the loop's second inbox
+/// ([O199](../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop))
+///
+/// Every group's report is built in id order, [`REPORT_STEP`](super::idle::REPORT_STEP) a step,
+/// then the shard's own figures over them in a step of their own, so no step holds the loop long.
+/// A group added below the cursor while the report is built waits for the next tick's, and one
+/// removed is reported once more.
+#[derive(Debug, Default)]
+pub(super) struct ReportBuild {
+    /// The groups' reports built so far, in id order
+    groups: Vec<GroupReport>,
+    /// The last group built, which the next step starts after
+    after: Option<GroupId>,
+    /// Whether every group is built, so the next step is the shard's own figures
+    built: bool,
+}
+
 impl ReportParts {
     /// A recorder that times every part from now on, in a `loop-profile` build
     fn timed() -> Self {
@@ -273,6 +290,9 @@ pub(super) struct Group<D: ShoalDatabase> {
     /// That table's name as the schema spells it, made once for every report to copy
     /// ([O199](../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop))
     pub(super) table_name: String,
+    /// What its tablets held in its table's archives at its last report, and the version of the
+    /// table's counters it was summed at, so a report sums them again only once they changed (O199)
+    pub(super) usage_cache: std::cell::Cell<Option<(UsageVersion, GroupUsage)>>,
     /// Its handle, once the task that builds it has posted it
     pub(super) raft: Option<Raft<DataConfig, GroupMachine<D>>>,
     /// What the loop and the group's state machine share
@@ -715,6 +735,9 @@ pub(super) struct Replication<D: ShoalDatabase> {
     /// Shared with the control thread, which keeps the same report, so a send copies none of it
     /// ([O199](../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop)).
     pub(super) last_report: Option<Arc<ShardReplication>>,
+    /// A tick's report being built a step at a time on the loop's second inbox, if one is
+    /// ([O199](../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop))
+    pub(super) building: Option<ReportBuild>,
     /// Whether the groups are being stopped
     pub(super) stopping: bool,
     /// When this shard began leading each group it leads, for the settle before it hands one
@@ -934,6 +957,7 @@ where
             isolated: false,
             held_volatile: scan_held_volatile(&dir),
             last_report: None,
+            building: None,
             writes: HashMap::new(),
             stopping: false,
             led_since: HashMap::new(),
@@ -1111,6 +1135,8 @@ where
                     event!(Level::INFO, msg = "a tablet group's members moved under it", group = %spec.id, members = ?spec.members, learner = spec.learner);
                 }
                 existing.spec = spec;
+                // its usage summed again over the tablets the spec names now (O199)
+                existing.usage_cache.set(None);
                 continue;
             }
             let Some(table) = D::table_of_id(spec.table) else {
@@ -1248,6 +1274,7 @@ where
                 spec: spec.clone(),
                 table,
                 table_name: table.to_string(),
+                usage_cache: std::cell::Cell::new(None),
                 raft: None,
                 state,
                 store: store.clone(),
@@ -3989,20 +4016,68 @@ where
                 ..ShardReplication::default()
             };
         };
+        // every group's report, then the shard's own figures over them
+        let mut groups = Vec::with_capacity(replication.groups.len());
+        self.build_group_reports(None, usize::MAX, &mut groups, parts);
+        self.finish_replication_report(groups, parts)
+    }
+
+    /// What a group's tablets hold in its table's archives, summed again only once the table's map
+    /// changed since the group's last sum
+    /// ([O199](../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop))
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - The group
+    fn group_usage_of(&self, slot: &Group<D>) -> GroupUsage {
+        // the table's counters as they stand, which a group summed before may have summed already
+        let version = self.table_map.usage_version(slot.table);
+        if let (Some(version), Some((at, usage))) = (version, slot.usage_cache.get()) {
+            if at == version {
+                return usage;
+            }
+        }
+        // summed in place from the map's counters, and kept against the version summed
+        let usage = self.table_map.group_usage(slot.table, &slot.spec.tablets);
+        slot.usage_cache.set(version.map(|version| (version, usage)));
+        usage
+    }
+
+    /// Build the reports of the groups after a cursor, in id order and so many at most, onto a list
+    ///
+    /// A tick's report is built a step at a time on the loop's second inbox, so many groups a step,
+    /// and a report asked for is built whole
+    /// ([O199](../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop)).
+    /// Returns the last group built when a group is left after it, and nothing once none is.
+    ///
+    /// # Arguments
+    ///
+    /// * `after` - The last group built before, or none to start from the first
+    /// * `most` - How many groups to build at most
+    /// * `groups` - The reports built so far, which these go after
+    /// * `parts` - Where each part of the build is marked
+    fn build_group_reports(
+        &self,
+        after: Option<GroupId>,
+        most: usize,
+        groups: &mut Vec<GroupReport>,
+        parts: &mut ReportParts,
+    ) -> Option<GroupId> {
+        let replication = self.replication.as_ref()?;
         let node = self.node_id();
-        // the bytes, partitions and chains each group's tablets hold in its table's archives,
-        // summed in place from the map's counters, in the groups' order (O199)
-        let usages: Vec<GroupUsage> = replication
+        // the groups after the cursor, so many at most
+        let from = after.map_or(std::ops::Bound::Unbounded, std::ops::Bound::Excluded);
+        let chunk: Vec<&Group<D>> = replication
             .groups
-            .values()
-            .map(|slot| self.table_map.group_usage(slot.table, &slot.spec.tablets))
+            .range((from, std::ops::Bound::Unbounded))
+            .map(|(_, slot)| slot)
+            .take(most)
             .collect();
+        // the bytes, partitions and chains each group's tablets hold in its table's archives,
+        // summed in place from the map's counters and again only once they changed (O199)
+        let usages: Vec<GroupUsage> = chunk.iter().map(|slot| self.group_usage_of(slot)).collect();
         parts.mark("report:usage");
-        let groups = replication
-            .groups
-            .values()
-            .zip(&usages)
-            .map(|(slot, usage)| {
+        groups.extend(chunk.iter().zip(&usages).map(|(slot, usage)| {
                 let state = slot.state.borrow();
                 // openraft's metrics read where they are, never cloned (O199)
                 let receiver = slot.raft.as_ref().map(|raft| raft.metrics());
@@ -4065,9 +4140,40 @@ where
                         .copied()
                         .unwrap_or_default(),
                 }
-            })
-            .collect::<Vec<_>>();
+            }));
         parts.mark("report:groups");
+        // the last group built, if any is left after it
+        let last = chunk.last()?.spec.id;
+        replication
+            .groups
+            .range((std::ops::Bound::Excluded(last), std::ops::Bound::Unbounded))
+            .next()
+            .map(|_| last)
+    }
+
+    /// The shard's report over its groups' reports, built: its own figures beside them
+    ///
+    /// The last part of a tick's report, a step of its own on the loop's second inbox, and of a
+    /// report asked for
+    /// ([O199](../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop)).
+    ///
+    /// # Arguments
+    ///
+    /// * `groups` - Every group's report, in id order
+    /// * `parts` - Where each part of the build is marked
+    fn finish_replication_report(
+        &self,
+        groups: Vec<GroupReport>,
+        parts: &mut ReportParts,
+    ) -> ShardReplication {
+        // a shard whose replication closed while its report was built reports its groups alone
+        let Some(replication) = self.replication.as_ref() else {
+            return ShardReplication {
+                shard: self.shard_id,
+                groups,
+                ..ShardReplication::default()
+            };
+        };
         // what the records of the stripe groups this shard leads name, and what its drivers did,
         // by pool (F88)
         let mut recovery = self.meta_client.recovered();
@@ -4083,11 +4189,12 @@ where
                     Some((TableId::of(ops.stripe_table()), binding.pool.clone()))
                 })
                 .collect();
-            // each group's lead as its report just read it, in the same order (O199)
-            for (slot, report) in replication.groups.values().zip(&groups) {
-                if !report.is_leader {
+            // each group led as its report read it, looked up by its id, since the groups a stepped
+            // report built may since have moved (O199)
+            for report in groups.iter().filter(|report| report.is_leader) {
+                let Some(slot) = replication.groups.get(&report.group) else {
                     continue;
-                }
+                };
                 let state = slot.state.borrow();
                 for ((consumer, _), group) in &state.placement.groups {
                     let Some((pool, _)) = map.objects.pool_of_consumer(*consumer) else {
@@ -4498,7 +4605,10 @@ where
         .detach();
     }
 
-    /// Post a replication report to the control thread every so many deadline ticks
+    /// Start a replication report for the control thread on every deadline tick, built a step at a
+    /// time on the loop's second inbox ([`Shard::report_step`]) unless the last tick's is still
+    /// being built
+    /// ([O199](../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop))
     pub(super) fn maybe_report_replication(&mut self) {
         let Some(replication) = self.replication.as_mut() else {
             return;
@@ -4547,32 +4657,80 @@ where
         {
             replication.probe_due = true;
         }
-        // the report built, each of its parts timed in a `loop-profile` build (O199)
+        // the report built a step at a time on the loop's second inbox, so no one step holds the
+        // loop long; one still being built when the next tick comes is left to finish (O199)
+        if replication.building.is_none() {
+            replication.building = Some(ReportBuild::default());
+            self.idle.push(super::idle::IdleStep::Report);
+        }
+    }
+
+    /// Take one step of a tick's replication report on the loop's second inbox
+    ///
+    /// A step builds the next [`REPORT_STEP`](super::idle::REPORT_STEP) groups' reports and queues
+    /// the next step behind whatever the second inbox holds; once every group's is built, a last
+    /// step builds the shard's own figures over them, holds the report against the last one sent,
+    /// and sends it when anything in it moved, so the view an admin read folds is a tick and its
+    /// steps behind the shard
+    /// ([O199](../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop)).
+    pub(super) fn report_step(&mut self) {
+        // each part of the step timed, and the step whole, in a `loop-profile` build
+        #[cfg(feature = "loop-profile")]
+        let started = Instant::now();
         let mut parts = ReportParts::timed();
-        let report = self.build_replication_report(&mut parts);
-        let replication = self.replication.as_mut().expect("still here");
-        let unchanged = replication.last_report.as_deref() == Some(&report);
-        parts.mark("report:compare");
-        // sent only when something in it moved, shared with the control thread rather than
-        // copied for it (O199)
-        if !unchanged {
-            if let Some(control) = &self.control {
-                let report = Arc::new(report);
-                if control
-                    .try_send(crate::server::control::ControlRequest::Replication(
-                        Arc::clone(&report),
-                    ))
-                    .is_ok()
-                {
-                    replication.last_report = Some(report);
+        // a shard whose replication closed since the tick has no report to finish
+        let Some(mut build) = self
+            .replication
+            .as_mut()
+            .and_then(|replication| replication.building.take())
+        else {
+            return;
+        };
+        if build.built {
+            // the shard's own figures over every group's report
+            let report = self.finish_replication_report(std::mem::take(&mut build.groups), &mut parts);
+            if let Some(replication) = self.replication.as_mut() {
+                let unchanged = replication.last_report.as_deref() == Some(&report);
+                parts.mark("report:compare");
+                // sent only when something in it moved, shared with the control thread rather
+                // than copied for it
+                if !unchanged {
+                    if let Some(control) = &self.control {
+                        let report = Arc::new(report);
+                        if control
+                            .try_send(crate::server::control::ControlRequest::Replication(
+                                Arc::clone(&report),
+                            ))
+                            .is_ok()
+                        {
+                            replication.last_report = Some(report);
+                        }
+                    }
                 }
+                parts.mark("report:send");
+            }
+        } else {
+            // the next groups' reports, and the step after this one behind whatever waits
+            let after = self.build_group_reports(
+                build.after,
+                super::idle::REPORT_STEP,
+                &mut build.groups,
+                &mut parts,
+            );
+            build.after = after;
+            build.built = after.is_none();
+            if let Some(replication) = self.replication.as_mut() {
+                replication.building = Some(build);
+                self.idle.push(super::idle::IdleStep::Report);
             }
         }
-        parts.mark("report:send");
-        // every part counted on every tick, sent or not, so each is counted as often as the tick
+        // every part counted, and the step's whole hold
         #[cfg(feature = "loop-profile")]
-        for (part, took) in parts.parts {
-            self.loop_profile.count(part, took);
+        {
+            for (part, took) in parts.parts {
+                self.loop_profile.count(part, took);
+            }
+            self.loop_profile.count("step:report", started.elapsed());
         }
     }
 

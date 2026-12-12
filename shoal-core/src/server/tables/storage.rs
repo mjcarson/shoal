@@ -901,6 +901,20 @@ impl<N: TableNameSupport> FullArchiveMap<N> {
         fs_map.usage_over(tablets)
     }
 
+    /// Which state a table's usage counters are in, so a sum taken over them is taken again only
+    /// once they changed; none for a table with no map
+    /// ([O199](../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop))
+    ///
+    /// # Arguments
+    ///
+    /// * `table_name` - The table
+    #[must_use]
+    pub fn usage_version(&self, table_name: N) -> Option<fs::UsageVersion> {
+        let map = self.map.borrow();
+        let ArchiveMapKinds::FileSystem(fs_map) = map.get(&table_name)?;
+        Some(fs_map.usage_version())
+    }
+
     /// A table's archive map, if the table has one
     ///
     /// # Arguments

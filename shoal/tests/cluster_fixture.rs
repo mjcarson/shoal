@@ -14794,8 +14794,10 @@ fn loop_count(shard: &serde_json::Value, kind: &str) -> u64 {
 /// frames, and a sealed segment as one hold, so nothing said which of its parts held the loop. A
 /// cluster of one node is written to, so its groups are up, left for a few of its ticks, and
 /// rotated, so every shard's WAL seals a segment its loop judges. Every shard counted the tick as a
-/// kind of its own and each of its parts as often, since a report is taken between two messages,
-/// the tick's replication report's own parts among them, sent or not
+/// kind of its own and each of its parts as often, since a report is taken between two messages;
+/// the replication report each tick starts is built a step at a time on the loop's second inbox,
+/// each step that builds groups counting its two parts and the last its six, sent or not, and
+/// every step its whole hold
 /// ([O199](../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop));
 /// and each part of a sealed segment's sweep as often as the message, since only that message's
 /// sweep is counted under its name.
@@ -14820,10 +14822,11 @@ async fn a_ticks_and_a_sealed_segments_parts_are_counted() -> Result<(), Fixture
         "tick:stalled",
         "tick:retired",
     ];
-    // the replication report's parts, each marked on every tick of a cluster's shard (O199)
-    const REPORT_PARTS: [&str; 8] = [
-        "report:usage",
-        "report:groups",
+    // the replication report's parts, built a step at a time on the loop's second inbox (O199): a
+    // step's groups' parts, marked on every step that builds groups
+    const GROUP_PARTS: [&str; 2] = ["report:usage", "report:groups"];
+    // and the last step's, marked once on every report finished, sent or not
+    const FINISH_PARTS: [&str; 6] = [
         "report:recovery",
         "report:index",
         "report:profile",
@@ -14891,15 +14894,40 @@ async fn a_ticks_and_a_sealed_segments_parts_are_counted() -> Result<(), Fixture
             "shard {id} counted its groups apart from its ticks: {}",
             shard["loop_profile"]
         );
-        // and every part of the tick's report, sent or not
-        for part in REPORT_PARTS {
+        // a report started on every tick and finished by a last step of its own, at most one still
+        // being built when the view was taken
+        let finished = loop_count(shard, "report:send");
+        assert!(
+            finished >= 1 && finished <= ticks,
+            "shard {id} finished {finished} reports in {ticks} ticks: {}",
+            shard["loop_profile"]
+        );
+        for part in FINISH_PARTS {
             assert_eq!(
                 loop_count(shard, part),
-                ticks,
-                "shard {id} counted {part} apart from its {ticks} ticks: {}",
+                finished,
+                "shard {id} counted {part} apart from its {finished} finished reports: {}",
                 shard["loop_profile"]
             );
         }
+        // every report's groups built in a step or more before its last
+        let built = loop_count(shard, "report:groups");
+        assert!(built >= finished, "shard {id} built {built} steps of groups for {finished} reports");
+        for part in GROUP_PARTS {
+            assert_eq!(
+                loop_count(shard, part),
+                built,
+                "shard {id} counted {part} apart from its {built} steps of groups: {}",
+                shard["loop_profile"]
+            );
+        }
+        // and every step's hold counted whole
+        assert_eq!(
+            loop_count(shard, "step:report"),
+            built + finished,
+            "shard {id} counted its report's steps apart from their parts: {}",
+            shard["loop_profile"]
+        );
         // every part of a sealed segment's sweep is counted on every sealed segment
         let sealed = loop_count(shard, "message:WalSealed");
         for part in SEALED_PARTS {

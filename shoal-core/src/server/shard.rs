@@ -7987,6 +7987,7 @@ where
                         generation,
                         partitions,
                     } => self.mark_evictable_step(table, generation, partitions),
+                    idle::IdleStep::Report => self.report_step(),
                 }
                 self.idle.ran(started.elapsed(), forced, std::time::Instant::now());
                 glommio::yield_if_needed().await;
@@ -8577,6 +8578,8 @@ where
                             idle::IdleStep::Encode(ask) => drop(ask),
                             // a stopping shard evicts nothing, so its marking is left
                             idle::IdleStep::MarkEvictable { .. } => (),
+                            // nor reports its groups again
+                            idle::IdleStep::Report => (),
                         }
                     }
                     // and the tablets captured ahead of their walks are let go, read by no walk (O174)
