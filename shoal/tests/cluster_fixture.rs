@@ -14794,7 +14794,9 @@ fn loop_count(shard: &serde_json::Value, kind: &str) -> u64 {
 /// frames, and a sealed segment as one hold, so nothing said which of its parts held the loop. A
 /// cluster of one node is written to, so its groups are up, left for a few of its ticks, and
 /// rotated, so every shard's WAL seals a segment its loop judges. Every shard counted the tick as a
-/// kind of its own and each of its parts as often, since a report is taken between two messages;
+/// kind of its own and each of its parts as often, since a report is taken between two messages,
+/// the tick's replication report's own parts among them, sent or not
+/// ([O199](../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop));
 /// and each part of a sealed segment's sweep as often as the message, since only that message's
 /// sweep is counted under its name.
 #[cfg(feature = "loop-profile")]
@@ -14817,6 +14819,17 @@ async fn a_ticks_and_a_sealed_segments_parts_are_counted() -> Result<(), Fixture
         "tick:scrubs",
         "tick:stalled",
         "tick:retired",
+    ];
+    // the replication report's parts, each marked on every tick of a cluster's shard (O199)
+    const REPORT_PARTS: [&str; 8] = [
+        "report:usage",
+        "report:groups",
+        "report:recovery",
+        "report:index",
+        "report:profile",
+        "report:shard",
+        "report:compare",
+        "report:send",
     ];
     // a sealed segment's sweep's parts, each marked on every sweep it asks for
     const SEALED_PARTS: [&str; 6] = [
@@ -14878,6 +14891,15 @@ async fn a_ticks_and_a_sealed_segments_parts_are_counted() -> Result<(), Fixture
             "shard {id} counted its groups apart from its ticks: {}",
             shard["loop_profile"]
         );
+        // and every part of the tick's report, sent or not
+        for part in REPORT_PARTS {
+            assert_eq!(
+                loop_count(shard, part),
+                ticks,
+                "shard {id} counted {part} apart from its {ticks} ticks: {}",
+                shard["loop_profile"]
+            );
+        }
         // every part of a sealed segment's sweep is counted on every sealed segment
         let sealed = loop_count(shard, "message:WalSealed");
         for part in SEALED_PARTS {

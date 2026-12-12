@@ -826,6 +826,34 @@ run the side cluster's rows capture at `e7a35dc1` and at the commit before it. I
 the pace kept waiting is not a wake: let a window learn from reads placed while a take waited for the share, since the
 device was idle only because the pace held it.
 
+### 489. A shard reads kanal's `try_send` refusing a full channel as a message sent
+
+`shoal-core/src/server/shard/groups.rs` (`maybe_report_replication`), `shard/repair.rs`, `shard.rs` (`ControlRequest::Admin`),
+`shard/backup.rs`, `shard/migrate.rs`, `shard/restore.rs`, `shard/objects/moves.rs`
+
+**Low: a full control channel drops a shard's request in silence.** kanal 0.1.1's `try_send` answers `Ok(false)`, not an
+error, when a bounded channel is full, and drops the message it was given. A shard's requests to its node's control
+thread go on one `kanal::bounded(64)` shared by every shard and every admin call (`control/plane.rs`, `requests_tx`),
+and every site that judges the send reads only `Ok` against `Err`:
+
+- **A replication report** (`maybe_report_replication`, `.is_ok()`) is recorded as sent when it was dropped, so it is
+  not sent again until something in it moves. On an idle shard that can be never, and the control thread's view of its
+  groups, which readiness, the `Replication` admin read and the planner's capacity read, stays a report behind.
+- **A proposal** (`ControlRequest::Propose`: `repair.rs`'s two `.is_err()`, and the `map_err(..)?` of backup,
+  migrate, restore, a repair's and an object move's) is taken as asked; its reply's sender is dropped with it, so its
+  waiter is answered that the control thread is gone, not that it was busy.
+- **An admin call** (`shard.rs`, `ControlRequest::Admin`, `.is_err()`) the same.
+
+Other `try_send`s whose result is judged (a compactor's job sink, a snapshot build's, the sweeper's tick, a subscribed
+client's topology) are on unbounded channels or have not been checked; each wants reading.
+
+**Established by reading it** (2026-12-12, found planning [O199](optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop)):
+kanal 0.1.1's `Sender::try_send` returns `Result<bool, SendError>`, `false` for a full buffer (`kanal-0.1.1/src/lib.rs`).
+Not reproduced: no run is known to have filled the control channel, which a relay task drains into an unbounded one.
+
+**Fix direction:** judge every bounded `try_send` by `Ok(true)`. A report not sent keeps its `last_report` as it was, so
+the next tick sends it; a proposal or an admin call not sent is answered busy, retriable.
+
 ### 432. A fixture cluster's initialization under load finds no control leader for fifteen seconds, both voters reachable
 
 `shoal/tests/cluster_fixture.rs`, the fixture's start (`the initialization was not applied`); the control group

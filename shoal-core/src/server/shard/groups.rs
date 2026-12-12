@@ -172,6 +172,51 @@ const DISK_HANDOFF_INTERVAL: Duration = Duration::from_secs(5);
 /// How many deadline ticks pass between two sweeps of the WAL segments
 const REPORT_EVERY_TICKS: u32 = 10;
 
+/// The parts a tick's replication report is timed by, kept in a `loop-profile` build alone
+/// ([O199](../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop))
+///
+/// A report built on request keeps nothing, and a product build's recorder is empty, its
+/// marks doing nothing.
+#[derive(Debug, Default)]
+pub(super) struct ReportParts {
+    /// Each part's name and how long it took, in the order they were marked
+    #[cfg(feature = "loop-profile")]
+    parts: Vec<(&'static str, Duration)>,
+    /// When the last part ended, if this recorder times its parts
+    #[cfg(feature = "loop-profile")]
+    at: Option<Instant>,
+}
+
+impl ReportParts {
+    /// A recorder that times every part from now on, in a `loop-profile` build
+    fn timed() -> Self {
+        ReportParts {
+            #[cfg(feature = "loop-profile")]
+            parts: Vec::with_capacity(8),
+            #[cfg(feature = "loop-profile")]
+            at: Some(Instant::now()),
+        }
+    }
+
+    /// Count the time since the last mark against a part, and mark the clock again
+    ///
+    /// # Arguments
+    ///
+    /// * `part` - What the report did since the last mark, named `report:...`
+    #[inline]
+    fn mark(&mut self, part: &'static str) {
+        #[cfg(feature = "loop-profile")]
+        if let Some(at) = self.at.as_mut() {
+            // the time since the last mark, against this part
+            let now = Instant::now();
+            self.parts.push((part, now.saturating_duration_since(*at)));
+            *at = now;
+        }
+        #[cfg(not(feature = "loop-profile"))]
+        let _ = part;
+    }
+}
+
 /// Purge a copy's log through the boundary a repair or restore installed it at
 ///
 /// The install replaced what the copy holds outside the log, so the entries below the
@@ -3870,7 +3915,6 @@ where
         Ok(())
     }
 
-    /// What this shard's groups look like, for readiness and the fixture
     /// What this shard's loop was held by and what waited for it, in a `loop-profile` build alone
     /// ([O140](../../../../docs/src/appendix/optimizations.md))
     fn loop_figures(&self) -> Option<crate::shared::protocol::stats::ShardLoopProfile> {
@@ -3884,7 +3928,21 @@ where
         }
     }
 
+    /// What this shard's groups look like, for readiness and the fixture
     pub(super) fn replication_report(&self) -> ShardReplication {
+        // asked for, so timed by no part
+        self.build_replication_report(&mut ReportParts::default())
+    }
+
+    /// What this shard's groups look like, each part of the build marked on `parts`
+    ///
+    /// A tick's report is timed by its parts in a `loop-profile` build
+    /// ([O199](../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop)).
+    ///
+    /// # Arguments
+    ///
+    /// * `parts` - Where each part of the build is marked
+    fn build_replication_report(&self, parts: &mut ReportParts) -> ShardReplication {
         let Some(replication) = self.replication.as_ref() else {
             return ShardReplication {
                 shard: self.shard_id,
@@ -3935,6 +3993,7 @@ where
             .into_iter()
             .map(|table| (table, self.table_map.tablet_usage(table)))
             .collect();
+        parts.mark("report:usage");
         // a figure per tablet summed over the tablets a group serves
         let over_tablets = |per_tablet: &[u64], tablets: &[u16]| -> u64 {
             tablets
@@ -4019,6 +4078,7 @@ where
                 }
             })
             .collect::<Vec<_>>();
+        parts.mark("report:groups");
         // what the records of the stripe groups this shard leads name, and what its drivers did,
         // by pool (F88)
         let mut recovery = self.meta_client.recovered();
@@ -4064,7 +4124,16 @@ where
                 }
             }
         }
-        ShardReplication {
+        parts.mark("report:recovery");
+        // the bytes the archive maps', the tables' and the WAL's indexes hold
+        let archive_map_bytes = u64::try_from(self.table_map.index_bytes()).unwrap_or(u64::MAX);
+        let table_index_bytes = u64::try_from(self.tables.index_bytes()).unwrap_or(u64::MAX);
+        let wal_index_bytes = u64::try_from(replication.wal.index_bytes()).unwrap_or(u64::MAX);
+        parts.mark("report:index");
+        // what held its loop, in a `loop-profile` build (O140)
+        let loop_profile = self.loop_figures();
+        parts.mark("report:profile");
+        let report = ShardReplication {
             shard: self.shard_id,
             recovery,
             // what each bucket holds in the groups this shard leads, and its operations (F93)
@@ -4101,9 +4170,9 @@ where
             },
             // the rows this shard holds in memory and the budget its eviction holds them to
             memory_bytes: u64::try_from(*self.memory_usage.borrow()).unwrap_or(u64::MAX),
-                archive_map_bytes: u64::try_from(self.table_map.index_bytes()).unwrap_or(u64::MAX),
-                table_index_bytes: u64::try_from(self.tables.index_bytes()).unwrap_or(u64::MAX),
-            wal_index_bytes: u64::try_from(replication.wal.index_bytes()).unwrap_or(u64::MAX),
+            archive_map_bytes,
+            table_index_bytes,
+            wal_index_bytes,
             lru_bytes: u64::try_from(self.lru_bytes()).unwrap_or(u64::MAX),
             order: self.table_map.order_stats(),
                 key_collisions: crate::server::tables::key_collisions(),
@@ -4135,8 +4204,7 @@ where
             apply_waits: replication.network.apply_waits(),
             // how often it probed its groups' cores, and what that held its loop for (item 352)
             core_probes: replication.core_probes,
-            // and what held its loop, in a `loop-profile` build (O140)
-            loop_profile: self.loop_figures(),
+            loop_profile,
             // the hops this shard took for its clients, barriers among them (F74)
             hops: crate::shared::protocol::stats::HopCounters {
                 barriers_hopped: self.read_stats.barrier_hops,
@@ -4162,7 +4230,9 @@ where
                 stats
             },
             groups,
-        }
+        };
+        parts.mark("report:shard");
+        report
     }
 
     /// Read the storage's free bytes against the append reserve, and hand on the leads this
@@ -4491,20 +4561,30 @@ where
         {
             replication.probe_due = true;
         }
-        let report = self.replication_report();
+        // the report built, each of its parts timed in a `loop-profile` build (O199)
+        let mut parts = ReportParts::timed();
+        let report = self.build_replication_report(&mut parts);
         let replication = self.replication.as_mut().expect("still here");
-        if replication.last_report.as_ref() == Some(&report) {
-            return;
-        }
-        if let Some(control) = &self.control {
-            if control
-                .try_send(crate::server::control::ControlRequest::Replication(
-                    report.clone(),
-                ))
-                .is_ok()
-            {
-                replication.last_report = Some(report);
+        let unchanged = replication.last_report.as_ref() == Some(&report);
+        parts.mark("report:compare");
+        // sent only when something in it moved
+        if !unchanged {
+            if let Some(control) = &self.control {
+                if control
+                    .try_send(crate::server::control::ControlRequest::Replication(
+                        report.clone(),
+                    ))
+                    .is_ok()
+                {
+                    replication.last_report = Some(report);
+                }
             }
+        }
+        parts.mark("report:send");
+        // every part counted on every tick, sent or not, so each is counted as often as the tick
+        #[cfg(feature = "loop-profile")]
+        for (part, took) in parts.parts {
+            self.loop_profile.count(part, took);
         }
     }
 

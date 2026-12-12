@@ -1680,6 +1680,16 @@ nodes:
       details: "Filed 2026-12-11 by I468, whose side cluster found it. Hyperion's cost a byte stayed at 101 to 204 ns through every round's rows read (164 at its end, the rounds' median), titan's through round 1's; their devices were busy for their scans 13 and 13.4 ms a second where 44.1 and 25.6 had been, of a share of 75. Alone its rows a second did not move. Suspected, not established: Resolved #467's wake rule (`e7a35dc1`, a read after 50 ms idle with no foreground read in flight teaches nothing), since a read paced at several times its cost leaves its device idle between its reads. No side cluster ran between M27's exit again and `43f82639`, about forty engine commits apart; I468 changes neither the pace nor a step of whole rows (21.3 keys a step against 22.8). Fix direction: count the reads each window sets aside as wakes, run the side cluster's rows capture at `e7a35dc1` and the commit before it, and if it is the wake rule let a window learn from reads placed while a take waited for the share."
     acceptance:
       - perf: "On M27's exit side cluster, four rounds, the ordered read of whole rows beside the cell reads within the range M27's exit again read, 733 to 1,060 rows a second (rows-beside-cell-a-second)"
+  - id: "I489"
+    title: "Item 489: a shard reads kanal's try_send refusing a full channel as a message sent"
+    docs: ["../../../appendix/known-issues.md#489-a-shard-reads-kanals-try_send-refusing-a-full-channel-as-a-message-sent"]
+    description:
+      why: "kanal 0.1.1's `try_send` answers `Ok(false)` on a full bounded channel and drops the message, and every shard site sending to the control thread's channel of 64 reads only `Ok` against `Err`, so a report or a proposal can be lost in silence."
+      what: "Every bounded `try_send` a shard judges is judged by `Ok(true)`, so a report not sent is sent again next tick, and a proposal or an admin call not sent is answered busy."
+      details: "Filed 2026-12-12 by O199, which found it planning its report's send. The sites: `maybe_report_replication` (`.is_ok()`), `repair.rs`'s two proposals (`.is_err()`), `shard.rs`'s admin call, and the `map_err(..)?` of backup, migrate, restore, a repair's and an object move's proposals. Other judged `try_send`s (compactor sinks, the snapshot build's, the sweeper's tick, a subscribed client's topology) are on unbounded channels or not yet checked. Established by reading kanal's source; not reproduced."
+    acceptance:
+      - unit: "A replication report the control channel refused for being full is sent again on the next tick"
+      - unit: "A proposal the control channel refused for being full is answered busy, retriable, not that the control thread is gone"
   - id: "I467"
     title: "Item 467: a covering page on titan's mixed layout reads at a fifteenth of the SSD layout's rate"
     status: done
