@@ -217,12 +217,20 @@ async fn read_partition_once(
 /// Checking stops at the first piece that fails, which is kept last, so the table refuses the
 /// partition as it refuses any that does not validate.
 ///
+/// A read for a merge under the table's resident rows has each checked piece deserialized here too,
+/// through the decode its table gave the map, in a step of its own after its check, and joined onto
+/// the pieces before it, so the loop gets one partition and replays only its resident rows over it
+/// ([O201](../../../../../../docs/src/appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call)).
+/// Each piece's bytes are dropped once it is decoded. A piece that fails its check is handed on alone,
+/// so the table refuses it as it always has; one that fails its decode is handed on as why.
+///
 /// # Arguments
 ///
 /// * `table_map` - The archive map of the table the partition belongs to
 /// * `read` - What the read found
+/// * `merge` - Whether the read is for a merge under the table's resident rows
 #[instrument(name = "loader::checked", skip_all, err(Debug))]
-async fn checked(table_map: &ArchiveMap, read: Loadable) -> Result<PartitionRead, ServerError> {
+async fn checked(table_map: &ArchiveMap, read: Loadable, merge: bool) -> Result<PartitionRead, ServerError> {
     // a whole partition needs no steps
     let reads = match read {
         Loadable::Whole(bytes) => return Ok(PartitionRead::Whole(bytes)),
@@ -235,7 +243,10 @@ async fn checked(table_map: &ArchiveMap, read: Loadable) -> Result<PartitionRead
             table_map.table_name()
         )));
     };
-    let mut pieces = Vec::with_capacity(reads.len());
+    // a merge's pieces decoded too, where its table gave the map a decode (O201)
+    let decode = if merge { table_map.decoder() } else { None };
+    let mut pieces = Vec::with_capacity(if decode.is_some() { 0 } else { reads.len() });
+    let mut decoded = None;
     for (at, read) in reads.into_iter().enumerate() {
         // the reactor polled and every other queue, the shard's loop's among them, run between two pieces
         if at > 0 {
@@ -246,13 +257,34 @@ async fn checked(table_map: &ArchiveMap, read: Loadable) -> Result<PartitionRead
         // the piece validated once, here, as the table's partition type
         let piece = hotpath::measure_block!("CheckedRecord::check", check(read));
         let valid = piece.is_valid();
-        pieces.push(piece);
-        // a piece that fails is the partition's failure, and nothing after it needs checking
-        if !valid {
-            break;
+        match decode {
+            // a merge's piece deserialized in a poll of its own, after its check's, and joined onto those
+            // before it; its bytes go once it is decoded
+            Some(decode) if valid => {
+                glommio::timer::sleep(PIECE_PAUSE).await;
+                match decode(decoded.take(), piece) {
+                    Ok(joined) => decoded = Some(joined),
+                    Err(refused) => return Ok(PartitionRead::Decoded(Err(refused))),
+                }
+            }
+            // a merge's piece that fails its check is handed on alone, which the table refuses as it
+            // refuses any piece that does not validate
+            Some(_) => return Ok(PartitionRead::Pieces(vec![piece])),
+            // a piece held in place is handed on checked
+            None => {
+                pieces.push(piece);
+                // a piece that fails is the partition's failure, and nothing after it needs checking
+                if !valid {
+                    break;
+                }
+            }
         }
     }
-    Ok(PartitionRead::Pieces(pieces))
+    // a merge's pieces as one decoded partition, or every piece as it was checked
+    match decoded {
+        Some(decoded) => Ok(PartitionRead::Decoded(Ok(decoded))),
+        None => Ok(PartitionRead::Pieces(pieces)),
+    }
 }
 
 /// Read a partition from disk and tell our shard how it went
@@ -269,6 +301,7 @@ async fn checked(table_map: &ArchiveMap, read: Loadable) -> Result<PartitionRead
 /// * `partition_id` - The partition to read
 /// * `table_map` - The archive map for that table
 /// * `span` - The span of the query that asked for this read
+/// * `merge` - Whether the read is for a merge under the table's resident rows (O201)
 /// * `shard_local_tx` - The channel to send this reads outcome on
 #[instrument(name = "loader::read_partition", parent = &span, skip_all)]
 #[cfg_attr(feature = "hotpath", hotpath::measure)]
@@ -277,6 +310,7 @@ async fn read_partition<D: ShoalDatabase>(
     partition_id: u64,
     table_map: Arc<ArchiveMap>,
     span: Span,
+    merge: bool,
     shard_local_tx: AsyncSender<ServerMsg<D>>,
 ) -> AsyncSender<ServerMsg<D>> {
     // a foreground read of the table's archives, counted in flight on their device until it is
@@ -289,9 +323,10 @@ async fn read_partition<D: ShoalDatabase>(
     // the read is done before its pieces are checked or its outcome sent: neither a check nor a full
     // inbox is a read of the device
     drop(foreground);
-    // each piece checked a step at a time, and the message built that says how it went (O165)
+    // each piece checked a step at a time, and a merge's decoded too, and the message built that says
+    // how it went (O165, O201)
     let read = match read {
-        Ok(read) => checked(&table_map, read).await,
+        Ok(read) => checked(&table_map, read, merge).await,
         Err(error) => Err(error),
     };
     let msg = match read {
@@ -397,12 +432,14 @@ impl<D: ShoalDatabase> FsLoader<D> {
     /// * `table_name` - The table the partition to read belongs to
     /// * `partition_id` - The partition to read
     /// * `span` - The span of the query that asked for this read
+    /// * `merge` - Whether the read is for a merge under the table's resident rows (O201)
     #[instrument(name = "Fsloader::spawn_task", parent = &span, skip_all, err(Debug))]
     async fn spawn_task(
         &mut self,
         table_name: D::TableNames,
         partition_id: u64,
         span: Span,
+        merge: bool,
     ) -> Result<(), ServerError> {
         // get the archive map for this table, cloned so the task can own it and this
         // borrow can be dropped before anything is awaited
@@ -431,6 +468,7 @@ impl<D: ShoalDatabase> FsLoader<D> {
                     partition_id,
                     table_map,
                     read_span,
+                    merge,
                     shard_local_tx,
                 )
                 .await
@@ -491,10 +529,11 @@ impl<D: ShoalDatabase> FsLoader<D> {
                     table_name,
                     partition_id,
                     span,
+                    merge,
                 } => {
                     // try to spawn this task, under the span of the query that asked for it
                     if let Err(error) = self
-                        .spawn_task(table_name, partition_id, span.clone())
+                        .spawn_task(table_name, partition_id, span.clone(), merge)
                         .await
                     {
                         // this read never started, so nothing else is going to tell our shard

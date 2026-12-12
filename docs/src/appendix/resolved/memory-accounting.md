@@ -157,7 +157,9 @@ Applying the diff signed handles it without a claim that cannot be kept.
 
 - **A merge is a union, so a merged partition may never be smaller than either input.** In-memory
   rows win collisions and archived rows fill the gaps. Any change to `merge_from_disk` that can
-  break this reopens the negative-`diff` path.
+  break this reopens the negative-`diff` path. So does one to `merge_counted`
+  ([O201](../optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call)), which must leave the rows and size `merge_from_disk` leaves; its test holds it to
+  that.
 - **`size` counts live rows only.** `insert`, `remove`, `tombstone`, and the merge all use
   `deep_size_of` on the row and nothing on a tombstone. A tombstone still occupies a `BTreeMap`
   slot that nothing accounts for; that undercount is item 22 and is bounded by the tombstone

@@ -191,8 +191,15 @@ whole first.
   no slower, and no shorter (O165).~~ Since [O165](../appendix/optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call) the loader checks each piece
   in its own task, a sleep between pieces, and the loop makes each an archive without validating it. A get on
   the same shard waits a piece for each queue its path wakes, a few pieces at most, not the whole partition.
-- **A get whose partition is resident in rows deserializes every piece in one call** when it merges them
-  under its resident rows (`decode_read`), each piece checked by the loader already (O201).
+- ~~**A get whose partition is resident in rows deserializes every piece in one call** when it merges them
+  under its resident rows (`decode_read`), each piece checked by the loader already (O201).~~ Since
+  [O201](../appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call) the loader decodes a merge read's pieces in its own task, a step each after its
+  check, joining them as they come (`SortedPartition::append_piece`), and the loop replays only its resident
+  rows over the decoded copy (`merge_counted`). A read asked for before rows were written over the archive
+  still lands as pieces and is merged whole on the loop.
+- **A write into a partition held in place in pieces deserializes every piece in one call**
+  (`deserialize_resident`) to hold it loaded
+  ([O227](../appendix/optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call)).
 - **A merge keeps the pieces its batch does not touch where they lie** (O167), so a partition rewritten in
   some pieces lies over several archives until a pass moves them, and the small pieces deletes leave stay
   until its records pass twice what its bytes need, when it is rewritten whole.

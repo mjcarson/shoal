@@ -59,7 +59,9 @@ use crate::server::stage_profile::StageStamps;
 use crate::server::{Conf, ServerError, ShoalError};
 use crate::shared::traits::{PartitionKeySupport, RkyvSupport, TableNameSupport};
 use crate::storage::{ArchiveMapKinds, FilteredFullArchiveMap, FullArchiveMap, LoaderMsg, Loaders};
-use crate::tables::partitions::{CheckedRecord, MaybeLoaded, PartitionBytes, PartitionSupport, ValidatedArchive};
+use crate::tables::partitions::{
+    CheckRefused, CheckedRecord, DecodedPieces, MaybeLoaded, PartitionBytes, PartitionSupport, ValidatedArchive,
+};
 use crate::tables::ResidentPartitions;
 use loader::FsLoader;
 use uuid::Uuid;
@@ -105,6 +107,50 @@ pub enum LogSink<D: ShoalDatabase> {
         /// The WAL's active generation, as the shard last said
         generation: u64,
     },
+}
+
+/// Deserialize one checked piece of a merge read as a table's partition type and join it onto the
+/// pieces decoded before it: what the loader decodes a get's merge with, a step a piece, in its own task
+/// ([O201](../../../docs/src/appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call))
+///
+/// The piece is made an archive from the loader's check of it, never validated again (O165), and its
+/// rows joined with [`IntentReadSupport::join_piece`], which counts their size as it goes, so this
+/// walks its one piece and nothing before it.
+///
+/// # Arguments
+///
+/// * `joined` - The pieces decoded so far, none for the first
+/// * `piece` - The next piece, checked
+///
+/// # Errors
+///
+/// A piece checked as another type or not at all, one that does not deserialize, a joined copy of
+/// another type, or a kind never written in pieces, each as why.
+fn decode_piece<P, R>(joined: Option<DecodedPieces>, piece: CheckedRecord) -> Result<DecodedPieces, CheckRefused>
+where
+    P: IntentReadSupport<R> + 'static,
+    R: PartitionKeySupport + 'static,
+    <P as Archive>::Archived: rkyv::Deserialize<P, Strategy<Pool, rkyv::rancor::Error>>,
+{
+    // the piece read where it lies as the check found it, and deserialized
+    let archive = ValidatedArchive::<P, _>::from_checked(piece).map_err(|error| CheckRefused::of(&error))?;
+    // a test may hold this piece's decode on the cpu, as a large deserialization would
+    crate::server::faults::stretch_piece_decode();
+    let later = hotpath::measure_block!("decode_piece::deserialize", {
+        <P as RkyvSupport>::deserialize(archive.archived()).map_err(|error| CheckRefused::of(&error))?
+    });
+    // the pieces before it taken back as the same type, which only a decode of this table made them
+    let joined = match joined {
+        Some(joined) => Some(
+            joined
+                .into_partition::<P>()
+                .ok_or_else(|| CheckRefused::of(&"pieces decoded as another partition type"))?,
+        ),
+        None => None,
+    };
+    // its rows joined onto theirs, its size counted from its own rows alone
+    let joined = P::join_piece(joined, later).map_err(|error| CheckRefused::of(&error))?;
+    Ok(DecodedPieces::of(joined))
 }
 
 /// Store shoal data in an existing filesytem for persistence
@@ -614,6 +660,8 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         map.set_folder(compactor::fold_chain::<P, R>);
         // and a get's pieces checked as it, in the loader's task, a step between each (O165)
         map.set_checker(CheckedRecord::check::<P>);
+        // and a get's merge's pieces deserialized as it there too, a step each, joined as they come (O201)
+        map.set_decoder(decode_piece::<P, R>);
         // wrap a clone of our archive map in the filesystem kind
         let wrapped = ArchiveMapKinds::FileSystem(map.clone());
         // add our wrapped map to our shards full map
@@ -1280,6 +1328,7 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         table_name: N,
         partition_id: u64,
         span: &Span,
+        merge: bool,
         loader_tx: &AsyncSender<LoaderMsg<N>>,
     ) -> Result<bool, ServerError> {
         // ask the archive map what it can say without a read: a partition it rules out hasn't been
@@ -1296,6 +1345,8 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
                         partition_id,
                         // the read this asks for belongs in the trace of the query asking
                         span: span.clone(),
+                        // a merge's pieces are decoded by the loader, a step each (O201)
+                        merge,
                     })
                     .await?;
                 // return true to let our caller know we are loading this

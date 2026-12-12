@@ -869,7 +869,8 @@ where
         if self.stale.remove(&partition_id) {
             if self
                 .storage
-                .load_partition(self.table_name, partition_id, &read_span, &self.loader_tx)
+                // an unsorted partition is one row, never in pieces, so no read of one is a merge (O201)
+                .load_partition(self.table_name, partition_id, &read_span, false, &self.loader_tx)
                 .await?
             {
                 self.loading.insert(partition_id);
@@ -1094,6 +1095,8 @@ where
                 partition_key,
                 // the read this asks for belongs in the trace of the query that parks on it
                 &meta.span,
+                // one row, never in pieces, so never a merge's (O201)
+                false,
                 &self.loader_tx,
             )
             .await
@@ -2670,7 +2673,8 @@ where
         }
         let will_load = self
             .storage
-            .load_partition(self.table_name, partition_key, span, &self.loader_tx)
+            // one row, never in pieces, so never a merge's (O201)
+            .load_partition(self.table_name, partition_key, span, false, &self.loader_tx)
             .await?;
         if will_load {
             self.loading.insert(partition_key);

@@ -670,7 +670,10 @@ pub fn walk_validated() -> (u64, u64) {
 
 /// A partition read for a get, as the table holds it
 /// ([F133](../../../../docs/src/features/bounded-records.md))
-#[derive(Debug, Clone)]
+///
+/// Cloned only by [`Self::try_clone`], which refuses a decoded read: that holds the only copy of what it
+/// decoded.
+#[derive(Debug)]
 pub enum PartitionRead {
     /// One whole partition: its one record, or its chain folded
     Whole(PartitionBytes),
@@ -679,17 +682,71 @@ pub enum PartitionRead {
     /// table's partition type in the loader's task, a step between each (O165); a check that failed
     /// is the last, since the loader checks no further
     Pieces(Vec<CheckedRecord>),
+    /// The records of a partition in pieces read for a merge under its resident rows, each checked
+    /// and then deserialized in the loader's task, a step each, and joined as they came into one
+    /// partition of the table's type, its size counted; or why one could not be deserialized
+    /// ([O201](../../../../docs/src/appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call))
+    Decoded(Result<DecodedPieces, CheckRefused>),
 }
 
 impl PartitionRead {
-    /// The bytes of each record read, in sort order: the whole partition's alone, or every piece's
+    /// A copy of a read that holds its bytes, or none for a decoded one, which holds the only copy of what
+    /// it decoded (O201)
+    #[must_use]
+    pub fn try_clone(&self) -> Option<Self> {
+        // the bytes are shared buffers, so a copy is a refcount each
+        match self {
+            PartitionRead::Whole(bytes) => Some(PartitionRead::Whole(bytes.clone())),
+            PartitionRead::Pieces(pieces) => Some(PartitionRead::Pieces(pieces.clone())),
+            PartitionRead::Decoded(_) => None,
+        }
+    }
+
+    /// The bytes of each record read, in sort order: the whole partition's alone, or every piece's;
+    /// a decoded read holds no bytes, its records dropped as each was decoded
     #[must_use]
     pub fn records(&self) -> Vec<&[u8]> {
         // a whole partition is one record's bytes, folded or not
         match self {
             PartitionRead::Whole(bytes) => vec![&bytes[..]],
             PartitionRead::Pieces(pieces) => pieces.iter().map(CheckedRecord::as_bytes).collect(),
+            PartitionRead::Decoded(_) => Vec::new(),
         }
+    }
+}
+
+/// A partition the loader's task deserialized a piece at a time, as its table's partition type, held
+/// by a task that knows no partition type
+/// ([O201](../../../../docs/src/appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call))
+///
+/// The loader joins each piece onto it through the decode its table gave the archive map, as O165's
+/// check is given, and the table takes it back as its own type with [`Self::into_partition`].
+pub struct DecodedPieces(Box<dyn std::any::Any>);
+
+impl DecodedPieces {
+    /// Hold a partition the loader deserialized
+    ///
+    /// # Arguments
+    ///
+    /// * `partition` - The partition
+    #[must_use]
+    pub fn of<P: 'static>(partition: P) -> Self {
+        // boxed once, and never copied after
+        DecodedPieces(Box::new(partition))
+    }
+
+    /// The partition as the type it was decoded as, or none if it was decoded as another
+    #[must_use]
+    pub fn into_partition<P: 'static>(self) -> Option<P> {
+        // only the type the decode named reads it back
+        self.0.downcast::<P>().ok().map(|partition| *partition)
+    }
+}
+
+impl std::fmt::Debug for DecodedPieces {
+    /// That it is a decoded partition, never its rows
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DecodedPieces")
     }
 }
 
@@ -925,6 +982,19 @@ impl<P: 'static, B: StableBytes> ValidatedArchive<P, B> {
 /// Why a record's check refused it, kept as its message so a checked record can be cloned
 #[derive(Debug, Clone)]
 pub struct CheckRefused(String);
+
+impl CheckRefused {
+    /// Why a record that checked could still not be read as its type, as a decode of it said (O201)
+    ///
+    /// # Arguments
+    ///
+    /// * `error` - What refused it
+    #[must_use]
+    pub fn of(error: &impl std::fmt::Display) -> Self {
+        // kept as its message, as a failed check keeps its own
+        CheckRefused(error.to_string())
+    }
+}
 
 impl std::fmt::Display for CheckRefused {
     /// What the check said
@@ -1945,17 +2015,81 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
         let heap: usize = self
             .rows
             .iter()
-            .map(|(sort, row)| match row {
-                MaybeRow::Row(row) => Self::row_heap(row) + Self::key_heap(sort),
-                MaybeRow::Tombstone => Self::key_heap(sort),
-            })
+            .map(|(sort, row)| Self::entry_heap(sort, row))
             .sum();
         heap + Self::nodes(self.rows.len()) * Self::NODE_BYTES
+    }
+
+    /// What an entry's row costs beyond its slot and its key: a live row's heap, or nothing for a
+    /// tombstone, which costs only the key it shadows with
+    ///
+    /// # Arguments
+    ///
+    /// * `row` - The entry
+    fn row_part(row: &MaybeRow<T>) -> usize {
+        // a tombstone holds no row
+        match row {
+            MaybeRow::Row(row) => Self::row_heap(row),
+            MaybeRow::Tombstone => 0,
+        }
+    }
+
+    /// What one entry costs beyond its slot: its key's heap and its row's, as a recount counts it
+    ///
+    /// # Arguments
+    ///
+    /// * `sort` - The entry's sort key
+    /// * `row` - The entry
+    fn entry_heap(sort: &T::Sort, row: &MaybeRow<T>) -> usize {
+        // every entry keeps its key, and a live one its row
+        Self::key_heap(sort) + Self::row_part(row)
     }
 
     /// Recount this partition's size from the rows it holds
     fn recount(&mut self) {
         self.size = self.recounted();
+    }
+
+    /// Join the next record of a partition in pieces onto the records joined so far, as the loader
+    /// decodes a merge read's pieces one at a time: its rows added, all past ours, and the size kept
+    /// from that record's rows alone, so no step walks more than its own piece
+    /// ([O201](../../../../docs/src/appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call))
+    ///
+    /// The first record is recounted as it comes, and each later one adds its entries' heap and the
+    /// nodes they grow the tree by, so the joined partition's size is what its recount would be without
+    /// a walk of it. Each row goes in at the tree's right edge, `O(log n)` a row, where [`Self::join`]
+    /// builds the tree once from every record's rows. Grown so, the tree's nodes are about half full,
+    /// where a built one's are full and the size model counts two thirds.
+    ///
+    /// # Arguments
+    ///
+    /// * `joined` - The records joined so far, none for the first
+    /// * `later` - The next record, every row of it past theirs
+    #[must_use]
+    pub fn append_piece(joined: Option<Self>, mut later: Self) -> Self {
+        // the first record is the partition as far as it goes, counted once
+        let Some(mut joined) = joined else {
+            later.recount();
+            return later;
+        };
+        // what the next record's entries cost, each added as it goes in
+        let before = joined.rows.len();
+        let mut heap = 0isize;
+        for (sort, row) in later.rows {
+            let key = Self::key_heap(&sort).cast_signed();
+            let part = Self::row_part(&row).cast_signed();
+            // a key no record before held is new to the tree, and one that was replaces its row; pieces
+            // never share a key, but a count that assumed so would drift if one did
+            match joined.rows.insert(sort, row) {
+                Some(old) => heap += part - Self::row_part(&old).cast_signed(),
+                None => heap += key + part,
+            }
+        }
+        joined.tombstones += later.tombstones;
+        // and the nodes the tree grew by
+        let grown = Self::node_diff(before, joined.rows.len());
+        joined.size = joined.size.saturating_add_signed(heap + grown);
+        joined
     }
 
     /// A piece of this partition: its rows past a sort key, about `bytes` of them by the piece's
@@ -2558,6 +2692,43 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
         // the union of both copies is what we hold now, so recount our size from the
         // entries we ended up with, as every other path charges them
         self.recount();
+        // we just merged in the full disk copy so there is nothing left to load
+        self.check_disk = false;
+    }
+
+    /// Merge a copy of this partition the loader decoded from its pieces under the rows this one
+    /// holds, its size kept by each of our rows' delta from the copy's count rather than recounted
+    /// ([O201](../../../../docs/src/appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call))
+    ///
+    /// Leaves what [`Self::merge_from_disk`] leaves, rows, tombstones and size alike, for a disk copy
+    /// whose size is its recount, as one [`Self::append_piece`] joined is. Its cost is our rows', each
+    /// replayed over the copy, and never a walk of the copy, which `merge_from_disk`'s recount is.
+    ///
+    /// # Arguments
+    ///
+    /// * `disk` - The copy of this partition its pieces were decoded into, its size counted
+    pub fn merge_counted(&mut self, disk: Self) {
+        // keep our in memory rows to the side and make the disk copy our base
+        let memory = std::mem::replace(self, disk);
+        // the copy's entries' heap is its count less its nodes
+        let before = self.rows.len();
+        let nodes = (Self::nodes(before) * Self::NODE_BYTES).cast_signed();
+        let mut heap = self.size.cast_signed() - nodes;
+        // replay our in memory rows ontop of the disk copy, memory being the newer: a row or a tombstone
+        // over an archived row replaces only its row, and one at a key the archive lacks adds its key too
+        for (sort, row) in memory.rows {
+            let key = Self::key_heap(&sort).cast_signed();
+            let part = Self::row_part(&row).cast_signed();
+            match self.rows.insert(sort, row) {
+                Some(old) => heap += part - Self::row_part(&old).cast_signed(),
+                None => heap += key + part,
+            }
+        }
+        // archives never contain tombstones so only our in memory ones survived
+        self.tombstones = memory.tombstones;
+        // the union's entries and the nodes they take, as a recount would find them
+        let size = heap + (Self::nodes(self.rows.len()) * Self::NODE_BYTES).cast_signed();
+        self.size = usize::try_from(size).unwrap_or(0);
         // we just merged in the full disk copy so there is nothing left to load
         self.check_disk = false;
     }
@@ -6930,6 +7101,124 @@ mod tests {
         let walked = super::RECOUNTED_ROWS.with(std::cell::Cell::get);
         assert_eq!(merged.rows.len() as u64, rows, "every row folded");
         assert!(walked <= 2 * rows, "folding the pieces walked {walked} rows of a partition of {rows}");
+    }
+
+    /// Every entry of a sorted partition as its key and what it holds: a live row's payload, or none for
+    /// a tombstone
+    ///
+    /// # Arguments
+    ///
+    /// * `partition` - The partition
+    fn entries(partition: &SortedPartition<TestRow>) -> Vec<(String, Option<String>)> {
+        // tombstones kept, as a merge keeps them
+        partition
+            .rows
+            .iter()
+            .map(|(sort, row)| match row {
+                MaybeRow::Row(row) => (sort.clone(), Some(row.data.clone())),
+                MaybeRow::Tombstone => (sort.clone(), None),
+            })
+            .collect()
+    }
+
+    #[test]
+    /// The records of a partition joined one at a time, as the loader decodes a merge read's pieces,
+    /// hold the rows and tombstones joining them all at once does, and a size equal to their recount,
+    /// though only the first record is ever walked to count it
+    /// ([O201](../../../../docs/src/appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call))
+    fn pieces_joined_one_at_a_time_count_what_a_recount_does() {
+        for seed in 1..60u64 {
+            // two copies of one partition of many sizes of row, a few of its keys deleted
+            let rows = 50 + (seed as usize % 7) * 40;
+            let state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let made = |mut state: u64| {
+                let mut partition = made_up_partition(&mut state, rows);
+                for row in (0..rows).step_by(9) {
+                    partition.remove(&format!("k{row:06}"));
+                }
+                partition
+            };
+            let target = 16 << 10;
+            // joined at once, as a read deserialized on the loop is
+            let whole = SortedPartition::join(made(state).split_records(target)).expect("records");
+            // and one at a time, every walk to count them counted
+            let pieces = made(state).split_records(target);
+            assert!(pieces.len() > 2, "seed {seed}: {} records", pieces.len());
+            let first = pieces[0].rows.len() as u64;
+            super::RECOUNTED_ROWS.with(|counted| counted.set(0));
+            let mut joined = None;
+            for piece in pieces {
+                joined = Some(SortedPartition::append_piece(joined, piece));
+            }
+            let walked = super::RECOUNTED_ROWS.with(std::cell::Cell::get);
+            let joined = joined.expect("records");
+            // the same rows and tombstones, counted as a recount counts them
+            assert_eq!(entries(&joined), entries(&whole), "seed {seed}: the joined rows");
+            assert_eq!(joined.tombstones, whole.tombstones, "seed {seed}: the joined tombstones");
+            assert_eq!(joined.size, joined.recounted(), "seed {seed}: the joined size");
+            assert_eq!(joined.size, whole.size, "seed {seed}: the size joined at once");
+            // and only the first record walked for it
+            assert_eq!(walked, first, "seed {seed}: joining walked {walked} rows");
+        }
+    }
+
+    #[test]
+    /// Resident rows replayed over a copy the loader decoded and counted leave the rows, tombstones and
+    /// size a merge that recounts leaves, and walk nothing to count it: new rows, rows over archived
+    /// ones, tombstones over archived rows, and rows deleted since they were written
+    /// ([O201](../../../../docs/src/appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call))
+    fn resident_rows_merged_over_a_decoded_copy_count_what_a_recount_does() {
+        for seed in 1..60u64 {
+            // an archived copy of many sizes of row, counted, twice
+            let rows = 40 + (seed as usize % 5) * 30;
+            let state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let disk = |mut state: u64| {
+                let mut partition = made_up_partition(&mut state, rows);
+                partition.recount();
+                partition
+            };
+            // the rows written over it before it was read, the same each time
+            let memory = || {
+                let mut memory = SortedPartition::<TestRow>::new(0);
+                for row in 0..rows + 20 {
+                    match (row as u64 + seed) % 6 {
+                        // a row over an archived one, or past every one, of another size
+                        0 => {
+                            memory.insert(written(&format!("k{row:06}"), &"m".repeat(row % 97)));
+                        }
+                        // a tombstone over an archived row, or at a key the archive lacks
+                        1 => {
+                            memory.tombstone(&format!("k{row:06}"));
+                        }
+                        // a row written and deleted since
+                        2 => {
+                            memory.insert(written(&format!("k{row:06}"), "gone"));
+                            memory.remove(&format!("k{row:06}"));
+                        }
+                        // the archived row left as it is
+                        _ => (),
+                    }
+                }
+                memory
+            };
+            // merged as a whole read is, recounted
+            let mut recounted = memory();
+            recounted.merge_from_disk(disk(state));
+            // and over the decoded copy, its size kept by our rows' deltas
+            let mut counted = memory();
+            let decoded = disk(state);
+            super::RECOUNTED_ROWS.with(|counted| counted.set(0));
+            counted.merge_counted(decoded);
+            let walked = super::RECOUNTED_ROWS.with(std::cell::Cell::get);
+            // the same entries, tombstones and size, and the size a recount finds
+            assert_eq!(entries(&counted), entries(&recounted), "seed {seed}: the merged rows");
+            assert_eq!(counted.tombstones, recounted.tombstones, "seed {seed}: the merged tombstones");
+            assert_eq!(counted.size, recounted.size, "seed {seed}: the merged size");
+            assert_eq!(counted.size, counted.recounted(), "seed {seed}: the size a recount finds");
+            assert!(!counted.check_disk, "seed {seed}: a merged partition has nothing left on disk");
+            // and nothing walked to count it
+            assert_eq!(walked, 0, "seed {seed}: the merge walked {walked} rows");
+        }
     }
 
     #[test]

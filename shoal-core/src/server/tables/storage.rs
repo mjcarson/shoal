@@ -559,6 +559,28 @@ pub trait IntentReadSupport<T: RkyvSupport>: Sized + RkyvSupport + PartitionSupp
     /// * `bytes` - The partition's archived bytes
     fn decode(bytes: &[u8]) -> Result<Self, ServerError>;
 
+    /// Join the next record of a partition in pieces onto the records joined so far, its size counted
+    /// as it goes, as the loader decodes a merge read a piece at a time
+    /// ([O201](../../../docs/src/appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call))
+    ///
+    /// Only a sorted partition is ever written in pieces
+    /// ([F133](../../../docs/src/features/bounded-records.md)), so any other kind refuses.
+    ///
+    /// # Arguments
+    ///
+    /// * `joined` - The records joined so far, none for the first
+    /// * `later` - The next record
+    ///
+    /// # Errors
+    ///
+    /// A kind never written in pieces refuses every record.
+    fn join_piece(_joined: Option<Self>, _later: Self) -> Result<Self, ServerError> {
+        // no partition of this kind is ever in pieces, so a piece of one was written by another table
+        Err(ServerError::GlommioGeneric(
+            "a partition of this kind is never written in pieces".to_owned(),
+        ))
+    }
+
     /// Build a fragment of a partition from its intents alone, without reading the partition
     ///
     /// A fragment holds the rows the intents wrote and a tombstone for each row they deleted,
@@ -1036,6 +1058,11 @@ pub enum LoaderMsg<N: TableNameSupport> {
         /// for it - so the read is a child of this span, and the others the load releases are
         /// linked to it instead. See `PersistentTable::load_partition`.
         span: Span,
+        /// Whether the read is for a merge under rows the table holds over the archive, whose pieces
+        /// the loader deserializes in its own task, a step each, rather than handing them on to be held
+        /// in place
+        /// ([O201](../../../docs/src/appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call))
+        merge: bool,
     },
     /// Shutdown this loader
     Shutdown,
@@ -1300,6 +1327,7 @@ pub trait StorageSupport: Sized {
     /// * `table_name` - The table the partition to read belongs to
     /// * `partition_id` - The partition to read
     /// * `span` - The span of the query asking for this read, which the read hangs off
+    /// * `merge` - Whether the read is for a merge under rows the table holds over the archive (O201)
     /// * `loader_tx` - The channel to send load requests on
     #[allow(async_fn_in_trait)]
     async fn load_partition<N: TableNameSupport>(
@@ -1307,6 +1335,7 @@ pub trait StorageSupport: Sized {
         table_name: N,
         partition_id: u64,
         span: &Span,
+        merge: bool,
         loader_tx: &AsyncSender<LoaderMsg<N>>,
     ) -> Result<bool, ServerError>;
 

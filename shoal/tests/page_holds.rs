@@ -16,7 +16,9 @@
 //! another, each cutting its group's snapshot, at each wire `PAGE_HOLD_CUT_WIRES` names in turn, `23`
 //! folding a partition in pieces into one record and `24` carrying its pieces, O166's, and `merge`, a cluster
 //! of one's merges of one-line updates to such a partition one after another, each side `PAGE_HOLD_MERGE_SIDES`
-//! names in turn, `whole` rewriting every piece and `pieces` only the one the update lands in, O167's), `PAGE_HOLD_KEEP` (a
+//! names in turn, `whole` rewriting every piece and `pieces` only the one the update lands in, O167's, and `overlay`,
+//! the `get` path's partitions with a line written over each one's archive unread before its get, so every get
+//! merges its pieces under that line, O201's), `PAGE_HOLD_KEEP` (a
 //! walk's pages' bytes kept until the gets end), `PAGE_HOLD_PIN` (every thread but the node's own
 //! moved off the shard's cpu), `PAGE_HOLD_SECS` (how long the gets run beside the pages, `8`) and
 //! `PAGE_HOLD_EXCLUDE_CORES` (the physical cores the shard keeps off, which places it: a `taskset`
@@ -1356,9 +1358,9 @@ async fn arm(arms: &Arms, mebibytes: usize, kibibytes: usize, path: &str) -> Res
     let temp_dir = storage_dir()?;
     let conf = conf(&temp_dir, kibibytes << 10, scan_memory, mebibytes);
     // a get's loads take large partitions in turn, so none is still resident when it is got again
-    // (O165); a page reads its one
+    // (O165), and so do an overlay's merges (O201); a page reads its one
     let docs: Vec<String> = match path {
-        "get" => (0..LOADED_PARTITIONS).map(|at| format!("big{at}")).collect(),
+        "get" | "overlay" => (0..LOADED_PARTITIONS).map(|at| format!("big{at}")).collect(),
         _ => vec!["big".to_owned()],
     };
     // the large partitions, archived by the next start, and a small one beside them
@@ -1379,6 +1381,18 @@ async fn arm(arms: &Arms, mebibytes: usize, kibibytes: usize, path: &str) -> Res
         "get" => {
             let mut conf = conf;
             conf.resources.memory = (mebibytes << 20) * 3 / 2;
+            conf
+        }
+        // an overlay's merged partition is held deserialized, and evicted only once the line written over
+        // it is merged into its archive: every line ends its log, which rotates it at the shard's next
+        // sweep, and a merge takes it into the one piece it lands in, never a fragment over the pieces,
+        // which a get would read folded whole (O201)
+        "overlay" => {
+            let mut conf = conf;
+            conf.resources.memory = (mebibytes << 20) * 3;
+            let filesystem = &mut conf.storage.default.filesystem;
+            filesystem.latency_sensitive = filesystem.latency_sensitive.clone().intent_log_size(1);
+            filesystem.throughput_sensitive = filesystem.throughput_sensitive.clone().fragment_max_chain(0);
             conf
         }
         _ => conf,
@@ -1404,6 +1418,13 @@ async fn arm(arms: &Arms, mebibytes: usize, kibibytes: usize, path: &str) -> Res
     // by their parts (item 471)
     let figures_before = walks(&pool);
     let evicted_before = evicted(&pool);
+    // an overlay's line is written over its partition's archive unread, as a log's replay writes one, where
+    // an insert would read the partition first since item 453 (O201)
+    if path == "overlay" {
+        faults::blind_sorted_inserts(TableId::of("Line").0, true);
+    }
+    // the gets of an overlay's partitions that took long enough to have merged it, past 5 ms
+    let mut merged = 0u64;
     faults::record_long_polls(true);
     let beside_from = now_ns();
     let gets = tokio::spawn({
@@ -1439,6 +1460,23 @@ async fn arm(arms: &Arms, mebibytes: usize, kibibytes: usize, path: &str) -> Res
                 assert_eq!(found, 1, "a get of one line of {doc}");
                 1
             }
+            // a line written over the next large partition's archive while it is evicted, then a get of
+            // one of its archived lines, which reads every piece and merges them under the line (O201)
+            "overlay" => {
+                let round = usize::try_from(cost.pages).unwrap_or(0);
+                let doc = &docs[round % docs.len()];
+                write_lines(&client, vec![line(doc, lines + round, &body("late"))]).await?;
+                let get = LineGet::new(vec![doc.clone()]).sort_keys(vec![format!("{:06}", lines / 2)]);
+                let asked = std::time::Instant::now();
+                let response = client.send_one(get).await?;
+                // a get that found its partition still resident took no read, so it is not counted as a merge
+                if asked.elapsed() > Duration::from_millis(5) {
+                    merged += 1;
+                }
+                let found = response.access::<Line>()?.map_or(0, |rows| rows.iter().count());
+                assert_eq!(found, 1, "a get of one line of {doc}");
+                1
+            }
             // a client's scan of the whole table, a page at a time
             _ => {
                 let mut scan = client.scan(LineScan::new()).start().await?;
@@ -1460,6 +1498,7 @@ async fn arm(arms: &Arms, mebibytes: usize, kibibytes: usize, path: &str) -> Res
         .filter(|poll| poll.began_ns >= beside_from && poll.ended_ns() <= beside_to)
         .collect();
     faults::record_long_polls(false);
+    faults::blind_sorted_inserts(TableId::of("Line").0, false);
     let figures_after = walks(&pool);
     let evicted_after = evicted(&pool);
     drop(kept);
@@ -1500,6 +1539,9 @@ async fn arm(arms: &Arms, mebibytes: usize, kibibytes: usize, path: &str) -> Res
     print_long_polls(&label, &long_polls);
     print_waiting(&label, &long_polls, &beside);
     println!("\n{label}, partitions its shard's budget evicted beside the cell: {}", evicted_after - evicted_before);
+    if path == "overlay" {
+        println!("\n{label}, gets that merged their partition, past 5 ms: {merged} of {}", cost.pages);
+    }
     print_slow(&format!("{label}, alone"), &samples, cpu, &alone, &waits);
     print_foreign(&format!("{label}, alone"), &samples, cpu, alone_from, alone_to);
     print_slow(&format!("{label}, beside"), &samples, cpu, &beside, &waits);

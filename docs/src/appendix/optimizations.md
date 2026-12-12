@@ -6243,9 +6243,11 @@ longest wait was 81 ms. Either way a get's path through the shard waits a piece 
 glommio activates a woken queue just behind the queue that was running (`maybe_activate`, at the least active
 vruntime and one). That is the 40 to 80 ms of the stretched rows, and the doubled p99 of the measured ones.
 
-**Left.** A get that merges a partition's pieces under its resident rows still deserializes every piece in one
-call ([O201](#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call)),
-and a whole record a build before F133 wrote is validated whole until a merge or a pass cuts it.
+**Left.** ~~A get that merges a partition's pieces under its resident rows still deserializes every piece in one
+call ([O201](#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call)),~~
+Since O201 (2026-12-12) a get's merge under its resident rows has the loader decode each piece too, a step of its
+own after its check, and the loop replays only its resident rows. A whole record a build before F133 wrote is
+validated whole until a merge or a pass cuts it.
 
 ### O166. A snapshot cut and an export fold a partition in pieces into one record
 
@@ -7391,3 +7393,27 @@ p999 39.5 against 39.3.
 | **Blocks** | Nothing: item 473's row no longer rests on the read-back's speed |
 | **Tradeoff** | Unknown until attributed; a part of the debug build's slowdown may be checks a release build compiles away |
 | **Benchmark** | `resident_floor`'s first `read_all` timed a get at a time at both commits, debug and release; once attributed, a get-heavy workload of archived partitions on the lab as an A/B |
+
+### O227. A write into a sorted partition held in place in pieces deserializes every piece in one call
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, not scheduled. Found building [O201](#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call) (2026-12-12), and filed apart as decided with the user: O201 took a get's merge alone. Nothing is built for it, and nothing waits on it |
+| **Impact** | **Argued from the source.** A sorted partition a get read is held where it lies (`MaybeLoaded::Accessible`), as its pieces' archives since [F133](../features/bounded-records.md). A write into it turns it into a loaded partition first: an insert, a delete, an update or a conditional write, standalone or applied through its group, deserializes every piece and joins them on the shard's loop in one call (`deserialize_resident`, `persistent/sorted.rs`). That is O201's hold on the write path. Since [Resolved #453](resolved/key-named-for-every-table.md) it is the more common of the two: an insert into an evicted partition reads it first ([O216](#o216-an-insert-into-an-evicted-partition-reads-it-back-whole-to-judge-one-key)), so it lands on the copy held in place and deserializes all of it, where it used to overlay the archive blind and leave the merge to a later get |
+| **Difficulty** | Moderate to high. A write that meets a partition held in place in more than one piece would park while its pieces are decoded a step each off the loop, with O201's decode (`DecodeFn`, `SortedPartition::append_piece`), and be released once the decoded copy replaces the one held in place. The held pieces' buffers would be handed to the loader's task by handle. It is a new reason for a write to park, and every write arm would take it |
+| **Depends on** | Nothing. It would reuse O201's decode |
+| **Blocks** | Nothing |
+| **Tradeoff** | A write into a large partition held in place answers later by its decode's steps, and every query behind it on that partition waits as long. Today the write waits for the same work in one call, with the whole shard |
+| **Benchmark** | `page_holds` with a path that inserts one line into each large partition right after a get has read it in place, beside the cell: the cell's longest get before and after |
+
+### O228. A get of a partition in pieces with a fragment over it folds and deserializes the whole partition, in one call each
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, not scheduled. Found building [O201](#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call) (2026-12-12), whose `page_holds` `overlay` path keeps fragments off its partitions (`fragment_max_chain: 0`) so that its gets read pieces. Nothing is built for it, and nothing waits on it |
+| **Impact** | **Argued from the source.** A get's read of a partition is handed on as its pieces only when no fragment lies over them (`ArchiveMap::read_loadable`). Otherwise the loader folds the chain into one partition (`join`, `fold_records`, the table's `fold_chain`): every piece and fragment is validated, deserialized, folded and serialized again, in one poll of its task. The loop then holds the folded partition loaded, validating and deserializing it whole in one call (`PartitionRead::Whole(PartitionBytes::Folded)`). So such a get holds its shard for the whole partition twice, where one of pieces with nothing over them holds it a piece at a time ([O165](#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call), O201). How often a get meets such a partition is not counted: a fragment lies over a partition's pieces until a merge folds it into them ([O167](#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole)) |
+| **Difficulty** | Moderate. The loader could decode the pieces a step each, as O201's merge does, and fold the fragments over the decoded copy last, each a step, handing the loop one loaded partition as it gets today. Or it could cut each fragment at the pieces' first keys, as a merge's cut does (`split_at_places`), fold each part into its piece, and hand on pieces held in place |
+| **Depends on** | Nothing. The first way reuses O201's decode |
+| **Blocks** | Nothing |
+| **Tradeoff** | The first holds the partition loaded, as today, and answers no sooner; the second keeps it in place but makes the loader's read a fold of every piece a fragment touches |
+| **Benchmark** | `page_holds`' `get` path with `fragment_max_chain` above zero and one line merged over each partition between its gets, so each read finds a fragment over its pieces: the cell's longest get before and after |

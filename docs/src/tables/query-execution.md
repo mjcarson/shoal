@@ -343,6 +343,17 @@ something *is* in memory, the disk copy becomes the base and the in-memory rows 
 tombstones) are extended over it, so memory wins on conflict
 ([Partitions](partitions.md#tombstones)).
 
+**A partition in pieces merged under resident rows is decoded off the loop**
+([O201](../appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call)).
+A read is asked for as a merge (`LoaderMsg::Request`'s `merge`) when the partition is held `Loaded` with
+`check_disk`, and the loader then deserializes each piece in its own task, a step after its check, joining
+them as they come, and hands the loop one decoded partition (`PartitionRead::Decoded`) with its size counted.
+The `Loaded` arm replays the resident rows over it with `merge_counted`, the same outcome as
+`merge_from_disk` without its recount. A decoded read that lands on a `Vacant` entry, its rows evicted since
+the read was asked, is held loaded as a folded chain is; one that lands on an `Accessible` entry is dropped,
+with no bytes to compare. A read asked before any rows were written over the archive still lands as pieces,
+and a `Loaded` arm merges those whole on the loop, as before.
+
 ~~Note the `if let` covers only the `Loaded` case. An `Occupied` entry holding `Accessible` is
 left untouched and the freshly read data is dropped — correct, since both are copies of the
 same archive extent.~~ That was right about the outcome and silent about it, and the unsorted

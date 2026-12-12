@@ -145,7 +145,10 @@ that makes no lookups is a partition `can_answer_in_place` accepts, because
 
 - **`check_disk` may only be cleared by something that knows memory holds everything disk does.**
   Today that is four places: `merge_from_disk`, the three `Accessible` → `Loaded` conversions, and
-  `mark_absent_from_disk`. A fifth needs the same argument made for it.
+  `mark_absent_from_disk`. A fifth needs the same argument made for it. Since [O201](../optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call),
+  `merge_counted` is one, by `merge_from_disk`'s argument: the loader decoded every piece of the
+  archive under the resident rows. So is a decoded copy that lands on a partition evicted since its read
+  was asked, which is the whole partition, as a folded chain is.
 - **An archive may only be built from this shard's intents over this partition's previous
   archive.** The fix rests on this and nothing else. A compaction that could pull rows in from
   anywhere else — another shard's log, a repair stream, a restored backup — makes a cleared flag a

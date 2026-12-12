@@ -1515,6 +1515,47 @@ pub fn piece_checks_stretched() -> u64 {
     PIECE_CHECKS_STRETCHED.load(Ordering::Acquire)
 }
 
+/// How long a test has every decode of a merge read's piece spin on its thread's cpu, zero for not at all
+static PIECE_DECODE_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// How many decodes of a merge read's pieces a test's stretch has lengthened
+static PIECE_DECODES_STRETCHED: AtomicU64 = AtomicU64::new(0);
+
+/// Lengthen every decode of a piece a get's merge makes, on the thread's own cpu, or stop
+/// ([O201](../../../docs/src/appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call))
+///
+/// A piece's decode stands for its deserialization, whatever does it, so a test sees whether a get's
+/// merge of a partition in pieces under its resident rows holds its shard for one piece or for all of
+/// them. Process wide, so a test that stretches them runs in a binary of its own.
+///
+/// # Arguments
+///
+/// * `stretch` - How long each decode spins, none to stop
+pub fn stretch_piece_decodes(stretch: Option<std::time::Duration>) {
+    // zero is none, so no decode reads a stretch that was never set
+    let nanos = stretch.map_or(0, |time| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX));
+    PIECE_DECODE_NANOS.store(nanos, Ordering::Release);
+}
+
+/// Lengthen a piece's decode as a test asked: nothing, at one load, unless one did, and counted when it did
+pub fn stretch_piece_decode() {
+    // nothing stretched: one load
+    let nanos = PIECE_DECODE_NANOS.load(Ordering::Acquire);
+    if nanos == 0 {
+        return;
+    }
+    // on the thread's own cpu until it has spent the time, as the deserialization it stands for would
+    spin_on_cpu(nanos);
+    PIECE_DECODES_STRETCHED.fetch_add(1, Ordering::AcqRel);
+}
+
+/// How many decodes of a merge read's pieces a test's stretch has lengthened since the process began
+#[must_use]
+pub fn piece_decodes_stretched() -> u64 {
+    // one load
+    PIECE_DECODES_STRETCHED.load(Ordering::Acquire)
+}
+
 /// The parts of a walk page's work off its loop whose polls a test may lengthen
 /// ([Resolved #375](../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md))
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

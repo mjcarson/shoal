@@ -31,7 +31,7 @@ const MOVES_FOLLOWED: usize = 3;
 
 use crate::server::errors::ShoalError;
 use crate::server::scans::{ForegroundRead, TablePace};
-use crate::server::tables::partitions::{CheckedRecord, RecordBytes};
+use crate::server::tables::partitions::{CheckRefused, CheckedRecord, DecodedPieces, RecordBytes};
 use crate::server::tables::PartitionBytes;
 use crate::server::ServerError;
 use crate::shared::traits::TableNameSupport;
@@ -1029,6 +1029,12 @@ pub type FoldFn = fn(&[u8], &[&[u8]]) -> Result<rkyv::util::AlignedVec, ServerEr
 /// ([O165](../../../../../../docs/src/appendix/optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call))
 pub type CheckFn = fn(ReadResult) -> CheckedRecord;
 
+/// Deserialize one checked record of a merge read as the table's partition type and join it onto the
+/// records decoded before it, set by the table where that type is known, so the loader decodes a get's
+/// merge in its own task, a step a piece, and the shard's loop only replays its resident rows over it
+/// ([O201](../../../../../../docs/src/appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call))
+pub type DecodeFn = fn(Option<DecodedPieces>, CheckedRecord) -> Result<DecodedPieces, CheckRefused>;
+
 /// A partition a get's read found, before its pieces are checked
 /// ([F133](../../../../../../docs/src/features/bounded-records.md), O165)
 #[derive(Debug)]
@@ -1271,6 +1277,9 @@ pub struct ArchiveMap {
     /// How this table's records are checked as its partition type, for the loader's checks of a get's
     /// pieces (O165)
     checker: Cell<Option<CheckFn>>,
+    /// How this table's checked records are deserialized and joined, for the loader's decode of a get's
+    /// merge (O201)
+    decoder: Cell<Option<DecodeFn>>,
     /// This shard's order index of the table, when the table declares an order: kept beside the map
     /// so its compactor commits it with the archives and every reader of the map finds it
     /// ([F164](../../../../../../docs/src/features/order-index-at-apply.md))
@@ -1391,6 +1400,7 @@ impl ArchiveMap {
             index,
             folder: Cell::new(None),
             checker: Cell::new(None),
+            decoder: Cell::new(None),
             order: RefCell::new(None),
             order_encoder: Cell::new(None),
             pace: OnceCell::new(),
@@ -1944,6 +1954,21 @@ impl ArchiveMap {
     #[must_use]
     pub fn checker(&self) -> Option<CheckFn> {
         self.checker.get()
+    }
+
+    /// Give this map the decode of its table's checked records as its partition type (O201)
+    ///
+    /// # Arguments
+    ///
+    /// * `decoder` - How a checked record is deserialized and joined onto those before it
+    pub fn set_decoder(&self, decoder: DecodeFn) {
+        self.decoder.set(Some(decoder));
+    }
+
+    /// The decode of this table's checked records as its partition type, if its table gave it one (O201)
+    #[must_use]
+    pub fn decoder(&self) -> Option<DecodeFn> {
+        self.decoder.get()
     }
 
     /// Give this map its table's order index on this shard (F164)

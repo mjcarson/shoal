@@ -188,6 +188,12 @@ rows it ended up holding. Neither input's size describes their union, and inheri
 copy's used to make a partition that had just grown report that it shrank
 ([Resolved #6](../appendix/resolved/memory-accounting.md)).
 
+Since [O201](../appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call) a get's merge of a partition in pieces takes neither copy's size as
+it was nor recounts the union. The loader decodes the pieces a step each and counts the copy as it
+joins them (`SortedPartition::append_piece`: the first piece recounted, each later one's entries
+added), and `merge_counted` replays the resident rows over it, each changing the copy's count by its
+own delta. That leaves the size a recount would, and walks only the resident rows on the loop.
+
 ## Tombstones
 
 ```rust
@@ -360,7 +366,8 @@ It starts `true` for a newly created partition (`.../tables/partitions.rs:294-30
 partition created by an insert may be shadowing an archive copy. It is set to `false` in three
 kinds of place, and the third of them is the newest:
 
-- once the full archive copy has been merged in (`SortedPartition::merge_from_disk`);
+- once the full archive copy has been merged in (`SortedPartition::merge_from_disk`, or
+  `merge_counted` for a copy the loader decoded from its pieces, O201);
 - when a partition has been deserialized from an `Accessible` read, in `insert`, `update` and
   `delete` — an accessible partition **is** the copy from disk, so the loaded partition built out
   of it inherits nothing to check. `insert` and `update` did not do this until

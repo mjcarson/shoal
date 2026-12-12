@@ -120,8 +120,10 @@ the fix, that a get reads a partition in pieces in place, and that the bound is 
 - ~~**A get's load validates every piece in one handler call**, the foreground's twin of this hold, as it
   validated the one record before (O165).~~ Since
   [O165](../optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call)
-  the loader checks each piece in its own task, a sleep between pieces. A get that merges a partition's pieces
-  under its resident rows still deserializes every piece in one call (O201).
+  the loader checks each piece in its own task, a sleep between pieces. ~~A get that merges a partition's pieces
+  under its resident rows still deserializes every piece in one call (O201).~~ Since
+  [O201](../optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call) the loader decodes such a merge's pieces too, a step each, and the loop replays only the
+  resident rows over them.
 - ~~**A partition past 128 records** has records past the bound (O164).~~ Since
   [O164](../optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones) a partition
   passes the bound only past 945 records, its pieces packed in its index slot, or past 128 on a cluster before

@@ -1383,7 +1383,16 @@ impl<D: ShoalDatabase> ServerMsg<D> {
             ServerMsg::Gathered { .. } => {
                 return Err("A gathered response is only ever sent to one shard")
             }
-            ServerMsg::Partition(loaded) => ServerMsg::Partition(loaded.clone()),
+            // a read of bytes is copied as a refcount each, and a decoded one holds the only copy of what it
+            // decoded, so it is never duplicated
+            // ([O201](../../../docs/src/appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call))
+            ServerMsg::Partition(loaded) => ServerMsg::Partition(LoadedPartitionKinds {
+                table: loaded.table,
+                loaded: loaded
+                    .loaded
+                    .try_clone()
+                    .ok_or("A decoded partition read holds the only copy of what it decoded")?,
+            }),
             ServerMsg::PartitionLoadFailed {
                 span,
                 table,
@@ -1532,7 +1541,7 @@ where
 {
 }
 
-#[derive(Clone)]
+/// A partition a shard's loader read, cloned only by [`LoadedPartition::try_clone`] (O201)
 pub struct LoadedPartition {
     /// The partition that is being read from disk
     pub partition_id: u64,
@@ -1547,20 +1556,26 @@ pub struct LoadedPartition {
     pub span: Span,
 }
 
+impl LoadedPartition {
+    /// A copy of a read that holds its bytes, or none for a decoded one, which holds the only copy of what
+    /// it decoded (O201)
+    #[must_use]
+    pub fn try_clone(&self) -> Option<Self> {
+        // the read copied as a refcount on its buffers, and its span
+        Some(LoadedPartition {
+            partition_id: self.partition_id,
+            data: self.data.try_clone()?,
+            span: self.span.clone(),
+        })
+    }
+}
+
+/// A partition a shard's loader read, and the table it belongs to
 pub struct LoadedPartitionKinds<D: ShoalDatabase> {
     /// The table this partition is for
     pub table: D::TableNames,
     /// The partition that was loaded from storage
     pub loaded: LoadedPartition,
-}
-
-impl<D: ShoalDatabase> Clone for LoadedPartitionKinds<D> {
-    fn clone(&self) -> Self {
-        LoadedPartitionKinds {
-            table: self.table.clone(),
-            loaded: self.loaded.clone(),
-        }
-    }
 }
 
 #[cfg(test)]

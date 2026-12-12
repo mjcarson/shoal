@@ -774,7 +774,7 @@ fn a_second_read_of_a_resident_sorted_partition_is_not_charged() {
             harness.start_loader().await?;
             // read the partition and land it
             let read = harness.read_sorted(harness.first.sorted).await?;
-            landed(harness.db.sorted.load_partition(read.clone()).await)?;
+            landed(harness.db.sorted.load_partition(read.try_clone().expect("a read of bytes copies")).await)?;
             let charged = harness.memory();
             check!(charged > 0, "a resident archive was not charged");
             // land the same read again, which is what a duplicate read looks like
@@ -806,7 +806,7 @@ fn a_second_read_of_a_resident_unsorted_partition_is_not_charged() {
             harness.start_loader().await?;
             // read the partition and land it
             let read = harness.read_unsorted(harness.first.unsorted).await?;
-            landed(harness.db.unsorted.load_partition(read.clone()).await)?;
+            landed(harness.db.unsorted.load_partition(read.try_clone().expect("a read of bytes copies")).await)?;
             let charged = harness.memory();
             check!(charged > 0, "a resident archive was not charged");
             // land the same read again, which is what a duplicate read looks like
