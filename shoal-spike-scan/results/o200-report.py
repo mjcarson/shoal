@@ -14,6 +14,8 @@ For each arm, member and kind it prints:
 - each side's median of its rounds' means, with their range;
 - the highest top bucket of any round;
 - the segments handed and their frames, summed over the rounds;
+- the steps past 128 and 256 µs, summed over the rounds, beside the segments handed: a cost a
+  hand-off pays once shows as about one a segment whatever the step's size;
 - the member's own get p99, the median of its seconds.
 
     python3 -I shoal-spike-scan/results/o200-report.py target/lab/o200/captures
@@ -65,6 +67,18 @@ def top_us(buckets):
     return None
 
 
+def past(buckets, us):
+    """How many holds took at least a given time, by the log2 buckets' edges
+
+    Arguments:
+        buckets: the log2 buckets
+        us: the time, a power of two in microseconds
+    """
+    # bucket b holds what took under 2**b µs and at least half that, so `us` begins bucket log2(us) + 1
+    first = us.bit_length()
+    return sum(buckets[first:])
+
+
 def windows(root):
     """Every side-round's arms' figures by member: each hold's mean and top bucket, the frames, the get p99
 
@@ -105,6 +119,8 @@ def windows(root):
                             figures[kind] = held["total_us"] / held["count"]
                             figures[kind + " top"] = top_us(held["buckets"])
                             figures[kind + " count"] = held["count"]
+                            figures[kind + " past 128"] = past(held["buckets"], 128)
+                            figures[kind + " past 256"] = past(held["buckets"], 256)
                     # each count kind's total is its frames, and its count the segments it named
                     for kind in FRAMES:
                         held = kinds.get(kind)
@@ -213,6 +229,18 @@ def main(root):
                 print(
                     "| %s | %d | %d | %d | %d |"
                     % (key, total(a, key + " segments"), total(a, key), total(b, key + " segments"), total(b, key))
+                )
+            # B's steps past a time, beside the segments they handed
+            steps = total(b, "step:handoff count")
+            if steps:
+                print(
+                    "\nB's steps: %d over %d segments, %d past 128 µs and %d past 256"
+                    % (
+                        steps,
+                        total(b, "count:handoff-frames segments"),
+                        total(b, "step:handoff past 128"),
+                        total(b, "step:handoff past 256"),
+                    )
                 )
             fa, fb = side(a, "get p99 ms"), side(b, "get p99 ms")
             print("\nget p99 ms: A %s, B %s\n" % (shown(fa, 2), shown(fb, 2)))

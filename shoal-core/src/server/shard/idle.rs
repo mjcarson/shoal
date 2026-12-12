@@ -55,7 +55,9 @@ pub const REPORT_STEP: usize = 16;
 /// entry's slot cold: steps of 4,096 entries held a Zen1 shard's loop 175 µs at the mean, about
 /// 43 ns an entry, and one in ten of them past a quarter of a millisecond, up to 1 ms
 /// ([O200](../../../../docs/src/appendix/optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step)).
-/// 1,024 hold it about 45 µs at the mean, a quarter of that tail.
+/// 1,024 hold it about 50 µs at the mean, and 27 on europa. About one step of each hand-off
+/// still takes longer whatever the size, a cost a hand-off pays once, not one an entry pays
+/// ([O222](../../../../docs/src/appendix/optimizations.md#o222-one-step-of-each-hand-off-holds-a-zen1-shards-loop-past-a-quarter-of-a-millisecond)).
 pub const HANDOFF_STEP: usize = 1024;
 
 /// One step a background read takes on the loop

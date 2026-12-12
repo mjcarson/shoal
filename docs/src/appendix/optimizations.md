@@ -6040,6 +6040,9 @@ Three things follow.
   buckets over the four rounds, a hand-off at its seal or between messages held a Zen1 shard 1 to 4 ms (titan's 20: 6
   under 2 ms, 14 of 2 to 4 ms; hyperion's 20: 5, 13, and 2 of 4 to 8 ms) and europa's 1 to 2 ms (all 24), about five a
   node in 120 s ([O200](#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step)).
+  [O200](#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step) took it (2026-12-12): a
+  hand-off now walks only its segment's entries, unsorted, in steps of about 50 µs on a Zen1 shard, and the sealing
+  message holds it about 70 µs.
 - **No other peer event holds the loop.** With the tick counted apart, `message:Peer` counted no event at all in any
   member's measured window in any round, so every peer message O159's figures counted there was the tick.
 
@@ -6998,8 +7001,8 @@ alone is disjoint, 39.8 ms against 38.8.
 
 | | |
 | --- | --- |
-| **Rank** | ~~**optional**, not scheduled~~ **applied** (2026-12-12): a hand-off finds its frames 1,024 index entries a step, each group walked to its last entry in the segment and in id order, so nothing is sorted; its first step runs in the sweep that judged the segment, the rest from the loop's second inbox, and its finish judges everything again. Its measurement on the lab is below. Found by [O160](#o160-a-shards-tick-and-a-sealed-segment-hold-a-zen1-shards-loop-for-up-to-two-milliseconds)'s measurement (2026-11-28) |
-| **Impact** | Measured, by O160's parts on the lab: handing a 40 MiB segment's 35,000 frames to the compactors held a Zen1 shard's loop 1 to 4 ms (titan's 20 hand-offs over four rounds, 14 of them past 2 ms; hyperion's 20, two past 4 ms) and europa's 1 to 2 ms (24), about five a node in 120 s of the cell. It is 96% of a sealed segment's hold (`sealed:frames`) on the Zen1 hosts. On europa no segment is resolved at its seal, so every hand-off runs in the sweep between messages (`sweep:frames`), which a message's figures never showed |
+| **Rank** | ~~**optional**, not scheduled~~ **applied** (2026-12-12): a hand-off finds its frames 1,024 index entries a step, each group walked to its last entry in the segment and in id order, so nothing is sorted; its first step runs in the sweep that judged the segment, the rest from the loop's second inbox, and its finish judges everything again. Measured on the lab below: its target, no hold past a quarter of a millisecond, is met on europa and not on the Zen1 hosts, where about one step of each hand-off still passes it, filed as [O222](#o222-one-step-of-each-hand-off-holds-a-zen1-shards-loop-past-a-quarter-of-a-millisecond). Found by [O160](#o160-a-shards-tick-and-a-sealed-segment-hold-a-zen1-shards-loop-for-up-to-two-milliseconds)'s measurement (2026-11-28) |
+| **Impact** | ~~Measured, by O160's parts on the lab: handing a 40 MiB segment's 35,000 frames to the compactors held a Zen1 shard's loop 1 to 4 ms (titan's 20 hand-offs over four rounds, 14 of them past 2 ms; hyperion's 20, two past 4 ms) and europa's 1 to 2 ms (24), about five a node in 120 s of the cell. It is 96% of a sealed segment's hold (`sealed:frames`) on the Zen1 hosts. On europa no segment is resolved at its seal, so every hand-off runs in the sweep between messages (`sweep:frames`), which a message's figures never showed~~ **Measured, before and after** (below): in the cell's `rw50` a hand-off held a Zen1 shard's loop 2,163 µs (titan) and 1,857 (hyperion) at the mean in one hold, its top bucket 4,096 µs, and now holds it in steps of 50.1 and 51.1 µs, its sealing message 73.5 and 68.8 µs where it was 2,238 and 1,919; europa's steps are 27.3 µs and none reaches 128. Of the Zen1 hosts' 1,280 steps, 7 passed 256 µs and none 512. The cell's read p99 and p999 do not move |
 | **Difficulty** | S to M. `sweep_segments` (`shoal-core/src/server/shard/groups.rs`) finds each table's frames with `ShardWal::frames_in` (`shoal-core/src/server/wal/mod.rs`), which walks every group's index from its checkpoint to its end, any later segment's entries among them, keeps those of the segment's generation and pushes each, then sorts the whole list by group and index. Bounding each group's walk by the segment's own last entry (`segment.last` has it), taking the groups in order so the list needs no sort, or finding the frames a step at a time from the loop's second inbox would each shorten the hold. Which of the walk and the sort is most of it is not split |
 | **Depends on** | Nothing |
 | **Blocks** | Nothing |
@@ -7042,6 +7045,38 @@ walk taken in steps:
 | `a_finish_waits_while_a_group_applies_short_of_its_last_entry` (`shard/handoff.rs`) | A segment is handed while a group applies short of it |
 | `a_group_hosted_after_the_hand_off_began_begins_it_again` (`shard/handoff.rs`) | A group hosted since the hand-off began is left out |
 | `a_segment_handed_in_steps_reaches_its_compactors_whole` (`cluster_fixture.rs`) | A segment handed three entries a step loses or repeats a frame, its checkpoints stall, or no step is taken |
+
+**Measured** (2026-12-12) on the lab: the cell alone on the `m23` side cluster, eight side-rounds A B B A A B B A of
+`loop-profile` builds, A at `c866ad9d` (the tree before O200) and B at `3bd312e7`, titan and hyperion on 7.0.0-48 and
+europa on 7.0.0-44, the governors at `performance` ([the record](../../../shoal-spike-scan/results/o200/report.md),
+its data in `../shoal-benchmarks` at the same path). Each mean is the median of a side's four rounds' means with their
+range, every shard of a member summed; the top bucket is the longest hold of any round, a bucket of 256 µs meaning
+every hold was under 256 µs.
+
+| `rw50` | titan A | titan B | hyperion A | hyperion B | europa A | europa B |
+| --- | --- | --- | --- | --- | --- | --- |
+| The hand-off's hold at the mean: A's whole at its seal (`sealed:frames`), B's step (`step:handoff`) | 2,163 [2,089, 2,428] µs | 50.1 [42.9, 56.4] µs | 1,857 [1,071, 2,218] µs | 51.1 [45.3, 52.4] µs | in `sweep:frames` | 27.3 [25.5, 28.0] µs |
+| its top bucket | 4,096 µs | 512 µs | 4,096 µs | 512 µs | 2,048 µs | 128 µs |
+| B's steps past 256 µs | | 3 of 640 | | 4 of 640 | | 0 of 768 |
+| The sealing message (`message:WalSealed`) | 2,238 µs | 73.5 µs | 1,919 µs | 68.8 µs | 4.2 µs | 4.2 µs |
+| its top bucket | 4,096 µs | 256 µs | 4,096 µs | 256 µs | 16 µs | 8 µs |
+| The sweep's hand-off part (`sweep:frames`), top bucket | 4,096 µs | 256 µs | 4,096 µs | 512 µs | 2,048 µs | 64 µs |
+
+**The step was lowered once.** The first run, at 4,096 entries a step (B at `51713db3`), held a Zen1 shard 178 µs
+(titan) and 171 (hyperion) a step at the mean, about 43 ns an entry, and europa's 98; 19 and 11 of 160 steps passed
+256 µs on the Zen1 hosts, none of europa's 192. So `HANDOFF_STEP` went to 1,024. **The tail did not go with it:** a
+step past its usual hold came about once a hand-off at both sizes (at 4,096, 30 steps past 256 µs over the Zen1 hosts'
+40 hand-offs; at 1,024, 33 past 128 µs over 40), so it is a cost a hand-off pays once, not one an entry pays, and a
+smaller step would not take it away. Its cause is not established: the likeliest is the hand-off's frame list, about
+1 MiB of fresh memory a segment on arenas mimalloc madvises for huge pages
+([O157](#o157-a-nodes-heap-on-transparent-huge-pages), [O218](#o218-a-shards-poll-faults-in-huge-pages-for-tens-of-milliseconds)).
+It is filed as [O222](#o222-one-step-of-each-hand-off-holds-a-zen1-shards-loop-past-a-quarter-of-a-millisecond).
+`sweep:frames`'s one hold in the 512 µs bucket on hyperion is one of about 760,000 sweeps; the sweep's judgment,
+as many holds and under 5 µs at the mean, reached the 1,024 µs bucket on both Zen1 hosts on both sides.
+
+`read100` hands nothing and is the same within a few microseconds. The cell's read p99 and p999, its inserts and its
+rates are within each other's ranges on both arms in both runs: `rw50`'s read p999 1.442 ms against 1.373, its insert
+p999 39.5 against 39.3.
 
 ### O201. A get's merge of a partition in pieces under its resident rows deserializes every piece in one call
 
@@ -7255,7 +7290,7 @@ walk taken in steps:
 | **Impact** | **Measured** in process on europa (`what_a_merge_holds`, four shards, 256 in flight, a 30 s window, each run a process of its own, so its heap starts cold). On every side whose arenas mimalloc madvises for huge pages (`allow_large_os_pages` 2, its default) and that returns memory to refault, the longest merge poll was 45 to 151 ms of its own cpu in 16 of 20 runs at purge delays of 100, 50, 25 and 10 ms and with `PURGE_EXTEND_DELAY=0`, and 35 and 42 ms in 2 of 4 with the purge off. Almost all of it was the kernel's: in those 16 the long polls' system time was 0.2 to 1.1 s a run against 22 to 118 ms of their user time, with 530 to 9,290 minor faults inside them, most in a merge's `read`, which decodes a segment's frames into fresh memory. Without huge pages (`ALLOW_LARGE_OS_PAGES=0`) no merge poll passed 3.8 ms in any of four runs, with `MADV_FREE` none passed 3.4 ms, and with mimalloc v3 none passed 15 ms. In the same run as a 70 ms merge poll, an arena's reservation, `madvise(MADV_HUGEPAGE)` of 1 GiB, took 66.9 ms on a shard's cpu, likely waiting for the mmap lock behind the same fault; no other non-return `madvise` passed 307 µs in 40 runs. europa runs THP `madvise` with `defrag` at `madvise`, under which a fault in a `MADV_HUGEPAGE` range may compact memory synchronously; that this is the cause is **not established**. Each run here starts its heap cold, so it faults in far more fresh memory than a deployed node does after its start, which refaults only what its purge returned |
 | **Difficulty** | Unknown until attributed. First a run of the same harness with `/proc/vmstat`'s `compact_stall`, `compact_fail`, `thp_fault_alloc` and `thp_fault_fallback` read before and after each run, and a long poll's kernel stack sampled. If it is the fault's compaction, the levers are THP `defrag` at `defer` or `defer+madvise` on the hosts, which leaves compaction to kcompactd; no huge pages for the node (O157's lever, whose foreground's tails lost on the lab); or mimalloc v3, whose arenas this sweep did not see fault so |
 | **Depends on** | Nothing |
-| **Blocks** | Nothing. It **raises** every shard's poll that faults in fresh memory as a cold heap grows or a purge's return is refaulted: a merge's read above all |
+| **Blocks** | Nothing. It **raises** every shard's poll that faults in fresh memory as a cold heap grows or a purge's return is refaulted: a merge's read above all, and perhaps one step of each segment's hand-off ([O222](#o222-one-step-of-each-hand-off-holds-a-zen1-shards-loop-past-a-quarter-of-a-millisecond)) |
 | **Tradeoff** | The host's `defrag` is the host's, beside every process it runs. Huge pages off cost a node's foreground its tails on the lab (O157) |
 | **Benchmark** | `shoal-spike-scan/results/o195/inproc.sh` at `SIDES=d100,nothp`, with the vmstat counters around each run and the merge polls' kernel figures (`long_polls`, `phases` in each run's line), read beside the cell's tails on the lab if a lever is tried |
 
@@ -7294,3 +7329,15 @@ walk taken in steps:
 | **Blocks** | Nothing |
 | **Tradeoff** | Sleeping before the read lengthens nothing a reachable member waits for, since a member that answers clears the backoff; a probe first adds a round trip to every retry that reaches the member |
 | **Benchmark** | The WAL reads of a node with one member's lanes cut under writes, counted over a minute, before and after |
+
+### O222. One step of each hand-off holds a Zen1 shard's loop past a quarter of a millisecond
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, not scheduled. Found by [O200](#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step)'s measurement on the lab (2026-12-12, [the record](../../../shoal-spike-scan/results/o200/report.md)), whose target it leaves unmet on the Zen1 hosts. Nothing is built for it, and nothing waits on it |
+| **Impact** | **Measured, not attributed.** Since O200 a sealed segment's hand-off holds a Zen1 shard's loop in steps of about 50 µs at the mean (1,024 index entries a step), but about one step of each hand-off takes far longer: in the cell's `rw50`, 33 steps past 128 µs over the Zen1 hosts' 40 hand-offs, 7 of them past 256 µs and none past 512. At 4,096 entries a step the same came about once a hand-off too (30 steps past 256 µs over 40, the steps 175 µs at the mean), so it is a cost a hand-off pays once and a smaller step does not take it away. europa's steps never passed 128 µs. A hand-off comes about once in 24 s a node, so it is the tail of a read that lands behind it alone |
+| **Difficulty** | Unknown until attributed. **The likeliest cause** is the hand-off's frame list: each table's list is sized fresh for each hand-off to the most frames its groups' entries could hold, about 1 MiB a segment (33,500 frames of 32 bytes), on arenas mimalloc madvises for huge pages ([O157](#o157-a-nodes-heap-on-transparent-huge-pages)). The last hand-off's list was freed by its compactor seconds before, and freed memory is purged after 100 ms, so the frames a step pushes may fault in a whole 2 MiB page, zeroed (and under `defrag` at `madvise` perhaps compacted) inside that step, as a merge's fresh memory was in [O218](#o218-a-shards-poll-faults-in-huge-pages-for-tens-of-milliseconds). Attribute it first: count a step's minor faults and `thp_fault_alloc` beside its hold (a `loop-profile` kind, or `perf trace -F` on a shard's cpu). If it is the fault, the levers are a list the shard keeps between hand-offs, given back by the compactor emptied as [F136](../features/capture-allocates-nothing.md)'s pools are, so its memory stays faulted in; the list's memory madvised `MADV_NOHUGEPAGE`, so a step faults 4 KiB pages as it fills them; or O218's host and allocator levers |
+| **Depends on** | Nothing. O218's attribution would settle whether a huge page's fault is the cost |
+| **Blocks** | Nothing. O200's target, no hand-off hold past a quarter of a millisecond, is met on europa and not on the Zen1 hosts because of it |
+| **Tradeoff** | A list the shard keeps is about 1 MiB of each shard's resident set held while no hand-off runs ([Resolved #149](resolved/node-memory-budget.md)), and a channel back from each compactor; a list off huge pages costs more TLB misses for the few hundred milliseconds it lives |
+| **Benchmark** | O200's: the cell alone side against side (`CELL_ONLY`), `loop-profile` builds, `step:handoff`'s steps past 128 and 256 µs over the segments handed (`o200-report.py`'s `B's steps`) on titan and hyperion |
