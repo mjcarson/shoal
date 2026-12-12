@@ -51,10 +51,12 @@ pub const REPORT_STEP: usize = 16;
 /// Handing a 40 MiB segment's 35,000 frames over in one step held a Zen1 shard's loop 1.5 ms at
 /// the mean, about 42 ns a frame found and sorted, and up to 8 ms
 /// ([O160](../../../../docs/src/appendix/optimizations.md#o160-a-shards-tick-and-a-sealed-segment-hold-a-zen1-shards-loop-for-up-to-two-milliseconds)).
-/// A hand-off's frames now need no sort and its list no growth, so 4,096 entries a step hold the
-/// loop about 100 to 150 µs, under a quarter of a millisecond
+/// A hand-off's frames now need no sort and its list no growth, but its walk still reads each
+/// entry's slot cold: steps of 4,096 entries held a Zen1 shard's loop 175 µs at the mean, about
+/// 43 ns an entry, and one in ten of them past a quarter of a millisecond, up to 1 ms
 /// ([O200](../../../../docs/src/appendix/optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step)).
-pub const HANDOFF_STEP: usize = 4096;
+/// 1,024 hold it about 45 µs at the mean, a quarter of that tail.
+pub const HANDOFF_STEP: usize = 1024;
 
 /// One step a background read takes on the loop
 ///

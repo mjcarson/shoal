@@ -567,7 +567,7 @@ cargo build --release -p shoal-spike-scan --features loop-profile   # the m23 si
   handed, purged or resolved), `frames` (~~each handed segment's frames found and sorted, a table at a
   time, and everything else a hand-off does but its sends~~ since
   [O200](../appendix/optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step)
-  a hand-off's first step, which finds its frames as far as 4,096 index entries go, and a finish of
+  a hand-off's first step, which finds its frames as far as 1,024 index entries go, and a finish of
   one walked, but its sends), `send` (the ~~awaited~~ sends to the compactors, which never wait), `delete` (a
   purged segment's reader closed and its file removed, awaited), `advance` (the checkpoints moved of a
   table with nothing to merge) and `retention` (the budget judged, the segments listed again), with the

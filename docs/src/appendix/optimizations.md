@@ -2654,7 +2654,7 @@ took the hold rather than the walk:
 
 - each group's walk ends at its last entry in the segment, so no later segment's entries are walked;
 - each table's groups are walked in id order, so nothing is sorted;
-- the walk is taken 4,096 entries a step, past its first from the loop's second inbox.
+- the walk is taken 1,024 entries a step, past its first from the loop's second inbox.
 
 The walk still visits each group's entries from its checkpoint, so a checkpoint far behind the segment costs
 steps, not a hold. The per-segment list is still not built: it would add a push to every append and a mirror
@@ -5257,7 +5257,7 @@ entries is `log_cache_bytes` (16 MiB) whatever the segment, and its WAL index is
   its next start.
 - **Each step of the shard loop's segment work.** ~~Handing a sealed segment to its compactors gathers and
   sorts a table's frames on the loop in one step (`shard/groups.rs`, `sweep_segments`).~~ Handing a sealed
-  segment to its compactors finds its frames 4,096 index entries a step, unsorted, past its first step from
+  segment to its compactors finds its frames 1,024 index entries a step, unsorted, past its first step from
   the loop's second inbox
   ([O200](#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step)). Marking the merged
   partitions evictable is stepped 256 at a time (O159). Both stay bounded.
@@ -6998,7 +6998,7 @@ alone is disjoint, 39.8 ms against 38.8.
 
 | | |
 | --- | --- |
-| **Rank** | ~~**optional**, not scheduled~~ **applied** (2026-12-12): a hand-off finds its frames 4,096 index entries a step, each group walked to its last entry in the segment and in id order, so nothing is sorted; its first step runs in the sweep that judged the segment, the rest from the loop's second inbox, and its finish judges everything again. Its measurement on the lab is below. Found by [O160](#o160-a-shards-tick-and-a-sealed-segment-hold-a-zen1-shards-loop-for-up-to-two-milliseconds)'s measurement (2026-11-28) |
+| **Rank** | ~~**optional**, not scheduled~~ **applied** (2026-12-12): a hand-off finds its frames 1,024 index entries a step, each group walked to its last entry in the segment and in id order, so nothing is sorted; its first step runs in the sweep that judged the segment, the rest from the loop's second inbox, and its finish judges everything again. Its measurement on the lab is below. Found by [O160](#o160-a-shards-tick-and-a-sealed-segment-hold-a-zen1-shards-loop-for-up-to-two-milliseconds)'s measurement (2026-11-28) |
 | **Impact** | Measured, by O160's parts on the lab: handing a 40 MiB segment's 35,000 frames to the compactors held a Zen1 shard's loop 1 to 4 ms (titan's 20 hand-offs over four rounds, 14 of them past 2 ms; hyperion's 20, two past 4 ms) and europa's 1 to 2 ms (24), about five a node in 120 s of the cell. It is 96% of a sealed segment's hold (`sealed:frames`) on the Zen1 hosts. On europa no segment is resolved at its seal, so every hand-off runs in the sweep between messages (`sweep:frames`), which a message's figures never showed |
 | **Difficulty** | S to M. `sweep_segments` (`shoal-core/src/server/shard/groups.rs`) finds each table's frames with `ShardWal::frames_in` (`shoal-core/src/server/wal/mod.rs`), which walks every group's index from its checkpoint to its end, any later segment's entries among them, keeps those of the segment's generation and pushes each, then sorts the whole list by group and index. Bounding each group's walk by the segment's own last entry (`segment.last` has it), taking the groups in order so the list needs no sort, or finding the frames a step at a time from the loop's second inbox would each shorten the hold. Which of the walk and the sort is most of it is not split |
 | **Depends on** | Nothing |
@@ -7019,7 +7019,7 @@ walk taken in steps:
   and put in id order, so each table's frames come out in the `(group, index)` order a compactor merges by with no
   sort, and each table's list sized once to the most frames its groups' entries could hold, so no step pays for its
   growth. A group's checkpoint is read as its walk begins.
-- **Steps of the second inbox** (`IdleStep::Handoff`, `Shard::handoff_step`, `HANDOFF_STEP` of 4,096 entries): the
+- **Steps of the second inbox** (`IdleStep::Handoff`, `Shard::handoff_step`, `HANDOFF_STEP` of 1,024 entries, lowered from 4,096 by its first run on the lab): the
   sweep that judges a segment resolved takes the first step, so a small segment is still handed in that sweep, and a
   sweep never walks a hand-off already begun. Once the walk is done it is finished in the same call: each table's
   job sent without waiting (the compactors' channels are unbounded), the segment marked handed and its compacting

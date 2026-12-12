@@ -1733,6 +1733,16 @@ nodes:
     acceptance:
       - unit: "A replication report the control channel refused for being full is sent again on the next tick"
       - unit: "A proposal the control channel refused for being full is answered busy, retriable, not that the control thread is gone"
+  - id: "I490"
+    title: "Item 490: a write with a move's old quorum short by one is answered Ok under the workspace's load"
+    docs: ["../../../appendix/known-issues.md#490-a-write-with-a-moves-old-quorum-short-by-one-is-answered-ok-under-the-workspaces-load"]
+    description:
+      why: "`learner_never_counts_before_configuration_commit` was answered `Ok` for a write with its move's old quorum short by one in O200's workspace run, an assertion of what a write was answered, though alone it passes in about 4 s."
+      what: "Whether the row's cut raced the move past its third phase, so the write had a quorum of the new configuration, or a learner counted toward the old quorum is known, and the row or the engine is fixed."
+      details: "Filed 2026-12-12 from O200's workspace run at `77e4834c`, its first failure, passing alone after on the Optane three times in three (4.2 to 4.4 s). Not O200's: no segment hand-off is on a write's commit. Keep its child logs at its next failure (`SHOAL_CHILD_LOG_TESTS`), and read the move's record at the cut."
+    acceptance:
+      - integration: "Whether the move had passed its third phase when the row cut its quorum is established from a failing run's child logs or a reproduction"
+      - integration: "`learner_never_counts_before_configuration_commit` holds the move at its third phase across its cut, and passes every workspace run at six threads in `/optane/shoal-target` over several runs"
   - id: "I467"
     title: "Item 467: a covering page on titan's mixed layout reads at a fifteenth of the SSD layout's rate"
     status: done
