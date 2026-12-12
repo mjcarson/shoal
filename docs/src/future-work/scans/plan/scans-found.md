@@ -1836,13 +1836,15 @@ nodes:
       - integration: { text: "Two groups one node leads, quarantined `Unreadable` at once, are both repaired well inside 30 s", test: "shoal/tests/cluster_fixture.rs::stalled_copies_of_two_groups_one_node_leads_are_repaired_together", status: met }
   - id: "I471"
     title: "Item 471: a page's merge polls hold their shard past 100 µs about forty times a 64 MiB page"
+    status: done
     docs: ["../../../appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page"]
     description:
       why: "A page's merge, readers and task run on their shard's thread, and beside pages of a 64 MiB partition its merge's polls passed 100 µs about forty times a walk page and once a client's page, at most 221 µs, against W7's step clause."
-      what: "What holds a merge's or a task's poll past 100 µs is known, and whether a waiting get ever waits for it; if it does, no such poll passes 100 µs while its shard has a message waiting."
-      details: "Filed 2026-11-29 by Resolved #375, which built the count (`WalkClassFigures::polls`). glommio's `yield_if_needed` gives the thread up only once the scan queue's 100 µs slice ends or another queue has work, so a poll past 100 µs may cost a get nothing."
+      what: "What holds a merge's or a task's poll past 100 µs is known by its parts, and that a get waits for it; the fixes are filed as O223, O224 and O225, taken up apart with the user."
+      details: "Filed 2026-11-29 by Resolved #375, which built the count (`WalkClassFigures::polls`). Attributed 2026-12-12 by a test-armed recorder of long polls by their parts (`faults::record_long_polls`, `step_clock::enter_poll_part`) read by `page_holds` beside its gets: a walk page's long merge poll is one 1 MiB record's look (116 to 122 µs), a client page's is its cut and its look in one poll, a task's a chunk's serialize; 92 to 99.5% had a get in flight across their end, which waited for nearly all of it, since a get's socket readiness is on glommio's main ring and never preempts. ~~glommio's `yield_if_needed` gives the thread up only once the scan queue's 100 µs slice ends or another queue has work, so a poll past 100 µs may cost a get nothing.~~ The fix of what it found was decided with the user (2026-12-12) to be taken up apart, so item 471 stays open."
     acceptance:
-      - perf: "Beside back-to-back pages of a 64 MiB partition, on a core of its own, no merge or task poll passes 100 µs while its shard's main queue has a message waiting, or the polls past it are attributed and none passes 100 µs"
+      - unit: { text: "A page's merge's and a client scan's task's polls past 100 µs are recorded split into the parts their work ran, the parts summing to the wall, and nothing is recorded while no test records", test: "shoal/tests/scan_encodes.rs::a_long_polls_parts_are_recorded", status: met }
+      - perf: { text: "Beside back-to-back pages of a 64 MiB partition, on a core of its own, every merge and task poll past 100 µs is attributed to the parts that held it, and whether a get was in flight across its end and how long it waited is measured", test: "shoal/tests/page_holds.rs::what_a_large_partitions_page_holds_its_shard_for", status: met }
   - id: "I472"
     title: "Item 472: a taskset on an in-process timing places none of its node's shards"
     docs: ["../../../appendix/known-issues.md#472-a-taskset-on-an-in-process-timing-places-none-of-its-nodes-shards"]
@@ -2078,6 +2080,39 @@ nodes:
     acceptance:
       - feature: "A step's minor faults and huge-page faults are counted beside its hold on the lab, and the slow step of each hand-off is attributed or another cause named"
       - perf: "No step of a hand-off holds a Zen1 shard's loop past a quarter of a millisecond: `step:handoff`'s steps past 256 µs are none on titan and hyperion over four rounds of the cell's `loop-profile` A/B (handoff-hold-top-us)"
+  - id: "O223"
+    title: "O223 A client page's cut and its look, and a chunk's rows and its serialize, share one poll"
+    optional: true
+    needs: ["O224"]
+    docs: ["../../../appendix/optimizations.md#o223-a-client-pages-cut-and-its-look-and-a-chunks-rows-and-its-serialize-share-one-poll"]
+    description:
+      why: "A client page's merge cuts a record (~60 µs) and looks at the piece (~46 µs) with no step between, and a task serializes a chunk (~80 µs) right after its rows, so each poll passes 100 µs though no part does."
+      what: "A scan page offers a step between its cut and its look and before a chunk's serialize, so a poll O224 ends by its clock never holds two of these parts together."
+      details: "Found by I471's attribution (2026-12-12): 432 to 480 merge polls past 100 µs a run in 516 client pages held most by fit, 10 to 61 task polls held most by chunk. A step yields only when a preemption is due, so alone it changes nothing until O224. Taken up apart from I471 with the user."
+    acceptance:
+      - perf: "In page_holds' client path no merge poll held most by fit and no task poll held most by chunk passes 100 µs (client-long-polls)"
+  - id: "O224"
+    title: "O224 A scan's poll ends only at its queue's preempt timer, which a get's arrival cannot cut short"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o224-a-scans-poll-ends-only-at-its-queues-preempt-timer-which-a-gets-arrival-cannot-cut-short"]
+    description:
+      why: "A get's socket readiness lands on glommio's main ring and never preempts, so a scan poll runs to its first step after the 100 µs timer; 92 to 99.5% of item 471's long polls had a get waiting through nearly all of one."
+      what: "A scan step ends its poll by its own clock once its shard's last io poll is a budget past, so a get waiting on a scan's poll waits no more than that budget and an item."
+      details: "Found by I471's attribution (2026-12-12, `page_holds` on europa). The likely shape: a preempt request in the glommio fork that `need_preempt` honours until the next io poll, made by a scan step (`steps.rs`) once the last io poll is about 40 to 50 µs past. Rejected beside it: the scan queue's goal under 100 µs (every queue preempted sooner while a scan runs, O192's cost), and socket reads on the latency ring. Taken up apart from I471 with the user."
+    acceptance:
+      - perf: "Beside back-to-back pages of a 64 MiB partition on a core of its own (page_holds), no merge or task poll past 100 µs has a get in flight across its end once O223 and O225 shorten its items (scan-long-polls-with-a-get)"
+      - perf: "A full scan's own rate beside the cell on the lab falls no more than a few percent (scan-rate)"
+  - id: "O225"
+    title: "O225 A 1 MiB record's look holds its shard about 120 µs in one step"
+    optional: true
+    needs: ["O224"]
+    docs: ["../../../appendix/optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step"]
+    description:
+      why: "Every long merge poll of a walk page is one record's look, a whole 1 MiB record validated and its live rows counted in one call, 116 to 122 µs on europa, past W7's 100 µs step by itself."
+      what: "A record's look holds its shard under 100 µs, by a smaller default record bound or by not validating a record its reader verified by checksum, chosen with the user first."
+      details: "Found by I471's attribution (2026-12-12): 503 to 504 merge polls past 100 µs in 12 walk pages of a 64 MiB partition, about 100 µs of each look its rkyv validation. A bound of 256 KiB quadruples a partition's records and moves the benchmark config; skipping validation makes a wrongly written archive undefined behaviour rather than a refusal (F4, Resolved #368 and #470). rkyv offers no validation in steps. Taken up apart from I471 with the user."
+    acceptance:
+      - perf: "In page_holds' walk path no merge poll held most by look passes 100 µs (walk-long-polls)"
 ---
 # Found on the way, any time
 

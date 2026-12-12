@@ -588,7 +588,10 @@ through every node, would want the same report.
 
 `PendingWalk::finish` (`shoal-core/src/server/tables/walk.rs`) and a scan page's task
 (`shoal-core/src/server/shard/scan.rs`), counted by `WalkClassFigures::polls`
-([Resolved #375](resolved/page-hold-was-a-shared-cpu.md)); unattributed
+([Resolved #375](resolved/page-hold-was-a-shared-cpu.md)); ~~unattributed~~ attributed by their parts, and a get
+waits for them (2026-12-12), its fixes filed as [O223](optimizations.md#o223-a-client-pages-cut-and-its-look-and-a-chunks-rows-and-its-serialize-share-one-poll),
+[O224](optimizations.md#o224-a-scans-poll-ends-only-at-its-queues-preempt-timer-which-a-gets-arrival-cannot-cut-short)
+and [O225](optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step)
 
 **Low, against [W7](../future-work/scans/isolation.md#the-budget)'s step clause.** A page's merge, its wave
 readers and a scan page's task run on their shard's thread in its scan or medium queue. Since Resolved #375
@@ -604,17 +607,63 @@ None passed 1 ms, and the loop's own steps were at most 14 µs. W7 allows no ste
 100 µs, and these polls hold the same thread.
 
 **Established by measuring it** (2026-11-29, `page_holds::what_a_large_partitions_page_holds_its_shard_for`).
-Not established: what in a poll takes the time, and whether a get waits for it. The scan queue's tasks
+~~Not established: what in a poll takes the time, and whether a get waits for it. The scan queue's tasks
 yield through glommio's `yield_if_needed`, which gives the thread up only once the queue's 100 µs slice
 ends or another queue has work. So a poll may run past 100 µs only while nothing else waits, which costs a
-get nothing, or it may run 150 µs of work between two yields, which a get arriving inside it waits for.
+get nothing, or it may run 150 µs of work between two yields, which a get arriving inside it waits for.~~
 Beside a client's scan on a core of its own, a resident get's p99 was 52 to 57 µs against 44 to 45 µs alone,
 and its longest 618 to 780 µs against 145 to 456 µs. That rise is within W7's read clause, and is the size
 such waits would have.
 
-**Fix direction:** first attribute it. Time the merge's work between its yields by its parts (a record's
-fold, its hand-out, an answer's wait) with the poll's wall, the way item 353 timed a capture. Then see
-whether a poll past 100 µs ever has a message waiting in its shard's main queue.
+**Attributed by measuring it** (2026-12-12, at `014168d0`). While a test records them
+(`faults::record_long_polls`), each merge or task poll past 100 µs is kept with its wall split into the parts
+its work ran (`step_clock::enter_poll_part`), its start on the monotonic clock, and the kernel's faults and
+switches inside it. `page_holds` sets each beside the get in flight across its end. Six runs on europa,
+governor powersave, the shard on cpu 8 alone, four on mimalloc at a purge delay of 100 ms and two on the
+system's allocator, which made no difference. Every figure is in
+`../shoal-benchmarks/shoal-spike-scan/results/i471/`, its predictions written first:
+
+| Path, polls past 100 µs | A run's | Held most by | Mean wall, by part | With a get in flight across their end | Those gets, p50 | Every other get, p50 |
+| --- | --- | --- | --- | --- | --- | --- |
+| A walk page's merge | 503 to 504 in 12 pages | `look`, every one | 116 to 122 µs, all of it the look | 461 to 462 of them | 258 to 271 µs | 25 µs |
+| A client page's merge | 432 to 480 in 516 pages | `fit`, all but 1 to 10 | 104 to 106 µs: fit 59 to 60, look 45 to 47 | all but 2 | 150 to 159 µs, the two kinds together | 25 µs |
+| A client page's task | 10 to 61 in 516 pages | `chunk`, every one | 103 to 107 µs: chunk 76 to 83, rows 14 to 17, count 6 to 8 | all but 0 to 2 | | |
+
+Each poll's own cpu was within a microsecond of its wall, with no involuntary switch but one in six runs, so
+the work was the poll's own. What holds them:
+
+- **A walk page's merge poll is one record's look.** `fold_piece` validates a whole record of 1 MiB and counts
+  its live rows in one call (the table's fold), and its step (`Steps::take`) checks for a preemption only
+  after it. The scan queue's preempt timer, 100 µs from the last io poll, has always fired by then, so every
+  poll is exactly one look and every look past 100 µs is a long poll. About 100 µs of a look is the
+  validation: a task's count of a 1,000-row piece's live rows is 6 to 8 µs.
+- **A client page's merge poll is its cut and its look.** A page of 1,000 rows ends inside a record: its fit
+  and split find where (`walk_edge`), then the merge looks at the piece it hands out, with no step between.
+- **A client page's task poll is a chunk.** A chunk's draw, serialize and place, after the rows gathered for
+  it. The task's long polls were 251 to 408 in 528 pages when this was filed, and are 10 to 61 now.
+- **A get waits for them, and cannot cut one short.** A get's socket readiness is a `PollAdd` on glommio's
+  main ring (`glommio/src/net/stream.rs`, `sys/uring.rs`'s `ring_for_source`), never its latency ring, and
+  `yield_if_needed` yields only at a latency-ring event: in practice the preempt timer, armed at each io poll
+  at the shortest goal of the queues then active, 100 µs while the scan queue is. It never sees whether
+  another queue has work. A get in flight across a long poll's end had waited for 104 to 120 µs of it at the
+  median, nearly all of it. They were 0.1 to 0.2% of the gets beside, so the p99 stayed within W7's read
+  clause. Beside a walk page each such get was in flight across the ends of about two long polls (461
+  polls to 240 gets) and took 258 to 271 µs: why is not established. A get passes through several queues,
+  its connection's, the loop's and a partition read's, and the scan queue seems to run a poll between two of
+  them.
+
+**Fix direction**, each filed with what it costs, decided with the user to be taken up apart (2026-12-12):
+
+- a poll that ends by its own clock, since a get cannot end it
+  ([O224](optimizations.md#o224-a-scans-poll-ends-only-at-its-queues-preempt-timer-which-a-gets-arrival-cannot-cut-short)): a
+  preempt request in the glommio fork, made by a scan step once its shard's last io poll is some 40 to 50 µs
+  past;
+- a step between a page's cut and its look, and before a chunk's serialize
+  ([O223](optimizations.md#o223-a-client-pages-cut-and-its-look-and-a-chunks-rows-and-its-serialize-share-one-poll)), which
+  shorten nothing until O224 ends a poll at one;
+- a record's look under 100 µs
+  ([O225](optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step)): a smaller record bound, or
+  no validation of a record its reader verified by checksum, a decision of its own.
 
 ### 472. A `taskset` on an in-process timing places none of its node's shards
 
