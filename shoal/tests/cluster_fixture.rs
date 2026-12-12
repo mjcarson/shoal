@@ -2805,6 +2805,22 @@ where
                     .collect::<Result<Vec<_>, _>>()
                     .map(serde_json::Value::Array)
             }),
+        // how many index entries each step of every shard's segment hand-offs may visit, so a
+        // small segment is handed in many steps (O200)
+        "HANDOFF_STEP" => match parts.next().and_then(|n| n.parse::<usize>().ok()) {
+            Some(entries) => pool
+                .replication_verb(
+                    shoal::server::replication::ReplicationVerb::HandoffStep { entries },
+                )
+                .map_err(|error| format!("{error:?}"))
+                .and_then(|answers| {
+                    answers
+                        .into_iter()
+                        .collect::<Result<Vec<_>, _>>()
+                        .map(serde_json::Value::Array)
+                }),
+            None => Err("HANDOFF_STEP needs a count".to_string()),
+        },
         // hold every segment merge in its compactor's backlog, or let them go (item 260)
         "HOLD_MERGES" | "RELEASE_MERGES" => {
             let hold = verb == "HOLD_MERGES";
@@ -8183,6 +8199,123 @@ async fn restart_does_not_recompact_segments_below_the_checkpoint() -> Result<()
         "a segment below the checkpoint was handed to the compactor again: {initial:?}"
     );
     // and the node converges with the rest, as ever
+    wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
+    for id in 0..3 {
+        assert_eq!(cluster.node(id).failure(), None, "node {id} died");
+    }
+    Ok(())
+}
+
+/// A group's checkpoint on a node, and whether its file names it, from the node's groups view
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `node` - The node to ask
+/// * `group` - The group, as hex
+fn checkpoint_on(
+    cluster: &mut Cluster,
+    node: usize,
+    group: &str,
+) -> Result<(Option<u64>, bool), FixtureError> {
+    // the group's row on whichever shard hosts it
+    let view = groups_of(cluster, node)?;
+    for shard in view["shards"].as_array().into_iter().flatten() {
+        for found in shard["groups"].as_array().into_iter().flatten() {
+            let id = found["group"].as_u64().unwrap_or_default();
+            if format!("{id:016x}") == group {
+                return Ok((
+                    found["checkpoint"].as_u64(),
+                    found["checkpoint_durable"].as_bool().unwrap_or(false),
+                ));
+            }
+        }
+    }
+    Ok((None, false))
+}
+
+/// A sealed segment handed in many steps reaches its compactors whole (O200)
+///
+/// Every node's hand-offs visit three index entries a step, so a segment of four hundred notes
+/// is handed over more than a hundred steps of the loop's second inbox, past its first in the
+/// sweep that judged it resolved. Nothing here sends `COMPACT`, which finishes a hand-off whole:
+/// each node's WAL is rotated, and the steps alone hand its segments on.
+///
+/// - The group's checkpoint passes every note on every node.
+/// - Every node's hand-offs took at least a step for each three frames they handed.
+/// - Node two, restarted with nothing resident, holds the digest the others hold, so no frame
+///   was lost or handed twice on the way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_segment_handed_in_steps_reaches_its_compactors_whole() -> Result<(), FixtureError> {
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .lane_links(true)
+        .start()
+        .await?;
+    // every shard's hand-offs three entries a step, before anything is written
+    for node in 0..3 {
+        let answer = cluster.node_mut(node).command("HANDOFF_STEP 3")?;
+        assert!(answer["ok"].is_array(), "node {node} refused the step: {answer}");
+    }
+    let addr0 = cluster.node(0).endpoints.client.to_string();
+    let keys: Vec<u64> = (7600..8000).collect();
+    write_notes_batch(&addr0, &keys, "stepped").await?;
+    let last = write_note_token(&addr0, keys[0], "last")
+        .await?
+        .expect("a committed write carries a token");
+    let (group, _) = group_of(&mut cluster, 0, "Note", keys[0])?;
+    // each node's WAL sealed until its checkpoint names the last note, its steps alone handing
+    // the segments on
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let mut behind = Vec::new();
+        for node in 0..3 {
+            let _ = cluster.node_mut(node).command("ROTATE")?;
+            let (checkpoint, durable) = checkpoint_on(&mut cluster, node, &group)?;
+            if !durable || checkpoint.is_none_or(|checkpoint| checkpoint < last.index) {
+                behind.push((node, checkpoint));
+            }
+        }
+        if behind.is_empty() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "group {group}'s checkpoint never passed {} by steps alone: {behind:?}",
+            last.index
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // every node's frames handed at most three entries a step, so at least a step a three
+    for node in 0..3 {
+        let view = groups_of(&mut cluster, node)?;
+        let (mut segments, mut frames, mut steps) = (0u64, 0u64, 0u64);
+        for shard in view["shards"].as_array().into_iter().flatten() {
+            segments += shard["handoffs"]["segments"].as_u64().unwrap_or(0);
+            frames += shard["handoffs"]["frames"].as_u64().unwrap_or(0);
+            steps += shard["handoffs"]["steps"].as_u64().unwrap_or(0);
+        }
+        assert!(
+            segments >= 1 && frames >= keys.len() as u64,
+            "node {node} handed {frames} frames in {segments} segments"
+        );
+        assert!(
+            steps * 3 >= frames,
+            "node {node} handed {frames} frames in only {steps} steps of three entries"
+        );
+    }
+    // node two comes back with nothing resident, so every note its checkpoint passed is read
+    // from the archives the steps' hand-offs merged
+    let expected = wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
+    cluster.restart(2, NodeKind::Server)?;
+    cluster.wait_joined(&[2])?;
+    let digest = digest_of(&mut cluster, 2, "Note")?;
+    assert_eq!(
+        (digest["rows"].clone(), digest["hash"].clone()),
+        (expected["rows"].clone(), expected["hash"].clone()),
+        "node two's archives do not hold what its steps handed: {digest} vs {expected}"
+    );
     wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
     for id in 0..3 {
         assert_eq!(cluster.node(id).failure(), None, "node {id} died");

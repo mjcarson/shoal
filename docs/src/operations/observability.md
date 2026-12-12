@@ -564,13 +564,19 @@ cargo build --release -p shoal-spike-scan --features loop-profile   # the m23 si
   message runs, and `sweep:*` for every other, the one between messages after an applied batch
   (`loop:sweep`), a repair's rotation and the fixture's `COMPACT`, so the many cheap sweeps after
   applies never drown the rare sealed one. The parts are `judge` (the segments listed and each judged
-  handed, purged or resolved), `frames` (each handed segment's frames found and sorted, a table at a
-  time, and everything else a hand-off does but its sends), `send` (the awaited sends to the
-  compactors), `delete` (a purged segment's reader closed and its file removed, awaited), `advance`
-  (the checkpoints moved of a table with nothing to merge) and `retention` (the budget judged, the
-  segments listed again), with the segments handed (`count:sealed-segments`, `count:sweep-segments`,
-  every sweep) and their frames (`count:sealed-frames`, `count:sweep-frames`, only when one was
-  handed) beside them. Since
+  handed, purged or resolved), `frames` (~~each handed segment's frames found and sorted, a table at a
+  time, and everything else a hand-off does but its sends~~ since
+  [O200](../appendix/optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step)
+  a hand-off's first step, which finds its frames as far as 4,096 index entries go, and a finish of
+  one walked, but its sends), `send` (the ~~awaited~~ sends to the compactors, which never wait), `delete` (a
+  purged segment's reader closed and its file removed, awaited), `advance` (the checkpoints moved of a
+  table with nothing to merge) and `retention` (the budget judged, the segments listed again), with the
+  segments handed (`count:sealed-segments`, `count:sweep-segments`, every sweep) and their frames
+  (`count:sealed-frames`, `count:sweep-frames`, only when one was handed) beside them. A hand-off past
+  its first step goes on from the loop's second inbox, each step's whole hold counted as `step:handoff`
+  and the frames of a segment a step finished as `count:handoff-frames`. Every build, not only this one,
+  counts the hand-offs in each shard's replication report (`handoffs`: the segments and frames handed,
+  the holds that walked or sent one, and the longest of them in microseconds). Since
   [O199](../appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop)
   the replication report is timed by its own eight parts. A tick only starts it (`tick:report`), and it
   is built a step at a time on the loop's second inbox, each step's whole hold counted as `step:report`:

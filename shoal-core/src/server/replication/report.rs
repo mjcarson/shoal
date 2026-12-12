@@ -314,6 +314,10 @@ pub struct ShardReplication {
     /// for ([Resolved #352](../../../../docs/src/appendix/resolved/core-probes-off-the-loop.md))
     #[serde(default)]
     pub core_probes: CoreProbes,
+    /// How the shard handed its sealed segments to the compactors, and the longest that held its
+    /// loop ([O200](../../../../docs/src/appendix/optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step))
+    #[serde(default)]
+    pub handoffs: Handoffs,
     /// What the shard's loop was held by and what waited for it, from a `loop-profile` build alone
     /// ([O140](../../../../docs/src/appendix/optimizations.md))
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -719,6 +723,39 @@ impl CoreProbes {
     }
 }
 
+/// How a shard handed its sealed segments to the compactors, and the longest that held its loop
+///
+/// A hand-off finds a segment's frames a bounded number of index entries a step. Its first step
+/// runs in the sweep that judged the segment resolved, the rest from the loop's second inbox, so
+/// no one hold of the loop finds a 40 MiB segment's 35,000 frames whole
+/// ([O200](../../../../docs/src/appendix/optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Handoffs {
+    /// Segments handed
+    pub segments: u64,
+    /// The frames they held
+    pub frames: u64,
+    /// Holds of the loop that walked a hand-off's frames or sent them: a sweep's or a step's
+    pub steps: u64,
+    /// The longest of those holds, in microseconds
+    pub longest_us: u64,
+}
+
+impl Handoffs {
+    /// Fold another shard's hand-offs into these
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The hand-offs to add
+    pub fn absorb(&mut self, other: &Handoffs) {
+        self.segments += other.segments;
+        self.frames += other.frames;
+        self.steps += other.steps;
+        self.longest_us = self.longest_us.max(other.longest_us);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ApplyWaits {
@@ -857,6 +894,10 @@ pub struct NodeReplication {
     /// ([Resolved #352](../../../../docs/src/appendix/resolved/core-probes-off-the-loop.md))
     #[serde(default)]
     pub core_probes: CoreProbes,
+    /// How the node's shards handed their sealed segments to the compactors, folded over them
+    /// ([O200](../../../../docs/src/appendix/optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step))
+    #[serde(default)]
+    pub handoffs: Handoffs,
     /// What the node's snapshots have done, folded over its shards
     /// ([F43](../../../../docs/src/features/node-recovery.md))
     #[serde(default)]
@@ -944,6 +985,12 @@ impl NodeReplication {
                 .iter()
                 .fold(CoreProbes::default(), |mut folded, shard| {
                     folded.absorb(&shard.core_probes);
+                    folded
+                }),
+            handoffs: shards
+                .iter()
+                .fold(Handoffs::default(), |mut folded, shard| {
+                    folded.absorb(&shard.handoffs);
                     folded
                 }),
             snapshots: shards
@@ -1168,6 +1215,13 @@ pub enum ReplicationVerb {
     HoldCompaction {
         /// Whether to hold the handoffs, or release them
         hold: bool,
+    },
+    /// How many index entries each step of this shard's segment hand-offs may visit, so a test can
+    /// have a small segment handed in many steps
+    /// ([O200](../../../../docs/src/appendix/optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step))
+    HandoffStep {
+        /// The entries a step, at least one
+        entries: usize,
     },
     /// Every group's placement state on this shard: as of its applied position, as of its
     /// checkpoint, and whether it is unknown ([F88](../../../../docs/src/features/recovery-and-moves.md))

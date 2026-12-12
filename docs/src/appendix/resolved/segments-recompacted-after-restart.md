@@ -73,7 +73,13 @@ below the checkpoint would still be merged again. Filtering by index covers both
 
 - **A frame at or below a group's checkpoint is never handed to a compactor.** The archives hold
   its effect; merging it again moves the archives backwards for as long as the merge of every
-  later frame takes. `frames_in` enforces it and the sweep has no other path to the compactors.
+  later frame takes. ~~`frames_in` enforces it and the sweep has no other path to the compactors.~~
+  Since [O200](../optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step)
+  a sweep's hand-off finds its frames in steps (`Handoff`, `shard/handoff.rs`), each group's walk
+  beginning above its checkpoint as read then (`ShardWal::frames_step`). Its finish reads every
+  checkpoint again and drops a group's frames at or below one moved since, so what it hands is
+  still all above the checkpoint at the moment it is sent. `frames_in`, which `rehand_segments`
+  uses, enforces it the same way. The sweep has no other path to the compactors.
 - **A segment below every checkpoint is still marked handed.** Deletion is judged on handed
   segments, and a segment that is never handed is never deleted.
 - **The checkpoint moves only on `SegmentCompacted`.** A segment that hands no frames advances

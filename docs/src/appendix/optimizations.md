@@ -2648,6 +2648,19 @@ entries and thirty-six groups a node that is a third of a million comparisons pe
 shard loop, between two messages. It is off every query path and it is bounded, which is why it is
 filed and not fixed; a per-segment frame list is the fix when a sweep shows up on a profile.
 
+A sweep did show up: [O160](#o160-a-shards-tick-and-a-sealed-segment-hold-a-zen1-shards-loop-for-up-to-two-milliseconds)
+measured a 40 MiB segment's hand-off at 1 to 4 ms of a Zen1 shard's loop. [O200](#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step)
+took the hold rather than the walk:
+
+- each group's walk ends at its last entry in the segment, so no later segment's entries are walked;
+- each table's groups are walked in id order, so nothing is sorted;
+- the walk is taken 4,096 entries a step, past its first from the loop's second inbox.
+
+The walk still visits each group's entries from its checkpoint, so a checkpoint far behind the segment costs
+steps, not a hold. The per-segment list is still not built: it would add a push to every append and a mirror
+of the index that truncations, exclusions and forgets have to keep in step, against a walk that no longer
+holds the loop.
+
 ### O49. One barrier per group per bundle rather than per read
 
 | | |
@@ -5242,9 +5255,12 @@ entries is `log_cache_bytes` (16 MiB) whatever the segment, and its WAL index is
   segment not yet merged. Nothing seals a segment on a timer, and a clean stop seals none, so a shard
   written lightly holds a partly filled segment's rows unevictable until writes fill it, and replays them at
   its next start.
-- **Each step of the shard loop's segment work.** Handing a sealed segment to its compactors gathers and
-  sorts a table's frames on the loop in one step (`shard/groups.rs`, `sweep_segments`). Marking the merged
-  partitions evictable is stepped 256 at a time (O159), so it stays bounded.
+- **Each step of the shard loop's segment work.** ~~Handing a sealed segment to its compactors gathers and
+  sorts a table's frames on the loop in one step (`shard/groups.rs`, `sweep_segments`).~~ Handing a sealed
+  segment to its compactors finds its frames 4,096 index entries a step, unsorted, past its first step from
+  the loop's second inbox
+  ([O200](#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step)). Marking the merged
+  partitions evictable is stepped 256 at a time (O159). Both stay bounded.
 - **The granularity of checkpoints, purges and retention.** These move about once a merged segment, a
   quarter as often at 40 MiB and each step four times larger. A 1 GiB `retained_bytes` holds about 25
   sealed segments where it held about 100. Validation needs `retained_bytes` of at least two segments.
@@ -6982,13 +6998,50 @@ alone is disjoint, 39.8 ms against 38.8.
 
 | | |
 | --- | --- |
-| **Rank** | **optional**, not scheduled. Found by [O160](#o160-a-shards-tick-and-a-sealed-segment-hold-a-zen1-shards-loop-for-up-to-two-milliseconds)'s measurement (2026-11-28) |
+| **Rank** | ~~**optional**, not scheduled~~ **applied** (2026-12-12): a hand-off finds its frames 4,096 index entries a step, each group walked to its last entry in the segment and in id order, so nothing is sorted; its first step runs in the sweep that judged the segment, the rest from the loop's second inbox, and its finish judges everything again. Its measurement on the lab is below. Found by [O160](#o160-a-shards-tick-and-a-sealed-segment-hold-a-zen1-shards-loop-for-up-to-two-milliseconds)'s measurement (2026-11-28) |
 | **Impact** | Measured, by O160's parts on the lab: handing a 40 MiB segment's 35,000 frames to the compactors held a Zen1 shard's loop 1 to 4 ms (titan's 20 hand-offs over four rounds, 14 of them past 2 ms; hyperion's 20, two past 4 ms) and europa's 1 to 2 ms (24), about five a node in 120 s of the cell. It is 96% of a sealed segment's hold (`sealed:frames`) on the Zen1 hosts. On europa no segment is resolved at its seal, so every hand-off runs in the sweep between messages (`sweep:frames`), which a message's figures never showed |
 | **Difficulty** | S to M. `sweep_segments` (`shoal-core/src/server/shard/groups.rs`) finds each table's frames with `ShardWal::frames_in` (`shoal-core/src/server/wal/mod.rs`), which walks every group's index from its checkpoint to its end, any later segment's entries among them, keeps those of the segment's generation and pushes each, then sorts the whole list by group and index. Bounding each group's walk by the segment's own last entry (`segment.last` has it), taking the groups in order so the list needs no sort, or finding the frames a step at a time from the loop's second inbox would each shorten the hold. Which of the walk and the sort is most of it is not split |
 | **Depends on** | Nothing |
 | **Blocks** | Nothing |
-| **Tradeoff** | A hand-off taken in steps reaches its compactor a little later, and must still hand segments in order and each once, with the frames it would have found whole |
-| **Benchmark** | The cell alone side against side (`CELL_ONLY`), `loop-profile` builds: `sealed:frames`'s and `sweep:frames`'s top buckets by member over each window, then the cell's read p999 beside its inserts |
+| **Tradeoff** | A hand-off taken in steps reaches its compactor a little later, and must still hand segments in order and each once, with the frames it would have found whole. As built, the hand-off is judged again at its finish, so what it hands is what a whole hand-off would hand at that moment; a segment's merge begins a few steps of the second inbox later |
+| **Benchmark** | The cell alone side against side (`CELL_ONLY`), `loop-profile` builds: `sealed:frames`'s and `sweep:frames`'s top buckets by member over each window, ~~then the cell's read p999 beside its inserts~~ and since the fix `step:handoff`'s. The user chose the `loop-profile` A/B alone (2026-12-12), as for O199: a hand-off comes about once in 24 s a node, so the cell's read tails would not separate |
+
+**What was built** (2026-12-12). The walk and the sort were not split first: at O160's ~42 ns a frame found and
+sorted, a hand-off made at its seal walks little more than its own segment's entries, so neither bounding the walk nor
+dropping the sort could take 35,000 frames under a quarter of a millisecond on a Zen1 core. Both were done, and the
+walk taken in steps:
+
+- **A bounded walk that resumes** (`ShardWal::frames_step`, `shoal-core/src/server/wal/mod.rs`): one group's index
+  after a given entry through its last entry in the segment (`SegmentView.last`, the greatest of the group's indexes
+  there, which append keeps and truncation recomputes), a budget of entries spent as it visits them. `frames_in` is
+  built on it, so `rehand_segments` no longer walks later segments either.
+- **A hand-off that steps** (`Handoff`, `shoal-core/src/server/shard/handoff.rs`): a segment's groups split by table
+  and put in id order, so each table's frames come out in the `(group, index)` order a compactor merges by with no
+  sort, and each table's list sized once to the most frames its groups' entries could hold, so no step pays for its
+  growth. A group's checkpoint is read as its walk begins.
+- **Steps of the second inbox** (`IdleStep::Handoff`, `Shard::handoff_step`, `HANDOFF_STEP` of 4,096 entries): the
+  sweep that judges a segment resolved takes the first step, so a small segment is still handed in that sweep, and a
+  sweep never walks a hand-off already begun. Once the walk is done it is finished in the same call: each table's
+  job sent without waiting (the compactors' channels are unbounded), the segment marked handed and its compacting
+  tables recorded, so no compactor's answer can reach the loop before its table is.
+- **Judged again at its finish** (`Handoff::finish`). Between two steps an install can move a group's checkpoint, a
+  repair's restart can bring its applied index back to the install's boundary, and a group can be forgotten or stop
+  being hosted. The finish judges the segment resolved again and waits if it is not; it drops a gone group's frames
+  and a moved checkpoint's frames at or below it, and begins again if a group it left out is hosted since. A hold
+  (`HOLD_COMPACTION`) keeps a walked hand-off from finishing. The fixture's `COMPACT` finishes a hand-off whole, and
+  `HANDOFF_STEP <entries>` sets a node's step for a test.
+- **Counted in every build**: each shard's report carries its hand-offs (`handoffs`: segments, frames, the holds that
+  walked or sent one, and the longest of them), and a `loop-profile` build counts each step as `step:handoff`.
+
+| Test | What breaks if it is reverted |
+| --- | --- |
+| `a_segments_frames_found_in_steps_are_those_found_whole` (`wal/tests.rs`) | A walk resumed at any budget finds other frames than a whole one, or a blank is handed |
+| `a_segments_walk_stops_at_its_last_entry` (`wal/tests.rs`) | A segment's walk visits a later segment's entries |
+| `a_hand_off_in_steps_hands_what_a_whole_one_does_in_group_order` (`shard/handoff.rs`) | A table's frames are not in `(group, index)` order, or differ by the budget |
+| `a_group_forgotten_or_moved_between_steps_hands_only_what_is_left` (`shard/handoff.rs`) | A forgotten or departed group's frames, or a moved checkpoint's, are handed |
+| `a_finish_waits_while_a_group_applies_short_of_its_last_entry` (`shard/handoff.rs`) | A segment is handed while a group applies short of it |
+| `a_group_hosted_after_the_hand_off_began_begins_it_again` (`shard/handoff.rs`) | A group hosted since the hand-off began is left out |
+| `a_segment_handed_in_steps_reaches_its_compactors_whole` (`cluster_fixture.rs`) | A segment handed three entries a step loses or repeats a frame, its checkpoints stall, or no step is taken |
 
 ### O201. A get's merge of a partition in pieces under its resident rows deserializes every piece in one call
 

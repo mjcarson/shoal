@@ -3,7 +3,8 @@
 //!
 //! Some of a background read has to run on the loop, since the partitions it reads belong to it: a
 //! scan page's plan, and since M23 the encoding of each partition it planned, a step each. Since
-//! O159 a compacted segment's evictable marking waits here too, past its first chunk. Those steps wait
+//! O159 a compacted segment's evictable marking waits here too, past its first chunk, since O199 a
+//! tick's replication report, and since O200 a sealed segment's hand-off past its first step. Those steps wait
 //! here rather than in the main inbox, and the loop takes one only once no message is waiting, so
 //! no query queued before a step waits behind it. A shard whose inbox is never empty would starve
 //! them, so a step also runs ahead of a waiting message once one is due: no sooner than
@@ -45,6 +46,16 @@ pub const MARK_STEP: usize = 256;
 /// ([O199](../../../../docs/src/appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop)).
 pub const REPORT_STEP: usize = 16;
 
+/// How many index entries one step of a sealed segment's hand-off may visit
+///
+/// Handing a 40 MiB segment's 35,000 frames over in one step held a Zen1 shard's loop 1.5 ms at
+/// the mean, about 42 ns a frame found and sorted, and up to 8 ms
+/// ([O160](../../../../docs/src/appendix/optimizations.md#o160-a-shards-tick-and-a-sealed-segment-hold-a-zen1-shards-loop-for-up-to-two-milliseconds)).
+/// A hand-off's frames now need no sort and its list no growth, so 4,096 entries a step hold the
+/// loop about 100 to 150 µs, under a quarter of a millisecond
+/// ([O200](../../../../docs/src/appendix/optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step)).
+pub const HANDOFF_STEP: usize = 4096;
+
 /// One step a background read takes on the loop
 ///
 /// Generic over the schema's table names, which a marking step carries.
@@ -66,6 +77,9 @@ pub enum IdleStep<T> {
     /// The next step of a tick's replication report, whose build the shard's replication holds
     /// (O199)
     Report,
+    /// The next step of a sealed segment's hand-off to its compactors, which the shard's
+    /// replication holds, [`HANDOFF_STEP`] index entries a step (O200)
+    Handoff,
 }
 
 /// The steps waiting for the loop, and when one may next run ahead of a waiting message

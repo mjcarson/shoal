@@ -48,7 +48,7 @@ pub mod flush;
 pub mod frame;
 pub mod memory;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, Bound, HashMap, HashSet, VecDeque};
@@ -1943,12 +1943,49 @@ impl ShardWal {
         }
     }
 
+    /// The oldest segment not yet handed to the compactors, sealed or not, and only it copied
+    ///
+    /// What a hand-off judges next, without copying every segment's view to reach it
+    /// ([O200](../../../../docs/src/appendix/optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step)).
+    #[must_use]
+    pub fn next_unhanded(&self) -> Option<SegmentView> {
+        // segments are kept by generation, so the first unhanded one is the oldest
+        self.inner
+            .borrow()
+            .segments
+            .values()
+            .find(|segment| !segment.handed)
+            .cloned()
+    }
+
+    /// A group's last entry in a segment, as the index stands now
+    ///
+    /// None for a segment gone or one that holds none of the group's frames, a forgotten
+    /// group's among them, since forgetting a group takes it from every segment.
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - The segment
+    /// * `group` - The group
+    #[must_use]
+    pub fn segment_last(&self, generation: u64, group: GroupId) -> Option<WalLogId> {
+        // one lookup of the segment and one of the group
+        self.inner
+            .borrow()
+            .segments
+            .get(&generation)
+            .and_then(|segment| segment.last.get(&group))
+            .cloned()
+    }
+
     /// The command frames of some groups that lie in a segment, in index order per group
     ///
     /// Only the frames above each group's checkpoint: a frame at or below it is one the
     /// archives already hold the effect of, and merging it again would put an older write over
     /// a newer one once the partition is read back from disk
     /// ([Resolved #104](../../../../docs/src/appendix/resolved/segments-recompacted-after-restart.md)).
+    /// Each group's walk ends at its last entry in the segment, so no later segment's entries are
+    /// walked ([O200](../../../../docs/src/appendix/optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step)).
     ///
     /// # Arguments
     ///
@@ -1956,24 +1993,74 @@ impl ShardWal {
     /// * `groups` - The groups, each with the index its archives are complete to
     #[must_use]
     pub fn frames_in(&self, generation: u64, groups: &[(GroupId, u64)]) -> Vec<FrameRef> {
-        let inner = self.inner.borrow();
         let mut frames = Vec::new();
         for (group, since) in groups {
-            if let Some(log) = inner.groups.get(group) {
-                for (index, slot) in log.index.range((Bound::Excluded(*since), Bound::Unbounded)) {
-                    // a blank or a membership entry has nothing for an archive
-                    if slot.command && slot.loc.generation == generation {
-                        frames.push(FrameRef {
-                            group: *group,
-                            index: *index,
-                            offset: slot.loc.offset,
-                            len: slot.loc.len,
-                        });
-                    }
-                }
-            }
+            // a group the segment holds none of has nothing in it
+            let Some(last) = self.segment_last(generation, *group) else {
+                continue;
+            };
+            // the whole of the group's walk, in one step
+            let mut budget = usize::MAX;
+            let _ = self.frames_step(generation, *group, *since, last.index, &mut budget, &mut frames);
         }
         frames
+    }
+
+    /// One step of a group's walk through a segment's command frames, in index order
+    ///
+    /// Walks the group's index after `after` through `through`, charging the budget one for each
+    /// entry it visits whatever segment the entry lies in, and pushes each of `generation`'s that
+    /// carries a command. A hand-off takes a segment's frames in steps so no step holds the shard's
+    /// loop long; each step resumes where the last stopped
+    /// ([O200](../../../../docs/src/appendix/optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step)).
+    ///
+    /// Returns the index the next step resumes after when the budget ran out first, or none once
+    /// the group is walked through.
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - The segment
+    /// * `group` - The group
+    /// * `after` - The index the walk resumes after: the group's checkpoint, or where the last step stopped
+    /// * `through` - The last index walked, the group's last entry in the segment
+    /// * `budget` - How many more entries this step may visit, spent as it goes
+    /// * `out` - Where the frames found are pushed
+    pub fn frames_step(
+        &self,
+        generation: u64,
+        group: GroupId,
+        after: u64,
+        through: u64,
+        budget: &mut usize,
+        out: &mut Vec<FrameRef>,
+    ) -> Option<u64> {
+        let inner = self.inner.borrow();
+        // a group with no log has nothing left in any segment
+        let log = inner.groups.get(&group)?;
+        // nothing past the walk's end
+        if after >= through {
+            return None;
+        }
+        // the last entry this step visited, which the next resumes after
+        let mut visited = after;
+        for (index, slot) in log.index.range((Bound::Excluded(after), Bound::Included(through))) {
+            // the budget spent: the next step resumes after the last entry visited
+            if *budget == 0 {
+                return Some(visited);
+            }
+            *budget -= 1;
+            visited = *index;
+            // a blank or a membership entry has nothing for an archive
+            if slot.command && slot.loc.generation == generation {
+                out.push(FrameRef {
+                    group,
+                    index: *index,
+                    offset: slot.loc.offset,
+                    len: slot.loc.len,
+                });
+            }
+        }
+        None
     }
 
     /// Keep one applied entry's frame from ever reaching an archive

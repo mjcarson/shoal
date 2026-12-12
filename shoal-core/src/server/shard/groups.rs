@@ -136,6 +136,33 @@ impl SweepKinds {
     };
 }
 
+/// What a call to hand sealed segments to the compactors did, for the sweep or step that made it
+/// ([O200](../../../../docs/src/appendix/optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step))
+#[derive(Debug)]
+pub(super) struct HandedOff<T> {
+    /// How many segments it handed
+    pub(super) segments: usize,
+    /// How many frames they held
+    pub(super) frames: usize,
+    /// How long its sends to the compactors' channels took
+    pub(super) sending: Duration,
+    /// Each handed segment's tables with nothing for a compactor to merge there, done with it now
+    /// (item 258)
+    pub(super) merged_now: Vec<(u64, T)>,
+}
+
+impl<T> Default for HandedOff<T> {
+    /// Nothing handed
+    fn default() -> Self {
+        HandedOff {
+            segments: 0,
+            frames: 0,
+            sending: Duration::ZERO,
+            merged_now: Vec::new(),
+        }
+    }
+}
+
 /// How long a proposer waits before asking its own group again while its lease starts
 const LEASE_POLL: Duration = Duration::from_millis(20);
 
@@ -716,6 +743,16 @@ pub(super) struct Replication<D: ShoalDatabase> {
     pub(super) drop_replies: u64,
     /// Whether sealed segments are held back from the compactors, for the fixture
     pub(super) hold_handoffs: bool,
+    /// The sealed segment being handed to the compactors, its frames found a step at a time, if one is
+    /// ([O200](../../../../docs/src/appendix/optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step))
+    pub(super) handoff: Option<super::handoff::Handoff<D::TableNames>>,
+    /// Whether a step of the hand-off waits in the loop's second inbox, so no second is queued beside it
+    pub(super) handoff_queued: bool,
+    /// How many index entries a step of a hand-off may visit: [`super::idle::HANDOFF_STEP`] but in a
+    /// test that asks for fewer
+    pub(super) handoff_step: usize,
+    /// How the shard handed its sealed segments, and the longest that held its loop
+    pub(super) handoffs: crate::server::replication::report::Handoffs,
     /// How many rebuilds of the groups there have been
     pub(super) epoch: u64,
     /// Deadline ticks since the last segment sweep
@@ -952,6 +989,10 @@ where
             pending_installs,
             drop_replies: 0,
             hold_handoffs: false,
+            handoff: None,
+            handoff_queued: false,
+            handoff_step: super::idle::HANDOFF_STEP,
+            handoffs: crate::server::replication::report::Handoffs::default(),
             epoch: 0,
             ticks: 0,
             isolated: false,
@@ -3305,6 +3346,11 @@ where
     ///
     /// Segments are handed in generation order and only once: a segment behind an unresolved
     /// one waits, since compacting it first would apply a later write under an earlier one.
+    /// A hand-off finds its frames a bounded number of index entries a step: its first step runs
+    /// here, the rest from the loop's second inbox, and a sweep never walks one already begun,
+    /// so the sweeps after every applied batch do not take a step each. It only tries a walked
+    /// hand-off's finish again, which may have waited for a group to apply
+    /// ([O200](../../../../docs/src/appendix/optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step)).
     ///
     /// # Arguments
     ///
@@ -3322,140 +3368,65 @@ where
         #[cfg(feature = "loop-profile")]
         let mut part = Instant::now();
         replication.sweep_due = false;
-        let segments = replication.wal.segments();
-        let mut handoffs = Vec::new();
+        // the handed segments, which lead the list since segments are handed in generation
+        // order: each gone once every group in it purged past it
         let mut deletions = Vec::new();
-        for segment in segments {
-            if !segment.sealed {
+        for segment in replication.wal.segments() {
+            if !segment.sealed || !segment.handed {
                 break;
             }
-            if segment.handed {
-                // handed and compacted: gone once every group in it purged past it
-                let compacting = replication
-                    .compacting
-                    .get(&segment.generation)
-                    .is_some_and(|tables| !tables.is_empty());
-                let purged = segment.last.iter().all(|(group, last)| {
-                    replication.groups.get(group).is_none_or(|slot| {
-                        slot.state.borrow().checkpoint_index() >= last.index
-                            // durably purged: a purge staged but not synced is one a crash
-                            // loses, and the entries behind it would be gone with the segment
-                            // ([Resolved #151](../../../../docs/src/appendix/resolved/purge-ahead-of-its-marker.md))
-                            && slot
-                                .store
-                                .durable_purged_index()
-                                .is_some_and(|purged| purged >= last.index)
-                    })
-                });
-                if !compacting && purged {
-                    deletions.push(segment.generation);
-                }
-                continue;
-            }
-            // resolved: every group with frames in it applied past them, or is gone
-            let waiting = segment.last.iter().find(|(group, last)| {
-                replication
-                    .groups
-                    .get(group)
-                    .is_some_and(|slot| slot.state.borrow().applied_index() < last.index)
+            // handed and compacted: gone once every group in it purged past it
+            let compacting = replication
+                .compacting
+                .get(&segment.generation)
+                .is_some_and(|tables| !tables.is_empty());
+            let purged = segment.last.iter().all(|(group, last)| {
+                replication.groups.get(group).is_none_or(|slot| {
+                    slot.state.borrow().checkpoint_index() >= last.index
+                        // durably purged: a purge staged but not synced is one a crash
+                        // loses, and the entries behind it would be gone with the segment
+                        // ([Resolved #151](../../../../docs/src/appendix/resolved/purge-ahead-of-its-marker.md))
+                        && slot
+                            .store
+                            .durable_purged_index()
+                            .is_some_and(|purged| purged >= last.index)
+                })
             });
-            if let Some((group, last)) = waiting {
-                // one group holding the segment, and with it every later one and every
-                // checkpoint on the shard, is said every half minute while it holds
-                note_unresolved(replication, segment.generation, *group, last.index);
-                break;
+            if !compacting && purged {
+                deletions.push(segment.generation);
             }
-            replication.unresolved = None;
-            // a hold keeps every sealed segment from the compactors, as a backlog would
-            if replication.hold_handoffs {
-                break;
-            }
-            handoffs.push(segment);
         }
-        // the segments listed and judged, and what the hand-off's sends take and carry, apart
+        // a hand-off begun here, or a walked one's finish tried again; one still walking is
+        // left to its steps (O200)
+        let begins = replication
+            .handoff
+            .as_ref()
+            .is_none_or(super::handoff::Handoff::walked);
+        let budget = replication.handoff_step;
+        // the segments listed and judged, then the hand-off but its sends, and its sends, apart
         #[cfg(feature = "loop-profile")]
         self.loop_profile.mark(kinds.judge, &mut part);
-        #[cfg(feature = "loop-profile")]
-        let (handed, mut sending, mut frames_handed) = (handoffs.len(), Duration::ZERO, 0usize);
-        let sinks: HashMap<D::TableNames, kanal::AsyncSender<CompactionJob>> =
-            self.tables.compaction_sinks().into_iter().collect();
-        // the tables of a segment with frames there and nothing for a compactor to merge: a
-        // group whose only frames are commands no compactor sees, a scrub's nudge or a
-        // placement change, is done with the segment the moment it is handed (item 258)
-        let mut merged_now: Vec<(u64, D::TableNames)> = Vec::new();
-        for segment in handoffs {
-            // this table's frames, per table, in log order per group, each group from its
-            // checkpoint: a frame at or below it was merged before, and after a restart every
-            // sealed segment looks unhanded ([Resolved #104](../../../../docs/src/appendix/resolved/segments-recompacted-after-restart.md))
-            let mut by_table: HashMap<D::TableNames, Vec<(GroupId, u64)>> = HashMap::new();
-            for group in segment.last.keys() {
-                if let Some(slot) = replication.groups.get(group) {
-                    let since = slot.state.borrow().checkpoint_index();
-                    by_table
-                        .entry(slot.table)
-                        .or_default()
-                        .push((*group, since));
-                }
-            }
-            let mut tables = HashSet::new();
-            for (table, groups) in by_table {
-                let mut frames = replication.wal.frames_in(segment.generation, &groups);
-                frames.sort_by_key(|frame| (frame.group, frame.index));
-                let refs = frames;
-                // where each group stands once these frames are merged, for a snapshot cut
-                // after them ([F43](../../../../docs/src/features/node-recovery.md))
-                let positions: Vec<(GroupId, crate::server::wal::WalLogId)> = groups
-                    .iter()
-                    .filter_map(|(group, _)| {
-                        segment.last.get(group).map(|last| (*group, last.clone()))
-                    })
-                    .collect();
-                match sinks.get(&table) {
-                    Some(sink) if !refs.is_empty() => {
-                        // the sends timed apart from the rest of the hand-off, and its frames counted
-                        #[cfg(feature = "loop-profile")]
-                        let (sent, frames) = (Instant::now(), refs.len());
-                        tables.insert(table);
-                        sink.send(CompactionJob::Segment {
-                            path: replication.wal.segment_path(segment.generation),
-                            generation: segment.generation,
-                            frames: refs,
-                            positions,
-                        })
-                        .await?;
-                        sink.send(CompactionJob::Archives).await?;
-                        #[cfg(feature = "loop-profile")]
-                        {
-                            sending += sent.elapsed();
-                            frames_handed += frames;
-                        }
-                    }
-                    // a table with no compactor, or no frames, is done with the segment now
-                    _ => merged_now.push((segment.generation, table)),
-                }
-            }
-            replication.wal.mark_handed(segment.generation);
-            event!(
-                Level::DEBUG,
-                msg = "handed a wal segment to the compactors",
-                generation = segment.generation,
-                tables = tables.len()
-            );
-            replication.compacting.insert(segment.generation, tables);
-        }
-        // the hand-off but its sends, its sends, and the segments and frames it handed
+        let handed = if begins {
+            self.hand_off_segments(budget)?
+        } else {
+            HandedOff::default()
+        };
         #[cfg(feature = "loop-profile")]
         {
             self.loop_profile
-                .count(kinds.frames, part.elapsed().saturating_sub(sending));
-            self.loop_profile.count(kinds.send, sending);
-            self.loop_profile.count_value(kinds.segments, handed as u64);
-            if handed > 0 {
+                .count(kinds.frames, part.elapsed().saturating_sub(handed.sending));
+            self.loop_profile.count(kinds.send, handed.sending);
+            self.loop_profile
+                .count_value(kinds.segments, handed.segments as u64);
+            if handed.segments > 0 {
                 self.loop_profile
-                    .count_value(kinds.handed_frames, frames_handed as u64);
+                    .count_value(kinds.handed_frames, handed.frames as u64);
             }
             part = Instant::now();
         }
+        let Some(replication) = self.replication.as_mut() else {
+            return Ok(());
+        };
         for generation in deletions {
             replication.compacting.remove(&generation);
             if let Err(error) = replication.wal.delete_segment(generation).await {
@@ -3473,7 +3444,7 @@ where
         // a table with nothing to merge in a segment is done with it, whether others compact it
         // or nothing does (item 258), and its groups' checkpoints move once every segment of it
         // before this one is merged (item 260)
-        for (generation, table) in merged_now {
+        for (generation, table) in handed.merged_now {
             self.advance_in_order(generation, table);
         }
         #[cfg(feature = "loop-profile")]
@@ -3481,6 +3452,210 @@ where
         self.enforce_retention();
         #[cfg(feature = "loop-profile")]
         self.loop_profile.mark(kinds.retention, &mut part);
+        Ok(())
+    }
+
+    /// Hand resolved sealed segments to the compactors, as far as a budget of index entries goes
+    ///
+    /// The hand-off in progress is walked on, or the oldest unhanded segment begun once it is
+    /// sealed, resolved and not held. A walked hand-off is judged again and finished:
+    ///
+    /// - each table's frames are sent to its compactor, followed by a nudge to merge;
+    /// - the segment is marked handed and its compacting tables recorded.
+    ///
+    /// All of that happens in this one call, so no compactor's answer can reach the loop before
+    /// its table is recorded. With budget left the next segment is begun. Once the budget runs
+    /// out mid-walk, one step is queued on the loop's second inbox, which takes the walk on.
+    /// A finish that waits for a group to apply is tried again by a later sweep. The compactors'
+    /// channels are unbounded, so a send never waits; one fails only once its compactor is gone,
+    /// which stops the shard as an awaited send's failure did
+    /// ([O200](../../../../docs/src/appendix/optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step)).
+    ///
+    /// # Arguments
+    ///
+    /// * `budget` - How many index entries this call may visit
+    ///
+    /// # Errors
+    ///
+    /// Fails if a compactor's channel is closed.
+    pub(super) fn hand_off_segments(
+        &mut self,
+        budget: usize,
+    ) -> Result<HandedOff<D::TableNames>, ServerError> {
+        let started = Instant::now();
+        let mut handed = HandedOff::default();
+        // whether this call walked a hand-off or sent one, which counts as one of its holds
+        let mut worked = false;
+        let mut left = budget;
+        // the compactors' channels, taken once a hand-off is ready to send
+        let mut sinks: Option<HashMap<D::TableNames, AsyncSender<CompactionJob>>> = None;
+        let Some(replication) = self.replication.as_mut() else {
+            return Ok(handed);
+        };
+        loop {
+            // the hand-off in progress, or the oldest unhanded segment's, begun once it is
+            // sealed, resolved and not held
+            let mut handoff = match replication.handoff.take() {
+                Some(handoff) => handoff,
+                None => {
+                    let Some(segment) = replication.wal.next_unhanded() else {
+                        break;
+                    };
+                    if !segment.sealed {
+                        break;
+                    }
+                    // resolved: every group with frames in it applied past them, or is gone
+                    let waiting = segment.last.iter().find(|(group, last)| {
+                        replication
+                            .groups
+                            .get(group)
+                            .is_some_and(|slot| slot.state.borrow().applied_index() < last.index)
+                    });
+                    if let Some((group, last)) = waiting {
+                        // one group holding the segment, and with it every later one and every
+                        // checkpoint on the shard, is said every half minute while it holds
+                        note_unresolved(replication, segment.generation, *group, last.index);
+                        break;
+                    }
+                    replication.unresolved = None;
+                    // a hold keeps every sealed segment from the compactors, as a backlog would
+                    if replication.hold_handoffs {
+                        break;
+                    }
+                    let groups = &replication.groups;
+                    super::handoff::Handoff::new(&segment, &|group| hosted_group(groups, group))
+                }
+            };
+            // its frames found, as far as the budget goes
+            if !handoff.walked() {
+                worked = true;
+                let groups = &replication.groups;
+                let walked = handoff.walk(
+                    &replication.wal,
+                    &|group| hosted_group(groups, group),
+                    &mut left,
+                );
+                if !walked {
+                    // the rest from the loop's second inbox, one step queued at a time
+                    replication.handoff = Some(handoff);
+                    if !replication.handoff_queued {
+                        replication.handoff_queued = true;
+                        self.idle.push(super::idle::IdleStep::Handoff);
+                    }
+                    break;
+                }
+            }
+            // a hold set while it walked keeps it from the compactors until released
+            if replication.hold_handoffs {
+                replication.handoff = Some(handoff);
+                break;
+            }
+            // judged again as it is sent, so it hands what a whole hand-off would now
+            let generation = handoff.generation();
+            let groups = &replication.groups;
+            let finish = handoff.finish(&replication.wal, &|group| hosted_group(groups, group));
+            let tables = match finish {
+                super::handoff::Finish::Ready(tables) => tables,
+                // a group's apply fell short of the segment since it was begun, as a repair's
+                // restart brings it back to the install's boundary: a later sweep tries again
+                super::handoff::Finish::Waiting { group, last } => {
+                    note_unresolved(replication, generation, group, last);
+                    replication.handoff = Some(handoff);
+                    break;
+                }
+                // a group the segment holds came to be hosted here since: begun again
+                super::handoff::Finish::Changed => continue,
+            };
+            worked = true;
+            let sinks = sinks.get_or_insert_with(|| self.tables.compaction_sinks().into_iter().collect());
+            // the sends timed apart from the rest of the hand-off
+            let sent = Instant::now();
+            let mut compacting = HashSet::new();
+            for table in tables {
+                match sinks.get(&table.table) {
+                    Some(sink) if !table.frames.is_empty() => {
+                        handed.frames += table.frames.len();
+                        compacting.insert(table.table);
+                        send_job(
+                            sink,
+                            table.table,
+                            CompactionJob::Segment {
+                                path: replication.wal.segment_path(generation),
+                                generation,
+                                frames: table.frames,
+                                positions: table.positions,
+                            },
+                        )?;
+                        send_job(sink, table.table, CompactionJob::Archives)?;
+                    }
+                    // a table with no compactor, or no frames, is done with the segment now
+                    _ => handed.merged_now.push((generation, table.table)),
+                }
+            }
+            handed.sending += sent.elapsed();
+            replication.wal.mark_handed(generation);
+            event!(
+                Level::DEBUG,
+                msg = "handed a wal segment to the compactors",
+                generation,
+                tables = compacting.len()
+            );
+            replication.compacting.insert(generation, compacting);
+            handed.segments += 1;
+            // the next segment judged by the next sweep, or here while the budget lasts
+            replication.sweep_due = true;
+            if left == 0 {
+                break;
+            }
+        }
+        // what the hand-offs did, and the longest any held the loop, in every build
+        if worked {
+            let held = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let stats = &mut replication.handoffs;
+            stats.steps += 1;
+            stats.segments += handed.segments as u64;
+            stats.frames += handed.frames as u64;
+            stats.longest_us = stats.longest_us.max(held);
+        }
+        Ok(handed)
+    }
+
+    /// Take one step of a sealed segment's hand-off on the loop's second inbox
+    ///
+    /// The step walks the hand-off on by [`super::idle::HANDOFF_STEP`] index entries, or a test's
+    /// fewer, finishes it once walked, and begins the next segment's while the budget lasts. A
+    /// table with nothing to merge in a segment it finished is done with it now (item 258)
+    /// ([O200](../../../../docs/src/appendix/optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step)).
+    ///
+    /// # Errors
+    ///
+    /// Fails if a compactor's channel is closed.
+    pub(super) fn handoff_step(&mut self) -> Result<(), ServerError> {
+        // the step's whole hold, in a `loop-profile` build
+        #[cfg(feature = "loop-profile")]
+        let started = Instant::now();
+        let Some(replication) = self.replication.as_mut() else {
+            return Ok(());
+        };
+        // this step was the one queued, so the next may be queued behind it
+        replication.handoff_queued = false;
+        let budget = replication.handoff_step;
+        let handed = self.hand_off_segments(budget)?;
+        // a table with nothing to merge in a finished segment is done with it (items 258 and 260)
+        #[cfg(feature = "loop-profile")]
+        let (segments, frames) = (handed.segments, handed.frames);
+        for (generation, table) in handed.merged_now {
+            self.advance_in_order(generation, table);
+        }
+        // the step whole, and the frames of the segments it finished
+        #[cfg(feature = "loop-profile")]
+        {
+            self.loop_profile.count("step:handoff", started.elapsed());
+            if segments > 0 {
+                self.loop_profile
+                    .count_value("count:handoff-frames", frames as u64);
+            }
+        }
         Ok(())
     }
 
@@ -4297,6 +4472,7 @@ where
             apply_waits: replication.network.apply_waits(),
             // how often it probed its groups' cores, and what that held its loop for (item 352)
             core_probes: replication.core_probes,
+            handoffs: replication.handoffs,
             loop_profile,
             // the hops this shard took for its clients, barriers among them (F74)
             hops: crate::shared::protocol::stats::HopCounters {
@@ -4959,6 +5135,16 @@ where
                 {
                     return Some(Err(format!("{error:?}")));
                 }
+                // a hand-off still walking, and every resolved segment after it, handed whole, so
+                // the answer says what one sweep handing everything at once would (O200)
+                match self.hand_off_segments(usize::MAX) {
+                    Ok(handed) => {
+                        for (generation, table) in handed.merged_now {
+                            self.advance_in_order(generation, table);
+                        }
+                    }
+                    Err(error) => return Some(Err(format!("{error:?}"))),
+                }
                 let replication = self.replication.as_ref().expect("still here");
                 let handed = replication
                     .wal
@@ -5006,6 +5192,11 @@ where
             ReplicationVerb::HoldCompaction { hold } => {
                 replication.hold_handoffs = hold;
                 Ok(serde_json::json!({ "holding": hold }))
+            }
+            ReplicationVerb::HandoffStep { entries } => {
+                // at least one entry a step, so every step moves the walk on
+                replication.handoff_step = entries.max(1);
+                Ok(serde_json::json!({ "handoff_step": replication.handoff_step }))
             }
             ReplicationVerb::PlacementState => {
                 // every group with a placement state, or one it cannot know
@@ -5682,15 +5873,58 @@ fn placement_json(placement: &PlacementState) -> serde_json::Value {
     })
 }
 
-/// The membership as of a boundary: the newest of the candidates applied at or below it
-///
-/// The candidates are the checkpoint's membership first and every one applied since, so a cut
-/// carries what the receiver's log will continue from rather than a membership whose entry
-/// arrives after the install ([F45](../../../../docs/src/features/replica-migration.md)).
+/// Where a group this shard hosts stands, as a sealed segment's hand-off reads it, or none for a
+/// group it does not host
+/// ([O200](../../../../docs/src/appendix/optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step))
 ///
 /// # Arguments
 ///
-/// * `memberships` - The candidates, oldest first
+/// * `groups` - The shard's groups
+/// * `group` - The group
+fn hosted_group<D: ShoalDatabase>(
+    groups: &BTreeMap<GroupId, Group<D>>,
+    group: GroupId,
+) -> Option<super::handoff::HostedGroup<D::TableNames>> {
+    // the group's table, and its state read once
+    let slot = groups.get(&group)?;
+    let state = slot.state.borrow();
+    Some(super::handoff::HostedGroup {
+        table: slot.table,
+        checkpoint: state.checkpoint_index(),
+        applied: state.applied_index(),
+    })
+}
+
+/// Send a job to a table's compactor without waiting
+///
+/// A compactor's channel is unbounded, so a job is refused only once its compactor is gone, which
+/// stops the shard as an awaited send's failure did
+/// ([O200](../../../../docs/src/appendix/optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step)).
+///
+/// # Arguments
+///
+/// * `sink` - The compactor's channel
+/// * `table` - The table, which a refusal names
+/// * `job` - The job
+///
+/// # Errors
+///
+/// Fails if the channel is closed or, which an unbounded channel never is, full.
+fn send_job<T: std::fmt::Display>(
+    sink: &AsyncSender<CompactionJob>,
+    table: T,
+    job: CompactionJob,
+) -> Result<(), ServerError> {
+    // kanal answers a full channel `Ok(false)` and drops the job, so that is a refusal too
+    match sink.try_send(job) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(ServerError::GlommioGeneric(format!(
+            "{table}'s compactor's channel is full"
+        ))),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Say which group holds a sealed WAL segment from the compactors, once it has for a while
 ///
 /// A segment is handed on only once every group with frames in it applied past them, and every
@@ -5742,6 +5976,15 @@ fn note_unresolved<D: ShoalDatabase>(
 /// How long a sealed segment waits on one group before the wait is said, and how often again
 const UNRESOLVED_AFTER: Duration = Duration::from_secs(30);
 
+/// The membership as of a boundary: the newest of the candidates applied at or below it
+///
+/// The candidates are the checkpoint's membership first and every one applied since, so a cut
+/// carries what the receiver's log will continue from rather than a membership whose entry
+/// arrives after the install ([F45](../../../../docs/src/features/replica-migration.md)).
+///
+/// # Arguments
+///
+/// * `memberships` - The candidates, oldest first
 /// * `boundary` - The cut's boundary
 #[must_use]
 pub fn membership_as_of(

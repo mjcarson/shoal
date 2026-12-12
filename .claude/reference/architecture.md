@@ -537,7 +537,13 @@ go through `shoal`.**
   Never await a group's `apply` on the shard loop - `Raft::new` re-applies the checkpoint on the
   caller's task, so groups start on spawned tasks and the loop only receives; only the placement
   primary initializes a fresh group; and a sealed WAL segment is handed to a compactor only once
-  every group applied past it and deleted only once every group purged past it. Since
+  every group applied past it and deleted only once every group purged past it. **A hand-off finds a
+  segment's frames in steps (`shard/handoff.rs`, O200), but it judges and sends them at one moment.**
+  Its finish judges the segment resolved again, drops a forgotten or departed group's frames and a
+  moved checkpoint's frames at or below it, and begins again if a left-out group is hosted since.
+  Its sends, `mark_handed` and `compacting.insert` are one synchronous call: a `SegmentCompacted`
+  that reached the loop before its table was in `compacting` would pin the segment and every later
+  checkpoint of the table. A sweep never walks a hand-off already begun. Since
   [F138](docs/src/features/wal-segments-written-ahead.md) a node may write its WALs `direct` or `shared`
   (`cluster.replication.wal_mode`, `wal/direct.rs`, `wal/flush.rs`): **a direct segment is zero filled and
   synced with its directory before its first batch and never reused, a recovered segment with frames is

@@ -20,7 +20,7 @@ use openraft::{
 
 use super::frame::{Entry, LeaderId, WalLogId};
 use super::{
-    Checkpoint, GroupCheckpoint, GroupRetries, GroupStore, MemoryWal, Retries, RetriesEncoder,
+    Checkpoint, FrameRef, GroupCheckpoint, GroupRetries, GroupStore, MemoryWal, Retries, RetriesEncoder,
     ShardWal, CHECKPOINT_FILE, RETRIES_FILE, RETRIES_MAGIC, RETRIES_NEXT_FILE,
 };
 use crate::server::control::runtime::GlommioRuntime;
@@ -496,12 +496,12 @@ fn a_shared_wal_is_refused_where_blocks_are_not_overwritten_in_place() {
 }
 
 /// A log id under a fixed leader
-fn log_id(term: u64, index: u64) -> WalLogId {
+pub(crate) fn log_id(term: u64, index: u64) -> WalLogId {
     LogId::new(LeaderId::new(term, ShardAddr::from(1)), index)
 }
 
 /// A normal entry carrying a command of some size
-fn normal(index: u64, size: usize) -> Entry {
+pub(crate) fn normal(index: u64, size: usize) -> Entry {
     Entry::new_normal(
         log_id(1, index),
         Command {
@@ -517,7 +517,7 @@ fn normal(index: u64, size: usize) -> Entry {
 }
 
 /// Append entries to a store and wait for them to be durable
-async fn append_durably(store: &mut GroupStore, entries: Vec<Entry>) {
+pub(crate) async fn append_durably(store: &mut GroupStore, entries: Vec<Entry>) {
     use openraft::storage::RaftLogStorageExt as _;
     store
         .blocking_append(entries)
@@ -1321,6 +1321,151 @@ fn frames_at_or_below_the_checkpoint_are_not_handed_again() {
             .expect("failed to reopen");
         judge(&reopened);
         reopened.close().await.expect("failed to close");
+    });
+}
+
+/// Walk a group's frames in a segment a step at a time, as a hand-off does
+///
+/// Returns the frames found and how many steps the walk took.
+///
+/// # Arguments
+///
+/// * `wal` - The WAL
+/// * `generation` - The segment
+/// * `group` - The group
+/// * `since` - The index its archives are complete to
+/// * `budget` - How many entries a step may visit
+fn walk_in_steps(
+    wal: &ShardWal,
+    generation: u64,
+    group: GroupId,
+    since: u64,
+    budget: usize,
+) -> (Vec<FrameRef>, usize) {
+    // the group's last entry in the segment ends its walk
+    let through = wal
+        .segment_last(generation, group)
+        .expect("the segment holds the group")
+        .index;
+    let mut frames = Vec::new();
+    let mut after = since;
+    let mut steps = 0;
+    loop {
+        // a fresh budget each step, resumed where the last stopped
+        steps += 1;
+        let mut left = budget;
+        match wal.frames_step(generation, group, after, through, &mut left, &mut frames) {
+            Some(resume) => after = resume,
+            None => return (frames, steps),
+        }
+    }
+}
+
+/// A segment's frames found a step at a time are those found whole, in index order, at any budget
+///
+/// Two groups append into the first segment, blanks among one's commands, and one appends again
+/// into the second. Walked in steps of one, two, three and seven entries, each group's frames in
+/// the first segment are the commands an unbounded walk finds, in index order, and a blank is
+/// visited but never handed (O200).
+#[test]
+fn a_segments_frames_found_in_steps_are_those_found_whole() {
+    let mut runtime = GlommioRuntime::new(1);
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().expect("failed to build a temp dir");
+        let path = dir.path().join("wal");
+        let (first, second) = (GroupId(4), GroupId(9));
+        let wal = ShardWal::open(&path, 1 << 30, 1 << 20)
+            .await
+            .expect("failed to open");
+        let mut one = wal.store(first);
+        let mut two = wal.store(second);
+        // the first group's ten entries, every third a blank, and the second's six commands
+        let entries: Vec<Entry> = (1..=10)
+            .map(|index| {
+                if index % 3 == 0 {
+                    Entry::new_blank(log_id(1, index))
+                } else {
+                    normal(index, 48)
+                }
+            })
+            .collect();
+        append_durably(&mut one, entries).await;
+        append_durably(&mut two, (1..=6).map(|index| normal(index, 48)).collect()).await;
+        wal.rotate();
+        wal.flush().await.expect("failed to flush after rotating");
+        // five more of the first group's in the second segment, which no walk of the first visits
+        append_durably(&mut one, (11..=15).map(|index| normal(index, 48)).collect()).await;
+        wal.flush().await.expect("failed to flush");
+        let indexes = |frames: &[FrameRef]| frames.iter().map(|frame| frame.index).collect::<Vec<_>>();
+        let whole_first = wal.frames_in(1, &[(first, 0)]);
+        let whole_second = wal.frames_in(1, &[(second, 0)]);
+        assert_eq!(indexes(&whole_first), vec![1, 2, 4, 5, 7, 8, 10]);
+        assert_eq!(indexes(&whole_second), vec![1, 2, 3, 4, 5, 6]);
+        for budget in [1, 2, 3, 7] {
+            // each group's walk in steps finds what the whole walk found
+            let (found, steps) = walk_in_steps(&wal, 1, first, 0, budget);
+            assert_eq!(found, whole_first, "steps of {budget} found other frames");
+            assert!(
+                steps >= 10usize.div_ceil(budget),
+                "ten entries walked in {steps} steps of {budget}"
+            );
+            let (found, _) = walk_in_steps(&wal, 1, second, 0, budget);
+            assert_eq!(found, whole_second, "steps of {budget} found other frames");
+            // and above a checkpoint, only the frames past it
+            let (found, _) = walk_in_steps(&wal, 1, first, 5, budget);
+            assert_eq!(indexes(&found), vec![7, 8, 10]);
+        }
+        wal.close().await.expect("failed to close");
+    });
+}
+
+/// A segment's walk visits no entry past the group's last in it, whatever the later segments hold
+///
+/// A group appends four entries into the first segment, five into the second, and three into the
+/// active one. A whole walk of the first segment spends four entries of its budget, and one of the
+/// second from its checkpoint five, where the walk to the log's end that O200 replaced visited every
+/// later segment's entries too.
+#[test]
+fn a_segments_walk_stops_at_its_last_entry() {
+    let mut runtime = GlommioRuntime::new(1);
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().expect("failed to build a temp dir");
+        let path = dir.path().join("wal");
+        let group = GroupId(4);
+        let wal = ShardWal::open(&path, 1 << 30, 1 << 20)
+            .await
+            .expect("failed to open");
+        let mut store = wal.store(group);
+        // four entries, five, then three in the active segment
+        append_durably(&mut store, (1..=4).map(|index| normal(index, 64)).collect()).await;
+        wal.rotate();
+        wal.flush().await.expect("failed to flush after rotating");
+        append_durably(&mut store, (5..=9).map(|index| normal(index, 64)).collect()).await;
+        wal.rotate();
+        wal.flush().await.expect("failed to flush after rotating");
+        append_durably(&mut store, (10..=12).map(|index| normal(index, 64)).collect()).await;
+        wal.flush().await.expect("failed to flush");
+        // what one unbounded step of a segment's walk spends, from a checkpoint
+        let spent = |generation: u64, since: u64| -> (usize, Vec<u64>) {
+            let through = wal
+                .segment_last(generation, group)
+                .expect("the segment holds the group")
+                .index;
+            let mut budget = usize::MAX;
+            let mut frames = Vec::new();
+            let resumed = wal.frames_step(generation, group, since, through, &mut budget, &mut frames);
+            assert_eq!(resumed, None, "an unbounded step left the walk unfinished");
+            (usize::MAX - budget, frames.iter().map(|frame| frame.index).collect())
+        };
+        assert_eq!(spent(1, 0), (4, vec![1, 2, 3, 4]));
+        assert_eq!(spent(1, 2), (2, vec![3, 4]));
+        assert_eq!(spent(2, 4), (5, vec![5, 6, 7, 8, 9]));
+        // a checkpoint behind the segment is walked from, up to the segment's last entry alone
+        assert_eq!(spent(2, 0), (9, vec![5, 6, 7, 8, 9]));
+        // and a walk past the segment's last entry has nothing to do
+        assert_eq!(spent(2, 9), (0, vec![]));
+        assert_eq!(wal.segment_last(2, GroupId(7)), None, "a group the segment never held");
+        wal.close().await.expect("failed to close");
     });
 }
 

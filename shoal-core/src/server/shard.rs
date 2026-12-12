@@ -3,6 +3,7 @@
 pub mod backup;
 mod gather;
 mod groups;
+mod handoff;
 mod idle;
 pub use groups::membership_as_of;
 pub mod meter;
@@ -7988,6 +7989,8 @@ where
                         partitions,
                     } => self.mark_evictable_step(table, generation, partitions),
                     idle::IdleStep::Report => self.report_step(),
+                    // a compactor gone stops the shard, as an awaited send's failure did (O200)
+                    idle::IdleStep::Handoff => self.handoff_step()?,
                 }
                 self.idle.ran(started.elapsed(), forced, std::time::Instant::now());
                 glommio::yield_if_needed().await;
@@ -8580,6 +8583,9 @@ where
                             idle::IdleStep::MarkEvictable { .. } => (),
                             // nor reports its groups again
                             idle::IdleStep::Report => (),
+                            // nor hands a segment on: a restart hands it whole again, since every
+                            // sealed segment then looks unhanded (O200)
+                            idle::IdleStep::Handoff => (),
                         }
                     }
                     // and the tablets captured ahead of their walks are let go, read by no walk (O174)

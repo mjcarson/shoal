@@ -635,7 +635,10 @@ unsorted table's archived one from its index entry, its record never read
 **Scan class** — A table shard's third task queue, `ScanPriority:{shard}`, 100 shares at a 100 µs
 goal, below its high and medium queues, where a scan's page reads in *steps* of 64 KiB of work that
 offer the core up between them ([F117](../features/scan-class.md)); with it, the loop's *second inbox*,
-steps a background read takes on the loop, run only while no message waits. A driver's walk page runs
+steps a background read takes on the loop, run only while no message waits, and since O159, O199 and
+[O200](optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step) the
+steps of a compacted segment's evictable marking, a tick's replication report and a sealed segment's
+hand-off to its compactors. A driver's walk page runs
 in the medium queue as before. See also [F116](../features/scan-admission.md)'s admission class, a
 scan's own count of pages.
 

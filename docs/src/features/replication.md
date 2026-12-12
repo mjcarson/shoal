@@ -347,6 +347,10 @@ node agreed about decides how fast a leader is missed. The fixture sets it to a 
   and deleted only when every group purged past them.** The first keeps an uncommitted suffix
   out of every archive; the second keeps a lagging member's history until openraft says it is
   not needed.
+  Since [O200](../appendix/optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step)
+  a hand-off finds its frames in steps. Its finish judges the segment resolved again, since a
+  repair's restart can bring a group's applied index back below it, and it reads every group's
+  checkpoint again.
 - **The checkpoint moves when the compactor says so, and the snapshot is taken only once the
   checkpoint is on disk.** A snapshot at a checkpoint that a crash could roll back would let
   openraft purge log the archives do not hold.
