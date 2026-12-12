@@ -25,6 +25,7 @@ use shoal::storage::fs::conf::{
 };
 use shoal::ShoalDatabase;
 use shoal::ShoalPool;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 use tempfile::TempDir;
 
@@ -781,6 +782,275 @@ pub fn object_cpu() -> usize {
 pub fn object_cpus(count: usize) -> Vec<usize> {
     let online = std::thread::available_parallelism().map_or(2, std::num::NonZero::get);
     (0..count).map(|index| online - 1 - index).collect()
+}
+
+/// The env var naming the physical cores an in-process timing's shards keep off, in place of those
+/// [`place_timing`] finds pinned, as `0-7` or `0,1,2,3`
+/// ([item 472](../../docs/src/appendix/resolved/timings-placed-off-pinned-cores.md))
+pub const TIMING_EXCLUDE_CORES_VAR: &str = "SHOAL_TEST_EXCLUDE_CORES";
+
+/// A thread of any process on this host that may run on fewer cpus than are online
+#[derive(Debug, Clone)]
+pub struct PinnedThread {
+    /// The process the thread is a part of
+    pub pid: i32,
+    /// The thread's own id
+    pub tid: i32,
+    /// The process's name
+    pub process: String,
+    /// The thread's name
+    pub thread: String,
+    /// The cpus it may run on
+    pub cpus: BTreeSet<usize>,
+}
+
+/// The cpus a kernel `Cpus_allowed_list` names, such as `0-1,5`
+///
+/// # Arguments
+///
+/// * `list` - The list as `/proc` prints it
+pub fn parse_cpu_list(list: &str) -> BTreeSet<usize> {
+    // each comma-separated piece is a cpu or an inclusive range of them
+    let mut cpus = BTreeSet::new();
+    for piece in list.trim().split(',').map(str::trim).filter(|piece| !piece.is_empty()) {
+        match piece.split_once('-') {
+            Some((first, last)) => {
+                cpus.extend(first.parse::<usize>().unwrap()..=last.parse::<usize>().unwrap())
+            }
+            None => {
+                cpus.insert(piece.parse::<usize>().unwrap());
+            }
+        }
+    }
+    cpus
+}
+
+/// A set of cpus or cores written as runs, such as `0-7,16`
+///
+/// # Arguments
+///
+/// * `set` - The cpus or cores
+pub fn cpu_runs(set: &BTreeSet<usize>) -> String {
+    // each run of consecutive numbers, by its first and last
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for number in set {
+        match runs.last_mut() {
+            Some((_, last)) if *last + 1 == *number => *last = *number,
+            _ => runs.push((*number, *number)),
+        }
+    }
+    // a run of one is its number alone
+    runs.iter()
+        .map(|(first, last)| if first == last { first.to_string() } else { format!("{first}-{last}") })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Each online cpu's physical core, as `resources.exclude_cores` names cores
+pub fn cores_of_cpus() -> BTreeMap<usize, usize> {
+    // the topology glommio reads, which is what the node filters its cpus by
+    shoal::glommio::CpuSet::online()
+        .expect("the online cpus")
+        .into_iter()
+        .map(|location| (location.cpu, location.core))
+        .collect()
+}
+
+/// The cpus the calling thread may run on: a `taskset` around the run, or the whole host
+pub fn own_affinity() -> BTreeSet<usize> {
+    // SAFETY: a zeroed `cpu_set_t` is a valid empty set, and `sched_getaffinity` of pid 0 fills in the
+    // calling thread's mask, writing at most the size passed
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    let read = unsafe { libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) };
+    assert_eq!(read, 0, "the calling thread's affinity: {}", std::io::Error::last_os_error());
+    // every cpu the mask names, bounded by what a `cpu_set_t` holds
+    (0..libc::CPU_SETSIZE as usize)
+        // SAFETY: `CPU_ISSET` reads the bit of a cpu within the set's own size
+        .filter(|cpu| unsafe { libc::CPU_ISSET(*cpu, &set) })
+        .collect()
+}
+
+/// Every user thread on this host that may run on fewer cpus than are online, read from `/proc`
+///
+/// A kernel thread is skipped: each cpu has its own, pinned to it, and they place nothing. A
+/// thread that exits while it is read is skipped too.
+pub fn pinned_threads() -> Vec<PinnedThread> {
+    // every cpu online, which a thread allowed all of is pinned to none of
+    let online: BTreeSet<usize> = cores_of_cpus().into_keys().collect();
+    let mut pinned = Vec::new();
+    // every process on the host, by its numbered directory
+    let Ok(processes) = std::fs::read_dir("/proc") else {
+        return pinned;
+    };
+    for process in processes.flatten() {
+        let Some(pid) = process.file_name().to_str().and_then(|name| name.parse::<i32>().ok()) else {
+            continue;
+        };
+        // the process's name, and its threads, either gone if it exited since the listing
+        let name = std::fs::read_to_string(process.path().join("comm"))
+            .map(|name| name.trim().to_owned())
+            .unwrap_or_default();
+        let Ok(tasks) = std::fs::read_dir(process.path().join("task")) else {
+            continue;
+        };
+        for task in tasks.flatten() {
+            let Some(tid) = task.file_name().to_str().and_then(|name| name.parse::<i32>().ok()) else {
+                continue;
+            };
+            let Ok(status) = std::fs::read_to_string(task.path().join("status")) else {
+                continue;
+            };
+            // the thread's name, whether the kernel runs it, and the cpus it may run on
+            let mut thread = String::new();
+            let mut kernel = pid == 2;
+            let mut cpus = None;
+            for line in status.lines() {
+                if let Some(value) = line.strip_prefix("Name:") {
+                    thread = value.trim().to_owned();
+                } else if let Some(value) = line.strip_prefix("Kthread:") {
+                    kernel |= value.trim() == "1";
+                } else if let Some(value) = line.strip_prefix("PPid:") {
+                    // kthreadd's children, on a kernel too old to print `Kthread`
+                    kernel |= value.trim() == "2";
+                } else if let Some(value) = line.strip_prefix("Cpus_allowed_list:") {
+                    cpus = Some(parse_cpu_list(value));
+                }
+            }
+            // a kernel thread places nothing, and a thread allowed every online cpu is pinned to none
+            let Some(cpus) = cpus.filter(|_| !kernel) else {
+                continue;
+            };
+            if online.iter().all(|cpu| cpus.contains(cpu)) {
+                continue;
+            }
+            pinned.push(PinnedThread {
+                pid,
+                tid,
+                process: name.clone(),
+                thread,
+                cpus,
+            });
+        }
+    }
+    pinned
+}
+
+/// Place an in-process timing's shards on physical cores nothing else pins, and print why
+/// ([item 472](../../docs/src/appendix/resolved/timings-placed-off-pinned-cores.md))
+///
+/// Every executor pins itself to the cpu its node's conf chose from every online cpu, so a `taskset`
+/// around a timing places only the test's own threads. On europa a node of one shard and no
+/// `exclude_cores` ran on cpu 16, beside the tmdb node's object executor. In order, the shards keep
+/// off:
+///
+/// 1. the cores the conf names already, which a timing's own variable set, kept as they are;
+/// 2. else the cores [`TIMING_EXCLUDE_CORES_VAR`] names;
+/// 3. else core 0, whose other thread a standalone node otherwise takes, every core another
+///    process's thread is pinned to, and every core the calling thread's `taskset` names, where the
+///    timing's client runs.
+///
+/// Call it on an ignored timing's conf alone, never in a builder ordinary tests share: nodes of a
+/// suite run at once would each keep off the others' cores until none were left.
+///
+/// # Arguments
+///
+/// * `conf` - The timing's conf, whose `resources.exclude_cores` this sets
+///
+/// # Panics
+///
+/// Panics, naming the variable, when the cores left hold fewer cpus than the conf's shards.
+pub fn place_timing(conf: &mut Conf) {
+    if !conf.resources.exclude_cores.is_empty() {
+        // a timing's own list wins
+        println!(
+            "placement: the timing's own list keeps its shards off cores {}",
+            cpu_runs(&conf.resources.exclude_cores.iter().copied().collect())
+        );
+    } else if let Ok(list) = std::env::var(TIMING_EXCLUDE_CORES_VAR) {
+        // the run's list, in place of what is found
+        let cores = parse_cpu_list(&list);
+        println!("placement: {TIMING_EXCLUDE_CORES_VAR} keeps its shards off cores {}", cpu_runs(&cores));
+        conf.resources.exclude_cores = cores.into_iter().collect();
+    } else {
+        // each reason a core is kept off, and the cores it keeps
+        let cores = cores_of_cpus();
+        let core_of = |cpus: &BTreeSet<usize>| -> BTreeSet<usize> {
+            cpus.iter().filter_map(|cpu| cores.get(cpu).copied()).collect()
+        };
+        let mut reasons: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+        // core 0, whose other thread a standalone node takes first
+        reasons.insert("core 0, the coordinator cpu's".to_owned(), BTreeSet::from([0]));
+        // the calling thread's `taskset`, where the timing's own client runs
+        let own = own_affinity();
+        if cores.keys().any(|cpu| !own.contains(cpu)) {
+            reasons.insert("this process's taskset".to_owned(), core_of(&own));
+        }
+        // every other process's thread pinned to fewer cpus than are online
+        let me = i32::try_from(std::process::id()).unwrap_or(i32::MAX);
+        for thread in pinned_threads().into_iter().filter(|thread| thread.pid != me) {
+            reasons
+                .entry(format!("{} (pid {})", thread.process, thread.pid))
+                .or_default()
+                .extend(core_of(&thread.cpus));
+        }
+        let excluded: BTreeSet<usize> = reasons.values().flatten().copied().collect();
+        let why = reasons
+            .iter()
+            .map(|(who, cores)| format!("{} by {who}", cpu_runs(cores)))
+            .collect::<Vec<_>>()
+            .join("; ");
+        println!("placement: its shards keep off cores {}: {why}", cpu_runs(&excluded));
+        conf.resources.exclude_cores = excluded.into_iter().collect();
+    }
+    // the cores left must hold every shard the conf asks for
+    let cpus = conf.resources.cpus().expect("a cpuset");
+    let wanted = conf.resources.cores.unwrap_or(1);
+    assert!(
+        !cpus.is_empty() && cpus.len() >= wanted,
+        "only {} cpus are left for {wanted} shards past cores {:?}; name the cores to keep off with {TIMING_EXCLUDE_CORES_VAR}",
+        cpus.len(),
+        conf.resources.exclude_cores
+    );
+}
+
+/// Print where a timing's shards run, and each other process's thread pinned on their cores
+///
+/// # Arguments
+///
+/// * `shard_cpus` - The cpus the node pinned its shards to (`ShoalPool::shard_cpus`)
+///
+/// Returns the other processes' threads pinned on the shards' cores, none for a placed timing.
+pub fn report_placement(shard_cpus: &[usize]) -> Vec<PinnedThread> {
+    // the shards' physical cores
+    let cores = cores_of_cpus();
+    let shard_cores: BTreeSet<usize> = shard_cpus.iter().filter_map(|cpu| cores.get(cpu).copied()).collect();
+    println!(
+        "placement: its shards run on cpus {} (cores {})",
+        cpu_runs(&shard_cpus.iter().copied().collect()),
+        cpu_runs(&shard_cores)
+    );
+    // every other process's thread that may run on one of those cores
+    let me = i32::try_from(std::process::id()).unwrap_or(i32::MAX);
+    let beside: Vec<PinnedThread> = pinned_threads()
+        .into_iter()
+        .filter(|thread| thread.pid != me)
+        .filter(|thread| {
+            thread.cpus.iter().any(|cpu| cores.get(cpu).is_some_and(|core| shard_cores.contains(core)))
+        })
+        .collect();
+    if beside.is_empty() {
+        println!("placement: nothing else is pinned on cores {}", cpu_runs(&shard_cores));
+    }
+    for thread in &beside {
+        println!(
+            "placement: {} of {} (pid {}) is pinned to cpus {}, on a shard's core",
+            thread.thread,
+            thread.process,
+            thread.pid,
+            cpu_runs(&thread.cpus)
+        );
+    }
+    beside
 }
 
 /// Give a test node devices and an object executor to own their slices

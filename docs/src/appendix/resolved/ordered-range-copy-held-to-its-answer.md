@@ -53,7 +53,9 @@ assertion `left == right` failed: a warmed range of 256 over a map and a run all
 
 `a_range_over_a_newer_maps_removals_answers_the_whole_range` is the fix's guard, and passes on both trees.
 
-**Measured** (2026-11-26) by item 450's timing, `what_an_index_step_costs` (release, europa, `taskset -c 12-15`, the
+**Measured** (2026-11-26) by item 450's timing, `what_an_index_step_costs` (release, europa, `taskset -c 12-15`, which
+placed its client alone, its two shards on cpus 16 and 1 beside the tmdb node's executors
+([Resolved #472](timings-placed-off-pinned-cores.md); the figures stand as europa's), the
 governor at powersave, the index on the Optane, locked memory unlimited, the host's tmdb node up), each run three reads
 of a sensor's 50,000 days in pages of 4,096 resident in the index's delta and three after a restart. The tree before
 (`77ff88c0`, a worktree beside the repository) and after ran in the order before, after, after, before, four times:

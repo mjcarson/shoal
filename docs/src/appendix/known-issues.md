@@ -665,29 +665,6 @@ the work was the poll's own. What holds them:
   ([O225](optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step)): a smaller record bound, or
   no validation of a record its reader verified by checksum, a decision of its own.
 
-### 472. A `taskset` on an in-process timing places none of its node's shards
-
-`Resources::cpus` (`shoal-core/src/server/conf.rs`) and glommio's `PoolPlacement::MaxSpread`
-([Resolved #375](resolved/page-hold-was-a-shared-cpu.md)); established by measuring it
-
-**Low, against the timings that quote one.** Every executor of a node pins itself to the cpu its node
-chose from the host's online cpus, whatever affinity the process started under, so a `taskset` moves only
-the test's own threads. On europa a node of one shard and no `exclude_cores` runs it on cpu 16, core 0's
-other thread. That is where europa's tmdb node pins its object executor, and where its control thread's core
-is. A second and later shards go to cpus 1, 2, 3, the tmdb node's shards' cpus. So each in-process timing
-this repository quotes as run under `taskset -c 12-15` ran its shards on cpus 16 and 1 to 3, beside a
-running node and whatever the scheduler put there: the F155, F156, F157, F158 and O197 timings and item 450's among them. A timing on a bare executor, as F162's is, keeps the `taskset` it inherits.
-
-**Established by measuring it** (2026-11-29): under `taskset -c 8-14` and `9-14`, `page_holds`' shard ran
-on cpu 16, its sampler reading the shard thread's affinity. Item 375's tail was this shared cpu
-([Resolved #375](resolved/page-hold-was-a-shared-cpu.md)).
-
-**Fix direction:** have each timing place its shards by `exclude_cores`, as `page_holds` does
-(`PAGE_HOLD_EXCLUDE_CORES`), and say where they ran. Or have a node take its cpus from those its process
-may run on, so a `taskset` or a unit's `CPUAffinity=` places it; that changes where a deployed node's shards
-land, so it needs a decision of its own. The figures already quoted stand as europa's, where they ran, and
-are read again only if a change is judged on them.
-
 ### 473. Rows read back past a node's floor under the workspace's load are evicted past the row's bound
 
 `resident_floor::a_node_past_its_floor_holds_its_rows_to_a_reserve` (`shoal/tests/resident_floor.rs`), against

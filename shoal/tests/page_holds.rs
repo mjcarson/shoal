@@ -251,6 +251,8 @@ fn conf(temp_dir: &tempfile::TempDir, bound: usize, scan_memory: Option<usize>, 
     conf.resources.exclude_cores = std::env::var("PAGE_HOLD_EXCLUDE_CORES")
         .map(|list| list.split(',').filter_map(|core| core.trim().parse().ok()).collect())
         .unwrap_or_default();
+    // or else the cores nothing else pins (item 472)
+    utils::place_timing(&mut conf);
     conf
 }
 
@@ -1361,6 +1363,7 @@ async fn arm(arms: &Arms, mebibytes: usize, kibibytes: usize, path: &str) -> Res
     };
     // the large partitions, archived by the next start, and a small one beside them
     let (client, pool) = utils::start_with_conf::<HoldsDb>(conf.clone()).await?;
+    utils::report_placement(pool.shard_cpus());
     let lines = mebibytes * (1 << 20) / 420;
     for doc in &docs {
         for chunk in (0..lines).collect::<Vec<_>>().chunks(5_000) {
@@ -1641,6 +1644,7 @@ async fn cut_arm(arms: &Arms, mebibytes: usize, kibibytes: usize, wire: u8, at: 
         .control_port(port + 1);
     let conf = conf.cluster(cluster);
     let (client, pool) = utils::start_with_conf::<HoldsDb>(conf).await?;
+    utils::report_placement(pool.shard_cpus());
     admin(&pool, AdminKind::Initialize { nodes: vec![pool.identity().node] });
     admin(&pool, AdminKind::Activate { wire });
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -1774,6 +1778,7 @@ async fn merge_arm(arms: &Arms, mebibytes: usize, kibibytes: usize, whole: bool,
         .control_port(port + 1);
     let conf = conf.cluster(cluster);
     let (client, pool) = utils::start_with_conf::<HoldsDb>(conf).await?;
+    utils::report_placement(pool.shard_cpus());
     admin(&pool, AdminKind::Initialize { nodes: vec![pool.identity().node] });
     admin(&pool, AdminKind::Activate { wire: SNAPSHOT_PIECES_WIRE_VERSION });
     let deadline = std::time::Instant::now() + Duration::from_secs(30);

@@ -487,9 +487,11 @@ fn device_read_bytes() -> u64 {
 /// What a listing of a bucket reads an entry, by walking every tablet of its object table for fields
 /// alone and whole, at three inline sizes: the archived bytes each walk read, the device's bytes, and
 /// its reads, each an entry (F155). A measurement, not a check: run it on a quiet host with its storage
-/// on a filesystem that reads directly, which btrfs does not, so the device's bytes are the reads'
+/// on a filesystem that reads directly, which btrfs does not, so the device's bytes are the reads'. Its
+/// shard is placed by `utils::place_timing`, off every core another process pins and off the taskset's,
+/// which places only the client ([item 472](../../docs/src/appendix/resolved/timings-placed-off-pinned-cores.md))
 ///
-/// `SHOAL_FIELDS_DIR=/optane/f155 taskset -c 12 cargo test --release -p shoal --test fields_records -- --ignored --nocapture what_a_listing_reads_an_entry`
+/// `SHOAL_FIELDS_DIR=/optane/f155 taskset -c 12-14 cargo test --release -p shoal --test fields_records -- --ignored --nocapture what_a_listing_reads_an_entry`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a measurement of what a listing reads, printed rather than judged"]
 async fn what_a_listing_reads_an_entry() -> Result<(), TestError> {
@@ -512,13 +514,17 @@ async fn what_a_listing_reads_an_entry() -> Result<(), TestError> {
         conf.resources.cores = Some(1);
         let pool = PoolSpec::new("ssd", Redundancy::Replicas(1)).inline(64 << 10);
         conf.storage = conf.storage.clone().pool("local", pool).bind("Posters", "local");
+        // on a core nothing else pins, said where (item 472)
+        utils::place_timing(&mut conf);
         let mut model = BTreeMap::new();
         let (client, pool) = utils::start_with_conf::<Media>(conf.clone()).await?;
+        utils::report_placement(pool.shard_cpus());
         put_all(&client, &mut model, (0..objects).map(|at| (format!("listed/{at:06}"), size, at))).await?;
         stop(pool).await?;
         cycle(&conf).await?;
         // every row archived after a start, the walks asked as a listing's scan pages are
         let (_client, pool) = utils::start_with_conf::<Media>(conf).await?;
+        utils::report_placement(pool.shard_cpus());
         let table = TableId::of(object_table());
         // fields first, so nothing the whole walk read is where the fields walk finds it
         let mut sides = Vec::new();

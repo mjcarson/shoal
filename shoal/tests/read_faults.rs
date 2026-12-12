@@ -457,6 +457,8 @@ fn conf(dir: &tempfile::TempDir, cores: usize, memory: usize, pace: &str) -> Con
     conf.resources.exclude_cores = std::env::var("SHOAL_READ_FAULTS_EXCLUDE_CORES")
         .map(|list| list.split(',').filter_map(|core| core.trim().parse().ok()).collect())
         .unwrap_or_default();
+    // or else the cores nothing else pins (item 472)
+    utils::place_timing(&mut conf);
     conf
 }
 
@@ -538,6 +540,7 @@ async fn load(dir: &tempfile::TempDir, cores: usize, rows_a_tablet: usize) -> Re
     let written: u64 = tablets.iter().map(|ids| ids.len() as u64).sum();
     // the rows, written by a node with room for them, a tablet at a time or every tablet at once
     let (client, pool) = utils::start_with_conf::<FaultDb>(conf(dir, cores, MEASURE_MEMORY, "product")).await?;
+    utils::report_placement(pool.shard_cpus());
     if std::env::var("SHOAL_READ_FAULTS_LOAD").is_ok_and(|load| load == "together") {
         let writers = tablets.iter().map(|ids| write_rows(&client, ids, 1));
         futures::future::try_join_all(writers).await?;

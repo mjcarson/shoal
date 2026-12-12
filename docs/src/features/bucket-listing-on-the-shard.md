@@ -207,7 +207,9 @@ entries they handed out, both among `in_rows` and `rows`. A build before them re
 ### In process
 
 `what_a_listing_costs_an_entry` (`shoal/tests/listings.rs`, ignored) ran on europa (AMD Ryzen 9 7945HX, `powersave`,
-a release build under `taskset -c 12-15`), its storage on the Optane's XFS, 2026-11-18. Each leg held 20,000 inline
+a release build under `taskset -c 12-15`, which placed its client alone: its two shards ran on cpus 16 and 1, beside
+europa's tmdb node, [Resolved #472](../appendix/resolved/timings-placed-off-pinned-cores.md), and the figures stand as europa's), its storage on the Optane's XFS,
+2026-11-18. Each leg held 20,000 inline
 objects on one node of two shards with 4 GiB of node memory, so every row stayed resident until a restart.
 
 - **Resident:** eight listings a size, a row captured as its fields and whole as before alternating (F W W F F W W F).

@@ -6864,7 +6864,9 @@ of the fifteen smallest keys of 32 is about one entry, where a walk a partition 
 its resident capture and its archive's view in the order its keys were named. Every comparison it makes goes through
 that order, and every cut lands on a prefix of the step.
 
-**Measured in process** (2026-11-23) on europa, a standalone node on cpus 12 to 15 under `taskset`, every scan setting
+**Measured in process** (2026-11-23) on europa, a standalone node ~~on cpus 12 to 15 under `taskset`~~ of two shards on
+cpus 16 and 1, beside europa's tmdb node, its `taskset -c 12-15` placing the client alone
+([Resolved #472](resolved/timings-placed-off-pinned-cores.md); the figures stand as europa's), every scan setting
 its default, by `what_an_ordered_page_of_whole_rows_costs` (`ordered_pages.rs`, ignored), each side's release build of
 the test at `92da10e2` and at this change. Four runs a side in ABBA order, two rounds, each run reading the sensor whole
 through `client.ordered_rows` several times resident and then again after a restart that evicts every row. Medians and

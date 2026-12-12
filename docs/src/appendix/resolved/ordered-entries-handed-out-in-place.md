@@ -46,7 +46,9 @@ assertion `left == right` failed: a step's hand-out of 256 entries into a chunk 
 
 1,031 is four allocations an entry and the seven doublings of the chunk's vector after a placement took it.
 
-**Measured** (2026-11-26) by item 450's timing, `what_an_index_step_costs` (release, europa, `taskset -c 12-15`, the
+**Measured** (2026-11-26) by item 450's timing, `what_an_index_step_costs` (release, europa, `taskset -c 12-15`, which
+placed its client alone, its two shards on cpus 16 and 1 beside the tmdb node's executors
+([Resolved #472](timings-placed-off-pinned-cores.md); the figures stand as europa's), the
 governor at powersave, the index on the Optane, locked memory unlimited, the host's tmdb node up), each run three reads
 of a sensor's 50,000 days in pages of 4,096 resident in the index's delta and three after a restart. The two trees'
 release builds ran in the order before, after, after, before, twice: four runs a side, 7 s each, the load average 2.6

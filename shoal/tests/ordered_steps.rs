@@ -567,9 +567,12 @@ async fn what_an_index_step_costs() -> Result<(), TestError> {
         if let Some(log) = log {
             conf.storage.default.filesystem.latency_sensitive.intent_log_size = log;
         }
+        // on cores nothing else pins (item 472)
+        utils::place_timing(&mut conf);
         conf
     };
     let (client, pool) = utils::start_with_conf::<StepDb>(conf()).await?;
+    utils::report_placement(pool.shard_cpus());
     // one sensor's 50,000 days, a bundle of 1,024 rows at a time
     let days: Vec<u32> = (0..50_000).collect();
     for chunk in days.chunks(1_024) {

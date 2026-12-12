@@ -409,12 +409,18 @@ async fn wait_untracked(client: &Shoal<StepDbClient>) {
 /// process: an ignored timing, never a benchmark, run in release
 ///
 /// Ten thousand films asked in a scattered order, five times each way: one get a key awaited in turn,
-/// the helper at its defaults, and one get naming every key. Prints keys a second each way.
+/// the helper at its defaults, and one get naming every key. Prints keys a second each way. Its shards
+/// are placed by `utils::place_timing`, off every core another process pins and off a taskset's, which
+/// places only the client ([item 472](../../docs/src/appendix/resolved/timings-placed-off-pinned-cores.md)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore]
 async fn the_helpers_cost_beside_a_get_a_key() -> Result<(), TestError> {
     let temp_dir = utils::test_dir();
-    let (client, _pool) = utils::start::<StepDb>(&temp_dir).await?;
+    // the tests' node, on cores nothing else pins, said where
+    let mut conf = utils::build_config(&temp_dir);
+    utils::place_timing(&mut conf);
+    let (client, pool) = utils::start_with_conf::<StepDb>(conf).await?;
+    utils::report_placement(pool.shard_cpus());
     let films: Vec<Film> = (0..10_000).map(film).collect();
     load(&client, &films).await?;
     // a scattered order the node sees no run in

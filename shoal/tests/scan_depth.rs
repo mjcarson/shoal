@@ -400,7 +400,10 @@ async fn a_deep_tablets_pages_cost() -> Result<(), TestError> {
     let temp_dir = utils::test_dir();
     let mut conf = utils::build_single_shard_config(&temp_dir);
     conf.resources.memory = 1 << 30;
+    // on a core nothing else pins, said where (item 472)
+    utils::place_timing(&mut conf);
     let (client, pool) = utils::start_with_conf::<DepthDb>(conf).await?;
+    utils::report_placement(pool.shard_cpus());
     let charged = |pool: &ShoalPool<DepthDb>| pool.replication().expect("the node's report").shards[0].memory_bytes;
     let before = charged(&pool);
     let sample = 200_000u64;
@@ -422,7 +425,10 @@ async fn a_deep_tablets_pages_cost() -> Result<(), TestError> {
         let temp_dir = utils::test_dir();
         let mut conf = utils::build_single_shard_config(&temp_dir);
         conf.resources.memory = 1 << 30;
+        // on a core nothing else pins, said where (item 472)
+        utils::place_timing(&mut conf);
         let (client, pool) = utils::start_with_conf::<DepthDb>(conf.clone()).await?;
+        utils::report_placement(pool.shard_cpus());
         load(&client, keys_in(0, depth).into_iter().map(|id| Key { id })).await?;
         let resident = pages_of(&client, &pool, 0, false).await?;
         verdicts.push(report(&format!("A tablet of {depth} resident partitions"), &resident));
@@ -438,7 +444,10 @@ async fn a_deep_tablets_pages_cost() -> Result<(), TestError> {
     let temp_dir = utils::test_dir();
     let mut conf = utils::build_single_shard_config(&temp_dir);
     conf.resources.memory = 1 << 30;
+    // on a core nothing else pins, said where (item 472)
+    utils::place_timing(&mut conf);
     let (client, pool) = utils::start_with_conf::<DepthDb>(conf.clone()).await?;
+    utils::report_placement(pool.shard_cpus());
     let group = 7u64;
     // truncation cannot happen: a tablet is below the count
     #[allow(clippy::cast_possible_truncation)]

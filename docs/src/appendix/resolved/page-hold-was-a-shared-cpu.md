@@ -26,7 +26,7 @@ Claude Code CLI that drove the run, and the test's shard shared its cpu with bot
 - **A node of one shard on europa runs it on cpu 16.** `Resources::cpus` leaves out cpu 0 and takes one
   thread a physical core, core 0's first, so the first shard of a node with no `exclude_cores` is cpu 0's
   sibling. A `taskset` on the test does not move it: glommio pins each executor to the cpu its node chose,
-  whatever mask the process started under (item 472).
+  whatever mask the process started under ([Resolved #472](timings-placed-off-pinned-cores.md)).
 - **Cpu 16 is not the test's alone.** Europa's own tmdb node pins its object executor there. Its control
   thread is on cpu 0, the same physical core. Unpinned work lands there too: the CLI's threads (`claude`,
   `JITWorker`, `mi-scavenger`) are free to run anywhere.
@@ -140,7 +140,8 @@ comparison and no clock. Each class's `WalkClassFigures::polls` counts, by part 
 ## Invariants to uphold
 
 - **A timing on europa places its shards on cores nothing else pins**, by `exclude_cores`, and says where
-  they ran. `taskset` places only the test's own threads (item 472). Core 0's sibling, cpu 16, is where a
+  they ran. `taskset` places only the test's own threads. Since [Resolved #472](timings-placed-off-pinned-cores.md)
+  every in-process timing does so through `utils::place_timing` and `utils::report_placement`. Core 0's sibling, cpu 16, is where a
   one-shard node lands, beside europa's tmdb object executor and whatever the scheduler puts there.
 - **A get past a millisecond is attributed before it is filed against the engine**: the shard on its cpu,
   waiting for it or asleep. Only time on its cpu is the shard's own.
@@ -153,8 +154,10 @@ comparison and no clock. Each class's `WalkClassFigures::polls` counts, by part 
   scan page's merge and task each pass it about once a page (item 471). Attributed since (2026-12-12): each
   walk page's is one 1 MiB record's look, each client page's its cut and its look in one poll, and a get in
   flight waits for nearly all of one, its fixes filed as O223, O224 and O225.
-- **`taskset` does not place a node's shards** (item 472). The single-shard timings this repository
-  quotes as run under `taskset -c 12-15` ran their shards on cpus 16 and 1 to 3 on europa.
+- ~~**`taskset` does not place a node's shards** (item 472). The single-shard timings this repository
+  quotes as run under `taskset -c 12-15` ran their shards on cpus 16 and 1 to 3 on europa.~~ Resolved
+  ([Resolved #472](timings-placed-off-pinned-cores.md)): every in-process timing places its shards off every
+  pinned core and its client's, and says where they ran. The figures quoted before stand as europa's.
 
 ## Tests
 

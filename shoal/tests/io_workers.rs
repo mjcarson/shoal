@@ -62,27 +62,6 @@ struct Task {
     cpus: BTreeSet<usize>,
 }
 
-/// The cpus a kernel `Cpus_allowed_list` names, such as `0-1,5`
-///
-/// # Arguments
-///
-/// * `list` - The list as `/proc` prints it
-fn parse_cpu_list(list: &str) -> BTreeSet<usize> {
-    // each comma-separated piece is a cpu or an inclusive range of them
-    let mut cpus = BTreeSet::new();
-    for piece in list.trim().split(',').filter(|piece| !piece.is_empty()) {
-        match piece.split_once('-') {
-            Some((first, last)) => {
-                cpus.extend(first.parse::<usize>().unwrap()..=last.parse::<usize>().unwrap())
-            }
-            None => {
-                cpus.insert(piece.parse::<usize>().unwrap());
-            }
-        }
-    }
-    cpus
-}
-
 /// Every thread of this process, read from `/proc/self/task`
 fn tasks() -> Vec<Task> {
     let mut tasks = Vec::new();
@@ -104,7 +83,7 @@ fn tasks() -> Vec<Task> {
         tasks.push(Task {
             tid,
             comm: comm.trim().to_string(),
-            cpus: parse_cpu_list(list),
+            cpus: utils::parse_cpu_list(list),
         });
     }
     tasks

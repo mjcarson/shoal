@@ -293,6 +293,8 @@ fn conf(temp_dir: &tempfile::TempDir, run: &Run) -> Conf {
     conf.tracing.level = shoal::server::conf::TraceLevel::Warn;
     // its intent logs rotated small, so each rotation's job commits the index often
     conf.storage.default.filesystem.latency_sensitive.intent_log_size = run.log;
+    // the cores the run names, kept as they are, and said where its shards ran (item 472)
+    utils::place_timing(&mut conf);
     conf
 }
 
@@ -514,6 +516,7 @@ async fn one_run(run: &Run, shape: Shape, side: Side, round: u64, label: &str) -
         Err(_) => utils::test_dir(),
     };
     let (client, pool) = utils::start_with_conf::<RunsDb>(conf(&temp_dir, run)).await?;
+    utils::report_placement(pool.shard_cpus());
     let client = Arc::new(client);
     // the load, its cpu the whole process's, and every index's runs sampled each quarter second while it runs
     let cpu_before = process_cpu_secs();

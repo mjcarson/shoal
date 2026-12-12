@@ -569,7 +569,11 @@ async fn one_run(run: &Run, side: Side, depth: usize, round: u64, label: &str) -
         }
         Err(_) => utils::test_dir(),
     };
-    let (client, pool) = start(conf(&temp_dir, run.shards, &run.exclude_cores, run.memory, run.segment)).await?;
+    // the cores the run names, kept as they are, and said where its shards ran (item 472)
+    let mut conf = conf(&temp_dir, run.shards, &run.exclude_cores, run.memory, run.segment);
+    utils::place_timing(&mut conf);
+    let (client, pool) = start(conf).await?;
+    utils::report_placement(pool.shard_cpus());
     let client = Arc::new(client);
     // every merge poll timed from the start, so the window's first jobs are counted from their first poll
     faults::time_merge_polls(true);

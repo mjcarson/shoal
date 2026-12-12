@@ -1028,9 +1028,12 @@ async fn ordered_scans_of_whole_rows_at_once() -> Result<(), TestError> {
             }
             conf.resources.memory = 1;
         }
+        // on cores nothing else pins (item 472)
+        utils::place_timing(&mut conf);
         conf
     };
     let (client, pool) = utils::start_with_conf::<PageDb>(conf(false)).await?;
+    utils::report_placement(pool.shard_cpus());
     // every sensor's days, day-major as the exit's layout loads them, a bundle of 1,024 at a time
     let started = Instant::now();
     let rows: Vec<(u64, u32)> = (0..days).flat_map(|day| (0..sensors).map(move |sensor| (sensor, day))).collect();
@@ -1302,9 +1305,12 @@ async fn what_scans_past_a_shards_places_read() -> Result<(), TestError> {
         conf.resources.cores = Some(1);
         conf.resources.exclude_cores.clone_from(&exclude);
         conf.resources.memory = if evicting { 1 } else { 2 << 30 };
+        // the cores named, or else cores nothing else pins (item 472)
+        utils::place_timing(&mut conf);
         conf
     };
     let (client, pool) = utils::start_with_conf::<PageDb>(conf(false)).await?;
+    utils::report_placement(pool.shard_cpus());
     // every sensor's days, a bundle of 1,024 rows at a time
     let named: Vec<u64> = (100..100 + sensors).collect();
     let rows: Vec<(u64, u32)> = named.iter().flat_map(|sensor| (0..days).map(move |day| (*sensor, day))).collect();
@@ -1369,8 +1375,10 @@ async fn what_scans_past_a_shards_places_read() -> Result<(), TestError> {
 /// `SENSORS` (1 unless set) writes that many sensors' days day-major, so each archive a compaction job writes
 /// holds a stretch of every sensor's, and `NOTE` pads each row by that many bytes: sixty-four sensors of 4 KiB
 /// rows scatter the read sensor's records over archives past a disk's own cache, as M27's exit's layouts did
-/// ([O197](../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone)):
-/// `SHOAL_ORDERED_DIR=/optane/o197 taskset -c 12-15 cargo test --release -p shoal --test ordered_pages -- --ignored
+/// ([O197](../../docs/src/appendix/optimizations.md#o197-an-ordered-page-of-whole-rows-walks-each-partition-alone)).
+/// Its shards are placed by `utils::place_timing`, off every core another process pins and off the taskset's,
+/// which places only the client ([item 472](../../docs/src/appendix/resolved/timings-placed-off-pinned-cores.md)):
+/// `SHOAL_ORDERED_DIR=/optane/o197 taskset -c 12-14 cargo test --release -p shoal --test ordered_pages -- --ignored
 /// --nocapture what_an_ordered_page_of_whole_rows_costs`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a measurement of what a page of whole rows costs, printed rather than judged"]
@@ -1390,9 +1398,12 @@ async fn what_an_ordered_page_of_whole_rows_costs() -> Result<(), TestError> {
     let conf = |evicting: bool| {
         let mut conf = utils::build_config(&temp_dir);
         conf.resources.memory = if evicting { 1 } else { 2 << 30 };
+        // on cores nothing else pins (item 472)
+        utils::place_timing(&mut conf);
         conf
     };
     let (client, pool) = utils::start_with_conf::<PageDb>(conf(false)).await?;
+    utils::report_placement(pool.shard_cpus());
     // every sensor's days day-major, sensor 11 among them, a bundle of 1,024 rows at a time, each padded
     let rows: Vec<(u64, u32)> = (0..days).flat_map(|day| (0..sensors).map(move |at| (11 + at, day))).collect();
     for chunk in rows.chunks(1_024) {

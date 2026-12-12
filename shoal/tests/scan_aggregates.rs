@@ -1052,7 +1052,10 @@ async fn what_an_aggregate_costs_beside_a_scan_of_rows() -> Result<(), TestError
     conf.resources.exclude_cores = std::env::var("SHOAL_AGGREGATE_EXCLUDE_CORES")
         .map(|list| list.split(',').filter_map(|core| core.trim().parse().ok()).collect())
         .unwrap_or_default();
+    // the cores named, or else cores nothing else pins, said where (item 472)
+    utils::place_timing(&mut conf);
     let (client, pool) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
+    utils::report_placement(pool.shard_cpus());
     // and archived after a restart that evicts what it archived
     conf.resources.memory = 1;
     let sales: Vec<Sale> = (0..200_000).map(sale).collect();
@@ -1209,7 +1212,10 @@ async fn what_a_count_of_small_partitions_costs() -> Result<(), TestError> {
     conf.resources.exclude_cores = std::env::var("SHOAL_AGGREGATE_EXCLUDE_CORES")
         .map(|list| list.split(',').filter_map(|core| core.trim().parse().ok()).collect())
         .unwrap_or_default();
+    // the cores named, or else cores nothing else pins, said where (item 472)
+    utils::place_timing(&mut conf);
     let (client, pool) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
+    utils::report_placement(pool.shard_cpus());
     // and archived after a restart that evicts what it archived
     conf.resources.memory = 1;
     // 400,000 ticks in four tablets, about 100,000 a tablet: ten walks' worth of partitions each

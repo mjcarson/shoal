@@ -829,8 +829,10 @@ async fn what_a_fragmented_partition_draws() -> Result<(), TestError> {
         let mut conf = conf(&temp_dir);
         conf.resources.cores = Some(1);
         conf.resources.exclude_cores = (0..8).collect();
+        utils::place_timing(&mut conf);
         conf.resources.scan_memory = Some(256 << 20);
         let (client, pool, tablet) = one_archived_partition(&conf, 0, rows, fragment).await?;
+        utils::report_placement(pool.shard_cpus());
         // five pages of it, each handed out whole, timed, with what its pace held it and the cpu its
         // merge and its reads' readers took of the shard (F157)
         let (mut millis, mut paced, mut merge, mut bytes, mut reads) = (Vec::new(), Vec::new(), Vec::new(), 0u64, 0u64);
@@ -869,8 +871,10 @@ async fn what_a_fragmented_partition_draws() -> Result<(), TestError> {
     let mut conf = conf(&temp_dir);
     conf.resources.cores = Some(4);
     conf.resources.exclude_cores = (0..8).collect();
+    utils::place_timing(&mut conf);
     conf.resources.scan_memory = None;
     let (client, pool, tablet) = one_archived_partition(&conf, 0, 17 << 10, true).await?;
+    utils::report_placement(pool.shard_cpus());
     let started = Instant::now();
     let outcome = match scan_page(&pool, tablet, None) {
         Ok(page) => serde_json::json!({ "served": true, "bytes": page.bytes, "rows": page.partitions.first().map(|walked| walked.rows) }),
@@ -1543,9 +1547,11 @@ async fn what_a_lone_row_draws() -> Result<(), TestError> {
         let mut conf = conf(&temp_dir);
         conf.resources.cores = Some(1);
         conf.resources.exclude_cores = (0..8).collect();
+        utils::place_timing(&mut conf);
         conf.resources.scan_memory = Some(256 << 20);
         conf.networking.max_frame_bytes = shoal::shared::protocol::DEFAULT_MAX_FRAME_BYTES;
         let (client, pool, tablet, live) = lone_partition(&conf, case, lone).await?;
+        utils::report_placement(pool.shard_cpus());
         // five pages of it, each handed out whole, timed, with what its pace held it and the cpu its
         // merge took of the shard (F157)
         let (mut millis, mut paced, mut merge, mut bytes) = (Vec::new(), Vec::new(), Vec::new(), 0u64);
@@ -1698,7 +1704,10 @@ async fn what_a_refusal_past_the_budget_costs() -> Result<(), TestError> {
             break;
         }
     }
+    // on cores nothing else pins, said where (item 472)
+    utils::place_timing(&mut conf);
     let (client, pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
+    utils::report_placement(pool.shard_cpus());
     let rows: Vec<Wide> = sizes
         .iter()
         .zip(&tablets)

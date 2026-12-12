@@ -1661,7 +1661,10 @@ async fn what_a_cut_partition_costs() -> Result<(), TestError> {
     conf.resources.exclude_cores = std::env::var("SHOAL_O173_EXCLUDE_CORES")
         .map(|list| list.split(',').filter_map(|core| core.trim().parse().ok()).collect())
         .unwrap_or_default();
+    // the cores named, or else cores nothing else pins, said where (item 472)
+    utils::place_timing(&mut conf);
     let (client, pool) = utils::start_with_conf::<PageDb>(conf.clone()).await?;
+    utils::report_placement(pool.shard_cpus());
     insert_entries(&client, &(0..CUT_ROWS).map(cut_row).collect::<Vec<Entry>>()).await?;
     // a start replays what its logs still held over the archive of what they had compacted and
     // compacts them; after a second, nothing is replayed and the group is archived alone
@@ -2156,7 +2159,10 @@ async fn what_a_sparse_scan_costs() -> Result<(), TestError> {
         .map(|list| list.split(',').filter_map(|core| core.trim().parse().ok()).collect())
         .unwrap_or_default();
     // resident: written and scanned at once, every row in memory
+    // the cores named, or else cores nothing else pins, said where (item 472)
+    utils::place_timing(&mut conf);
     let (client, pool) = utils::start_with_conf::<PageDb>(conf.clone()).await?;
+    utils::report_placement(pool.shard_cpus());
     let client = Arc::new(client);
     insert_items(&client, &sparse_items(tablets)).await?;
     sparse_runs(&client, &pool, "resident", tablets).await;

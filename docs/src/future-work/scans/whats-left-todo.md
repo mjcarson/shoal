@@ -1442,8 +1442,9 @@ memory, and the tail stayed as it was (2026-11-08). It waits on no gate.~~ Attri
 [Resolved #375](../../appendix/resolved/page-hold-was-a-shared-cpu.md)): each such get was the shard waiting for its
 cpu, cpu 16 on europa, behind another process's thread, and with the shard on a core of its own none passed 1 ms.
 It found [item 471](../../appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page),
-a page's merge polls past 100 µs, and [item 472](../../appendix/known-issues.md#472-a-taskset-on-an-in-process-timing-places-none-of-its-nodes-shards),
-a `taskset` that places no shard. Neither waits on a gate.
+a page's merge polls past 100 µs, and [item 472](../../appendix/resolved/timings-placed-off-pinned-cores.md),
+a `taskset` that places no shard. ~~Neither waits on a gate.~~ Item 471 waits on no gate. Item 472 is resolved
+(2026-12-12): each in-process timing places its shards off every pinned core and says where they ran.
 [Item 377](../../appendix/resolved/resident-row-held-once.md)
 and [item 378](../../appendix/resolved/update-row-bound.md)
 were found building [F135](../../features/scan-budget-floor.md) (2026-11-08). The floor holds a row once, the user's

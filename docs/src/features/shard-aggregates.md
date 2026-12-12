@@ -331,7 +331,8 @@ the first thing a caller asks.
 ### In process
 
 `what_an_aggregate_costs_beside_a_scan_of_rows` (`shoal/tests/scan_aggregates.rs`, ignored), europa, the Optane on
-XFS, two shards, every scan setting its default, 200,000 sales of about 365 bytes, the median of three runs
+XFS, two shards (on cpus 16 and 1, beside europa's tmdb node, which no `taskset` moves:
+[Resolved #472](../appendix/resolved/timings-placed-off-pinned-cores.md); the figures stand as europa's), every scan setting its default, 200,000 sales of about 365 bytes, the median of three runs
 (2026-11-17):
 
 | State | Way | Seconds | Rows a second | Pages | Answer bytes |

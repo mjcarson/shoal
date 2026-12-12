@@ -120,6 +120,28 @@ cargo run -p shoal-model --release --example stripe_search -- report target/lab/
 
 ```
 
+### Where an in-process timing's shards run (item 472)
+
+A `taskset` around a timing places only the test's own threads: every executor pins itself to the cpu its conf chose
+from every online cpu, which put a one-shard node on europa's cpu 16, beside the tmdb node's object executor. Every
+node-starting timing in `shoal/tests/` places its conf with `utils::place_timing` and prints where its shards ran with
+`utils::report_placement` (`placement:` lines). Its shards keep off, in order: the cores the timing's own variable
+names (`SHOAL_O173_EXCLUDE_CORES`, `PAGE_HOLD_EXCLUDE_CORES`, ...); else those `SHOAL_TEST_EXCLUDE_CORES` names (`0-7`
+or `0,1,2,3`); else core 0, every core another process's user thread is pinned to, and the run's own `taskset`'s cores.
+So the `taskset` places the client and the helper the shards: under `taskset -c 12-14` on europa, with the tmdb node and
+reef up, a one-shard timing runs on cpu 8. Never call `place_timing` in a conf builder ordinary tests share.
+
+```bash
+# the helper's own rows: a core another process pins, and the client's cores, are kept off
+cargo test -p shoal --test timing_placement
+# a timing run so, its placement printed (F155's, release, europa)
+SHOAL_FIELDS_DIR=/optane/f155 taskset -c 12-14 cargo test --release -p shoal --test fields_records -- --ignored --nocapture \
+    what_a_listing_reads_an_entry
+# its shards' cores named instead of found
+SHOAL_TEST_EXCLUDE_CORES=0-7 taskset -c 12-14 cargo test --release -p shoal --test fields_records -- --ignored --nocapture \
+    what_a_listing_reads_an_entry
+```
+
 ## 2. The cluster fixture
 
 ```bash
@@ -202,7 +224,7 @@ cargo test -p shoal-core --lib -- fs::map::tests fs::index::page::tests fs::swee
     walk::reads::tests::a_lost_or_corrupt
 cargo test -p shoal --test buckets an_object_rows_fields_are_kept_apart_from_its_inline_bytes
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 fields_records_follow_wire_19
-SHOAL_FIELDS_DIR=/optane/f155 taskset -c 12-15 cargo test --release -p shoal --test fields_records -- --ignored --nocapture \
+SHOAL_FIELDS_DIR=/optane/f155 taskset -c 12-14 cargo test --release -p shoal --test fields_records -- --ignored --nocapture \
     what_a_listing_reads_an_entry
 # and F155 on the lab (2026-11-17): X19's listing again on F155's code with X19's driver carried over (branch
 # listing-fields-lab in target/lab/listing-fields/wt, never merged), every tablet of L1k, L16k and L64k walked a page a
@@ -2173,7 +2195,7 @@ cargo test -p shoal --test scan_frames -- aggregate an_empty_answer_holds_its_pl
 cargo test -p shoal --test scans -- an_aggregate_is_held_to_its_principals_share shql_aggregates
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 an_aggregate aggregates_are_answered_only_once
 cargo test -p bench-dataset --test scans a_clients_scan_is_driven_and_recorded_a_page_at_a_time
-SHOAL_AGGREGATE_DIR=/optane/f156 taskset -c 12-15 cargo test --release -p shoal --test scan_aggregates -- --ignored \
+SHOAL_AGGREGATE_DIR=/optane/f156 taskset -c 12-14 cargo test --release -p shoal --test scan_aggregates -- --ignored \
     --nocapture what_an_aggregate_costs_beside_a_scan_of_rows
 # a tablet's walk that stops at its own bound reads on in the same page (Resolved #429), its progress moved first, so a
 # later walk's refusal ends the page at the last key it covered; and an answer with no body holds its connection's place
@@ -2393,7 +2415,7 @@ cargo test -p shoal --test scans a_scans_pages_count_their_merges_and_tasks_own_
 # merge's or a reader's poll, process wide, so the row is in scan_encodes' serial binary
 cargo test -p shoal-proto --lib a_pages_long_polls_are_counted_by_the_wall
 cargo test -p shoal --test scan_encodes a_pages_long_polls_off_its_loop_are_counted
-SHOAL_SCAN_CPU_DIR=/optane/f157 taskset -c 12-15 cargo test --release -p shoal --test scan_cpu -- --ignored --nocapture \
+SHOAL_SCAN_CPU_DIR=/optane/f157 taskset -c 12-14 cargo test --release -p shoal --test scan_cpu -- --ignored --nocapture \
     where_a_scans_cpu_lands
 # a bucket's listing (M26: F158, F159): a scan page of kind 2 naming a bucket's id, admitted by `scan` on the bucket, its
 # fingerprint its `ObjectMeta` table's mixed with `LISTING_LAYOUT`, read by fields records and answered in entries of kind 4
@@ -2403,7 +2425,7 @@ SHOAL_SCAN_CPU_DIR=/optane/f157 taskset -c 12-15 cargo test --release -p shoal -
 cargo test -p shoal-proto --lib -- listing a_listings_page_takes_no_spec a_nodes_listings_are_its_shards_summed
 cargo test -p shoal --test listings
 cargo test -p shoal-client-check --test client_half a_client_lists_a_bucket
-SHOAL_LISTING_DIR=/optane/f158 taskset -c 12-15 cargo test --release -p shoal --test listings -- --ignored --nocapture \
+SHOAL_LISTING_DIR=/optane/f158 taskset -c 12-14 cargo test --release -p shoal --test listings -- --ignored --nocapture \
     what_a_listing_costs_an_entry
 # and a cluster's listing of Reels: S3's promise at `Quorum` beside a writer, the wire 21 gate, a copy killed under a page
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_quorum_listing a_cluster_answers_no_listing a_listing_survives
@@ -2560,7 +2582,7 @@ cargo test -p shoal-core --lib -- named_keys a_named_walk a_scan_of_points a_wal
 cargo test -p shoal --test ordered_pages -- an_ordered_page_of_whole_rows_walks_a_step_at_once \
     an_ordered_page_ending_inside_a_step_hands_out_each_row_once
 cargo test -p shoal --test ordered_page_sheds
-SHOAL_ORDERED_DIR=/optane/o197 taskset -c 12-15 cargo test --release -p shoal --test ordered_pages -- --ignored \
+SHOAL_ORDERED_DIR=/optane/o197 taskset -c 12-14 cargo test --release -p shoal --test ordered_pages -- --ignored \
     --nocapture what_an_ordered_page_of_whole_rows_costs
 # and the bench's ordered kind (F168): `--order-tables <Table>` arms `order/{Table}[/rows][/c{n}]/none` of ordered scans of
 # one placement value after another, drawn from the preload's rows (`DatasetRow::placement_clause`, `ShqlLiteral`,
@@ -2585,7 +2607,7 @@ cargo test -p shoal-loadgen --lib a_page_with_no_times_is_given_none
 cargo test -p shoal --test ordered_steps
 cargo test -p shoal-core --lib -- each_poll_of_a_future_is_a_step a_nodes_scan_steps_are_kept_by_shard
 cargo test -p shoal-proto --lib -- an_index_step_is_counted_beside_captures_and_encodes an_ordered_page_is_counted_by_its_end
-SHOAL_ORDERED_DIR=/optane/i450 taskset -c 12-15 cargo test --release -p shoal --test ordered_steps -- --ignored --nocapture \
+SHOAL_ORDERED_DIR=/optane/i450 taskset -c 12-14 cargo test --release -p shoal --test ordered_steps -- --ignored --nocapture \
     what_an_index_step_costs
 # and each chunk of an ordered page's entries placed in a step of its own after the core is offered up, its root serialized
 # into a buffer reserved at its size and drawn once (Resolved #455): `faults::stretch_chunk_places` holds every placement as

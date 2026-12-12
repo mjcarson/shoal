@@ -176,8 +176,10 @@ gated as every later one. A cluster node's gate is its own map cell, made first 
 
 ## Performance
 
-**In process, on europa** (2026-11-17): a node of one shard, its storage on the Optane's XFS, a release build pinned to
-cpus 12 to 15. Each size's objects were put, merged by a start, and every tablet of the object table walked as a
+**In process, on europa** (2026-11-17): a node of one shard, its storage on the Optane's XFS, a release build ~~pinned to
+cpus 12 to 15~~ whose `taskset -c 12-15` placed its client alone: its shard ran on cpu 16, beside the tmdb node's object
+executor ([Resolved #472](../appendix/resolved/timings-placed-off-pinned-cores.md); the figures stand as europa's, and the timing places its shard off every pinned core
+since). Each size's objects were put, merged by a start, and every tablet of the object table walked as a
 scan's page a tablet, fields alone first and then whole, after another start so no row was resident. Device bytes are
 the process's own `read_bytes`. `what_a_listing_reads_an_entry` in `fields_records.rs`.
 

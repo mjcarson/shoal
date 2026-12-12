@@ -1847,13 +1847,14 @@ nodes:
       - perf: { text: "Beside back-to-back pages of a 64 MiB partition, on a core of its own, every merge and task poll past 100 µs is attributed to the parts that held it, and whether a get was in flight across its end and how long it waited is measured", test: "shoal/tests/page_holds.rs::what_a_large_partitions_page_holds_its_shard_for", status: met }
   - id: "I472"
     title: "Item 472: a taskset on an in-process timing places none of its node's shards"
-    docs: ["../../../appendix/known-issues.md#472-a-taskset-on-an-in-process-timing-places-none-of-its-nodes-shards"]
+    status: done
+    docs: ["../../../appendix/resolved/timings-placed-off-pinned-cores.md"]
     description:
       why: "Every executor pins itself where its node's conf says, whatever the process's mask, so a timing quoted as run under `taskset -c 12-15` ran its shards on cpus 16 and 1 to 3 on europa, beside the tmdb node and whatever the scheduler put there."
-      what: "Each in-process timing places its shards on cores nothing else pins and says where they ran, or a node takes its cpus from those its process may run on."
-      details: "Filed 2026-11-29 by Resolved #375, whose tail was this shared cpu. `page_holds` places its shard by `PAGE_HOLD_EXCLUDE_CORES`; F155's, F156's, F157's, F158's, O197's and item 450's timings do not."
+      what: "Each in-process timing places its shards on cores nothing else pins and off its own client's (`utils::place_timing`), and says where they ran and what else is pinned there (`utils::report_placement`); the engine is unchanged."
+      details: "Filed 2026-11-29 by Resolved #375, whose tail was this shared cpu. `page_holds` placed its shard by `PAGE_HOLD_EXCLUDE_CORES`; F155's, F156's, F157's, F158's, O197's and item 450's timings did not. Resolved 2026-12-12 (Resolved #472): every node-starting timing keeps its own list, else `SHOAL_TEST_EXCLUDE_CORES`'s, else core 0, every core another process's user thread is pinned to and the cores of its own `taskset`. A node that takes its cpus from its affinity was rejected with the user: a timing's shards would share its client's cpus. The figures quoted before stand as europa's."
     acceptance:
-      - integration: "An in-process timing on europa reports the cpu each of its shards ran on, and none of them is a cpu the deployed tmdb node pins"
+      - integration: { text: "An in-process timing on europa reports the cpu each of its shards ran on, and none of them is a cpu the deployed tmdb node pins", test: "shoal/tests/fields_records.rs::what_a_listing_reads_an_entry", status: met }
   - id: "I473"
     title: "Item 473: rows read back past a node's floor under the workspace's load are evicted past the row's bound"
     docs: ["../../../appendix/known-issues.md#473-rows-read-back-past-a-nodes-floor-under-the-workspaces-load-are-evicted-past-the-rows-bound"]

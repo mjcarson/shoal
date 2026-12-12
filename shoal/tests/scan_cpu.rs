@@ -482,7 +482,10 @@ async fn where_a_scans_cpu_lands() -> Result<(), TestError> {
     conf.resources.exclude_cores = std::env::var("SHOAL_SCAN_CPU_EXCLUDE_CORES")
         .map(|list| list.split(',').filter_map(|core| core.trim().parse().ok()).collect())
         .unwrap_or_default();
+    // the cores named, or else cores nothing else pins, said where (item 472)
+    utils::place_timing(&mut conf);
     let (client, pool) = start(conf.clone()).await?;
+    utils::report_placement(pool.shard_cpus());
     insert_items(&client, &rows).await?;
     let mut node = Some((client, pool));
     for state in ["resident", "archived"] {
@@ -699,7 +702,10 @@ async fn what_a_body_in_partitions_costs() -> Result<(), TestError> {
         let mut conf = utils::build_single_shard_config(&temp_dir);
         conf.resources.memory = 2 << 30;
         conf.resources.exclude_cores.clone_from(&exclude);
+        // the cores named, or else cores nothing else pins, said where (item 472)
+        utils::place_timing(&mut conf);
         let (client, pool) = start(conf.clone()).await?;
+        utils::report_placement(pool.shard_cpus());
         let rows: Vec<Item> = (0..count).map(|id| sized_item(id, body)).collect();
         insert_items(&client, &rows).await?;
         drop(rows);
@@ -879,7 +885,10 @@ async fn what_a_spec_costs() -> Result<(), TestError> {
     let mut conf = utils::build_single_shard_config(&temp_dir);
     conf.resources.memory = 2 << 30;
     conf.resources.exclude_cores.clone_from(&exclude);
+    // the cores named, or else cores nothing else pins, said where (item 472)
+    utils::place_timing(&mut conf);
     let (client, pool) = start(conf).await?;
+    utils::report_placement(pool.shard_cpus());
     let rows: Vec<Item> = (0..count).map(|id| sized_item(id, 64)).collect();
     insert_items(&client, &rows).await?;
     for (way, titles, aggregate) in SPEC_WAYS {
@@ -953,7 +962,10 @@ async fn what_small_copies_cost() -> Result<(), TestError> {
         let mut conf = utils::build_single_shard_config(&temp_dir);
         conf.resources.memory = 2 << 30;
         conf.resources.exclude_cores.clone_from(&exclude);
+        // the cores named, or else cores nothing else pins, said where (item 472)
+        utils::place_timing(&mut conf);
         let (client, pool) = start(conf).await?;
+        utils::report_placement(pool.shard_cpus());
         let rows: Vec<Item> = (0..count).map(|id| sized_item(id, body)).collect();
         insert_items(&client, &rows).await?;
         drop(rows);
@@ -1263,7 +1275,10 @@ async fn what_an_encode_step_costs() -> Result<(), TestError> {
         let mut conf = utils::build_single_shard_config(&temp_dir);
         conf.resources.memory = 2 << 30;
         conf.resources.exclude_cores.clone_from(&exclude);
+        // the cores named, or else cores nothing else pins, said where (item 472)
+        utils::place_timing(&mut conf);
         let (client, pool) = start(conf).await?;
+        utils::report_placement(pool.shard_cpus());
         let rows: Vec<Item> = (0..count).map(|id| sized_item(id, body)).collect();
         insert_items(&client, &rows).await?;
         drop(rows);
@@ -1524,7 +1539,10 @@ async fn what_a_merge_costs() -> Result<(), TestError> {
         let mut conf = utils::build_single_shard_config(&temp_dir);
         conf.resources.memory = 2 << 30;
         conf.resources.exclude_cores.clone_from(&exclude);
+        // the cores named, or else cores nothing else pins, said where (item 472)
+        utils::place_timing(&mut conf);
         let (client, pool) = start(conf.clone()).await?;
+        utils::report_placement(pool.shard_cpus());
         let items: Vec<Item> = (0..rows).map(|id| sized_item(id, body)).collect();
         insert_items(&client, &items).await?;
         drop(items);

@@ -87,7 +87,8 @@ says what the counted parts leave out.
 ## Performance
 
 What the figures found is [X42's record](../future-work/scans/scan-executors-priced.md#the-figures). In process on
-europa, two shards, 200,000 rows of a kibibyte read four ways, a row each:
+europa, two shards (on cpus 16 and 1, beside europa's tmdb node, which no `taskset` moves:
+[Resolved #472](../appendix/resolved/timings-placed-off-pinned-cores.md); the figures stand as europa's), 200,000 rows of a kibibyte read four ways, a row each:
 
 | State | Loop steps | Merge and readers | Task | Shards' threads | Task's share |
 | --- | ---: | ---: | ---: | ---: | ---: |

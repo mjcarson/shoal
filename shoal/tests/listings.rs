@@ -834,9 +834,11 @@ fn spread(mut figures: Vec<f64>) -> String {
 /// ([F158](../../docs/src/features/bucket-listing-on-the-shard.md#performance),
 /// [O190](../../docs/src/appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page)).
 /// A measurement, not a check: run it on a quiet host with its storage on a filesystem that reads
-/// directly, which btrfs does not
+/// directly, which btrfs does not. Its shards are placed by `utils::place_timing`, off every core another
+/// process pins and off the taskset's, which places only the client
+/// ([item 472](../../docs/src/appendix/resolved/timings-placed-off-pinned-cores.md))
 ///
-/// `SHOAL_LISTING_DIR=/optane/f158 taskset -c 12-15 cargo test --release -p shoal --test listings -- --ignored --nocapture what_a_listing_costs_an_entry`
+/// `SHOAL_LISTING_DIR=/optane/f158 taskset -c 12-14 cargo test --release -p shoal --test listings -- --ignored --nocapture what_a_listing_costs_an_entry`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a measurement of what a listing costs, printed rather than judged"]
 async fn what_a_listing_costs_an_entry() -> Result<(), TestError> {
@@ -858,7 +860,10 @@ async fn what_a_listing_costs_an_entry() -> Result<(), TestError> {
         conf.resources = conf.resources.clone().memory("4GiB").expect("a node's memory");
         let held = PoolSpec::new("ssd", Redundancy::Replicas(1)).inline(64 << 10);
         conf.storage = conf.storage.clone().pool("local", held).bind("Posters", "local");
+        // on cores nothing else pins, said where (item 472)
+        utils::place_timing(&mut conf);
         let (pool, client, _) = start(conf.clone()).await?;
+        utils::report_placement(pool.shard_cpus());
         let posters = client.bucket::<Posters>();
         for at in 0..objects {
             posters.put(&format!("{:02x}/cost-{at:06}", at % 251), &bytes(size, at)).await?;
@@ -1302,7 +1307,10 @@ async fn what_a_scattered_listing_reads() -> Result<(), TestError> {
         conf.storage = conf.storage.clone().pool("local", held).bind("Posters", "local");
         let row = size as u64 + 512;
         conf.storage.default.filesystem.latency_sensitive.intent_log_size = row * (SCATTERED_JOB_ROWS * SCATTERED_TABLETS) as u64;
+        // the cores named, or else cores nothing else pins, said where (item 472)
+        utils::place_timing(&mut conf);
         let (pool, client, _) = start(conf.clone()).await?;
+        utils::report_placement(pool.shard_cpus());
         // a round of every tablet at a time, so each job holds as many rows of each
         let posters = client.bucket::<Posters>();
         for round in 0..SCATTERED_EACH {
