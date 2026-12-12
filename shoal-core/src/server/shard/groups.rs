@@ -3601,6 +3601,8 @@ where
                 tables = compacting.len()
             );
             replication.compacting.insert(generation, compacting);
+            // a finish that waited on a group waits no more
+            replication.unresolved = None;
             handed.segments += 1;
             // the next segment judged by the next sweep, or here while the budget lasts
             replication.sweep_due = true;
