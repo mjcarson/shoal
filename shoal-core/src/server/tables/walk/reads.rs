@@ -1062,23 +1062,36 @@ impl PendingWalk {
                 break;
             }
             let seq = self.reads.front + at as u64;
+            // the live rows its entry counts, where the page counts its rows alone and nothing resident
+            // shadows it (O185, [O203](../../../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
+            let counted = if !shadowed && matches!(self.reads.ahead[at].state, ReadState::Unplanned) {
+                self.entry_counted(&self.reads.ahead[at].chain)
+            } else {
+                None
+            };
             let ahead = &mut self.reads.ahead[at];
             // a page that may cut a partition reads none ahead that it will not hand out whole: the
             // one it goes on inside, one too large for any page, and one that does not fit what it
             // has left, which its merge judges when it reaches it
-            // ([F142](../../../../../docs/src/features/split-partitions.md))
+            // ([F142](../../../../../docs/src/features/split-partitions.md)); one its entry counts is
+            // counted whole however large, and never read (O203)
             if self.bounds.cut && !shadowed && matches!(ahead.state, ReadState::Unplanned) {
                 let partition_bytes = chain_bytes(&ahead.chain);
                 let resumed = self.bounds.resume.is_some() && key == self.bounds.start;
                 let oversize = self.sort_keys.is_some()
                     && !ahead.chain.is_single()
-                    && partition_bytes > self.bounds.max_bytes;
+                    && partition_bytes > self.bounds.max_bytes
+                    && counted.is_none();
                 let unfit = (count > 0 || bytes > 0)
                     && bytes.saturating_add(partition_bytes) > self.bounds.max_bytes;
                 if resumed || oversize || unfit {
-                    // the merge's next is its own to read, and anything further waits for it
+                    // the merge's next is its own to read, or to judge where its entry counts it, and
+                    // anything further waits for it
                     if at == 0 {
-                        ahead.state = ReadState::Alone;
+                        ahead.state = match counted {
+                            Some(rows) if !resumed => ReadState::Counted { rows },
+                            _ => ReadState::Alone,
+                        };
                     }
                     break;
                 }
@@ -1088,7 +1101,7 @@ impl PendingWalk {
             // its records' size, so a count's pages end where they would had it been read
             // ([O185](../../../../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows))
             if !shadowed && matches!(self.reads.ahead[at].state, ReadState::Unplanned) {
-                if let Some(rows) = self.entry_counted(&self.reads.ahead[at].chain) {
+                if let Some(rows) = counted {
                     let ahead = &mut self.reads.ahead[at];
                     ahead.state = ReadState::Counted { rows };
                     count += 1;
@@ -3307,6 +3320,98 @@ mod tests {
             assert_eq!(keys(&counted), vec![10, 20]);
             assert_eq!((keys(&counted), counted.next), (keys(&read), read.next));
             assert_eq!((counted.reads, read.reads > 0), (0, true));
+            map.close_all().await.unwrap();
+        });
+    }
+
+    /// A sorted table's count of an archived partition from its entry: the live rows its slot keeps, where
+    /// nothing was written over the base and pieces they count, and none, read, for anything else, as
+    /// `PersistentSortedTable` counts them
+    /// ([O203](../../../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
+    ///
+    /// # Arguments
+    ///
+    /// * `chain` - Where the page's view says the partition's records are
+    fn rows_its_slot_keeps(chain: &crate::server::tables::storage::fs::ChainEntry) -> Option<u32> {
+        // the count its writer kept, where no fragment lies over what it counted
+        chain.rows.filter(|_| chain.fragments.is_empty())
+    }
+
+    /// A sorted table's count's page hands each archived partition whose slot keeps its live rows out by them,
+    /// a whole record and one in pieces past the page's bytes alike, with nothing read or drawn and never cut,
+    /// each standing in the page's bound at its records' size, so the page ends before a partition it has no
+    /// room left for; one nothing counted is read, and one a resident copy counted at its capture shadows is
+    /// taken from the capture, as before
+    /// ([O203](../../../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
+    #[test]
+    fn an_archived_sorted_partition_counted_from_its_entry_is_never_read() {
+        use crate::server::tables::storage::fs::ChainEntry;
+        let _turn = turn();
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let (_conf, map) = archive_map(&temp_dir).await;
+            // 4 KiB records: 10 whole, 20 a base and two pieces, 30 whole and nothing counted, 40 whole
+            let written = write(
+                &map,
+                &[(Some(10), 4096), (Some(20), 4096), (None, 4096), (None, 4096), (Some(30), 4096), (Some(40), 4096)],
+                1,
+            )
+            .await;
+            // the rows each slot keeps, set over what was written: 10 seven, 20 thirty over its three records,
+            // 40 nine; 30 none
+            let counted = [
+                ChainEntry::single(written[0]).with_rows(Some(7)),
+                ChainEntry {
+                    base: written[1],
+                    pieces: vec![ArchiveEntry { key: 20, ..written[2] }, ArchiveEntry { key: 20, ..written[3] }],
+                    fragments: Vec::new(),
+                    fields: None,
+                    rows: Some(30),
+                },
+                ChainEntry::single(written[5]).with_rows(Some(9)),
+            ];
+            for chain in counted {
+                let old = map.chain_of(chain.base.key).await.unwrap();
+                map.set_chain(chain, old.as_ref());
+            }
+            // a page of 8 KiB counts 10 from its slot and ends before 20, whose 12 KiB it has no room left for
+            let budget = Budget::new("a test's scan budget", 64 << 20);
+            let device = Arc::new(TablePace::new(0, 1, 1 << 30, 1 << 30, Duration::from_millis(1_000), 4));
+            let walked = |page: &WalkRows| -> Vec<(u64, u32, usize)> {
+                page.partitions
+                    .iter()
+                    .map(|partition| (partition.key, partition.rows, partition.bytes.len()))
+                    .collect()
+            };
+            let first = count_page_of(&map, 0, VecDeque::new(), 2 * 4096, None)
+                .with_entry_rows(rows_its_slot_keeps)
+                .finish(Steps::yielding(), Some(PageDraws::new(budget.clone(), 0, 0)), Some(PagePace::new(device.clone())))
+                .await
+                .expect("a count's first page");
+            assert_eq!(walked(&first), vec![(10, 7, 0)]);
+            assert_eq!((first.reads, first.passed, first.next), (0, 4096, Some(10)));
+            // the next page counts 20 whole from its slot, past the page's bytes, cut nowhere and read never
+            let second = count_page_of(&map, 20, VecDeque::new(), 2 * 4096, None)
+                .with_entry_rows(rows_its_slot_keeps)
+                .finish(Steps::yielding(), Some(PageDraws::new(budget.clone(), 0, 0)), Some(PagePace::new(device.clone())))
+                .await
+                .expect("a count's second page");
+            assert_eq!(walked(&second), vec![(20, 30, 0)]);
+            assert_eq!((second.reads, second.passed, second.position.is_none()), (0, 3 * 4096, true));
+            assert_eq!((second.resident, second.archived, second.from_archives), (0, 1, 0));
+            // its device paced nothing but its map's reads, and its budget held nothing once the pages went
+            assert_eq!(device.idle_bytes(), first.map_bytes + second.map_bytes, "a counted record's bytes were paced");
+            drop((first, second));
+            assert_eq!(budget.used(), 0);
+            // the last page reads 30, which nothing counted, and takes 40 from the copy counted at its capture
+            let resident = VecDeque::from([(40, Captured::Counted { rows: 5, overlay: false, estimate: 3000 })]);
+            let last = count_page_of(&map, 30, resident, 1 << 20, None)
+                .with_entry_rows(rows_its_slot_keeps)
+                .finish(Steps::yielding(), None, None)
+                .await
+                .expect("a count's last page");
+            assert_eq!(walked(&last), vec![(30, 1, 4096), (40, 5, 0)]);
+            assert_eq!((last.resident, last.archived, last.reads), (1, 1, 1));
             map.close_all().await.unwrap();
         });
     }

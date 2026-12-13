@@ -699,7 +699,9 @@ async fn archives_step(
             bytes += u64::try_from(record.size).unwrap_or(u64::MAX);
         }
         // the base, its pieces, then the fragments over them, over whatever the destination held:
-        // `records` never names a fields record, so none lands among the fragments a fold takes
+        // `records` never names a fields record, so none lands among the fragments a fold takes; and
+        // the live rows its source named, which a copy of its records never changes
+        // ([O203](../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
         let base = copied.remove(0);
         let fragments = copied.split_off(chain.pieces.len());
         let moved = ChainEntry {
@@ -707,6 +709,7 @@ async fn archives_step(
             pieces: copied,
             fragments,
             fields: None,
+            rows: chain.rows,
         };
         // a partition with a fields record is named once its fields record is copied too
         if let Some(fields) = chain.fields {

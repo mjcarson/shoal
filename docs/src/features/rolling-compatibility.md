@@ -30,7 +30,14 @@ that was made before the page was written.
 ~~`PROTOCOL_VERSION` is 5~~ ~~`PROTOCOL_VERSION` is 6 since [#155](../appendix/resolved/restore-retry.md)~~
 ~~`PROTOCOL_VERSION` is 7 since~~ ~~`PROTOCOL_VERSION` is 15 since~~ ~~`PROTOCOL_VERSION` is 16 since~~
 ~~`PROTOCOL_VERSION` is 17 since~~ ~~`PROTOCOL_VERSION` is 18 since~~ ~~`PROTOCOL_VERSION` is 19 since~~
-~~`PROTOCOL_VERSION` is 23 since~~ ~~`PROTOCOL_VERSION` is 24 since~~ `PROTOCOL_VERSION` is 25 since
+~~`PROTOCOL_VERSION` is 23 since~~ ~~`PROTOCOL_VERSION` is 24 since~~ ~~`PROTOCOL_VERSION` is 25 since~~
+~~`PROTOCOL_VERSION` is 26 since [Resolved #453](../appendix/resolved/key-named-for-every-table.md), below~~
+`PROTOCOL_VERSION` is 27 since
+[O203](../appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot), whose cluster nodes keep
+a sorted partition's live rows in its archive map, a `Counted` intent in its log and a counted slot in its pages, only
+once 27 is activated (`ROW_COUNTS_WIRE_VERSION`): a build before it ends its map's log at a counted chain's intent and
+strides a counted page's slots wrong. No frame moved at 27, so a cluster on 26 rolls onto it and can roll back until it
+activates. 26 came with [Resolved #453](../appendix/resolved/key-named-for-every-table.md), as said below. 25 came with
 [Resolved #378](../appendix/resolved/update-row-bound.md), whose cluster nodes put an update in a tablet group's log
 carrying the largest row its proposer holds, a bounded intent every copy refuses alike when the update would grow its
 row past it, only once 25 is activated (`ROW_BOUND_WIRE_VERSION`): a build before it reads no bounded intent. No frame
@@ -191,6 +198,7 @@ with it:
 | Chunk files, 15 to 16 | None a 15 cannot serve: no frame moved, and a holder sizes a chunk's file by its class only once 16 is activated, so every file is a whole chunk's. A coordinator of 16 stages a write that takes a chunk past its class whole either way ([F96](chunk-file-classes.md)) | A chunk's file may be shorter than its chunk. A coordinator of 15 would stage units past it, which its holder refuses by name, but a build below 16 is refused at the hello |
 | Control log, 16 to 17 | None a 16 applies otherwise: no frame moved, a progress's term is a field a 16 drops, and until 17 is activated a 17 sets the term aside as a 16 does and takes any member's progress ([Resolved #336](../appendix/resolved/restore-drives-fenced.md)) | A restore's group refuses a drive under an older lead or of a try retried since, never moves its phase back, and answers a drive behind it with the record (`RestoreAhead`); a build below 17 is refused at the hello |
 | Control log and client lane, 17 to 18 | None a 17 applies otherwise: no frame moved, and until 18 is activated an 18 grants no connection scans and commits no grant naming `scan`, its bootstrap's seed held to the same ([F151](scan-wire-version.md), [Resolved #404](../appendix/resolved/seeded-scan-grants.md)) | A cluster's node grants a client's connection `CLIENT_CAP_SCANS` and its control log commits `scan`; a build below 18 is refused at the hello |
+| Archive maps, 26 to 27 | None a 26 cannot read: no frame moved, and until 27 is activated a 27 counts no chain's rows, so its archive maps hold no `Counted` intent and every index page keeps the plain slots and the format word a 26 never reads ([O203](../appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)) | A node's merges keep a sorted partition's live rows: a `Counted` intent ends a 26's read of its intent log, and a page of counted slots is one a 26 strides wrong, so a node is never rolled back past it; a build below 27 is refused at the hello. A standalone node counts from its start, and is never rolled back past 27 once it has merged a sorted partition |
 | Archive maps, 18 to 19 | None an 18 cannot read: no frame moved, and until 19 is activated a 19 writes no fields record, so its archive maps hold no `Fields` intent and no index slot's fields bit ([F155](listing-fields-apart.md)) | A node's merges write fields records beside a bucket's rows: a `Fields` intent ends an 18's read of its intent log, and its index pages carry a bit an 18 cannot follow, so a node is never rolled back past it; a build below 19 is refused at the hello. A standalone node writes them from its start, and is never rolled back past 19 once it has merged a bucket's row |
 | Checkpoint and control files | Unchanged at 5 | Unchanged at 5 |
 | Storage marker | Format 3, unchanged | Format 3, unchanged |
@@ -304,6 +312,10 @@ into a new directory. The refusals say so now rather than naming a milestone.
   `CLIENT_WIRE_VERSION`, which went to 6 with it.
 - **A forward crosses only between nodes whose data lane grants `CAP_NAMED_BUNDLES_V1`**, since it carries a client's
   bundle whole and a bundle's bytes moved with the client wire (Resolved #453).
+- **No cluster node counts a chain's rows before wire 27 is activated** (`ArchiveMap::counts_rows`), since a build
+  before it reads a `Counted` intent as the end of its map's log and never reads a page's format word, so it would
+  stride a counted page's slots wrong. A writer that only copies a chain carries the count it had, which only an open
+  gate ever wrote ([O203](../appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)).
 - **`MIN_PEER_VERSION <= CLIENT_WIRE_VERSION <= PROTOCOL_VERSION`**, asserted at compile time.
 - **`apply_activate` reads the command's `members` and the members' phases, never the records'
   wire fields.** The records are not the same on every replica; the command is.

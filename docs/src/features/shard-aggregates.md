@@ -252,9 +252,11 @@ the first thing a caller asks.
   reads. A count kept as a row is still the way to count often ([tradeoffs](../future-work/scans/tradeoffs.md)).
 - **Where its devices' share holds a scan, a count gains little.** On the lab both a rows scan and a count of archived
   rows took the 970 EVOs' whole share of device time. A count ran at 1.53 times the rate on `Big`, from larger reads
-  and europa's pages, and at 1.02 times on `Keyword`'s small records ([on the lab](#on-the-lab)). Since O185 that
+  and europa's pages, and at 1.02 times on `Keyword`'s small records ([on the lab](#on-the-lab)). ~~Since O185 that
   holds of a sorted table's count alone, such as `Keyword`'s: an unsorted table's reads only its maps, and `Big`'s
-  ran 7.74 times as fast again.
+  ran 7.74 times as fast again.~~ Since O185 an unsorted table's count reads only its maps, and `Big`'s ran 7.74 times
+  as fast again; since [O203](../appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot) so does a sorted table's, but for a partition with new rows or a
+  fragment over its records.
 - ~~**A resident partition is still copied on the loop to be counted.** A count's resident pages pay the encode steps a
   page of rows does
   ([O184](../appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy)).~~
@@ -267,9 +269,11 @@ the first thing a caller asks.
   was archived and not read since. Folding it needs its archive.
 - ~~**An archived count reads every record.** No archive keeps a record's row count beside its key
   ([O185](../appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)).~~
-  Since O185 a count of an unsorted table reads none of its archived records, each entry its one row. **A sorted
-  table's archived count still reads every record**, since no slot keeps a chain's live rows
-  ([O203](../appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)).
+  Since O185 a count of an unsorted table reads none of its archived records, each entry its one row. ~~**A sorted
+  table's archived count still reads every record**, since no slot keeps a chain's live rows (O203).~~ Since
+  [O203](../appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot) a sorted table's reads none of a partition whose slot keeps its live rows either. It still
+  reads a partition with a fragment over its records, one written before its map counted rows, and, on a cluster, one
+  rewritten only in some pieces since (a piece merge has no count to carry where the old chain had none).
 - **A count no longer verifies an unsorted record it counts.** It reads none, so a record changed under its map is
   counted as its merge wrote it. Examples are the fixture's `ERASE` (a tombstone written as a record) and `CORRUPT`.
   A scrub finds them, as it always did; a count never was the check.
@@ -318,7 +322,10 @@ the first thing a caller asks.
   count's pages end where they did, and is never cut, since it holds nothing.
 - **An archived partition is counted from its entry only where the entry holds exactly the live rows a read would
   hand out** (O185). For an unsorted table that is every whole record, one row, and it holds only while a merge
-  prunes a deleted partition rather than archiving its tombstone. A table names its count only for a page that
+  prunes a deleted partition rather than archiving its tombstone. For a sorted table it is a chain whose slot keeps the
+  live rows of its base and pieces, with no fragment over them (O203): a merge removes a deleted row outright and
+  prunes an emptied piece, so its records hold no tombstone. A counted chain in pieces past the page's bytes is counted
+  whole and never cut. A table names its count only for a page that
   counts alone (`with_entry_rows`), after its capture and never inside its closure. A counted entry stands in its
   page's bound at its record's size, and nothing is drawn, paced or read for it.
 - **Keep a count's branch out of the unsorted capture's closure.** With one inside it, the compiler called the
@@ -498,7 +505,9 @@ capture. No scan arm of any round had one.
 | `a_counted_overlay_over_an_archived_record_is_planned_again` (`walk/reads.rs` tests) | O184: new rows over an archived record are handed out by their own count, never folded over the record |
 | `an_archived_partition_counted_from_its_entry_is_never_read` (`walk/reads.rs` tests) | O185: a count's archived partition its table counts from its entry is read, drawn or paced, hands out bytes, or stands otherwise in its page's bound |
 | `an_archived_partition_its_entry_does_not_count_is_read` (`walk/reads.rs` tests) | O185: an entry the table's count refuses, one a resident copy shadows, or a page of rows is counted from the entry rather than read |
-| `a_count_of_archived_unsorted_rows_reads_no_record` (`scan_aggregates.rs`) | O185: a count of archived sales reads their records, before or after deletes are merged, or a filter's count, a sum or a sorted table's count reads none |
+| `a_count_of_archived_unsorted_rows_reads_no_record` (`scan_aggregates.rs`) | O185: a count of archived sales reads their records, before or after deletes are merged, or a filter's count or a sum reads none; since O203, a sorted table's count reads them |
+| `an_archived_sorted_partition_counted_from_its_entry_is_never_read` (`walk/reads.rs` tests) | O203: a sorted count's chain its slot counts, whole or in pieces past the page's bytes, is read, drawn, cut, or stands otherwise in its page's bound, or one nothing counted is not read |
+| `a_count_of_archived_sorted_rows_reads_no_record` (`scan_aggregates.rs`) | O203: a count of archived readings, some in pieces, reads their records, or comes to other than a scan's rows beside new rows and deletes, or after they are merged |
 | `a_count_past_walk_max_limit_in_one_tablet_is_every_row` (`scan_aggregates.rs`) | O186: a count or a sum over a tablet of more partitions than a walk holds, resident or archived, misses or doubles a partition where a walk stops and the page reads on |
 | `a_capture_takes_no_more_keys_than_its_most_whatever_its_limit` (`shoal-core` `tables/walk.rs` tests) | O186: an aggregate's capture takes more than 10,000 resident keys in its one step of the loop, or its walk runs past the last it took |
 | `only_a_scan_pages_walk_asks_past_walk_max_limit` (`shoal-core` `shard/walk.rs` tests) | O186: a driver's or an admin read's walk is admitted past `WALK_MAX_LIMIT`, or an aggregate's refused past it |

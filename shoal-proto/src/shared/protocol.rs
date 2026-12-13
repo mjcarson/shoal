@@ -246,7 +246,14 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// read one, and every intent a build before it logged keeps its bytes. A bundle a client wrote crosses a forward
 /// only between nodes that grant [`peer::CAP_NAMED_BUNDLES_V1`], since its queries' bytes moved with
 /// [`CLIENT_WIRE_VERSION`].
-pub const PROTOCOL_VERSION: u8 = 26;
+///
+/// Went to 27 when a sorted partition's chain came to keep the live rows of its records in its archive map's slot, so
+/// a count takes it from the map and reads none of them
+/// ([O203](../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)).
+/// No frame moved: what moved is each node's own archive maps, their intent logs and their pages, which a build
+/// before it cannot read, so no node of a cluster counts a chain's rows until [`ROW_COUNTS_WIRE_VERSION`] is
+/// activated.
+pub const PROTOCOL_VERSION: u8 = 27;
 
 /// The wire version a cluster has to have activated before it accepts a conditional write
 ///
@@ -360,6 +367,14 @@ pub const ROW_BOUND_WIRE_VERSION: u8 = 25;
 /// ([item 453](../../../docs/src/appendix/resolved/key-named-for-every-table.md)). A read is held to its key's name
 /// on every build, and a standalone node judges every write before it logs it.
 pub const KEY_NAMED_WIRE_VERSION: u8 = 26;
+
+/// The wire version a cluster's nodes keep a sorted partition's live rows in its archive map at: below it every chain
+/// a merge, a pass or an install writes is logged and paged as a build before it reads them, since that build ends its
+/// map's intent log at a counted chain's intent and strides a page of counted slots wrong; past it each sorted chain
+/// is logged with its rows and paged in a slot that names them, which a count takes in place of its records
+/// ([O203](../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)).
+/// A standalone node counts every chain it writes from its start.
+pub const ROW_COUNTS_WIRE_VERSION: u8 = 27;
 
 /// The oldest wire version a peer of this build is spoken to
 ///

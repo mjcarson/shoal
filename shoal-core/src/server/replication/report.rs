@@ -1114,9 +1114,10 @@ pub enum ReplicationVerb {
     },
     /// How many partitions of a table this shard's map names, and how many have a fields record
     /// beside them ([F155](../../../../docs/src/features/listing-fields-apart.md)), the most
-    /// records any of them is written in, its base and pieces (O164), and the most runs of records
+    /// records any of them is written in, its base and pieces (O164), the most runs of records
     /// written back to back in one archive those lie in, past one once a merge kept some pieces where
-    /// they lay (O167)
+    /// they lay (O167), and how many keep the live rows of their base and pieces, with the rows they
+    /// keep ([O203](../../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
     FieldsRecords {
         /// The table
         table: TableId,

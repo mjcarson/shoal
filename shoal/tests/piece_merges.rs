@@ -298,3 +298,81 @@ async fn a_piece_that_fails_its_check_on_a_merge_read_is_refused_by_name() -> Re
     stop(pool).await?;
     Ok(())
 }
+
+/// Start a server, give its start's merge and the passes behind it a moment, and stop it
+///
+/// # Arguments
+///
+/// * `conf` - The server's settings
+async fn cycle(conf: &Conf) -> Result<(), TestError> {
+    let (_client, pool) = utils::start_with_conf::<MergesDb>(conf.clone()).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    stop(pool).await
+}
+
+/// An archive pass that moves a partition with a fragment over its record folds the fragment in and keeps the
+/// live rows the fold left, counted from the folded record, while the small partitions it moves alone keep the
+/// counts their entries held
+/// ([O203](../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_counts_a_chain_it_folds() -> Result<(), TestError> {
+    let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp_dir = utils::test_dir();
+    // an archive pass with no wait, so each start's passes run behind its merge
+    let mut conf = conf(&temp_dir);
+    let throughput = &mut conf.storage.default.filesystem.throughput_sensitive;
+    *throughput = throughput.clone().archive_pass_interval(Duration::ZERO);
+    // fillers small enough to be rewritten whole, never as a fragment, so their archive dies with each rewrite
+    let fillers = || -> Vec<Line> {
+        (0..400).flat_map(|doc| (0..5).map(move |seq| line(&format!("filler-{doc:03}"), seq))).collect()
+    };
+    let folded_key = line("folded", 0).get_partition_key();
+    // a document past the smallest record a fragment is written over, and the fillers, in one archive
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf.clone()).await?;
+    write_lines(&client, (0..20).map(|seq| line("folded", seq * 2)).collect()).await?;
+    write_lines(&client, fillers()).await?;
+    stop(pool).await?;
+    cycle(&conf).await?;
+    let first = chains_on_disk(temp_dir.path())[&folded_key].clone();
+    assert!(first.is_single(), "{first:?}");
+    assert_eq!(first.rows, Some(20), "a whole merge keeps its partition's rows: {first:?}");
+    // five lines more of it written over its archive unread, a fragment over its record once merged, each
+    // session's writes of their own, since a session's rewrite of the fillers beside them reads the partition
+    // back whole
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf.clone()).await?;
+    faults::blind_sorted_inserts(TableId::of("Line").0, true);
+    write_lines(&client, (0..5).map(|seq| line("folded", seq * 2 + 1)).collect()).await?;
+    faults::blind_sorted_inserts(TableId::of("Line").0, false);
+    stop(pool).await?;
+    cycle(&conf).await?;
+    let fragmented = chains_on_disk(temp_dir.path())[&folded_key].clone();
+    assert_eq!(fragmented.fragments.len(), 1, "the second batch was written as a fragment: {fragmented:?}");
+    assert_eq!(fragmented.rows, Some(20), "a fragment keeps its base's count: {fragmented:?}");
+    // the fillers written again elsewhere, so its record's archive holds it and little else live, and a pass of
+    // that archive folds the fragment into one record, its count the fold's
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf.clone()).await?;
+    write_lines(&client, fillers()).await?;
+    stop(pool).await?;
+    let mut folded = None;
+    for _ in 0..6 {
+        cycle(&conf).await?;
+        let now = chains_on_disk(temp_dir.path())[&folded_key].clone();
+        if now.fragments.is_empty() && now.base.archive != fragmented.base.archive {
+            folded = Some(now);
+            break;
+        }
+    }
+    let folded = folded.expect("no pass folded the chain");
+    assert!(folded.is_single(), "{folded:?}");
+    assert_eq!(folded.rows, Some(25), "the folded record's live rows: {folded:?}");
+    // and every filler, moved alone or merged whole, keeps its five
+    let chains = chains_on_disk(temp_dir.path());
+    assert_eq!(chains.len(), 401);
+    let uncounted: Vec<&ChainEntry> = chains.values().filter(|chain| chain.base.key != folded_key && chain.rows != Some(5)).collect();
+    assert!(uncounted.is_empty(), "fillers that do not keep their five rows: {uncounted:?}");
+    // and it reads back as written
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf).await?;
+    assert_eq!(count(&client, LineGet::new(vec!["folded".to_owned()])).await?, 25, "the folded document's lines");
+    stop(pool).await?;
+    Ok(())
+}

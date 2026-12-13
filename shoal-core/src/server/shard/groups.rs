@@ -5058,15 +5058,19 @@ where
                 return Some(Err(format!("no table has identity {table}")));
             };
             let Some(map) = self.table_map.archive_map(name) else {
-                return Some(Ok(serde_json::json!({ "partitions": 0, "fields": 0, "most_records": 0, "most_runs": 0 })));
+                return Some(Ok(serde_json::json!({
+                    "partitions": 0, "fields": 0, "most_records": 0, "most_runs": 0, "counted": 0, "counted_rows": 0
+                })));
             };
             let reply = reply.clone();
             glommio::spawn_local(async move {
                 // every partition the map names, those with a fields record beside their base, the
                 // most records a base and its pieces are, and the most runs they lie in, each run records
                 // written back to back in one archive, which a merge that kept some pieces where they lay
-                // leaves past one (O167)
+                // leaves past one (O167), and those that keep the live rows of their base and pieces with the
+                // rows they keep (O203)
                 let mut counts = (0u64, 0u64, 0u64, 0u64);
+                let mut counted = (0u64, 0u64);
                 let mut scan = map.scan_all();
                 let scanned = loop {
                     match scan.next().await {
@@ -5087,6 +5091,10 @@ where
                                 })
                                 .count();
                             counts.3 = counts.3.max(1 + breaks as u64);
+                            if let Some(rows) = chain.rows {
+                                counted.0 += 1;
+                                counted.1 += u64::from(rows);
+                            }
                         }
                         Ok(None) => break Ok(()),
                         Err(error) => break Err(format!("{error:?}")),
@@ -5094,7 +5102,14 @@ where
                 };
                 drop(scan);
                 let answer = scanned.map(|()| {
-                    serde_json::json!({ "partitions": counts.0, "fields": counts.1, "most_records": counts.2, "most_runs": counts.3 })
+                    serde_json::json!({
+                        "partitions": counts.0,
+                        "fields": counts.1,
+                        "most_records": counts.2,
+                        "most_runs": counts.3,
+                        "counted": counted.0,
+                        "counted_rows": counted.1,
+                    })
                 });
                 let _ = reply.send(answer);
             })

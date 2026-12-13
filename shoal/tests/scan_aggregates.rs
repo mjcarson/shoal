@@ -709,6 +709,94 @@ async fn wait_sales_archived(client: &Shoal<TallyDbClient>, pool: &ShoalPool<Tal
     }
 }
 
+/// Wait until a scan of every reading reads none of them from memory, as [`wait_sales_archived`] waits for the sales
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `pool` - The node
+async fn wait_readings_archived(client: &Shoal<TallyDbClient>, pool: &ShoalPool<TallyDb>) -> Result<(), TestError> {
+    // a scan of rows counts what it took from memory, until nothing is
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        let before = walks(pool);
+        readings_scanned(client).await?;
+        if walks(pool).scan.resident == before.scan.resident {
+            return Ok(());
+        }
+        assert!(std::time::Instant::now() < deadline, "the readings never left memory");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// A count of a sorted table read back from its archives takes each archived partition's live rows from its
+/// index slot and reads no record, those in pieces past a page's bytes among them, and comes to every row a scan
+/// hands out; with new readings over some sensors and readings deleted from others, a sensor in pieces among
+/// each, it still comes to every row; and once a restart merged them, every partition is counted from its slot
+/// again. A third restart reads them back, since a sensor whose deletes a start's log replayed stays resident
+/// past that start
+/// ([O203](../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot),
+/// [item 492](../../docs/src/appendix/known-issues.md#492-a-sorted-partition-whose-deletes-a-start-replays-stays-resident-past-it))
+#[tokio::test]
+async fn a_count_of_archived_sorted_rows_reads_no_record() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    // a node that evicts what it archived, whose merges cut a sensor past 64 KiB into pieces and write no
+    // fragment, so every partition a restart merges is a base and its pieces alone
+    let mut conf = utils::build_config(&temp_dir);
+    conf.resources.memory = 1;
+    let throughput = &mut conf.storage.default.filesystem.throughput_sensitive;
+    *throughput = throughput.clone().max_record_bytes(64 << 10).fragment_max_chain(0);
+    let (mut client, mut pool) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
+    // forty sensors of twenty readings, a record of about 20 KiB each, and four of 150, each in three records
+    let mut held: std::collections::BTreeSet<(u64, u64)> = std::collections::BTreeSet::new();
+    let shapes = (0..40u64).map(|sensor| (sensor, 20u64)).chain((100..104u64).map(|sensor| (sensor, 150u64)));
+    let readings: Vec<Reading> = shapes.flat_map(|(sensor, ats)| (0..ats).map(move |at| reading(sensor, at))).collect();
+    held.extend(readings.iter().map(|reading| (reading.sensor, reading.at)));
+    insert_readings(&client, &readings).await?;
+    // archived by the restart, which merges every log
+    pool.exit()?;
+    drop(client);
+    (client, pool) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
+    wait_readings_archived(&client, &pool).await?;
+    // every sensor counted from its slot alone, and a count of pages bounded far under a sensor in pieces too
+    let live = held.len() as u64;
+    let before = walks(&pool);
+    assert_eq!(readings_counted(&client, None).await?, live);
+    assert_eq!(readings_counted(&client, Some(16 << 10)).await?, live);
+    assert_eq!(reads_since(&before, &pool), 0, "a count of archived readings read their records");
+    assert_eq!(readings_scanned(&client).await?, live);
+    // new readings over a sensor of one record and one in pieces, and readings deleted from two others
+    let over: Vec<Reading> = [(1u64, 20u64..25), (101, 150..155)]
+        .into_iter()
+        .flat_map(|(sensor, ats)| ats.map(move |at| reading(sensor, at)))
+        .collect();
+    held.extend(over.iter().map(|reading| (reading.sensor, reading.at)));
+    insert_readings(&client, &over).await?;
+    for (sensor, at) in (0..5u64).map(|at| (2u64, at)).chain((0..10u64).map(|at| (102u64, at))) {
+        client.send_one(ReadingDelete::new(sensor, at)).await?;
+        held.remove(&(sensor, at));
+    }
+    let live = held.len() as u64;
+    assert_eq!(readings_counted(&client, None).await?, live);
+    assert_eq!(readings_scanned(&client).await?, live);
+    // a second restart merges them, and a third reads every sensor back from its archives, each counted from its
+    // slot again
+    for _ in 0..2 {
+        pool.exit()?;
+        drop(client);
+        let (restarted, started) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
+        (client, pool) = (restarted, started);
+    }
+    wait_readings_archived(&client, &pool).await?;
+    let before = walks(&pool);
+    assert_eq!(readings_counted(&client, None).await?, live);
+    assert_eq!(reads_since(&before, &pool), 0, "a count after the writes were merged read records");
+    assert_eq!(readings_scanned(&client).await?, live);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
 /// Wait until a scan of every tick reads none of them from memory, as [`wait_sales_archived`] waits for the sales
 ///
 /// # Arguments
@@ -782,9 +870,10 @@ async fn a_count_past_walk_max_limit_in_one_tablet_is_every_row() -> Result<(), 
 
 /// A count of an unsorted table read back from its archives takes each archived partition's one row from
 /// its index entry and reads no record, beside sales read back by gets, deleted and written since; after a
-/// second restart, which prunes the deleted sales from the map, it still reads none. A count of a filter,
-/// a sum and a sorted table's count still read their records, and every count comes to every row a scan
-/// hands out
+/// second restart, which prunes the deleted sales from the map, it still reads none. A count of a filter
+/// and a sum still read their records, ~~and a sorted table's count~~ which since
+/// [O203](../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)
+/// reads none either, and every count comes to every row a scan hands out
 /// ([O185](../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows))
 #[tokio::test]
 async fn a_count_of_archived_unsorted_rows_reads_no_record() -> Result<(), TestError> {
@@ -848,10 +937,11 @@ async fn a_count_of_archived_unsorted_rows_reads_no_record() -> Result<(), TestE
     let summed = total_of(&client, SaleScan::new(), Aggregates::new().sum(SaleAggregate::Units)).await?;
     assert_eq!(summed.rows, live);
     assert!(reads_since(&before, &pool) > 0, "a sum read no record");
-    // a sorted table's count reads its records, and comes to every row
+    // a sorted table's count takes each partition's live rows from its slot too since O203, and comes to every
+    // row
     let before = walks(&pool);
     assert_eq!(readings_counted(&client, None).await?, 600);
-    assert!(reads_since(&before, &pool) > 0, "a sorted table's count read no record");
+    assert_eq!(reads_since(&before, &pool), 0, "a sorted table's count of archived rows read their records");
     assert_eq!(readings_scanned(&client).await?, 600);
     // a second restart archives the new sales and prunes the deleted ones from the map
     pool.exit()?;

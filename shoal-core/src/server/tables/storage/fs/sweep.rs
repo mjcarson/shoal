@@ -295,7 +295,11 @@ async fn read_known(
                 MapIntent::DeleteArchive(id) => {
                     read.deleted.insert(id);
                 }
-                MapIntent::Remove(_) | MapIntent::Chain(_) | MapIntent::Pieces(_) | MapIntent::Fields(_) => (),
+                MapIntent::Remove(_)
+                | MapIntent::Chain(_)
+                | MapIntent::Pieces(_)
+                | MapIntent::Fields(_)
+                | MapIntent::Counted(_) => (),
             }
         }
     }
@@ -814,12 +818,14 @@ mod tests {
                         pieces: vec![],
                         fragments: vec![entry(2, fragment)],
                         fields: None,
+                        rows: None,
                     }),
                     MapIntent::of_chain(&ChainEntry {
                         base: entry(3, first),
                         pieces: vec![entry(3, piece)],
                         fragments: vec![],
                         fields: None,
+                        rows: None,
                     }),
                     MapIntent::of_chain(&ChainEntry::single(entry(4, kept)).with_fields(Some(entry(4, fields)))),
                 ],

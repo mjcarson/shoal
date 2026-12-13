@@ -362,9 +362,11 @@ pub struct ArchiveEntry {
 }
 
 /// What decides whether a table's merges write the formats a build before them cannot read: fields
-/// records ([F155](../../../../../../docs/src/features/listing-fields-apart.md)), and a partition in
+/// records ([F155](../../../../../../docs/src/features/listing-fields-apart.md)), a partition in
 /// more records than a slot names a cell each, its pieces packed
-/// ([O164](../../../../../../docs/src/appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones))
+/// ([O164](../../../../../../docs/src/appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones)),
+/// and a chain's live rows kept in its slot
+/// ([O203](../../../../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
 #[derive(Clone)]
 pub enum FieldsGate {
     /// A standalone node, whose archives no other build reads: always
@@ -408,6 +410,7 @@ pub enum MapIntentKinds {
     Chain,
     Pieces,
     Fields,
+    Counted,
 }
 
 /// An intent line for our map intent log
@@ -447,6 +450,13 @@ pub enum MapIntent {
     /// Boxed for `Pieces`' reason. A build before it reads a `Fields` frame as the end of the log,
     /// which is why no node writes a fields record until `FIELDS_WIRE_VERSION` is activated.
     Fields(Box<LoggedFields>),
+    /// A partition's whole chain with the live rows of its base and pieces its writer counted
+    /// ([O203](../../../../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)):
+    /// a sorted partition's, a whole record or in pieces, with any fragments over them
+    ///
+    /// Boxed for `Pieces`' reason. A build before it reads a `Counted` frame as the end of the log,
+    /// which is why no cluster node counts a chain's rows until `ROW_COUNTS_WIRE_VERSION` is activated.
+    Counted(Box<LoggedCounted>),
 }
 
 /// A chain as a `Chain` intent logs it: a base of one record and its fragments
@@ -489,6 +499,22 @@ pub struct LoggedFields {
     pub fields: ArchiveEntry,
 }
 
+/// A chain as a `Counted` intent logs it: a base, its pieces and fragments, and the live rows of the base
+/// and its pieces (O203)
+///
+/// Never change its fields: the bytes are pinned by `a_logged_counted_chain_is_pinned`.
+#[derive(Debug, Archive, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct LoggedCounted {
+    /// The partition's first record
+    pub base: ArchiveEntry,
+    /// The records its rows continue in after the base, in sort order
+    pub pieces: Vec<ArchiveEntry>,
+    /// The fragments written over the base and its pieces, oldest first
+    pub fragments: Vec<ArchiveEntry>,
+    /// The live rows of its base and pieces, never its fragments'
+    pub rows: u32,
+}
+
 /// A partition written as a base record, the pieces its rows continue in, and the fragments merged
 /// over them since
 ///
@@ -514,6 +540,11 @@ pub struct ChainEntry {
     pub fragments: Vec<ArchiveEntry>,
     /// The partition's fields record, beside a base of one record with nothing over it (F155)
     pub fields: Option<ArchiveEntry>,
+    /// The live rows of its base and pieces, as the writer that wrote them counted them, never its
+    /// fragments', which a count reads past; none where nothing counted them: an unsorted partition, one
+    /// written before its map counted rows, or one a writer could not count
+    /// ([O203](../../../../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
+    pub rows: Option<u32>,
 }
 
 impl ChainEntry {
@@ -524,13 +555,26 @@ impl ChainEntry {
     /// * `base` - Its record
     #[must_use]
     pub fn single(base: ArchiveEntry) -> Self {
-        // no pieces, nothing written over it and no fields record
+        // no pieces, nothing written over it, no fields record and nothing counted
         ChainEntry {
             base,
             pieces: Vec::new(),
             fragments: Vec::new(),
             fields: None,
+            rows: None,
         }
+    }
+
+    /// The same chain with the live rows of its base and pieces, or none (O203)
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - Its base's and pieces' live rows, if they were counted
+    #[must_use]
+    pub fn with_rows(mut self, rows: Option<u32>) -> Self {
+        // a count of its records as written, which a fragment over them never moves
+        self.rows = rows;
+        self
     }
 
     /// The same chain with a fields record beside it, or none
@@ -620,6 +664,7 @@ impl From<LoggedChain> for ChainEntry {
             pieces: Vec::new(),
             fragments: logged.fragments,
             fields: None,
+            rows: None,
         }
     }
 }
@@ -633,6 +678,7 @@ impl From<LoggedPieces> for ChainEntry {
             pieces: logged.pieces,
             fragments: logged.fragments,
             fields: None,
+            rows: None,
         }
     }
 }
@@ -646,20 +692,46 @@ impl From<LoggedFields> for ChainEntry {
             pieces: logged.pieces,
             fragments: logged.fragments,
             fields: Some(logged.fields),
+            rows: None,
+        }
+    }
+}
+
+impl From<LoggedCounted> for ChainEntry {
+    /// A logged chain with the live rows of its base and pieces (O203)
+    fn from(logged: LoggedCounted) -> Self {
+        // every record as it was logged, and its rows
+        ChainEntry {
+            base: logged.base,
+            pieces: logged.pieces,
+            fragments: logged.fragments,
+            fields: None,
+            rows: Some(logged.rows),
         }
     }
 }
 
 impl MapIntent {
     /// The intent that logs a partition's whole chain: `Chain` while its base is one record, so a
-    /// log holds the bytes it always held, `Pieces` once it continues in pieces, and `Fields` once a
-    /// fields record lies beside it (F155)
+    /// log holds the bytes it always held, `Pieces` once it continues in pieces, `Fields` once a
+    /// fields record lies beside it (F155), and `Counted` once its writer counted its rows (O203)
     ///
     /// # Arguments
     ///
     /// * `chain` - The chain
     #[must_use]
     pub fn of_chain(chain: &ChainEntry) -> Self {
+        // a counted chain has a form of its own, which no older build reads; only a sorted partition
+        // is counted, and only an unsorted one keeps a fields record
+        if let Some(rows) = chain.rows {
+            debug_assert!(chain.fields.is_none(), "a counted chain has no fields record");
+            return MapIntent::Counted(Box::new(LoggedCounted {
+                base: chain.base,
+                pieces: chain.pieces.clone(),
+                fragments: chain.fragments.clone(),
+                rows,
+            }));
+        }
         // a fields record has a form of its own, which no older build reads
         if let Some(fields) = chain.fields {
             return MapIntent::Fields(Box::new(LoggedFields {
@@ -683,7 +755,7 @@ impl MapIntent {
         }))
     }
 
-    /// The chain a `Chain`, a `Pieces` or a `Fields` intent logs, none for any other intent
+    /// The chain a `Chain`, a `Pieces`, a `Fields` or a `Counted` intent logs, none for any other intent
     #[must_use]
     pub fn chain(&self) -> Option<ChainEntry> {
         // any form of a whole chain
@@ -691,6 +763,7 @@ impl MapIntent {
             MapIntent::Chain(logged) => Some(ChainEntry::from(logged.clone())),
             MapIntent::Pieces(logged) => Some(ChainEntry::from((**logged).clone())),
             MapIntent::Fields(logged) => Some(ChainEntry::from((**logged).clone())),
+            MapIntent::Counted(logged) => Some(ChainEntry::from((**logged).clone())),
             MapIntent::DeleteArchive(_) | MapIntent::Entry(_) | MapIntent::Remove(_) => None,
         }
     }
@@ -728,6 +801,7 @@ impl MapIntent {
             MapIntent::Chain(_) => kind == MapIntentKinds::Chain,
             MapIntent::Pieces(_) => kind == MapIntentKinds::Pieces,
             MapIntent::Fields(_) => kind == MapIntentKinds::Fields,
+            MapIntent::Counted(_) => kind == MapIntentKinds::Counted,
         }
     }
 }
@@ -1077,6 +1151,10 @@ pub struct ArchiveContents {
     /// whole record in its place would end the chain. Nor is one with a fields record, which is
     /// moved with its chain so the fields record is made again or carried (F155).
     pub records: Vec<ArchiveEntry>,
+    /// The live rows of each of those records whose writer counted them, by partition
+    /// ([O203](../../../../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)),
+    /// which a move of the record carries, so the map holds what it held
+    pub rows: HashMap<u64, u32>,
     /// The chains with any record in the archive, base, piece, fragment or fields record
     pub chains: Vec<ChainEntry>,
 }
@@ -1511,6 +1589,7 @@ impl ArchiveMap {
                 MapIntent::Chain(chain) => Some(chain.base.key),
                 MapIntent::Pieces(chain) => Some(chain.base.key),
                 MapIntent::Fields(chain) => Some(chain.base.key),
+                MapIntent::Counted(chain) => Some(chain.base.key),
                 MapIntent::Remove(key) => Some(*key),
                 MapIntent::DeleteArchive(_) => None,
             })
@@ -1583,7 +1662,7 @@ impl ArchiveMap {
                     current.remove(&key);
                 }
                 // replayed above, as any form of a chain
-                MapIntent::Chain(_) | MapIntent::Pieces(_) | MapIntent::Fields(_) => {}
+                MapIntent::Chain(_) | MapIntent::Pieces(_) | MapIntent::Fields(_) | MapIntent::Counted(_) => {}
             }
         }
         // say so if a crash had left the log naming records that never reached disk
@@ -1880,13 +1959,14 @@ impl ArchiveMap {
         let mut scan = self.scan_all();
         while let Some((_, chain)) = scan.next().await? {
             if chain.is_single() && chain.fields.is_none() {
-                // a partition of one record goes with the archive its record is in
+                // a partition of one record goes with the archive its record is in, with its live rows
+                // where its writer counted them (O203)
                 if archives.contains(&chain.base.archive) {
-                    gathered
-                        .entry(chain.base.archive)
-                        .or_default()
-                        .records
-                        .push(chain.base);
+                    let contents = gathered.entry(chain.base.archive).or_default();
+                    contents.records.push(chain.base);
+                    if let Some(rows) = chain.rows {
+                        contents.rows.insert(chain.base.key, rows);
+                    }
                 }
                 continue;
             }
@@ -2084,6 +2164,26 @@ impl ArchiveMap {
             MAX_BASE_RECORDS
         } else {
             UNPACKED_BASE_RECORDS
+        }
+    }
+
+    /// Whether a merge, a pass or an install of this table counts the live rows of the chains it writes now
+    /// ([O203](../../../../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
+    ///
+    /// On a standalone node, and on a cluster node once
+    /// [`ROW_COUNTS_WIRE_VERSION`](crate::shared::protocol::ROW_COUNTS_WIRE_VERSION) is activated, since a
+    /// build before it ends its intent log at a counted chain's intent and strides a counted page's slots
+    /// wrong. A map no shard gated - one opened offline, by a rehome or a test - counts none. A writer that
+    /// copies a chain keeps whatever count it had, which only a gate that allowed it ever wrote.
+    #[must_use]
+    pub fn counts_rows(&self) -> bool {
+        // counted where the gate says every build that may read this map can read them
+        match self.fields_gate.get() {
+            None => false,
+            Some(FieldsGate::Standalone) => true,
+            Some(FieldsGate::Cluster(map)) => {
+                map.get().activated_wire >= crate::shared::protocol::ROW_COUNTS_WIRE_VERSION
+            }
         }
     }
 
@@ -3434,6 +3534,41 @@ mod tests {
         });
     }
 
+    /// A map counts the live rows of the chains it writes only where every build that may read it can read
+    /// them: never ungated, always on a standalone node, and on a cluster node once its map has the wire
+    /// that counts them activated
+    /// ([O203](../../../../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
+    #[test]
+    fn a_map_counts_rows_only_once_its_gate_allows() {
+        use crate::server::map::{MapCell, TabletMap};
+        use crate::shared::protocol::{KEY_NAMED_WIRE_VERSION, ROW_COUNTS_WIRE_VERSION};
+        use super::FieldsGate;
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let conf = table_conf(&temp_dir, ArchiveMapConf::default()).await;
+            // a map no shard gated counts nothing, and a standalone node's counts from its start
+            let ungated = ArchiveMap::new("Shard-0", "T", &conf).await.expect("a map");
+            assert!(!ungated.counts_rows(), "an ungated map counted rows");
+            ungated.set_fields_gate(FieldsGate::Standalone);
+            assert!(ungated.counts_rows(), "a standalone node counts from its start");
+            ungated.close_all().await.expect("a close");
+            // a cluster node's counts once its map has the wire activated, and not before
+            let at = |wire: u8| {
+                std::sync::Arc::new(TabletMap {
+                    activated_wire: wire,
+                    ..TabletMap::default()
+                })
+            };
+            let cell = MapCell::new(at(KEY_NAMED_WIRE_VERSION));
+            let clustered = ArchiveMap::new("Shard-1", "T", &conf).await.expect("a map");
+            clustered.set_fields_gate(FieldsGate::Cluster(cell.clone()));
+            assert!(!clustered.counts_rows(), "below the wire, nothing counted");
+            cell.install(at(ROW_COUNTS_WIRE_VERSION));
+            assert!(clustered.counts_rows(), "at the wire, counted");
+            clustered.close_all().await.expect("a close");
+        });
+    }
+
     /// A logged entry past the end of its archive is skipped, and the entry before it stands
     ///
     /// The shape a crash left under a build before [Resolved #159](../../../../../../docs/src/appendix/resolved/map-ahead-of-archive.md):
@@ -3462,6 +3597,7 @@ mod tests {
                     pieces: Vec::new(),
                     fragments: vec![],
                     fields: None,
+                    rows: None,
                 }],
             )
             .await;
@@ -3528,6 +3664,7 @@ mod tests {
                     pieces: Vec::new(),
                     fragments: vec![],
                     fields: None,
+                    rows: None,
                 }],
             )
             .await;
@@ -3580,18 +3717,21 @@ mod tests {
                     pieces: Vec::new(),
                     fragments: vec![at(1, 200)],
                     fields: None,
+                    rows: None,
                 }),
                 MapIntent::of_chain(&ChainEntry {
                     base: at(1, 16),
                     pieces: Vec::new(),
                     fragments: vec![at(1, 200), at(1, 400)],
                     fields: None,
+                    rows: None,
                 }),
                 MapIntent::of_chain(&ChainEntry {
                     base: at(2, 600),
                     pieces: Vec::new(),
                     fragments: vec![at(2, 800)],
                     fields: None,
+                    rows: None,
                 }),
                 MapIntent::entry(2, archive, 1000, 100),
                 MapIntent::of_chain(&ChainEntry {
@@ -3599,6 +3739,7 @@ mod tests {
                     pieces: Vec::new(),
                     fragments: vec![at(3, 1400)],
                     fields: None,
+                    rows: None,
                 }),
                 MapIntent::Remove(3),
             ] {
@@ -3619,6 +3760,7 @@ mod tests {
                     pieces: Vec::new(),
                     fragments: vec![at(1, 200), at(1, 400)],
                     fields: None,
+                    rows: None,
                 })
             );
             // a whole record ended partition 2's chain
@@ -3629,6 +3771,7 @@ mod tests {
                     pieces: Vec::new(),
                     fragments: vec![],
                     fields: None,
+                    rows: None,
                 })
             );
             // and a removal took partition 3 and its chain
@@ -3668,6 +3811,7 @@ mod tests {
                 pieces: Vec::new(),
                 fragments: vec![at(200)],
                 fields: None,
+                rows: None,
             }));
             // the next fragment lies past the archive's end: a crash between its write and its sync
             log.extend_from_slice(&framed(&MapIntent::of_chain(&ChainEntry {
@@ -3675,6 +3819,7 @@ mod tests {
                 pieces: Vec::new(),
                 fragments: vec![at(200), at(2048)],
                 fields: None,
+                rows: None,
             })));
             let map = ArchiveMap::new("Shard-0", "T", &conf).await.expect("a map");
             std::fs::write(&map.intent_path, &log).unwrap();
@@ -3730,6 +3875,7 @@ mod tests {
                 pieces: Vec::new(),
                 fragments: vec![at(9 << 52, 300_000, 32)],
                 fields: None,
+                rows: None,
             };
             map.set_chain(chain, held.as_ref());
             let held = map.chain_of(11 << 52).await.expect("a lookup");
@@ -3854,6 +4000,7 @@ mod tests {
                 pieces: Vec::new(),
                 fragments: vec![at(4 << 52, 9200)],
                 fields: None,
+                rows: None,
             };
             let held = map.chain_of(4 << 52).await.expect("a lookup");
             log.extend_from_slice(&framed(&MapIntent::of_chain(&chain)));
@@ -3924,6 +4071,7 @@ mod tests {
                 pieces: Vec::new(),
                 fragments: vec![at(3 << 52, fragmented, 64)],
                 fields: None,
+                rows: None,
             })));
             log.extend_from_slice(&framed(&MapIntent::Entry(at(2 << 52, kept, 2048))));
             log.extend_from_slice(&framed(&MapIntent::DeleteArchive(deleted)));
@@ -3971,6 +4119,7 @@ mod tests {
                 pieces: Vec::new(),
                 fragments: vec![at(3 << 52, lost, 128)],
                 fields: None,
+                rows: None,
             })));
             let map = ArchiveMap::new("Shard-0", "T", &conf).await.expect("a map");
             let intent_path = map.intent_path.clone();
@@ -4022,6 +4171,7 @@ mod tests {
                 pieces: Vec::new(),
                 fragments: vec![at(2, b, 16, 300)],
                 fields: None,
+                rows: None,
             };
             map.set_chain(chain.clone(), None);
             assert_eq!(map.chained_count(), 1);
@@ -4497,6 +4647,7 @@ mod tests {
             pieces: Vec::new(),
             fragments: vec![at(1000, 40), at(2000, 41)],
             fields: None,
+            rows: None,
         };
         // a chain of no pieces is logged as a `Chain`, byte for byte as the old build logged it
         let now = rkyv::to_bytes::<rkyv::rancor::Error>(&MapIntent::of_chain(&chain)).unwrap();
@@ -4522,6 +4673,7 @@ mod tests {
             pieces: vec![at(1000, 1 << 20), at(2_048_592, 512)],
             fragments: vec![at(3_000_000, 40)],
             fields: None,
+            rows: None,
         };
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&MapIntent::of_chain(&pieced)).unwrap();
         let read = rkyv::access::<super::ArchivedMapIntent, rkyv::rancor::Error>(&bytes)
@@ -4639,6 +4791,204 @@ mod tests {
         assert!(rkyv::access::<ArchivedOldIntent, rkyv::rancor::Error>(&whole).is_ok());
     }
 
+    /// A `Counted` intent's chain is the bytes of its fields in their order, so a log written today reads
+    /// back the same tomorrow
+    /// ([O203](../../../../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
+    #[test]
+    fn a_logged_counted_chain_is_pinned() {
+        use rkyv::{Archive, Serialize};
+        /// `LoggedCounted` as it was first written
+        #[derive(Archive, Serialize)]
+        struct PinnedCounted {
+            /// The base record
+            base: ArchiveEntry,
+            /// Its pieces
+            pieces: Vec<ArchiveEntry>,
+            /// The fragments over them
+            fragments: Vec<ArchiveEntry>,
+            /// The live rows of the base and its pieces
+            rows: u32,
+        }
+        let archive = Uuid::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+        let at = |offset: u64, size: usize| ArchiveEntry {
+            key: 17,
+            archive,
+            offset,
+            size,
+        };
+        let logged = super::LoggedCounted {
+            base: at(16, 1 << 20),
+            pieces: vec![at(1_048_608, 900_000)],
+            fragments: vec![at(2 << 20, 77)],
+            rows: 4_321,
+        };
+        let pinned = PinnedCounted {
+            base: at(16, 1 << 20),
+            pieces: vec![at(1_048_608, 900_000)],
+            fragments: vec![at(2 << 20, 77)],
+            rows: 4_321,
+        };
+        let now = rkyv::to_bytes::<rkyv::rancor::Error>(&logged).unwrap();
+        let first = rkyv::to_bytes::<rkyv::rancor::Error>(&pinned).unwrap();
+        assert_eq!(now.as_slice(), first.as_slice());
+    }
+
+    /// A build from before counted chains reads a `Counted` intent as no intent it knows, which is why no
+    /// cluster node counts a chain's rows until the wire that counts them is activated; a chain nothing
+    /// counted logs as it always did, and a counted one reads back with its rows
+    /// ([O203](../../../../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
+    ///
+    /// The mirror is the map's intent as it stood after fields records: the six variants it had.
+    #[test]
+    fn an_older_reader_stops_at_a_counted_intent() {
+        use rkyv::{Archive, Serialize};
+        /// A chain as `Chain` logs it
+        #[derive(Archive, Serialize)]
+        struct OldChain {
+            /// The base record
+            base: ArchiveEntry,
+            /// The fragments, oldest first
+            fragments: Vec<ArchiveEntry>,
+        }
+        /// A chain as `Pieces` logs it
+        #[derive(Archive, Serialize)]
+        struct OldPieces {
+            /// The base record
+            base: ArchiveEntry,
+            /// Its pieces
+            pieces: Vec<ArchiveEntry>,
+            /// The fragments over them
+            fragments: Vec<ArchiveEntry>,
+        }
+        /// A chain as `Fields` logs it
+        #[derive(Archive, Serialize)]
+        struct OldFields {
+            /// The base record
+            base: ArchiveEntry,
+            /// Its pieces
+            pieces: Vec<ArchiveEntry>,
+            /// The fragments over them
+            fragments: Vec<ArchiveEntry>,
+            /// The fields record
+            fields: ArchiveEntry,
+        }
+        /// The map's intent before counted chains
+        #[derive(Archive, Serialize)]
+        #[allow(dead_code)]
+        enum OldIntent {
+            /// An archive deleted
+            DeleteArchive(Uuid),
+            /// A whole record
+            Entry(ArchiveEntry),
+            /// A partition pruned
+            Remove(u64),
+            /// A whole chain
+            Chain(OldChain),
+            /// A chain in pieces
+            Pieces(Box<OldPieces>),
+            /// A chain with a fields record
+            Fields(Box<OldFields>),
+        }
+        let at = |offset: u64, size: usize| ArchiveEntry {
+            key: 3,
+            archive: Uuid::nil(),
+            offset,
+            size,
+        };
+        // a counted whole record, and counted pieces with a fragment over them
+        let single = ChainEntry::single(at(16, 900)).with_rows(Some(12));
+        let pieced = ChainEntry {
+            base: at(16, 900),
+            pieces: vec![at(1_000, 800)],
+            fragments: vec![at(2_000, 50)],
+            fields: None,
+            rows: Some(30),
+        };
+        // the archived intent kept its size, and an older reader refuses either counted frame
+        assert_eq!(
+            std::mem::size_of::<super::ArchivedMapIntent>(),
+            std::mem::size_of::<ArchivedOldIntent>()
+        );
+        for chain in [&single, &pieced] {
+            let intent = MapIntent::of_chain(chain);
+            assert!(intent.is_kind(super::MapIntentKinds::Counted));
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&intent).unwrap();
+            assert!(rkyv::access::<ArchivedOldIntent, rkyv::rancor::Error>(&bytes).is_err());
+            // and this build reads it back whole, its rows with it
+            let read = rkyv::from_bytes::<MapIntent, rkyv::rancor::Error>(&bytes).unwrap();
+            assert_eq!(read.chain().as_ref(), Some(chain));
+        }
+        // while a chain nothing counted logs as a build before it reads
+        for chain in [single.clone().with_rows(None), pieced.clone().with_rows(None)] {
+            let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&MapIntent::of_chain(&chain)).unwrap();
+            assert!(rkyv::access::<ArchivedOldIntent, rkyv::rancor::Error>(&bytes).is_ok());
+        }
+    }
+
+    /// A counted chain is replayed with its rows, a whole record and pieces under fragments alike, gathered
+    /// with them, its single record's rows beside its record, kept by a commit and an open, read back from
+    /// the index's counted pages, and ended by a whole record set over it with nothing counted
+    /// ([O203](../../../../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
+    #[test]
+    fn a_counted_chain_is_replayed_gathered_and_saved_with_its_rows() {
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let conf = table_conf(&temp_dir, ArchiveMapConf::default()).await;
+            committed(&conf, &[]).await;
+            let a = Uuid::new_v4();
+            std::fs::write(conf.get_archive_path("T").join(a.to_string()), vec![1u8; 16384]).unwrap();
+            let at = |key: u64, offset: u64, size: usize| ArchiveEntry {
+                key,
+                archive: a,
+                offset,
+                size,
+            };
+            // a counted whole record, counted pieces with a fragment over them, and a record nothing counted
+            let single = ChainEntry::single(at(1, 16, 900)).with_rows(Some(12));
+            let pieced = ChainEntry {
+                base: at(2, 1_024, 900),
+                pieces: vec![at(2, 2_048, 800)],
+                fragments: vec![at(2, 4_096, 50)],
+                fields: None,
+                rows: Some(30),
+            };
+            let plain = ChainEntry::single(at(3, 8_192, 700));
+            let mut log = Vec::new();
+            for intent in [
+                MapIntent::of_chain(&single),
+                MapIntent::of_chain(&pieced),
+                MapIntent::Entry(plain.base),
+            ] {
+                log.extend_from_slice(&framed(&intent));
+            }
+            let map = ArchiveMap::new("Shard-0", "T", &conf).await.expect("a map");
+            std::fs::write(&map.intent_path, log).unwrap();
+            map.close_all().await.expect("a close");
+            // replayed with their rows, the record nothing counted with none
+            let map = ArchiveMap::new("Shard-0", "T", &conf).await.expect("the map loads");
+            for chain in [&single, &pieced, &plain] {
+                assert_eq!(map.chain_of(chain.base.key).await.expect("a lookup").as_ref(), Some(chain));
+            }
+            // gathered: the counted record with its rows beside it, the chain whole with its own
+            let gathered = map.gather(&HashSet::from([a])).await.expect("a gather");
+            assert_eq!(gathered[&a].records, vec![single.base, plain.base]);
+            assert_eq!(gathered[&a].rows, std::collections::HashMap::from([(1, 12)]));
+            assert_eq!(gathered[&a].chains, vec![pieced.clone()]);
+            // a commit and an open keep them, read back from the index's pages
+            let mut writer = map.compact_map().await.expect("a save");
+            writer.close().await.expect("a close");
+            map.close_all().await.expect("a close");
+            let reopened = ArchiveMap::new("Shard-0", "T", &conf).await.expect("a map");
+            for chain in [&single, &pieced, &plain] {
+                assert_eq!(reopened.chain_of(chain.base.key).await.expect("a lookup").as_ref(), Some(chain));
+            }
+            // a whole record nothing counted set over a counted one ends its count
+            reopened.set_partition(1, at(1, 12_000, 600), Some(&single));
+            assert_eq!(reopened.chain_of(1).await.expect("a lookup").map(|chain| chain.rows), Some(None));
+            reopened.close_all().await.expect("a close");
+        });
+    }
+
     /// A partition's fields record is replayed with its chain or not at all, counted in its
     /// archive's bytes, its archive known, gathered as a chain, kept by a commit and an open, and
     /// dropped with its bytes by a whole record set over it (F155)
@@ -4745,6 +5095,7 @@ mod tests {
                 pieces: vec![at(5, b, 16, 1000), at(5, b, 1040, 500)],
                 fragments: vec![],
                 fields: None,
+                rows: None,
             };
             let chained = ChainEntry {
                 fragments: vec![at(5, a, 2000, 300)],

@@ -3989,6 +3989,7 @@ impl PendingWalk {
                     self.bounds.max_bytes,
                     page.bytes.saturating_add(page.passed),
                     page.covered.is_some(),
+                    state.is_counted(),
                 );
                 match fit {
                     Fit::Ends => {
@@ -6027,6 +6028,9 @@ enum Fit {
 /// * `max_bytes` - The page's bound of bytes
 /// * `held` - The bytes the page holds so far, the dead partitions it read past among them
 /// * `covered` - Whether the page has covered a key yet
+/// * `entry_counted` - Whether its archived records are counted from their entry, read by nothing
+///   ([O203](../../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
+#[allow(clippy::too_many_arguments)]
 fn page_fit(
     captured: Option<&Captured>,
     chain: Option<&ChainEntry>,
@@ -6035,6 +6039,7 @@ fn page_fit(
     max_bytes: u64,
     held: u64,
     covered: bool,
+    entry_counted: bool,
 ) -> Fit {
     // a page goes on inside a partition it cut before
     if resumed {
@@ -6060,11 +6065,12 @@ fn page_fit(
         return Fit::Ends;
     }
     // a sorted one in memory, or archived in more than a record, can be handed out part way; a counted
-    // one holds nothing to cut, and is counted whole however large (O184)
+    // one holds nothing to cut, and is counted whole however large (O184), as is an archived one its
+    // entry counts (O203)
     let cuts = sorted
         && match (captured, chain) {
             (Some(Captured::Planned { .. }), _) => true,
-            (None, Some(chain)) => !chain.is_single(),
+            (None, Some(chain)) => !chain.is_single() && !entry_counted,
             _ => false,
         };
     if known <= max_bytes || !cuts {
@@ -6141,6 +6147,7 @@ mod device_bytes_tests {
             pieces: Vec::new(),
             fragments: vec![record(20_008, 100), record(40_008, 5_000)],
             fields: None,
+            rows: None,
         };
         assert_eq!(chain_device_bytes(&chain, 512), DEVICE_BLOCK + DEVICE_BLOCK + 2 * DEVICE_BLOCK);
     }
@@ -7422,29 +7429,33 @@ mod fit_tests {
         // a page of 10,000 bytes holding 9,000, a key covered: 1,000 left
         let (max, held) = (10_000, 9_000);
         // a planned partition that fits, and one that does not, which ends the page
-        assert_eq!(page_fit(Some(&planned(900, false)), None, false, false, max, held, true), Fit::Whole);
-        assert_eq!(page_fit(Some(&planned(1_100, false)), None, false, false, max, held, true), Fit::Ends);
+        assert_eq!(page_fit(Some(&planned(900, false)), None, false, false, max, held, true, false), Fit::Whole);
+        assert_eq!(page_fit(Some(&planned(1_100, false)), None, false, false, max, held, true, false), Fit::Ends);
         // the page's first partition is handed out whatever it holds
-        assert_eq!(page_fit(Some(&planned(1_100, false)), None, false, false, max, held, false), Fit::Whole);
+        assert_eq!(page_fit(Some(&planned(1_100, false)), None, false, false, max, held, false, false), Fit::Whole);
         // an overlay is known by its own rows and the archive under them (item 476)
         let under = single(500);
-        assert_eq!(page_fit(Some(&planned(600, true)), Some(&under), false, false, max, held, true), Fit::Ends);
-        assert_eq!(page_fit(Some(&planned(600, false)), Some(&under), false, false, max, held, true), Fit::Whole);
+        assert_eq!(page_fit(Some(&planned(600, true)), Some(&under), false, false, max, held, true, false), Fit::Ends);
+        assert_eq!(page_fit(Some(&planned(600, false)), Some(&under), false, false, max, held, true, false), Fit::Whole);
         // a counted partition as its encoded copy would be, never cut however large (O184)
         let counted = Captured::Counted { rows: 3, overlay: false, estimate: 50_000 };
-        assert_eq!(page_fit(Some(&counted), None, false, true, max, 0, false), Fit::Whole);
-        assert_eq!(page_fit(Some(&counted), None, false, true, max, held, true), Fit::Ends);
+        assert_eq!(page_fit(Some(&counted), None, false, true, max, 0, false, false), Fit::Whole);
+        assert_eq!(page_fit(Some(&counted), None, false, true, max, held, true, false), Fit::Ends);
         // an archived partition by its chain's bytes
-        assert_eq!(page_fit(None, Some(&single(800)), false, false, max, held, true), Fit::Whole);
-        assert_eq!(page_fit(None, Some(&single(1_200)), false, false, max, held, true), Fit::Ends);
+        assert_eq!(page_fit(None, Some(&single(800)), false, false, max, held, true, false), Fit::Whole);
+        assert_eq!(page_fit(None, Some(&single(1_200)), false, false, max, held, true, false), Fit::Ends);
         // too large for any page: cut when sorted and in memory, or archived in more than a record
-        assert_eq!(page_fit(Some(&planned(20_000, false)), None, false, true, max, 0, false), Fit::Cut);
-        assert_eq!(page_fit(Some(&planned(20_000, false)), None, false, false, max, 0, false), Fit::Whole);
-        assert_eq!(page_fit(None, Some(&pieced(15_000)), false, true, max, 0, false), Fit::Cut);
-        assert_eq!(page_fit(None, Some(&single(30_000)), false, true, max, 0, false), Fit::Whole);
+        assert_eq!(page_fit(Some(&planned(20_000, false)), None, false, true, max, 0, false, false), Fit::Cut);
+        assert_eq!(page_fit(Some(&planned(20_000, false)), None, false, false, max, 0, false, false), Fit::Whole);
+        assert_eq!(page_fit(None, Some(&pieced(15_000)), false, true, max, 0, false, false), Fit::Cut);
+        assert_eq!(page_fit(None, Some(&single(30_000)), false, true, max, 0, false, false), Fit::Whole);
+        // an archived partition its entry counts is never cut however large, and ends a page it does not
+        // fit as a read of it would (O203)
+        assert_eq!(page_fit(None, Some(&pieced(15_000)), false, true, max, 0, false, true), Fit::Whole);
+        assert_eq!(page_fit(None, Some(&pieced(15_000)), false, true, max, held, true, true), Fit::Ends);
         // a shadow is handed out as it is, and a page going on inside a partition is cut
-        assert_eq!(page_fit(Some(&Captured::Shadow), None, false, true, max, held, true), Fit::Whole);
-        assert_eq!(page_fit(Some(&planned(10, false)), None, true, true, max, 0, true), Fit::Cut);
+        assert_eq!(page_fit(Some(&Captured::Shadow), None, false, true, max, held, true, false), Fit::Whole);
+        assert_eq!(page_fit(Some(&planned(10, false)), None, true, true, max, 0, true, false), Fit::Cut);
     }
 
     /// A held answer that needs no fold is the partition's capture as it stands, and any other is given

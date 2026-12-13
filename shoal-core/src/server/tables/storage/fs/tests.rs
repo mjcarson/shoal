@@ -901,6 +901,7 @@ fn a_read_follows_a_partition_a_pass_moved_under_it() {
             pieces: Vec::new(),
             fragments: Vec::new(),
             fields: None,
+            rows: None,
         };
         let moved = one_record(&map, Some(&chain)).await;
         assert_ne!(moved.archive, old.archive);
@@ -932,6 +933,7 @@ fn a_read_of_a_partition_pruned_under_it_finds_nothing() {
             pieces: Vec::new(),
             fragments: Vec::new(),
             fields: None,
+            rows: None,
         };
         map.remove_partition(7, Some(&chain));
         *map.active.borrow_mut() = Uuid::new_v4();
@@ -1366,6 +1368,7 @@ fn tablet_bytes_follow_the_map() {
             pieces: Vec::new(),
             fragments: Vec::new(),
             fields: None,
+            rows: None,
         };
         let archive = Uuid::new_v4();
         // nothing archived is nothing held
@@ -1593,6 +1596,7 @@ fn a_range_scan_returns_only_its_range() {
             pieces: Vec::new(),
             fragments: Vec::new(),
             fields: None,
+            rows: None,
         };
         map.remove_partition(removed, Some(&old));
         // the range's keys alone, ascending
@@ -1651,6 +1655,7 @@ fn a_range_scan_is_the_map_as_it_stood() {
             pieces: Vec::new(),
             fragments: Vec::new(),
             fields: None,
+            rows: None,
         };
         map.remove_partition(low + 2, Some(&old));
         std::fs::write(&map.intent_path, b"").unwrap();
@@ -1717,7 +1722,7 @@ fn a_moved_record_is_read_where_it_moved() {
         writer.sync().await.unwrap();
         writer.close().await.unwrap();
         let new = ArchiveEntry { key: moved, archive: second, offset: new_at, size: 64 };
-        let chain = |entry: ArchiveEntry| ChainEntry { base: entry, pieces: Vec::new(), fragments: Vec::new(), fields: None };
+        let chain = |entry: ArchiveEntry| ChainEntry { base: entry, pieces: Vec::new(), fragments: Vec::new(), fields: None, rows: None };
         map.set_partition(moved, new, Some(&chain(old)));
         map.remove_partition(gone, Some(&chain(gone_entry)));
         map.remove_archive(&first).await;

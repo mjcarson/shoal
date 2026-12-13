@@ -4027,7 +4027,7 @@ where
         clock.ended(CapturePart::View);
         let (delta_entries, runs) = archived.taken();
         let parts = clock.parts(resident.len(), delta_entries, runs, archived.took_ns());
-        Ok(PendingWalk::new(
+        let page = PendingWalk::new(
             bounds.clone(),
             end,
             resident,
@@ -4040,7 +4040,31 @@ where
             span: Self::walk_span,
         })
         .with_looked_up(looked_up)
-        .with_parts(parts))
+        .with_parts(parts);
+        // a count's archived partition whose slot names its live rows is taken from there and never
+        // read, as an unsorted one is
+        // ([O203](../../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
+        Ok(if bounds.counts {
+            page.with_entry_rows(Self::entry_rows)
+        } else {
+            page
+        })
+    }
+
+    /// An archived partition's live rows from its entry alone: those its slot names, where nothing was
+    /// written over its base and pieces, and none for anything else, which is read
+    /// ([O203](../../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
+    ///
+    /// A merge removes a deleted row outright and prunes an emptied piece or partition, so a base and its
+    /// pieces hold no tombstone and their count is every row a read of them hands out. A fragment lays rows
+    /// and tombstones over them that only a fold of it can count, so a chain with one is read.
+    ///
+    /// # Arguments
+    ///
+    /// * `chain` - Where the page's view says the partition's records are
+    fn entry_rows(chain: &crate::server::tables::storage::fs::map::ChainEntry) -> Option<u32> {
+        // the count its writer kept, where nothing lies over the records it counted
+        chain.rows.filter(|_| chain.fragments.is_empty())
     }
 
     /// Capture a loaded partition whole, as a page's capture takes it: new rows over an archive
@@ -5379,6 +5403,35 @@ where
             last_before = Some(last);
         }
         Ok(())
+    }
+
+    /// A sorted partition's live rows, every row it holds but a tombstone, which its archive map's slot
+    /// keeps once its gate allows
+    /// ([O203](../../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
+    fn live_rows(&self) -> Option<u32> {
+        // counted as a walk of it counts them, a tombstone left out; a count no slot names is none
+        let live = self.rows.values().filter(|row| matches!(row, MaybeRow::Row(_))).count();
+        u32::try_from(live).ok()
+    }
+
+    /// One archived record's live rows, as a walk's fold counts them (O203)
+    ///
+    /// # Arguments
+    ///
+    /// * `archived` - The record, validated
+    fn archived_rows(archived: &<Self as Archive>::Archived) -> Option<u32> {
+        // every row of it but a tombstone, which no merge writes
+        u32::try_from(archived.live_row_values().count()).ok()
+    }
+
+    /// One record's live rows, validated from its bytes as a decode of it would be (O203)
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The record's payload, at an archive's alignment
+    fn record_rows(bytes: &[u8]) -> Result<Option<u32>, ServerError> {
+        // checked as its archive, then counted as an archived record is
+        Ok(Self::archived_rows(<Self as RkyvSupport>::access(bytes)?))
     }
 
     /// The intent type to use

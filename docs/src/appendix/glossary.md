@@ -630,7 +630,9 @@ by `client.aggregate` or SHQL's `SCAN COUNT(*), SUM(f) ... FROM`, behind wire 20
 resident partition is counted at its capture
 ([O184](optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy)), and an
 unsorted table's archived one from its index entry, its record never read
-([O185](optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)).
+([O185](optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)), and a sorted table's from
+the live rows its index slot keeps
+([O203](optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)).
 
 **Scan class** — A table shard's third task queue, `ScanPriority:{shard}`, 100 shares at a 100 µs
 goal, below its high and medium queues, where a scan's page reads in *steps* of 64 KiB of work that

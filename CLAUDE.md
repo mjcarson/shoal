@@ -522,6 +522,7 @@ standalone node always has it.
 | 15 | schema extension | 24 | snapshot format 4, partitions in pieces |
 | | | 25 | updates bounded at apply (`RowTooLarge`) |
 | | | 26 | every table's writes named by their key (item 453) |
+| | | 27 | a sorted partition's live rows in its map (O203) |
 
 ### Wire protocol
 

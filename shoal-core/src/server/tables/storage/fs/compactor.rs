@@ -216,7 +216,7 @@ fn fields_worth_keeping(fields: Option<rkyv::util::AlignedVec>, whole: usize) ->
 /// # Arguments
 ///
 /// * `map` - The map
-/// * `entries` - The whole records written, drained
+/// * `entries` - The whole records written, each with its live rows where its writer counted them (O203), drained
 /// * `fields` - The fields records written, by partition, drained
 /// * `olds` - What the map held for each partition before the job
 /// * `stepped` - Whether it offers the core up between entries, which a merge's alone does: each of its
@@ -225,19 +225,20 @@ fn fields_worth_keeping(fields: Option<rkyv::util::AlignedVec>, whole: usize) ->
 ///   ([O192](../../../../../../docs/src/appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll))
 async fn repoint_whole(
     map: &ArchiveMap,
-    entries: &mut Vec<(u64, ArchiveEntry)>,
+    entries: &mut Vec<(u64, ArchiveEntry, Option<u32>)>,
     fields: &mut HashMap<u64, ArchiveEntry>,
     olds: &HashMap<u64, ChainEntry>,
     stepped: bool,
 ) {
-    // each whole record, with its fields record when the job wrote one, a merge's a step each
-    for (id, entry) in entries.drain(..) {
+    // each whole record, with its fields record when the job wrote one or its live rows when its writer
+    // counted them, a merge's a step each
+    for (id, entry, rows) in entries.drain(..) {
         if stepped {
             crate::server::steps::merge_step().await;
         }
         match fields.remove(&id) {
             Some(written) => map.set_chain(ChainEntry::single(entry).with_fields(Some(written)), olds.get(&id)),
-            None => map.set_partition(id, entry, olds.get(&id)),
+            None => map.set_chain(ChainEntry::single(entry).with_rows(rows), olds.get(&id)),
         }
     }
     // a fields record is only ever made beside a whole record of the same job
@@ -351,6 +352,8 @@ async fn active_writer<'a>(
 /// * `active` - The active archive the records are written to
 /// * `key` - The partition's key
 /// * `records` - Its records in sort order, never empty
+/// * `rows` - Their live rows, where the writer counted them
+///   ([O203](../../../../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
 #[allow(clippy::too_many_arguments)]
 async fn write_records(
     writer: &mut Option<DmaStreamWriter>,
@@ -360,6 +363,7 @@ async fn write_records(
     active: Uuid,
     key: u64,
     records: &[impl std::ops::Deref<Target = [u8]>],
+    rows: Option<u32>,
 ) -> Result<ChainEntry, ServerError> {
     // every record back to back, so a partition's records lie together for a read of them
     let mut written = Vec::with_capacity(records.len());
@@ -373,7 +377,7 @@ async fn write_records(
             size: record.len(),
         });
     }
-    stage_written(writer, map_writer, staged, key, written).await
+    stage_written(writer, map_writer, staged, key, written, rows).await
 }
 
 /// One record of a partition in pieces as a merge or a pass writes it: a record kept where it lies, or
@@ -419,6 +423,7 @@ impl<B: std::ops::Deref<Target = [u8]>> Slot<B> {
 /// * `active` - The active archive the new records are written to
 /// * `key` - The partition's key
 /// * `slots` - Its records in sort order, never empty
+/// * `rows` - Their live rows, where the writer counted them (O203)
 #[allow(clippy::too_many_arguments)]
 async fn write_slots<B: std::ops::Deref<Target = [u8]>>(
     writer: &mut Option<DmaStreamWriter>,
@@ -428,6 +433,7 @@ async fn write_slots<B: std::ops::Deref<Target = [u8]>>(
     active: Uuid,
     key: u64,
     slots: &[Slot<B>],
+    rows: Option<u32>,
 ) -> Result<ChainEntry, ServerError> {
     // each new record written after the one before, and each kept one named where it lies
     let mut written = Vec::with_capacity(slots.len());
@@ -446,7 +452,7 @@ async fn write_slots<B: std::ops::Deref<Target = [u8]>>(
             }
         }
     }
-    stage_written(writer, map_writer, staged, key, written).await
+    stage_written(writer, map_writer, staged, key, written, rows).await
 }
 
 /// A partition a merge writes, in the job's key order
@@ -457,7 +463,9 @@ enum Writing<T> {
     Fragment(T),
     /// A partition in pieces its batch was placed in, its records in order, those it kept named where they lie
     /// ([O167](../../../../../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole))
-    Pieces(Vec<Slot<rkyv::util::AlignedVec>>),
+    /// with their live rows where the job counted them
+    /// ([O203](../../../../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
+    Pieces(Vec<Slot<rkyv::util::AlignedVec>>, Option<u32>),
 }
 
 /// The most bytes a merge reads of its segment in one read: a buffered read's kernel copy is made as it is submitted,
@@ -585,7 +593,8 @@ impl KeyOrder {
 }
 
 /// Stage the intent naming a partition's records once they are written: an entry for one, a chain of
-/// pieces for more
+/// pieces for more, and a counted chain for either once its writer counted its rows
+/// ([O203](../../../../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
 ///
 /// # Arguments
 ///
@@ -594,12 +603,14 @@ impl KeyOrder {
 /// * `staged` - The job's staged intents
 /// * `key` - The partition's key
 /// * `written` - Its records in sort order, never empty
+/// * `rows` - Their live rows, where the writer counted them
 async fn stage_written(
     writer: &mut Option<DmaStreamWriter>,
     map_writer: &mut DmaStreamWriter,
     staged: &mut Vec<u8>,
     key: u64,
     mut written: Vec<ArchiveEntry>,
+    rows: Option<u32>,
 ) -> Result<ChainEntry, ServerError> {
     // the first record is the base and the rest its pieces
     if written.is_empty() {
@@ -613,9 +624,10 @@ async fn stage_written(
         pieces: written,
         fragments: Vec::new(),
         fields: None,
+        rows,
     };
-    // a whole record is an entry, and a partition in pieces its chain
-    let intent = if chain.pieces.is_empty() {
+    // a whole record nothing counted is an entry, and a partition in pieces or a counted one its chain
+    let intent = if chain.pieces.is_empty() && rows.is_none() {
         MapIntent::Entry(base)
     } else {
         MapIntent::of_chain(&chain)
@@ -1115,9 +1127,10 @@ pub struct FileSystemCompactor<T: IntentReadSupport<R>, R: PartitionKeySupport, 
     /// ([F76](../../../../../../docs/src/features/paged-archive-map.md)).
     olds: HashMap<u64, ChainEntry>,
     /// The partitions in pieces the job in progress rewrote only some pieces of, each its records in sort
-    /// order, every one it kept named where it lies, its batch already applied to the rest
+    /// order, every one it kept named where it lies, its batch already applied to the rest, with their live
+    /// rows where the job counted them (O203)
     /// ([O167](../../../../../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole))
-    pieces: HashMap<u64, Vec<Slot<rkyv::util::AlignedVec>>>,
+    pieces: HashMap<u64, (Vec<Slot<rkyv::util::AlignedVec>>, Option<u32>)>,
     /// What applying the batches of those partitions to their pieces discarded, which the job's apply
     /// reports with its own
     piece_stats: RecoveryStats,
@@ -1129,8 +1142,9 @@ pub struct FileSystemCompactor<T: IntentReadSupport<R>, R: PartitionKeySupport, 
     /// written as a base and the pieces its rows continue in
     /// ([F133](../../../../../../docs/src/features/bounded-records.md))
     max_record_bytes: usize,
-    /// The entries to add to our archive map after syncing writes
-    entries: Vec<(u64, ArchiveEntry)>,
+    /// The entries to add to our archive map after syncing writes, each with its live rows where its writer
+    /// counted them (O203)
+    entries: Vec<(u64, ArchiveEntry, Option<u32>)>,
     /// The fields records of the job in progress waiting to be written after its whole records
     /// ([F155](../../../../../../docs/src/features/listing-fields-apart.md))
     stretch: FieldsStretch,
@@ -1721,6 +1735,13 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         for (at, bytes) in touched {
             pieces.insert(at, T::decode(&bytes)?);
         }
+        // the partition's live rows less those of the pieces it rewrites, as they lie before anything
+        // lands in them, where its map keeps them and the chain had them; the rows they hold once
+        // rewritten are added back below, so the kept pieces need never be read (O203)
+        let mut rows = chain.rows.filter(|_| self.map.counts_rows());
+        for piece in pieces.values() {
+            rows = rows.zip(piece.live_rows()).and_then(|(rows, before)| rows.checked_sub(before));
+        }
         // each fragment cut where the pieces it was read past begin, each part folded into the piece it
         // lands in, oldest first; a part landing in a piece nothing touched holds no row, by the search
         let cuts = probed.cuts();
@@ -1750,7 +1771,11 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             }
             let batch = batches.remove(&at).unwrap_or_default();
             let records = match piece.apply_alone(key, batch, &mut self.piece_stats) {
-                Some(piece) => piece.into_records(self.max_record_bytes, cap)?,
+                Some(piece) => {
+                    // its rows once rewritten, added back
+                    rows = rows.zip(piece.live_rows()).and_then(|(rows, after)| rows.checked_add(after));
+                    piece.into_records(self.max_record_bytes, cap)?
+                }
                 None => Vec::new(),
             };
             cut.insert(at, records);
@@ -1772,7 +1797,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         }
         // kept as these records if they hold as a chain
         if pieces_hold(&slots, self.max_record_bytes, cap) {
-            self.pieces.insert(key, slots);
+            self.pieces.insert(key, (slots, rows));
             return Ok(());
         }
         // or every piece joined in order and written whole, cut again evenly
@@ -1931,7 +1956,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             let taken = match kind {
                 WritingKind::Whole => self.loaded.remove(&key).map(Writing::Whole),
                 WritingKind::Fragment => self.fragments.remove(&key).map(Writing::Fragment),
-                WritingKind::Pieces => self.pieces.remove(&key).map(Writing::Pieces),
+                WritingKind::Pieces => self.pieces.remove(&key).map(|(slots, rows)| Writing::Pieces(slots, rows)),
             };
             // every key was gathered from its map once, and only this loop takes it out
             let Some(writing) = taken else {
@@ -1971,7 +1996,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                 to_mark.push(key);
                 continue;
                 }
-                Writing::Pieces(slots) => {
+                Writing::Pieces(slots, rows) => {
                     self.phases.written += 1;
                     // the pieces it kept named where they lie and the rest written back to back, each new
                     // record of its size, its checksum and its bytes
@@ -1992,11 +2017,12 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                         active_id,
                         key,
                         &slots,
+                        rows,
                     )
                     .await?;
                     // one record left is an entry, more a chain of pieces, as a whole partition's are
                     if chain.pieces.is_empty() {
-                        self.entries.push((key, chain.base));
+                        self.entries.push((key, chain.base, chain.rows));
                     } else {
                         self.phases.pieces += chain.pieces.len() as u64;
                         self.chains.push(chain);
@@ -2017,6 +2043,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             } else {
                 None
             };
+            // its live rows, counted where its map keeps them, before it is cut into its records (O203)
+            let rows = if self.map.counts_rows() { partition.live_rows() } else { None };
             // serialize this partition as the records it is written in: one, or a base and the
             // pieces a large sorted one's rows continue in, each at most a record's bound
             let records = partition.into_records(self.max_record_bytes, self.map.base_records())?;
@@ -2035,6 +2063,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                 active_id,
                 key,
                 &records,
+                rows,
             )
             .await?;
             // a whole record is set as an entry, a partition in pieces as its chain
@@ -2047,7 +2076,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                         self.flush_fields(active_id).await?;
                     }
                 }
-                self.entries.push((key, chain.base));
+                self.entries.push((key, chain.base, chain.rows));
             } else {
                 self.phases.pieces += chain.pieces.len() as u64;
                 self.chains.push(chain);
@@ -2933,7 +2962,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                 let chain = self.install_pieces(active_id, key, &records).await?;
                 // a join cut again into one record is an entry, as any whole record is
                 if chain.pieces.is_empty() {
-                    self.entries.push((key, chain.base));
+                    self.entries.push((key, chain.base, chain.rows));
                 } else {
                     self.chains.push(chain);
                 }
@@ -2949,7 +2978,9 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             // archive it will be read back as, at its alignment
             let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
             aligned.extend_from_slice(&bytes);
-            <T as RkyvSupport>::access(&aligned)?;
+            let archived = <T as RkyvSupport>::access(&aligned)?;
+            // its live rows, counted from the record it validated where its map keeps them (O203)
+            let rows = if self.map.counts_rows() { T::archived_rows(archived) } else { None };
             // the entry a declared table's installed record makes, if it holds a live row (F165)
             if let (Some(_), Some(encode)) = (&order, encoder) {
                 let (mut encoding, mut cover) = (Vec::new(), Vec::new());
@@ -2981,6 +3012,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                 active_id,
                 key,
                 &records,
+                rows,
             )
             .await?;
             if chain.pieces.is_empty() {
@@ -2991,7 +3023,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                         self.flush_fields(active_id).await?;
                     }
                 }
-                self.entries.push((key, chain.base));
+                self.entries.push((key, chain.base, chain.rows));
             } else {
                 self.chains.push(chain);
             }
@@ -3096,6 +3128,14 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             .collect::<Result<Vec<_>, _>>()?;
         // and held, together, to what a merge's cut makes them
         T::check_pieces(key, &archived)?;
+        // their live rows, each record's counted as it was validated, where the map keeps them (O203)
+        let rows = if self.map.counts_rows() {
+            archived
+                .iter()
+                .try_fold(0u32, |sum, record| T::archived_rows(record).and_then(|rows| sum.checked_add(rows)))
+        } else {
+            None
+        };
         drop(archived);
         // a partition in more records than this map names is joined and cut again, as a merge would
         let aligned = if aligned.len() > self.map.base_records() {
@@ -3115,6 +3155,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             active,
             key,
             &aligned,
+            rows,
         )
         .await
     }
@@ -3521,7 +3562,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                 let mut fields = None;
                 let moved = match read {
                     Moved::Part(slots) => {
-                        // the records in archives it empties written back to back, the rest named where they lie
+                        // the records in archives it empties written back to back, the rest named where they lie,
+                        // its live rows as its chain held them, which a move never changes (O203)
                         let held = slots.iter().filter(|slot| matches!(slot, Slot::Kept(_))).count();
                         self.phases.kept += held as u64;
                         copied += slots
@@ -3529,7 +3571,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                             .filter(|slot| matches!(slot, Slot::New(_)))
                             .map(|slot| slot.size() as u64)
                             .sum::<u64>();
-                        write_slots(writer, map, map_writer, staged, active_id, key, &slots).await?
+                        write_slots(writer, map, map_writer, staged, active_id, key, &slots, chain.rows).await?
                     }
                     Moved::Records(records) => {
                         copied += records.iter().map(|record| record.len() as u64).sum::<u64>();
@@ -3538,16 +3580,23 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                         if keeps_fields && records.len() == 1 {
                             fields = fields_of_record::<T, R>(&records[0])?;
                         }
-                        write_records(writer, map, map_writer, staged, active_id, key, &records).await?
+                        // its records as they lie, and its live rows as its chain held them (O203)
+                        write_records(writer, map, map_writer, staged, active_id, key, &records, chain.rows).await?
                     }
                     Moved::Folded(folded) if T::CUTS_RECORDS && folded.len() > self.max_record_bytes => {
-                        let records = T::decode(&folded)?.into_records(self.max_record_bytes, self.map.base_records())?;
+                        // its fragments folded in, so its live rows are what the fold left, counted where the
+                        // map keeps them (O203)
+                        let partition = T::decode(&folded)?;
+                        let rows = if map.counts_rows() { partition.live_rows() } else { None };
+                        let records = partition.into_records(self.max_record_bytes, map.base_records())?;
                         copied += records.iter().map(|record| record.len() as u64).sum::<u64>();
-                        write_records(writer, map, map_writer, staged, active_id, key, &records).await?
+                        write_records(writer, map, map_writer, staged, active_id, key, &records, rows).await?
                     }
                     Moved::Folded(folded) => {
+                        // counted from the folded record where the map keeps them, validated once more (O203)
+                        let rows = if map.counts_rows() { T::record_rows(&folded)? } else { None };
                         copied += folded.len() as u64;
-                        write_records(writer, map, map_writer, staged, active_id, key, &[folded]).await?
+                        write_records(writer, map, map_writer, staged, active_id, key, &[folded], rows).await?
                     }
                 };
                 if moved.pieces.is_empty() {
@@ -3558,7 +3607,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                             self.flush_fields(active_id).await?;
                         }
                     }
-                    self.entries.push((key, moved.base));
+                    self.entries.push((key, moved.base, moved.rows));
                 } else {
                     self.chains.push(moved);
                 }
@@ -3568,6 +3617,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             // time, as a snapshot cut does
             // ([O74](../../../../../../docs/src/appendix/optimizations.md#o74-a-zen1-nodes-compactor-falls-hundreds-of-jobs-behind-under-the-bench))
             let map = self.map.clone();
+            // each record's live rows as its entry held them, which a move never changes (O203)
+            let counted = contents.rows;
             let mut reads = futures::stream::iter(contents.records)
                 .map(|entry| {
                     let map = map.clone();
@@ -3605,13 +3656,17 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                     Err(error) => return Err(error),
                 };
                 // what the map holds for it now, a record of its own: a partition in pieces is
-                // gathered as a chain, never here (F133)
-                let old = ChainEntry::single(entry);
+                // gathered as a chain, never here (F133); and its live rows, where it held them (O203)
+                let rows = counted.get(&entry.key).copied();
+                let old = ChainEntry::single(entry).with_rows(rows);
                 // a record past the bound, which only a build before F133 wrote, is cut into the
                 // records a merge writes it in as it moves, so old data converges on bounded
                 // records; the rest move as they lie
                 if T::CUTS_RECORDS && read.len() > self.max_record_bytes {
-                    let records = T::decode(&read)?.into_records(self.max_record_bytes, self.map.base_records())?;
+                    // its live rows from the partition it decodes, where the map keeps them (O203)
+                    let partition = T::decode(&read)?;
+                    let cut_rows = if self.map.counts_rows() { partition.live_rows() } else { rows };
+                    let records = partition.into_records(self.max_record_bytes, self.map.base_records())?;
                     if records.len() > 1 {
                         copied += records.iter().map(|record| record.len() as u64).sum::<u64>();
                         let moved = write_records(
@@ -3622,6 +3677,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                             active_id,
                             entry.key,
                             &records,
+                            cut_rows,
                         )
                         .await?;
                         self.phases.pieces += moved.pieces.len() as u64;
@@ -3643,10 +3699,15 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                 // update our entries info
                 entry.archive = active_id;
                 entry.offset = start;
-                // wrap our entry in a map intent
-                let intent = MapIntent::Entry(entry);
-                // stage this map intent, for the intent log once the record is durable
-                let entry = stage_map_intent!(self.staged, intent, Entry);
+                // wrap our entry in a map intent: an entry, or the counted chain of one record its entry
+                // was, its rows unchanged by the move (O203)
+                if rows.is_some() {
+                    stage_intent(&mut self.staged, &MapIntent::of_chain(&ChainEntry::single(entry).with_rows(rows)))?;
+                } else {
+                    let intent = MapIntent::Entry(entry);
+                    // stage this map intent, for the intent log once the record is durable
+                    stage_map_intent!(self.staged, intent, Entry);
+                }
                 // a long rewrite writes what it staged early, its records first
                 bound_staged(&mut self.writer, &mut self.map_writer, &mut self.staged).await?;
                 // a record of a row that keeps bytes apart gains its fields record as it moves, so
@@ -3660,7 +3721,7 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                     }
                 }
                 // add this entry to our entries list
-                self.entries.push((entry.key, entry));
+                self.entries.push((entry.key, entry, rows));
                 olds.insert(entry.key, old);
                 // a pass that copied its budget stops here, inside the archive if it
                 // has to: one archive can hold hundreds of megabytes, and a pass held a

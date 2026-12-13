@@ -3352,6 +3352,22 @@ threads where `resources.io_worker_cpus` says. Two pieces were left out on purpo
   ([O171](optimizations.md#o171-a-nodes-syncs-sent-from-fewer-cpus-go-through-fewer-of-its-drives-queues)
   lists the candidates).
 
+### Counts for chains written before wire 27
+
+[O203](optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot) keeps a sorted partition's live
+rows in its index slot as each writer writes it, so a count reads none of its records. A chain written before the
+wire, or by a standalone build before O203, has no count, and gains one only when a whole merge, an install or a
+folding pass writes it. Two pieces were left out on purpose:
+
+- **A piece merge over an uncounted chain counts nothing.** It rewrites only the pieces its batch lands in, and its
+  count is the old one less and plus theirs, so with no old count it has none. Counting the kept pieces would read
+  them all, which is what [O167](optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole)
+  stopped. A large partition written to only a piece at a time stays read by a count.
+- **A pass that moves an uncounted chain's records as they lie copies its none.** It reads every record it moves, so
+  it could count them, at a validation a record (several GB a second in release), a pass's records once read off a
+  sixteen-byte boundary copied to one first, as `fields_of_record` does. Nothing measured how many uncounted chains
+  an upgraded cluster keeps, or what counting them would buy its counts.
+
 ### Overriding a nested configuration key from the environment
 
 `Conf::from_file` overlays `config::Environment::with_prefix("shoal")` with no separator, so

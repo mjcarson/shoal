@@ -145,8 +145,9 @@ log-structured merge of sorted runs:
 archive as a number into the index's table of archive ids, a `u32` size, a `u64` offset), where it
 was a 40 byte `ArchiveEntry` repeating the key. Readers are handed an `ArchiveEntry` built from
 the slot, and the saved map holds the slots and the table.~~ O83's slot layout lives on in the
-page: an entry is 28 bytes on disk, its archive a number into the run's own table, and a reader
-is handed an `ArchiveEntry` built from it. What a partition costs in memory is its filter's bits,
+page: an entry is 28 bytes on disk, or 32 in a page that keeps its chains' live rows
+([O203](../appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)), its archive a
+number into the run's own table, and a reader is handed an `ArchiveEntry` built from it. What a partition costs in memory is its filter's bits,
 about a byte and a quarter, where it was about fifty bytes.
 
 **A lookup answers as of its start.** `probe` is synchronous and says `Absent`, `Found` or
@@ -281,7 +282,7 @@ three times in `compact_archives` and `shutdown` (`.../fs/compactor.rs:390-407`,
 `:502-519`) — the same fifteen lines repeated. A `DeleteArchive` variant call would collapse
 them.
 
-~~Two intent kinds~~ ~~Four intent kinds~~ Five intent kinds, new ones appended:
+~~Two intent kinds~~ ~~Four intent kinds~~ ~~Five intent kinds~~ Seven intent kinds, new ones appended:
 
 ```rust
 pub enum MapIntent {
@@ -290,6 +291,8 @@ pub enum MapIntent {
     Remove(u64),
     Chain(LoggedChain),          // F61: the base and every fragment, oldest first
     Pieces(Box<LoggedPieces>),   // F133: the base, its pieces, then its fragments
+    Fields(Box<LoggedFields>),   // F155: a chain with a fields record beside its base
+    Counted(Box<LoggedCounted>), // O203: a chain with the live rows of its base and pieces
 }
 ```
 
@@ -298,6 +301,12 @@ intent, boxed so the archived enum is no larger than it was: a reader finds a fr
 enum's size, and a larger one would read every frame an older build logged as no intent. A chain
 without pieces is still a `Chain`, the bytes it always was (`LoggedChain` is the old `ChainEntry`
 field for field).
+
+Since [O203](../appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot) a chain whose
+writer counted its live rows is a `Counted` intent, a whole record or in pieces, its fragments with it. `rows` is the
+live rows of the base and its pieces, never of a fragment, which a count reads past. Only a sorted partition is
+counted, and only once its map's gate allows: a standalone node always, a cluster node once wire 27 is activated,
+since a build before it reads a `Counted` frame as the end of its log. A chain nothing counted logs as it always did.
 
 `Chain` names the whole chain rather than the fragment added, so replaying an intent log twice,
 which a crash between a map save and the log's deletion does, lands on the same chain. A chain
@@ -313,8 +322,9 @@ Since F76 there is no snapshot of the whole map. A **run** is written once, by a
 delta or a merge of two runs, and never changed:
 
 ```text
-page     [checksum u64][entries u16][fragments u16][reserved u32]
+page     [checksum u64][entries u16][fragments u16][format u32]
          [key u64][offset u64][archive u32][size u32][first fragment u16][fragments u8][flags u8]  × entries
+counted  the same slot, then [rows u32], × entries, in a page whose format is 1                    (O203)
          [offset u64][archive u32][size u32]                                                       × fragments
 packed   [offset u64][archive u32][records u32] then [size u32] × 4 a cell                       a run's cells (O164)
 run      [page 0][page 1]...[page n-1][footer, padded to a page]
@@ -325,7 +335,11 @@ trailer  [footer offset u64][footer length u64][footer checksum u64][b"SHOALRUN"
 `fs/index/page.rs`, `fs/index/run.rs`
 
 Every slot is the same length, so a lookup is a binary search of the page as it was read; a page
-holds about 145 entries. A slot's later records are its pieces, its fragments and its fields record, a
+holds about 145 entries. A page that holds any chain whose writer counted its live rows lays every slot out 32
+bytes long, the rows after the flags (`u32::MAX` for a chain nothing counted beside them), and says so in its
+header's format word, which every page before it left zero: about 127 entries a page. A page with no counted chain
+is the bytes it always was, so an unsorted table's map never changes, and a page naming a format past this build's
+is `MapCorruption` ([O203](../appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)). A slot's later records are its pieces, its fragments and its fields record, a
 16-byte cell each, except where its pieces are packed: bit 14 of its first fragment set, its flags'
 seven bits counting runs, each run a head cell and its records' sizes four a cell, every record after a
 run's first where `write_record` lays it after the one before

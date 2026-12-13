@@ -230,7 +230,10 @@ whole first.
   piece's archive, or a pass deletes it as empty and the sweep removes it as an orphan.
 - **A piece holds only rows after the record before it, and no tombstone.** Folding a piece as a
   fragment adds its rows, which is what lets `fold_chain` and the merge's fold take pieces unchanged.
-  A writer that cut a partition anywhere but between rows in sort order breaks every reader.
+  A writer that cut a partition anywhere but between rows in sort order breaks every reader. Since
+  [O203](../appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot) a chain's slot keeps
+  the live rows of its base and pieces, which a count hands out unread, so a piece with a tombstone would be
+  counted wrong too.
 - **`MapIntent` is append only and no larger than it was.** Its archived size is where a reader finds
   an old frame's root. A new variant whose payload is larger than every old one is boxed.
   `LoggedChain`'s fields never change.

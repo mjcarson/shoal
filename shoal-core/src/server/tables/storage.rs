@@ -660,6 +660,42 @@ pub trait IntentReadSupport<T: RkyvSupport>: Sized + RkyvSupport + PartitionSupp
         Ok(())
     }
 
+    /// How many live rows this partition holds, which a writer that archives it keeps in its archive map's
+    /// slot so a count takes them from there; none for a type that keeps no count
+    /// ([O203](../../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)).
+    /// The default keeps none: an unsorted partition is one row, which a count takes from its entry
+    /// alone ([O185](../../../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)).
+    fn live_rows(&self) -> Option<u32> {
+        // a type with no count to keep
+        None
+    }
+
+    /// How many live rows one archived record of this partition holds, which an install and an archive
+    /// pass count from a record they hold validated; none for a type that keeps no count (O203)
+    ///
+    /// # Arguments
+    ///
+    /// * `archived` - The record, validated
+    fn archived_rows(_archived: &<Self as Archive>::Archived) -> Option<u32> {
+        // a type with no count to keep
+        None
+    }
+
+    /// How many live rows one record of this partition holds, validated from its bytes, which an archive
+    /// pass counts a chain it folded by; none for a type that keeps no count (O203)
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The record's payload, at an archive's alignment
+    ///
+    /// # Errors
+    ///
+    /// Fails if the bytes are not a partition of this type.
+    fn record_rows(_bytes: &[u8]) -> Result<Option<u32>, ServerError> {
+        // a type with no count to keep reads nothing
+        Ok(None)
+    }
+
     /// Whether a partition of this type is ever archived with a fields record beside it: its row
     /// keeps some of its bytes apart, which a walk of fields alone never reads
     /// ([F155](../../../../docs/src/features/listing-fields-apart.md)). A bucket's `ObjectMeta`

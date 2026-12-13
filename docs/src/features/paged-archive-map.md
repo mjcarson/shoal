@@ -66,7 +66,11 @@ a `PagedIndex` (`shoal-core/src/server/tables/storage/fs/index/`) in place of th
   as runs, a head cell (the first record's offset and archive, and the run's count) and the records' sizes four a
   cell, its flags counting the runs; a run's later offsets are where `write_record` lays each record after the one
   before. A base then continues in up to 944 pieces with room for sixteen fragments, and a page without a packed
-  chain is the bytes it always was.
+  chain is the bytes it always was. Since
+  [O203](../appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot) a page holding a
+  chain whose writer counted its live rows lays every slot out 32 bytes long, the rows after the flags, and names
+  format 1 in its header's last word, which every page before it left zero: about 127 partitions a page. A page with no
+  counted chain, every page of an unsorted table's map among them, is the bytes it always was.
 - **A page cache**, the least recently used pages point lookups read.
 - **The manifest**, `maps/Shard-N`: the runs it is made of, the next run's id, and what the map
   counts (`all_archives`, bytes, partitions and chains per tablet, live bytes per archive).

@@ -244,6 +244,33 @@ fn key_of(doc: &str) -> u64 {
     line(doc, 0, "").get_partition_key()
 }
 
+/// Hold every chain read off disk to the live rows it keeps, and answer how many it held: every chain here was
+/// written by a node that counts them, so one with nothing over its base and pieces keeps every line the model
+/// holds of its document, and one with fragments over them still keeps its base's and pieces' count
+/// ([O203](../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
+///
+/// # Arguments
+///
+/// * `chains` - The chains on disk, by partition key
+/// * `model` - What the table holds
+/// * `when` - What the chains were last written by, for a failure
+fn assert_counts(chains: &BTreeMap<u64, ChainEntry>, model: &Model, when: &str) -> usize {
+    let mut held = 0;
+    for (doc, lines) in model {
+        // a document of no lines is pruned, and one of another shard's map is not read here
+        let Some(chain) = chains.get(&key_of(doc)) else {
+            continue;
+        };
+        if chain.fragments.is_empty() {
+            assert_eq!(chain.rows, Some(lines.len() as u32), "{doc}'s live rows {when}: {chain:?}");
+        } else {
+            assert!(chain.rows.is_some(), "{doc}'s base and pieces counted under its fragments {when}: {chain:?}");
+        }
+        held += 1;
+    }
+    held
+}
+
 /// Start a server, give its start's merge and the passes behind it a moment, and stop it
 ///
 /// # Arguments
@@ -302,6 +329,8 @@ async fn a_partition_past_the_bound_is_written_in_bounded_records() -> Result<()
     assert!(big.fragments.is_empty());
     assert!(big.base_records().all(|record| record.size <= BOUND), "{big:?}");
     assert!(chains[&key_of("small")].is_single());
+    // each whole merge kept its partition's live rows, in pieces and in one record (O203)
+    assert_eq!(assert_counts(&chains, &model, "by a whole merge"), 2);
     // read off disk, nothing resident after a start, in place a record after another
     let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
     assert_reads(&client, &model, "big", "in pieces").await?;
@@ -322,6 +351,8 @@ async fn a_partition_past_the_bound_is_written_in_bounded_records() -> Result<()
     assert!(big.pieces.len() >= 3, "a fragment kept the pieces it was written over: {big:?}");
     assert_eq!(big.fragments.len(), 1, "the batch was written as a fragment: {big:?}");
     assert!(big.records().all(|record| record.size <= BOUND), "{big:?}");
+    // and the count of the base and pieces under it, which a fragment never moves (O203)
+    assert_eq!(big.rows, Some(600), "a fragment kept its base's count: {big:?}");
     let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
     assert_reads(&client, &model, "big", "with a fragment over its pieces").await?;
     // an update ends its chain: its fragment's rows and the update merged into the pieces they land in,
@@ -341,6 +372,8 @@ async fn a_partition_past_the_bound_is_written_in_bounded_records() -> Result<()
     let big = &chains[&key_of("big")];
     assert!(big.pieces.len() >= 3 && big.fragments.is_empty(), "{big:?}");
     assert!(big.base_records().all(|record| record.size <= BOUND), "{big:?}");
+    // the count less the rewritten pieces' rows before and plus theirs after, its fragment's among them (O203)
+    assert_eq!(assert_counts(&chains, &model, "by a piece merge over a fragment"), 2);
     // and it all reads back after another restart, as written
     let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
     assert_reads(&client, &model, "big", "its chain merged").await?;
@@ -416,6 +449,9 @@ async fn an_archive_pass_moves_pieces_and_cuts_a_whole_record() -> Result<(), Te
     assert_eq!(moved.pieces.len(), pieced.pieces.len(), "its records moved as they lay");
     let sizes = |chain: &ChainEntry| chain.base_records().map(|record| record.size).collect::<Vec<_>>();
     assert_eq!(sizes(&moved), sizes(&pieced));
+    // every partition the passes moved keeps its count: one cut from a whole record, records moved as they lay,
+    // and single records gathered alone (O203)
+    assert_eq!(assert_counts(&chains_on_disk(temp_dir.path()), &model, "by the passes"), 42);
     // and everything reads back as written
     let (client, pool) = utils::start_with_conf::<PiecesDb>(bounded).await?;
     for doc in ["legacy", "pieced", "filler-00", "filler-39"] {
@@ -809,6 +845,8 @@ async fn a_rehome_moves_every_record_of_a_partition_in_pieces() -> Result<(), Te
         assert_reads(&client, &model, doc, "after a rehome").await?;
     }
     stop(pool).await?;
+    // and the first executor's partitions, those it took in among them, keep their counts (O203)
+    assert!(assert_counts(&chains_on_disk(temp_dir.path()), &model, "by a rehome") > 0);
     Ok(())
 }
 
@@ -1239,16 +1277,100 @@ fn most_records(pool: &ShoalPool<PiecesDb>) -> Result<u64, TestError> {
     Ok(most)
 }
 
+/// How many partitions of the table a node's maps keep the live rows of, and the rows they keep
+/// ([O203](../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn counted_of(pool: &ShoalPool<PiecesDb>) -> Result<(u64, u64), TestError> {
+    use shoal::server::replication::ReplicationVerb;
+    let mut counted = (0, 0);
+    for answer in pool.replication_verb(ReplicationVerb::FieldsRecords { table: TableId::of("Line") })? {
+        let answer = answer.expect("a shard reads its map");
+        counted.0 += answer["counted"].as_u64().unwrap_or(0);
+        counted.1 += answer["counted_rows"].as_u64().unwrap_or(0);
+    }
+    Ok(counted)
+}
+
+/// Seal the node's WAL segments and merge them until its maps keep the live rows of at least some partitions,
+/// and answer what they keep
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `partitions` - The partitions to wait for
+fn counted_at_least(pool: &ShoalPool<PiecesDb>, partitions: u64) -> Result<(u64, u64), TestError> {
+    use shoal::server::replication::ReplicationVerb;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        // every segment sealed and handed to its compactor, then a moment for the merge
+        pool.replication_verb(ReplicationVerb::Rotate)?;
+        pool.replication_verb(ReplicationVerb::Compact)?;
+        std::thread::sleep(Duration::from_millis(500));
+        let counted = counted_of(pool)?;
+        if counted.0 >= partitions {
+            return Ok(counted);
+        }
+        assert!(Instant::now() < deadline, "the maps never counted {partitions} partitions: {counted:?}");
+    }
+}
+
+/// The ports of the cluster of one the counted rows' row starts, under 32768 (O203)
+const COUNTED_PORTS: (u16, u16) = (23_805, 23_806);
+
+/// A cluster node keeps no partition's live rows in its map until the wire that counts them is activated,
+/// since a build before it ends its map's intent log at a counted chain's intent and strides a page of
+/// counted slots wrong, and keeps them for every partition it writes whole after, in pieces and in one
+/// record, each read back as written; a partition in pieces written before the wire stays uncounted through a
+/// merge of some of its pieces, which has no count to carry
+/// ([O203](../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cluster_counts_rows_only_once_its_wire_is_activated() -> Result<(), TestError> {
+    use shoal::server::AdminKind;
+    use shoal::shared::protocol::{KEY_NAMED_WIRE_VERSION, ROW_COUNTS_WIRE_VERSION};
+    let temp_dir = utils::test_dir();
+    let conf = cluster_conf(&temp_dir, BOUND, COUNTED_PORTS);
+    // the wire before O203's: a partition in pieces and a small one merged, and nothing counted
+    let (client, pool) = cluster_of_one(conf, KEY_NAMED_WIRE_VERSION).await?;
+    let mut model = Model::new();
+    fill(&client, &pool, &mut model).await?;
+    assert_eq!(counted_of(&pool)?, (0, 0), "below wire 27 a partition's rows were kept");
+    // once it is activated, a partition in pieces and a small one written now are counted as merged
+    admin(&pool, AdminKind::Activate { wire: ROW_COUNTS_WIRE_VERSION });
+    wait_activated(&pool, ROW_COUNTS_WIRE_VERSION);
+    let lines = (0..1000).map(|seq| line("after", seq * 2, &wide_body("after"))).collect();
+    write_lines(&client, &mut model, lines).await?;
+    write_lines(&client, &mut model, vec![line("after-small", 0, "small")]).await?;
+    let counted = tokio::task::block_in_place(|| counted_at_least(&pool, 2))?;
+    assert_eq!(counted, (2, 1001), "the partitions merged past the wire keep their rows, and no other");
+    // and one line of the partition in pieces written before it updated: its piece merge has no count to carry
+    let middle = model["huge"].keys().nth(500).cloned().expect("a line");
+    update_line(&client, &mut model, "huge", &middle, "updated").await?;
+    tokio::task::block_in_place(|| merged_past(&pool, 16))?;
+    assert_eq!(counted_of(&pool)?, (2, 1001), "a piece merge counted a chain it held no count of");
+    for doc in ["huge", "after"] {
+        assert_reads(&client, &model, doc, "counted past the wire").await?;
+    }
+    assert_lines(&client, &model, "after-small").await?;
+    drop(client);
+    stop(pool).await?;
+    Ok(())
+}
+
 /// A backup cut once wire 24 is activated carries a partition in pieces as its records, and a restore
 /// writes them as they came: a receiver whose bound is four times the sender's holds the sender's
 /// records, where cutting the partition again would have made a quarter as many, and reads every line
 /// back. A receiver that has not activated the wire refuses the backup by name, since a member before
 /// it would keep the last piece alone
-/// ([O166](../../docs/src/appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record))
+/// ([O166](../../docs/src/appendix/optimizations.md#o166-a-snapshot-cut-and-an-export-fold-a-partition-in-pieces-into-one-record)).
+/// Restored past wire 27, each partition installed keeps the live rows of the records it validated
+/// ([O203](../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
 #[tokio::test(flavor = "multi_thread")]
 async fn a_backup_carries_a_partition_in_pieces_and_its_restore_keeps_them() -> Result<(), TestError> {
     use shoal::server::AdminKind;
-    use shoal::shared::protocol::{PACKED_PIECES_WIRE_VERSION, SNAPSHOT_PIECES_WIRE_VERSION};
+    use shoal::shared::protocol::{PACKED_PIECES_WIRE_VERSION, ROW_COUNTS_WIRE_VERSION, SNAPSHOT_PIECES_WIRE_VERSION};
     let backups = utils::test_dir();
     // the source at the bound, past the wire, its large partition in pieces
     let source_dir = utils::test_dir();
@@ -1271,13 +1393,17 @@ async fn a_backup_carries_a_partition_in_pieces_and_its_restore_keeps_them() -> 
         reasons.iter().any(|reason| reason.contains("in pieces") && reason.contains("wire 24")),
         "a receiver before the wire restored a backup in pieces: {refused:?}"
     );
-    // and past it, the same restore driven again restores it with the sender's records kept
-    admin(&pool, AdminKind::Activate { wire: SNAPSHOT_PIECES_WIRE_VERSION });
-    wait_activated(&pool, SNAPSHOT_PIECES_WIRE_VERSION);
+    // and past it, the same restore driven again restores it with the sender's records kept, at the wire
+    // that counts rows, so each partition it installs keeps the live rows of the records it validated
+    // ([O203](../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
+    admin(&pool, AdminKind::Activate { wire: ROW_COUNTS_WIRE_VERSION });
+    wait_activated(&pool, ROW_COUNTS_WIRE_VERSION);
     let outcomes = tokio::task::block_in_place(|| retry_restore(&pool, op));
     let restored: u64 = outcomes.iter().filter_map(|outcome| outcome["Restored"]["records"].as_u64()).sum();
     assert_eq!(restored, records, "the restore's records against the backup's");
     assert_eq!(most_records(&pool)?, cut, "the receiver cut the sender's pieces again");
+    let lines: usize = model.values().map(BTreeMap::len).sum();
+    assert_eq!(counted_of(&pool)?, (2, lines as u64), "an install counts the partitions it writes, in pieces and whole");
     assert_reads(&client, &model, "huge", "restored from its pieces").await?;
     assert_lines(&client, &model, "small").await?;
     drop(client);
@@ -1466,6 +1592,8 @@ async fn a_merge_rewrites_only_the_pieces_its_batch_lands_in() -> Result<(), Tes
     let kept = kept_of(&before, &after);
     assert_eq!(kept.len(), records - 1, "every piece but the updated line's was kept where it lay: {after:?}");
     assert!(after.base_records().all(|record| record.size <= BOUND), "{after:?}");
+    // its count carried past the pieces it kept, never read (O203)
+    assert_eq!(assert_counts(&chains_on_disk(temp_dir.path()), &model, "by a piece merge"), 1);
     // read back in place and by a scan's page, the kept pieces and the new one together
     let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
     assert_reads(&client, &model, "big", "rewritten in one piece").await?;
@@ -1482,6 +1610,7 @@ async fn a_merge_rewrites_only_the_pieces_its_batch_lands_in() -> Result<(), Tes
     let again = chains_on_disk(temp_dir.path())[&key_of("big")].clone();
     let kept = kept_of(&after, &again);
     assert_eq!(kept, (1..records - 1).collect::<Vec<_>>(), "the base and the last piece were rewritten alone: {again:?}");
+    assert_eq!(assert_counts(&chains_on_disk(temp_dir.path()), &model, "by a merge of its base and last piece"), 1);
     let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
     assert_reads(&client, &model, "big", "its base and last piece rewritten").await?;
     let (rows, _) = walked_lines(&scan_page(&pool, "big"), "big");
@@ -1512,11 +1641,14 @@ async fn a_full_chain_over_pieces_rewrites_the_pieces_its_fragments_touch() -> R
         if round < 3 {
             assert_eq!(now.fragments.len(), round + 1, "round {round} was written as a fragment: {now:?}");
             assert_eq!(now.pieces, before.pieces, "a fragment keeps the pieces it lies over");
+            assert_eq!(now.rows, before.rows, "a fragment keeps the count of the pieces it lies over (O203)");
         }
     }
     let after = chains_on_disk(temp_dir.path())[&key_of("big")].clone();
     assert!(after.fragments.is_empty(), "the full chain was merged: {after:?}");
     assert_eq!(kept_of(&before, &after), (0..records - 1).collect::<Vec<_>>(), "only the last piece was rewritten: {after:?}");
+    // the three fragments' rows and the fourth batch's counted into the piece they landed in (O203)
+    assert_eq!(assert_counts(&chains_on_disk(temp_dir.path()), &model, "by a merge of a full chain"), 1);
     assert!(after.base_records().all(|record| record.size <= BOUND), "{after:?}");
     let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
     assert_reads(&client, &model, "big", "its fragments merged into its last piece").await?;
@@ -1553,6 +1685,8 @@ async fn a_merge_drops_emptied_pieces_and_rewrites_a_thinned_partition_whole() -
     assert_ne!(after.base, before.base, "the base was emptied and another record is the base");
     let kept = kept_of(&before, &after);
     assert!(kept.len() >= records / 3, "the pieces nothing touched were kept: {kept:?} of {after:?}");
+    // its emptied pieces' rows taken off its count (O203)
+    assert_eq!(assert_counts(&chains_on_disk(temp_dir.path()), &model, "by a merge that emptied pieces"), 1);
     let (client, pool) = utils::start_with_conf::<PiecesDb>(conf.clone()).await?;
     assert_reads(&client, &model, "big", "its emptied pieces dropped").await?;
     // three lines in four of what is left deleted throughout: every piece thinned to a quarter, more
@@ -1567,6 +1701,8 @@ async fn a_merge_drops_emptied_pieces_and_rewrites_a_thinned_partition_whole() -
     assert!(kept_of(&after, &thinned).is_empty(), "a thinned partition is rewritten whole: {thinned:?}");
     let bytes: usize = thinned.base_records().map(|record| record.size).sum();
     assert!(1 + thinned.pieces.len() <= bytes.div_ceil(BOUND) + 1, "and cut again at the bound: {thinned:?}");
+    // counted again whole as it was cut (O203)
+    assert_eq!(assert_counts(&chains_on_disk(temp_dir.path()), &model, "by a merge of a thinned partition"), 1);
     let (client, pool) = utils::start_with_conf::<PiecesDb>(conf).await?;
     assert_reads(&client, &model, "big", "rewritten whole once thinned").await?;
     stop(pool).await?;
@@ -1730,6 +1866,8 @@ async fn a_pass_moves_only_the_pieces_in_its_archives() -> Result<(), TestError>
     }
     let moved = moved.expect("no pass emptied the old archive");
     assert!(moved.base_records().any(|record| *record == rewritten), "the rewritten piece moved: {moved:?}");
+    // the count it held, carried by a pass that moved some of its pieces (O203)
+    assert!(assert_counts(&chains_on_disk(temp_dir.path()), &model, "by a pass of some pieces") > 1);
     let sizes = |chain: &ChainEntry| chain.base_records().map(|record| record.size).collect::<Vec<_>>();
     assert_eq!(sizes(&moved), sizes(&merged), "every piece moved as it lay");
     let (client, pool) = utils::start_with_conf::<PiecesDb>(passing).await?;

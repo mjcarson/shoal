@@ -788,6 +788,20 @@ go through `shoal`.**
   `archived_len`, every write rounded up to 16 bytes, never rkyv's exact length**, which a hash map's iteration order
   can move between copies. **Every peer link refuses a peer naming another `max_frame_bytes`** (`judge_frame`,
   `PeerRefusal::FrameMismatch`), after the cluster and membership it names. No frame moved. Wire 25
+- Since [O203](docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot) a sorted
+  partition's chain keeps the live rows of its base and pieces (`ChainEntry::rows`), logged as a boxed
+  `MapIntent::Counted` and paged in a counted slot, 32 bytes, its page's format word 1: **a cluster counts a chain only
+  once wire 27 is activated** (`ROW_COUNTS_WIRE_VERSION`, `ArchiveMap::counts_rows`), a standalone node always, since a
+  build before it ends its map's log at a `Counted` frame and never reads a page's format word. **`rows` never counts a
+  fragment**: a fragment keeps its base's count, and a count reads a chain with one. **Every writer of a chain carries
+  its count or says it has none**: a whole merge, an install and a folding pass count what they write
+  (`IntentReadSupport::live_rows`, `archived_rows`, `record_rows`), O167's piece merge takes the old count less and
+  plus its rewritten pieces' rows (none where the old chain had none), and a fragment, a pass that moves records as
+  they lie, `gather`'s singles (`ArchiveContents::rows`) and a rehome copy it; **`apply_change`'s old chain is what the
+  index holds, rows and all**. A page holds counted slots only where one of its chains is counted, so an unsorted
+  table's map never changes, and **a page naming a format past this build's is `MapCorruption`**. A count's archived
+  chain its slot counts is never cut nor read (`entry_counted` before reads.rs's cut checks, `page_fit`'s
+  `entry_counted`). No frame moved. Wire 27
 - Since [F97](docs/src/features/disk-reads-by-queue.md) a read from a pool of copies on disks
   (`PoolSpec::is_rotational`) asks the current holder with the fewest reads queued first
   (`ObjectStore::queue_of`: a local slice's foreground in flight and never fewer than the reads this

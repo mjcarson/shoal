@@ -6,7 +6,7 @@
 //! decoded but the entry found ([F76](../../../../../../../docs/src/features/paged-archive-map.md)).
 //!
 //! ```text
-//! header   [checksum u64][entries u16][fragments u16][reserved u32]
+//! header   [checksum u64][entries u16][fragments u16][format u32]
 //! entry    [key u64][offset u64][archive u32][size u32][first fragment u16][fragments u8][flags u8]
 //! fragment [offset u64][archive u32][size u32]
 //! ```
@@ -34,6 +34,19 @@
 //! run head [offset u64][archive u32][records u32]
 //! sizes    [size u32] four a cell, the last cell's unused sizes zero
 //! ```
+//!
+//! A page that names any partition's live rows lays every slot out four bytes longer, the rows after
+//! its flags, and says so in its header's format word, which every page before it left zero
+//! ([O203](../../../../../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)).
+//! A slot of such a page whose chain was not counted holds `u32::MAX` there. Only a sorted partition's
+//! chain is counted, and only once its map's gate allows, so a page of an unsorted table's map, or of
+//! one written before the wire that counts them, is the bytes it always was. A build before O203 never
+//! reads the format word and would stride a counted page's slots wrong, so no cluster writes one until
+//! the wire that counts them is activated; a page naming a format past this build's is refused.
+//!
+//! ```text
+//! counted  [key u64][offset u64][archive u32][size u32][first fragment u16][fragments u8][flags u8][rows u32]
+//! ```
 
 use gxhash::GxHasher;
 use std::collections::HashMap;
@@ -48,11 +61,27 @@ use super::super::map::{ArchiveEntry, ChainEntry, ARCHIVE_RECORD_ALIGN, RECORD_P
 /// The size of one page of a run, which is one direct read
 pub const PAGE_SIZE: usize = 4096;
 
-/// The length of a page's header: its checksum, its entry and fragment counts, and a reserved word
+/// The length of a page's header: its checksum, its entry and fragment counts, and its format word
 const HEADER_LEN: usize = 16;
 
-/// The length of one entry's slot
+/// The length of one entry's slot in a page that names no partition's live rows
 const ENTRY_LEN: usize = 28;
+
+/// The length of one entry's slot in a page that names some partition's live rows: a plain slot, then
+/// its rows (O203)
+const COUNTED_ENTRY_LEN: usize = 32;
+
+/// Where a counted page's slot holds its chain's live rows
+const ROWS_AT: usize = ENTRY_LEN;
+
+/// A page's format word when its slots are plain, as every page before O203 left it
+const FORMAT_PLAIN: u32 = 0;
+
+/// A page's format word when its slots are counted ones (O203)
+const FORMAT_COUNTED: u32 = 1;
+
+/// A counted page's rows for a slot whose chain was not counted, which reads back as none
+const NOT_COUNTED: u32 = u32::MAX;
 
 /// The length of one fragment
 const FRAGMENT_LEN: usize = 16;
@@ -98,6 +127,27 @@ const _: () = assert!(MAX_PACKED_PIECES + 1 == super::super::map::MAX_BASE_RECOR
 
 // a packed record's size is a u32, as every slot's is
 const _: () = assert!(SIZES_A_CELL * 4 == FRAGMENT_LEN);
+
+// a counted slot leaves a lone chain the cells a plain one does, so every chain that fits a page fits a
+// counted one (O203)
+const _: () = assert!((PAGE_SIZE - HEADER_LEN - COUNTED_ENTRY_LEN) / FRAGMENT_LEN == PAGE_CELLS);
+
+// and its rows follow a plain slot's bytes
+const _: () = assert!(ROWS_AT + 4 == COUNTED_ENTRY_LEN);
+
+/// The length of a page's slots
+///
+/// # Arguments
+///
+/// * `counted` - Whether the page names any partition's live rows
+const fn slot_len(counted: bool) -> usize {
+    // four bytes more a slot once any of them names its rows
+    if counted {
+        COUNTED_ENTRY_LEN
+    } else {
+        ENTRY_LEN
+    }
+}
 
 /// Where `write_record` writes the record after one, written right after it in the same archive
 ///
@@ -225,22 +275,27 @@ pub enum Change {
 }
 
 impl Change {
-    /// The bytes this change takes in a page: its slot and its fragments
+    /// The cells this change takes in a page after its slot
     #[must_use]
-    pub fn encoded_len(&self) -> usize {
+    fn cells(&self) -> usize {
         match self {
-            Change::Set(chain) => {
-                // the cells its layout takes, or a cell a record for a chain no page holds, which
-                // `fits_alone` refuses before anything is pushed
-                let cells = layout_of(&chain.pieces, chain.fragments.len(), chain.fields.is_some())
-                    .map_or_else(
-                        || chain.pieces.len() + chain.fragments.len() + usize::from(chain.fields.is_some()),
-                        |(_, cells)| cells,
-                    );
-                ENTRY_LEN + FRAGMENT_LEN * cells
-            }
-            Change::Removed => ENTRY_LEN,
+            // the cells its layout takes, or a cell a record for a chain no page holds, which
+            // `fits_alone` refuses before anything is pushed
+            Change::Set(chain) => layout_of(&chain.pieces, chain.fragments.len(), chain.fields.is_some())
+                .map_or_else(
+                    || chain.pieces.len() + chain.fragments.len() + usize::from(chain.fields.is_some()),
+                    |(_, cells)| cells,
+                ),
+            // a removal is its slot alone
+            Change::Removed => 0,
         }
+    }
+
+    /// Whether this change names its partition's live rows, which lays its page's slots out counted (O203)
+    #[must_use]
+    fn counted(&self) -> bool {
+        // a chain whose writer counted its rows
+        matches!(self, Change::Set(chain) if chain.rows.is_some())
     }
 
     /// The chain this change sets, if it sets one
@@ -295,8 +350,10 @@ impl ArchiveTable {
 pub struct PageBuilder {
     /// The entries, each pushed with a key above the last
     entries: Vec<(u64, Change)>,
-    /// The bytes they take, the header included
-    used: usize,
+    /// The cells their later records take after the slots
+    cells: usize,
+    /// Whether any of them names its partition's live rows, so every slot is a counted one (O203)
+    counted: bool,
 }
 
 impl Default for PageBuilder {
@@ -304,7 +361,8 @@ impl Default for PageBuilder {
     fn default() -> Self {
         PageBuilder {
             entries: Vec::with_capacity(PAGE_SIZE / ENTRY_LEN),
-            used: HEADER_LEN,
+            cells: 0,
+            counted: false,
         }
     }
 }
@@ -323,14 +381,17 @@ impl PageBuilder {
         self.entries.first().map(|(key, _)| *key)
     }
 
-    /// Whether a change still fits in this page
+    /// Whether a change still fits in this page: its slot and cells beside every slot and cell pushed,
+    /// each slot a counted one once any of them names its rows (O203)
     ///
     /// # Arguments
     ///
     /// * `change` - The change
     #[must_use]
     pub fn fits(&self, change: &Change) -> bool {
-        self.used + change.encoded_len() <= PAGE_SIZE
+        // the page's slots as long as they would be with it among them
+        let slots = (self.entries.len() + 1) * slot_len(self.counted || change.counted());
+        HEADER_LEN + slots + (self.cells + change.cells()) * FRAGMENT_LEN <= PAGE_SIZE
     }
 
     /// Whether a change fits in a page at all
@@ -344,7 +405,7 @@ impl PageBuilder {
         // among its later records
         match change.chain() {
             Some(chain) => chain_fits(&chain.pieces, chain.fragments.len(), chain.fields.is_some()),
-            None => HEADER_LEN + change.encoded_len() <= PAGE_SIZE,
+            None => HEADER_LEN + slot_len(change.counted()) <= PAGE_SIZE,
         }
     }
 
@@ -359,7 +420,8 @@ impl PageBuilder {
             self.entries.last().is_none_or(|(last, _)| *last < key),
             "a page's keys are pushed in order"
         );
-        self.used += change.encoded_len();
+        self.cells += change.cells();
+        self.counted |= change.counted();
         self.entries.push((key, change));
     }
 
@@ -371,12 +433,15 @@ impl PageBuilder {
     pub fn encode(&mut self, archives: &mut ArchiveTable) -> Vec<u8> {
         // a whole page of zeros, so the padding is always the same bytes
         let mut page = vec![0u8; PAGE_SIZE];
+        // its slots counted ones where any of them names its rows (O203)
+        let counted = self.counted;
+        let slot_len = slot_len(counted);
         // the slots come first and every fragment after the last of them
         let count = self.entries.len();
-        let mut fragment_at = HEADER_LEN + count * ENTRY_LEN;
+        let mut fragment_at = HEADER_LEN + count * slot_len;
         let mut fragments = 0usize;
         for (index, (key, change)) in self.entries.drain(..).enumerate() {
-            let slot = HEADER_LEN + index * ENTRY_LEN;
+            let slot = HEADER_LEN + index * slot_len;
             page[slot..slot + 8].copy_from_slice(&key.to_le_bytes());
             match change {
                 Change::Set(chain) => {
@@ -397,7 +462,7 @@ impl PageBuilder {
                     let first = u16::try_from(fragments).unwrap_or(u16::MAX);
                     debug_assert!(first < PACKED_BIT, "a page's later records never reach the packed bit");
                     let mut marked = if chain.fields.is_some() { first | FIELDS_BIT } else { first };
-                    let counted = match &layout {
+                    let pieces_counted = match &layout {
                         Layout::Explicit => chain.pieces.len().min(MAX_PIECES),
                         Layout::Packed(runs) => {
                             marked |= PACKED_BIT;
@@ -406,7 +471,12 @@ impl PageBuilder {
                     };
                     page[slot + 24..slot + 26].copy_from_slice(&marked.to_le_bytes());
                     page[slot + 26] = u8::try_from(cells).unwrap_or(u8::MAX);
-                    page[slot + 27] = u8::try_from(counted).unwrap_or(0) << PIECES_SHIFT;
+                    page[slot + 27] = u8::try_from(pieces_counted).unwrap_or(0) << PIECES_SHIFT;
+                    // and in a counted page its live rows, or that nothing counted them (O203)
+                    if counted {
+                        let rows = chain.rows.unwrap_or(NOT_COUNTED);
+                        page[slot + ROWS_AT..slot + COUNTED_ENTRY_LEN].copy_from_slice(&rows.to_le_bytes());
+                    }
                     // its pieces in sort order, a cell each or packed in their runs
                     match &layout {
                         Layout::Explicit => {
@@ -447,12 +517,15 @@ impl PageBuilder {
                 Change::Removed => page[slot + 27] = REMOVED,
             }
         }
-        // the counts, then the checksum over everything after it
+        // the counts and the format, then the checksum over everything after it
         page[8..10].copy_from_slice(&u16::try_from(count).unwrap_or(u16::MAX).to_le_bytes());
         page[10..12].copy_from_slice(&u16::try_from(fragments).unwrap_or(u16::MAX).to_le_bytes());
+        let format = if counted { FORMAT_COUNTED } else { FORMAT_PLAIN };
+        page[12..16].copy_from_slice(&format.to_le_bytes());
         let checksum = page_checksum(&page);
         page[..8].copy_from_slice(&checksum.to_le_bytes());
-        self.used = HEADER_LEN;
+        self.cells = 0;
+        self.counted = false;
         page
     }
 }
@@ -499,6 +572,21 @@ fn page_checksum(page: &[u8]) -> u64 {
     hasher.finish()
 }
 
+/// The length of a page's slots as its format word names them, or none for a format this build does not
+/// know (O203)
+///
+/// # Arguments
+///
+/// * `page` - The whole page
+fn slots_of(page: &[u8]) -> Option<usize> {
+    // the word every page before O203 left zero
+    match u32::from_le_bytes(read4(&page[12..16])) {
+        FORMAT_PLAIN => Some(ENTRY_LEN),
+        FORMAT_COUNTED => Some(COUNTED_ENTRY_LEN),
+        _ => None,
+    }
+}
+
 /// A page as it was read, checked against its checksum
 #[derive(Debug, Clone, Copy)]
 pub struct PageView<'a> {
@@ -506,13 +594,16 @@ pub struct PageView<'a> {
     bytes: &'a [u8],
     /// How many entries it holds
     count: usize,
+    /// The length of its slots, a counted page's longer (O203)
+    slot: usize,
 }
 
 impl<'a> PageView<'a> {
     /// Check a page's bytes and read its counts
     ///
-    /// A page that does not hash to its checksum, or whose counts run past its end, is the map's
-    /// corruption: the same error a whole map that failed its hash was before the map was paged.
+    /// A page that does not hash to its checksum, names a format this build does not know, or whose
+    /// counts run past its end, is the map's corruption: the same error a whole map that failed its hash
+    /// was before the map was paged.
     ///
     /// # Arguments
     ///
@@ -532,16 +623,23 @@ impl<'a> PageView<'a> {
                 expected,
             }));
         }
+        // its slots as long as its format says, a format past this build's never read (O203)
+        let Some(slot) = slots_of(bytes) else {
+            return Err(ServerError::Shoal(ShoalError::MapCorruption {
+                found,
+                expected,
+            }));
+        };
         // and the counts have to fit inside the page
         let count = usize::from(u16::from_le_bytes([bytes[8], bytes[9]]));
         let fragments = usize::from(u16::from_le_bytes([bytes[10], bytes[11]]));
-        if HEADER_LEN + count * ENTRY_LEN + fragments * FRAGMENT_LEN > PAGE_SIZE {
+        if HEADER_LEN + count * slot + fragments * FRAGMENT_LEN > PAGE_SIZE {
             return Err(ServerError::Shoal(ShoalError::MapCorruption {
                 found,
                 expected,
             }));
         }
-        Ok(PageView { bytes, count })
+        Ok(PageView { bytes, count, slot })
     }
 
     /// How many entries this page holds
@@ -557,7 +655,7 @@ impl<'a> PageView<'a> {
     /// * `index` - The entry, below `len`
     #[must_use]
     pub fn key(&self, index: usize) -> u64 {
-        let slot = HEADER_LEN + index * ENTRY_LEN;
+        let slot = HEADER_LEN + index * self.slot;
         u64::from_le_bytes(read8(&self.bytes[slot..slot + 8]))
     }
 
@@ -600,7 +698,7 @@ impl<'a> PageView<'a> {
     /// * `archives` - The run's archive table
     #[must_use]
     pub fn change(&self, index: usize, archives: &[Uuid]) -> Change {
-        let slot = HEADER_LEN + index * ENTRY_LEN;
+        let slot = HEADER_LEN + index * self.slot;
         let key = self.key(index);
         // a removal is its key and its flag
         if self.bytes[slot + 27] & REMOVED != 0 {
@@ -619,7 +717,7 @@ impl<'a> PageView<'a> {
         // fragments, then its fields record when the first's top bit says it has one (F155)
         let raw = u16::from_le_bytes([self.bytes[slot + 24], self.bytes[slot + 25]]);
         let first = usize::from(raw & !(FIELDS_BIT | PACKED_BIT));
-        let start = HEADER_LEN + self.count * ENTRY_LEN + first * FRAGMENT_LEN;
+        let start = HEADER_LEN + self.count * self.slot + first * FRAGMENT_LEN;
         // its cells, never past the page's end, so no read of them passes it
         let count = usize::from(self.bytes[slot + 26]).min(PAGE_SIZE.saturating_sub(start) / FRAGMENT_LEN);
         let has_fields = raw & FIELDS_BIT != 0 && count > 0;
@@ -675,11 +773,16 @@ impl<'a> PageView<'a> {
         // are none, and the fields record
         let fragments: Vec<ArchiveEntry> = (taken..folded).map(later).collect();
         let fields = has_fields.then(|| later(folded));
+        // and its live rows, where its page is a counted one and its writer counted them (O203)
+        let rows = (self.slot == COUNTED_ENTRY_LEN)
+            .then(|| u32::from_le_bytes(read4(&self.bytes[slot + ROWS_AT..slot + COUNTED_ENTRY_LEN])))
+            .filter(|rows| *rows != NOT_COUNTED);
         Change::Set(ChainEntry {
             base,
             pieces,
             fragments,
             fields,
+            rows,
         })
     }
 }
@@ -730,11 +833,13 @@ impl Page {
     /// The page, to search
     #[must_use]
     pub fn view(&self) -> PageView<'_> {
-        // checked when it was kept, so its counts are known to fit
+        // checked when it was kept, so its counts are known to fit and its format to be known
         let count = usize::from(u16::from_le_bytes([self.bytes[8], self.bytes[9]]));
+        let slot = slots_of(&self.bytes).unwrap_or(ENTRY_LEN);
         PageView {
             bytes: &self.bytes,
             count,
+            slot,
         }
     }
 }
@@ -763,6 +868,7 @@ mod tests {
                     pieces: vec![],
                     fragments: vec![],
                     fields: None,
+                    rows: None,
                 }),
             ),
             (9, Change::Removed),
@@ -773,6 +879,7 @@ mod tests {
                     pieces: vec![],
                     fragments: vec![at(12, a, 800, 40), at(12, b, 99_999, 41)],
                     fields: None,
+                    rows: None,
                 }),
             ),
             // a partition in pieces, and one in pieces with fragments over them (F133)
@@ -783,6 +890,7 @@ mod tests {
                     pieces: vec![at(13, a, 1_068_592, 1 << 20), at(13, b, 16, 512)],
                     fragments: vec![],
                     fields: None,
+                    rows: None,
                 }),
             ),
             (
@@ -792,6 +900,7 @@ mod tests {
                     pieces: vec![at(14, b, 4_048_592, 900_000)],
                     fragments: vec![at(14, a, 7, 33), at(14, a, 77, 34), at(14, b, 777, 35)],
                     fields: None,
+                    rows: None,
                 }),
             ),
             (
@@ -801,6 +910,7 @@ mod tests {
                     pieces: vec![],
                     fragments: vec![],
                     fields: None,
+                    rows: None,
                 }),
             ),
         ];
@@ -851,6 +961,7 @@ mod tests {
             pieces: vec![],
             fragments: vec![],
             fields: None,
+            rows: None,
         });
         let mut builder = PageBuilder::default();
         let mut key = 0;
@@ -872,6 +983,7 @@ mod tests {
                 pieces: vec![record; pieces],
                 fragments: vec![record; fragments],
                 fields: None,
+                rows: None,
             })
         };
         assert!(!PageBuilder::fits_alone(&chain(0, 300)));
@@ -888,11 +1000,138 @@ mod tests {
             Change::Set(held) => Change::Set(held.with_fields(Some(record))),
             Change::Removed => Change::Removed,
         };
-        assert_eq!(with_fields(0, 0).encoded_len(), entry.encoded_len() + 16);
+        assert_eq!(with_fields(0, 0).cells(), entry.cells() + 1);
         assert!(PageBuilder::fits_alone(&with_fields(0, 0)));
         // a page holds 253 later records beside one slot: a fields record past them is refused
         assert!(PageBuilder::fits_alone(&chain(127, 126)));
         assert!(!PageBuilder::fits_alone(&with_fields(127, 126)));
+    }
+
+    /// A page holding a counted chain lays every slot out counted and names its format in its header, each
+    /// chain's rows reading back and a chain beside them nothing counted reading back as none; the same
+    /// chains uncounted make a plain page, a counted page fills at its longer slots, a counted chain that a
+    /// plain page no longer holds once widened ends it, and a page naming a later format is refused
+    /// ([O203](../../../../../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot))
+    #[test]
+    fn a_page_keeps_its_chains_rows_in_wide_slots() {
+        let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
+        let at = |key: u64, archive: Uuid, offset: u64, size: usize| ArchiveEntry {
+            key,
+            archive,
+            offset,
+            size,
+        };
+        // a whole record counted, a removal, fragments over a counted base, counted pieces, a record
+        // nothing counted, an emptied count, and the largest count a slot names
+        let changes = vec![
+            (3, Change::Set(ChainEntry::single(at(3, a, 16, 700)).with_rows(Some(10)))),
+            (9, Change::Removed),
+            (
+                12,
+                Change::Set(ChainEntry {
+                    base: at(12, b, 4096, 9000),
+                    pieces: vec![],
+                    fragments: vec![at(12, a, 800, 40), at(12, b, 99_999, 41)],
+                    fields: None,
+                    rows: Some(7),
+                }),
+            ),
+            (
+                13,
+                Change::Set(ChainEntry {
+                    base: at(13, a, 20_000, 1 << 20),
+                    pieces: vec![at(13, a, 1_068_592, 1 << 20), at(13, b, 16, 512)],
+                    fragments: vec![],
+                    fields: None,
+                    rows: Some(4_000),
+                }),
+            ),
+            (14, Change::Set(ChainEntry::single(at(14, b, 3_000_000, 50)))),
+            (15, Change::Set(ChainEntry::single(at(15, b, 4_000_000, 60)).with_rows(Some(0)))),
+            (
+                u64::MAX,
+                Change::Set(ChainEntry::single(at(u64::MAX, a, 1, 2)).with_rows(Some(u32::MAX - 1))),
+            ),
+        ];
+        let mut builder = PageBuilder::default();
+        for (key, change) in &changes {
+            assert!(builder.fits(change));
+            builder.push(*key, change.clone());
+        }
+        let mut archives = ArchiveTable::default();
+        let bytes = builder.encode(&mut archives);
+        // every entry reads back as it was pushed, its rows with it
+        let page = Page::new(&bytes).expect("a good page");
+        let view = page.view();
+        assert_eq!(view.len(), changes.len());
+        for (key, change) in &changes {
+            let index = view.find(*key).expect("a key the page holds");
+            assert_eq!(&view.change(index, &archives.ids), change);
+        }
+        assert_eq!(view.lower_bound(10), 2);
+        // its format word names its counted slots, each 32 bytes, its rows after a plain slot's bytes
+        assert_eq!(bytes[12..16], 1u32.to_le_bytes(), "a counted page names its format");
+        let slot = |index: usize| 16 + index * 32;
+        let rows = |index: usize| u32::from_le_bytes(bytes[slot(index) + 28..slot(index) + 32].try_into().unwrap());
+        assert_eq!((rows(0), rows(2), rows(3), rows(5)), (10, 7, 4_000, 0));
+        assert_eq!(rows(4), u32::MAX, "a chain nothing counted holds none");
+        assert_eq!(bytes[slot(1) + 27], 1, "a removal is its flag alone");
+        assert_eq!(bytes[slot(3) + 27], 2 << 1, "a chain counts its pieces in its flags");
+        // the same chains with nothing counted make a plain page, its slots 28 bytes and its word zero
+        let mut builder = PageBuilder::default();
+        for (key, change) in &changes {
+            let plain = match change {
+                Change::Set(chain) => Change::Set(chain.clone().with_rows(None)),
+                Change::Removed => Change::Removed,
+            };
+            builder.push(*key, plain);
+        }
+        let plain = builder.encode(&mut ArchiveTable::default());
+        assert_eq!(plain[12..16], [0; 4], "a page that counts nothing is a plain one");
+        assert_eq!(plain[16 + 28 + 27], 1, "a plain page's slots are 28 bytes");
+        let view = PageView::parse(&plain).expect("a good page");
+        assert!(changes.iter().all(|(key, _)| view.find(*key).is_some()));
+        // a page of counted whole records fills 4080 bytes of 32 byte slots
+        let counted = Change::Set(ChainEntry::single(at(0, a, 0, 1)).with_rows(Some(1)));
+        let uncounted = Change::Set(ChainEntry::single(at(0, a, 0, 1)));
+        let mut builder = PageBuilder::default();
+        let mut key = 0;
+        while builder.fits(&counted) {
+            builder.push(key, counted.clone());
+            key += 1;
+        }
+        assert_eq!(key, 127);
+        // a counted chain fits a plain page of 126 slots, the page then 127 counted ones, but not one of 127
+        let mut builder = PageBuilder::default();
+        for key in 0..126 {
+            builder.push(key, uncounted.clone());
+        }
+        assert!(builder.fits(&counted));
+        builder.push(126, uncounted.clone());
+        assert!(builder.fits(&uncounted), "a plain page holds 145 slots");
+        assert!(!builder.fits(&counted), "a counted chain that widens a full page ends it");
+        // a chain any page holds fits alone counted, since its slot leaves the cells a plain one does
+        let full = Change::Set(ChainEntry {
+            base: at(0, a, 0, 1),
+            pieces: vec![at(0, a, 0, 1); 127],
+            fragments: vec![at(0, a, 0, 1); 126],
+            fields: None,
+            rows: Some(1),
+        });
+        assert!(PageBuilder::fits_alone(&full));
+        let mut builder = PageBuilder::default();
+        assert!(builder.fits(&full));
+        builder.push(0, full.clone());
+        let lone = builder.encode(&mut ArchiveTable::default());
+        let view = PageView::parse(&lone).expect("a full counted page");
+        assert_eq!(view.change(0, &[a]), full);
+        // a page naming a format this build does not know is refused, its checksum good
+        let mut later = bytes.clone();
+        later[12..16].copy_from_slice(&2u32.to_le_bytes());
+        let checksum = super::page_checksum(&later);
+        later[..8].copy_from_slice(&checksum.to_le_bytes());
+        assert!(PageView::parse(&later).is_err(), "a later format was read");
+        assert!(Page::new(&later).is_err(), "a later format was kept");
     }
 
     /// A partition's fields record reads back as its fields record, beside a whole record and beside
@@ -921,6 +1160,7 @@ mod tests {
                         pieces: vec![at(7, a, 1_068_592, 1 << 20)],
                         fragments: vec![at(7, b, 900, 41), at(7, b, 1_900, 42)],
                         fields: None,
+                        rows: None,
                     }
                     .with_fields(Some(at(7, b, 5_000, 300))),
                 ),
@@ -990,6 +1230,7 @@ mod tests {
             pieces: vec![],
             fragments: vec![at(4096, 50)],
             fields: None,
+            rows: None,
         });
         assert_eq!(view.change(0, &archives.ids), expected);
         // and the same chain encoded today is the same bytes
@@ -1016,6 +1257,7 @@ mod tests {
             pieces: (1..=127).map(|n| at(16 + n * (1 << 21))).collect(),
             fragments: (0..16).map(|n| at(1 << 40 | n)).collect(),
             fields: None,
+            rows: None,
         });
         let mut builder = PageBuilder::default();
         assert!(builder.fits(&change));
@@ -1112,6 +1354,7 @@ mod tests {
             pieces: back_to_back(2, a, super::next_offset(16, 1 << 20), &sizes),
             fragments: vec![],
             fields: None,
+            rows: None,
         };
         let (bytes, _) = round_trip(&[(2, Change::Set(explicit))]);
         assert_eq!(u16::from_le_bytes([bytes[slot(0) + 24], bytes[slot(0) + 25]]), 0, "no packed bit");
@@ -1129,12 +1372,14 @@ mod tests {
             pieces,
             fragments: (0..16).map(|n| record(3, b, 1 << 40 | n, 40 + n as usize)).collect(),
             fields: Some(record(3, b, 1 << 41, 333)),
+            rows: None,
         };
         let small = ChainEntry {
             base: record(1, b, 16, 1 << 20),
             pieces: back_to_back(1, b, super::next_offset(16, 1 << 20), &[10, 20, 30]),
             fragments: vec![record(1, a, 99, 5)],
             fields: None,
+            rows: None,
         };
         let changes = vec![
             (1, Change::Set(small)),
@@ -1188,6 +1433,7 @@ mod tests {
             pieces,
             fragments: vec![],
             fields: None,
+            rows: None,
         };
         assert_eq!(super::packed_runs(&chain.pieces), vec![(0, 150), (150, 50)]);
         let (bytes, _) = round_trip(&[(9, Change::Set(chain))]);
@@ -1243,9 +1489,10 @@ mod tests {
                 })
                 .collect(),
             fields: None,
+            rows: None,
         };
         let change = Change::Set(chain);
-        assert!(PAGE_SIZE - 16 - change.encoded_len() < 16, "the chain leaves its page no cell");
+        assert!(PAGE_SIZE - 16 - 28 - 16 * change.cells() < 16, "the chain leaves its page no cell");
         round_trip(&[(5, change)]);
     }
 }
