@@ -12,7 +12,7 @@ the harness's sorted gets (`7158c7f4`). Side B is O203.
 
 ## In process
 
-`what_an_aggregate_costs_beside_a_scan_of_rows` (`shoal/tests/scan_aggregates.rs`, ignored), which since `7158c7f4`
+[`what_an_aggregate_costs_beside_a_scan_of_rows`](code:shoal/tests/scan_aggregates.rs::what_an_aggregate_costs_beside_a_scan_of_rows) (`shoal/tests/scan_aggregates.rs`, ignored), which since `7158c7f4`
 also gets every sensor back after the sorted count, its own get each. Europa, release, two shards on cpus 8 and 9
 (`SHOAL_AGGREGATE_EXCLUDE_CORES=0,...,7`), the client on 12 to 14, storage on the Optane, the tmdb node stopped. Four
 rounds a side, A B B A B A A B, each round the median of three runs.
@@ -40,7 +40,7 @@ M23's harness and its side cluster `m23`, as [O185's](../o185/README.md#on-the-l
 eight side-rounds ABBA twice, a fresh cluster preloaded each round and restarted so every row starts from its
 archives. Both sides count through client pages (`AB_A_BENCH="--scan-path count"`, `AB_B_BENCH="--scan-path count"`),
 every scan setting at its default. The plan named `KEYWORD_ONLY=1`, but that capture scans Keyword beside the cell
-with its paced inserts. `Big`'s capture scans `Big` and `Keyword` each alone (`--scan-tables Big,Keyword`), which is
+with its paced inserts. `Big`'s capture scans `Big` and [`Keyword`](code:shoal-spike-scan/src/lib.rs::Keyword) each alone (`--scan-tables Big,Keyword`), which is
 where O185's `Keyword` figure came from. Each side's worktree is beside the repo, built for znver1 one after the
 other. Each side's bootstrap activates its own wire, 26 on side A and 27 on side B. `ab-report.py big` reads the
 rounds, and a difference is a result only when the sides' ranges are disjoint.

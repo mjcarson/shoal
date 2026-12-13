@@ -509,6 +509,26 @@ def big_figures(capture):
         if zen_captures:
             out["Zen1 long captures a 10,000"] = sum(long_by.get(host, 0) for host in ZEN1) * 10_000 / zen_captures
             out["Zen1 view-held captures a 10,000"] = sum(view_by.get(host, 0) for host in ZEN1) * 10_000 / zen_captures
+    # Keyword scanned alone, sorted, its partitions a second over the measured minute and its whole arm, its pages a
+    # million partitions, every node's cpu a 1,000 partitions and the Zen1 members' partitions a device read: what
+    # O203 counts from its index slots where O185 counted Big's from its entries
+    keyword = arm(capture, "scan/Keyword/none")
+    if keyword is not None:
+        scan = (keyword.get("measured") or {}).get("scan") or {}
+        warm = (keyword.get("warmup") or {}).get("scan") or {}
+        out["Keyword alone partitions/s"] = scan.get("partitions_per_sec")
+        whole = [(part.get("partitions") or 0, part.get("partitions_per_sec") or 0) for part in (warm, scan)]
+        if all(rate for _, rate in whole):
+            out["Keyword alone partitions/s over its arm"] = (
+                sum(count for count, _ in whole) / sum(count / rate for count, rate in whole))
+        if scan.get("partitions"):
+            out["Keyword alone pages a million partitions"] = (scan.get("pages") or 0) * 1e6 / scan["partitions"]
+            out["node cpu ms a 1,000 partitions, Keyword alone"] = all_cpu(keyword) * 1e6 / scan["partitions"]
+        read = sum(((scan.get("members") or {}).get(host) or {}).get("partitions", 0)
+                   + ((warm.get("members") or {}).get(host) or {}).get("partitions", 0) for host in ZEN1)
+        reads = sum((host_figures(keyword, host) or (0, 0))[0] for host in ZEN1)
+        if read and reads:
+            out["Zen1 partitions a device read, Keyword alone"] = read / reads
     # the scan steps past 100 us by the wall alone, a step's thread off its cpu inside it, which is O147's figure
     # (F130): over the scan of Big alone and over the cell beside it, the Zen1 members' a 10,000 steps and every
     # member's together

@@ -370,6 +370,12 @@ records. Four rounds a side against the commit before, as O184's (2026-12-02):
 - a filter's count, two sums, a rows scan and the sorted table's count were within their ranges
   ([the figures](../appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)).
 
+**Since [O203](../appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)** a sorted
+table's count reads none either, where its slots keep its partitions' rows. Four rounds a side against the commit
+before (2026-12-13): an archived count of 10,000 sensors took 0.0195 s [0.018, 0.022] against 1.977 [1.971, 1.988],
+its archive reads over three runs 33 against 24,450; and on the lab a count of `Keyword` alone read 3,220,000 partitions
+a second against 426,000, 7.56 times, `Big`'s and the cell's figures unmoved.
+
 **Since [O186](../appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions)** an aggregate's
 walk runs past 10,000 archived partitions. `what_a_count_of_small_partitions_costs` packs 400,000 ticks, a `u64` key and
 a `u32`, into four tablets. Four rounds a side against the commit before, as O184's (2026-12-02):
