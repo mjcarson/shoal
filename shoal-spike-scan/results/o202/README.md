@@ -3,7 +3,7 @@
 ## What was measured
 
 [O202](../../../docs/src/appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps) writes
-every copy an encode step makes into room its shard's thread keeps (`StepCopy`). The copy's buffer is given back,
+every copy an encode step makes into room its shard's thread keeps ([`StepCopy`](code:shoal-core/src/server/tables/walk/serializer.rs::StepCopy)). The copy's buffer is given back,
 emptied, when its page is done with it.
 [O180's runs](../../../docs/src/future-work/scans/link-pace.md#the-encode-steps-long-tail-o180) had found that a
 scan paced to its link freed its copies and then waited past mimalloc's 100 ms purge delay. The freed memory was

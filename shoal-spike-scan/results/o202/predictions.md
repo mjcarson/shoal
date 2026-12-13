@@ -10,7 +10,7 @@ against 1.8 beside an unpaced scan, and faulted 1,494 times a second against 557
 every encode step's rows cost 0.77 µs of its own cpu against 0.93, and the faulted long steps went from 2.7 a 10,000
 to 0.3.
 
-O202 writes every copy into room its shard's thread keeps (`StepCopy`), given back when its page is done with it. A
+O202 writes every copy into room its shard's thread keeps ([`StepCopy`](code:shoal-core/src/server/tables/walk/serializer.rs::StepCopy)), given back when its page is done with it. A
 scan in rows, which the paced arm is, drops a tablet walk's copies on its shard as soon as its rows are written into
 the page's chunks, so its next page's copies are written into the room its last page used.
 
