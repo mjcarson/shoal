@@ -1029,7 +1029,9 @@ impl LoopSteps {
 /// the same of a sorted table of ten rows a partition, a scan of its rows and a count, and the encode steps
 /// and captures each way held its shards' loops for; and since
 /// [O185](../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)
-/// the reads each way made of its archives' records and of their maps. A measurement, not a check: run it on a quiet host in
+/// the reads each way made of its archives' records and of their maps; and since
+/// [O203](../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)
+/// a get of every sensor, last, which reads the sorted table's map a lookup each. A measurement, not a check: run it on a quiet host in
 /// release, its storage on a filesystem that reads directly, its shards placed by the physical cores they
 /// keep off
 ///
@@ -1151,6 +1153,22 @@ async fn what_an_aggregate_costs_beside_a_scan_of_rows() -> Result<(), TestError
         .await?;
         let steps = LoopSteps::between(&before, &walks(node));
         print_way(state, "sorted count", took, rows, pages, bytes, steps);
+        // and every sensor read back by a get of its own, last, since a get holds what it read until it is
+        // evicted again: what a lookup of the sorted table's map costs, which since
+        // [O203](../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)
+        // takes wider slots
+        let sensors = readings.iter().map(|reading| reading.sensor).max().map_or(0, |last| last + 1);
+        let before = walks(node);
+        let (took, pages, bytes) = timed(3, || async {
+            for sensor in 0..sensors {
+                let answer = client.send_one(ReadingGet::new(vec![sensor])).await?;
+                assert!(answer.error().is_none(), "a get of sensor {sensor} failed");
+            }
+            Ok((0, 0))
+        })
+        .await?;
+        let steps = LoopSteps::between(&before, &walks(node));
+        print_way(state, "sorted gets", took, rows, pages, bytes, steps);
     }
     pool.take().expect("a node").exit()?;
     Ok(())
