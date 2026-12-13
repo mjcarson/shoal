@@ -220,7 +220,9 @@ was swept on M24's exit's resident arm: titan's node, europa's client, a gigabit
     titan's NIC without segmentation offload, and which titan's kernel counts as the step's own cpu;
   - the allocator's purge of what the scan's steps freed, filed as
     [O202](../appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps), whose copies are
-    written into room their shard keeps since 2026-12-13.
+    written into room their shard keeps since 2026-12-13: a paced scan's long encode steps fell to a tenth and its
+    rows' cost by a quarter on titan
+    ([the record](../future-work/scans/link-pace.md#the-purges-part-taken-out-o202)).
 
   An idle shard is not it.
 - **The default is a quarter**, chosen with the user. It cost the inserts what an eighth did and

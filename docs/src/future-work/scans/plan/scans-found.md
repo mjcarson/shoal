@@ -1950,16 +1950,27 @@ nodes:
       - integration: "A cluster member whose file requires no authentication is refused by name where the cluster requires it, and a client reaching it is never served a table its grants do not name"
   - id: "O202"
     title: "O202 An encode step's copies from room its shard keeps"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps"]
     description:
       why: "An encode step copies each resident partition into a buffer of its own, so a paced scan's freed copies lie empty past mimalloc's purge delay, and the purge's madvise and refaults land inside its steps and cost every row a sixth more."
-      what: "An encode step copies into room its shard keeps, as F136 does for a capture's collections, so a paced scan's steps purge and fault nothing back."
-      details: "Found by O180's runs (2026-11-30) and filed as decided with the user: 9.4 a 10,000 of a paced scan's encode steps were held most by the purge's madvise, and with the purge off every row cost 0.77 µs against 0.93."
+      what: "Every copy an encode step makes is written into room its shard's thread keeps and given back when its page is done with it, as F136 does for a capture's collections, so a paced scan's steps purge and fault nothing back."
+      details: "Found by O180's runs (2026-11-30) and filed as decided with the user: 9.4 a 10,000 of a paced scan's encode steps were held most by the purge's madvise, a median of 121 µs inside the step, and with the purge off every row cost 0.77 µs of its step's own cpu against 0.93. O195 is the allocator's purge for every shard. **Built** (2026-12-13, 5465c402) as a pool of the copies' sizes, not one buffer a step: `StepCopy` in walk/serializer.rs, taken by `StepSerializer::serialize` from the thread's room by size class (four a doubling, 64 B to a step's 64 KiB), carried through the captured partitions, a planned partition's parts, a sorted fold's held parts and a walk's records (`HeldBytes::Step`), and kept again only when dropped on its own thread, at most 4 MiB a thread; a record written into a connection's frames leaves the keeping. A warmed step of forty kibibyte rows allocated 40 times before and none after. **Measured on titan** (O180's run with sides, four rounds, record shoal-spike-scan/results/o202/README.md): a paced scan's long encode steps 144.2 to 13.8 a 10,000, its cost a row 0.788 µs to 0.589, its shards' madvise 58.5 to 26.1 a second and faults 3,590 to 2,354, no node evicting and the cell unmoved. Criterion 1 is unmet as predicted: the shards still purge what a paced page frees outside its encode steps, above the unpaced scan's 21.1 a second, filed as O230. O180's 0.77 µs was that tree's, before O188."
+    performance:
+      labels: ["Side A, the tree before (a91797d6)", "Side B, O202 (5465c402)"]
+      metrics:
+        - { name: "titan, every encode step's own cpu a row of a resident scan in rows paced to 25% of the link", key: "encode-cpu-per-row", unit: "µs", better: lower, before: [0.788, 0.786, 0.83], after: [0.589, 0.584, 0.602] }
+        - { name: "titan, a paced resident scan's encode steps past 100 µs on their own cpu, a 10,000", key: "titan-paced-encode-steps-past-100us", unit: "a 10,000", better: lower, before: [144.2, 137.1, 177.2], after: [13.8, 11.0, 15.4] }
+        - { name: "titan, the shards' madvise(MADV_DONTNEED) calls a second beside a paced resident scan", key: "titan-paced-madvise-per-sec", unit: "a second", better: lower, before: [58.5, 51.8, 65.5], after: [26.1, 25.0, 28.3] }
+        - { name: "titan, the shards' faults a second beside a paced resident scan", key: "titan-paced-faults-per-sec", unit: "a second", better: lower, before: [3590.0, 3377.0, 3897.0], after: [2354.0, 2312.0, 2457.0] }
+      note: "Titan: m24-exit-lab.sh with sides (PACE_ONLY=1, AB_ORDER=\"A B\"), the node m24-node (mimalloc, five shards, znver1, 6 GiB), a million resident tagged rows of about a kibibyte, the cell beside a scan in rows from europa at 25% of the link, every arm traced by o180-alloc.bt; four rounds on 2026-12-13, the sides rotated by round, each figure [median, least, greatest] over the rounds (o202/lab-report.py over arms.json)."
     acceptance:
-      - perf: "A paced resident scan's shards call madvise(MADV_DONTNEED) and fault at most as often beside it as beside an unpaced scan, on titan, by o180-alloc.bt"
-      - perf: "A paced resident scan's encode steps past 100 µs on their own cpu a 10,000 fall by the purge's share, and every step's own cpu a row falls toward the purge-off arm's 0.77 µs (encode-cpu-per-row)"
-      - integration: "A node's resident set beside the cell stays within its budget with the kept room, and no row is evicted for it"
+      - performance: { text: "A paced resident scan's shards call madvise(MADV_DONTNEED) and fault at most as often beside it as beside an unpaced scan, on titan, by o180-alloc.bt", test: "shoal-spike-scan/results/o202/lab-report.py", status: unmet }
+      - performance: { text: "A paced resident scan's encode steps past 100 µs on their own cpu a 10,000 fall by the purge's share, and every step's own cpu a row falls toward the purge-off arm's 0.77 µs (encode-cpu-per-row)", metric: "encode-cpu-per-row", at-most: 0.786 }
+      - integration: { text: "A node's resident set beside the cell stays within its budget with the kept room, and no row is evicted for it", test: "shoal-spike-scan/results/o202/lab-report.py", status: met }
+      - unit: { text: "A warmed encode step writes every copy into room its thread kept and allocates none", test: "shoal-core/src/server/tables/walk.rs::batch_tests::a_warmed_step_copies_into_kept_room", status: met }
+      - unit: { text: "A copy is kept, emptied, only by the thread it came from, within 4 MiB a thread and no buffer past a step's bytes, and one written into a connection's frames leaves the keeping", test: "shoal-core/src/server/tables/walk/serializer.rs::tests::a_copy_is_kept_by_its_thread_within_its_bounds", status: met }
   - id: "O203"
     title: "O203 A sorted partition's live rows kept in its index slot"
     optional: true
@@ -2204,6 +2215,16 @@ nodes:
       details: "Found by O201's runs (2026-12-12). A perf profile of the shard's cpu put 95% of its samples inside the 20 slowest cell gets in dropping one `BTreeMap` (`IntoIter::dying_next`, `mi_free`), from `Shard::evict_data` through `PersistentSortedTable::evict`."
     acceptance:
       - perf: "In page_holds' overlay path, no cell get waits past 5 ms for an eviction's drop, the longest get beside merges at most half of O201's before"
+  - id: "O230"
+    title: "O230 A paced scan's shards still purge what its pages free"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o230-a-paced-scans-shards-still-purge-what-its-pages-free-outside-its-encode-steps"]
+    description:
+      why: "After O202 a paced scan's shards still return memory to the kernel about twice as often as beside an unpaced scan and fault it back, from what its pages free outside their encode steps, its source not traced."
+      what: "What a paced scan's pages free outside their encode steps is attributed, and kept in use between pages where it is worth it, so its shards purge and fault no more than beside an unpaced scan."
+      details: "Found by O202's run on titan (2026-12-13, shoal-spike-scan/results/o202/README.md): beside a scan paced to 25% its shards called madvise(MADV_DONTNEED) 26.1 [25.0, 28.3] a second against 21.1 [9.0, 23.4] unpaced, and faulted 2,354 against 1,106; its encode steps take none of it any more. Candidates, none traced: the rows path's chunks (`Gathering::serialize`), freed on the connection's shard after the paced write, the page's own collections, a sorted fold's pieces. First step: o195-page-frees.bt on a frame-pointer build beside the paced arm."
+    acceptance:
+      - performance: "A paced resident scan's shards call madvise(MADV_DONTNEED) and fault at most as often beside it as beside an unpaced scan, on titan, by o180-alloc.bt (O202's criterion 1)"
   - id: "I491"
     title: "Item 491: a scrub is called served from the groups one member counts"
     docs: ["../../../appendix/known-issues.md#491-a-scrub-is-called-served-from-the-groups-one-member-counts"]

@@ -7137,7 +7137,7 @@ pieces under a fragment folds the whole partition twice
 
 | | |
 | --- | --- |
-| **Rank** | ~~**optional**, any time.~~ **Built** (2026-12-13), the second way below, to be measured on the lab. Found by [O180](#o180-a-paced-resident-scans-encode-steps-run-past-their-bound-on-their-own-cpu-about-once-in-ninety)'s runs on the lab (2026-11-30, [the record](../future-work/scans/link-pace.md#the-encode-steps-long-tail-o180)), and filed as decided with the user. ~~Nothing is built for it~~ |
+| **Rank** | ~~**optional**, any time.~~ ~~**Built** (2026-12-13), the second way below, to be measured on the lab~~ **Applied** (2026-12-13), the second way below, measured on titan ([the record](../../../shoal-spike-scan/results/o202/README.md)): a paced scan's long encode steps fell to a tenth and every row's step cost a quarter less, its shards' purge halved, and what they still purge is filed as [O230](#o230-a-paced-scans-shards-still-purge-what-its-pages-free-outside-its-encode-steps). Found by [O180](#o180-a-paced-resident-scans-encode-steps-run-past-their-bound-on-their-own-cpu-about-once-in-ninety)'s runs on the lab (2026-11-30, [the record](../future-work/scans/link-pace.md#the-encode-steps-long-tail-o180)), and filed as decided with the user. ~~Nothing is built for it~~ |
 | **Impact** | **Measured** on titan, beside the reference cell. An encode step copies each resident partition it takes into a buffer of its own (`Captured::Whole`'s `AlignedVec`, from `encode_batch`, `tables/walk.rs`), and the page drops it once it is encoded. A scan paced to a quarter of the link waits on its link between pages, so the memory those copies freed lies empty past mimalloc's 100 ms purge delay. It is purged (`madvise(MADV_DONTNEED)`, 16.1 calls a second on the shards' cpus against 1.8 beside an unpaced scan) and faulted back as it is used again (1,494 faults a second against 557). Of a paced scan's encode steps past 100 µs, 9.4 a 10,000 were held most by the purge's `madvise`, a median of 121 µs inside the step and at most 529, and 0.8 by faults. With the allocator never purging, every encode step's rows cost 0.77 µs of its own cpu against 0.93 at the default, four rounds each, disjoint: a sixth of a row |
 | **Difficulty** | Moderate. [F136](../features/capture-allocates-nothing.md) did this for a capture's collections: kept buffers a thread fills and gets back, emptied, within bounds. An encode step's copies are a page's, held until its answers are encoded, so the room would be the page's: ~~one buffer a step the partitions are copied into one after another, given back with the page's answers. It may also be~~ a pool of the copies' sizes the thread keeps, as built: one buffer a step, each partition a range of it, would hold the whole step's buffer until its last partition was done with, so a fold that gives a record's room back as it passes it ([O168](#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made)) would free nothing, and rkyv's writer grows its buffer, which a range of it cannot survive. ~~Either~~ It keeps the memory a paced scan's steps use in use between its pages, so nothing of it empties for a purge to find. [O195](#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds)'s levers are the allocator's for every shard. This is the encode path's alone |
 | **Depends on** | Nothing |
@@ -7164,6 +7164,35 @@ thread is freed as any buffer is.
 **In process.** A warmed step of forty kibibyte rows allocated 40 times before, once a copy, and none after
 (`a_warmed_step_copies_into_kept_room`).
 
+**On titan** (2026-12-13, [the record](../../../shoal-spike-scan/results/o202/README.md)). O180's run with sides: the
+cell beside a scan of a million resident kibibyte rows in rows, unpaced, at 25% of the link and at 25% with the
+allocator never purging, `a91797d6` against `5465c402`, four rounds, each side's figure the median of its rounds
+`[least, greatest]`, every arm traced by `o180-alloc.bt` (predictions written first,
+[marked](../../../shoal-spike-scan/results/o202/predictions.md#the-runs-result-2026-12-13)):
+
+| Paced at 25% | Before | After |
+| --- | --- | --- |
+| Encode steps past 100 µs on their own cpu, a 10,000 | 144.2 [137.1, 177.2] | **13.8 [11.0, 15.4]** |
+| Of them faulted, a 10,000 | 8.8 [7.0, 12.1] | 0.0 [0.0, 0.4] |
+| Every encode step's own cpu a row, µs | 0.788 [0.786, 0.830] | **0.589 [0.584, 0.602]** |
+| `MADV_DONTNEED` a second on the shards | 58.5 [51.8, 65.5] | 26.1 [25.0, 28.3] |
+| Faults a second on the shards | 3,590 [3,377, 3,897] | 2,354 [2,312, 2,457] |
+| The node's resident set, peak, MiB | 2,005 [1,985, 2,017] | 1,989 [1,984, 1,993] |
+
+- **A paced scan's encode steps no longer meet the purge.** Every figure here is disjoint but the resident set. Their
+  long steps fell below even the purge-off arm's before, 53.1 [49.0, 60.5], and their cost a row to 0.036 µs above
+  its 0.553. O180's 0.93 against 0.77 was the tree before [O188](#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond).
+- **The kept room took the allocator's own slow paths out of the steps too.** With the purge off, the after side's
+  long steps were 10.7 [6.0, 14.7] a 10,000 against the before's 53.1, and its cost a row 0.514 against 0.553: a
+  warmed step allocates no copy, so it never waits on mimalloc's page and segment work, as a capture's step since
+  [F136](../features/capture-allocates-nothing.md) does not.
+- **The shards still purge, about half as often**, above the unpaced scan's 21.1 [9.0, 23.4] a second, and fault
+  twice as often as beside it: what a paced page frees outside its encode steps
+  ([O230](#o230-a-paced-scans-shards-still-purge-what-its-pages-free-outside-its-encode-steps)).
+- **Nothing else moved past its range.** No node evicted or checked its floor, and every resident set stayed near
+  2 GiB of its 6. The cell's read p99 and operations overlapped beside every scan, as did the unpaced scan's figures,
+  though its `madvise` calls, faults and system calls past 100 µs were each a little higher after.
+
 **Limitations.**
 
 - **A scan answered in partitions frees its copies as before.** Its copies are moved into the frames a connection
@@ -7175,10 +7204,11 @@ thread is freed as any buffer is.
 - **A cold thread's first copies allocate**, one a copy, until its room holds a buffer of each class its pages use at
   once.
 
-**Left.** The rows path's chunks, which a scan in rows writes its page's rows into (`Gathering::serialize`,
-`walk/rows.rs`), are made fresh for each page and freed on the connection's shard after the paced write; a sorted
-fold's pieces (`FoldedPieces::make`) are made fresh too. Either may still leave memory empty between a paced scan's
-pages.
+**Left.** What a paced scan's shards still purge, filed as
+[O230](#o230-a-paced-scans-shards-still-purge-what-its-pages-free-outside-its-encode-steps). The rows path's chunks,
+which a scan in rows writes its page's rows into (`Gathering::serialize`, `walk/rows.rs`), are made fresh for each
+page and freed on the connection's shard after the paced write; a sorted fold's pieces (`FoldedPieces::make`) are made
+fresh too. Either may still leave memory empty between a paced scan's pages; neither is traced.
 
 ### O203. A sorted partition's live rows kept in its index slot
 
@@ -7503,3 +7533,15 @@ pages.
 | **Blocks** | Nothing waits on it. It holds O201's measured longest get short of half of before's |
 | **Tradeoff** | Memory freed a step at a time stays resident until its last step, and a node past its budget is judged by its resident set ([Resolved #149](resolved/node-memory-budget.md)); a check that ran before the steps ended could evict again |
 | **Benchmark** | `page_holds` with `PAGE_HOLD_PATHS=overlay`: the cell's longest get, and its gets past 5 ms, before and after |
+
+### O230. A paced scan's shards still purge what its pages free outside its encode steps
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, not scheduled. Found by [O202](#o202-an-encode-steps-copies-from-room-its-shard-keeps)'s run on titan (2026-12-13, [the record](../../../shoal-spike-scan/results/o202/README.md)). Nothing is built for it |
+| **Impact** | **Measured** beside the reference cell on titan, after O202. A scan of a million resident kibibyte rows paced to 25% of the link: its shards called `madvise(MADV_DONTNEED)` 26.1 [25.0, 28.3] times a second against 21.1 [9.0, 23.4] beside an unpaced scan, and faulted 2,354 [2,312, 2,457] times a second against 1,106 [864, 1,514], four rounds each. Its encode steps no longer take the purge (13.8 a 10,000 past 100 µs on their own cpu, none faulted), so the calls land in the rest of the shards' work, the pages' tasks among them, and so do their faults. Their system calls past 100 µs were 9.27 [8.61, 10.32] a second against 11.18 [8.84, 14.90] before O202, not disjoint. No run has measured a cost of them to the cell |
+| **Difficulty** | Unknown until attributed. What empties the pages a purge returns is not traced. The candidates are what a paced page frees after it waits on its link: the rows path's chunks (`Gathering::serialize`, `walk/rows.rs`), made fresh for each page and freed on the connection's shard after the paced write, the page's own collections, and a sorted fold's pieces (`FoldedPieces::make`). Attribute it first: `o195-page-frees.bt` on a build with frame pointers beside the paced arm, each emptied page weighed by its size and its caller. A chunk crosses threads, so room kept for chunks would be the connection's shard's, given back across threads, not a thread's own as O202's is |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing waits on it |
+| **Tradeoff** | Room kept for a page's chunks counts in the node's resident set while no scan uses it ([Resolved #149](resolved/node-memory-budget.md)), as O202's does |
+| **Benchmark** | O202's run with sides (`m24-exit-lab.sh`, `PACE_ONLY=1`, `AB_ORDER`, `o202/lab-report.py`): each shard's `madvise` calls and faults beside a paced scan against an unpaced one |

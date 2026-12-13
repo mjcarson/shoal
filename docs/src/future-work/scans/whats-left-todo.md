@@ -465,8 +465,9 @@ O180 was placed on 2026-11-30 ([the record](link-pace.md#the-encode-steps-long-t
 
 It is kept apart as decided with the user, and its box is green. The purge's part is filed as
 [O202](../../appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps), ~~optional, any time~~
-built on 2026-12-13: an encode step's copies drawn from room its shard keeps, which would also take a sixth off every
-row's cost.
+applied on 2026-12-13: an encode step's copies drawn from room its shard keeps. On titan a paced scan's long encode
+steps fell to a tenth and every row's step cost a quarter less; what its shards still purge is
+[O230](../../appendix/optimizations.md#o230-a-paced-scans-shards-still-purge-what-its-pages-free-outside-its-encode-steps).
 
 ```reef
 focus = "m24steps"

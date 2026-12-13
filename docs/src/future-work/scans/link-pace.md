@@ -730,7 +730,36 @@ The whole output is [steps-report.md](../../../../shoal-spike-scan/results/o180/
   copies drawn from room its shard keeps, as [F136](../../features/capture-allocates-nothing.md) did for a capture's
   collections. That would take the purge's calls and faults out of the steps, and the sixth out of every row. Built
   since (2026-12-13): every copy is written into room its shard's thread keeps, and given back to it when its page is
-  done with it.
+  done with it, [measured below](#the-purges-part-taken-out-o202).
+
+## The purge's part taken out (O202)
+
+[O202](../../appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps) writes every copy an
+encode step makes into room its shard's thread keeps, given back when its page is done with it. It ran on 2026-12-13
+as O180's purge run did, with sides: `a91797d6` against `5465c402`, four rounds, 06:24 to 09:43 UTC, each side's
+`none`, `p25` and `nopurge` arms traced by `o180-alloc.bt`, and the sampler reading the node's resident set. Every
+scan handed out every row once, no cell operation failed, and both hosts matched their snapshots after. The record is
+[o202/README.md](../../../../shoal-spike-scan/results/o202/README.md), its predictions
+[marked](../../../../shoal-spike-scan/results/o202/predictions.md#the-runs-result-2026-12-13).
+
+| Paced at 25%, four rounds | Before | After |
+| --- | --- | --- |
+| Encode steps past 100 µs on their own cpu, a 10,000 | 144.2 [137.1, 177.2] | **13.8 [11.0, 15.4]** |
+| Every encode step's own cpu a row, µs | 0.788 [0.786, 0.830] | **0.589 [0.584, 0.602]** |
+| `MADV_DONTNEED` a second on the shards | 58.5 [51.8, 65.5] | 26.1 [25.0, 28.3] |
+| Faults a second on the shards | 3,590 [3,377, 3,897] | 2,354 [2,312, 2,457] |
+
+- **A paced scan's encode steps no longer meet the purge.** Their long steps fell to a tenth, below the before's
+  purge-off arm (53.1 [49.0, 60.5]), and none faulted. Every row cost a quarter less, 0.036 µs above that arm.
+- **The kept room took the allocator's slow paths out of the steps too.** With the purge off, the after side's long
+  steps were 10.7 [6.0, 14.7] a 10,000 against 53.1.
+- **The shards still purge, half as often as before**, and above the unpaced scan's 21.1 [9.0, 23.4] a second: what
+  a paced page frees outside its encode steps, filed as
+  [O230](../../appendix/optimizations.md#o230-a-paced-scans-shards-still-purge-what-its-pages-free-outside-its-encode-steps).
+- **The cell saw nothing move**, and no node evicted for the room kept: every resident set stayed near 2 GiB of 6.
+
+So the purge's part of O180's remainder is gone from the steps. The softirq part, TCP's pacing timer's sends on a
+shard's cpu, stays the host's.
 
 ## Related
 

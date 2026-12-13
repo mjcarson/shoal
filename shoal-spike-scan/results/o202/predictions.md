@@ -96,3 +96,59 @@ cpus, as O180's did. The sampler reads the node's resident set each second (`# r
   The bounds or the classes are looked at again before O202 is kept.
 - **6 wrong, an eviction or a resident set past A's and 20 MiB**: the kept room is larger than its bound says, which
   would be a defect.
+
+## The run's result (2026-12-13)
+
+Four rounds, 06:24 to 09:43 UTC, 28 arms: side A at `a91797d6`, side B at `5465c402`. Every scan handed out every
+row once, no cell operation failed, and both hosts matched their snapshots after. The tables are
+[lab-report.md](lab-report.md), and the harness's own report is [report.md](report.md).
+
+1. **Held but for the purge's rate, wrong in number.**
+   - A's `p25` called `MADV_DONTNEED` 58.5 [51.8, 65.5] times a second, not 10 to 20. That is 3.6 times O180's 16.1
+     on a build thirteen days later, and why was not followed. Its `none` called it 14.5 [10.2, 23.7] times, not
+     under 4, and its `nopurge` never.
+   - Its `p25` faulted 3,590 [3,377, 3,897] times a second, 4.7 times its `none`'s 767 [371, 986].
+   - Every `p25` encode step's own cpu a row was 0.788 [0.786, 0.830] µs, and `nopurge`'s 0.553 [0.540, 0.563],
+     0.235 less, disjoint.
+2. **Held, the second half at its edge.**
+   - B's `p25` encode steps faulted 0.0 [0.0, 0.4] a 10,000.
+   - Their own cpu a row was 0.589 [0.584, 0.602] µs, 0.747 times A's `p25`, disjoint, and 0.036 µs above A's
+     `nopurge`, just past the 0.03 predicted.
+3. **Held, and past it.** B's `p25` encode steps past 100 µs on their own cpu were 13.8 [11.0, 15.4] a 10,000.
+   - That is not within A's `nopurge` range, 53.1 [49.0, 60.5], but below it: 0.096 times A's `p25`, 144.2
+     [137.1, 177.2], disjoint.
+   - It took 130.4 off them, where the purge's share, A's `p25` less its `nopurge`, was 91.1.
+4. **Held.**
+   - B's `p25` called `MADV_DONTNEED` 26.1 [25.0, 28.3] times a second, 0.446 times A's, disjoint.
+   - It faulted 2,354 [2,312, 2,457] times a second, 0.656 times A's, disjoint, against B's `none`'s 1,106
+     [864, 1,514].
+   - Criterion 1 is **unmet**, as predicted: B's paced shards still purge above its unpaced scan's range, and fault
+     twice as often.
+5. **Held for `none`, wrong for `nopurge`.**
+   - B's `none` overlaps A's on every figure.
+   - B's `nopurge` is cheaper than A's, both disjoint, below:
+     - its encode steps past 100 µs, 10.7 [6.0, 14.7] against 53.1;
+     - its cost a row, 0.514 [0.506, 0.514] against 0.553.
+   - The cell's read p99 and its operations overlap between the sides beside every scan.
+6. **Held.**
+   - No arm's node made an eviction pass or a floor check over its scan.
+   - Every resident set stayed near 2 GiB, against a node memory of 6 GiB.
+   - B's `p25` peak was 1,989 [1,984, 1,993] MiB against A's 2,005 [1,985, 2,017].
+
+**Not predicted.**
+
+- **The kept room took the allocator's own slow paths out of the steps, not only its purge.** With the allocator
+  never purging, side A's paced encode steps still passed 100 µs on their own cpu 53.1 times a 10,000 and side B's
+  10.7. Side B's encode steps allocate no copy once warmed, so none of them waits on mimalloc's page and segment
+  work, purge or not, as a capture's step since [F136](../../../docs/src/features/capture-allocates-nothing.md)
+  does not.
+- **B's unpaced scan called `madvise` and faulted a little more, and made more system calls past 100 µs**: 21.1,
+  1,106 and 7.12 a second, against A's 14.5, 767 and 3.29. None of the three is disjoint.
+
+## So
+
+O202's criteria 2 and 3 are met, and criterion 1 is unmet, as its prediction said. A paced scan's encode steps no
+longer meet the purge: its long steps fell to a tenth and its cost a row by a quarter. Its shards still purge and
+fault what its pages free outside its steps, about half as often as before. That remainder is filed as
+[O230](../../../docs/src/appendix/optimizations.md#o230-a-paced-scans-shards-still-purge-what-its-pages-free-outside-its-encode-steps),
+its source not yet traced.
