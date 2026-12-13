@@ -1157,6 +1157,17 @@ pub struct BootstrapPolicy {
     /// ([F80](../../../../docs/src/features/object-wire.md))
     #[serde(default, skip_serializing_if = "ObjectPolicy::is_empty")]
     pub objects: ObjectPolicy,
+    /// Whether every member has to require its clients to authenticate, as the bootstrapper's
+    /// `auth.required` said
+    ///
+    /// A member whose own file requires nothing is refused by name where this is set: at the
+    /// leader's door when it joins, and at its own start against its log when it restarts. A
+    /// member that requires nothing serves every client that reaches it every table, whatever
+    /// the grants name, since its peers trust the coordinator that forwarded
+    /// ([Resolved #478](../../../../docs/src/appendix/resolved/cluster-requires-authentication.md)).
+    /// A policy bootstrapped before it has none, and reads as false: it holds nobody.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_auth: bool,
 }
 
 impl BootstrapPolicy {
@@ -1183,6 +1194,21 @@ impl BootstrapPolicy {
     #[must_use]
     pub fn with_grants(mut self, grants: Grants) -> Self {
         self.grants = grants;
+        self
+    }
+
+    /// Seed this policy with whether a node's `auth.required` asks every client to authenticate
+    ///
+    /// Committed once, at bootstrap, so every member that joins or restarts after is held to
+    /// the bootstrapper's requirement rather than its own file's
+    /// ([Resolved #478](../../../../docs/src/appendix/resolved/cluster-requires-authentication.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `required` - Whether the bootstrapper requires authentication
+    #[must_use]
+    pub fn with_authentication(mut self, required: bool) -> Self {
+        self.requires_auth = required;
         self
     }
 }
@@ -1552,6 +1578,8 @@ impl Cluster {
             grants: Grants::default(),
             // the pools and bindings are the `storage` section's, which `with_objects` adds
             objects: ObjectPolicy::default(),
+            // the requirement is the `auth` section's, which `with_authentication` adds
+            requires_auth: false,
         }
     }
 

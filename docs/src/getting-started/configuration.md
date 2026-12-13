@@ -450,6 +450,12 @@ A user that names neither is a config error and refuses to start, naming the use
 nothing asks no connection to authenticate, a client offering credentials included, so its users
 could never sign in and every connection would hold every table whatever the grants say.
 
+**On a cluster, `required` is the bootstrapper's to set.** It is committed with the cluster's
+policy, and a member whose own `required` is false is refused by name where the bootstrapper's was
+true, when it joins and when it restarts
+([Resolved #478](../appendix/resolved/cluster-requires-authentication.md)). A cluster bootstrapped
+before that fix committed none, and holds no member to it.
+
 `iterations` is the PBKDF2 cost, paid by the server once per connection. Raising it raises time to
 first query — the pool opens ten connections before it is idle — rather than the cost of an offline
 guess against a file an attacker has to have stolen first.

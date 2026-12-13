@@ -5932,6 +5932,208 @@ async fn a_bootstraps_seeded_grants_hold_no_scan_before_activation() -> Result<(
     Ok(())
 }
 
+/// What a client that proves nothing is served through one node: a row written and read back
+///
+/// None when it is served nothing: no connection, or its write and its read both refused. A
+/// node that requires authentication refuses it at the handshake, and a node that is not running
+/// at all is never reached.
+///
+/// # Arguments
+///
+/// * `addr` - The node's client endpoint
+/// * `key` - The row's key
+async fn served_anonymously(addr: &str, key: u64) -> Option<String> {
+    // a client with no credentials, pinned to the node
+    let client = pinned(addr).await.ok()?;
+    // a row of a table nobody was granted a write of
+    let wrote = client
+        .send_one(Row {
+            key,
+            data: "anonymous".to_string(),
+        })
+        .await
+        .map(|_| ());
+    // and read back through the same node
+    let held = match client.send_one(RowGet::new(vec![key])).await {
+        Ok(response) => response.access::<Row>().is_ok_and(|row| row.is_some()),
+        Err(_) => false,
+    };
+    // served if either went through
+    (wrote.is_ok() || held)
+        .then(|| format!("its write answered {wrote:?} and its read found the row: {held}"))
+}
+
+/// A node's start refused: why, and the client endpoint the run had bound, if it got that far
+struct StartRefusal {
+    /// What the child said
+    reason: String,
+    /// The client endpoint the refused run bound before it was refused, if it was ready first
+    bound: Option<String>,
+}
+
+/// Why a node's start was refused, waited for, or none if it ran on
+///
+/// A start refused before its pool was ready fails the start itself; one refused after, as a
+/// joiner's refused admission is, is a failure the child reports later.
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `id` - The node
+/// * `started` - What starting it answered
+/// * `within` - How long to wait for a failure after a start that succeeded
+fn start_refusal(
+    cluster: &Cluster,
+    id: usize,
+    started: Result<(), FixtureError>,
+    within: Duration,
+) -> Result<Option<StartRefusal>, FixtureError> {
+    match started {
+        // started, so a refusal is one the child reports afterwards, at the endpoint it bound
+        Ok(()) => {
+            let bound = cluster.node(id).endpoints.client.to_string();
+            Ok(
+                Cluster::wait_failure(cluster.node(id), within).map(|reason| StartRefusal {
+                    reason,
+                    bound: Some(bound),
+                }),
+            )
+        }
+        // refused before it was ready, so it never answered a client
+        Err(FixtureError::ChildFailed(reason)) => Ok(Some(StartRefusal {
+            reason,
+            bound: None,
+        })),
+        Err(error) => Err(error),
+    }
+}
+
+/// Check a refused node stops, and serves a client that proves nothing nothing on its way out
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `id` - The node
+/// * `refusal` - Its refusal
+/// * `key` - A row key unique to the caller
+async fn refused_serves_nothing(
+    cluster: &mut Cluster,
+    id: usize,
+    refusal: &StartRefusal,
+    key: u64,
+) {
+    // a run refused before it was ready never answered a client, and the fixture kept none of it
+    let Some(addr) = &refusal.bound else {
+        assert!(!cluster.is_started(id), "node {id} runs on after its refusal");
+        return;
+    };
+    // one refused after its ready exits, which only reaping it shows: a zombie answers a signal
+    let code = cluster
+        .node_mut(id)
+        .exit_code_within(Duration::from_secs(10));
+    assert!(code.is_some(), "node {id} runs on after its refusal");
+    // and a client that reaches the endpoint it had bound is served nothing
+    let served = served_anonymously(addr, key).await;
+    assert_eq!(served, None, "node {id} served a client with no credentials");
+}
+
+/// A member whose file requires no authentication is refused by name on a cluster that requires
+/// it ([Resolved #478](../../docs/src/appendix/resolved/cluster-requires-authentication.md))
+///
+/// Two nodes bootstrap a cluster that requires authentication, and a third whose file requires
+/// none asks to join: the leader refuses it at the door, naming it and the setting, and it never
+/// becomes a member. Started again requiring authentication it joins, and restarted once more
+/// requiring none it is refused at its start, against its own log. Neither refused run serves a
+/// client that proves nothing. Before the fix both runs joined, and served such a client every
+/// table, which is what the test writes and reads back if a refused run starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_requiring_no_authentication_is_refused_by_name() -> Result<(), FixtureError> {
+    use shoal::shared::grants::Privileges;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .auth("alice", "alpha")
+        .auth("bob", "bravo")
+        .admins(vec!["alice".to_string()])
+        .grant("bob", "Row", Privileges::READ)
+        .deferred_from(2)
+        .start()
+        .await?;
+    cluster.wait_voters(0, 2)?;
+    let open = cluster.node_ids()[2].clone();
+    // the members that require authentication refuse a client that proves nothing
+    for id in 0..2 {
+        let addr = cluster.node(id).endpoints.client.to_string();
+        let served = served_anonymously(&addr, id as u64).await;
+        assert_eq!(served, None, "node {id} served a client with no credentials");
+    }
+    // the third node's file requires nothing: no users, no grants
+    let mut kept = (Vec::new(), Vec::new());
+    cluster.stage(2, |staged| {
+        kept = (
+            std::mem::take(&mut staged.auth),
+            std::mem::take(&mut staged.grants),
+        );
+    });
+    // so its join is refused by name, and it stops
+    let started = cluster.start_deferred(2);
+    let refusal = start_refusal(&cluster, 2, started, Duration::from_secs(30))?;
+    let Some(refusal) = refusal else {
+        // the defect: it joined, and serves a client that proves nothing every table
+        cluster.wait_joined(&[2])?;
+        let addr = cluster.node(2).endpoints.client.to_string();
+        let served = served_anonymously(&addr, 100).await;
+        panic!(
+            "a joiner requiring no authentication joined a cluster that requires it, and a client \
+             with no credentials was served through it: {served:?}"
+        );
+    };
+    let reason = &refusal.reason;
+    assert!(
+        reason.contains("requires no authentication") && reason.contains(&open),
+        "{reason}"
+    );
+    // and it serves nothing
+    refused_serves_nothing(&mut cluster, 2, &refusal, 101).await;
+    // refused at the door, so the cluster holds no record of it
+    let view = cluster.members(0)?;
+    let recorded = view["members"]
+        .as_array()
+        .is_some_and(|members| members.iter().any(|member| member["record"]["node"] == open));
+    assert!(!recorded, "the refused joiner is a member: {view}");
+    // because the bootstrap committed that the cluster requires authentication
+    assert_eq!(view["policy"]["requires_auth"], true, "{view}");
+    // requiring authentication, it joins
+    let (users, grants) = kept;
+    cluster.restage(2, |staged| {
+        staged.auth = users.clone();
+        staged.grants = grants.clone();
+    })?;
+    cluster.wait_joined(&[0, 1, 2])?;
+    // restarted requiring none, it is refused at its start, against its own log
+    let started = cluster.restage(2, |staged| {
+        staged.auth.clear();
+        staged.grants.clear();
+    });
+    let refusal = start_refusal(&cluster, 2, started, Duration::from_secs(30))?;
+    let Some(refusal) = refusal else {
+        // the defect again: the member started, and serves a client that proves nothing
+        let addr = cluster.node(2).endpoints.client.to_string();
+        let served = served_anonymously(&addr, 102).await;
+        panic!(
+            "a member restarted requiring no authentication started on a cluster that requires \
+             it, and a client with no credentials was served through it: {served:?}"
+        );
+    };
+    let reason = &refusal.reason;
+    assert!(
+        reason.contains("requires no authentication") && reason.contains(&open),
+        "{reason}"
+    );
+    // and serves nothing either
+    refused_serves_nothing(&mut cluster, 2, &refusal, 103).await;
+    Ok(())
+}
+
 /// Fresh failure reports do not mask shard failure (C3 M3)
 ///
 /// A member whose shard died keeps reporting, so the cluster holds it up with that shard marked

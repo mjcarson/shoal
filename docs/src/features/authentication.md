@@ -56,6 +56,16 @@ client offering credentials included, so a user named beside it could never sign
 [Resolved #421](../appendix/resolved/users-require-authentication.md) such a config refuses the
 start, naming the users and the setting.
 
+**A cluster's members require what its bootstrapper did.** Each node reads `auth` from its own
+file, but the bootstrapper's `required` is committed in the cluster's policy, beside its grants and
+admins, and every member reports its own at every start. Where the bootstrapper required
+authentication, a member whose file requires none is refused by name: at the leader's door when it
+joins, and against its own log when it restarts, before any shard binds
+([Resolved #478](../appendix/resolved/cluster-requires-authentication.md)). Such a member would
+have served every client that reached it every table, through peers that trust the coordinator. A
+member that requires authentication on a cluster that requires none is admitted, and refuses only
+the clients that prove nothing.
+
 A client that has credentials says so with a second constructor. `Shoal::new` is unchanged, and
 every one of its call sites — fifteen of them across the workloads, the tests and the examples —
 still compiles and still connects:

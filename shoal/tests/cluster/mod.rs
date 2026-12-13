@@ -2560,6 +2560,21 @@ impl Cluster {
         self.staged[id].seeds = seeds;
     }
 
+    /// Change a node's staging without starting it, for its next start or restart
+    ///
+    /// What a test uses to start a deferred node with a file of its own, such as one that
+    /// requires no authentication where the rest of the cluster does
+    /// ([Resolved #478](../../../docs/src/appendix/resolved/cluster-requires-authentication.md)).
+    /// [`Cluster::restage`] is the same change with a restart after it.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The node
+    /// * `change` - What to change about its staging
+    pub fn stage(&mut self, id: usize, change: impl FnOnce(&mut StagedCluster)) {
+        change(&mut self.staged[id]);
+    }
+
     /// Wait until a node's child reports a failure, and return it
     ///
     /// # Arguments

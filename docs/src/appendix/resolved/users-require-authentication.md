@@ -85,9 +85,11 @@ authentication.
 
 ## Still open
 
-- **A cluster whose members' files disagree on `required`.** A member that requires nothing, and so names no users,
-  starts and serves every client that reaches it everything, whatever the others require. Filed as
-  [item 478](../known-issues.md#478-a-cluster-member-whose-file-requires-no-authentication-serves-every-client-everything-whatever-the-others-require).
+- ~~**A cluster whose members' files disagree on `required`.** A member that requires nothing, and so names no users,
+  starts and serves every client that reaches it everything, whatever the others require. Filed as item 478.~~
+  Fixed as [Resolved #478](cluster-requires-authentication.md): the bootstrapper's requirement is committed, and a
+  member whose file requires none is refused by name where the cluster requires it. A member that requires
+  authentication on a cluster that requires none is still admitted, by choice.
 
 ## Tests
 
@@ -102,5 +104,5 @@ authentication.
 - [F77](../../features/authorization.md), authorization, whose check skips a connection with no principal.
 - [Resolved #401](anonymous-scan-share.md) and [#420](holders-swept-in-batches.md), a node that authenticates nobody's
   scans, counted by connection.
-- [Item 478](../known-issues.md#478-a-cluster-member-whose-file-requires-no-authentication-serves-every-client-everything-whatever-the-others-require),
-  a cluster member that requires nothing.
+- [Resolved #478](cluster-requires-authentication.md), a cluster member that requires nothing, refused where the
+  cluster requires authentication.

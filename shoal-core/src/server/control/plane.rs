@@ -915,6 +915,9 @@ impl ControlPlane {
             capabilities: CAPABILITIES,
             schema_id,
             schema_lineage: schema.lineage.clone(),
+            // what this run requires of a client, judged against what the cluster requires
+            // ([Resolved #478](../../../../docs/src/appendix/resolved/cluster-requires-authentication.md))
+            requires_auth: Some(conf.auth.required),
             build: env!("CARGO_PKG_VERSION").to_string(),
         };
         // where the control listener binds
@@ -946,12 +949,14 @@ impl ControlPlane {
             placement: placement.clone(),
             member,
             // the cluster block's policy, with the grants the `auth` section seeds
-            // ([F77](../../../../docs/src/features/authorization.md))
+            // ([F77](../../../../docs/src/features/authorization.md)), whether it requires
+            // authentication of every member's clients (Resolved #478),
             // and the pools and bindings the `storage` section seeds
             // ([F80](../../../../docs/src/features/object-wire.md))
             policy: cluster
                 .policy()
                 .with_grants(seeded_grants(&conf.auth.grants))
+                .with_authentication(conf.auth.required)
                 .with_objects(&conf.storage.objects()),
             bootstrap: cluster.bootstrap,
             seeds: cluster.seeds.clone(),
@@ -979,6 +984,7 @@ impl ControlPlane {
             thread: Some(thread),
             placement,
             ready: false,
+            failed: RefCell::new(None),
         })
     }
 }
@@ -995,6 +1001,12 @@ pub struct ControlHandle {
     placement: ControlPlacement,
     /// Whether the thread has reported ready
     ready: bool,
+    /// Why the thread failed, as it said before it exited, kept once read
+    ///
+    /// So an ask that finds the thread gone names why rather than only that it is gone, as a
+    /// joiner's start does when its admission is refused between its ready and its first ask for
+    /// the map ([Resolved #478](../../../../docs/src/appendix/resolved/cluster-requires-authentication.md)).
+    failed: RefCell<Option<String>>,
 }
 
 impl ControlHandle {
@@ -1039,12 +1051,35 @@ impl ControlHandle {
         }
     }
 
-    /// Whether the control plane has failed since it was last asked
+    /// Whether the control plane has failed, and why
+    ///
+    /// Once failed it stays failed: what the thread said is kept, so every later call, and every
+    /// ask that finds the thread gone, names it.
     pub fn failure(&self) -> Option<String> {
-        match self.events.try_recv() {
-            Ok(ControlEvent::Failed(error)) => Some(error),
-            Ok(ControlEvent::Ready) | Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => Some("the control thread exited".to_string()),
+        let mut failed = self.failed.borrow_mut();
+        // the thread sends why before it drops its requests, so a failure is read before the
+        // disconnection it ends in
+        if failed.is_none() {
+            match self.events.try_recv() {
+                Ok(ControlEvent::Failed(error)) => *failed = Some(error),
+                Ok(ControlEvent::Ready) | Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    *failed = Some("the control thread exited".to_string());
+                }
+            }
+        }
+        failed.clone()
+    }
+
+    /// The error for an ask the thread did not answer: why it failed, if it said
+    ///
+    /// # Arguments
+    ///
+    /// * `otherwise` - What to say for a thread that has not said it failed
+    fn unanswered(&self, otherwise: impl FnOnce() -> String) -> ServerError {
+        // a failed thread's own reason, or what the caller saw
+        ServerError::ControlFailed {
+            error: self.failure().unwrap_or_else(otherwise),
         }
     }
 
@@ -1060,15 +1095,12 @@ impl ControlHandle {
         what: &str,
     ) -> Result<T, ServerError> {
         let (tx, rx) = mpsc::channel();
+        // a thread that is gone has said why, which is what is reported
         self.requests
             .send(build(tx))
-            .map_err(|_| ServerError::ControlFailed {
-                error: "the control thread is not answering".to_string(),
-            })?;
+            .map_err(|_| self.unanswered(|| "the control thread is not answering".to_string()))?;
         rx.recv_timeout(REQUEST_TIMEOUT)
-            .map_err(|_| ServerError::ControlFailed {
-                error: format!("the control thread did not answer {what}"),
-            })
+            .map_err(|_| self.unanswered(|| format!("the control thread did not answer {what}")))
     }
 
     /// Ping a peer over the control lane and report the round trip
@@ -1181,6 +1213,7 @@ impl ControlHandle {
         trusted: bool,
     ) -> Result<AdminResponse, ServerError> {
         let (reply, rx) = kanal::bounded(1);
+        // a thread that is gone has said why, which is what is reported
         self.requests
             .send(ControlRequest::Admin(AdminCall {
                 request,
@@ -1188,13 +1221,10 @@ impl ControlHandle {
                 trusted,
                 reply,
             }))
-            .map_err(|_| ServerError::ControlFailed {
-                error: "the control thread is not answering".to_string(),
-            })?;
-        rx.recv_timeout(PROPOSE_TIMEOUT + REQUEST_TIMEOUT)
-            .map_err(|_| ServerError::ControlFailed {
-                error: "the control thread did not answer an admin request".to_string(),
-            })
+            .map_err(|_| self.unanswered(|| "the control thread is not answering".to_string()))?;
+        rx.recv_timeout(PROPOSE_TIMEOUT + REQUEST_TIMEOUT).map_err(|_| {
+            self.unanswered(|| "the control thread did not answer an admin request".to_string())
+        })
     }
 
     /// A handle that can make administrative requests as the process, from any thread
@@ -2450,6 +2480,19 @@ impl Core {
             }));
             return;
         }
+        // a joiner whose file requires no authentication, where the cluster requires it, is
+        // refused before it is a learner, so the cluster never holds a record of it (Resolved #478)
+        let judged = self
+            .machine
+            .state()
+            .judge_authentication(request.member.node, &request.member);
+        if let Err(error) = judged {
+            let _ = inbound.reply.send(ok(&JoinResponse::Refused {
+                reason: error.to_string(),
+                retry: false,
+            }));
+            return;
+        }
         // the group takes one membership change at a time, so admissions queue
         self.join_queue.push_back((inbound, request));
         self.drain_joins();
@@ -3679,6 +3722,11 @@ impl Core {
                 }));
             }
         }
+        // and one whose file requires no authentication where the cluster requires it, which a
+        // leader of a build before the rule admitted at its door (Resolved #478)
+        state
+            .judge_authentication(self.node, &self.member)
+            .map_err(ServerError::Shoal)?;
         // a joiner that now sees itself in the state has been replicated to; it observes itself
         if self.status == JoinStatus::Joining && state.members.contains_key(&self.node) {
             self.status = JoinStatus::Recovering;

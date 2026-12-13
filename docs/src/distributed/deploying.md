@@ -137,7 +137,11 @@ environment names others.
 The cluster's policy - the voters, the factor, the consistencies, the detector, the failover
 base, the removal grace and the admins - is written by the first node into the control state
 at bootstrap and ignored on every other node's file afterwards, so it goes on node zero and a
-change later is an admin operation. Everything else is the node's own.
+change later is an admin operation. Everything else is the node's own, with one check: node
+zero's `auth.required` is committed with the policy too, and a member whose own file requires no
+authentication where node zero's did is refused by name, when it joins and when it restarts
+([Resolved #478](../appendix/resolved/cluster-requires-authentication.md)). Every node below
+names `required: true`.
 
 `node0.example`, the bootstrapper:
 

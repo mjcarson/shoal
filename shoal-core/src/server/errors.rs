@@ -629,6 +629,14 @@ pub enum ShoalError {
     /// upgraded in place, so the pool refuses to start on it by name
     /// ([Resolved #270](../../../docs/src/appendix/resolved/no-committed-schema-refused.md)).
     SchemaNotCommitted { node: NodeId },
+    /// A member's own file requires no authentication, and the cluster requires it
+    ///
+    /// Whether a cluster requires authentication is its bootstrapper's `auth.required`,
+    /// committed in its policy. A member that requires none serves every client that reaches it
+    /// every table, whatever the grants name, so the leader refuses it at the door and a member
+    /// restarted so refuses to start
+    /// ([Resolved #478](../../../docs/src/appendix/resolved/cluster-requires-authentication.md)).
+    AuthenticationNotRequired { node: NodeId },
     /// This node's own incarnation has been superseded by a later start of it
     ///
     /// The fencing rule's other half: a run the cluster has replaced stops serving, since two
@@ -899,6 +907,13 @@ impl std::fmt::Display for ShoalError {
                 "this node, {node}, holds the log of a cluster initialized with no committed schema, \
                  as a cluster before wire 15 was; such a cluster is bootstrapped again and restored, \
                  never upgraded in place"
+            ),
+            ShoalError::AuthenticationNotRequired { node } => write!(
+                f,
+                "{node} requires no authentication (its auth.required is false) and this cluster \
+                 requires every member to: a member that requires none serves every client that \
+                 reaches it every table, whatever the grants name; set auth.required: true and \
+                 name the cluster's users in auth.users"
             ),
             ShoalError::SchemaBelowCommitted { node, committed, ours } => write!(
                 f,

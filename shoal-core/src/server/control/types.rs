@@ -172,6 +172,14 @@ pub struct MemberRecord {
     /// ([F93](../../../../docs/src/features/operations-and-the-real-cluster.md)).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub schema_lineage: Vec<u64>,
+    /// Whether this member's own file requires its clients to authenticate, its `auth.required`
+    ///
+    /// Reported at every start, so a joiner is judged at the leader's door and a restart against
+    /// its own log, by what this run requires. None is a record from a build before
+    /// [Resolved #478](../../../../docs/src/appendix/resolved/cluster-requires-authentication.md),
+    /// which says nothing and is never judged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_auth: Option<bool>,
     /// The build this member runs, as its package version, for an operator reading `Members`
     #[serde(default)]
     pub build: String,
@@ -5276,6 +5284,8 @@ impl ControlState {
     /// wire 15 was: nothing commits one later, and the cluster would run on with no extension
     /// possible, every table of a restore refused and no start held to its schema
     /// ([Resolved #270](../../../../docs/src/appendix/resolved/no-committed-schema-refused.md)).
+    /// And so does one whose file requires no authentication where the cluster's bootstrapper
+    /// required it ([`Self::judge_authentication`]).
     ///
     /// # Arguments
     ///
@@ -5306,8 +5316,42 @@ impl ControlState {
                 })
             }
             None if self.initialized.is_some() => Err(ShoalError::SchemaNotCommitted { node }),
-            _ => Ok(()),
+            // and one whose file requires no authentication where the cluster requires it
+            _ => self.judge_authentication(node, member),
         }
+    }
+
+    /// Whether a member may serve this cluster by what its own file requires of a client
+    ///
+    /// A member that requires no authentication has no principal on any client's connection,
+    /// so it coordinates every client's bundles unrestricted, and its peers trust the
+    /// coordinator that forwarded: every client that reaches it reaches every table, whatever
+    /// the grants name. So where the bootstrapper required authentication, a member whose file
+    /// requires none is refused by name: at the leader's door when it joins, at its start when
+    /// it restarts, and on any apply it sees itself in after. A member that requires more than
+    /// the cluster, and a record from a build that says nothing, are let be
+    /// ([Resolved #478](../../../../docs/src/appendix/resolved/cluster-requires-authentication.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `node` - The member judged
+    /// * `member` - What it advertises
+    ///
+    /// # Errors
+    ///
+    /// [`ShoalError::AuthenticationNotRequired`] for a member that requires none on a cluster
+    /// that requires it.
+    pub fn judge_authentication(&self, node: NodeId, member: &MemberRecord) -> Result<(), ShoalError> {
+        // what the bootstrapper committed; a cluster bootstrapped before the rule holds nobody
+        let required = self
+            .policy
+            .as_ref()
+            .is_some_and(|policy| policy.requires_auth);
+        // only a record that says it requires nothing is refused
+        if required && member.requires_auth == Some(false) {
+            return Err(ShoalError::AuthenticationNotRequired { node });
+        }
+        Ok(())
     }
 
     /// The members an archive of a restore is dealt to, in node order
@@ -5829,6 +5873,8 @@ mod tests {
             capabilities: 0,
             schema_id: 0,
             schema_lineage: Vec::new(),
+            // a test's record says nothing of what it requires, as a build before item 478's does
+            requires_auth: None,
             build: String::new(),
         }
     }
@@ -5873,6 +5919,60 @@ mod tests {
         // a cluster bootstrapped and not initialized yet has no schema to commit
         state.initialized = None;
         assert!(state.judge_start(node, &record).is_ok());
+    }
+
+    /// A member whose file requires no authentication is refused by name where the cluster's
+    /// bootstrapper required it, at its start as at the door, and nothing else is (item 478)
+    #[test]
+    fn a_member_requiring_no_authentication_is_refused_where_the_cluster_requires_it() {
+        use crate::server::errors::ShoalError;
+        // a cluster whose bootstrapper required authentication
+        let mut state = ControlState::default();
+        let node = NodeId::mint();
+        let bootstrap = ControlCommand::Bootstrap {
+            cluster: ClusterId::mint(),
+            policy: Cluster::default().policy().with_authentication(true),
+            member: member(node, "a"),
+        };
+        assert!(matches!(state.apply(&bootstrap), ControlResponse::Applied { .. }));
+        // a build that speaks every wire version, so only what it requires is judged
+        let speaking = |requires_auth: Option<bool>| MemberRecord {
+            wire_max: u8::MAX,
+            requires_auth,
+            ..member(node, "a")
+        };
+        // a member that requires nothing is refused by name, at the door and at its start
+        let open = speaking(Some(false));
+        for refused in [state.judge_authentication(node, &open), state.judge_start(node, &open)] {
+            assert!(
+                matches!(refused, Err(ShoalError::AuthenticationNotRequired { node: named }) if named == node),
+                "{refused:?}"
+            );
+        }
+        // the refusal names the node and the setting
+        let text = state.judge_start(node, &open).expect_err("refused").to_string();
+        assert!(text.contains(&node.to_string()) && text.contains("auth.required"), "{text}");
+        // one that requires authentication starts, and so does a build that says nothing
+        assert!(state.judge_start(node, &speaking(Some(true))).is_ok());
+        assert!(state.judge_start(node, &speaking(None)).is_ok());
+        // a cluster that requires nothing holds nobody to it
+        state.policy.as_mut().expect("a policy").requires_auth = false;
+        assert!(state.judge_start(node, &open).is_ok());
+        // and a policy bootstrapped before the rule names none, which reads as requiring nothing
+        let mut older = serde_json::to_value(Cluster::default().policy().with_authentication(true))
+            .expect("a policy serializes");
+        older
+            .as_object_mut()
+            .expect("an object")
+            .remove("requires_auth")
+            .expect("a policy that requires authentication names it");
+        let older: crate::server::conf::cluster::BootstrapPolicy =
+            serde_json::from_value(older).expect("an older policy reads");
+        assert!(!older.requires_auth);
+        // nor is a policy that requires nothing written with it, so a build before reads it unchanged
+        let open_policy =
+            serde_json::to_value(Cluster::default().policy()).expect("a policy serializes");
+        assert!(open_policy.get("requires_auth").is_none(), "{open_policy}");
     }
 
     /// An archive dealt to a member that leaves for good is dealt again to one that is, a

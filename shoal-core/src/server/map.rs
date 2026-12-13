@@ -1374,6 +1374,8 @@ mod tests {
             capabilities: 0,
             schema_id: 0,
             schema_lineage: Vec::new(),
+            // a test's record says nothing of what it requires, as a build before item 478's does
+            requires_auth: None,
             build: String::new(),
         }
     }

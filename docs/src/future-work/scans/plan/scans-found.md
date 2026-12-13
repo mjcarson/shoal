@@ -1941,13 +1941,14 @@ nodes:
       - integration: { text: "`a_scrub_refused_for_now_judges_its_group_again` passes 40 runs alone in a row, where it failed about one in ten, and `unexplained_chunk_is_found_and_reclaimed` passes 20", test: "shoal/tests/cluster_fixture.rs::a_scrub_refused_for_now_judges_its_group_again", status: met }
   - id: "I478"
     title: "Item 478: a cluster member whose file requires no authentication serves every client everything"
-    docs: ["../../../appendix/known-issues.md#478-a-cluster-member-whose-file-requires-no-authentication-serves-every-client-everything-whatever-the-others-require"]
+    status: done
+    docs: ["../../../appendix/resolved/cluster-requires-authentication.md"]
     description:
       why: "Each node reads `auth.required` from its own file and nothing compares it with the cluster's, so a member that requires nothing serves every client that reaches it every table, whatever the other members require."
-      what: "A member whose file requires no authentication is refused by name on a cluster that requires it."
-      details: "Filed while fixing item 421 (2026-12-02), established by reading the source and not reproduced. shoaladm renders `required` true into every node's file, so a deployed cluster does not meet it; a cluster started by hand does."
+      what: "The bootstrapper's `auth.required` is committed in the cluster's policy and every member reports its own; a member whose file requires none is refused by name where the cluster requires it, at the leader's door, at its restart and on any apply."
+      details: "Filed while fixing item 421 (2026-12-02). Reproduced (2026-12-13, afaeefd5): a joiner whose file required nothing was admitted, and a client with no credentials wrote and read a `Row` through it. Fixed as Resolved #478: `BootstrapPolicy::requires_auth`, `MemberRecord::requires_auth` and `ControlState::judge_authentication`, and `ControlHandle` names the thread's own failure where an ask finds it gone. Decided with the user: a member requiring authentication on an open cluster is admitted, and a cluster bootstrapped before the fix holds nobody."
     acceptance:
-      - integration: "A cluster member whose file requires no authentication is refused by name where the cluster requires it, and a client reaching it is never served a table its grants do not name"
+      - integration: { text: "A cluster member whose file requires no authentication is refused by name where the cluster requires it, and a client reaching it is never served a table its grants do not name", test: "shoal/tests/cluster_fixture.rs::a_member_requiring_no_authentication_is_refused_by_name", status: met }
   - id: "O202"
     title: "O202 An encode step's copies from room its shard keeps"
     status: done

@@ -9,7 +9,11 @@ nothing. The rest of its bundle runs. A principal the catalog does not name hold
 cluster's admins hold every table; and a server that requires no authentication has no principal
 to hold, so it serves every client as it always did. Such a server names no users: since
 [Resolved #421](../appendix/resolved/users-require-authentication.md) users without
-`auth.required: true` refuse the start by name, since none of them could sign in.
+`auth.required: true` refuse the start by name, since none of them could sign in. On a cluster
+whether clients must authenticate is the bootstrapper's, committed with the grants: since
+[Resolved #478](../appendix/resolved/cluster-requires-authentication.md) a member whose own file
+requires none is refused by name where the bootstrapper required it, at the leader's door and at
+its restart, since every client that reached it would reach every table through its peers.
 
 A standalone server reads its grants from `auth.grants`. A cluster seeds them once, from the
 bootstrapping node's `auth.grants`, into its committed policy, and changes them after with the
@@ -290,7 +294,9 @@ check could read as unrestricted; a position past the schema's tables reads as n
 **A connection with no principal is never held to the grants, and ~~exists only where nothing is
 required~~ a client's exists only on a node that requires nothing and names no users**: users without
 `required` refuse the start ([Resolved #421](../appendix/resolved/users-require-authentication.md)),
-since such a node authenticated nobody and held every connection to nothing. The node's own object
+since such a node authenticated nobody and held every connection to nothing, and on a cluster only
+where the bootstrapper required nothing either, since a member that requires none is refused where
+it did ([Resolved #478](../appendix/resolved/cluster-requires-authentication.md)). The node's own object
 lane and a peer's lane carry none either, and stay unrestricted by it. The check's fast path is
 `principals.is_empty()`, one length load a bundle, which is what keeps every benchmark that does
 not authenticate where it was.
