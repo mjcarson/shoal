@@ -264,11 +264,14 @@ static SCRUB_OWNER_REFUSALS: AtomicU32 = AtomicU32::new(0);
 /// Refuse this node's next scrub reads of a row-less chunk's owner for now, as a loaded host's
 /// strong read of the owner's entry is refused (item 330)
 ///
+/// Answers how many of the refusals asked before were still left, which says whether a scrub asked
+/// an owner since (item 475).
+///
 /// # Arguments
 ///
 /// * `count` - How many to refuse
-pub fn refuse_scrub_owner_reads(count: u32) {
-    SCRUB_OWNER_REFUSALS.store(count, Ordering::Release);
+pub fn refuse_scrub_owner_reads(count: u32) -> u32 {
+    SCRUB_OWNER_REFUSALS.swap(count, Ordering::AcqRel)
 }
 
 /// Whether a test refuses this scrub read of an owner, taking one of the refusals it asked for

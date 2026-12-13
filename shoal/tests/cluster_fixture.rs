@@ -1463,15 +1463,32 @@ async fn cluster_server_child() {
             if let Ok(file) = std::fs::File::create(path) {
                 // DEBUG unless `SHOAL_CHILD_LOG_LEVEL` names another: a loaded run's logged rows slow
                 // with every line they write (item 142)
-                let level = std::env::var("SHOAL_CHILD_LOG_LEVEL")
-                    .ok()
-                    .and_then(|level| level.parse::<tracing::Level>().ok())
-                    .unwrap_or(tracing::Level::DEBUG);
-                let _ = tracing_subscriber::fmt()
-                    .with_writer(std::sync::Mutex::new(file))
-                    .with_ansi(false)
-                    .with_max_level(level)
-                    .try_init();
+                let asked = std::env::var("SHOAL_CHILD_LOG_LEVEL").ok();
+                let writer = std::sync::Mutex::new(file);
+                match asked.as_deref().map(|asked| (asked, asked.parse::<tracing::Level>())) {
+                    // a level, or none
+                    None | Some((_, Ok(_))) => {
+                        let level = asked
+                            .and_then(|level| level.parse::<tracing::Level>().ok())
+                            .unwrap_or(tracing::Level::DEBUG);
+                        let _ = tracing_subscriber::fmt()
+                            .with_writer(writer)
+                            .with_ansi(false)
+                            .with_max_level(level)
+                            .try_init();
+                    }
+                    // or a filter's directives, which log one module's lines and hardly any
+                    // other's, where even INFO everywhere hid a race (item 475)
+                    Some((directives, Err(_))) => {
+                        let filter = tracing_subscriber::EnvFilter::try_new(directives)
+                            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("debug"));
+                        let _ = tracing_subscriber::fmt()
+                            .with_writer(writer)
+                            .with_ansi(false)
+                            .with_env_filter(filter)
+                            .try_init();
+                    }
+                }
             }
         }
     }
@@ -3432,8 +3449,10 @@ where
         // refuse this node's next scrub reads of a row-less chunk's owner for now (item 330)
         "REFUSE_SCRUB_OWNER_READS" => match parts.next().and_then(|count| count.parse::<u32>().ok()) {
             Some(count) => {
-                shoal::server::objects::faults::refuse_scrub_owner_reads(count);
-                Ok(serde_json::json!({ "refusing": count }))
+                // and how many of those asked before were left, which says whether a scrub asked
+                // an owner since (item 475)
+                let left = shoal::server::objects::faults::refuse_scrub_owner_reads(count);
+                Ok(serde_json::json!({ "refusing": count, "left": left }))
             }
             None => Err("REFUSE_SCRUB_OWNER_READS needs a count".to_string()),
         },
@@ -18268,6 +18287,63 @@ async fn a_member_that_never_reported_is_called_down() -> Result<(), FixtureErro
     Ok(())
 }
 
+/// A member restarted and committed up again is not called down for its last run's silence (item
+/// 475)
+///
+/// The control leader's detector holds a member's reports by the run they come from. A member
+/// killed is called down; started again, its observation of itself commits it up at a new
+/// incarnation, and its first report comes an interval or so later. The leader judged it in between
+/// by the silence of its last run, phi at its cap, and called it down again under the new
+/// incarnation, so every map had it down until that report: a light scrub asked in the window
+/// passed over its slices and left the chunk it was asked to find. Node two's new run here
+/// withholds every report, so the leader has nothing of it but the old run's silence. It stays up
+/// through a new member's grace, and is called down after it, as a run that died before its first
+/// report must be.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restarted_member_is_not_called_down_for_its_last_runs_silence() -> Result<(), FixtureError> {
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .detector_interval_ms(500)
+        .start()
+        .await?;
+    // the control leader, and a member it has held the reports of
+    let every: Vec<usize> = (0..3).collect();
+    let leader = cluster.wait_leader_among(0, &every, Duration::from_secs(30))?;
+    let member = (leader + 1) % 3;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    // killed, it is called down by its silence
+    cluster.kill(member)?;
+    wait_member_state(&mut cluster, leader, member, "down", Duration::from_secs(30))?;
+    let before = member_view(&mut cluster, leader, member)?["record"]["incarnation"].as_u64();
+    // started again, withholding every report, and committed up at its new run
+    let overrides = cluster::ChildOverrides {
+        withhold_reports: true,
+        ..cluster::ChildOverrides::default()
+    };
+    let staged = cluster.staged(member).clone();
+    cluster.restart_with_overrides(member, NodeKind::Server, Some(staged), overrides)?;
+    cluster.wait_joined(&[member])?;
+    let joined = Instant::now();
+    // up through three report intervals: before, the leader's next tick called it down within one
+    while joined.elapsed() < Duration::from_millis(1500) {
+        let view = member_view(&mut cluster, leader, member)?;
+        assert!(
+            view["state_name"] == "up",
+            "the leader called the restarted member {} {:?} after it rejoined, by its last run's silence: {view}",
+            view["state_name"],
+            joined.elapsed()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // a new run that never reports is still called down, once a new member's grace has passed
+    let down = wait_member_state(&mut cluster, leader, member, "down", Duration::from_secs(30))?;
+    assert!(
+        down["record"]["incarnation"].as_u64() > before,
+        "the member was called down at its old run: {down}"
+    );
+    Ok(())
+}
+
 /// The committed elapsed grace is never lower after a control leader restart, and removal is
 /// neither early nor forgotten (C3 M9b)
 ///
@@ -31388,10 +31464,16 @@ async fn unexplained_chunk_is_found_and_reclaimed() -> Result<(), FixtureError> 
     // a light scrub finds it, its consumer says nothing names it, and it goes; the live one stays
     scrub_now(&mut cluster, 0, "light")?;
     wait_scrubbed(&mut cluster, 0, "light", Duration::from_secs(300))?;
-    wait_chunks(&cluster, Duration::from_secs(60), "node two's unexplained copy removed", |cluster| {
-        !chunk_labels(cluster, 2).keys().any(|(id, _)| *id == orphan.object)
-    })
-    .await;
+    wait_every_group_scrubbed(&mut cluster, "light", Duration::from_secs(300)).await?;
+    // a removal that never comes says what the pass's end and node two's health were (item 475)
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while chunk_labels(&cluster, 2).keys().any(|(id, _)| *id == orphan.object) {
+        if Instant::now() >= deadline {
+            let evidence = unexplained_copy_evidence(&mut cluster, 2, orphan.object, None).await?;
+            panic!("node two's unexplained copy removed never came: {evidence}");
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
     assert_eq!(holding(&cluster, live.object, &["d0"]), 3, "the live object lost a chunk to the scrub");
     wait_read(&mut cluster, 0, "PoolStatus", Duration::from_secs(30), "the unexplained chunk counted", |status| {
         pool_reclaim(status)["unexplained"].as_u64().unwrap_or(0) >= 1
@@ -31444,11 +31526,140 @@ async fn a_scrub_refused_for_now_judges_its_group_again() -> Result<(), FixtureE
     // the pass asked for removes the copy before it ends
     scrub_now(&mut cluster, 0, "light")?;
     wait_scrubbed(&mut cluster, 0, "light", Duration::from_secs(300))?;
-    assert!(
-        !chunk_labels(&cluster, 2).keys().any(|(id, _)| *id == orphan.object),
-        "the light scrub ended with node two's unexplained copy still there"
-    );
+    wait_every_group_scrubbed(&mut cluster, "light", Duration::from_secs(300)).await?;
+    // a copy still there says whether it goes later, what the pass's end was read from, and
+    // node two's health in every map (item 475)
+    if chunk_labels(&cluster, 2).keys().any(|(id, _)| *id == orphan.object) {
+        let evidence = unexplained_copy_evidence(&mut cluster, 2, orphan.object, Some(Duration::from_secs(30))).await?;
+        panic!("the light scrub ended with node two's unexplained copy still there: {evidence}");
+    }
     Ok(())
+}
+
+/// Wait until every stripe group of the bucket `Reels` has finished a pass of a kind of scrub that
+/// serves the pool's latest request, as the cursor its leader's copy committed says
+///
+/// A `PoolStatus` answer counts each group on the member leading it, as the control leader last
+/// heard each member, so a group whose lead moved between two members' reports is counted on
+/// neither, and the scrub reads served while that group's pass still runs
+/// ([item 491](../../docs/src/appendix/known-issues.md#491-a-scrub-is-called-served-from-the-groups-one-member-counts)).
+/// Each group's own cursor says what it has served.
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `kind` - `light` or `deep`
+/// * `within` - How long it may take
+async fn wait_every_group_scrubbed(cluster: &mut Cluster, kind: &str, within: Duration) -> Result<(), FixtureError> {
+    let deadline = Instant::now() + within;
+    loop {
+        // the pool's latest request of the kind
+        let status = admin_read(cluster, 0, "PoolStatus")?;
+        let requested = status
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|pool| pool["pool"] == "fast")
+            .and_then(|pool| pool["scrub_requests"][kind].as_u64())
+            .unwrap_or(0);
+        // every stripe group of the bucket, from the groups each running node hosts, and what each
+        // group's cursor on the node leading it served
+        let mut groups = std::collections::BTreeSet::new();
+        let mut tables = std::collections::BTreeSet::new();
+        let mut served: std::collections::BTreeMap<String, Option<u64>> = std::collections::BTreeMap::new();
+        let running: Vec<usize> = (0..cluster.len()).filter(|node| cluster.is_started(*node)).collect();
+        for node in running {
+            let view = cluster.node_mut(node).command("GROUPS")?;
+            for shard in view["ok"]["shards"].as_array().into_iter().flatten() {
+                for group in shard["groups"].as_array().into_iter().flatten() {
+                    let name = group["table_name"].as_str().unwrap_or_default().to_string();
+                    if let (true, Some(id)) = (name == "ReelsStripeMeta", group["group"].as_u64()) {
+                        groups.insert(format!("{id:016x}"));
+                    }
+                    tables.insert(name);
+                }
+            }
+            let placement = cluster.node_mut(node).command("PLACEMENT")?;
+            for (id, group) in placement["ok"].as_object().into_iter().flatten() {
+                if group["leads"] == true {
+                    served.insert(id.clone(), group["placement"]["scrub"][kind]["served"].as_u64());
+                }
+            }
+        }
+        // done once every group's leader has served the request
+        let done = requested > 0
+            && !groups.is_empty()
+            && groups
+                .iter()
+                .all(|id| served.get(id).copied().flatten().is_some_and(|at| at >= requested));
+        if done {
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(FixtureError::NotReady(format!(
+                "every stripe group's {kind} scrub never served request {requested}: groups {groups:?}, served by \
+                 their leaders {served:?}, tables {tables:?}"
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Why an unexplained copy a light scrub should have removed is still on its holder: what the node
+/// the scrub's end was read through says of its scrubs, the health every node's map gives the
+/// holder, and, when asked, whether the copy goes within a while longer, which says whether its
+/// pass was still running when its end was read (item 475)
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `holder` - The node holding the copy
+/// * `object` - The copy's object
+/// * `again` - How long to look again for its removal, if at all
+async fn unexplained_copy_evidence(
+    cluster: &mut Cluster,
+    holder: usize,
+    object: u128,
+    again: Option<Duration>,
+) -> Result<String, FixtureError> {
+    // what node zero sums of every member's scrubs and reclamations, as it stands now
+    let status = admin_read(cluster, 0, "PoolStatus")?;
+    let (figures, reclaim) = (pool_scrub(&status), pool_reclaim(&status));
+    // the holder's health in every node's map, as each stands now
+    let health = (0..cluster.len())
+        .map(|at| health_of(cluster, at, holder).map(|health| format!("node {at}: {health}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    // how many of each node's refused owner reads were left, ended here: none taken says no scrub
+    // judged the copy's stripe there; a row that armed none reads zero
+    let left = (0..cluster.len())
+        .map(|at| {
+            let answer = cluster.node_mut(at).command("REFUSE_SCRUB_OWNER_READS 0")?;
+            Ok(format!("node {at}: {}", answer["ok"]["left"]))
+        })
+        .collect::<Result<Vec<_>, FixtureError>>()?;
+    // whether it goes later: if it does, its pass had not ended when its end was read
+    let later = match again {
+        Some(within) => {
+            let started = Instant::now();
+            let mut gone = None;
+            while started.elapsed() < within {
+                if !chunk_labels(cluster, holder).keys().any(|(id, _)| *id == object) {
+                    gone = Some(started.elapsed());
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            match gone {
+                Some(after) => format!("it went {after:?} later, so its pass had not ended; "),
+                None => format!("it was still there {within:?} later, so its pass ended without it; "),
+            }
+        }
+        None => String::new(),
+    };
+    Ok(format!(
+        "{later}node 0's scrub figures {figures}; its reclamation's {reclaim}; node {holder}'s health in each \
+         map {health:?}; refused owner reads left {left:?}"
+    ))
 }
 
 /// S14's `drained_device_leaves_only_when_its_chunks_are_elsewhere`. Two devices a host and eight
@@ -35210,16 +35421,30 @@ fn pool_scrub(status: &serde_json::Value) -> serde_json::Value {
 /// * `within` - How long it may take
 fn wait_scrubbed(cluster: &mut Cluster, via: usize, kind: &str, within: Duration) -> Result<serde_json::Value, FixtureError> {
     let status = wait_read(cluster, via, "PoolStatus", within, &format!("the {kind} scrub's end"), |status| {
-        let Some(pool) = status.as_array().into_iter().flatten().find(|pool| pool["pool"] == "fast") else {
-            return false;
-        };
-        let requested = pool["scrub_requests"][kind].as_u64().unwrap_or(0);
-        let scrub = &pool["recovery"]["scrub"];
-        requested > 0
-            && scrub[format!("{kind}_against")].as_u64().is_some_and(|against| against >= requested)
-            && scrub[format!("{kind}_pending")].as_u64().unwrap_or(0) == 0
+        scrub_served(status, kind)
     })?;
     Ok(pool_scrub(&status))
+}
+
+/// Whether a `PoolStatus` read's answer calls the pool `fast`'s latest request for a kind of scrub
+/// served: every tablet group's pass finished, judged against the request, on every member it
+/// has figures of
+///
+/// # Arguments
+///
+/// * `status` - A `PoolStatus` read's answer
+/// * `kind` - `light` or `deep`
+fn scrub_served(status: &serde_json::Value, kind: &str) -> bool {
+    // the pool's own answer, if it has one
+    let Some(pool) = status.as_array().into_iter().flatten().find(|pool| pool["pool"] == "fast") else {
+        return false;
+    };
+    // a request asked, judged by every group counted, and none of them pending
+    let requested = pool["scrub_requests"][kind].as_u64().unwrap_or(0);
+    let scrub = &pool["recovery"]["scrub"];
+    requested > 0
+        && scrub[format!("{kind}_against")].as_u64().is_some_and(|against| against >= requested)
+        && scrub[format!("{kind}_pending")].as_u64().unwrap_or(0) == 0
 }
 
 /// What a node's slices' checks came to: checksum failures, chunks set aside and bytes scrubbed

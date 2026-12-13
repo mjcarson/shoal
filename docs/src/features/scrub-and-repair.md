@@ -284,6 +284,17 @@ chunks set aside, bytes scrubbed and the most scrub requests a slice served at o
   through a cluster beside a foreground.
 - **A standalone node scrubs nothing.** It has no tablet groups to keep a cursor, as F88's recovery
   has no record there. A read still sets a damaged chunk aside and counts it.
+- **A holder down in the driving shard's map is passed over.** Its placement group is judged without
+  it and stepped, since a pass cannot wait for a node that may stay down for days. Since
+  [Resolved #475](../appendix/resolved/restarted-member-judged-by-its-last-run.md) the pass's *a scrub
+  pass finished* line counts the holders it passed over (`passed_over`) and those that did not list a
+  group (`unlisted`), and a restarted member is no longer called down again for its last run's silence,
+  which made a scrub asked as it rejoined pass it over. The pass's served state does not say so
+  ([todos](../appendix/todos.md#a-scrubs-figures-say-what-its-passes-passed-over)).
+- **A scrub is called served from the groups the members' reports count**
+  ([item 491](../appendix/known-issues.md#491-a-scrub-is-called-served-from-the-groups-one-member-counts)):
+  read through a member that does not lead the control group, it says served once that member's own groups
+  have finished.
 
 ## Invariants to uphold
 

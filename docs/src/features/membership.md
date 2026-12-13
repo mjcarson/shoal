@@ -149,7 +149,10 @@ That held only for the members it inherited: one that joined after the election 
 from its first report, and one killed before it stayed `up` while that leader led. Since
 [#459](../appendix/resolved/unreported-member-never-judged.md) the leader seeds every up member
 it holds no evidence about on every judging tick, so a member that joined after the election and
-never reported is suspected after the same grace. A dead shard is reported and committed separately as `ReportShards`, so a member with
+never reported is suspected after the same grace. Since
+[#475](../appendix/resolved/restarted-member-judged-by-its-last-run.md) evidence of an older run is no evidence: a
+member restarted and committed up at a new incarnation is seeded afresh, where the next tick called it down again
+by its last run's silence until its first report. A dead shard is reported and committed separately as `ReportShards`, so a member with
 a dead shard stays `Up` with that shard marked failed. The control thread pings every member at
 `transport.ping_interval` into a local reachability view that is reported and never proposed,
 which closes [item 96](../appendix/resolved/ping-interval-consumer.md).

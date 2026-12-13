@@ -634,6 +634,17 @@ on purpose:
   the chunk is set aside and the next light pass marks it again. A condition on the position's label
   in the commit would close it.
 
+#### A scrub's figures say what its passes passed over
+
+[Resolved #475](resolved/restarted-member-judged-by-its-last-run.md) left this out on purpose. A pass judges a
+placement group without a holder its driving shard's map has down, or one that did not list the group, and steps the
+group as done. That is right, since a pass cannot wait for a node that may stay down for days. But the pass's
+*served* state reads the same as one that reached every holder. Only the pass's INFO line says what it passed over
+(`passed_over`, `unlisted`). A figure beside `light_pending` and `deep_pending` would let `shoaladm`'s scrub wait say
+a pass was served short of a holder: the groups judged without one, counted until a later pass reaches them. Its
+shape waits on [item 491](known-issues.md#491-a-scrub-is-called-served-from-the-groups-one-member-counts), which
+changes what the gauges count.
+
 #### What F91 left for later
 
 [F91](../features/rotational-devices.md#limitations) built M19 and left these out on purpose:

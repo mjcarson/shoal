@@ -1924,11 +1924,16 @@ nodes:
           after: [100.48, 100.46, 100.49]
   - id: "I475"
     title: "Item 475: a light scrub under load ends with an unexplained copy still on its holder"
-    docs: ["../../../appendix/known-issues.md#475-a-light-scrub-under-the-workspaces-load-ends-with-an-unexplained-copy-still-on-its-holder"]
+    status: done
+    docs: ["../../../appendix/resolved/restarted-member-judged-by-its-last-run.md"]
     description:
       why: "In O166's workspace run `a_scrub_refused_for_now_judges_its_group_again` saw a light scrub end with node two's copy no row names still there, an assertion of what a node holds, though it passed alone after."
-      what: "Whether a scrub pass under load can end before it judges again a placement group its refused reads left, or before a rejoined node lists its slice, is known, and fixed if it is the engine."
-      details: "Found by O166's workspace run (2026-11-29), at six threads in `/optane/shoal-target`; its sibling `unexplained_chunk_is_found_and_reclaimed` once in X44's waiting for the same kind of copy's removal. Keep the row's child logs on its next failure."
+      what: "A member restarted and committed up is judged by its own run, so a scrub asked as it rejoins reaches its slices; the two scrub rows read their scrub's end from every group's cursor too."
+      details: "Found by O166's workspace run (2026-11-29). The control leader's detector judged a restarted member by its last run's silence and called it down again until its first report, and the row's scrub passed it over in that window (Resolved #475). Its other failure, the scrub's end read through `PoolStatus` while a group whose lead moved still ran, is item 491."
+    acceptance:
+      - integration: { text: "The cause is established by a failed run's evidence (the row's failure message and its children's logs at INFO), naming which way the pass ended with the copy still there", test: "shoal/tests/cluster_fixture.rs::a_restarted_member_is_not_called_down_for_its_last_runs_silence", status: met }
+      - integration: { text: "The fix is the engine's where the engine is at fault, or the fixture's where the row asked too early", test: "shoal-core/src/server/control/detector.rs::a_newer_run_is_not_judged_by_an_older_runs_silence", status: met }
+      - integration: { text: "`a_scrub_refused_for_now_judges_its_group_again` passes 40 runs alone in a row, where it failed about one in ten, and `unexplained_chunk_is_found_and_reclaimed` passes 20", test: "shoal/tests/cluster_fixture.rs::a_scrub_refused_for_now_judges_its_group_again", status: met }
   - id: "I478"
     title: "Item 478: a cluster member whose file requires no authentication serves every client everything"
     docs: ["../../../appendix/known-issues.md#478-a-cluster-member-whose-file-requires-no-authentication-serves-every-client-everything-whatever-the-others-require"]
@@ -2194,6 +2199,25 @@ nodes:
       details: "Found by O201's runs (2026-12-12). A perf profile of the shard's cpu put 95% of its samples inside the 20 slowest cell gets in dropping one `BTreeMap` (`IntoIter::dying_next`, `mi_free`), from `Shard::evict_data` through `PersistentSortedTable::evict`."
     acceptance:
       - perf: "In page_holds' overlay path, no cell get waits past 5 ms for an eviction's drop, the longest get beside merges at most half of O201's before"
+  - id: "I491"
+    title: "Item 491: a scrub is called served from the groups one member counts"
+    docs: ["../../../appendix/known-issues.md#491-a-scrub-is-called-served-from-the-groups-one-member-counts"]
+    description:
+      why: "A `PoolStatus` answer sums each member's scrub gauges over the groups it leads, so a read through a non-leader of the control group, or a lead moved between reports, says served early."
+      what: "A scrub is called served only once every stripe group the map places has finished it, whichever member answers."
+      details: "Filed on `known-issues.md` as item 491 while working I475 (2026-12-13). Reproduced through a member that does not lead the control group, with the control leader's scrub drivers paused; the reproduction row's text is on Resolved #475's page. The lead-move case failed item 475's row once in 40 after its detector cause was fixed (two of three groups counted, the copy gone 752 ms after the scrub read served), so that row and its sibling wait for every group's cursor (`wait_every_group_scrubbed`) until this is fixed; the other seven callers of `wait_scrubbed` do not. `shoaladm`'s scrub wait reads the same `served`."
+    acceptance:
+      - integration: "A `PoolStatus` read through any member never calls a light scrub served while groups the control leader leads have not begun it (the reproduction row, kept in the suite)"
+      - unit: "Scrub figures that count one group twice and miss another are not served"
+  - id: "scrub-passed-over-figure"
+    title: "A scrub's figures say what its passes passed over"
+    optional: true
+    needs: ["I491"]
+    docs: ["../../../appendix/todos.md#a-scrubs-figures-say-what-its-passes-passed-over"]
+    description:
+      why: "A pass judges a placement group without a holder its map has down and steps it as done, and its served state reads the same as a pass that reached every holder."
+      what: "An operator's scrub wait can tell a pass served short of a holder from one that reached them all."
+      details: "Left out of Resolved #475 on purpose, filed in `todos.md` (*A scrub's figures say what its passes passed over*). Only the pass's INFO line counts them now (`passed_over`, `unlisted`). Its shape waits on item 491, which changes what the gauges count."
 ---
 # Found on the way, any time
 

@@ -17,6 +17,10 @@
 //! judged: the detector held such a member only from its first report, so one killed before it was
 //! never called down while that leader led
 //! ([Resolved #459](../../../../docs/src/appendix/resolved/unreported-member-never-judged.md)).
+//! What is held of an older run than a member's committed incarnation is no evidence of it, and a
+//! seed of the committed run replaces it: a member restarted and committed up was otherwise called
+//! down again by its last run's silence until its first report
+//! ([Resolved #475](../../../../docs/src/appendix/resolved/restarted-member-judged-by-its-last-run.md)).
 //!
 //! A member with fewer than `min_samples` observed intervals is judged with the expected
 //! interval standing in for the missing ones, so a member that falls silent after its first
@@ -120,7 +124,9 @@ impl Detector {
     ///
     /// The member gets `min_samples` intervals at the expected pace and a grace period, so it is
     /// suspected only once it has been silent for the grace and then as long as any member would
-    /// be, and never merely for the time an election took. A member already held keeps what is held.
+    /// be, and never merely for the time an election took. A member already held keeps what is
+    /// held, unless what is held is about an older run than the one committed: a member restarted
+    /// and committed up again is judged afresh, never by its last run's silence (item 475).
     ///
     /// # Arguments
     ///
@@ -128,7 +134,12 @@ impl Detector {
     /// * `incarnation` - Its committed incarnation
     /// * `now` - The moment of seeding
     pub fn seed(&mut self, node: NodeId, incarnation: u64, now: Instant) {
-        if self.members.contains_key(&node) {
+        // what is held of this run, or of a newer one whose report arrived first, stays
+        if self
+            .members
+            .get(&node)
+            .is_some_and(|samples| samples.last_incarnation >= incarnation)
+        {
             return;
         }
         let interval_ms = self.interval.as_secs_f64() * 1000.0;
@@ -486,5 +497,37 @@ mod tests {
         // a reset forgets everything
         detector.reset();
         assert!(detector.view(start).is_empty());
+    }
+
+    /// A member committed up at a newer run than the reports held of it is judged afresh, never by
+    /// its older run's silence: seeded at its committed incarnation it gets the grace a member never
+    /// heard from gets, and a run that dies before its first report is still suspected after it
+    /// (item 475)
+    #[test]
+    fn a_newer_run_is_not_judged_by_an_older_runs_silence() {
+        let mut detector = detector();
+        let node = NodeId::mint();
+        let start = Instant::now();
+        let step = Duration::from_millis(100);
+        // the first run reports regularly, then falls silent as it is killed
+        for seq in 1..=6 {
+            assert!(detector.observe(node, 1, seq, start + step * seq as u32));
+        }
+        let restarted = start + step * 40;
+        assert_eq!(detector.suspects(restarted), vec![node]);
+        // seeded at the incarnation it was held at, it keeps what is held, and stays suspected
+        detector.seed(node, 1, restarted);
+        assert_eq!(detector.suspects(restarted), vec![node]);
+        // its second run is committed up before its first report reaches the leader: seeded at
+        // that incarnation, it is not suspected for the first run's silence
+        detector.seed(node, 2, restarted);
+        assert!(detector.suspects(restarted + step).is_empty(), "{:?}", detector.view(restarted + step));
+        // a second seed of the same run keeps its grace rather than starting it again
+        detector.seed(node, 2, restarted + step * 3);
+        assert_eq!(detector.suspects(restarted + step * 9), vec![node]);
+        // and its first report starts its own clock
+        assert!(detector.observe(node, 2, 1, restarted + step * 10));
+        assert!(detector.suspects(restarted + step * 11).is_empty());
+        assert!(!detector.view(restarted)[0].seeded);
     }
 }

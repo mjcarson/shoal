@@ -145,7 +145,11 @@ and a new leader seeds every up member with the expected pace and a grace of fiv
 an election is not evidence. Since [item 459](../appendix/resolved/unreported-member-never-judged.md)
 the leader also seeds, on every judging tick, any up member it holds no evidence about, so a member
 that joined after the election and died before its first report is judged as one it inherited
-would be, where before it was never called down while that leader led. The next fresh report from a `Down` member proposes `SetHealth Up`.
+would be, where before it was never called down while that leader led. Since
+[item 475](../appendix/resolved/restarted-member-judged-by-its-last-run.md) that seed also replaces what the
+detector holds of an older run than the member's committed incarnation, so a member restarted and committed up gets
+a new member's grace; before, the next tick judged it by its last run's silence and called it down again until its
+first report. The next fresh report from a `Down` member proposes `SetHealth Up`.
 `ReportShards` carries a dead shard beside the health, so a healthy control ping never masks
 one; the leader also pings every member at `transport.ping_interval` into a local reachability
 view that is never proposed. Only the leader's detector view means anything.

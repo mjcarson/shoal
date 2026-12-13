@@ -800,6 +800,7 @@
   - [472. In-process timings placed off pinned cores](appendix/resolved/timings-placed-off-pinned-cores.md)
   - [473. A read-back past the floor judged by the list it leaves](appendix/resolved/floor-read-back-bound.md)
   - [474. A partition's pieces folded in one pass](appendix/resolved/pieces-folded-in-one-pass.md)
+  - [475. A restarted member judged by its own run](appendix/resolved/restarted-member-judged-by-its-last-run.md)
   - [476. An overlay judged with its archive](appendix/resolved/overlay-judged-with-its-archive.md)
   - [480. Long views scroll to their end](appendix/resolved/long-views-scroll-to-their-end.md)
   - [484. An order index's page reads counted](appendix/resolved/order-index-page-reads-counted.md)

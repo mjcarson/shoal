@@ -185,7 +185,10 @@ SHOAL_CHILD_LOG=$PWD/target/child-logs cargo test -p shoal --test cluster_fixtur
 # or a loaded run that keeps logs for some rows' children alone (item 142): SHOAL_CHILD_LOG_TESTS names them,
 # matched by the test thread a child is spawned from; target/lab/flaky/loop.sh passes its LOG_TESTS on as it
 SHOAL_CHILD_LOG=$PWD/target/child-logs SHOAL_CHILD_LOG_TESTS=<row>,<row> cargo test -p shoal --test cluster_fixture -- --test-threads 6
-# SHOAL_CHILD_LOG_LEVEL=info logs less than the DEBUG default, which slows a logged row enough to hide a race (LOG_LEVEL in loop.sh)
+# SHOAL_CHILD_LOG_LEVEL=info logs less than the DEBUG default, which slows a logged row enough to hide a race (LOG_LEVEL in loop.sh);
+# INFO everywhere hid item 475's race too (0 in 62, 1 in 20 without logs), so a value that is not a level is taken as a
+# tracing filter's directives, logging the modules a row needs and hardly anything else (Resolved #475), e.g.
+#   SHOAL_CHILD_LOG_LEVEL=warn,shoal_core::server::shard::objects::scrub=info,shoal_core::server::control::plane=info
 # item 432: a start's initialization refused or past 2 s takes every node's CONTROL_METRICS (its standing, its changes of
 # standing with their times, its consensus answers' times on both ends, its vote saves) into its failure, printed whole
 # on stderr; SHOAL_FIXTURE_STARTS=<absolute file> appends one JSON line a start (test, elapsed_ms, tries, and those
@@ -384,7 +387,9 @@ cargo test -p shoal --test device_store scrub
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 flipped_bit_is_found corrupt_chunk_is_never_a_source \
     stale_is_not_reported_as_corrupt scrub_resumes_from_its_cursor
 # a placement group with a stripe whose query was refused for now is not stepped, and is scrubbed again from the cursor
-# (item 330); `REFUSE_SCRUB_OWNER_READS <n>` refuses a node's next scrub reads of a chunk's owner for now
+# (item 330); `REFUSE_SCRUB_OWNER_READS <n>` refuses a node's next scrub reads of a chunk's owner for now, and answers
+# `left`, how many of those asked before were left: none taken says no scrub judged an orphan there (Resolved #475);
+# every pass's *a scrub pass finished* line counts the holders it `passed_over` (down in its map) and left `unlisted`
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_scrub_refused_for_now unexplained_chunk_is_found
 # the bench's deep scrub event, an object arm's: every pool asked for a deep scrub at --event-at, done
 # once no group of any is pending; `scrub <pool> [light|deep]` asks one through `shoaladm admin`

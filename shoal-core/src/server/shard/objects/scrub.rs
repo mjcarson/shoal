@@ -80,6 +80,30 @@ struct Found {
     listed: BTreeMap<usize, ListedChunk>,
 }
 
+/// The holders a pass's placement groups were judged without, by why: what each judged nothing
+/// of, so a chunk only it holds waits for a later pass (item 475)
+#[derive(Debug, Default, Clone, Copy)]
+struct Unreached {
+    /// Holders passed over unasked, their node down or their device serving nothing, as the
+    /// driving shard's map had them
+    passed_over: u64,
+    /// Holders asked that did not list the group
+    unlisted: u64,
+}
+
+impl Unreached {
+    /// Add another's counts to these
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The counts added
+    fn absorb(&mut self, other: Unreached) {
+        // each count added to its own
+        self.passed_over += other.passed_over;
+        self.unlisted += other.unlisted;
+    }
+}
+
 /// What one position of a stripe came to under a deep scrub
 #[derive(Debug)]
 enum Checked {
@@ -313,6 +337,9 @@ where
             }
             remaining.push(key);
         }
+        // the holders this driver's run of the pass judged its groups without, said where the run
+        // stops or the pass ends (item 475)
+        let mut unreached = Unreached::default();
         for key in remaining {
             // a scheduled pass waits for its window, and a paused one for its test
             if (!asked && !policy.in_window(now_ms())) || crate::server::objects::faults::scrub_paused() {
@@ -326,9 +353,11 @@ where
             let parity = kind == ScrubKind::Deep
                 && placement.pool.geometry().is_erasure()
                 && policy.checks_parity(pass, key.1.tablet, key.1.sub);
-            let found = self
+            let (found, missed) = self
                 .scrub_group(&meta, &placement, group.table, key, kind == ScrubKind::Deep, parity)
-                .await?;
+                .await
+                .map_err(|error| format!("{error}; this run judged its groups without {unreached:?}"))?;
+            unreached.absorb(missed);
             // the cursor past it, from where it was read: refused if another driver moved it
             self.propose(
                 group.table,
@@ -366,7 +395,18 @@ where
             ScrubKind::Light => figures.light_passes += 1,
             ScrubKind::Deep => figures.deep_passes += 1,
         });
-        event!(Level::INFO, msg = "a scrub pass finished", group = %group.group, kind = kind.as_str(), pass, groups = keys.len());
+        // and how many holders its groups were judged without, so a pass that could not reach one
+        // says so in its one line (item 475)
+        event!(
+            Level::INFO,
+            msg = "a scrub pass finished",
+            group = %group.group,
+            kind = kind.as_str(),
+            pass,
+            groups = keys.len(),
+            passed_over = unreached.passed_over,
+            unlisted = unreached.unlisted,
+        );
         Ok(())
     }
 
@@ -381,6 +421,8 @@ where
     /// * `key` - The placement group
     /// * `deep` - Whether every chunk's units are verified too
     /// * `parity` - Whether each erasure coded stripe's parity is checked by summaries (F90)
+    ///
+    /// Answers what it found, and the holders it judged the group without (item 475).
     #[allow(clippy::too_many_arguments)]
     async fn scrub_group(
         &self,
@@ -390,7 +432,7 @@ where
         key: PgKey,
         deep: bool,
         parity: bool,
-    ) -> Result<ScrubFigures, String> {
+    ) -> Result<(ScrubFigures, Unreached), String> {
         let installed = self.map.get();
         let (consumer, pg) = key;
         // the group's state as of now; one that is moving is scrubbed once it is not
@@ -424,10 +466,15 @@ where
                 Err(refusal) => return Err(format!("{refusal:?}")),
             }
         }
-        // what each serving holder lists of the group
+        // what each serving holder lists of the group, and the holders it is judged without
         let mut reached = vec![false; width];
+        let mut unreached = Unreached::default();
         for (position, holder) in holders.iter().enumerate().take(width) {
+            // a holder whose node is down or whose device serves nothing, as this shard's map has
+            // it, is not asked at all
             if !holder_serving(&installed, *holder) {
+                unreached.passed_over += 1;
+                event!(Level::DEBUG, msg = "a scrub passed over a holder that is not serving", ?pg, position, ?holder);
                 continue;
             }
             match self.list(*holder, consumer, pg).await {
@@ -442,6 +489,7 @@ where
                     }
                 }
                 Err(error) => {
+                    unreached.unlisted += 1;
                     event!(Level::DEBUG, msg = "a holder did not list a placement group for a scrub", ?pg, position, error);
                 }
             }
@@ -466,7 +514,7 @@ where
         if let Some(error) = for_now {
             return Err(format!("placement group {pg:?} is scrubbed again: {error}"));
         }
-        Ok(figures)
+        Ok((figures, unreached))
     }
 
     /// Judge one stripe: each position its row calls current, or that holds a put's chunk, against
@@ -564,7 +612,12 @@ where
         if entry.row.is_none() && owner != 0 && entry.listed.values().any(|listed| !listed.staged) {
             match self.named(meta, owner, object).await? {
                 Named::Current => {}
-                Named::Retired => return Ok(()),
+                // left for the reclaimer, said at debug since a put given up leaves such a stripe
+                // on every pass of its grace (item 475)
+                Named::Retired => {
+                    event!(Level::DEBUG, msg = "a scrub left a row-less stripe its object's entry names retired to the reclaimer", object = %format!("{object:032x}"), stripe = index);
+                    return Ok(());
+                }
                 Named::Nowhere => {
                     let removed = self.reclaim_orphan(meta, set, (consumer, object), owner, &entry).await?;
                     if removed > 0 {
@@ -910,6 +963,8 @@ where
             )
         };
         if sealed.iter().any(|answer| *answer != ChunkReply::Done) {
+            // said, since the group is judged done and the chunk waits for a later pass (item 475)
+            event!(Level::INFO, msg = "a scrub could not seal an unexplained object's chunks; they wait for a later pass", object = %format!("{object:032x}"), ?holders, answers = ?sealed);
             unseal().await;
             return Ok(0);
         }
@@ -934,6 +989,8 @@ where
         .await;
         let done = removed.iter().filter(|answer| **answer == ChunkReply::Done).count();
         if done < holders.len() {
+            // said, since what a holder kept waits for a later pass (item 475)
+            event!(Level::INFO, msg = "a scrub removed an unexplained object's chunks from only some holders; the rest wait for a later pass", object = %format!("{object:032x}"), ?holders, answers = ?removed);
             unseal().await;
         }
         Ok(done as u64)

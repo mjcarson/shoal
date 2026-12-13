@@ -91,7 +91,8 @@ test result: FAILED. 0 passed; 1 failed; ... finished in 10.71s
 
 - `seed_unheard(detector, state, me, now)` (`control/plane.rs`) seeds every member of the applied state that is not
   this node, is `Up` and is not `Removed`. It uses the predicate a new leader's seed used. `Detector::seed` does
-  nothing to a member already held, so a member that has reported keeps its evidence.
+  nothing to a member already held, so a member that has reported keeps its evidence (since
+  [Resolved #475](restarted-member-judged-by-its-last-run.md), a member held at its committed run or a newer one).
 - `judge_members` calls it before `suspects`, once the leader and stall checks have passed. A member the leader first
   sees in the state gets a new leader's grace from that tick: five intervals, then judged at the expected pace,
   about 7.4 intervals of silence in all (1.5 s at 200 ms).
@@ -116,8 +117,12 @@ first try. The workspace run is recorded on [the flaky page](../flaky-tests.md#r
 
 - **Every up member that is not removed is in the leader's detector before the leader judges.** It is held from a
   report, or seeded. A member `Detector::suspects` cannot name is a member nobody will call down.
-- **A seed never replaces evidence.** `Detector::seed` does nothing to a held member, so a member whose reports
-  stopped is judged by its silence since its last report, not since the next tick.
+- ~~**A seed never replaces evidence.** `Detector::seed` does nothing to a held member, so a member whose reports
+  stopped is judged by its silence since its last report, not since the next tick.~~ **A seed never replaces
+  evidence of the member's committed run.** `Detector::seed` does nothing to a member held at its committed
+  incarnation, so a member whose reports stopped is judged by its silence since its last report, not since the next
+  tick. Since [Resolved #475](restarted-member-judged-by-its-last-run.md) it replaces what is held of an older run: a
+  member restarted and committed up was called down again by its last run's silence until its first report.
 - **A member held down is never seeded**, since its next fresh report is what proposes it `Up`.
 
 ## Still open
