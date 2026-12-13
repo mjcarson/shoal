@@ -1878,12 +1878,50 @@ nodes:
       - unit: { text: "A one-pass fold leaves what folding in turn and applying every batch whole leave, over 200 seeds", test: "shoal-core/src/server/tables/partitions.rs::tests::a_chain_folded_in_one_pass_holds_what_it_does_folded_in_turn", status: met }
   - id: "O201"
     title: "O201 A get's merge over resident rows deserializes every piece"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call"]
     description:
       why: "A get of a large sorted partition written to while cold merges its pieces under its resident rows by deserializing every piece in one call on the shard's loop."
       what: "The merge of a partition's pieces under its resident rows holds the shard's loop for one piece at a time, or none."
-      details: "Found building O165, whose loader checks the pieces in steps; the merge path (`decode_read`, the `Loaded` arm of `PersistentSortedTable::load_partition`) still deserializes them whole."
+      details: "Found building O165, whose loader checks the pieces in steps; the merge path (`decode_read`, the `Loaded` arm of `PersistentSortedTable::load_partition`) deserialized them whole. Built (2026-12-12) as the loader decoding a merge read's pieces in its own task, a step each after its check (`set_decoder`, `decode_piece::<P>`), joined as they come with their size counted (`SortedPartition::append_piece`), and the loop replaying only its resident rows over the decoded copy (`merge_counted`). Its longest get beside merges halved but stayed just past half of before's, held by the eviction's drop of a merged partition, filed as O229. Found on the way, O227, O228 and O229. The record is `shoal-spike-scan/results/o201/README.md`."
+    acceptance:
+      - unit: { text: "Pieces joined one at a time with `append_piece` hold the rows `join` leaves, and a size equal to their recount", test: "shoal-core/src/server/tables/partitions.rs::tests::pieces_joined_one_at_a_time_count_what_a_recount_does", status: met }
+      - unit: { text: "Resident rows (new rows, rows replacing archived ones, tombstones over archived rows) replayed over a decoded copy with `merge_counted` leave the rows, tombstones and size `merge_from_disk` leaves, recounting nothing", test: "shoal-core/src/server/tables/partitions.rs::tests::resident_rows_merged_over_a_decoded_copy_count_what_a_recount_does", status: met }
+      - integration: { text: "A get's merge of a partition in pieces under a resident row, each piece's decode stretched, leaves its shard answering a resident get between pieces, its longest wait under half the merge's stretched total, and the get sees both an archived line and the resident one", test: "shoal/tests/piece_merges.rs::a_gets_merge_of_a_partition_in_pieces_holds_its_shard_a_piece_at_a_time", status: met }
+      - integration: { text: "A piece that fails its check on a merge read is refused to the get by name, and the partition beside it still reads", test: "shoal/tests/piece_merges.rs::a_piece_that_fails_its_check_on_a_merge_read_is_refused_by_name", status: met }
+      - perf: { text: "Beside one-line gets that each merge a 64 MiB partition in pieces at the 1 MiB bound under a resident line, the cell's longest get is at most half of before's", metric: longest-get-merge-us, at-most: 29880.0 }
+    performance:
+      note: "`page_holds` with `PAGE_HOLD_PATHS=overlay`, in release, in process on europa, its tmdb node running: four 64 MiB partitions of 85 records at the 1 MiB bound, each with a line written over its archive unread (`faults::blind_sorted_inserts`, every line ending its log, `fragment_max_chain: 0`) before a get of one of its archived lines, so every get merged every piece under that line; beside a resident cell's gets on the same shard on cpu 8, mimalloc at a 100 ms purge delay, the governor at powersave; two rounds a side, before, after, after, before. Before is `8854378e` with the after's harness; after is O201's commit `58e0d2a6`. Each figure is `[median, lo, hi]` of the two rounds. The after side's slow gets are the eviction's drop of a merged partition (O229), by a perf profile of the shard's cpu; the p99 beside rose since a get waits for a piece's decode poll."
+      metrics:
+        - name: "64 MiB merges, the cell's longest get beside them, µs"
+          key: longest-get-merge-us
+          unit: µs
+          better: lower
+          before: [59759.0, 59579.0, 59939.0]
+          after: [31680.5, 31561.0, 31800.0]
+        - name: "64 MiB merges, the cell's gets past 5 ms beside them in 8 s"
+          key: gets-past-5ms-merge
+          better: lower
+          before: [85.0, 85.0, 85.0]
+          after: [38.5, 38.0, 39.0]
+        - name: "64 MiB merges, the cell's p99 beside them, µs"
+          key: get-p99-beside-merge-us
+          unit: µs
+          better: lower
+          before: [134.0, 134.0, 134.0]
+          after: [604.0, 603.0, 605.0]
+        - name: "64 MiB merges made in 8 s"
+          key: merges-in-8s
+          better: higher
+          before: [86.0, 86.0, 86.0]
+          after: [79.0, 79.0, 79.0]
+        - name: "A 64 MiB merge's cost to its shard's cpu, ms"
+          key: merge-shard-cpu-ms
+          unit: ms
+          better: lower
+          before: [92.5, 92.49, 92.56]
+          after: [100.48, 100.46, 100.49]
   - id: "I475"
     title: "Item 475: a light scrub under load ends with an unexplained copy still on its holder"
     docs: ["../../../appendix/known-issues.md#475-a-light-scrub-under-the-workspaces-load-ends-with-an-unexplained-copy-still-on-its-holder"]
@@ -2125,6 +2163,37 @@ nodes:
       details: "Found by I473's attribution (2026-12-12): `resident_floor`'s first `read_all`, after a restart, timed a get at a time at `9a5fd046` and `8cb6ec87` on the Optane, three rounds a side alternating, europa's tmdb node running. In debug about 40 µs more a partition, which took item 473's read-back past the 250 ms memory check every run; in release about 1.2 µs. Not bisected; a sibling worktree's debug build of the row takes about a minute."
     acceptance:
       - perf: "A get of 1,000 archived partitions in release takes no longer than at Resolved #338's commit, or the cost is attributed and kept on purpose (archived-get-ms)"
+  - id: "O227"
+    title: "O227 A write into a partition held in place deserializes every piece"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call"]
+    description:
+      why: "A write into a sorted partition held in place in pieces deserializes every piece and joins them on the shard's loop in one call (`deserialize_resident`); since I453 every insert into an evicted large partition takes this path."
+      what: "A write into a partition held in place in pieces holds the shard's loop for one piece at a time, its pieces decoded off the loop as O201's merge reads are."
+      details: "Found building O201 (2026-12-12) and filed apart as decided with the user. A write meeting such a partition would park while the loader decodes its pieces a step each (O201's `DecodeFn` and `SortedPartition::append_piece`), released once the decoded copy replaces the held one."
+    acceptance:
+      - integration: "A write into a partition held in place in pieces, each piece's decode stretched, leaves its shard answering a resident get between pieces, its longest wait under half the decode's stretched total"
+      - perf: "Beside one-line inserts into 64 MiB partitions held in place at the 1 MiB bound, the cell's longest get is at most half of before's"
+  - id: "O228"
+    title: "O228 A get of pieces under a fragment folds the whole partition twice"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each"]
+    description:
+      why: "A get of a partition in pieces with a fragment over it has the loader fold the whole chain in one poll, and the loop validate and deserialize the folded copy whole in one call."
+      what: "A get of a partition in pieces with a fragment over it holds the shard's loop and the loader's polls for a piece or a fragment at a time."
+      details: "Found building O201 (2026-12-12), whose page_holds overlay path keeps fragments off its partitions so its gets read pieces. Argued from the source (`ArchiveMap::read_loadable`, `join`, `fold_chain`), not measured."
+    acceptance:
+      - perf: "Beside one-line gets of 64 MiB partitions in pieces with a fragment over each, the cell's longest get is at most half of before's"
+  - id: "O229"
+    title: "O229 An eviction drops a loaded partition's tree in one call"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop"]
+    description:
+      why: "An eviction of a loaded partition drops its whole tree on the shard's loop in one call; a deserialized 64 MiB partition held the loop about 30 ms in O201's runs."
+      what: "An eviction of a loaded partition holds the shard's loop for a bounded part of its tree at a time."
+      details: "Found by O201's runs (2026-12-12). A perf profile of the shard's cpu put 95% of its samples inside the 20 slowest cell gets in dropping one `BTreeMap` (`IntoIter::dying_next`, `mi_free`), from `Shard::evict_data` through `PersistentSortedTable::evict`."
+    acceptance:
+      - perf: "In page_holds' overlay path, no cell get waits past 5 ms for an eviction's drop, the longest get beside merges at most half of O201's before"
 ---
 # Found on the way, any time
 
