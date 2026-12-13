@@ -728,7 +728,9 @@ The whole output is [steps-report.md](../../../../shoal-spike-scan/results/o180/
 - The purge's part is filed as
   [O202](../../appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps): an encode step's
   copies drawn from room its shard keeps, as [F136](../../features/capture-allocates-nothing.md) did for a capture's
-  collections. That would take the purge's calls and faults out of the steps, and the sixth out of every row.
+  collections. That would take the purge's calls and faults out of the steps, and the sixth out of every row. Built
+  since (2026-12-13): every copy is written into room its shard's thread keeps, and given back to it when its page is
+  done with it.
 
 ## Related
 

@@ -16,6 +16,8 @@
 # - `# threads <pid|none>`: one line a thread of the node, `<tid> <cpu> <utime> <stime> <comm>`
 # - `# sched`: one line a thread of the node, `<tid> <on cpu ns> <waiting to run ns> <timeslices>`,
 #   its /proc schedstat, so a thread kept off its cpu by another is seen (item 391)
+# - `# rss`: the node's resident set in KiB, its /proc status's `VmRSS`, so the room a node keeps is
+#   read beside its budget (O202)
 # - `# ss`, every fifth sample: the port's established connections, two lines each
 set -u
 deadline=$1
@@ -59,6 +61,9 @@ $(cat /sys/class/net/"$nic"/statistics/rx_packets) $(cat /sys/class/net/"$nic"/s
             read -r sched < "$task/schedstat" 2>/dev/null || continue
             echo "${task##*/} $sched"
         done
+        # the node's resident set, which its budget is judged on (O202); none if it ended meanwhile
+        echo "# rss"
+        awk '/^VmRSS:/ { print $2 }' /proc/"$pid"/status 2>/dev/null || true
     fi
     # every connection of the node's port, either end, less often: it is the long section
     if [ $((count % 5)) -eq 0 ]; then

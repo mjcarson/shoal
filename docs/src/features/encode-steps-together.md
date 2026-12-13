@@ -74,7 +74,9 @@ no table's learned cost a row can stop being taught. Both are kept, below.
 - **Every partition the step copies is written through one serializer for the step** (`StepSerializer`,
   [O188](../appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)): its thread's arena and one sharing map held for the whole step, and each partition
   written into a buffer reserved at its counted size, never grown from empty as `rkyv::to_bytes` grows one.
-  Its bytes are `to_bytes`'s.
+  Its bytes are `to_bytes`'s. Since
+  [O202](../appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps) that buffer is room
+  its thread kept from an earlier copy, of its size class (`StepCopy`), given back when the page is done with it.
 - **A step teaches over every row it encoded** (`EncodeCosts::learn`), each key's lookup inside its cost
   a row. A step whose rows allowance ended it teaches however few rows it took.
 - **A step that could not encode answers its first key as resident no longer**, so its archive is read

@@ -98,7 +98,10 @@ semantics need, in a buffer that is already there.
 - **The drops still free**, off the loop: a page's end returns its buffers, and a chained partition's
   fragments are cloned at its read if the delta still holds it.
 - **Only the capture's step is held to nothing.** The rest of `read_page` around it, the page's encoder
-  and its flight's entry among them, allocates outside the step's clock as it did.
+  and its flight's entry among them, allocates outside the step's clock as it did. Since
+  [O202](../appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps) (2026-12-13) a
+  planned partition's encode step writes its copies into room its thread keeps too (`StepCopy`), given
+  back when its page is done with them, so a warmed step asks the allocator for none of them.
 - **`view_runs_ns` now times the runs taken**, a count and an `Rc`, so a capture's view is almost never
   held by its runs part; their cursors' cost moved to the page's first read.
 
@@ -159,5 +162,7 @@ partition, and the cell's inserts a second and read p99 beside it did not move (
 
 [Item 353](../appendix/resolved/capture-allocations.md), whose fix this finishes;
 [F76](paged-archive-map.md), the index whose scan this changes; [F87](tablet-walk.md), the as-it-stood
-rule the copy keeps; [F130](loop-steps-by-kind.md), whose capture parts it moves; and
-[F137](encode-steps-together.md), built beside it on the pages it plans.
+rule the copy keeps; [F130](loop-steps-by-kind.md), whose capture parts it moves;
+[F137](encode-steps-together.md), built beside it on the pages it plans; and
+[O202](../appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps), which keeps an
+encode step's copies as this keeps a capture's collections.

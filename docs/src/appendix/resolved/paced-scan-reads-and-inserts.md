@@ -167,7 +167,9 @@ rounds 1 to 4 the archived half held as at the exit: reads 0.69 and inserts 1.05
   [O180](../optimizations.md#o180-a-paced-resident-scans-encode-steps-run-past-their-bound-on-their-own-cpu-about-once-in-ninety).
   It was placed on 2026-11-30 ([the record](../../future-work/scans/link-pace.md#the-encode-steps-long-tail-o180)):
   the kernel's work inside them, a paced socket's sends from TCP's pacing timer on the shard's cpu and the allocator's
-  purge.
+  purge. The purge's part is
+  [O202](../optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps), built on 2026-12-13: an encode
+  step's copies are written into room their shard keeps.
 
 ## Tests
 

@@ -219,7 +219,8 @@ was swept on M24's exit's resident arm: titan's node, europa's client, a gigabit
   - a paced socket's sends, which TCP's pacing timer makes on the shard's cpu that armed it, a packet at a time on
     titan's NIC without segmentation offload, and which titan's kernel counts as the step's own cpu;
   - the allocator's purge of what the scan's steps freed, filed as
-    [O202](../appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps).
+    [O202](../appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps), whose copies are
+    written into room their shard keeps since 2026-12-13.
 
   An idle shard is not it.
 - **The default is a quarter**, chosen with the user. It cost the inserts what an eighth did and

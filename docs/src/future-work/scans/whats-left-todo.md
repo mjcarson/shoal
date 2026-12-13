@@ -464,8 +464,9 @@ O180 was placed on 2026-11-30 ([the record](link-pace.md#the-encode-steps-long-t
   scan's.
 
 It is kept apart as decided with the user, and its box is green. The purge's part is filed as
-[O202](../../appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps), optional, any time: an
-encode step's copies drawn from room its shard keeps, which would also take a sixth off every row's cost.
+[O202](../../appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps), ~~optional, any time~~
+built on 2026-12-13: an encode step's copies drawn from room its shard keeps, which would also take a sixth off every
+row's cost.
 
 ```reef
 focus = "m24steps"

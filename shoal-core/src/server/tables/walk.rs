@@ -62,7 +62,7 @@ pub mod spec;
 pub use reads::{KeptRecords, WalkKept, READS_IN_FLIGHT, RUN_GAP, RUN_SPAN};
 pub use body::PartitionBody;
 use reads::{PageReads, ReadState};
-pub use serializer::StepSerializer;
+pub use serializer::{StepCopy, StepSerializer};
 
 use crate::server::budget::{Budget, Permit, Shed, DRAW_WAIT};
 use crate::server::errors::ShoalError;
@@ -676,15 +676,17 @@ pub enum Captured {
     Whole {
         /// Its live rows
         rows: u32,
-        /// Its archived bytes
-        bytes: AlignedVec,
+        /// Its archived bytes, in room its thread keeps
+        /// ([O202](../../../../docs/src/appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps))
+        bytes: StepCopy,
         /// Whether its bytes hold tombstones a fold has to take out
         strip: bool,
     },
     /// The new rows of a sorted partition written before it was read, merged over its archive
     Overlay {
-        /// Its archived bytes, tombstones included, since they shadow archived rows
-        bytes: AlignedVec,
+        /// Its archived bytes, tombstones included, since they shadow archived rows, in room its thread
+        /// keeps (O202)
+        bytes: StepCopy,
         /// Whether any of its own rows is live, which makes it certain to be handed out
         live: bool,
         /// How many rows it holds, tombstones included, as its table counts them
@@ -706,8 +708,9 @@ pub enum Captured {
     /// A piece of a resident sorted partition an encode step took: its rows past the last piece's,
     /// a step's bytes and rows of them at most, as a partition of them alone (M23)
     Piece {
-        /// Its rows, tombstones included, since an overlay's shadow archived rows
-        bytes: AlignedVec,
+        /// Its rows, tombstones included, since an overlay's shadow archived rows, in room its thread
+        /// keeps (O202)
+        bytes: StepCopy,
         /// Whether its rows are new rows over an archive not read yet
         overlay: bool,
         /// The archived sort key of its last row, none once it reached the partition's last row
@@ -759,8 +762,8 @@ pub enum Captured {
     /// projection's archived bytes, which hide the row's archived copy as a whole partition does
     /// ([O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)'s side C)
     Projected {
-        /// The projection's archived bytes
-        bytes: AlignedVec,
+        /// The projection's archived bytes, in room its thread keeps (O202)
+        bytes: StepCopy,
         /// The row's size as the table counts it, which the page's bounds count it by, as if it were handed
         /// out whole
         estimate: u64,
@@ -907,8 +910,8 @@ pub enum Folded {
 pub struct WalkPart {
     /// The rows the step took, a partition of them alone or the whole partition, of which only
     /// those within the part's bounds are its; none once the partition was resident no longer,
-    /// its archive holding the rest
-    pub rows: Option<AlignedVec>,
+    /// its archive holding the rest. A step's copy is in room its thread keeps (O202)
+    pub rows: Option<StepCopy>,
     /// Whether its rows are new rows over the partition's archive, which lies under them
     pub overlay: bool,
     /// The archived sort key the part starts after, none for the partition's first part
@@ -2758,7 +2761,7 @@ fn take_answer(
             for piece in &pieces {
                 *taken = taken.saturating_add(piece.len() as u64);
                 parts.push(WalkPart {
-                    rows: Some(aligned(piece)),
+                    rows: Some(StepCopy::from(aligned(piece))),
                     overlay: false,
                     after: after.clone(),
                     last: None,
@@ -3233,7 +3236,7 @@ impl PendingWalk {
                 Some(Captured::Shared { pieces }) => {
                     for piece in &pieces {
                         parts.push(WalkPart {
-                            rows: Some(aligned(piece)),
+                            rows: Some(StepCopy::from(aligned(piece))),
                             overlay: false,
                             after: after.clone(),
                             last: None,
@@ -4890,7 +4893,7 @@ impl PendingWalk {
             let parts = window
                 .iter()
                 .map(|piece| WalkPart {
-                    rows: Some(aligned(piece)),
+                    rows: Some(StepCopy::from(aligned(piece))),
                     overlay: false,
                     after: after.cloned(),
                     last: None,
@@ -6530,7 +6533,7 @@ mod batch_tests {
         } else {
             Captured::Whole {
                 rows: fake.rows as u32,
-                bytes: bytes(fake.bytes),
+                bytes: bytes(fake.bytes).into(),
                 strip: false,
             }
         }
@@ -6672,7 +6675,7 @@ mod batch_tests {
         let mut out = Vec::new();
         let piece = |_: &Fake, _: &PieceAsk, _: &mut StepSerializer<'_>| -> Result<Captured, ServerError> {
             Ok(Captured::Piece {
-                bytes: bytes(100),
+                bytes: bytes(100).into(),
                 overlay: false,
                 last: Some(bytes(8)),
                 rows: 64,
@@ -6757,6 +6760,7 @@ mod batch_tests {
             Ok(EncodeFit::Taken(take(row, serializer)?, 1))
         })
         .expect("a step");
+        // the warm-up's copies still held, so the thread's room has none of them for this step (O202)
         let mut out = Vec::with_capacity(keys.len());
         let (took, made) = crate::server::alloc_count::allocations_of(|| {
             encode_batch(&ask, &mut out, |key| rows.get(&key), |row, _, serializer| take(row, serializer), |row, _, serializer| {
@@ -6769,6 +6773,50 @@ mod batch_tests {
         assert_eq!(taken, 40, "a step took {taken} rows");
         assert_eq!(u64::from(took.encoded_rows), taken);
         assert_eq!(made, taken, "a step of {taken} rows allocated {made} times");
+    }
+
+    /// A step of loaded rows written through its serializer, each reserved at its size, allocates
+    /// nothing once its thread kept the room an earlier step's copies were given back with, its
+    /// answers' room made by its page
+    /// ([O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond),
+    /// [O202](../../../../docs/src/appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps))
+    #[test]
+    fn a_warmed_step_copies_into_kept_room() {
+        let rows: HashMap<u64, Row> = (0..40u64)
+            .map(|key| (key, Row { title: format!("item {key:08}"), body: "b".repeat(1_000) }))
+            .collect();
+        // each row's archived size, as a table's count would cover it
+        let size = rkyv::to_bytes::<rkyv::rancor::Error>(&rows[&0]).expect("archived").len();
+        let take = |row: &Row, serializer: &mut StepSerializer<'_>| -> Result<Captured, ServerError> {
+            Ok(Captured::Whole {
+                rows: 1,
+                bytes: serializer.serialize(row, size)?,
+                strip: false,
+            })
+        };
+        let keys: Vec<u64> = (0..40).collect();
+        let ask = batch(&keys, 64, None);
+        // the thread's arena warmed, as a shard's is after its first step, and its copies given back as
+        // their page's answers are (O202)
+        let mut out = Vec::with_capacity(keys.len());
+        encode_batch(&ask, &mut out, |key| rows.get(&key), |row, _, serializer| take(row, serializer), |row, _, serializer| {
+            Ok(EncodeFit::Taken(take(row, serializer)?, 1))
+        })
+        .expect("a step");
+        drop(out);
+        let mut out = Vec::with_capacity(keys.len());
+        let (took, made) = crate::server::alloc_count::allocations_of(|| {
+            encode_batch(&ask, &mut out, |key| rows.get(&key), |row, _, serializer| take(row, serializer), |row, _, serializer| {
+                Ok(EncodeFit::Taken(take(row, serializer)?, 1))
+            })
+            .expect("a step")
+        });
+        // forty kibibyte rows fit a step's 64 KiB and its 64 rows, so it takes every key
+        let taken = out.len() as u64;
+        assert_eq!(taken, 40, "a step took {taken} rows");
+        assert_eq!(u64::from(took.encoded_rows), taken);
+        // every copy written into room the thread kept from the step before (O202)
+        assert_eq!(made, 0, "a warmed step of {taken} rows allocated {made} times");
     }
 }
 
@@ -7238,7 +7286,7 @@ mod split_tests {
         let mut rows = AlignedVec::with_capacity(bytes);
         rows.extend_from_slice(&vec![0u8; bytes]);
         WalkPart {
-            rows: Some(rows),
+            rows: Some(rows.into()),
             overlay: true,
             after: after.map(sort),
             last: last.map(sort),
@@ -7284,7 +7332,9 @@ mod split_tests {
         // step took before the page knew its cut, keeps its bounds, under which the archive's rows lie,
         // and lets its own rows go (item 377)
         let mut lone = part(Some(20), None, 64);
-        lone.rows.as_mut().expect("rows").as_mut_slice()[..8].copy_from_slice(&40u64.to_be_bytes());
+        let mut rows = lone.rows.take().expect("rows").into_vec();
+        rows.as_mut_slice()[..8].copy_from_slice(&40u64.to_be_bytes());
+        lone.rows = Some(rows.into());
         let mut parts = vec![part(Some(10), Some(20), 100), lone];
         let dropped = clamp_parts(7, &mut parts, &sort(25), keys())?;
         assert_eq!(dropped, 64);

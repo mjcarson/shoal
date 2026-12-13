@@ -1,6 +1,7 @@
 //! A partition is a collection of data in shoal accesible by a partition key
 
 use crate::server::tables::persistent::RowSink;
+use crate::server::tables::walk::StepCopy;
 use deepsize2::DeepSizeOf;
 use glommio::io::ReadResult;
 use gxhash::GxHashSet;
@@ -162,6 +163,10 @@ unsafe impl SharedBytes for bytes::Bytes {}
 // how a test or a benchmark builds a partition archive, since a `ReadResult` needs a reactor.
 unsafe impl StableBytes for AlignedVec {}
 
+// SAFETY: a `StepCopy` derefs to its `AlignedVec`'s bytes, and moves or empties that buffer only in its
+// drop and in `into_vec`, which takes it by value, so every deref yields the same bytes (O202).
+unsafe impl StableBytes for StepCopy {}
+
 /// A whole partition's archived bytes, as read from its archive or folded from its chain
 ///
 /// Almost every partition is one record, and its bytes are the read that fetched them. A
@@ -253,6 +258,10 @@ enum HeldBytes {
     Read(bytes::Bytes),
     /// Bytes of their own
     Owned(AlignedVec),
+    /// An encode step's copy, in room its thread keeps, which goes back to that room when the record
+    /// is dropped on that thread
+    /// ([O202](../../../../docs/src/appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps))
+    Step(StepCopy),
 }
 
 impl Default for HeldBytes {
@@ -371,6 +380,12 @@ impl RecordBytes {
         match self.held {
             HeldBytes::Read(read) => ChunkBytes::Shared(read),
             HeldBytes::Owned(owned) => ChunkBytes::Framed { body: owned, at: 0 },
+            // a step's copy leaves its thread's keeping: a connection's writer may free it on another
+            // thread, once its frames are written (O202)
+            HeldBytes::Step(copy) => ChunkBytes::Framed {
+                body: copy.into_vec(),
+                at: 0,
+            },
         }
     }
 
@@ -445,6 +460,11 @@ impl Clone for RecordBytes {
                 held: HeldBytes::Owned(owned.clone()),
                 kept: None,
             },
+            // a copy of a step's copy is bytes of their own, which no thread keeps (O202)
+            HeldBytes::Step(copy) => RecordBytes {
+                held: HeldBytes::Owned(crate::server::tables::walk::aligned(copy)),
+                kept: None,
+            },
         }
     }
 }
@@ -459,6 +479,17 @@ impl From<AlignedVec> for RecordBytes {
     }
 }
 
+impl From<StepCopy> for RecordBytes {
+    /// An encode step's copy, which no look has validated yet, its room kept by its thread once the
+    /// record is dropped there (O202)
+    fn from(copy: StepCopy) -> Self {
+        RecordBytes {
+            held: HeldBytes::Step(copy),
+            kept: None,
+        }
+    }
+}
+
 impl Deref for RecordBytes {
     type Target = [u8];
 
@@ -467,6 +498,7 @@ impl Deref for RecordBytes {
         match &self.held {
             HeldBytes::Read(read) => read,
             HeldBytes::Owned(owned) => owned,
+            HeldBytes::Step(copy) => copy,
         }
     }
 }
@@ -6151,6 +6183,47 @@ mod tests {
         assert_eq!(validated(), before + 1);
         let broken = RecordBytes::from(aligned_copy(&raw[..raw.len() - 1]));
         assert!(ValidatedArchive::<SortedPartition<TestRow>, RecordBytes>::from_record(broken).is_err());
+    }
+
+    /// A record of an encode step's copy reads, validates and clones as one of bytes of its own; dropped,
+    /// its room goes back to its thread, and written into a connection's frames it leaves its thread's
+    /// keeping with its bytes whole
+    /// ([O202](../../../../docs/src/appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps))
+    #[test]
+    fn a_step_copys_record_hands_its_bytes_out_whole() {
+        use super::{ArchivedSortedPartition, RecordBytes};
+        use crate::server::tables::walk::serializer::kept_room;
+        use crate::server::tables::walk::StepSerializer;
+        use crate::shared::protocol::peer::chunk::ChunkBytes;
+        let partition = partition_of(&["a", "b", "c"]);
+        let raw = archived_of(&["a", "b", "c"]);
+        let copy = || StepSerializer::with(|step| step.serialize(&partition, raw.len())).expect("archived");
+        // read and validated as any record of bytes of its own, its clone other bytes that keep nothing
+        let mut record = RecordBytes::from(copy());
+        assert_eq!(&*record, raw.as_slice());
+        assert!(!record.is_read() && !record.is_kept());
+        assert_eq!(record.check::<ArchivedSortedPartition<TestRow>>().unwrap().rows.len(), 3);
+        let clone = record.clone();
+        assert!(!clone.is_kept());
+        assert_eq!(&*clone, raw.as_slice());
+        assert_ne!(clone.as_ptr(), record.as_ptr());
+        // dropped on its thread, its room is kept, and a clone's is not
+        let before = kept_room().0;
+        drop(clone);
+        assert_eq!(kept_room().0, before);
+        drop(record);
+        assert_eq!(kept_room().0, before + 1);
+        // written into a connection's frames, its bytes go whole and its room leaves the thread's keeping
+        let record = RecordBytes::from(copy());
+        assert_eq!(kept_room().0, before);
+        match record.into_chunk() {
+            ChunkBytes::Framed { body, at } => {
+                assert_eq!(at, 0);
+                assert_eq!(body.as_slice(), raw.as_slice());
+            }
+            other => panic!("a step's copy was handed out as {other:?}"),
+        }
+        assert_eq!(kept_room().0, before);
     }
 
     #[test]

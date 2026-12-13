@@ -36,7 +36,7 @@ use crate::server::steps::Steps;
 use crate::server::budget::Shed;
 use crate::server::tables::walk::{
     aligned, encode_batch, Captured, EncodeBatch, EncodeFit, EncodeRoom, EncodeTook, Folded, COUNT_ROWS,
-    FoldRoom, Look, PendingWalk, PieceAsk, SortKeys, StepSerializer, WalkBounds, WalkFolding, WalkPart,
+    FoldRoom, Look, PendingWalk, PieceAsk, SortKeys, StepCopy, StepSerializer, WalkBounds, WalkFolding, WalkPart,
 };
 use crate::server::tables::ResidentPartitions;
 use crate::server::tables::persistent::{
@@ -797,9 +797,9 @@ where
 /// ([Resolved #377](../../../../docs/src/appendix/resolved/resident-row-held-once.md))
 enum HeldPart<R: ShoalSortedTable> {
     /// Not reached yet, as its step wrote them
-    Unread(AlignedVec),
+    Unread(StepCopy),
     /// Validated once, as the fold reached the part
-    Read(ValidatedArchive<SortedPartition<R>, AlignedVec>),
+    Read(ValidatedArchive<SortedPartition<R>, StepCopy>),
     /// No rows of its own, or let go once the fold was done with them
     Gone,
 }
@@ -810,7 +810,7 @@ impl<R: ShoalSortedTable> HeldPart<R> {
     /// # Arguments
     ///
     /// * `rows` - Its rows
-    fn of(rows: Option<AlignedVec>) -> Self {
+    fn of(rows: Option<StepCopy>) -> Self {
         // nothing to hold for a part whose rest is its archive's
         match rows {
             Some(rows) => HeldPart::Unread(rows),
@@ -819,7 +819,7 @@ impl<R: ShoalSortedTable> HeldPart<R> {
     }
 
     /// Its rows, once validated
-    fn archive(&self) -> Option<&ValidatedArchive<SortedPartition<R>, AlignedVec>> {
+    fn archive(&self) -> Option<&ValidatedArchive<SortedPartition<R>, StepCopy>> {
         // only rows the fold reached and validated are read
         match self {
             HeldPart::Read(archive) => Some(archive),
@@ -828,7 +828,7 @@ impl<R: ShoalSortedTable> HeldPart<R> {
     }
 
     /// Let its rows go, handing them back if they were validated
-    fn take(&mut self) -> Option<ValidatedArchive<SortedPartition<R>, AlignedVec>> {
+    fn take(&mut self) -> Option<ValidatedArchive<SortedPartition<R>, StepCopy>> {
         // whatever it held is gone after
         match std::mem::replace(self, HeldPart::Gone) {
             HeldPart::Read(archive) => Some(archive),
@@ -914,7 +914,7 @@ where
     /// What does not validate.
     fn new(
         part: &'p WalkPart,
-        own: Option<&'p ValidatedArchive<SortedPartition<R>, AlignedVec>>,
+        own: Option<&'p ValidatedArchive<SortedPartition<R>, StepCopy>>,
         state: PartState,
     ) -> Result<Self, rkyv::rancor::Error> {
         // each bound validated as the fold reads the part
@@ -4001,7 +4001,7 @@ where
                         } else {
                             Captured::Whole {
                                 rows: live as u32,
-                                bytes: aligned(one.as_bytes()),
+                                bytes: StepCopy::from(aligned(one.as_bytes())),
                                 strip: live != archived.rows.len(),
                             }
                         }

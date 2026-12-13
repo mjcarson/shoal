@@ -76,7 +76,7 @@ def samples(path):
                     out.append(cur)
                 at = float(line[2:])
                 cur = {"at": at, "nic": None, "tcp": {}, "threads": {}, "disk": None, "cpu": {}, "sched": {},
-                       "rto": [], "ato": []}
+                       "rto": [], "ato": [], "rss_kb": None}
                 section = None
             elif line.startswith("# "):
                 section = line[2:].split()[0]
@@ -103,6 +103,11 @@ def samples(path):
                 # a thread's ns on its cpu and ns waiting to run (item 391)
                 if len(parts) >= 3:
                     cur["sched"][parts[0]] = (int(parts[1]), int(parts[2]))
+            elif section == "rss":
+                # the node's resident set in KiB (O202)
+                parts = line.split()
+                if parts and parts[0].isdigit():
+                    cur["rss_kb"] = int(parts[0])
             elif section == "ss":
                 # each connection's retransmission timeout and delayed-acknowledgement timeout, in ms,
                 # from its info line (O178): the node's ends say the floor took, the client's its acks
@@ -172,6 +177,11 @@ def host_window(series, start, end):
         out["shard_run_delay_ms_per_s"] = shards / 1e6 / secs
     if a["disk"] and b["disk"]:
         out["disk"] = [y - x for x, y in zip(a["disk"], b["disk"])]
+    # the node's resident set inside the window, its median and its peak in MiB (O202); none from a sampler
+    # that read none
+    rss = [s["rss_kb"] for s in series if a["at"] <= s["at"] <= b["at"] and s.get("rss_kb")]
+    out["rss_mib"] = statistics.median(rss) / 1024.0 if rss else None
+    out["rss_peak_mib"] = max(rss) / 1024.0 if rss else None
     return out
 
 

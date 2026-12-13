@@ -31,8 +31,8 @@ use crate::server::tables::partitions::PartitionRead;
 use crate::server::tables::PartitionBytes;
 use crate::server::step_clock::CaptureClock;
 use crate::server::tables::walk::{
-    aligned, encode_batch, Captured, EncodeBatch, EncodeFit, EncodeTook, Folded, Look, PendingWalk, StepSerializer,
-    WalkBounds, WalkPart,
+    aligned, encode_batch, Captured, EncodeBatch, EncodeFit, EncodeTook, Folded, Look, PendingWalk, StepCopy,
+    StepSerializer, WalkBounds, WalkPart,
 };
 use crate::server::tables::ResidentPartitions;
 use crate::server::tables::persistent::{
@@ -610,7 +610,7 @@ const PROJECTED_SLACK: usize = 64;
 
 /// How an encode step builds a kept row as its page's projection and serializes it through the step's
 /// serializer ([O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond))
-type Projector<'p, R> = dyn Fn(&R, &mut StepSerializer<'_>) -> Result<AlignedVec, rkyv::rancor::Error> + 'p;
+type Projector<'p, R> = dyn Fn(&R, &mut StepSerializer<'_>) -> Result<StepCopy, rkyv::rancor::Error> + 'p;
 
 #[cfg_attr(feature = "hotpath", hotpath::measure_all)]
 impl<R: ShoalUnsortedTable + 'static, S: StorageSupport, N: TableNameSupport>
@@ -3076,7 +3076,7 @@ where
                 MaybeLoaded::Loaded { partition, .. } => match &partition.row {
                     MaybeRow::Row(_) => Captured::Whole {
                         rows: 1,
-                        bytes: RkyvSupport::serialize(&**partition)?,
+                        bytes: StepCopy::from(RkyvSupport::serialize(&**partition)?),
                         strip: false,
                     },
                     MaybeRow::Tombstone => Captured::Shadow,
@@ -3084,7 +3084,7 @@ where
                 MaybeLoaded::Accessible(read) => match &read.archived().row {
                     ArchivedMaybeRow::Row(_) => Captured::Whole {
                         rows: 1,
-                        bytes: aligned(read.as_bytes()),
+                        bytes: StepCopy::from(aligned(read.as_bytes())),
                         strip: false,
                     },
                     ArchivedMaybeRow::Tombstone => Captured::Shadow,
