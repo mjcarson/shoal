@@ -7025,6 +7025,71 @@ async fn wait_note(
     }
 }
 
+/// Wait until a note reads back with a text through a node, read as the options say, or say it never did
+///
+/// Read at `One` through a pinned client, it is the node's own copy that is waited for: what that copy has
+/// applied, not what its group has committed
+/// ([Resolved #477](../../docs/src/appendix/resolved/scan-row-waits-every-copy.md)).
+///
+/// # Arguments
+///
+/// * `addr` - The endpoint
+/// * `key` - The key
+/// * `expected` - The text, or none for absent
+/// * `options` - How each read is served
+/// * `within` - How long to wait
+async fn wait_note_with(
+    addr: &str,
+    key: u64,
+    expected: Option<&str>,
+    options: &shoal::client::SendOptions,
+    within: Duration,
+) -> Result<(), FixtureError> {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        // a read the node could not serve yet is asked again, as one that found another text is
+        let found = read_note_with(addr, key, options).await;
+        if let Ok(text) = &found {
+            if text.as_deref() == expected {
+                return Ok(());
+            }
+        }
+        // past the deadline, say what it last read
+        if std::time::Instant::now() > deadline {
+            return Err(FixtureError::NotReady(format!(
+                "note {key} through {addr} read as {options:?} is {found:?}, not {expected:?}"
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Wait until every node's own copy reads a note with a text at `One`, or say which never did
+///
+/// What a write's commit leaves behind: it commits on a quorum, so a copy outside it may not have
+/// applied it yet, and a scan or read at `One` dealt to that copy reads it as it is
+/// ([Resolved #477](../../docs/src/appendix/resolved/scan-row-waits-every-copy.md)).
+///
+/// # Arguments
+///
+/// * `addrs` - Each node's client endpoint
+/// * `key` - The key
+/// * `expected` - The text, or none for absent
+/// * `within` - How long to wait for each copy
+async fn wait_note_on_every_copy(
+    addrs: &[String],
+    key: u64,
+    expected: Option<&str>,
+    within: Duration,
+) -> Result<(), FixtureError> {
+    // read at `One` through a client pinned to each node, its own copy answers
+    let one = shoal::client::SendOptions::new().read(shoal::client::ReadLevel::One);
+    for addr in addrs {
+        wait_note_with(addr, key, expected, &one, within).await?;
+    }
+    Ok(())
+}
+
 /// Read one note through a node, saying how the read is served
 ///
 /// A note the server could not serve is an error; one that is not there is `None`
@@ -34106,10 +34171,13 @@ async fn a_session_token_is_its_groups_floor() -> Result<(), FixtureError> {
 /// ([F153](../../docs/src/features/cluster-scan-driver.md))
 ///
 /// Three nodes at a factor of three, one shard each, through lane links, the scans' wire version
-/// activated. A note in a group node zero leads is written, then node zero's appends to both other
-/// nodes are cut and the note written again: the leader holds the second write in its log, never
-/// committed. Scans from followers, from leaders and from any copy all read the first text; once the
-/// links heal, a scan reads what was written after.
+/// activated. A note in a group node zero leads is written while node zero's appends to node one
+/// lag, so it commits on zero and two first, as the workspace's load left it; every copy is waited
+/// for at `One` before node zero's appends to both other nodes are cut and the note written again:
+/// the leader holds the second write in its log, never committed. Scans from followers, from leaders
+/// and from any copy, going round until node one's copy has served one, all read the first text;
+/// once the links heal, a scan reads what was written after
+/// ([Resolved #477](../../docs/src/appendix/resolved/scan-row-waits-every-copy.md)).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_scan_at_one_never_shows_an_uncommitted_write() -> Result<(), FixtureError> {
     use shoal::shared::protocol::read::ReadLevel;
@@ -34124,12 +34192,18 @@ async fn a_scan_at_one_never_shows_an_uncommitted_write() -> Result<(), FixtureE
     cluster.wait_voters(0, 3)?;
     activate_newest(&mut cluster)?;
     let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
-    let addr0 = cluster.node(0).endpoints.client.to_string();
-    let addr2 = cluster.node(2).endpoints.client.to_string();
+    let addrs: Vec<String> = (0..3).map(|node| cluster.node(node).endpoints.client.to_string()).collect();
+    let addr0 = addrs[0].clone();
+    let behind = cluster.node_ids()[1].clone();
     let (key, _group) = key_led_by(&mut cluster, "Note", 0, 36_000)?;
     let tablet = tablet_of(key) as u16;
+    // node one's copy is held behind, as the workspace's load left it: the first write commits on
+    // zero and two while what zero sends one waits on the link (Resolved #477)
+    cluster.data_link(0, 1).lag(Duration::from_millis(400));
     write_note(&addr0, key, "committed").await.map_err(ok)?;
-    wait_note(&addr2, key, Some("committed"), Duration::from_secs(10)).await?;
+    // every copy a scan may be dealt to holds the first write before the cut, so a copy still behind
+    // is waited for, node one's last
+    wait_note_on_every_copy(&addrs, key, Some("committed"), Duration::from_secs(10)).await?;
     // the leader's appends cut both ways: the next write stays in its log alone
     cluster.data_link(0, 1).cut();
     cluster.data_link(0, 2).cut();
@@ -34140,26 +34214,73 @@ async fn a_scan_at_one_never_shows_an_uncommitted_write() -> Result<(), FixtureE
     tokio::time::sleep(Duration::from_millis(300)).await;
     let client = routed(&addr0).await?;
     let only: TabletSet = [tablet].into_iter().collect();
-    for prefer in [Prefer::Followers, Prefer::Leaders, Prefer::Voters] {
-        let scan = client
-            .scan(cluster::schema::NoteScan::new())
-            .tablets(only.clone())
-            .level(ReadLevel::One)
-            .copies(prefer);
-        let (notes, _, stats) = scan_notes(scan).await?;
-        let texts: Vec<&str> = notes.iter().filter(|note| note.key == key).map(|note| note.text.as_str()).collect();
-        assert_eq!(texts, vec!["committed"], "a scan from {prefer:?} read {texts:?}: {stats:?}");
+    // a scan deals its tablet to a copy its id draws, so the scans go round until node one's copy has
+    // served one, each saying which nodes served its pages and at what boundary of each group
+    let mut behind_served = false;
+    for _ in 0..8 {
+        for prefer in [Prefer::Followers, Prefer::Leaders, Prefer::Voters] {
+            let scan = client
+                .scan(cluster::schema::NoteScan::new())
+                .tablets(only.clone())
+                .level(ReadLevel::One)
+                .copies(prefer);
+            let (notes, facts, stats) = scan_notes(scan).await?;
+            let served = served_by(&facts);
+            let texts: Vec<&str> = notes.iter().filter(|note| note.key == key).map(|note| note.text.as_str()).collect();
+            assert_eq!(
+                texts,
+                vec!["committed"],
+                "a scan from {prefer:?} served by {served:?} (node one is {behind}) read {texts:?}: {stats:?}"
+            );
+            behind_served |= served.iter().any(|(node, _)| node.as_deref() == Some(behind.as_str()));
+        }
+        // node one's copy has served a scan: the copy held behind has been read
+        if behind_served {
+            break;
+        }
     }
+    assert!(behind_served, "no scan of twenty-four was served by node one's copy, the copy held behind");
     // healed, whatever the cut write came to, a write after it is read
     cluster.data_link(0, 1).heal();
     cluster.data_link(0, 2).heal();
-    let _ = pending.await.expect("the write's task");
+    let cut_write = pending.await.expect("the write's task");
     write_note_eventually(&addr0, key, "healed", Duration::from_secs(30)).await?;
-    wait_note(&addr2, key, Some("healed"), Duration::from_secs(20)).await?;
-    let (notes, _, _) = scan_notes(client.scan(cluster::schema::NoteScan::new()).tablets(only)).await?;
+    // the write after commits on a quorum too, so every copy the scan may be dealt to is waited for
+    wait_note_on_every_copy(&addrs, key, Some("healed"), Duration::from_secs(20)).await?;
+    let (notes, facts, stats) = scan_notes(client.scan(cluster::schema::NoteScan::new()).tablets(only)).await?;
     let texts: Vec<&str> = notes.iter().filter(|note| note.key == key).map(|note| note.text.as_str()).collect();
-    assert_eq!(texts, vec!["healed"]);
+    // a scan that read another text says what each copy reads at `One` now, so a copy behind is told
+    // from a cut write that landed after
+    if texts != vec!["healed"] {
+        let one = shoal::client::SendOptions::new().read(ReadLevel::One);
+        let mut copies = Vec::new();
+        for addr in &addrs {
+            copies.push(read_note_with(addr, key, &one).await);
+        }
+        panic!(
+            "the scan after the heal served by {:?} (node one is {behind}) read {texts:?}: {stats:?}; \
+             the cut write came to {cut_write:?}, and each copy reads {copies:?}",
+            served_by(&facts)
+        );
+    }
     Ok(())
+}
+
+/// Which node served each page of a scan, and each group's boundary it read at
+///
+/// # Arguments
+///
+/// * `facts` - Each page's facts
+fn served_by(facts: &[shoal::client::scans::PageFacts]) -> Vec<(Option<String>, Vec<(u64, u64)>)> {
+    facts
+        .iter()
+        .map(|page| {
+            (
+                page.node.map(|node| node.to_string()),
+                page.groups.iter().map(|floor| (floor.group, floor.boundary)).collect(),
+            )
+        })
+        .collect()
 }
 
 /// A scan's level is resolved once, at its start, from its table's policy unless named, and kept by

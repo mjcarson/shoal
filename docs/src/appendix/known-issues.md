@@ -707,44 +707,6 @@ the stripe groups the map places, and `served` would hold only when every group 
 Alternatively, answer a scrub's end only from the control leader, forwarding the read to it. Item 475's resolved page
 has the reproduction row's text.
 
-### 477. A scan at `One` reads nothing from a copy its row never waited for, under the workspace's load
-
-`shoal/tests/cluster_fixture.rs`, `a_scan_at_one_never_shows_an_uncommitted_write` (its first assertion, the scan from
-any copy); a cluster scan's dealing of a tablet to a voter's copy at `One` (`shoal-client/src/client/scans/cluster.rs`)
-
-**Low until its cause is known: an assertion of what a scan answered, under load, which passes alone.** The row writes a
-note through node zero, which leads its group, waits until a read through node two finds it, cuts node zero's appends to
-both other nodes, writes the note again, and scans the note's tablet at `One` three ways: from followers, from leaders
-and from any copy (`Prefer::Voters`). In [O172](optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page)'s
-workspace run, at six threads in `/optane/shoal-target`, the scan from any copy read no note at all:
-
-```text
-thread 'a_scan_at_one_never_shows_an_uncommitted_write' panicked at shoal/tests/cluster_fixture.rs:33175:9:
-assertion `left == right` failed: a scan from Voters read []: ScanStats { pages: 1, rows: 0, bytes: 0, rows_read: 0,
-asked_again: 0, hosted_elsewhere: 0, cut: 0, dropped: 0, refused: 0, streams: 6, longest_frame: 0 }
-  left: []
- right: ["committed"]
-```
-
-- **How often.** ~~Twice~~ Three times: once in a workspace run's second pass of the day (the first, without
-  `--no-fail-fast`, passed it), and once in I432s, the whole fixture at six threads on btrfs with europa's tmdb node
-  running (2026-12-06), where the scan from followers read no note (*a scan from Followers read []*, one page of no rows,
-  three streams), passing alone three times after in 2.4 to 2.6 s. The second is the same shape from another of the
-  three scans, which fits a page dealt to node one's copy as well. The third was O191's workspace run in
-  `/optane/shoal-target` with the tmdb node stopped (2026-12-06), the scan from followers again, passing alone after
-  (1.4 s). Not O191's: the note is written and read resident, so no wave of the page reads an archive, and none reads on.
-- **Established by running it** (2026-11-30): it passed alone after, three times in 1.3 to 1.4 s. **Read, not
-  established:** the first write commits on a quorum of two, and the row waits only for node two to apply it. Node one
-  may hold nothing of it when the appends are cut, and nothing reaches it from node two. A scan at `One` takes no
-  barrier, and the scan's client holds no session token from the write, which another client made. So a page dealt to
-  node one's copy reads the partition as that copy holds it, with no note, which `One` allows. If so, the row's
-  expectation is the defect, and the read never showed an uncommitted write. Not O172's: `Note` is an unsorted table,
-  which no page cuts.
-
-**Fix direction:** have the row wait for the first note on every copy before it cuts the links, by a read served by each
-node's own copy at `One` (`read_note_with`), and keep its child logs on its next failure (`SHOAL_CHILD_LOG_TESTS`) to see which
-copy the page was dealt to.
-
 ### 486. A range over an index of many open generations copies every map's share, past 100 µs a step from a few maps on a Zen1 core
 
 `shoal-core/src/server/tables/storage/fs/order_index/mod.rs` (`begin_range`)
@@ -958,7 +920,7 @@ every start's record in `../shoal-benchmarks` at that path):
 | Run | What | Rows | Starts | Slowest start | Asked again |
 | --- | --- | --- | --- | --- | --- |
 | I432l | the five rows beside the seven heaviest at six threads, ten rounds, on btrfs `target/`, the tmdb node stopped, the five rows' children logged at INFO | 120 passed | 150, median 110 ms, p99 759 ms | 803 ms | 45 starts on `StaleVersion` alone, none on `NotLeader` |
-| I432s | the whole fixture once at six threads on btrfs, the tmdb node running as in the runs that met it, no child logs | 328 passed, item 477's row failed | 330, median 115 ms, p99 654 ms | 654 ms but for the two rows that cut every control lane on purpose | none on `NotLeader` but those two |
+| I432s | the whole fixture once at six threads on btrfs, the tmdb node running as in the runs that met it, no child logs | 328 passed, item 477's row failed ([Resolved #477](resolved/scan-row-waits-every-copy.md)) | 330, median 115 ms, p99 654 ms | 654 ms but for the two rows that cut every control lane on purpose | none on `NotLeader` but those two |
 
 No start in either came within a second of its 2 s mark, so what met it is not met on europa now, and its cause waits on
 its next failure, which now explains itself (the plan's `i432-cause`).

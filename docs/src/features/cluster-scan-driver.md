@@ -199,7 +199,7 @@ cluster's scan costs beside the reference cell is measured by M25's exit.
 | `a_scan_reads_every_tablet_once_from_followers_spread_over_nodes` (`cluster_fixture.rs`) | A cluster's scan misses or repeats a note or a tablet, reads from one node, reads its leaders first, or a pinned client scans a cluster |
 | `a_quorum_scan_takes_one_barrier_a_group` (`cluster_fixture.rs`) | A `Quorum` scan takes more barriers than it read groups, its floors sent under groups the node does not know |
 | `a_session_token_is_its_groups_floor` (`cluster_fixture.rs`) | A scan held after a write reads a copy that has not applied it, or ends instead of asking another copy |
-| `a_scan_at_one_never_shows_an_uncommitted_write` (`cluster_fixture.rs`) | A scan from any copy hands out a write its group never committed |
+| `a_scan_at_one_never_shows_an_uncommitted_write` (`cluster_fixture.rs`) | A scan from any copy hands out a write its group never committed. Its scans go round until node one's copy, held behind over the first write, has served one, every copy waited for first ([Resolved #477](../appendix/resolved/scan-row-waits-every-copy.md)) |
 | `a_scans_level_is_resolved_once_at_its_start` (`cluster_fixture.rs`) | A policy changed under a scan, or before its resume, moves its pages' level, or its token forgets it |
 | `a_cluster_answers_no_scan_before_its_activation` (`cluster_fixture.rs`, through a routed client since F153) | A cluster's scan is answered below its scans' wire version |
 | `a_scan_survives_a_copy_killed_under_a_page` (`cluster_fixture.rs`) | A page held on a copy killed under it loses or repeats its tablets, or the scan stops, P20 to P22 held by the oracle |

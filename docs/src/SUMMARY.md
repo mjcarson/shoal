@@ -802,6 +802,7 @@
   - [474. A partition's pieces folded in one pass](appendix/resolved/pieces-folded-in-one-pass.md)
   - [475. A restarted member judged by its own run](appendix/resolved/restarted-member-judged-by-its-last-run.md)
   - [476. An overlay judged with its archive](appendix/resolved/overlay-judged-with-its-archive.md)
+  - [477. A scan's row waits for every copy](appendix/resolved/scan-row-waits-every-copy.md)
   - [480. Long views scroll to their end](appendix/resolved/long-views-scroll-to-their-end.md)
   - [484. An order index's page reads counted](appendix/resolved/order-index-page-reads-counted.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)

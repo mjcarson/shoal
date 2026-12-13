@@ -537,7 +537,7 @@ P20–P26 by the tests above, in the fixture where a cluster is needed; the budg
 | --- | --- | --- |
 | `scan_oracle_promises_nothing_across_groups` | M22 | Built with [F122](../../features/scan-oracle.md): the fixture's scan oracle checks P20–P22 per group and nothing across groups, so no test can lean on a promise P23 withholds |
 | `a_scan_hands_out_every_live_partition_once` | M24 | P20 on one node, with writes and deletes running |
-| `a_scan_at_one_never_shows_an_uncommitted_write` | M25 | P22's `One`: an isolated leader's uncommitted write is never handed out |
+| `a_scan_at_one_never_shows_an_uncommitted_write` | M25 | P22's `One`: an isolated leader's uncommitted write is never handed out, from any copy, the one left out of the first write's quorum among them ([Resolved #477](../../appendix/resolved/scan-row-waits-every-copy.md)) |
 
 ## Related
 

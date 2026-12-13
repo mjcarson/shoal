@@ -692,11 +692,16 @@ nodes:
       - integration: { text: "A partition under an overlay past half the scan budget is served in pages, never refused for its size", test: "shoal/tests/scan_pages.rs::a_partition_under_an_overlay_past_half_the_budget_is_served", status: met }
   - id: "I477"
     title: "Item 477: a scan at One reads nothing from a copy its row never waited for"
-    docs: ["../../../appendix/known-issues.md#477-a-scan-at-one-reads-nothing-from-a-copy-its-row-never-waited-for-under-the-workspaces-load"]
+    status: done
+    docs: ["../../../appendix/resolved/scan-row-waits-every-copy.md"]
     description:
       why: "Under the workspace's load `a_scan_at_one_never_shows_an_uncommitted_write`'s scan from any copy read no note at all, an assertion of what a scan answered, which passes alone; its row waits for the first note on node two alone."
-      what: "The row waits for its first note on every copy before it cuts the leader's appends, or a defect in the scan's dealing at `One` is found and fixed."
-      details: "Found by O172's workspace run (2026-11-30). Not O172's code, since `Note` is an unsorted table that no page cuts."
+      what: "The row waits for each write on every copy at `One` before it reads one it may be dealt, before it cuts the leader's appends and after the heal, holding node one behind on purpose and scanning until node one's copy has served one; no defect in the scan's dealing."
+      details: "Found by O172's workspace run (2026-11-30). Not O172's code, since `Note` is an unsorted table that no page cuts. Reproduced (2026-12-13) by lagging node zero's link to node one over the first write: three runs of three, each a scan from followers served by node one's copy at the group's boundary 1, which `One` allows. The row's last scan met the same on its write after the heal, about one run in seven once the first wait was fixed (Resolved #477)."
+    acceptance:
+      - integration: { text: "The cause is established by reproducing it: with node one's appends lagged and the row's old wait on node two alone, a scan served by node one's copy reads no note", test: "shoal/tests/cluster_fixture.rs::a_scan_at_one_never_shows_an_uncommitted_write", status: met }
+      - integration: { text: "The row waits for the first note on every copy at `One` before it cuts the leader's appends, and every scan, from followers, leaders and any copy, node one's among them, reads the committed note while the second write stays uncommitted, its message naming the node that served each page", test: "shoal/tests/cluster_fixture.rs::a_scan_at_one_never_shows_an_uncommitted_write", status: met }
+      - integration: { text: "The row passes 40 runs alone in a row, and the workspace run after it", test: "shoal/tests/cluster_fixture.rs::a_scan_at_one_never_shows_an_uncommitted_write", status: met }
   - id: "I377"
     title: "Item 377: a resident row past half the scan budget refused"
     status: done
