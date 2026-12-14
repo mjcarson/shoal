@@ -131,7 +131,11 @@ A refusal is a `PartitionBodyError`, converted into the client's `Errors::Partit
   body's root is where the device put it. Since
   [O175](../appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part)
   the range its writer streams holds every head and padding in one buffer, and each root as it lies with
-  no owner of its own, so it allocates nothing a chunk.
+  no owner of its own, so it allocates nothing a chunk. Since
+  [O206](../appendix/optimizations.md#o206-a-scan-in-partitions-costs-its-shard-more-than-one-in-rows-outside-every-counted-part)
+  it lays each root of at most 2 KiB (`LAID_ROOT_MOST`) into the body's own buffers behind its head, a
+  part each 64 KiB (`LAID_BUFFER`), and only a larger root lies where the walk left it. A small root as a
+  part of its own cost the writer and the kernel more than a copy of it does.
   `to_aligned()` copies them into one buffer, as a client lands one.
 - The body holds the draw until it is dropped.
 - It writes nothing the reader would refuse: keys out of order, an empty piece, a piece of no rows,
@@ -195,9 +199,15 @@ what keeps a page from handing a row out twice.
 client-only schema share it, as `stream::Inbound` is shared. A client reaches it through `shoal::shared`
 today. M24's driver gives it its `.partitions()`.
 
-**The writer copies nothing and keeps the draw.** The walk's buffers are the roots. They are already
-aligned to 16, since every `AlignedVec` is, and their draw from the scan budget is what bounds them.
-So the body takes both, and M24's outbox writes the parts as they are.
+**The writer ~~copies nothing~~ copies only small roots, and keeps the draw.** The walk's buffers are the
+roots. They are already aligned to 16, since every `AlignedVec` is, and their draw from the scan budget is
+what bounds them. So the body takes both, and M24's outbox ~~writes the parts as they are~~ wrote the parts
+as they were until O206. A root written from where it lies is a part of its own and its head's gap another,
+each a step of the writer's window and a copy of its own in the kernel, about 110 ns a partition in O206's
+profile. So since O206 a root of at most 2 KiB is copied once into the body's buffers, and dropped where
+the range is made: an encode step's copy goes back to the room its thread keeps
+([O202](../appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps)). The draw
+still bounds the body's bytes, now in its own buffers.
 
 ## Alternatives rejected
 
@@ -307,6 +317,7 @@ tens of nanoseconds a row past what the network costs it.
 | `shoal-core` `tables::walk::body::tests::a_fold_of_one_piece_is_written_as_a_whole_partition` | Kind 2 for a fold of one piece, and `MORE` then `THROUGH` for two |
 | `shoal-core` `tables::walk::body::tests::a_body_refuses_what_it_cannot_write` | The writer's refusals: keys out of order, counts that do not fit, a piece of no rows, an empty piece |
 | `shoal-core` `tables::walk::body::tests::a_body_holds_its_pages_draw_until_dropped` | The draw held by the body, given back at its drop |
+| `shoal-core` `tables::walk::body::tests::a_bodys_small_roots_are_laid_and_their_copies_kept` | O206's laying: a page of 1,000 small one-row partitions a part a 64 KiB buffer, every encode step's copy given back to its thread's room, and a root past 2 KiB a part of its own where it lay |
 | `shoal` `partition_bodies::walked_partitions_read_on_the_client_as_the_rows_written` | The whole path from real walks of a node in process. It covers three tables (a sorted, an unsorted and an ephemeral one) walked as scans and as drivers. The rows are resident, then archived after a restart, then changed over their archives, with deleted rows and partitions left out. A big group comes in pieces, and an archived partition past 64 KiB comes whole. Every page is written by the engine and read by the client's reader into the rows the walk's own decoders read and the test wrote |
 | `shoal` `tablet_walk` (every row through `walk_tablets`) | `more_rows`: a count beside each piece, every piece some, and the counts summing to the partition's |
 | `shoal-client-check` `client_half::a_client_reads_its_tables_partitions_without_an_engine` | The derives' link and the reader in a build with no engine, a sorted and an unsorted row |

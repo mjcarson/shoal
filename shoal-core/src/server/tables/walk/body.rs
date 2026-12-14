@@ -3,9 +3,10 @@
 //! An unfiltered, unprojected scan may ask for its answer in its table's partitions as the walk
 //! hands them out ([F132](../../../../../docs/src/features/whole-partitions-in-answers.md)). The
 //! walk has already made each one: an archived record handed out as it lies, a resident partition
-//! encoded in steps, a fold's pieces. So the body is those buffers as they are, each behind a
-//! chunk's head of 32 bytes and before its padding to sixteen, and the shard pays nothing past its
-//! walk but the heads.
+//! encoded in steps, a fold's pieces. So the body is those buffers, each behind a chunk's head of 32
+//! bytes and before its padding to sixteen. A small one is laid into the body's own buffers with its
+//! head and padding, and a large one is written from where it lies
+//! ([O206](../../../../../docs/src/appendix/optimizations.md#o206-a-scan-in-partitions-costs-its-shard-more-than-one-in-rows-outside-every-counted-part)).
 //!
 //! # Invariants
 //!
@@ -15,15 +16,24 @@
 //! range holds the draw in turn, and its place among its connection's pages, until its last frame
 //! is written or it is dropped ([`range_of`]).
 //!
-//! **No byte is copied.** [`PartitionBody::parts`] hands out the heads, the walk's own buffers
-//! and a static padding, for a write of them in one call; [`PartitionBody::to_aligned`] copies
-//! them into one buffer only for a reader in process.
+//! ~~**No byte is copied.**~~ **A root of at most [`LAID_ROOT_MOST`] is copied once, into its body's
+//! range, and a larger one never** (O206). A root that lies costs its connection's writer a part of
+//! its own, and the kernel a copy of its own in every frame, which a small root's bytes cost less
+//! than. A laid root is dropped where its range is made, on the thread that walked it, so an encode
+//! step's copy goes back to the room its thread keeps
+//! ([O202](../../../../../docs/src/appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps)).
+//! [`PartitionBody::parts`] hands out the heads, the walk's own buffers and a static padding, none
+//! of them copied; [`PartitionBody::to_aligned`] copies them into one buffer only for a reader in
+//! process.
 //!
 //! **A body's range allocates nothing a chunk**
 //! ([O175](../../../../../docs/src/appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part)):
-//! its roots go in as they lie, a read record as its read's buffer and an encoded one as its own,
-//! between slices of one buffer of every head and padding ([`gaps_of`]). A part is never given an
-//! owner of its own to hold the page's holds by: the range holds them.
+//! ~~its roots go in as they lie, a read record as its read's buffer and an encoded one as its own,
+//! between slices of one buffer of every head and padding ([`gaps_of`])~~ its heads, small roots and
+//! padding are laid into buffers of at most [`LAID_BUFFER`], one allocation each, and a large root
+//! goes in as it lies, a read record as its read's buffer and an encoded one as its own (O206). A
+//! rows body's chunks still go in between slices of one buffer of heads and padding ([`gaps_of`]). A
+//! part is never given an owner of its own to hold the page's holds by: the range holds them.
 //!
 //! **A body is written only as a client's reader would read it**: a partition whole when its fold
 //! made one piece, its pieces counted and in order, every count fitting its head. What would not
@@ -34,7 +44,6 @@ use rkyv::util::AlignedVec;
 use crate::server::budget::Permit;
 use crate::server::objects::RangeParts;
 use crate::server::scans::OwedPage;
-use crate::server::tables::partitions::RecordBytes;
 use crate::server::tables::walk::WalkedPartition;
 use crate::server::ServerError;
 use crate::shared::partitions::PARTITION_LAYOUT;
@@ -43,6 +52,19 @@ use crate::shared::protocol::scan::{padding_of, ChunkHead, CHUNK_ALIGN, CHUNK_HE
 
 /// The bytes a root is padded with
 static PADDING: [u8; CHUNK_ALIGN] = [0u8; CHUNK_ALIGN];
+
+/// The most bytes a root may be and still be laid into its body's own buffers behind its head, rather
+/// than written from where it lies
+/// ([O206](../../../../../docs/src/appendix/optimizations.md#o206-a-scan-in-partitions-costs-its-shard-more-than-one-in-rows-outside-every-counted-part))
+///
+/// A root that lies is a part of its own and its gap another, and each part costs the writer a step
+/// of its window and the kernel a copy of its own: about 110 ns a partition in O206's profile. A copy
+/// of a root in cache costs that at about 2.5 KiB, so a root at most this is laid.
+pub const LAID_ROOT_MOST: usize = 2 << 10;
+
+/// The most room each buffer of a body's laid bytes has, a rows body's chunk at most (O206): a page's
+/// body is a part a buffer, and no buffer is as large as the page
+pub const LAID_BUFFER: usize = crate::server::steps::STEP;
 
 /// A page's partitions as an answer's body: chunks whose roots are the walk's own buffers
 #[derive(Debug)]
@@ -157,9 +179,104 @@ pub(crate) fn range_of(
     range
 }
 
+/// A body's range as it is laid: its heads, its small roots and their padding written one after
+/// another into buffers of at most [`LAID_BUFFER`], each a part once full, and each larger root a part
+/// of its own where it lies
+/// ([O206](../../../../../docs/src/appendix/optimizations.md#o206-a-scan-in-partitions-costs-its-shard-more-than-one-in-rows-outside-every-counted-part))
+struct Laying {
+    /// The range so far
+    range: RangeParts,
+    /// The buffer being written, a part once it is full or a root that lies cuts it
+    buffer: Vec<u8>,
+    /// The bytes still to be laid before the next root that lies, or the body's end, which the next
+    /// buffer is sized by
+    left: usize,
+}
+
+impl Laying {
+    /// A range of no bytes yet, with room for its parts
+    ///
+    /// # Arguments
+    ///
+    /// * `parts` - The parts it will hold
+    /// * `left` - The bytes laid before its first root that lies, or its end
+    fn new(parts: usize, left: usize) -> Self {
+        Laying {
+            range: RangeParts::with_capacity(parts),
+            buffer: Vec::new(),
+            left,
+        }
+    }
+
+    /// Write bytes at the range's end, into the buffer being written and as many after it as they fill
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The bytes, copied
+    fn lay(&mut self, mut bytes: &[u8]) {
+        while !bytes.is_empty() {
+            // a full buffer is a part, and the next has room for what is left of its run, never less
+            // than these bytes ask
+            if self.buffer.len() == self.buffer.capacity() {
+                self.close();
+                self.buffer = Vec::with_capacity(self.left.max(bytes.len()).min(LAID_BUFFER));
+            }
+            // as much of the bytes as the buffer has room for
+            let room = self.buffer.capacity() - self.buffer.len();
+            let (now, rest) = bytes.split_at(room.min(bytes.len()));
+            self.buffer.extend_from_slice(now);
+            self.left = self.left.saturating_sub(now.len());
+            bytes = rest;
+        }
+    }
+
+    /// End the buffer being written as a part, if it holds anything
+    fn close(&mut self) {
+        // an empty buffer is no part
+        if !self.buffer.is_empty() {
+            let full = std::mem::take(&mut self.buffer);
+            self.range.push_bytes(ChunkBytes::Owned(full));
+        }
+    }
+
+    /// Put a root at the range's end where it lies, after every byte laid before it
+    ///
+    /// # Arguments
+    ///
+    /// * `root` - The root, never copied
+    /// * `left` - The bytes laid after it, before the next root that lies or the body's end
+    fn lie(&mut self, root: ChunkBytes, left: usize) {
+        // what was laid before it is a part, then the root
+        self.close();
+        self.range.push_bytes(root);
+        self.left = left;
+    }
+
+    /// The range, every byte laid, holding what the page's answer holds until its last frame is
+    /// written or it is dropped (item 430)
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - What the page's answer holds
+    fn finish(mut self, held: AnswerHolds) -> RangeParts {
+        // the last buffer is a part, and the holds go with the range
+        self.close();
+        debug_assert_eq!(self.left, 0, "a body's runs were counted for other roots");
+        self.range.hold(std::sync::Arc::new(held));
+        self.range
+    }
+}
+
 impl PartitionBody {
     /// The body as the range a connection's writer streams, holding the page's draw and its place
     /// among its connection's pages until its last frame is written or it is dropped (F144, item 380)
+    ///
+    /// Each root of at most [`LAID_ROOT_MOST`] is laid into the body's own buffers behind its head, so
+    /// a page of small partitions is a part a buffer, as a rows body is, and the root is dropped here,
+    /// on the thread that walked it: an encode step's copy goes back to its thread's room as a rows
+    /// body's task gives it back
+    /// ([O206](../../../../../docs/src/appendix/optimizations.md#o206-a-scan-in-partitions-costs-its-shard-more-than-one-in-rows-outside-every-counted-part)).
+    /// A larger root is a part of its own where it lies, never copied (O175).
     ///
     /// # Arguments
     ///
@@ -171,21 +288,45 @@ impl PartitionBody {
         owed: Option<std::sync::Arc<OwedPage>>,
         held_by: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
     ) -> crate::server::objects::RangeParts {
-        // every head and padding laid out for the pieces' lengths, in order
-        let lens = self
-            .partitions
-            .iter()
-            .flat_map(WalkedPartition::pieces)
-            .map(|piece| piece.len());
-        let gaps = gaps_of(&self.heads, lens);
-        // then every piece of every partition in order, moved where it lies
+        // the bytes laid between each two roots that lie where they are, in order: a head, a small
+        // root and its padding laid, and a root that lies ending a run
+        let mut runs = Vec::new();
+        let mut run = 0;
+        for piece in self.partitions.iter().flat_map(WalkedPartition::pieces) {
+            let len = piece.len();
+            run += CHUNK_HEAD_LEN;
+            if len > LAID_ROOT_MOST {
+                runs.push(run);
+                run = 0;
+            } else {
+                run += len;
+            }
+            run += padding_of(len);
+        }
+        runs.push(run);
+        // a part each buffer of each run, and each root that lies
+        let parts = runs.iter().map(|run| run.div_ceil(LAID_BUFFER)).sum::<usize>() + runs.len() - 1;
+        let mut runs = runs.into_iter();
+        let mut laying = Laying::new(parts, runs.next().unwrap_or(0));
+        // every piece of every partition in order, behind its head and before its padding
         let roots = self
             .partitions
             .into_iter()
-            .flat_map(|partition| std::iter::once(partition.bytes).chain(partition.more))
-            .map(RecordBytes::into_chunk);
-        let held = AnswerHolds::of(self.drawn, owed, held_by);
-        range_of(gaps, self.heads.len(), roots, held)
+            .flat_map(|partition| std::iter::once(partition.bytes).chain(partition.more));
+        for (head, root) in self.heads.iter().zip(roots) {
+            laying.lay(head);
+            let len = root.len();
+            if len > LAID_ROOT_MOST {
+                // a large root lies where the walk left it, as O175 left every root
+                laying.lie(root.into_chunk(), runs.next().unwrap_or(0));
+            } else {
+                // a small one is laid, and dropped on this thread: a step's copy goes back to its room
+                laying.lay(&root);
+                drop(root);
+            }
+            laying.lay(&PADDING[..padding_of(len)]);
+        }
+        laying.finish(AnswerHolds::of(self.drawn, owed, held_by))
     }
 
     /// Write a page's partitions as an answer's body
@@ -388,13 +529,13 @@ mod tests {
         type Partition = ArchivedSortedPartitionLayout<u64, Row>;
     }
 
-    /// A piece of a sorted partition holding rows at these sort keys
+    /// A sorted partition holding rows at these sort keys, as it is archived
     ///
     /// # Arguments
     ///
-    /// * `key` - Its partition's key
+    /// * `key` - Its key
     /// * `sorts` - Its rows' sort keys
-    fn piece(key: u64, sorts: std::ops::Range<u64>) -> AlignedVec {
+    fn layout(key: u64, sorts: std::ops::Range<u64>) -> SortedPartitionLayout<u64, Row> {
         let rows: BTreeMap<u64, MaybeRow<Row>> = sorts
             .map(|sort| {
                 let row = Row {
@@ -404,14 +545,23 @@ mod tests {
                 (sort, MaybeRow::Row(row))
             })
             .collect();
-        rkyv::to_bytes::<rkyv::rancor::Error>(&SortedPartitionLayout {
+        SortedPartitionLayout {
             key,
             rows,
             size: 0,
             check_disk: false,
             tombstones: 0,
-        })
-        .expect("a piece archives")
+        }
+    }
+
+    /// A piece of a sorted partition holding rows at these sort keys
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - Its partition's key
+    /// * `sorts` - Its rows' sort keys
+    fn piece(key: u64, sorts: std::ops::Range<u64>) -> AlignedVec {
+        rkyv::to_bytes::<rkyv::rancor::Error>(&layout(key, sorts)).expect("a piece archives")
     }
 
     /// A walked partition of these pieces, each a range of sort keys
@@ -593,50 +743,113 @@ mod tests {
         (partitions, roots)
     }
 
-    /// A body's range makes the same few allocations whatever partitions it holds, and holds each of
-    /// their roots where the walk left it, between slices of one buffer of heads and padding
-    /// ([O175](../../../../../docs/src/appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part))
+    /// A page's worth of one-row partitions as a resident page and an archived one hand them out:
+    /// every other one an encode step's copy, taken on this thread in room it keeps, and the rest read
+    /// records lying in one read's buffer
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - How many partitions
+    fn copied_and_read_partitions(count: u64) -> Vec<WalkedPartition> {
+        use crate::server::tables::walk::serializer::StepSerializer;
+        // the read ones as one read leaves them, and the rest of their own for now
+        let (mut partitions, _) = one_row_partitions(count);
+        // the rest made again as an encode step makes them, each into room its thread keeps (O202)
+        StepSerializer::with(|step| {
+            for (at, partition) in partitions.iter_mut().enumerate().filter(|(at, _)| at % 2 == 1) {
+                let key = at as u64;
+                let copy = step
+                    .serialize(&layout(key, key..key + 1), partition.bytes.len())
+                    .expect("a piece archives");
+                partition.bytes = RecordBytes::from(copy);
+            }
+        });
+        partitions
+    }
+
+    /// A body's roots of at most `LAID_ROOT_MOST` are laid into its own buffers behind their heads,
+    /// so its range is a part a buffer however many partitions it holds, and an encode step's copy
+    /// laid gives its room back to its thread at once; a root past the bound is a part of its own,
+    /// where the walk left it
+    /// ([O206](../../../../../docs/src/appendix/optimizations.md#o206-a-scan-in-partitions-costs-its-shard-more-than-one-in-rows-outside-every-counted-part))
+    #[test]
+    fn a_bodys_small_roots_are_laid_and_their_copies_kept() {
+        use crate::server::objects::RangePart;
+        use crate::server::tables::walk::serializer::kept_room;
+        // a page of 1,000 one-row partitions, half encode steps' copies and half read records
+        let partitions = copied_and_read_partitions(1_000);
+        let copies = partitions.iter().filter(|partition| !partition.bytes.is_read()).count();
+        assert_eq!(copies, 500);
+        let body = PartitionBody::of(partitions, Vec::new()).expect("a walk's page is written");
+        let flat = body.to_aligned();
+        // what this thread keeps before the range is made
+        let (kept, _) = kept_room();
+        let mut range = body.into_range(None, None);
+        // a part a buffer of laid bytes, however many partitions
+        let buffers = flat.len().div_ceil(LAID_BUFFER);
+        assert!(
+            range.parts().len() <= buffers,
+            "1,000 small partitions, {} bytes, in {} parts",
+            flat.len(),
+            range.parts().len()
+        );
+        // every copy laid went back to the room its thread keeps
+        assert_eq!(kept_room().0 - kept, copies, "the copies laid were not given back to their thread");
+        // and every frame a writer cuts is the body's bytes
+        frames_are_bytes(&mut range, &flat);
+        // a root past the bound among small ones lies where the walk left it, between the laid bytes
+        let mut partitions = copied_and_read_partitions(10);
+        partitions.push(walked(10, &[0..200]));
+        partitions.push(walked(11, &[0..1]));
+        let large = &partitions[10].bytes;
+        assert!(large.len() > LAID_ROOT_MOST, "a root of {} bytes is not past the bound", large.len());
+        let lies = (large.as_ptr() as usize, large.len());
+        let body = PartitionBody::of(partitions, Vec::new()).expect("a walk's page is written");
+        let flat = body.to_aligned();
+        let mut range = body.into_range(None, None);
+        let parts: Vec<(usize, usize)> = range
+            .parts()
+            .iter()
+            .map(|part| match part {
+                RangePart::Bytes(bytes) => (bytes.as_ptr() as usize, bytes.len()),
+                RangePart::Zeros(len) => panic!("a body's range holds a run of {len} zeros"),
+            })
+            .collect();
+        assert_eq!(parts.len(), 3, "the laid bytes before the large root, the root, and the laid bytes after");
+        assert_eq!(parts[1], lies, "the large root was copied");
+        frames_are_bytes(&mut range, &flat);
+    }
+
+    /// A body's range allocates nothing a partition: a buffer each [`LAID_BUFFER`] of the bytes it
+    /// lays, and the same few more whatever partitions it holds
+    /// ([O175](../../../../../docs/src/appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part),
+    /// [O206](../../../../../docs/src/appendix/optimizations.md#o206-a-scan-in-partitions-costs-its-shard-more-than-one-in-rows-outside-every-counted-part))
     #[test]
     fn a_bodys_range_allocates_nothing_a_partition() {
         use crate::server::alloc_count::allocations_of;
-        use crate::server::objects::RangePart;
-        let mut made = Vec::new();
+        let mut beyond = Vec::new();
         for count in [1_000u64, 10_000] {
-            let (partitions, roots) = one_row_partitions(count);
+            let (partitions, _) = one_row_partitions(count);
             let body = PartitionBody::of(partitions, Vec::new()).expect("a walk's page is written");
             let len = body.len();
             // the range as the page's answer hands it to its connection's writer, counted
             let (range, allocations) = allocations_of(|| body.into_range(None, None));
-            made.push(allocations);
-            eprintln!("{count} partitions: {allocations} allocations, {} parts", range.parts().len());
+            let buffers = (len as usize).div_ceil(LAID_BUFFER) as u64;
+            eprintln!("{count} partitions: {allocations} allocations, {buffers} buffers, {} parts", range.parts().len());
             assert_eq!(range.len(), len, "the range is the body's bytes");
-            // a root and a gap before it a chunk, and the last padding
+            // every root small, so a part a buffer of laid bytes
             assert!(
-                range.parts().len() as u64 <= 2 * count + 1,
-                "{count} partitions in {} parts, {allocations} allocations",
+                range.parts().len() as u64 <= buffers,
+                "{count} partitions in {} parts, {buffers} buffers",
                 range.parts().len()
             );
-            // every root is a part where the walk left it, never copied
-            let bytes = |part: &RangePart| -> (usize, usize) {
-                match part {
-                    RangePart::Bytes(bytes) => (bytes.as_ptr() as usize, bytes.len()),
-                    RangePart::Zeros(len) => panic!("a body's range holds a run of {len} zeros"),
-                }
-            };
-            let parts: Vec<(usize, usize)> = range.parts().iter().map(bytes).collect();
-            let held: std::collections::HashSet<(usize, usize)> = parts.iter().copied().collect();
-            assert!(roots.iter().all(|root| held.contains(root)), "a root was copied");
-            // and the rest are one buffer's slices, each where the last ended
-            let roots: std::collections::HashSet<(usize, usize)> = roots.into_iter().collect();
-            let gaps: Vec<(usize, usize)> = parts.into_iter().filter(|part| !roots.contains(part)).collect();
-            assert!(
-                gaps.windows(2).all(|pair| pair[0].0 + pair[0].1 == pair[1].0),
-                "the heads and paddings are not one buffer"
-            );
+            // and the allocations past its buffers
+            assert!(allocations >= buffers, "{allocations} allocations for {buffers} buffers");
+            beyond.push(allocations - buffers);
         }
         // the same few whatever the partitions
-        assert_eq!(made[0], made[1], "allocations of 1,000 and of 10,000 partitions' ranges");
-        assert!(made[1] <= 5, "a range of 10,000 partitions made {} allocations", made[1]);
+        assert_eq!(beyond[0], beyond[1], "allocations past the buffers of 1,000 and of 10,000 partitions' ranges");
+        assert!(beyond[1] <= 4, "a range of 10,000 partitions made {} allocations past its buffers", beyond[1]);
     }
 
     /// A body's range, in partitions with pieces and in rows, is the body's bytes in every frame a

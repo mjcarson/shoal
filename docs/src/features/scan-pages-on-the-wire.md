@@ -74,8 +74,13 @@ A page that was read is answered `ScanAnswer`: the page's id, its head and secti
 read's answer is: ~~each chunk's head, each root where the page left it, and each root's padding as a
 run of zeros~~ since [O175](../appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part) each root where the page left it, a read record as
 its read's buffer and an encoded one moved whole, between slices of one buffer that holds every head and
-every padding (`gaps_of`), so a body's range allocates nothing a chunk; with nothing of a root copied
-(`PartitionBody::into_range`, `RowsBody::into_range`). The writer cuts it into frames of at most
+every padding (`gaps_of`), so a body's range allocates nothing a chunk; ~~with nothing of a root copied~~
+(`PartitionBody::into_range`, `RowsBody::into_range`). Since
+[O206](../appendix/optimizations.md#o206-a-scan-in-partitions-costs-its-shard-more-than-one-in-rows-outside-every-counted-part)
+a body in partitions lays each root of at most 2 KiB into its own buffers of at most 64 KiB behind its
+head, a part a buffer as a rows body's chunks are, and only a larger root lies where the page left it:
+two parts a partition cost the writer's window and the kernel's copy more than the root's bytes did. The
+writer cuts it into frames of at most
 `SCAN_DATA_FRAME_BYTES`, 256 KiB, and takes its other answers between them, each frame looking for its
 first part from where the last started (`RangeParts::window`), so cutting a body steps over each part
 once.

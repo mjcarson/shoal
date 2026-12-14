@@ -7156,6 +7156,13 @@ to that thread's room, emptied, filed under the greatest class it holds. A scan 
 on that shard once its rows are written into the page's chunks (`shard/scan.rs`), so a paced scan's next page writes
 its copies into the room its last page used, and nothing of it lies empty for mimalloc to purge.
 
+~~A scan in partitions moves each copy into its answer's range as a buffer of the heap's (`StepCopy::into_vec`),
+freed once its frames are written, so its steps allocate afresh.~~ Found by
+[O206](#o206-a-scan-in-partitions-costs-its-shard-more-than-one-in-rows-outside-every-counted-part)'s profile: 38 ns
+a kibibyte row of allocations and 25 of copies into cold room. Since O206 a scan in partitions lays each copy of at
+most 2 KiB into its body's own buffers and drops it where the range is made, on its thread, so it goes back to the
+room as a rows scan's does. Only a larger copy still leaves.
+
 **Its bounds.** A thread keeps at most 4 MiB of room together (`STEP_COPIES_KEPT_BYTES`, a page's largest answer),
 and no buffer past a step's 64 KiB (`STEP_COPY_KEPT_MOST`). A copy past it is made as it asks and freed as before.
 The room is kept by the thread it came from alone: a copy names its thread's room, and one dropped on any other
