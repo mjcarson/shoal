@@ -270,7 +270,7 @@ fn a_rendered_scans_section_reaches_the_engine() {
     std::fs::write(&conf_path, file).expect("the file");
     // the pace and the pages as named, and the rest the engine's own
     let conf = load(&conf_path);
-    assert_eq!(conf.scans.ceiling, 32 << 20);
+    assert_eq!(conf.scans.ceiling, Some(32 << 20));
     assert_eq!(conf.scans.trickle, 1 << 20);
     assert_eq!(conf.scans.pages_in_flight, 4);
     assert!(conf.scans.enabled);

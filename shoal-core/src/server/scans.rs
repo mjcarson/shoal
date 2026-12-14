@@ -22,6 +22,9 @@
 //!
 //! **One pace a device**, shared by every shard of the node whose tables' archives are on it: the
 //! device's time is the device's, and a pace a shard would let every shard's scans take a ceiling.
+//! Its ceiling is the one the config names for every device, or else the one the kind of disk the
+//! kernel says it is on takes, read once as the pace is made
+//! ([O208](../../../docs/src/appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device)).
 //!
 //! **Every byte a scan reads of an archive is taken from its device's ceiling, and from its
 //! trickle too while any shard has a foreground read in flight on the device**, and since
@@ -1034,8 +1037,9 @@ fn device_of(path: &Path) -> Option<u64> {
 pub struct Paces {
     /// How many shards the node runs, a slot each in every pace
     shards: usize,
-    /// What the scans of every device read of it a second together
-    ceiling: u64,
+    /// What the scans of every device read of it a second together, named for every device; none to
+    /// hold each to the ceiling its kind of disk takes (O208)
+    ceiling: Option<u64>,
     /// What they read of it a second while a foreground read is in flight on it
     trickle: u64,
     /// Its busy time a second every shard's scans may take together (F128)
@@ -1052,12 +1056,19 @@ impl Paces {
     /// # Arguments
     ///
     /// * `shards` - How many shards the node runs
-    /// * `ceiling` - What the scans of every device read of it a second together
+    /// * `ceiling` - What the scans of every device read of it a second together, or none to hold
+    ///   each to the ceiling its kind of disk takes (O208)
     /// * `trickle` - What they read of it a second while a foreground read is in flight on it
     /// * `device_time` - Each device's busy time a second the scans may take of it together
     /// * `device_reads` - The most scan reads in flight on each device at once
     #[must_use]
-    pub fn new(shards: usize, ceiling: u64, trickle: u64, device_time: Duration, device_reads: u32) -> Self {
+    pub fn new(
+        shards: usize,
+        ceiling: Option<u64>,
+        trickle: u64,
+        device_time: Duration,
+        device_reads: u32,
+    ) -> Self {
         Paces {
             shards,
             ceiling,
@@ -1083,23 +1094,35 @@ impl Paces {
         if let Some(pace) = devices.iter().find(|pace| pace.device == device) {
             return Some(pace.clone());
         }
-        // a device that is no rotational disk may sleep when its scans leave it idle, so its reads
-        // after that may be waking it (item 467): read once, as the pace is made
+        // what the kernel says of its disk, read once, as the pace is made: its ceiling (O208) and
+        // whether its reads after its scans left it idle may be waking it (item 467)
         let rotational = super::devices::probe::probe(path).is_ok_and(|facts| facts.rotational)
             || super::devices::probe::test_rotational();
-        let pace = Arc::new(
-            TablePace::new(
-                device,
-                self.shards,
-                self.ceiling,
-                self.trickle,
-                self.device_time,
-                self.device_reads,
-            )
-            .with_wakes(!rotational),
-        );
+        let pace = Arc::new(self.made(device, rotational));
         devices.push(pace.clone());
         Some(pace)
+    }
+
+    /// A device's pace, made by what the kernel says of its disk: the ceiling its kind of disk takes
+    /// unless one is named for every device (O208), and a device that is no rotational disk may
+    /// sleep when its scans leave it idle, so its reads after that may be waking it (item 467)
+    ///
+    /// # Arguments
+    ///
+    /// * `device` - The device, by its number
+    /// * `rotational` - Whether the kernel calls its disk rotational
+    fn made(&self, device: u64, rotational: bool) -> TablePace {
+        // the ceiling named for every device, or its kind of disk's
+        let ceiling = super::conf::scan_ceiling(self.ceiling, rotational);
+        TablePace::new(
+            device,
+            self.shards,
+            ceiling,
+            self.trickle,
+            self.device_time,
+            self.device_reads,
+        )
+        .with_wakes(!rotational)
     }
 
     /// Every device's pace made so far
@@ -1337,7 +1360,7 @@ mod tests {
     #[test]
     fn every_shard_on_a_device_shares_its_pace() {
         let dir = std::env::temp_dir();
-        let paces = Paces::new(4, 100 << 20, 2 << 20, Duration::from_millis(75), 4);
+        let paces = Paces::new(4, Some(100 << 20), 2 << 20, Duration::from_millis(75), 4);
         let first = paces.of(&dir).expect("a device");
         let again = paces.of(&dir.join("not-made-yet").join("archives")).expect("its parent's device");
         assert!(Arc::ptr_eq(&first, &again));
@@ -1520,7 +1543,7 @@ mod tests {
         }
         LocalExecutorBuilder::default()
             .spawn(move || async move {
-                let paces = Paces::new(1, 1 << 30, 1 << 30, Duration::from_millis(75), 4);
+                let paces = Paces::new(1, Some(1 << 30), 1 << 30, Duration::from_millis(75), 4);
                 let pace = paces.of(&dir).expect("a device");
                 // two rounds: an idle past the gap, a wake, then half a mebibyte read awake
                 for _ in 0..2 {
@@ -1579,5 +1602,39 @@ mod tests {
         let disk = TablePace::new(8, 1, 1 << 30, 1 << 30, Duration::from_millis(75), 4).with_wakes(false);
         assert_eq!(disk.place(Instant::now() + Duration::from_secs(1)), Some(false));
         assert!(!disk.wakes() && pace.wakes());
+    }
+
+    /// A device's scans are held to the ceiling of the kind of disk the kernel says it is on unless
+    /// the config names one for every device: 256 MiB a solid state device, 100 MiB a rotational disk
+    /// ([O208](../../../docs/src/appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device))
+    #[test]
+    fn a_devices_ceiling_follows_what_the_kernel_says_of_it() {
+        // the product's scan settings, no ceiling named
+        let scans = crate::server::conf::Scans::default();
+        let paces = Paces::new(1, scans.ceiling, scans.trickle, scans.device_time.0, scans.device_reads);
+        // a temporary directory's device, which a test's override may call a disk
+        let dir = std::env::temp_dir();
+        let rotational = super::super::devices::probe::probe(&dir).is_ok_and(|facts| facts.rotational)
+            || super::super::devices::probe::test_rotational();
+        let pace = paces.of(&dir).expect("a device");
+        // held to its kind of disk's ceiling, and its trickle whatever the kind
+        let expected: u64 = if rotational { 100 << 20 } else { 256 << 20 };
+        assert_eq!(
+            pace.ceiling(),
+            expected,
+            "a {} device's scans were held to {} bytes a second",
+            if rotational { "rotational" } else { "solid state" },
+            pace.ceiling()
+        );
+        assert_eq!(pace.trickle(), 2 << 20);
+        // each kind of disk its own, whatever the test's disks are, and only a solid state one may be
+        // woken by its scans' reads (item 467)
+        let solid = paces.made(7, false);
+        let disk = paces.made(8, true);
+        assert_eq!((solid.ceiling(), disk.ceiling()), (256 << 20, 100 << 20));
+        assert!(solid.wakes() && !disk.wakes());
+        // a ceiling named for every device is every device's, whatever its disk
+        let named = Paces::new(1, Some(50 << 20), scans.trickle, scans.device_time.0, scans.device_reads);
+        assert_eq!((named.made(7, false).ceiling(), named.made(8, true).ceiling()), (50 << 20, 50 << 20));
     }
 }

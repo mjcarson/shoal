@@ -2281,9 +2281,37 @@ impl Tracing {
 /// How many scan pages one shard reads at once when the config says nothing
 pub const DEFAULT_SCAN_PAGES: usize = 2;
 
-/// What every shard's scans read of one device a second together when the config says nothing:
-/// near X9's 100 MiB/s, provisional until X18 measures it ([F119](../../../docs/src/features/scan-pacing.md))
-pub const DEFAULT_SCAN_CEILING: u64 = 100 << 20;
+/// What every shard's scans read of one device a second together when the config names no ceiling
+/// and the kernel calls its disk solid state: 256 MiB, a solid state device's recovery ceiling's
+/// figure ([O208](../../../docs/src/appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device))
+///
+/// Past what F128's share of busy time gives the lab's fastest device, so the share bounds a fast
+/// device's scans rather than the ceiling. On the lab's cluster it read Big alone 1.13 times as fast
+/// as F119's 100 MiB, europa's Optane at 117 MiB a second where it was held at 99, and the cell's
+/// p99s beside the scan overlapped (O208's A/B, 2026-12-14).
+pub const SSD_SCAN_CEILING: u64 = 256 << 20;
+
+/// What every shard's scans read of one device a second together when the config names no ceiling
+/// and the kernel calls its disk rotational: F119's 100 MiB, near X9's 100 MiB/s, its share of busy
+/// time holding a disk's scans far under it ([F119](../../../docs/src/features/scan-pacing.md), O208)
+pub const HDD_SCAN_CEILING: u64 = 100 << 20;
+
+/// The bytes a second every shard's scans read of one device together: the ceiling the config named
+/// for every device, or else the one the kind of disk the kernel says it is on takes
+/// ([O208](../../../docs/src/appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device))
+///
+/// Chosen by what the kernel says of the disk, as a pool device's recovery ceiling is
+/// (`DeviceSpec::recovery_rate`), since a table's archive root names no class.
+///
+/// # Arguments
+///
+/// * `named` - The ceiling the config named for every device, if it named one
+/// * `rotational` - Whether the kernel calls the device's disk rotational
+#[must_use]
+pub fn scan_ceiling(named: Option<u64>, rotational: bool) -> u64 {
+    // a named ceiling is every device's, whatever its disk
+    named.unwrap_or(if rotational { HDD_SCAN_CEILING } else { SSD_SCAN_CEILING })
+}
 
 /// What they read of it a second while a foreground read is in flight on it when the config says
 /// nothing, provisional until X18 measures it (F119)
@@ -2548,10 +2576,16 @@ pub struct Scans {
     pub enabled: bool,
     /// How many scan pages one shard reads at once before it sheds another
     pub pages_in_flight: usize,
-    /// The bytes a second every shard's scans read of one device together, idle or not; 100 MiB
-    /// unless set ([F119](../../../docs/src/features/scan-pacing.md))
-    #[serde(deserialize_with = "utils::deserialize_byte_size_u64")]
-    pub ceiling: u64,
+    /// The bytes a second every shard's scans read of one device together, idle or not, the same for
+    /// every device ([F119](../../../docs/src/features/scan-pacing.md)); none unless set, each
+    /// device then held to what the kernel says of its disk: [`SSD_SCAN_CEILING`] a solid state
+    /// one, [`HDD_SCAN_CEILING`] a rotational one
+    /// ([O208](../../../docs/src/appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device))
+    #[serde(
+        deserialize_with = "utils::deserialize_optional_byte_size_u64",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ceiling: Option<u64>,
     /// The bytes a second they read of it while any shard has a foreground read in flight on it,
     /// so a device that is never idle never starves a scan; 2 MiB unless set (F119)
     #[serde(deserialize_with = "utils::deserialize_byte_size_u64")]
@@ -2579,13 +2613,14 @@ pub struct Scans {
 
 impl Default for Scans {
     /// Scans answered, two pages a shard, as many as its drivers read, at 75 ms of a device's time
-    /// a second and 100 MiB at most, 2 MiB while a foreground read is in flight on it, sixteen
-    /// reads in flight a device (O146), and their answers at a share of each link's speed (F147)
+    /// a second and at most the ceiling its kind of disk takes (O208), 2 MiB while a foreground read
+    /// is in flight on it, sixteen reads in flight a device (O146), and their answers at a share of
+    /// each link's speed (F147)
     fn default() -> Self {
         Scans {
             enabled: true,
             pages_in_flight: DEFAULT_SCAN_PAGES,
-            ceiling: DEFAULT_SCAN_CEILING,
+            ceiling: None,
             trickle: DEFAULT_SCAN_TRICKLE,
             device_time: DurationSpec::from(DEFAULT_SCAN_DEVICE_TIME),
             device_reads: DEFAULT_SCAN_DEVICE_READS,
@@ -2619,15 +2654,28 @@ impl Scans {
         self
     }
 
-    /// Set the bytes a second every shard's scans read of one device together
+    /// Set the bytes a second every shard's scans read of one device together, the same for every
+    /// device whatever its disk
     ///
     /// # Arguments
     ///
     /// * `bytes` - Bytes a second
     #[must_use]
     pub fn ceiling(mut self, bytes: u64) -> Self {
-        self.ceiling = bytes;
+        self.ceiling = Some(bytes);
         self
+    }
+
+    /// The bytes a second every shard's scans read of one device together: the ceiling named for
+    /// every device, or else the one its kind of disk takes
+    /// ([O208](../../../docs/src/appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device))
+    ///
+    /// # Arguments
+    ///
+    /// * `rotational` - Whether the kernel calls the device's disk rotational
+    #[must_use]
+    pub fn ceiling_for(&self, rotational: bool) -> u64 {
+        scan_ceiling(self.ceiling, rotational)
     }
 
     /// Set the bytes a second they read of it while a foreground read is in flight on it
@@ -2716,20 +2764,25 @@ impl Scans {
                     .to_string(),
             );
         }
+        // the smallest ceiling any device could be held to, a rotational disk's unless one is named
+        // for every device (O208)
+        let ceiling = self.ceiling_for(true).min(self.ceiling_for(false));
         // a scan that may read nothing of its device, or nothing while it is busy, never ends
-        if self.ceiling == 0 || self.trickle == 0 {
+        if ceiling == 0 || self.trickle == 0 {
             return Err(format!(
-                "scans.ceiling is {} and scans.trickle {} bytes a second, and a scan reading at none \
+                "scans.ceiling is {ceiling} and scans.trickle {} bytes a second, and a scan reading at none \
                  would never end; set both above 0, or scans.enabled to false to answer no scan",
-                self.ceiling, self.trickle
+                self.trickle
             ));
         }
         // every trickled byte is the ceiling's too, so a trickle past it reads as the ceiling
-        if self.trickle > self.ceiling {
+        if self.trickle > ceiling {
+            // an unnamed ceiling is the one a rotational disk takes, the smaller
+            let whose = if self.ceiling.is_none() { " for a rotational disk, unless named" } else { "" };
             return Err(format!(
-                "scans.trickle is {} bytes a second, past scans.ceiling's {}, which every scan byte is \
-                 drawn from as well; set the trickle at most the ceiling",
-                self.trickle, self.ceiling
+                "scans.trickle is {} bytes a second, past scans.ceiling's {ceiling}{whose}, which every \
+                 scan byte is drawn from as well; set the trickle at most the ceiling",
+                self.trickle
             ));
         }
         // a scan given none of its device's time, more than all of it, or no read in flight never
@@ -3103,31 +3156,49 @@ mod tests {
         assert!(!refused.contains("max_frame_bytes"), "{refused}");
     }
 
-    /// A node's scans read a device at 100 MiB a second and 2 MiB while it is busy unless named, a
-    /// named pace is read as sizes, and a pace that would read nothing, or a trickle past its
-    /// ceiling, is refused by name while scans are answered ([F119](../../../docs/src/features/scan-pacing.md))
+    /// A node's scans read a device at the ceiling its kind of disk takes, 256 MiB a second a solid
+    /// state one and 100 MiB a rotational one, and at 2 MiB while it is busy, unless named; a named
+    /// ceiling is every device's, a named pace is read as sizes, and a pace that would read nothing,
+    /// or a trickle past the smallest ceiling a device could get, is refused by name while scans are
+    /// answered ([F119](../../../docs/src/features/scan-pacing.md),
+    /// [O208](../../../docs/src/appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device))
     #[test]
     fn a_scans_pace_is_read_as_sizes_and_refused_where_it_reads_nothing() {
-        // unnamed: the provisional defaults
+        // unnamed: no ceiling for every device, each kind of disk its own, and F119's trickle
         let defaults = super::Scans::default();
-        assert_eq!((defaults.ceiling, defaults.trickle), (100 << 20, 2 << 20));
+        assert_eq!((defaults.ceiling, defaults.trickle), (None, 2 << 20));
+        assert_eq!((defaults.ceiling_for(false), defaults.ceiling_for(true)), (256 << 20, 100 << 20));
         assert!(defaults.check().is_ok());
-        // written as numbers, as a rendered config writes them, and read back the same
+        // written as numbers, as a rendered config writes them, an unnamed ceiling not at all, and
+        // read back the same
         let written = serde_yaml::to_string(&defaults).expect("the section writes");
+        assert!(!written.contains("ceiling"), "{written}");
         let read: super::Scans = serde_yaml::from_str(&written).expect("a written section reads back");
         assert_eq!(read, defaults);
-        // named, as sizes, beside what is left unnamed
+        // a null ceiling is none named, as an absent one is
+        let null: super::Scans = serde_yaml::from_str("ceiling: null\n").expect("a null ceiling parses");
+        assert_eq!(null.ceiling, None);
+        // named, as sizes, beside what is left unnamed, and every device's whatever its disk
         let parsed: super::Scans = serde_yaml::from_str("ceiling: 50MiB\ntrickle: 512KiB\n").expect("a pace parses");
-        assert_eq!((parsed.ceiling, parsed.trickle, parsed.pages_in_flight), (50 << 20, 512 << 10, 2));
-        // a pace of nothing, or a trickle past the ceiling, is refused by name in one sentence
+        assert_eq!((parsed.ceiling, parsed.trickle, parsed.pages_in_flight), (Some(50 << 20), 512 << 10, 2));
+        assert_eq!((parsed.ceiling_for(false), parsed.ceiling_for(true)), (50 << 20, 50 << 20));
+        // a named ceiling is written as a number and read back the same
+        let written = serde_yaml::to_string(&parsed).expect("the section writes");
+        let read: super::Scans = serde_yaml::from_str(&written).expect("a written section reads back");
+        assert_eq!(read, parsed);
+        // a pace of nothing, a trickle past a named ceiling, or a trickle past the ceiling a rotational
+        // disk takes when none is named, is refused by name in one sentence
         for (scans, named) in [
             (super::Scans::default().ceiling(0), "scans.ceiling"),
             (super::Scans::default().trickle(0), "scans.trickle"),
             (super::Scans::default().ceiling(1 << 20).trickle(2 << 20), "past scans.ceiling"),
+            (super::Scans::default().trickle((100 << 20) + 1), "for a rotational disk"),
         ] {
             let refused = scans.check().expect_err("a pace that reads nothing was taken");
             assert!(refused.contains(named) && !refused.contains("  "), "{refused}");
         }
+        // a trickle at the rotational disk's ceiling, unnamed, is a pace every device can read at
+        assert!(super::Scans::default().trickle(100 << 20).check().is_ok());
         // and a node answering no scans reads none of it
         assert!(super::Scans::default().enabled(false).ceiling(0).check().is_ok());
     }
@@ -3171,7 +3242,7 @@ mod tests {
         // named, as a duration, beside what is left unnamed
         let parsed: super::Scans = serde_yaml::from_str("device_time: 30ms\ndevice_reads: 2\n").expect("a share parses");
         assert_eq!(parsed.device_time.0, std::time::Duration::from_millis(30));
-        assert_eq!((parsed.device_reads, parsed.ceiling), (2, 100 << 20));
+        assert_eq!((parsed.device_reads, parsed.ceiling), (2, None));
         // none of a device's time, more than all of it, or no read in flight, refused by name
         for scans in [
             super::Scans::default().device_time(std::time::Duration::ZERO),
