@@ -166,6 +166,11 @@ would rebuild the walk ahead of X16's baseline and X17's measurements.
   applied index no lower); anything else lets it go and the walk waits here for a capture of its own.
 - **A tablet taken ahead never outlives its page**: its page's end, its shard's stop and its page passing
   it each let it go.
+- **A capture step encodes its small tablets' planned partitions only within the same bound**
+  ([O205](../appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions)):
+  one encode step's room summed over the step, its copy's deadline never past the step's 50 µs, every
+  partition whole or left, and the first tablet left short ends it. What it encodes of a tablet taken ahead is
+  drawn for at the step and let go with the tablet.
 
 ## Performance
 

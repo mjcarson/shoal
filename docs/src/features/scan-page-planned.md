@@ -71,7 +71,10 @@ too, and only a backup archive's is captured.
 ## Alternatives rejected
 
 - **Encoding the planned partitions in the plan's own step.** That is the capture again, with its
-  hold; the plan only helps if the bytes are taken later, a step each.
+  hold; the plan only helps if the bytes are taken later, a step each. Since [O205](../appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions) a scan page's
+  capture step does encode its small tablets' planned partitions, but only within one encode step's bound
+  summed over the step, so it holds its loop no longer than a step of either kind; a large tablet's are
+  encoded in steps of their own as here.
 - **The page's task reading a resident partition itself.** A resident partition is the loop's; a task
   that touched one between the loop's steps could see it half applied.
 - **Steps of 64 KiB already.** A sorted partition cut into pieces each folded where it is needs its own
@@ -96,7 +99,11 @@ too, and only a backup archive's is captured.
 
 - **A planned page copies nothing in its plan**, and every planned partition is encoded in a step over
   a fresh lookup of its key, never from the plan's view. A count's partition counted at its capture (O184) is
-  no planned partition: it is the capture's state, as its archive's view is.
+  no planned partition: it is the capture's state, as its archive's view is. ~~A planned page's capture step
+  copies nothing.~~ Since [O205](../appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions) a scan page's capture step encodes its small tablets' planned
+  partitions after its plan, in the same step: each over a fresh lookup of its key and taken whole, within one
+  encode step's bound summed over the step, and held for the merge as an encode step's answers are. The plan
+  itself still copies nothing.
 - **An overlay is folded only over an archive state from its step's time or later.**
 - **A step never awaits**: an encode step is a capture, synchronous on the loop.
 - **A page that selected its keys ends at the last of them**, so no resident key past them is skipped

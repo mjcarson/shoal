@@ -101,7 +101,10 @@ semantics need, in a buffer that is already there.
   and its flight's entry among them, allocates outside the step's clock as it did. Since
   [O202](../appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps) (2026-12-13) a
   planned partition's encode step writes its copies into room its thread keeps too (`StepCopy`), given
-  back when its page is done with them, so a warmed step asks the allocator for none of them.
+  back when its page is done with them, so a warmed step asks the allocator for none of them. Since
+  [O205](../appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions) a scan page's capture step also encodes its small tablets' planned partitions after its
+  captures: their copies in the same room, each tablet's answers in a deque its thread keeps (`HeldAnswers`),
+  and their keys and answers in its shard's own scratch.
 - **`view_runs_ns` now times the runs taken**, a count and an `Rc`, so a capture's view is almost never
   held by its runs part; their cursors' cost moved to the page's first read.
 

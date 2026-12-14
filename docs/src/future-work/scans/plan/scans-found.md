@@ -2146,13 +2146,22 @@ nodes:
           after: [13.8, 5.4, 15.6]
   - id: "O205"
     title: "O205 A capture step encodes its small tablets' planned partitions"
+    status: in-progress
     optional: true
     needs: ["O174"]
     docs: ["../../../appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions"]
     description:
       why: "With O174 a sparse resident table's tablets share their capture steps, but each still takes an encode step of the loop's second inbox for its few planned partitions, one every 10 ms beside a busy foreground."
       what: "A capture step encodes a small tablet's planned partitions within an encode step's bounds, so a sparse resident table's tablets take a step several at a time as an archived one's do."
-      details: "Filed from O174's plan (2026-12-02), as decided with the user: O174 takes captures only, and this half is decided on its measured split. The answers would wait in the page's `encoded` as F137's do, and the page's draw would have to count them from its capture, which holds nothing of a planned page's today."
+      details: "Filed from O174's plan (2026-12-02), as decided with the user: O174 takes captures only, and this half is decided on its measured split. The answers wait in the page's `encoded` as F137's do. Decided with the user (2026-12-14): only a scan page's tablets; an ahead tablet's encodes drawn at the capture step itself, one try_draw of an encode step's 64 KiB split among the tablets it encodes, and none encoded when the budget has no room then; measured in process on europa as O174 was, its tmdb node stopped, and applied only if (1) a resident sparse scan beside a busy loop is faster, disjoint, (2) no idle scan is slower beyond its ranges, and (3) no more steps or polls past 100 µs and the foreground's get p99 over the 6 s window holding the busy scan no worse beyond its ranges."
+    acceptance:
+      - unit: { text: "In a capture step's encodes every key, its first among them, is taken whole into the step's room or left, never cut into a piece, and each call says what it held and counted, so the room carries from one tablet to the next", test: "shoal-core/src/server/tables/walk.rs::batch_tests::a_capture_steps_encodes_take_each_partition_whole_or_leave_it" }
+      - unit: { text: "A warmed run of AHEAD_TABLETS + 1 tablets' encoded answers takes every deque from room its thread keeps", test: "shoal-core/src/server/tables/walk.rs::capture_tests::a_warmed_run_of_encoded_tablets_takes_kept_deques" }
+      - integration: { text: "A resident scan of 200 one-row tablets, in partitions and in rows with a spec (unsorted) and in partitions (sorted), hands out every row once in key order, with at most a quarter as many capture steps and a quarter as many encode steps as tablets, its partitions counted as encoded by its capture steps", test: "shoal/tests/scan_pages.rs::small_resident_tablets_are_encoded_in_their_capture_step" }
+      - integration: { text: "Every draw a capture step makes for its encodes is given back once its page is answered or lets its tablets go; a page that ends a few tablets in and a whole scan each leave the scan budget at zero", test: "shoal/tests/scan_pages.rs::a_capture_steps_encodes_give_their_draws_back" }
+      - performance: { text: "In process, a resident scan of the sparse table beside a busy loop is faster than the commit before, the ranges disjoint: at most side A's least (sparse-scan-seconds-resident-busy)" }
+      - performance: { text: "No scan on an idle loop is slower than the commit before beyond its range: at most side A's greatest (sparse-scan-seconds-resident-idle, sparse-scan-seconds-archived-idle)" }
+      - performance: { text: "No more capture steps or polls past 100 µs than the commit before, and the foreground's get p99 over the 6 s window holding the busy scan no worse than the commit before beyond its ranges", test: "shoal/tests/scan_pages.rs::what_a_sparse_scan_costs" }
   - id: "O206"
     title: "O206 A scan in partitions costs its shard more than in rows"
     optional: true

@@ -690,7 +690,11 @@ a capture step of a scan page's tablet also captures up to sixteen of the page's
 (`AHEAD_TABLETS`), within an encode step's 50 µs, each kept on its shard (`Walks::ahead`) until the walk that
 asks for it starts its reads on its own message, with no step of the second inbox. It is read only while it
 is what that walk would capture (`ahead_holds`), its bounds lowered to the walk's, and let go otherwise, or
-when its page ends. A node counts them as `ahead`, `ahead_read` and `ahead_dropped`.
+when its page ends. A node counts them as `ahead`, `ahead_read` and `ahead_dropped`. Since
+[O205](optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions) the same step encodes
+the planned partitions of its own small tablet and of those it took ahead, within one encode step's bound
+summed over the step, and holds the answers for their walks' merges, so a tablet of a resident row or two
+takes no encode step; a node counts them as `capture_encoded`.
 
 **Service time** (`per_query`) — A benchmark sample covering one query and nothing else, taken by
 running at a bounded concurrency with one query outstanding per slot. What the `per_query`

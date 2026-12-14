@@ -105,9 +105,12 @@ fn turn() -> MutexGuard<'static, ()> {
     for table in ["Item", "Entry", "Blank"] {
         faults::hold_walk_reads(TableId::of(table).0, WalkClass::Scan, false);
     }
-    // and no second inbox paced as a busy loop's, nor a capture step's bound fixed (O174)
+    // and no second inbox paced as a busy loop's, nor a capture step's bound fixed (O174), nor an encode's
+    // copy deadline or row cost (O205)
     faults::force_idle_steps(false);
     faults::fix_ahead_time(None);
+    faults::fix_encode_copy_time(None);
+    faults::fix_encode_row_cost(None);
     guard
 }
 
@@ -2072,6 +2075,9 @@ fn sparse_run(pool: &ShoalPool<PageDb>, state: &str, busy: bool, run: usize, tab
         "ahead": now.ahead - was.ahead,
         "ahead_read": now.ahead_read - was.ahead_read,
         "ahead_dropped": now.ahead_dropped - was.ahead_dropped,
+        // the planned partitions its capture steps encoded, none on a build before it
+        // ([O205](../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
+        "capture_encoded": now.capture_encoded - was.capture_encoded,
     })
 }
 
@@ -2391,6 +2397,217 @@ async fn a_refused_tablet_is_never_captured_ahead() -> Result<(), TestError> {
         .into_iter()
         .collect();
     assert_eq!(keys, expected);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// Entries each alone in a tablet of its own, a row a group: the first group met in each of some tablets
+///
+/// # Arguments
+///
+/// * `tablets` - How many tablets they lie in
+fn sparse_entries(tablets: usize) -> Vec<Entry> {
+    // the groups in order, each kept only if its tablet holds no entry yet
+    let mut held = BTreeSet::new();
+    let mut rows = Vec::with_capacity(tablets);
+    for group in 0u64.. {
+        let row = entry(group, 0);
+        if held.insert(tablet_of(row.get_partition_key())) {
+            rows.push(row);
+            if rows.len() == tablets {
+                break;
+            }
+        }
+    }
+    rows
+}
+
+/// What a scan's node did between two readings of its figures: its capture and encode steps, the planned
+/// partitions its capture steps encoded, and the tablets taken ahead of their walks, read and let go
+/// ([O205](../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
+struct EncodesSeen {
+    /// Capture steps
+    captures: u64,
+    /// Encode steps
+    encodes: u64,
+    /// Planned partitions its capture steps encoded
+    capture_encoded: u64,
+    /// Tablets taken ahead of their walks
+    ahead: u64,
+    /// Those a walk read
+    read: u64,
+    /// Those let go unread
+    dropped: u64,
+}
+
+impl EncodesSeen {
+    /// The scan class's figures between two readings
+    ///
+    /// # Arguments
+    ///
+    /// * `before` - The figures before
+    /// * `after` - And after
+    fn between(before: &ScanFigures, after: &ScanFigures) -> Self {
+        // the later less the earlier
+        let (was, now) = (&before.scan, &after.scan);
+        EncodesSeen {
+            captures: now.captures.all.steps - was.captures.all.steps,
+            encodes: now.encodes.all.steps - was.encodes.all.steps,
+            capture_encoded: now.capture_encoded - was.capture_encoded,
+            ahead: now.ahead - was.ahead,
+            read: now.ahead_read - was.ahead_read,
+            dropped: now.ahead_dropped - was.ahead_dropped,
+        }
+    }
+
+    /// Hold them to a resident scan of many one-row tablets: at most a capture step and an encode step for
+    /// every four tablets read, and at least three in four of its partitions encoded by its capture steps
+    ///
+    /// # Arguments
+    ///
+    /// * `way` - Which scan it was, for its failures
+    /// * `tablets` - The tablets its pages read
+    fn encoded_by_captures(&self, way: &str, tablets: u64) {
+        assert_eq!(self.ahead, self.read + self.dropped, "{way}: a tablet taken ahead was neither read nor let go");
+        assert!(self.captures * 4 <= tablets, "{way}: {} capture steps for {tablets} tablets read", self.captures);
+        assert!(self.encodes * 4 <= tablets, "{way}: {} encode steps for {tablets} tablets read", self.encodes);
+        assert!(
+            self.capture_encoded * 4 >= tablets * 3,
+            "{way}: its capture steps encoded {} partitions of {tablets} tablets",
+            self.capture_encoded
+        );
+    }
+}
+
+/// Fix what a capture step's encodes may take, whatever a debug build's steps cost: no tablet taken ahead or
+/// partition encoded ended by the step's time or its copy's, and a row said to cost a microsecond, so a
+/// step's rows allow fifty (O205)
+fn fix_capture_encodes() {
+    faults::fix_ahead_time(Some(Duration::from_secs(1)));
+    faults::fix_encode_copy_time(Some(Duration::from_secs(1)));
+    faults::fix_encode_row_cost(Some(Duration::from_micros(1)));
+}
+
+/// A resident scan of a table spread thin over its tablets, a row in each of two hundred, encodes its
+/// tablets' planned partitions in the capture steps that take them: a step encodes its own tablet's and
+/// those of the small tablets it takes ahead of their walks, so their walks' merges take no encode step.
+/// In partitions and in rows of an unsorted table, and in partitions of a sorted one, every row is handed
+/// out once, in key order and as written, with at most a capture step and an encode step for every four
+/// tablets read
+/// ([O205](../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
+#[tokio::test]
+async fn small_resident_tablets_are_encoded_in_their_capture_step() -> Result<(), TestError> {
+    let _turn = turn();
+    fix_capture_encodes();
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start_with_conf::<PageDb>(utils::build_single_shard_config(&temp_dir)).await?;
+    let items = sparse_items(AHEAD_TEST_TABLETS);
+    let entries = sparse_entries(AHEAD_TEST_TABLETS);
+    insert_items(&client, &items).await?;
+    insert_entries(&client, &entries).await?;
+    // the items in partitions: every key once, in order, each item as written
+    let before = walks(&pool);
+    let (keys, pages) = scan_whole(&pool, Scan::of("Item"));
+    let tablets: u64 = pages.iter().map(|paged| u64::from(paged.read.tablets_read)).sum();
+    assert_eq!(keys, keys_of(&items).into_iter().collect::<Vec<u64>>());
+    assert_eq!(tablets, items.len() as u64);
+    let mut written = items.clone();
+    written.sort_by_key(PartitionKeySupport::get_partition_key);
+    let mut handed = items_of(&pages);
+    handed.sort_by_key(PartitionKeySupport::get_partition_key);
+    assert_eq!(handed, written, "an item encoded by its capture step was handed out otherwise than written");
+    EncodesSeen::between(&before, &walks(&pool)).encoded_by_captures("items in partitions", tablets);
+    // the items in rows: every row once
+    let before = walks(&pool);
+    let spec = RkyvSupport::serialize(&ItemScan::new().spec()).expect("a spec archives").to_vec();
+    let mut scan = Scan::of("Item").in_rows(spec);
+    let (mut rows, mut tablets) = (0u64, 0u64);
+    while !scan.done() {
+        let paged = scan.page(&pool);
+        rows += paged.read.rows;
+        tablets += u64::from(paged.read.tablets_read);
+        assert!(rows <= items.len() as u64, "a scan in rows handed out a row twice");
+    }
+    assert_eq!(rows, items.len() as u64, "a scan in rows handed out {rows} rows");
+    EncodesSeen::between(&before, &walks(&pool)).encoded_by_captures("items in rows", tablets);
+    // the entries in partitions: every group once, in order, its row as written
+    let before = walks(&pool);
+    let (keys, pages) = scan_whole(&pool, Scan::of("Entry"));
+    let tablets: u64 = pages.iter().map(|paged| u64::from(paged.read.tablets_read)).sum();
+    let expected: BTreeSet<u64> = entries.iter().map(PartitionKeySupport::get_partition_key).collect();
+    assert_eq!(keys, expected.into_iter().collect::<Vec<u64>>());
+    let mut handed: Vec<Entry> = pages
+        .iter()
+        .flat_map(|paged| paged.read.partitions.iter())
+        .flat_map(|partition| walked_rows::<Entry>(partition).expect("a group reads back"))
+        .collect();
+    handed.sort_by_key(|row| row.group);
+    let mut written = entries.clone();
+    written.sort_by_key(|row| row.group);
+    assert_eq!(handed, written, "an entry encoded by its capture step was handed out otherwise than written");
+    EncodesSeen::between(&before, &walks(&pool)).encoded_by_captures("entries in partitions", tablets);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// Wait until a node's scan budget holds nothing, as a page's ends give its draws back
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `when` - What had just ended, for its failure
+fn until_budget_free(pool: &ShoalPool<PageDb>, when: &str) {
+    let budget = pool.scan_budget();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while budget.used() > 0 {
+        assert!(Instant::now() < deadline, "{} bytes stayed drawn after {when}", budget.used());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Every draw a capture step makes for the partitions it encodes is given back once their page is answered
+/// or lets their tablets go: a page whose answer bound ends it a few tablets in lets go of the tablets it
+/// took ahead and encoded, and the scan that goes on from it, every row handed out once, leaves the scan
+/// budget as it found it
+/// ([O205](../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
+#[tokio::test]
+async fn a_capture_steps_encodes_give_their_draws_back() -> Result<(), TestError> {
+    let _turn = turn();
+    fix_capture_encodes();
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start_with_conf::<PageDb>(utils::build_single_shard_config(&temp_dir)).await?;
+    let rows = sparse_items(64);
+    insert_items(&client, &rows).await?;
+    until_budget_free(&pool, "the writes");
+    // a page of half a kibibyte ends a few one-row tablets in, the rest it took ahead and encoded let go
+    let mut scan = Scan::of("Item");
+    scan.answer_bytes = 512;
+    let before = walks(&pool);
+    let first = scan.page(&pool);
+    let seen = EncodesSeen::between(&before, &walks(&pool));
+    assert_eq!(first.read.ended, ScanEnded::AnswerBytes);
+    assert!(first.read.tablets_read < 16, "a page of 512 bytes read {} tablets", first.read.tablets_read);
+    assert!(seen.dropped > 0, "the page let go of no tablet taken ahead");
+    assert!(
+        seen.capture_encoded > u64::from(first.read.tablets_read),
+        "the page's capture step encoded {} partitions, none past the {} tablets it read",
+        seen.capture_encoded,
+        first.read.tablets_read
+    );
+    let mut keys = held(&first);
+    drop(first);
+    until_budget_free(&pool, "a page that let go of what it encoded ahead");
+    // the scan goes on at the default bounds: every row once, every tablet taken ahead read or let go
+    scan.answer_bytes = 0;
+    while !scan.done() {
+        keys.extend(held(&scan.page(&pool)));
+    }
+    let seen = EncodesSeen::between(&before, &walks(&pool));
+    assert_eq!(keys, keys_of(&rows).into_iter().collect::<Vec<u64>>());
+    assert_eq!(seen.ahead, seen.read + seen.dropped);
+    until_budget_free(&pool, "a whole scan");
     pool.exit()?;
     drop(client);
     Ok(())

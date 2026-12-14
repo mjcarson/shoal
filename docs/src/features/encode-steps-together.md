@@ -112,7 +112,9 @@ no table's learned cost a row can stop being taught. Both are kept, below.
   and never taught again: item 372's defect, back for batches.
 - **The page bounds the rows.** It cannot see them; only the shard can.
 - **Encoding every planned partition of a page in its capture's step.** That is the capture F124
-  replaced, a page's whole resident bytes copied in one step.
+  replaced, a page's whole resident bytes copied in one step. Since [O205](../appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions) a scan page's capture step does
+  encode its small tablets' planned partitions, but only within this step's bound summed over the step, every
+  partition whole or left, so a tablet of a row or two takes no encode step of its own.
 
 ## Limitations
 
@@ -184,4 +186,4 @@ beside it; [item 347](../appendix/resolved/encode-steps-by-rows.md),
 [O174](../appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything)
 took a page's small tablets several to a capture step as this takes small partitions several to an encode
 step, its bound this step's; [O205](../appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions)
-would take their encode steps into that capture.
+~~would take~~ took their encode steps into that capture, within this step's bound summed over the step.

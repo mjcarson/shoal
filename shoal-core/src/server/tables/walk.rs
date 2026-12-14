@@ -2269,6 +2269,114 @@ impl Drop for Resident {
     }
 }
 
+/// How many emptied deques of encoded answers a thread keeps: one for a capture step's own tablet and one
+/// for each tablet it takes ahead of its walk, so a step that encodes them asks the allocator for none
+/// ([O205](../../../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
+const ENCODED_POOL_BUFFERS: usize = crate::server::shard::walk::AHEAD_TABLETS + 1;
+
+/// The most answers a kept deque of encoded answers holds room for: the most keys one encode step takes,
+/// which a capture step's encodes never pass; a larger one is let go (O205)
+const ENCODED_POOL_ENTRIES: usize = crate::server::shard::walk::ENCODE_KEYS;
+
+std::thread_local! {
+    /// The deques of this thread's ended pages' encoded answers, emptied and kept for the next (O205)
+    static ENCODED_POOL: std::cell::RefCell<Vec<VecDeque<(u64, Option<Captured>)>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A page's answers to its planned partitions that a step encoded before its merge reached them, by key in
+/// walk order, in a deque its thread keeps between pages
+///
+/// A capture step fills it on its shard's loop, and an encode step's answers past its first off it
+/// ([F137](../../../../docs/src/features/encode-steps-together.md)); a deque kept from an ended page takes
+/// them without asking the allocator, and is emptied and kept again when its page ends
+/// ([O205](../../../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions)).
+/// It never leaves its thread, which its marker holds it to.
+pub struct HeldAnswers {
+    /// The answers, the merge's next at the front
+    entries: VecDeque<(u64, Option<Captured>)>,
+    /// What keeps a page's answers on the thread whose pool they came from
+    _thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl HeldAnswers {
+    /// An empty deque that holds nothing until it is given room
+    #[must_use]
+    pub fn new() -> Self {
+        HeldAnswers {
+            entries: VecDeque::new(),
+            _thread: std::marker::PhantomData,
+        }
+    }
+
+    /// Make room for some answers besides those held: a deque the thread kept if this one has none yet
+    ///
+    /// # Arguments
+    ///
+    /// * `room` - The answers it is to hold besides
+    pub fn reserve(&mut self, room: usize) {
+        // a deque with no room yet takes one the thread kept, while what it is to hold fits one
+        if self.entries.capacity() == 0 && room > 0 && room <= ENCODED_POOL_ENTRIES {
+            if let Some(kept) = ENCODED_POOL.try_with(|pool| pool.borrow_mut().pop()).ok().flatten() {
+                self.entries = kept;
+            }
+        }
+        // a kept deque with room already takes them without asking the allocator
+        self.entries.reserve(room);
+    }
+}
+
+impl Default for HeldAnswers {
+    /// An empty deque that holds nothing until it is given room
+    fn default() -> Self {
+        HeldAnswers::new()
+    }
+}
+
+impl std::ops::Deref for HeldAnswers {
+    type Target = VecDeque<(u64, Option<Captured>)>;
+
+    /// The answers
+    fn deref(&self) -> &Self::Target {
+        &self.entries
+    }
+}
+
+impl std::ops::DerefMut for HeldAnswers {
+    /// The answers, to take from
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.entries
+    }
+}
+
+impl std::fmt::Debug for HeldAnswers {
+    /// How many answers it holds
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("HeldAnswers").field("len", &self.entries.len()).finish()
+    }
+}
+
+impl Drop for HeldAnswers {
+    /// Empty the deque and keep it for the thread's next page, unless the thread keeps enough or it grew
+    /// past what a kept deque holds
+    fn drop(&mut self) {
+        // what its page never took goes first
+        self.entries.clear();
+        let room = self.entries.capacity();
+        if room == 0 || room > ENCODED_POOL_ENTRIES {
+            return;
+        }
+        let entries = std::mem::take(&mut self.entries);
+        // a thread being torn down keeps nothing
+        let _ = ENCODED_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < ENCODED_POOL_BUFFERS {
+                pool.push(entries);
+            }
+        });
+    }
+}
+
 /// One page of a walk, captured on the loop and read off it
 #[derive(Debug)]
 pub struct PendingWalk {
@@ -2278,10 +2386,11 @@ pub struct PendingWalk {
     end: u64,
     /// The resident partitions of `[start, end]`, in key order, in a deque its thread keeps (O154)
     resident: Resident,
-    /// What an encode step took of planned partitions after the one it was asked for, by key in
-    /// key order, waiting for the merge to reach them
-    /// ([F137](../../../../docs/src/features/encode-steps-together.md))
-    encoded: VecDeque<(u64, Option<Captured>)>,
+    /// What an encode step took of planned partitions after the one it was asked for, and what its capture
+    /// step encoded of a small tablet's, by key in key order, waiting for the merge to reach them, in a deque
+    /// its thread keeps ([F137](../../../../docs/src/features/encode-steps-together.md),
+    /// [O205](../../../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
+    encoded: HeldAnswers,
     /// The archived half of `[start, end]`
     archived: ArchivedWalk,
     /// The archived partitions looked ahead to, and a scan page's reads of them (M23)
@@ -2370,6 +2479,11 @@ pub struct EncodeBatch<'a> {
     /// its table's steps have shown the step's time holds, and the copy's deadline; what is left of
     /// the bytes, of the rows a step takes whole and of the time bounds every key after it
     pub piece: PieceAsk,
+    /// Whether every key, its first among them, is taken whole into the room `piece` names or left, never
+    /// cut into a piece: a capture step's encodes of its small tablets' planned partitions, whose room is
+    /// what the step has left of an encode step's
+    /// ([O205](../../../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
+    pub whole: bool,
 }
 
 /// The room a step has left for a partition after its first, which it takes whole or not at all
@@ -2402,6 +2516,12 @@ pub struct EncodeTook {
     /// Whether the rows its table's cost allowed are what ended it, so few rows still teach
     /// ([item 372](../../../../docs/src/appendix/resolved/encode-cost-relearned.md))
     pub held_by_rows: bool,
+    /// The bytes its answers hold, copied or shared, which a capture step's room for its next tablet is
+    /// less by ([O205](../../../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
+    pub held: u64,
+    /// The rows it counted against the rows a step takes whole, which a capture step's room for its next
+    /// tablet is less by (O205)
+    pub rows: usize,
 }
 
 /// Take an encode step of some planned partitions, the table's way of capturing each handed in
@@ -2471,9 +2591,6 @@ fn encode_batch_with<'m, E: 'm>(
     serializer: &mut StepSerializer<'_>,
 ) -> Result<EncodeTook, ServerError> {
     let mut took = EncodeTook::default();
-    let Some((&key, rest)) = batch.keys.split_first() else {
-        return Ok(took);
-    };
     // what the step holds and the rows it took whole, which bound every key after the first
     let mut held = 0u64;
     let mut rows = 0usize;
@@ -2482,35 +2599,47 @@ fn encode_batch_with<'m, E: 'm>(
         *rows = rows.saturating_add(counted);
         took.encoded_rows = took.encoded_rows.saturating_add(captured.encoded_rows().unwrap_or(0));
     };
-    // the first as today's step takes it
-    let answer = match lookup(key) {
-        Some(entry) => Some(first(entry, &batch.piece, serializer)?),
-        None => None,
-    };
-    let more = match &answer {
-        Some(captured) => {
-            let counted = usize::try_from(captured.copied_rows()).unwrap_or(usize::MAX);
-            count(captured, counted, &mut held, &mut rows, &mut took);
-            // a piece that took every row its table's cost allowed was held by them
-            if let Captured::Piece { rows: taken, last, .. } = captured {
-                took.held_by_rows = last.is_some() && *taken as usize >= batch.piece.rows;
+    // the keys taken whole into what is left, and the rows taken since the deadline's clock was last read:
+    // a capture step's encodes take every key so, the clock read before the first (O205); a step of its
+    // page takes its first as today's step does, and every key after it so
+    let (rest, mut since) = if batch.whole {
+        (batch.keys, PIECE_CLOCK_ROWS)
+    } else {
+        let Some((&key, rest)) = batch.keys.split_first() else {
+            return Ok(took);
+        };
+        // the first as today's step takes it
+        let answer = match lookup(key) {
+            Some(entry) => Some(first(entry, &batch.piece, serializer)?),
+            None => None,
+        };
+        let more = match &answer {
+            Some(captured) => {
+                let counted = usize::try_from(captured.copied_rows()).unwrap_or(usize::MAX);
+                count(captured, counted, &mut held, &mut rows, &mut took);
+                // a piece that took every row its table's cost allowed was held by them
+                if let Captured::Piece { rows: taken, last, .. } = captured {
+                    took.held_by_rows = last.is_some() && *taken as usize >= batch.piece.rows;
+                }
+                matches!(captured, Captured::Piece { last: Some(_), .. })
             }
-            matches!(captured, Captured::Piece { last: Some(_), .. })
+            None => false,
+        };
+        out.push(answer);
+        // a step that continues a partition, or leaves rows of it to come, takes nothing more
+        if batch.piece.after.is_some() || more {
+            took.held = held;
+            took.rows = rows;
+            return Ok(took);
         }
-        None => false,
+        // the first key's rows, each key at least one so a run of shared or shadowed keys reads it too (O188)
+        let since = usize::try_from(out.iter().flatten().map(Captured::copied_rows).sum::<u64>()).unwrap_or(usize::MAX).max(1);
+        (rest, since)
     };
-    out.push(answer);
-    // a step that continues a partition, or leaves rows of it to come, takes nothing more
-    if batch.piece.after.is_some() || more {
-        return Ok(took);
-    }
     let whole_rows = batch
         .piece
         .rows
         .min(crate::server::shard::walk::ENCODE_ROWS_WHOLE);
-    // the rows taken since the deadline's clock was last read, the first key's among them, each key at
-    // least one so a run of shared or shadowed keys reads it too (O188)
-    let mut since = usize::try_from(out.iter().flatten().map(Captured::copied_rows).sum::<u64>()).unwrap_or(usize::MAX).max(1);
     for &key in rest {
         // no key starts once the step's copy has held its loop its share of the step, the clock read
         // once four rows were taken since its last read, as a piece's copy reads it (O188)
@@ -2548,6 +2677,10 @@ fn encode_batch_with<'m, E: 'm>(
             },
         }
     }
+    // what the step's answers hold and the rows they counted, which a capture step's next tablet has less
+    // room by (O205)
+    took.held = held;
+    took.rows = rows;
     Ok(took)
 }
 
@@ -2825,6 +2958,79 @@ impl PendingWalk {
     /// * `encoder` - How it asks the loop
     pub fn set_encoder(&mut self, encoder: Encoder) {
         self.encoder = Some(encoder);
+    }
+
+    /// How many resident partitions the page's capture holds, planned, shadowed, counted or copied
+    /// ([O205](../../../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
+    #[must_use]
+    pub fn resident_len(&self) -> usize {
+        self.resident.len()
+    }
+
+    /// How many resident partitions the page's capture planned, each to be encoded in a step of its loop
+    /// ([O205](../../../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
+    #[must_use]
+    pub fn planned_count(&self) -> usize {
+        self.resident
+            .iter()
+            .filter(|(_, captured)| matches!(captured, Captured::Planned { .. }))
+            .count()
+    }
+
+    /// The keys of the resident partitions the page's capture planned, in walk order, for its capture step
+    /// to encode: shadows and partitions a count's capture counted are none of them
+    /// ([O205](../../../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
+    ///
+    /// # Arguments
+    ///
+    /// * `into` - Where the keys go, emptied first, so the step's scratch takes them with no allocation
+    /// * `most` - The most keys to give
+    pub fn planned_keys(&self, into: &mut Vec<u64>, most: usize) {
+        into.clear();
+        // the planned partitions in the order the merge reaches them, up to the most asked
+        let planned = self
+            .resident
+            .iter()
+            .filter(|(_, captured)| matches!(captured, Captured::Planned { .. }))
+            .map(|(key, _)| *key)
+            .take(most);
+        into.extend(planned);
+    }
+
+    /// Hold what the page's capture step encoded of its planned partitions for the merge to reach, as an
+    /// encode step's answers past its first are held: each key's answer, in the keys' order, a key past the
+    /// answers left for a step of its own
+    /// ([O205](../../../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
+    ///
+    /// The keys are the first of its planned keys in walk order and the step ended at the first it did not
+    /// take, so every key it answered lies before every planned key it left, and no step the merge asks
+    /// for a later key asks again for one held here.
+    ///
+    /// # Arguments
+    ///
+    /// * `keys` - The keys the step was asked for, in walk order
+    /// * `answers` - The step's answers, emptied into the page so the step's own vector is kept
+    pub fn hold_encoded(&mut self, keys: &[u64], answers: &mut Vec<Option<Captured>>) {
+        // room for every answer, in a deque the thread kept
+        self.encoded.reserve(answers.len());
+        for (key, answer) in keys.iter().copied().zip(answers.drain(..)) {
+            self.encoded.push_back((key, answer));
+        }
+        // a step never answers more keys than it was asked, but one that did keeps none past them
+        answers.clear();
+    }
+
+    /// The bytes the answers held for the merge hold, copied or shared, which the page's draw covers
+    /// ([O205](../../../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
+    #[must_use]
+    pub fn encoded_held(&self) -> u64 {
+        self.encoded.iter().filter_map(|(_, answer)| answer.as_ref()).map(captured_held).sum()
+    }
+
+    /// How many answers the page holds for the merge to reach (O205)
+    #[must_use]
+    pub fn encoded_len(&self) -> usize {
+        self.encoded.len()
     }
 
     /// A step of some planned partitions' encoding by their shard's loop, each as a fresh lookup
@@ -3745,7 +3951,7 @@ impl PendingWalk {
             bounds,
             end,
             resident: resident.into(),
-            encoded: VecDeque::new(),
+            encoded: HeldAnswers::new(),
             archived,
             reads: PageReads::default(),
             fold,
@@ -4462,8 +4668,15 @@ impl PendingWalk {
         pace: Option<&mut PagePace>,
     ) -> Result<Split, ServerError> {
         page.planned += 1;
-        // an earlier step never took a partition this large beside its own, nor a page's first
-        let _ = self.take_encoded(key);
+        // an earlier step seldom took a partition this large beside its own, and never a page's first; a
+        // capture step's encodes may take a small one the page then cuts, whose answer goes, and what was
+        // drawn for it with it
+        // ([O205](../../../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
+        if let Some(Some(answer)) = self.take_encoded(key) {
+            if let Some(draws) = draws.as_deref_mut() {
+                draws.release(captured_held(&answer));
+            }
+        }
         let from = resume.as_ref().map(|position| position.sort.clone());
         // its first step, alone, from where the page before left it
         let first = match self
@@ -6343,6 +6556,91 @@ mod capture_tests {
         assert_eq!(beside, 0, "a run beside an empty capture made {beside} allocations");
     }
 
+    /// The test table's partition from what was read: nothing, since these pages read nothing
+    ///
+    /// # Arguments
+    ///
+    /// * `_key` - The partition's key
+    /// * `_archived` - A look at its archived record
+    /// * `_resident` - Its resident bytes
+    fn fold_nothing(
+        _key: u64,
+        _archived: Option<super::Look<'_>>,
+        _resident: Option<&[u8]>,
+    ) -> Result<Option<super::Folded>, ServerError> {
+        Ok(None)
+    }
+
+    /// A capture step's encodes of its own tablet and a full run of small tablets after it hold each tablet's
+    /// answers in a deque its thread kept once it has encoded such a run before, asking the allocator for
+    /// none; its planned keys are its planned partitions alone, shadows and counted partitions none of them,
+    /// and its answers are held by key for the merge, the bytes they hold said
+    /// ([O205](../../../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
+    #[test]
+    fn a_warmed_run_of_encoded_tablets_takes_kept_deques() {
+        let bounds = WalkBounds {
+            tablet: 0,
+            start: 0,
+            high: u64::MAX,
+            limit: 1_000,
+            max_bytes: u64::MAX,
+            plan: true,
+            cut: false,
+            resume: None,
+            fields: false,
+            keys: None,
+            read_on: ReadOn::driver(),
+            counts: false,
+            spec: None,
+        };
+        // a tablet's capture: eight planned partitions, a shadow and a counted one among them
+        let page = || {
+            let mut resident = std::collections::VecDeque::new();
+            for key in 0..8u64 {
+                resident.push_back((key * 7, Captured::Planned { overlay: false, live: true, estimate: 100 }));
+            }
+            resident.push_back((60, Captured::Shadow));
+            resident.push_back((61, Captured::Counted { rows: 1, overlay: false, estimate: 100 }));
+            PendingWalk::new(bounds.clone(), u64::MAX, resident, super::ArchivedWalk::empty(), fold_nothing, |_, _, _, _, _| {
+                Box::pin(async { Ok(Ok(None)) })
+            })
+        };
+        // its planned keys alone, in walk order, as many as asked
+        let mut keys = Vec::with_capacity(crate::server::shard::walk::ENCODE_KEYS);
+        let one = page();
+        assert_eq!(one.planned_count(), 8);
+        assert_eq!(one.resident_len(), 10);
+        one.planned_keys(&mut keys, 3);
+        assert_eq!(keys, vec![0, 7, 14]);
+        one.planned_keys(&mut keys, 64);
+        assert_eq!(keys, (0..8u64).map(|key| key * 7).collect::<Vec<u64>>());
+        // a step's own tablet and a full run after it, each holding its answers: one resident no longer and
+        // the rest shadows, which copy nothing, so the deques are all the run asks of the allocator
+        let tablets = crate::server::shard::walk::AHEAD_TABLETS + 1;
+        let mut answers: Vec<Option<Captured>> = Vec::with_capacity(crate::server::shard::walk::ENCODE_KEYS);
+        let run = |pages: &mut Vec<PendingWalk>, answers: &mut Vec<Option<Captured>>| {
+            let ((), made) = allocations_of(|| {
+                for page in pages.iter_mut() {
+                    answers.push(None);
+                    answers.extend((1..keys.len()).map(|_| Some(Captured::Shadow)));
+                    page.hold_encoded(&keys, answers);
+                }
+            });
+            made
+        };
+        let mut pages: Vec<PendingWalk> = (0..tablets).map(|_| page()).collect();
+        let first = run(&mut pages, &mut answers);
+        assert!(first > 0, "a thread's first run made nothing");
+        // every answer held by its key, the step's scratch emptied, and nothing held of a shadow's bytes
+        assert!(pages.iter().all(|page| page.encoded_len() == keys.len() && page.encoded_held() == 0));
+        assert!(answers.is_empty());
+        // the pages' ends keep their deques, and the next run takes every one from them
+        pages.clear();
+        let mut pages: Vec<PendingWalk> = (0..tablets).map(|_| page()).collect();
+        let again = run(&mut pages, &mut answers);
+        assert_eq!(again, 0, "a warmed run of {tablets} tablets' encodes made {again} allocations");
+    }
+
     /// A capture takes at most a capture's most of its tablet's resident keys whatever its page's limit, the
     /// smallest of them, and ends its page at the last it took: an aggregate's walk asks past `WALK_MAX_LIMIT`,
     /// and only its archived partitions run on past what its capture took
@@ -6582,6 +6880,7 @@ mod batch_tests {
                 rows,
                 until,
             },
+            whole: false,
         }
     }
 
@@ -6694,6 +6993,64 @@ mod batch_tests {
             .expect("a step");
         assert_eq!(out.len(), 1);
         assert!(took.held_by_rows, "a piece that took every row allowed was held by them");
+    }
+
+    /// A capture step's encodes take every key, the first among them, whole into the room it names or
+    /// leave it, never asking a first step's piece of it; the first that does not fit ends them, and each
+    /// call says what it held and the rows it counted, so a step carries its room from one tablet to the
+    /// next and stops once its rows or its deadline are spent
+    /// ([O205](../../../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
+    #[test]
+    fn a_capture_steps_encodes_take_each_partition_whole_or_leave_it() {
+        let small = Fake { rows: 1, bytes: 100, shared: false };
+        // a capture step's ask of some keys into what its room has left
+        let whole_ask = |keys, bytes, rows, until| {
+            let mut ask = batch(keys, rows, until);
+            ask.piece.bytes = bytes;
+            ask.whole = true;
+            ask
+        };
+        // a first step's piece is never asked of any key
+        let never = |_: &Fake, _: &PieceAsk, _: &mut StepSerializer<'_>| -> Result<Captured, ServerError> {
+            panic!("a capture step's encode asked a first step's piece")
+        };
+        let step = |ask: &EncodeBatch, table: &HashMap<u64, Fake>| {
+            let mut out = Vec::new();
+            let took = encode_batch(ask, &mut out, |key| table.get(&key), never, whole).expect("a step");
+            (out, took)
+        };
+        // a tablet of ten one-row partitions under a room of four rows: four taken whole, held by rows
+        let table: HashMap<u64, Fake> = (0..10).map(|key| (key, small)).collect();
+        let keys: Vec<u64> = (0..10).collect();
+        let (out, took) = step(&whole_ask(&keys, 64 << 10, 4, None), &table);
+        assert_eq!(out.len(), 4);
+        assert!(out.iter().all(|answer| matches!(answer, Some(Captured::Whole { .. }))));
+        assert_eq!((took.held, took.rows, took.encoded_rows), (400, 4, 4));
+        assert!(took.held_by_rows);
+        // the next tablet under what the first left: no rows, so nothing, its first key left too
+        let (out, took) = step(&whole_ask(&keys, (64 << 10) - took.held, 4 - took.rows, None), &table);
+        assert!(out.is_empty(), "a spent room took {} partitions", out.len());
+        assert!(took.held_by_rows);
+        // a first partition larger than the room is left, never cut, and ends the call
+        let large: HashMap<u64, Fake> = [(0, Fake { rows: 1, bytes: 70_000, shared: false }), (1, small)].into_iter().collect();
+        let (out, took) = step(&whole_ask(&[0, 1], 64 << 10, 32, None), &large);
+        assert!(out.is_empty());
+        assert_eq!((took.held, took.rows), (0, 0));
+        // the bytes a tablet may hold bound it whatever its rows: two of 100 bytes in 250
+        let (out, took) = step(&whole_ask(&keys, 250, 32, None), &table);
+        assert_eq!((out.len(), took.held), (2, 200));
+        // a shared partition's records count against the bytes, and one resident no longer costs nothing
+        let mixed: HashMap<u64, Fake> = [(0, Fake { rows: 1, bytes: 300, shared: true }), (2, small)].into_iter().collect();
+        let (out, took) = step(&whole_ask(&[0, 1, 2], 64 << 10, 32, None), &mixed);
+        assert_eq!(out.len(), 3);
+        assert!(out[1].is_none());
+        assert_eq!((took.held, took.rows), (400, 1));
+        // a deadline already passed starts no partition: the clock is read before the first
+        let (out, _) = step(&whole_ask(&keys, 64 << 10, 32, Some(Instant::now())), &table);
+        assert!(out.is_empty(), "a passed deadline took {} partitions", out.len());
+        // a first step of its page still says what it held, its piece among it
+        let (out, took) = run(&batch(&keys, 4, None), &table);
+        assert_eq!((out.len(), took.held, took.rows), (4, 400, 4));
     }
 
     /// No partition after the first starts once the step's copy has held its loop its share of the

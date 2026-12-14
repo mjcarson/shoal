@@ -71,7 +71,10 @@ its warning reads word for word as before.
    past what it drew are drawn then, or the page is refused before its reads start. Since
    [F126](encodes-in-steps.md) a planned page copies nothing at its plan and **draws each encode step's
    bytes before the step is asked**, a partition made from its pieces drawn beside them before it is
-   made and their room released after.
+   made and their room released after. Since [O205](../appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions) a scan page's capture step may encode its small
+   tablets' planned partitions: its own tablet's within the bytes its walk drew, held as its capture's, and
+   those of the tablets it took ahead under one draw the step makes without waiting, each tablet's share
+   going to its walk, or back once it is let go; with no room then they stay planned.
 3. **Before each archived record is read.** `PageDraws` (`shoal-core/src/server/tables/walk.rs`)
    draws whatever the page's next record, its base and fragments, takes past what the page drew, so
    no record is read past the budget. A page that finds no room ends short at the last ~~partition it

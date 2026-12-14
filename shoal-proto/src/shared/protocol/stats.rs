@@ -1829,6 +1829,11 @@ pub struct WalkClassFigures {
     /// Those let go unread: their page ended before it asked for them, or their copy, floor or kind no
     /// longer matched the walk that did (O174)
     pub ahead_dropped: u64,
+    /// Planned partitions a capture step encoded with its small tablets, its own and those it took ahead,
+    /// each handed to its walk's merge with no encode step of its own
+    /// ([O205](../../../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions));
+    /// none from a build before it
+    pub capture_encoded: u64,
     /// Records the pages' waves read on past their own tablet, in runs they made already, and kept for
     /// their page's later walks
     /// ([O191](../../../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job));
@@ -2032,6 +2037,8 @@ impl WalkClassFigures {
         self.ahead += other.ahead;
         self.ahead_read += other.ahead_read;
         self.ahead_dropped += other.ahead_dropped;
+        // and the planned partitions capture steps encoded (O205)
+        self.capture_encoded += other.capture_encoded;
         // what pages read on and kept, and let go unused (O191)
         self.read_on += other.read_on;
         self.kept += other.kept;

@@ -912,6 +912,10 @@ struct Ahead {
     copy: WalkCopy,
     /// How long its own capture held the loop
     held: Duration,
+    /// What its capture step drew from the scan budget for the planned partitions it encoded of it, which
+    /// go to its walk's draws, or back to the budget once it is let go; none if it encoded none
+    /// ([O205](../../../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
+    drawn: Option<Permit>,
 }
 
 /// A copy's group and how many installs it had begun, the applied index it reached, and whether it
@@ -949,6 +953,122 @@ struct AheadRun {
     held_bytes: u64,
     /// Their captures taken apart
     parts: CaptureParts,
+}
+
+/// The room a capture step has left of an encode step's for its small tablets' planned partitions, summed
+/// over the step
+/// ([O205](../../../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
+#[derive(Debug, Clone, Copy)]
+struct CaptureRoom {
+    /// The bytes its answers may still hold, copied or shared
+    bytes: u64,
+    /// The rows it may still take whole
+    rows: usize,
+    /// The keys it may still look up
+    keys: usize,
+    /// When it starts no more partitions, three rows past at most
+    until: Instant,
+}
+
+impl CaptureRoom {
+    /// Whether it has room for no partition more
+    fn is_spent(&self) -> bool {
+        self.bytes == 0 || self.rows == 0 || self.keys == 0
+    }
+}
+
+/// What a capture step encoded of its small tablets' planned partitions, all of it the step's own work
+/// ([O205](../../../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
+#[derive(Debug, Default)]
+struct CaptureEncodes {
+    /// The keys it answered, as an encode step counts the keys it looked up again
+    keys: u64,
+    /// The rows it copied off the loop
+    rows: u64,
+    /// The bytes it copied off the loop
+    bytes: u64,
+    /// The rows it encoded, as its table learns a row's cost from them
+    encoded_rows: u32,
+    /// Whether the rows its table's cost allowed are what ended it
+    held_by_rows: bool,
+}
+
+/// Encode the planned partitions of one tablet a capture step took, its own or one taken ahead of its walk,
+/// each whole into what is left of the step's room or not at all, and hold the answers in its page for its
+/// merge, as an encode step's answers past its first are held
+/// ([O205](../../../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
+///
+/// Returns whether every planned partition of the tablet was answered: a tablet left short ends the step's
+/// encodes, as the first partition that does not fit ends an encode step.
+///
+/// # Arguments
+///
+/// * `tables` - The shard's tables
+/// * `table` - The page's table
+/// * `ask` - What the tablet's capture asked of it
+/// * `spec` - The page's spec, which its rows are held to on the loop (O188)
+/// * `pending` - The tablet's capture
+/// * `bytes` - The bytes the tablet's answers may hold: the room's, or less
+/// * `room` - What the step has left, less what this tablet takes
+/// * `keys` - The step's scratch of keys, kept between steps
+/// * `answers` - The step's scratch of answers, kept between steps
+/// * `done` - What the step encoded, with this tablet's
+#[allow(clippy::too_many_arguments)]
+fn encode_planned_of<D: ShoalDatabase>(
+    tables: &D,
+    table: D::TableNames,
+    ask: &WalkAsk,
+    spec: Option<&crate::server::tables::walk::spec::ReadSpec>,
+    pending: &mut crate::server::tables::walk::PendingWalk,
+    bytes: u64,
+    room: &mut CaptureRoom,
+    keys: &mut Vec<u64>,
+    answers: &mut Vec<Option<crate::server::tables::walk::Captured>>,
+    done: &mut CaptureEncodes,
+) -> bool {
+    // its planned partitions in walk order, as many as the step may still look up
+    let planned = pending.planned_count();
+    if planned == 0 {
+        return true;
+    }
+    pending.planned_keys(keys, room.keys);
+    // each taken whole into the room left, the first among them, or left for its walk's own steps
+    let batch = crate::server::tables::walk::EncodeBatch {
+        tablet: ask.tablet,
+        keys,
+        fields: ask.fields,
+        spec,
+        piece: crate::server::tables::walk::PieceAsk {
+            after: None,
+            bytes,
+            rows: room.rows,
+            until: Some(room.until),
+        },
+        whole: true,
+    };
+    answers.clear();
+    let Ok(took) = tables.encode_tablet(table, &batch, answers) else {
+        // a tablet that could not be encoded is left planned, its walk's steps to try it, and ends the
+        // step's encodes
+        answers.clear();
+        return false;
+    };
+    // what it copied off the loop and looked up, as an encode step counts it (F130)
+    let answered = answers.len();
+    for answer in answers.iter().flatten() {
+        done.rows += answer.copied_rows();
+        done.bytes += answer.bytes();
+    }
+    done.keys += answered as u64;
+    done.encoded_rows = done.encoded_rows.saturating_add(took.encoded_rows);
+    done.held_by_rows |= took.held_by_rows;
+    // the step's room less what the tablet took
+    room.bytes = room.bytes.saturating_sub(took.held);
+    room.rows = room.rows.saturating_sub(took.rows);
+    room.keys = room.keys.saturating_sub(answered);
+    // the answers held for the merge, the keys past them left planned
+    pending.hold_encoded(&keys[..answered.min(keys.len())], answers);
+    answered >= planned
 }
 
 /// Whether a tablet captured ahead of its walk may answer the walk that asks for it now: asked as it was
@@ -1169,6 +1289,12 @@ pub(super) struct Walks {
     /// How many places of the scan class are held for pages taken from the queue, from their place until
     /// their task is spawned or they give it back, which count against the class (O198)
     pub(super) placing: usize,
+    /// The planned keys of the tablet a capture step encodes, kept between steps so the step asks the
+    /// allocator for none
+    /// ([O205](../../../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
+    encode_keys: Vec<u64>,
+    /// The answers of the tablet a capture step encodes, emptied into its page and kept between steps (O205)
+    encode_answers: Vec<Option<crate::server::tables::walk::Captured>>,
 }
 
 /// How many scan pages a shard holds waiting for a place in its scan class for each of its places
@@ -1251,6 +1377,9 @@ impl Walks {
             // room for every page it may queue, so queuing one asks the allocator for none (O198)
             place_queue: std::collections::VecDeque::with_capacity(QUEUED_PER_PLACE * scans.pages_in_flight.max(1)),
             placing: 0,
+            // room for the most keys a capture step encodes of one tablet (O205)
+            encode_keys: Vec::with_capacity(ENCODE_KEYS),
+            encode_answers: Vec::with_capacity(ENCODE_KEYS),
         }
     }
 
@@ -2365,8 +2494,11 @@ where
             return Err((permit, kept));
         }
         self.walks.class_figures(ask.class).ahead_read += 1;
-        // read as a capture of its own would be, its copy its capture's and no wait for a capture
-        let captured_bytes = held.pending.held_bytes();
+        // read as a capture of its own would be, its copy its capture's and no wait for a capture, what its
+        // capture step encoded of it held with what its step drew for them (O205)
+        let captured_bytes = held.pending.held_bytes() + held.pending.encoded_held();
+        let mut drawn = vec![permit];
+        drawn.extend(held.drawn.take());
         Ok(self.start_reads(
             ask,
             held.pending,
@@ -2375,7 +2507,7 @@ where
             Duration::ZERO,
             held.held,
             captured_bytes,
-            vec![permit],
+            drawn,
             progress,
             paged,
             kept,
@@ -2475,6 +2607,8 @@ where
                 rows: self.walks.encodes.rows_of(ask.table),
                 until: Some(clock.began() + faults::encode_copy_time().unwrap_or(ENCODE_COPY_TIME)),
             },
+            // its first as today's step takes it, and every key after it whole or left (F137)
+            whole: false,
         };
         // the answers into the room the page made for them, so the step allocates none
         let mut answers = std::mem::take(&mut ask.answers);
@@ -2629,6 +2763,16 @@ where
         if let (Ok(_), Some(page), Some(next)) = (&captured, scan.page, scan.ahead.as_deref()) {
             self.capture_ahead(table, &ask, &bounds, page, next, &clock, &mut run);
         }
+        // and the planned partitions of a scan page's small tablets encoded in the same step, its own and those
+        // it took ahead, within an encode step's room summed over the step, its own within its walk's draw
+        // ([O205](../../../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
+        let mut captured = captured;
+        let mut encodes = CaptureEncodes::default();
+        if let (Ok(pending), Some(_)) = (captured.as_mut(), scan.page) {
+            let own_room = drawn.iter().map(Permit::bytes).sum::<u64>().saturating_sub(pending.held_bytes());
+            let taken = usize::try_from(run.taken).unwrap_or(usize::MAX);
+            encodes = self.encode_at_capture(table, &ask, &bounds, pending, own_room, taken, &clock);
+        }
         // a test may lengthen the step inside its clock, on its cpu or off it
         faults::stretch_step(StepKind::Capture);
         let time = clock.stop();
@@ -2647,21 +2791,23 @@ where
         // the capture is a step its class held this loop for, by its kind with the keys it looked
         // at and what it copied off the loop (M23, F130), and by its parts, its rest what of its wall
         // they did not take, a table that does not time them giving none (item 353); the tablets it
-        // took ahead are of the same step, their keys, rows, bytes and parts with its own (O174)
+        // took ahead are of the same step, their keys, rows, bytes and parts with its own (O174), and so are
+        // the partitions it encoded, as the keys it looked up again and what it copied off the loop (O205)
         let sample = time.sample(
-            pending.looked_up() + run.looked_up,
-            pending.held_rows() + run.held_rows,
-            pending.held_bytes() + run.held_bytes,
+            pending.looked_up() + run.looked_up + encodes.keys,
+            pending.held_rows() + run.held_rows + encodes.rows,
+            pending.held_bytes() + run.held_bytes + encodes.bytes,
         );
         let mut parts = pending.parts();
         parts.absorb(&run.parts);
         let parts = (parts.captures > 0).then(|| parts.with_rest(sample.wall_ns));
         self.walks.count_step(ask.class, StepKind::Capture, &sample, parts.as_ref(), ask.table, ask.tablet);
-        self.walks.class_figures(ask.class).resident_bytes += pending.held_bytes() + run.held_bytes;
-        // the tablets taken ahead, kept for the walks that ask for them
+        self.walks.class_figures(ask.class).resident_bytes += pending.held_bytes() + run.held_bytes + encodes.bytes;
+        // the tablets taken ahead, kept for the walks that ask for them, and the partitions it encoded
         self.walks.class_figures(ask.class).ahead += run.taken;
-        // and its own reads started
-        let captured_bytes = pending.held_bytes();
+        self.walks.class_figures(ask.class).capture_encoded += encodes.keys;
+        // and its own reads started, what it holds of its encodes among what its capture holds (O205)
+        let captured_bytes = pending.held_bytes() + pending.encoded_held();
         self.start_reads(ask, pending, copy, reply, queued, held, captured_bytes, drawn, progress, paged, scan.kept)
     }
 
@@ -2761,8 +2907,137 @@ where
                 pending,
                 copy,
                 held,
+                // its encodes, if its step takes any, are drawn for once every tablet is taken (O205)
+                drawn: None,
             });
         }
+    }
+
+    /// Encode the planned partitions of a scan page's small tablets in the capture step that took them: its
+    /// own tablet's, if its capture holds at most [`AHEAD_RESIDENT`] and goes on inside none, then each tablet the
+    /// step took ahead of its walk, in order, every partition whole into the step's room or left
+    /// ([O205](../../../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
+    ///
+    /// The room is one encode step's summed over the step: [`STEP`] bytes, the rows its table's cost allows
+    /// and [`ENCODE_ROWS_WHOLE`] at most, [`ENCODE_KEYS`] keys, and the copy's [`ENCODE_COPY_TIME`] from
+    /// here, never past the step's [`AHEAD_TIME`], so the step holds its loop no longer than a step of
+    /// either kind and a small capture and three rows. The first tablet left short ends it. The own
+    /// tablet's answers are held within its walk's draw; those of the tablets taken ahead, which hold them
+    /// before their walks draw anything, within one draw the step makes without waiting, split among them
+    /// and the rest given back, so with no room in the budget now they stay planned. What it encoded
+    /// teaches its table's row cost by its own cpu, as an encode step's rows do (item 372).
+    ///
+    /// Returns what it encoded, which is the step's.
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The page's table
+    /// * `ask` - What the step's own tablet was asked for
+    /// * `bounds` - What the step's own tablet was captured by
+    /// * `pending` - The step's own tablet's capture
+    /// * `own_room` - The bytes its walk drew that its capture does not hold
+    /// * `taken` - How many tablets the step took ahead, the last of the shard's deque
+    /// * `clock` - The step's clock
+    #[allow(clippy::too_many_arguments)]
+    fn encode_at_capture(
+        &mut self,
+        table: D::TableNames,
+        ask: &WalkAsk,
+        bounds: &WalkBounds,
+        pending: &mut crate::server::tables::walk::PendingWalk,
+        own_room: u64,
+        taken: usize,
+        clock: &StepClock,
+    ) -> CaptureEncodes {
+        let mut done = CaptureEncodes::default();
+        // only a scan page's tablets, planned and of no named keys, as the tablets it takes ahead
+        if ask.class != WalkClass::Scan || !bounds.plan || bounds.keys.is_some() {
+            return done;
+        }
+        // its own tablet if small, by what its capture holds, and read from its first partition; and those
+        // it took ahead, the last of the shard's deque; a step that planned none of them reads no clock
+        let own = bounds.resume.is_none() && pending.resident_len() <= AHEAD_RESIDENT && pending.planned_count() > 0;
+        let first = self.walks.ahead.len().saturating_sub(taken);
+        let planned = self.walks.ahead.iter().skip(first).any(|held| held.pending.planned_count() > 0);
+        if !own && !planned {
+            return done;
+        }
+        // the step's room, its deadline the copy's from now and never past its bound for taking tablets
+        let started = Instant::now();
+        let step_until = clock.began() + faults::ahead_time().unwrap_or(AHEAD_TIME);
+        let mut room = CaptureRoom {
+            bytes: STEP as u64,
+            rows: self.walks.encodes.rows_of(ask.table).min(ENCODE_ROWS_WHOLE),
+            keys: ENCODE_KEYS,
+            until: (started + faults::encode_copy_time().unwrap_or(ENCODE_COPY_TIME)).min(step_until),
+        };
+        // timed on this thread's own cpu, which its table's row cost is learned from (item 372)
+        let cpu_before = crate::server::step_clock::thread_cpu_ns();
+        let spec = bounds.spec.as_ref();
+        let tables = &self.tables;
+        let walks = &mut self.walks;
+        // its own tablet first, within its walk's draw
+        let mut going = true;
+        if own {
+            let bytes = room.bytes.min(own_room);
+            going = encode_planned_of::<D>(
+                tables,
+                table,
+                ask,
+                spec,
+                pending,
+                bytes,
+                &mut room,
+                &mut walks.encode_keys,
+                &mut walks.encode_answers,
+                &mut done,
+            );
+        }
+        // then the tablets it took ahead, in order, under one draw the step makes without waiting for room
+        if going && planned && !room.is_spent() && Instant::now() < room.until {
+            if let Some(mut permit) = self.scans.budget.try_draw(room.bytes) {
+                for held in walks.ahead.iter_mut().skip(first) {
+                    if room.is_spent() {
+                        break;
+                    }
+                    let bytes = room.bytes;
+                    let whole = encode_planned_of::<D>(
+                        tables,
+                        table,
+                        &held.ask,
+                        spec,
+                        &mut held.pending,
+                        bytes,
+                        &mut room,
+                        &mut walks.encode_keys,
+                        &mut walks.encode_answers,
+                        &mut done,
+                    );
+                    // its share of the draw goes with it to its walk, or back to the budget if it is let go
+                    let holds = held.pending.encoded_held();
+                    if holds > 0 {
+                        held.drawn = Some(permit.split_off(holds));
+                    }
+                    if !whole {
+                        break;
+                    }
+                }
+                // the rest of the draw given back
+                drop(permit);
+            }
+        }
+        // a step whose rows ran out was held by them, so however few it took they teach (item 372)
+        done.held_by_rows |= room.rows == 0;
+        // what it encoded teaches its table's row cost by its own cpu, as an encode step does
+        let spent = cpu_before.and_then(|before| {
+            crate::server::step_clock::thread_cpu_ns().map(|after| after.saturating_sub(before))
+        });
+        if let Some(spent) = spent {
+            self.walks
+                .encodes
+                .learn(ask.table, Duration::from_nanos(spent), done.encoded_rows, done.held_by_rows);
+        }
+        done
     }
 
     /// Start a captured page's reads in a task of its class's queue: its encoder set, a scan page's
@@ -2819,7 +3094,8 @@ where
             WalkClass::Driver => None,
             WalkClass::Scan => {
                 let budget = self.scans.budget.clone();
-                let captured = pending.held_bytes();
+                // what its capture copied, and what its capture step encoded of its planned partitions (O205)
+                let captured = pending.held_bytes() + pending.encoded_held();
                 let mut total: u64 = drawn.iter().map(Permit::bytes).sum();
                 if captured > total {
                     let more = captured - total;
