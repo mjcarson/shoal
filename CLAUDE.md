@@ -223,7 +223,8 @@ that costs too much is sampled or moved behind a profiling feature
 (`docs/src/performance/benchmarking.md#before-and-after-on-the-lab`; F65's page is the example):
 
 1. **Commit the change.** Build `shoal-workload` at it and at the commit before it, each in a worktree beside the
-   repo with znver1 and its own target dir, one after the other. `scp` both to the host.
+   repo with znver1, one codegen unit (`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`, as an in-process A/B is too) and its
+   own target dir, one after the other. `scp` both to the host.
 2. **Write a scratch conf** under `target/lab/<feature>/` for four cores:
    - 2 shards with `exclude_cores: [0, 3]`, which puts the shards on cpus 2 and 4;
    - storage on `/opt/shoal`, tracing at `Warn`, no remote sink;

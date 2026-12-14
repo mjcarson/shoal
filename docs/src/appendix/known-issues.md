@@ -3005,8 +3005,12 @@ the thirty `#[inline]` attributes be dropped again is the interesting half of th
 [O176](optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet)'s in process). Two
 builds a change apart under the default 16 codegen units inline differently in code the change never touches. O176's
 side B spent 1.020 times side A's shard cpu on a way where it does less work, the miss in the loop's capture and
-encode steps. Built with one codegen unit a side, it went away (1.000 times). Whether A/B builds fix one codegen unit
-until the profile is decided is in [the todos](todos.md#an-in-process-ab-built-with-one-codegen-unit).
+encode steps. Built with one codegen unit a side, it went away (1.000 times). ~~Whether A/B builds fix one codegen unit
+until the profile is decided is in [the todos](todos.md#an-in-process-ab-built-with-one-codegen-unit).~~ Since
+2026-12-14, as decided with the user, every A/B, in process and on the lab, builds both sides as one codegen unit
+until the profile is decided
+([Before and after in process](../performance/benchmarking.md#one-codegen-unit-a-side)). O203, O204 and O205 found
+the same at both builds, and O203 that one unit moves such a miss rather than ending it.
 
 ### 69. `shoalctl` and the tests still install no tracing subscriber
 

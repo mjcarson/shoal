@@ -514,6 +514,73 @@ new sweep appeared on the one big page as an unexplained chart and nobody notice
 7. **Take the median of several runs**, never the mean. The macro benchmark's outliers are one
    sided: a run can be arbitrarily slow and cannot be faster than the work.
 
+## Before and after in process
+
+A change to one path of the engine, such as a scan's page, a merge or a filter, is measured in process on europa
+before it is applied. Its harness is an ignored test in `shoal/tests/`, and its record goes under
+`shoal-spike-scan/results/<item>/`, as O173 to O207 did. Like the lab's, it is an A/B, not a capture:
+
+1. **Write the rule and the predictions first**, in the record's `predictions.md`, before either side runs in
+   release. A result the rule does not decide goes to the user before anything is applied.
+2. **Build each side in a worktree of its own**, under `target/lab/<item>-ab/`:
+   - `wt-a` is the commit before, with the harness, and `wt-b` is the change;
+   - symlinks to the glommio, openraft and base2histogram forks sit beside them, where the manifests look for them;
+   - **each side is built as one codegen unit** (`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`), into a target directory of
+     its own, one after the other: `cargo test --release -p shoal --test <harness> --no-run`;
+   - take each test binary's path from its build log's `Executable` line.
+3. **Quiet europa:**
+   - stop its tmdb node for the rounds, and start it again on every way out;
+   - never touch `reef.service`;
+   - raise the shell's locked memory (`sudo -n prlimit --pid $$ --memlock=unlimited:unlimited`);
+   - keep the host's governor the same on both sides, and name it in the record.
+4. **Place it.** Run each side's binary under `taskset -c 12-14`, which places the client.
+   - The harness's `utils::place_timing` keeps its shards off cores 0 to 7, named by its own variable
+     (`SHOAL_O176_EXCLUDE_CORES` in `scan_cpu.rs`) or by `SHOAL_TEST_EXCLUDE_CORES=0-7`. That puts a one-shard harness
+     on cpu 8 ([Resolved #472](../appendix/resolved/timings-placed-off-pinned-cores.md)).
+   - Its storage goes on the Optane, `/optane/<item>`, wiped before each run.
+5. **Run the rounds** in the order A B B A B A A B, four a side or more, one process a run. A round's figure is the
+   median of its three runs.
+6. **Read it as step 5 of the lab's**: a difference is a result only when the two sides' ranges are disjoint.
+
+The runs go in `../shoal-benchmarks` at the record's path, and the scripts and the report stay here. O207's
+[`build-a.sh`](../../../shoal-spike-scan/results/o207/build-a.sh), `build-b.sh`,
+[`inproc.sh`](../../../shoal-spike-scan/results/o207/inproc.sh) and `run-inproc.sh` are the worked example.
+
+### One codegen unit a side
+
+Decided with the user on 2026-12-14
+([the todos](../appendix/todos.md#an-in-process-ab-built-with-one-codegen-unit)). It applies here and in the lab's
+before and after below.
+
+**Why.** The workspace sets no release profile
+([item 66](../appendix/known-issues.md#66-the-release-profile-nothing-has-been-reading)), so a release build takes 16
+codegen units and no LTO. A change to one module of `shoal-core` repartitions the crate's units, and inlining moves
+in code the change never touches. Four A/Bs were run at both builds. At sixteen units each moved, disjoint, a way in
+which its change does no more work. At one unit, three of the four did not:
+
+| A/B | A way its change does no more work in | At 16 units, B/A | At one unit, B/A |
+| --- | --- | ---: | ---: |
+| [O176](../../../shoal-spike-scan/results/o176/README.md) | one kind, the shard's cpu a page | 1.020, disjoint | 1.000 |
+| [O203](../../../shoal-spike-scan/results/o203/README.md) | the archived sorted gets | 1.008, disjoint | 0.993 |
+| | a resident count of a filter over the unsorted sales | 1.021 | **1.029, disjoint** |
+| [O204](../../../shoal-spike-scan/results/o204/README.md) | the resident tick sum | 0.980, disjoint | 0.997 |
+| [O205](../../../shoal-spike-scan/results/o205/README.md) | the archived sparse scan on an idle loop | 1.036, disjoint | 1.010 |
+
+**So:**
+
+- **Judge the rule at one unit.** Both sides are built so, in process and on the lab.
+- **One unit moves a layout's miss; it does not end it.** It removes the variation from how the crate is split into
+  units, not from code layout, as O203's filter count shows.
+- **Check a miss where the change does no more work against the other build.** A disjoint miss of a few percent there
+  is rebuilt at the workspace's sixteen units before it is called the change's: both sides again, without the
+  variable, into target directories of their own.
+  - A miss that holds in both builds is looked into.
+  - A miss that moves with the build is the layout's.
+- **What it costs.** On europa, one `shoal` test binary took 3m 58s to 4m 03s a side at one unit, against 1m 48s to
+  1m 49s at sixteen (O205's and O207's builds).
+- **What it is not.** The deployed build, `target/deploy`, keeps the workspace's profile until item 66 decides one.
+  An A/B's figures measure its difference, not a deployed node's absolute speed.
+
 ## Before and after on the lab
 
 Since [F65](../features/query-figures-home-tab.md) a change that adds work to a node's query
@@ -522,8 +589,13 @@ path is checked before and after **on a lab node**, hyperion or titan
 captures came from. It is an A/B, not a capture:
 
 1. **Commit the change**, then build `shoal-workload` at it and at its parent, each in a
-   worktree beside the repo, with `RUSTFLAGS="-C target-cpu=znver1"` and a target directory of
-   its own. A native build dies of `SIGILL` on the Zen1 hosts. Build the two **one after the
+   worktree beside the repo, with `RUSTFLAGS="-C target-cpu=znver1"`, **one codegen unit**
+   (`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`, [above](#one-codegen-unit-a-side), since 2026-12-14),
+   and a target directory of its own. A native build dies of `SIGILL` on the Zen1 hosts. A side
+   cluster's programs (`tmdb-dataset` in `m23-lab.sh`) are built the same way, and a lab script
+   that builds at the workspace's profile takes the variable when it is next used for an A/B.
+   A few-percent miss in a way the change does no more work in is read against the workspace's
+   sixteen units, as above. Build the two **one after the
    other**: both worktrees compile the one glommio checkout beside them, whose build script runs
    liburing's `configure` in that source tree, and two at once wrote `compat.h` over each other
    and failed with `'#endif' without '#if'` (F73's A/B). The next lone build writes it whole again.

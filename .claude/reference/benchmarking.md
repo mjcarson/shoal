@@ -130,6 +130,26 @@ Not on every change. Take one when:
 Do **not** take one for a docs-only change, a renderer change, or a test-only change. For a renderer
 change, `render` and `render --check` are the verification; the artifacts underneath are untouched.
 
+### Before and after in process
+
+A change to one path of the engine is measured in process on europa before it is applied, its harness an ignored
+test in `shoal/tests/` and its record under `shoal-spike-scan/results/<item>/` (O173 to O207). The recipe is
+`docs/src/performance/benchmarking.md#before-and-after-in-process`, and O207's `build-a.sh`, `build-b.sh`,
+`inproc.sh` and `run-inproc.sh` are its worked example. In short: the rule and the predictions first; each side in a
+worktree under `target/lab/<item>-ab/` beside symlinks to the forks; **each side built as one codegen unit**
+(`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`) into a target dir of its own, one after the other; the tmdb node held and
+`reef.service` never touched; the client under `taskset -c 12-14`, the shards placed by `utils::place_timing`; rounds
+A B B A B A A B, each the median of three runs; disjoint ranges or no result.
+
+**One codegen unit a side** (decided with the user 2026-12-14, `ab-one-codegen-unit`, for the lab's A/B too). The
+workspace has no release profile (item 66), so its 16 codegen units repartition with a change and move inlining in
+code the change never touches: O176, O203, O204 and O205 each moved a way its change does no more work in by 1 to 4%,
+disjoint, at 16 units, and three of the four overlapped at one. One unit moves such a miss rather than ending it
+(O203's resident filter count went 1.029, disjoint, at one unit), so a disjoint miss of a few percent where the change
+does no more work is rebuilt at the workspace's 16 units, both sides, before it is called the change's. One `shoal`
+test binary builds in about 4 minutes a side at one unit against 1m 49s at 16. The deployed build keeps the
+workspace's profile until item 66 decides one.
+
 ### Before and after on the lab
 
 **Benchmarks run on the lab nodes**, hyperion or titan (Zen1, 4 cores and 8 threads, no cargo),
@@ -141,7 +161,9 @@ and F65's page is the worked example:
 
 1. **Commit the change.** Build `shoal-workload` at it and at the commit before it, each in a
    worktree beside the repo (glommio is a sibling path dependency), with
-   `RUSTFLAGS="-C target-cpu=znver1"` and its own `CARGO_TARGET_DIR`, **one after the other**:
+   `RUSTFLAGS="-C target-cpu=znver1"`, **one codegen unit** (`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`, since
+   2026-12-14, as in process above; a lab script that builds at the workspace's profile takes it when next used for
+   an A/B) and its own `CARGO_TARGET_DIR`, **one after the other**:
    glommio's build script runs liburing's `configure` in the shared checkout, and two builds at
    once corrupt its `compat.h`. `scp` both to the host.
 2. **Use a scratch conf** under `target/lab/<feature>/`, sized for four cores: 2 shards,

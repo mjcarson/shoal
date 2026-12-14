@@ -2288,8 +2288,14 @@ nodes:
     docs: ["../../../appendix/todos.md#an-in-process-ab-built-with-one-codegen-unit"]
     description:
       why: "Under the workspace's default release profile, 16 codegen units and no LTO, two builds a change apart inline differently in code the change never touches; O176's A/B missed its rule by 2% that way and passed built as one unit a side."
-      what: "The user decides whether the in-process A/B recipe and the lab's before and after build both sides with one codegen unit, so a difference of a few percent is the change's and not the build's."
-      details: "Found by O176's A/B (2026-12-03), beside item 66 (the release profile nothing has been reading). The record is `shoal-spike-scan/results/o176/README.md`."
+      what: "Every A/B, in process and the lab's before and after, builds both sides as one codegen unit and judges its rule there; a few-percent miss in a way the change does no more work in is still read against the workspace's 16 units."
+      details: "Decided with the user (2026-12-14), from the four A/Bs run at both builds: O176 (1.020 at 16 units, disjoint; 1.000 at one), O203 (its sorted gets 1.008 and 0.993, but its unsorted filter count 1.021 and then 1.029, disjoint, at one), O204 (0.980 and 0.997) and O205 (1.036 and 1.010). The recipe is [Before and after in process](../../../performance/benchmarking.md#before-and-after-in-process) and its [One codegen unit a side](../../../performance/benchmarking.md#one-codegen-unit-a-side), with the lab's step 1 after it. A recipe only: lab scripts (`m23-lab.sh`'s build and build-drivers) take it when next used for an A/B. Item 66, the workspace's release profile, stays open. Found by O176's A/B (2026-12-03); the record is `shoal-spike-scan/results/o176/README.md`."
+    status: done
+    acceptance:
+      - feature: { text: "The in-process before and after is written as a recipe, both sides built as one codegen unit (`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`), each in a target dir of its own", test: "docs/src/performance/benchmarking.md", status: "met" }
+      - feature: { text: "The lab's before and after builds both sides as one codegen unit, in the book's recipe, the reference and CLAUDE.md", test: "docs/src/performance/benchmarking.md", status: "met" }
+      - feature: { text: "A disjoint miss of a few percent in a way the change does no more work in is read against a build at the workspace's 16 codegen units before it is called the change's", test: "docs/src/performance/benchmarking.md", status: "met" }
+      - feature: { text: "The todos entry and item 66 say what was decided, and link the recipe", test: "docs/src/appendix/todos.md", status: "met" }
   - id: "o190-beside-the-cell"
     title: "A listing of recently read rows beside the cell"
     optional: true

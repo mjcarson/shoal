@@ -4226,8 +4226,22 @@ repartitions the crate's units: inlining moves across code the change never touc
   - It costs each side's build several minutes more.
   - Its figures stop being the default build's, which is the one deployed (`target/deploy` is built with the
     workspace's profile too).
-  - Left for the user to decide. Until then an A/B that misses by a few percent on code its change does not touch
-    is rebuilt so before it is judged.
+  - ~~Left for the user to decide. Until then an A/B that misses by a few percent on code its change does not touch
+    is rebuilt so before it is judged.~~
+- **Three more A/Bs ran at both builds.** At sixteen units each moved a way its change does no more work in,
+  disjoint: O203's archived sorted gets 1.008 times, O204's resident tick sum 0.980 and O205's archived idle sparse
+  scan 1.036. At one unit each overlapped (0.993, 0.997 and 1.010). But O203's resident count of a filter over the
+  unsorted sales, 1.021 and overlapping at sixteen, went 1.029 and disjoint at one: one unit moves a layout's miss
+  rather than ending it.
+- **Decided** (2026-12-14, with the user). Every A/B builds both sides as one codegen unit and judges its rule there,
+  in process and in the lab's before and after
+  ([Before and after in process](../performance/benchmarking.md#one-codegen-unit-a-side)).
+  - A disjoint miss of a few percent in a way the change does no more work in is rebuilt at the workspace's sixteen
+    units, both sides, before it is called the change's.
+  - A lab script that builds at the workspace's profile (`m23-lab.sh`'s `build` and `build-drivers`) takes the
+    variable when it is next used for an A/B.
+  - The workspace's own profile is still [item 66](known-issues.md#66-the-release-profile-nothing-has-been-reading)'s
+    to decide.
 
 ## A listing of recently read rows beside the cell
 
