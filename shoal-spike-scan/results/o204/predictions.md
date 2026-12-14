@@ -4,7 +4,7 @@ Written 2026-12-14, before any round and before the change was built.
 
 [O204](../../../docs/src/appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer) was
 filed from O186's plan. An aggregate's page answers no body, yet each of its walks of a tablet is sized by
-`ScanAsk::read_chunk`, the fewer of its answer left and its work left. Its client always sends it at the default
+[`ScanAsk::read_chunk`](code:shoal-core/src/server/shard/scan.rs::ScanAsk::read_chunk), the fewer of its answer left and its work left. Its client always sends it at the default
 1 MiB answer bound, which it never fills. Since [item 479](../../../docs/src/appendix/resolved/aggregate-pages-read-on-to-their-work.md)
 a walk full of that bound is read on from, so the page ends at its work, but a tablet is read in about four walks
 where its work, 4 MiB, would allow one.
@@ -20,7 +20,7 @@ count holds what it walks until it folds it, and keeps walks of its answer bound
 
 ## In process
 
-`what_a_count_of_small_partitions_costs` (`shoal/tests/scan_aggregates.rs`, ignored), as O186 and item 479 ran it.
+[`what_a_count_of_small_partitions_costs`](code:shoal/tests/scan_aggregates.rs::what_a_count_of_small_partitions_costs) (`shoal/tests/scan_aggregates.rs`, ignored), as O186 and item 479 ran it.
 Since `4337eb6e` it also writes 44,000 sales packed into tablets 0 to 3 of their own table, about 11,000 a tablet,
 more than a page's 4 MiB of work, and reads them as a count and a sum of their units, resident and archived.
 
@@ -32,9 +32,9 @@ more than a page's 4 MiB of work, and reads them as a count and a sum of their u
 **What reading the code expects**, with side A's figures from one smoke run of the harness on its tree:
 
 - **The archived tick count.** Side A's walks meet the 1 MiB at about 25,000 ticks, of about 42 bytes a counted
-  entry: 18 walks a run, 4 pages. Side B's walk runs to `AGGREGATE_WALK_LIMIT`, 65,536 ticks (about 2.75 MiB),
+  entry: 18 walks a run, 4 pages. Side B's walk runs to [`AGGREGATE_WALK_LIMIT`](code:shoal-core/src/server/shard/walk.rs::AGGREGATE_WALK_LIMIT), 65,536 ticks (about 2.75 MiB),
   before its work, and the next reads the rest of the tablet or of the page's work: about two walks a tablet.
-- **The resident tick ways.** Their captures take at most 10,000 resident keys (`CAPTURE_KEYS_MAX`) on both sides,
+- **The resident tick ways.** Their captures take at most 10,000 resident keys ([`CAPTURE_KEYS_MAX`](code:shoal-core/src/server/tables/walk.rs::CAPTURE_KEYS_MAX)) on both sides,
   about 420 KB of ticks, short of either bound: 43 walks a run, each capture about 1,220 µs of its own cpu.
 - **The resident sales count.** A sale stands in its capture at about 476 bytes, so side A's captures meet the 1 MiB
   at about 2,200 sales: 20 walks a run, each capture about 195 µs. Side B's run to the page's 4 MiB of work at about
@@ -56,5 +56,5 @@ more than a page's 4 MiB of work, and reads them as a count and a sum of their u
    walks as side A's, their times within its range.
 6. **Every total is every row**, counted once and summed to the client's own, as the benchmark asserts.
 
-No lab leg, as decided with the user: `Big`'s tablets hold about 730 partitions, under 1 MiB, so each is one walk on
+No lab leg, as decided with the user: [`Big`](code:shoal-spike-scan/src/lib.rs::Big)'s tablets hold about 730 partitions, under 1 MiB, so each is one walk on
 either side.

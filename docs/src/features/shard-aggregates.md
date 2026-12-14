@@ -408,6 +408,18 @@ a `u32`, into four tablets. Four rounds a side against the commit before, as O18
 - every resident way, and a rows scan in both states, were within their ranges, a count's capture of 10,000 resident
   partitions holding its loop 1.2 ms of its own cpu on both sides.
 
+**Since [O204](../appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer)** a count's walk
+is sized by its work. The same harness, which since O204 also packs 44,000 sales into four tablets, ran four rounds a
+side against the commit before, again at one codegen unit, and six more with its devices' waits (2026-12-14,
+[the record](../../../shoal-spike-scan/results/o204/README.md)):
+- the archived tick count took 10 walks a run against 18 and the same median time, 0.121 s against 0.1215, but its
+  slowest run of three 1.107 times side A's, not placed and waiting on no device
+  ([O231](../appendix/optimizations.md#o231-a-counts-walk-of-65536-small-archived-partitions-now-and-then-runs-slow));
+- the archived sales count took 6 walks against 18 and 0.70 times as long, 0.014 s against 0.020, disjoint;
+- the resident sales count took 11 walks against 20, each capture 358 µs of its own cpu against 197, its time
+  unmoved;
+- every sum kept its walks, and every other way its walks, captures and time.
+
 ### The reference cell on titan
 
 The engine's query path before F156 (11c2344e) and after it (e27e8cdc), M24's procedure
@@ -568,5 +580,8 @@ capture. No scan arm of any round had one.
   [Resolved #430](../appendix/resolved/empty-answers-hold-their-place.md), found and fixed with it.
 - [Resolved #479, #493](../appendix/resolved/aggregate-pages-read-on-to-their-work.md), its page read on past a walk full
   of its answer bound.
+- [O204](../appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer), a count's walk sized
+  by its work, and [O231](../appendix/optimizations.md#o231-a-counts-walk-of-65536-small-archived-partitions-now-and-then-runs-slow),
+  the slow tail it left on a count of small archived partitions.
 - [The scans plan](../future-work/scans/whats-left-todo.md#aggregates-pushed-to-the-shards), where its steps are
   drawn.

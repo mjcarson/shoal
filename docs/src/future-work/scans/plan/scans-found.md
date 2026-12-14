@@ -2076,14 +2076,74 @@ nodes:
       - unit: { text: "A view of 70,000 lines scrolled down never moves back, draws its last line at its end, and asks a running scan's next page only there", test: "shoalctl/tests/scan_view.rs::a_view_past_65535_lines_scrolls_to_its_end", status: met }
   - id: "O204"
     title: "O204 An aggregate's walk sized by its work, not its answer"
+    status: done
     optional: true
     needs: ["F156"]
     helps: ["I479"]
     docs: ["../../../appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer"]
     description:
       why: "An aggregate's page answers no body, yet each of its walks is sized by `read_chunk`, the fewer of its 1 MiB answer bound and its work left, so since item 479's fix its page reads a tablet in about four walks where its work would allow one, each a round trip of its shard's loop and a draw."
-      what: "An aggregate's walk is sized by the work its page has left, its draw from the scan budget judged apart, so its page reads its work in fewer walks of a tablet."
-      details: "Found by O186's plan (2026-12-02), and filed apart from it as decided with the user. O186's A/B then showed what the bound costs past a walk: once its walks met their bytes before their limit, an archived count took 14 pages a run against 4, each ended full at its answer bound (I479). Since I479 (2026-12-13) a walk full of that bound is read on from, past the partition that did not fit or inside the one it cut, so the page ends at its work: the archived count takes 4 pages a run again, in 18 walks. What is left is walks. The tradeoff: a walk's draw is sized by the same `read_chunk`, so a walk sized by its work would draw up to 4 MiB of a shard's default 8 MiB scan budget, two aggregate pages in flight holding all of it. The draw would need sizing apart from the walk's byte bound, or a page of small partitions would shed other scans."
+      what: "A page that counts its rows alone sizes each walk by its work left, its draw still `read_chunk` and what it holds past it drawn as held, so a count reads a tablet in fewer walks; a sum's or a filtered count's walk keeps its answer bound."
+      details: "Found by O186's plan (2026-12-02), and filed apart from it as decided with the user. O186's A/B then showed what the bound costs past a walk: once its walks met their bytes before their limit, an archived count took 14 pages a run against 4, each ended full at its answer bound (I479). Since I479 (2026-12-13) a walk full of that bound is read on from, past the partition that did not fit or inside the one it cut, so the page ends at its work: the archived count takes 4 pages a run again, in 18 walks. What is left is walks. The tradeoff: a walk's draw is sized by the same `read_chunk`, so a walk sized by its work would draw up to 4 MiB of a shard's default 8 MiB scan budget, two aggregate pages in flight holding all of it. The draw would need sizing apart from the walk's byte bound, or a page of small partitions would shed other scans. Decided with the user (2026-12-14), from reading the source: the scan budget is one per node, `max(8 MiB × shards, Conf::scan_floor)`, about 64 MiB at the defaults (F135's floor), and a page in rows asking its largest answer already draws 4 MiB a walk. Only a page that counts its rows alone, no filter and no term, has its walks sized by its work, since it holds almost nothing of what it walks (O184, O185, O203); its draw stays `read_chunk`, and what it holds past it is drawn as it is held. A sum or a filtered count keeps walks of its answer bound. Built as `ScanAsk::walk_bytes` (5a0f2775), reproduced first: `a_counts_walk_is_sized_by_its_work` took 3 walks to count about 2.1 MiB of sales on the tree before. Measured in process only, in three sets each decided with the user (`shoal-spike-scan/results/o204/README.md`): two ways O204 does not touch moved disjointly at the workspace's codegen units and overlapped at one, the build's layout; the archived tick count's slowest run of three came out 1.107 times the commit before's, waiting on no device and spending no more shard cpu, filed as O231."
+    acceptance:
+      - unit: { text: "A page that counts its rows alone sizes each walk by its work left and draws `read_chunk`, at most its answer bound; any other page's walk and draw are both `read_chunk`", test: "shoal-core/src/server/shard/scan.rs::tests::a_counts_walk_is_sized_by_its_work_and_draws_its_answer", status: met }
+      - integration: { text: "A count over about 2.1 MiB of sales in one tablet reads it in one walk, resident and archived, every sale counted once and every page ending at its tablets' end; a sum over the same sales still takes a walk for each mebibyte, every sale folded once", test: "shoal/tests/scan_aggregates.rs::a_counts_walk_is_sized_by_its_work", status: met }
+      - integration: { text: "Every aggregate test stays green, a count's pages read on past a full walk, inside a cut partition and past `WALK_MAX_LIMIT` as before", test: "shoal/tests/scan_aggregates.rs", status: met }
+      - performance: { text: "In process, an archived count of 400,000 ticks in four tablets takes at most 10 walks a run, against 18 (count-walks-archived)", metric: "count-walks-archived", at-most: 10 }
+      - performance: { text: "Its time is no worse than the commit before's, its median within side A's range, 0.121 to 0.123 s (tick-count-seconds-archived); its slowest run's tail is O231's", metric: "tick-count-seconds-archived", at-most: 0.123 }
+      - performance: { text: "A resident count of sales packed four tablets deep takes captures no longer, each, than a resident count of ticks' 10,000-key captures in the same runs, 1,223 µs (sales-count-capture-us-resident)", metric: "sales-count-capture-us-resident", at-most: 1223 }
+    performance:
+      labels: ["A walk of its answer bound", "A count's walk of its work"]
+      note: "In process on europa (`what_a_count_of_small_partitions_costs`, release, 2026-12-14): 400,000 ticks and 44,000 sales packed into four tablets on the Optane XFS, two shards on cpus 8 and 9, the client under `taskset -c 12-14`, the tmdb node stopped, the `powersave` governor; each way the median of three runs. Side A the commit before with the harness (`4337eb6e`), side B O204 (`5a0f2775`), four rounds a side A B B A B A A B; the figures are that set's, but for the slowest run and the pace waits, from six rounds a side with the waits harness (`babef75b` against `5fad1501`). At one codegen unit the archived tick count's median was 0.135 s [0.120, 0.158] against 0.1215 [0.120, 0.122], overlapping, and the archived sales count 0.683 times, disjoint. A resident tick count's 10,000-key captures took 1,223 µs each in the same runs."
+      metrics:
+        - name: "an archived count of 400,000 ticks, walks a run"
+          key: count-walks-archived
+          unit: "walks"
+          better: lower
+          before: 18
+          after: 10
+        - name: "an archived count of 400,000 ticks, seconds"
+          key: tick-count-seconds-archived
+          unit: "s"
+          better: lower
+          before: [0.1215, 0.121, 0.123]
+          after: [0.121, 0.119, 0.132]
+        - name: "an archived count of 400,000 ticks, slowest run of three, seconds"
+          key: tick-count-slowest-seconds-archived
+          unit: "s"
+          better: lower
+          before: [0.1305, 0.129, 0.132]
+          after: [0.1445, 0.142, 0.157]
+        - name: "an archived count of 44,000 packed sales, walks a run"
+          key: sales-count-walks-archived
+          unit: "walks"
+          better: lower
+          before: 18
+          after: 6
+        - name: "an archived count of 44,000 packed sales, seconds"
+          key: sales-count-seconds-archived
+          unit: "s"
+          better: lower
+          before: [0.020, 0.020, 0.021]
+          after: [0.014, 0.014, 0.014]
+        - name: "a resident count of 44,000 packed sales, walks a run"
+          key: sales-count-walks-resident
+          unit: "walks"
+          better: lower
+          before: 20
+          after: 11
+        - name: "a resident count of 44,000 packed sales, capture cpu µs each"
+          key: sales-count-capture-us-resident
+          unit: "µs"
+          better: lower
+          before: [196.9, 194.3, 212.7]
+          after: [358.2, 347.2, 362.3]
+        - name: "an archived count's pages' waits for their device's pace, ms a run"
+          key: count-take-wait-ms-archived
+          unit: "ms"
+          better: lower
+          before: [69.4, 66.8, 70.1]
+          after: [13.8, 5.4, 15.6]
   - id: "O205"
     title: "O205 A capture step encodes its small tablets' planned partitions"
     optional: true
@@ -2301,6 +2361,17 @@ nodes:
       details: "Found by O202's run on titan (2026-12-13, shoal-spike-scan/results/o202/README.md): beside a scan paced to 25% its shards called madvise(MADV_DONTNEED) 26.1 [25.0, 28.3] a second against 21.1 [9.0, 23.4] unpaced, and faulted 2,354 against 1,106; its encode steps take none of it any more. Candidates, none traced: the rows path's chunks (`Gathering::serialize`), freed on the connection's shard after the paced write, the page's own collections, a sorted fold's pieces. First step: o195-page-frees.bt on a frame-pointer build beside the paced arm."
     acceptance:
       - performance: "A paced resident scan's shards call madvise(MADV_DONTNEED) and fault at most as often beside it as beside an unpaced scan, on titan, by o180-alloc.bt (O202's criterion 1)"
+  - id: "O231"
+    title: "O231 A count's walk of 65,536 small archived partitions now and then runs slow"
+    optional: true
+    needs: ["O204"]
+    docs: ["../../../appendix/optimizations.md#o231-a-counts-walk-of-65536-small-archived-partitions-now-and-then-runs-slow"]
+    description:
+      why: "Since O204 an archived count of ticks walks 65,536 entries at a time and takes its median time in 10 walks for 18, but its slowest run of three takes 1.107 times the commit before's, disjoint, waiting on no device and spending no more shard cpu."
+      what: "What holds a count's slow run is placed, and taken out where it is worth it, so its slowest run of a count of small archived partitions is no slower than before O204."
+      details: "Found by O204's in-process A/B (2026-12-14, shoal-spike-scan/results/o204/README.md), filed as decided with the user. In six rounds a side the archived tick count's slowest run took 0.1445 s [0.142, 0.157] against 0.1305 [0.129, 0.132], and in other sets a round's median now and then (0.132, 0.135, 0.158) where every side-A round took 0.120 to 0.123. Ruled out: a wait for its device's pace, which fell to a fifth; a wait for a place among its device's reads in flight, none either side; its shards' cpu, within 2% over a profiled run a side. First step: print every run's time to see whether the slow run is the cold first one after the rows scan, then an off-cpu profile of it."
+    acceptance:
+      - performance: "In process, an archived count of 400,000 ticks has its slowest run of three no slower than the commit before O204's, the ranges overlapping (tick-count-slowest-seconds-archived)"
   - id: "I491"
     title: "Item 491: a scrub is called served from the groups one member counts"
     docs: ["../../../appendix/known-issues.md#491-a-scrub-is-called-served-from-the-groups-one-member-counts"]
