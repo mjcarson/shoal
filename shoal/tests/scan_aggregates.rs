@@ -1023,6 +1023,92 @@ async fn an_aggregates_page_reads_on_past_its_answer_bound() -> Result<(), TestE
     Ok(())
 }
 
+/// The walks of a tablet one aggregate of the sales took, once every sale was counted and folded once and every
+/// page read its tablets to their end
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `pool` - The node
+/// * `sales` - The sales written
+/// * `terms` - Whether it folds every term, or counts the sales alone
+/// * `case` - Which aggregate in which state, for a failure's message
+async fn sales_walked(
+    client: &Shoal<TallyDbClient>,
+    pool: &ShoalPool<TallyDb>,
+    sales: &[Sale],
+    terms: bool,
+    case: &str,
+) -> Result<u64, TestError> {
+    // every term, or a count alone
+    let asked = if terms { every_term() } else { Aggregates::new() };
+    // the node's figures once every page asked before is counted
+    let before = settled(pool).await;
+    let mut running = client.aggregate(SaleScan::new(), asked).start().await?;
+    let total = running.total().await?;
+    let pages = running.stats().pages;
+    let ended = ends_since(pool, &before, pages).await;
+    // every sale counted once, and each term the client's own
+    assert_eq!(total.rows, sales.len() as u64, "{case}: a sale was counted twice or missed");
+    if terms {
+        assert_totals(&total, sales);
+    }
+    // its pages ended at their tablets' end, never at an answer bound
+    assert_read_to_work(ended, pages, case);
+    // the walks of a tablet its pages took
+    Ok(walks(pool).scan.pages - before.scan.pages)
+}
+
+/// Hold a count of the sales to one walk of their tablet, and a sum of every term to a walk for each mebibyte
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `pool` - The node
+/// * `sales` - The sales written, about 2.1 MiB in one tablet
+/// * `state` - Whether they are resident or archived, for a failure's message
+async fn sales_walked_by_work(
+    client: &Shoal<TallyDbClient>,
+    pool: &ShoalPool<TallyDb>,
+    sales: &[Sale],
+    state: &str,
+) -> Result<(), TestError> {
+    // a count holds nothing of what it walks, so one walk of its 4 MiB of work reads the tablet whole
+    let counted = sales_walked(client, pool, sales, false, &format!("{state} count")).await?;
+    assert_eq!(counted, 1, "{state}: a count took {counted} walks of a tablet its work holds whole");
+    // a sum holds what it walks until it folds it, so its walks stay at its 1 MiB answer bound
+    let summed = sales_walked(client, pool, sales, true, &format!("{state} terms")).await?;
+    assert!(summed >= 3, "{state}: every term took {summed} walks of a tablet past twice its answer bound");
+    Ok(())
+}
+
+/// A page that counts its rows alone sizes each walk of a tablet by its work, not by the answer bound it holds
+/// nothing of: about 2.1 MiB of sales in one tablet are counted in one walk, resident and archived after a restart,
+/// where walks of 1 MiB took three. Every term over the same sales, which holds what it walks until it folds it,
+/// still takes a walk for each mebibyte, and every sale is counted and folded once
+/// ([O204](../../docs/src/appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer))
+#[tokio::test]
+async fn a_counts_walk_is_sized_by_its_work() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let mut conf = utils::build_config(&temp_dir);
+    let (client, pool) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
+    // 6,000 sales of about 365 bytes in tablet 7: twice an aggregate's answer bound, half a page's work
+    let sales = sales_in_tablet(6_000, 7);
+    insert_sales(&client, &sales).await?;
+    // resident: every sale counted where it lies, and folded from memory
+    sales_walked_by_work(&client, &pool, &sales, "resident").await?;
+    // archived: after a restart that evicts what it archived, every sale counted from its entry, and read to fold
+    pool.exit()?;
+    drop(client);
+    conf.resources.memory = 1;
+    let (client, pool) = utils::start_with_conf::<TallyDb>(conf).await?;
+    wait_sales_archived(&client, &pool).await?;
+    sales_walked_by_work(&client, &pool, &sales, "archived").await?;
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
 /// An aggregate of the readings, filtered to one kind in three and not, held to the readings it keeps and to
 /// pages each read to its work
 ///

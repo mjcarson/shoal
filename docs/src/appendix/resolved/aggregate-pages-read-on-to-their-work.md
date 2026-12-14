@@ -127,7 +127,10 @@ labelled as before, and a held one still reads on past a walk full of its bytes 
   A walk would then rarely be full short of its page's work. But a walk's draw is sized by the same `read_chunk`,
   so one walk would draw up to 4 MiB of a shard's default 8 MiB scan budget. Its draw would have to be judged
   apart first. Reading on keeps each walk's draw at a mebibyte, let go once its partitions are folded, and leaves
-  O204 to what it still saves: walks.
+  O204 to what it still saves: walks. **Taken since by
+  [O204](../optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer) for a page that counts its rows
+  alone**, which holds almost nothing of what it walks: its walk is sized by its work, its draw judged apart and still
+  `read_chunk`. A sum's walk holds what it reads until it is folded, and keeps its answer bound.
 - **Keep a cut partition ending an aggregate's page**, as the item's first sketch had it. A sorted partition past a
   mebibyte would still take a page a mebibyte, each ended `AnswerBytes`, the same defect in a partition rather than
   a tablet. F142's rule holds either way: a page goes on inside a cut partition from its position, never past it.
@@ -148,12 +151,16 @@ labelled as before, and a held one still reads on past a walk full of its bytes 
 - **Every further walk moves the page**: to a later key, or further into the partition at the same key. A walk
   that leaves the tablet where the last one did ends the page (item 429).
 - **Each walk's draw is still sized by `read_chunk`**, so an aggregate's walk draws at most its answer bound however
-  far its page reads on.
+  far its page reads on. Since [O204](../optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer) a
+  count's walk reads past that draw to its work, and draws more only for what it holds, as it holds it.
 
 ## Still open
 
-- **O204's walks.** An aggregate's page now takes about four walks of a tablet where its work would allow one, each
-  a round trip of its shard's loop and a draw.
+- ~~**O204's walks.** An aggregate's page now takes about four walks of a tablet where its work would allow one, each
+  a round trip of its shard's loop and a draw.~~ Since
+  [O204](../optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer) a page that counts its rows
+  alone walks by its work. **A sum's or a filtered count's page still takes about four walks** of a tablet where its
+  work would allow one, since it holds what it walks until it folds it.
 - **A held page cut inside a partition ends at a fraction of its answer.** It is labelled `AnswerBytes`, the bound
   its walk was sized by, though its filter may have kept little of the cut piece. Its next page goes on inside the
   partition. Reading it on would need a body of two pieces of one partition.
@@ -181,7 +188,7 @@ The rows that guard what did not move stay green:
 - [F156](../../features/shard-aggregates.md), aggregates pushed to the shards, whose pages these are.
 - [O186](../optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions), whose in-process A/B found 479.
 - [O204](../optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer), an aggregate's walk sized
-  by its work, which would save the walks this keeps.
+  by its work, which ~~would save~~ saves a count the walks this keeps.
 - [Item 429](sub-walks-to-the-pages-bound.md), a page reading a tablet on a walk at a time, whose rule for a full
   walk this narrows for an aggregate.
 - [O188](../optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)'s side C,

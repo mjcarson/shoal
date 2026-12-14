@@ -123,10 +123,11 @@ pub const ENCODE_KEYS: usize = 64;
 /// The most partitions an aggregate's walk of one tablet holds: a scan page's walk, which only an aggregate's
 /// page asks past [`WALK_MAX_LIMIT`], since a page in rows asks no more than the rows it has left
 ///
-/// An aggregate hands out no row, so its walk is bounded by its bytes as every walk is: the 1 MiB its page
-/// sizes it by ends it first for any partition of 16 bytes or more. Its capture still takes at most
-/// [`CAPTURE_KEYS_MAX`](crate::server::tables::walk::CAPTURE_KEYS_MAX) resident keys, so only its archived
-/// partitions run on past `WALK_MAX_LIMIT`
+/// An aggregate hands out no row, so its walk is bounded by its bytes as every walk is: a sum's 1 MiB, its
+/// answer bound, ends it first for any partition of 16 bytes or more, and a count's work, up to 4 MiB, for any of
+/// 64 bytes or more ([O204](../../../../docs/src/appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer)).
+/// Its capture still takes at most [`CAPTURE_KEYS_MAX`](crate::server::tables::walk::CAPTURE_KEYS_MAX) resident
+/// keys, so only its archived partitions run on past `WALK_MAX_LIMIT`
 /// ([O186](../../../../docs/src/appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions))
 pub const AGGREGATE_WALK_LIMIT: u32 = 64 * 1024;
 

@@ -69,7 +69,10 @@ reached in would be refused by its client (Resolved #387), and asked again from 
 handed out would be handed out twice.
 
 **One rule sizes every draw of a page.** `ScanAsk::read_chunk` gives the fewer of the answer and the work the
-page has left. It sizes the first draw, which the principal's share counts (F148), and each walk's draw.
+page has left. It sizes the first draw, which the principal's share counts (F148), and each walk's draw. Since
+[O204](../optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer) it sizes every walk's bytes too
+but a count's, which a page that counts its rows alone sizes by its work left (`ScanAsk::walk_bytes`), its draw still
+`read_chunk`.
 
 **The fault the reproduction needed.** `faults::refuse_walk_tablet_after` refuses a tablet's copy once some of
 its checks have been let through, a bounded number of times. A walk's copy is checked at its admission and
@@ -111,7 +114,8 @@ partition may do. An aggregate's page has no answer to pass, so since
   where the last one did is never repeated. Since [Resolved #479](aggregate-pages-read-on-to-their-work.md) where
   it stood is a key and, inside a partition an aggregate's walk cut, a position at it: a walk that reached the same
   key at another position moved.
-- **A page's first draw and each walk's draw are sized by `read_chunk`**, one rule.
+- **A page's first draw and each walk's draw are sized by `read_chunk`**, one rule, whatever a count's walk reads
+  (O204).
 
 ## Still open
 

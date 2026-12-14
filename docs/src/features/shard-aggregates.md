@@ -128,10 +128,17 @@ An aggregate's page is admitted, routed, waited for and paced as a scan's page i
 end it; its work and its deadline do.~~ The rows bound does not end it; its work and its deadline do. ~~The answer bound
 does too, though the page fills none of it: each walk is sized by it, and a walk whose next partition passes it ends
 `full`, which ends the page there~~
-Each walk is still sized by the answer bound, 1 MiB, which the page fills none of, but since [Resolved #479](../appendix/resolved/aggregate-pages-read-on-to-their-work.md) a
+~~Each walk is still sized by the answer bound, 1 MiB, which the page fills none of~~ Since
+[O204](../appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer) a page that counts its
+rows alone, no filter and no term, sizes each walk by its work left, up to 4 MiB: it holds almost nothing of what it
+walks, its resident partitions counted where they lie and its archived ones from their entries. Its walk still draws
+what it always drew, the fewer of its answer and its work left (`ScanAsk::read_chunk`), and whatever it does hold past
+that is drawn as it is held. Any other aggregate's walk, a sum's or a filtered count's, holds what it walks until it is
+folded, and is still sized by the answer bound, 1 MiB, which the page fills none of. Since
+[Resolved #479](../appendix/resolved/aggregate-pages-read-on-to-their-work.md) a
 walk full of it no longer ends the page: the page reads on from where it stopped, past the partition that did not fit
 or inside the sorted one it cut, from the position it was cut at as its next page would go on (F142), and ends `Work`
-only where its work sized the walk.
+only where its work sized the walk, which a count's always did.
 Since [O186](../appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions) each walk asks up to
 65,536 partitions (`AGGREGATE_WALK_LIMIT`) where a page of rows's asks at most `WALK_MAX_LIMIT`'s 10,000. Its capture
 still takes at most 10,000 resident keys (`CAPTURE_KEYS_MAX`) in its step of the loop, so only archived partitions run
@@ -285,16 +292,25 @@ the first thing a caller asks.
   ([O186](../appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions)).~~ Since O186 an
   aggregate's walk asks up to 65,536 partitions, which its bytes end first. A tablet dense with resident partitions
   still walks 10,000 at a time, its capture held to them.
-- **Each walk of an aggregate's page is held to its answer bound, 1 MiB by default**, which it never fills: a page
+- ~~**Each walk of an aggregate's page is held to its answer bound, 1 MiB by default**~~ **Each walk of a sum's or a
+  filtered count's page is held to its answer bound, 1 MiB by default**, which it never fills: a page
   sizes every walk by the fewer of its answer and its work left
-  ([O204](../appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer)). ~~**And a walk that
+  ([O204](../appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer)), and since O204
+  only a page that counts its rows alone sizes it by its work. ~~**And a walk that
   meets it ends its page**, `AnswerBytes`, with three quarters of its work left
   (item 479).
   An aggregate over tablets past 1 MiB takes about four times the pages its work allows: since O186 a count of small
   partitions too, 14 pages where it took 4.~~ Since
   [Resolved #479](../appendix/resolved/aggregate-pages-read-on-to-their-work.md) its page reads on past such a walk to its work, so a
   page takes about four walks of a tablet where its work would allow one: O186's archived count of small partitions
-  takes 4 pages a run again, and 18 walks.
+  takes 4 pages a run again, and 18 walks, ~~and~~ a sum the same, and since O204 a count fewer.
+- **A count's walk can hold up to 4 MiB of the scan budget** where its partitions are not counted where they lie: new
+  rows over an archive, a partition it goes on inside, a sorted resident partition past the capture's `COUNT_ROWS`, and
+  a sorted chain whose slot keeps no count. It draws past its 1 MiB as it holds them, never past `SCAN_MAX_BYTES`, as a
+  page in rows asking its largest answer may
+  ([O204](../appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer)).
+- **A resident count's capture runs on to 10,000 keys** (`CAPTURE_KEYS_MAX`) where its 1 MiB ended it at about 2,200
+  sales, so each holds its loop for more keys, within the bound O186 kept for a capture of small partitions.
 - **No grouping, no distinct count, no `COUNT(field)`.** A term is a sum, a least or a greatest of one field over
   every row kept.
 - **A float's sum is not reproducible bit for bit**, its pages folded in the order they arrive.
@@ -527,6 +543,8 @@ capture. No scan arm of any round had one.
 | `a_nan_makes_a_sum_nan_and_is_skipped_by_a_least_and_a_greatest` (`scan_aggregates.rs`) | A float's NaN is folded otherwise |
 | `a_sorted_partition_split_over_pages_is_counted_once` (`scan_aggregates.rs`) | A partition cut across pages is counted twice or partly |
 | `an_aggregates_page_reads_on_past_its_answer_bound` (`scan_aggregates.rs`) | [Resolved #479](../appendix/resolved/aggregate-pages-read-on-to-their-work.md): a page over a tablet past its 1 MiB answer bound ends there `AnswerBytes`, short of its work, or a sale is counted twice or missed where it reads on |
+| `a_counts_walk_is_sized_by_its_work` (`scan_aggregates.rs`) | [O204](../appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer): a count of about 2.1 MiB of sales in one tablet takes three walks of it where its work holds it whole, resident or archived, or a sum's walks pass its answer bound, or a sale is counted or folded twice or missed |
+| `a_counts_walk_is_sized_by_its_work_and_draws_its_answer` (`shoal-core` `shard/scan.rs` tests) | O204: a count's walk is sized by its answer bound, or draws past it before it holds anything, or a sum's or a page in rows's walk is sized other than it draws |
 | `an_aggregate_reads_on_inside_a_partition_it_cut` (`scan_aggregates.rs`) | Resolved #479: a page ends `AnswerBytes` at each cut of a sorted partition past its walk, or a reading is folded twice or missed where it goes on inside it |
 | `an_aggregate_resumed_or_split_folds_to_the_whole` (`scan_aggregates.rs`) | A resumed or split aggregate folds to another total, or a token of other terms resumes |
 | `an_aggregate_with_a_limit_or_in_partitions_is_refused_at_its_start` (`scan_aggregates.rs`) | A limit cuts partials, or partitions are asked |

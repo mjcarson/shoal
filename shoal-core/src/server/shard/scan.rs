@@ -403,11 +403,12 @@ impl ScanAsk {
             .map(|index| &self.cursors[index])
     }
 
-    /// The bytes a page reads in one walk of a tablet, and draws before it: the fewer of what it has left
-    /// of its answer and of its work, never past a walk's most
+    /// The bytes a page draws before one walk of a tablet, and reads in it unless it counts its rows alone:
+    /// the fewer of what it has left of its answer and of its work, never past a walk's most
     ///
-    /// One rule for the page's first draw, which its principal's share counts, and for each of its walks,
-    /// so the two never disagree.
+    /// One rule for the page's first draw, which its principal's share counts, and for each of its walks'
+    /// draws, so the two never disagree; a page that counts its rows alone sizes its walks' bytes by its work
+    /// alone ([`ScanAsk::walk_bytes`]).
     ///
     /// # Arguments
     ///
@@ -419,6 +420,32 @@ impl ScanAsk {
             .saturating_sub(answered)
             .min(self.work.saturating_sub(worked))
             .clamp(1, SCAN_MAX_BYTES)
+    }
+
+    /// The bytes a page reads in one walk of a tablet: what it has left of its work, never past a walk's most,
+    /// for a page that counts its rows alone, and [`ScanAsk::read_chunk`] for any other
+    ///
+    /// A page that counts its rows alone answers no body and holds almost nothing of what it walks: its resident
+    /// partitions are counted where they lie and its archived ones from their entries, so a walk of its answer
+    /// bound, which it never fills, would read a tablet in several walks where its work allows one. Its draw is
+    /// still [`ScanAsk::read_chunk`], and what its walk does hold past it is drawn as it is held. A page that
+    /// holds what it walks, in rows, in partitions or as a sum, keeps walks of its answer bound
+    /// ([O204](../../../../docs/src/appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer)).
+    ///
+    /// # Arguments
+    ///
+    /// * `answered` - The bytes the page's answer holds so far
+    /// * `worked` - The bytes the page has read so far
+    /// * `counts` - Whether the page counts its rows alone, an aggregate with no filter and no term
+    #[must_use]
+    pub fn walk_bytes(&self, answered: u64, worked: u64, counts: bool) -> u64 {
+        if counts {
+            // what is left of its work alone, which its walks' counted partitions stand in
+            self.work.saturating_sub(worked).clamp(1, SCAN_MAX_BYTES)
+        } else {
+            // the fewer of its answer and its work left, as it draws
+            self.read_chunk(answered, worked)
+        }
     }
 
     /// Why this page is one no node reads, if it is: a bound of nothing or past its most, no
@@ -2213,7 +2240,9 @@ impl<D: ShoalDatabase> PageTask<D> {
     /// its bytes alone (O188), and a page answered as an aggregate from a walk full of its bytes or cut inside a
     /// partition, since it holds nothing of its answer bound; either is full of its work alone
     /// ([item 479](../../../../docs/src/appendix/resolved/aggregate-pages-read-on-to-their-work.md)). A page in
-    /// rows cut inside a partition always ends there (F142, item 493).
+    /// rows cut inside a partition always ends there (F142, item 493). A page that counts its rows alone walks
+    /// by its work, so a walk of it that comes back full ends it there
+    /// ([O204](../../../../docs/src/appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer)).
     ///
     /// # Arguments
     ///
@@ -2244,7 +2273,12 @@ impl<D: ShoalDatabase> PageTask<D> {
         } else {
             WALK_MAX_LIMIT
         };
-        let bytes_left = self.ask.read_chunk(page.bytes, page.work);
+        // the bytes the walk reads: a page that counts its rows alone holds almost nothing of what it walks, so
+        // its walk is sized by its work alone; any other's by the fewer of its answer and its work left (O204)
+        let bytes_left = self.ask.walk_bytes(page.bytes, page.work, self.count_only);
+        // and what it draws before it, always the fewer of its answer and its work left, so a count's walk draws
+        // no more than it did, and what it holds past that is drawn as it is held (F118, O204)
+        let draw = self.ask.read_chunk(page.bytes, page.work);
         // a span from past where the scan stands, or named keys between their least and greatest
         let (low, high, after, resume, keys) = match within {
             Within::Span { low, high, after, resume } => (low, high, after, resume, None),
@@ -2301,17 +2335,17 @@ impl<D: ShoalDatabase> PageTask<D> {
         // what the page kept let go (O191), what it has after a while off the loop, a page its waiter
         // gave up waiting for none
         let permit = match self.permit.take() {
-            Some(mut permit) if permit.bytes() >= bytes_left => {
-                permit.shrink_to(bytes_left);
+            Some(mut permit) if permit.bytes() >= draw => {
+                permit.shrink_to(draw);
                 permit
             }
-            _ => match self.budget.try_draw(bytes_left) {
+            _ => match self.budget.try_draw(draw) {
                 Some(permit) => permit,
                 None => {
                     Self::forget_kept(&self.store, &self.kept_dropped);
                     let watch = self.progress.clone();
                     let given_up = || watch.as_deref().is_some_and(PageWatch::is_abandoned);
-                    match self.budget.draw_until(bytes_left, DRAW_WAIT, given_up).await {
+                    match self.budget.draw_until(draw, DRAW_WAIT, given_up).await {
                         Ok(permit) => permit,
                         Err(shed) => {
                             return Err(stop(super::walk::scan_refusal(shed, None), ScanEnded::Budget));
@@ -2411,9 +2445,11 @@ impl<D: ShoalDatabase> PageTask<D> {
                     let answer_left = self.ask.answer_bytes.saturating_sub(page.bytes);
                     let work_left = self.ask.work.saturating_sub(page.work);
                     // whether the page's work sized the walk: an aggregate's answer holds nothing, so its walk was
-                    // sized by its work wherever that was no more than its answer bound (item 479)
+                    // sized by its work wherever that was no more than the bytes the walk was asked, its answer
+                    // bound (item 479), or always for a page that counts its rows alone, whose walk is sized by
+                    // its work alone ([O204](../../../../docs/src/appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer))
                     let by_work = if aggregate {
-                        work_left <= answer_left
+                        work_left <= bytes_left
                     } else {
                         work_left < answer_left
                     };
@@ -4187,11 +4223,49 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{hand_out, last_not_refused, HandedOut, StepTally};
+    use super::{hand_out, last_not_refused, HandedOut, ScanAsk, StepTally};
+    use bytes::Bytes;
     use crate::server::alloc_count::allocations_of;
     use crate::server::tables::storage::fs::order_index::RangeRead;
     use crate::server::tables::walk::ordered::OrderedChunks;
+    use crate::shared::identity::TableId;
     use crate::shared::placement::tablet_range;
+    use crate::shared::protocol::admin::SCAN_MAX_BYTES;
+    use crate::shared::protocol::scan::TabletSet;
+
+    /// A page that counts its rows alone sizes each walk of a tablet by its work left, never past a walk's most,
+    /// and draws before it what it always drew, the fewer of its answer and its work left; a sum's walk, and a
+    /// page in rows's, are sized as they draw, by the fewer of the two
+    /// ([O204](../../../../docs/src/appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer))
+    #[test]
+    fn a_counts_walk_is_sized_by_its_work_and_draws_its_answer() {
+        let mib = 1u64 << 20;
+        // an aggregate's page at a scan's default bounds: a 1 MiB answer it never fills, and 4 MiB of work
+        let aggregate = ScanAsk::of(TableId::of("Sale"), TabletSet::all()).in_aggregate(Bytes::new(), Vec::new());
+        assert_eq!((aggregate.answer_bytes, aggregate.work), (mib, 4 * mib));
+        // a count walks its whole work, and draws its answer bound
+        assert_eq!(aggregate.walk_bytes(0, 0, true), 4 * mib);
+        assert_eq!(aggregate.read_chunk(0, 0), mib);
+        // and what is left of its work once it read some, its draw the same until its work is less
+        assert_eq!(aggregate.walk_bytes(0, 3 * mib, true), mib);
+        assert_eq!(aggregate.walk_bytes(0, 3 * mib + mib / 2, true), mib / 2);
+        assert_eq!(aggregate.read_chunk(0, 3 * mib + mib / 2), mib / 2);
+        // never nothing, once its work is spent
+        assert_eq!(aggregate.walk_bytes(0, 4 * mib, true), 1);
+        // a sum's walk is sized as it draws
+        assert_eq!(aggregate.walk_bytes(0, 0, false), aggregate.read_chunk(0, 0));
+        assert_eq!(aggregate.walk_bytes(0, 0, false), mib);
+        // a count in pages of 256 KiB of work walks 256 KiB
+        let mut small = aggregate.clone();
+        small.work = 256 << 10;
+        assert_eq!(small.walk_bytes(0, 0, true), 256 << 10);
+        // a page in rows asking the most answer a page carries walks and draws it, the fewer of what it has left
+        let mut rows = ScanAsk::of(TableId::of("Sale"), TabletSet::all()).in_rows(Bytes::new());
+        rows.answer_bytes = SCAN_MAX_BYTES;
+        assert_eq!(rows.walk_bytes(0, 0, false), SCAN_MAX_BYTES);
+        assert_eq!(rows.walk_bytes(mib, 0, false), rows.read_chunk(mib, 0));
+        assert_eq!(rows.read_chunk(mib, 0), 3 * mib);
+    }
 
     /// A step that read its range teaches its index what a key cost over every hold of the step, those before a wait
     /// for its devices among them, and once only; a step that read no range teaches nothing, and the next step begins
