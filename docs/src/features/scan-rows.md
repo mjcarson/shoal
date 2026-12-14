@@ -89,7 +89,10 @@ rows or none, and a position that moved. Since [O188](../appendix/optimizations.
 loop counts toward its walk's bytes as its whole row by the size its table counts it, so a walk of such a page can come
 back full of bytes its answer holds none of: the page ends at a full walk only by its work, and reads its tablet on
 otherwise, its own bounds judging its answer after every walk (`ScanRead`'s `can_read_on_held`). Its pages are cut by
-those counts, a little above the rows' archived bytes, so a filtered scan can take a page more.
+those counts, a little above the rows' archived bytes, so a filtered scan can take a page more. A walk that cut a sorted
+partition still ends the page there, as [F142](split-partitions.md) says; ~~labelled `Deadline`~~ since
+[Resolved #493](../appendix/resolved/aggregate-pages-read-on-to-their-work.md) labelled by the bound that sized its walk,
+`AnswerBytes` or `Work`, where it was named as if its deadline had passed.
 
 ### What is refused
 

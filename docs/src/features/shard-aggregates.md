@@ -125,10 +125,13 @@ An aggregate's page is admitted, routed, waited for and paced as a scan's page i
 
 **How a page reads.** It reads its tablets as a page of rows does, a tablet on past one walk of it
 ([Resolved #429](../appendix/resolved/sub-walks-to-the-pages-bound.md)). ~~The rows bound and the answer bytes do not
-end it; its work and its deadline do.~~ The rows bound does not end it; its work and its deadline do. The answer bound
+end it; its work and its deadline do.~~ The rows bound does not end it; its work and its deadline do. ~~The answer bound
 does too, though the page fills none of it: each walk is sized by it, and a walk whose next partition passes it ends
-`full`, which ends the page there
-([item 479](../appendix/known-issues.md#479-an-aggregates-page-over-a-tablet-past-its-answer-bound-ends-there-as-if-its-answer-were-full)).
+`full`, which ends the page there~~
+Each walk is still sized by the answer bound, 1 MiB, which the page fills none of, but since [Resolved #479](../appendix/resolved/aggregate-pages-read-on-to-their-work.md) a
+walk full of it no longer ends the page: the page reads on from where it stopped, past the partition that did not fit
+or inside the sorted one it cut, from the position it was cut at as its next page would go on (F142), and ends `Work`
+only where its work sized the walk.
 Since [O186](../appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions) each walk asks up to
 65,536 partitions (`AGGREGATE_WALK_LIMIT`) where a page of rows's asks at most `WALK_MAX_LIMIT`'s 10,000. Its capture
 still takes at most 10,000 resident keys (`CAPTURE_KEYS_MAX`) in its step of the loop, so only archived partitions run
@@ -284,11 +287,14 @@ the first thing a caller asks.
   still walks 10,000 at a time, its capture held to them.
 - **Each walk of an aggregate's page is held to its answer bound, 1 MiB by default**, which it never fills: a page
   sizes every walk by the fewer of its answer and its work left
-  ([O204](../appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer)). **And a walk that
+  ([O204](../appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer)). ~~**And a walk that
   meets it ends its page**, `AnswerBytes`, with three quarters of its work left
-  ([item 479](../appendix/known-issues.md#479-an-aggregates-page-over-a-tablet-past-its-answer-bound-ends-there-as-if-its-answer-were-full)).
+  (item 479).
   An aggregate over tablets past 1 MiB takes about four times the pages its work allows: since O186 a count of small
-  partitions too, 14 pages where it took 4.
+  partitions too, 14 pages where it took 4.~~ Since
+  [Resolved #479](../appendix/resolved/aggregate-pages-read-on-to-their-work.md) its page reads on past such a walk to its work, so a
+  page takes about four walks of a tablet where its work would allow one: O186's archived count of small partitions
+  takes 4 pages a run again, and 18 walks.
 - **No grouping, no distinct count, no `COUNT(field)`.** A term is a sum, a least or a greatest of one field over
   every row kept.
 - **A float's sum is not reproducible bit for bit**, its pages folded in the order they arrive.
@@ -381,7 +387,8 @@ walk runs past 10,000 archived partitions. `what_a_count_of_small_partitions_cos
 a `u32`, into four tablets. Four rounds a side against the commit before, as O184's (2026-12-02):
 - an archived count took 0.1235 s [0.121, 0.126] against 0.1335 [0.132, 0.135], and a sum 0.4485 [0.441, 0.456]
   against 0.4895 [0.469, 0.495], both disjoint;
-- their walks a run fell from 43 to 16, and their pages rose from 4 to 14, each ending at its answer bound (item 479);
+- their walks a run fell from 43 to 16, and their pages rose from 4 to 14, each ending at its answer bound (item 479),
+  4 again since [Resolved #479](../appendix/resolved/aggregate-pages-read-on-to-their-work.md), with 18 walks;
 - every resident way, and a rows scan in both states, were within their ranges, a count's capture of 10,000 resident
   partitions holding its loop 1.2 ms of its own cpu on both sides.
 
@@ -519,6 +526,8 @@ capture. No scan arm of any round had one.
 | `only_a_scan_pages_walk_asks_past_walk_max_limit` (`shoal-core` `shard/walk.rs` tests) | O186: a driver's or an admin read's walk is admitted past `WALK_MAX_LIMIT`, or an aggregate's refused past it |
 | `a_nan_makes_a_sum_nan_and_is_skipped_by_a_least_and_a_greatest` (`scan_aggregates.rs`) | A float's NaN is folded otherwise |
 | `a_sorted_partition_split_over_pages_is_counted_once` (`scan_aggregates.rs`) | A partition cut across pages is counted twice or partly |
+| `an_aggregates_page_reads_on_past_its_answer_bound` (`scan_aggregates.rs`) | [Resolved #479](../appendix/resolved/aggregate-pages-read-on-to-their-work.md): a page over a tablet past its 1 MiB answer bound ends there `AnswerBytes`, short of its work, or a sale is counted twice or missed where it reads on |
+| `an_aggregate_reads_on_inside_a_partition_it_cut` (`scan_aggregates.rs`) | Resolved #479: a page ends `AnswerBytes` at each cut of a sorted partition past its walk, or a reading is folded twice or missed where it goes on inside it |
 | `an_aggregate_resumed_or_split_folds_to_the_whole` (`scan_aggregates.rs`) | A resumed or split aggregate folds to another total, or a token of other terms resumes |
 | `an_aggregate_with_a_limit_or_in_partitions_is_refused_at_its_start` (`scan_aggregates.rs`) | A limit cuts partials, or partitions are asked |
 | `an_aggregate_is_held_to_its_principals_share_beside_a_scan` (`shoal/tests/scans.rs`) | An aggregate's pages escape F148's share |
@@ -539,5 +548,7 @@ capture. No scan arm of any round had one.
 - [F151](scan-wire-version.md), whose gate wire 20 follows.
 - [Resolved #429](../appendix/resolved/sub-walks-to-the-pages-bound.md) and
   [Resolved #430](../appendix/resolved/empty-answers-hold-their-place.md), found and fixed with it.
+- [Resolved #479, #493](../appendix/resolved/aggregate-pages-read-on-to-their-work.md), its page read on past a walk full
+  of its answer bound.
 - [The scans plan](../future-work/scans/whats-left-todo.md#aggregates-pushed-to-the-shards), where its steps are
   drawn.

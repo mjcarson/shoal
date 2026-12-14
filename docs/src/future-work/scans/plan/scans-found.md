@@ -2013,12 +2013,57 @@ nodes:
       - integration: { text: "After a restart whose log held deletes of archived sorted partitions' rows, at a budget that evicts everything, a scan of the table reads every partition from its archives within the eviction check's few seconds" }
   - id: "I479"
     title: "Item 479: an aggregate's page over a tablet past its answer bound ends there"
+    status: done
     needs: ["F156"]
-    docs: ["../../../appendix/known-issues.md#479-an-aggregates-page-over-a-tablet-past-its-answer-bound-ends-there-as-if-its-answer-were-full"]
+    docs: ["../../../appendix/resolved/aggregate-pages-read-on-to-their-work.md"]
     description:
       why: "Each walk of an aggregate's page is sized by its 1 MiB answer bound, and a walk whose next partition passes it ends full, which ends the page as `AnswerBytes` with three quarters of its 4 MiB of work left."
-      what: "An aggregate's page ends at its work or its deadline, never at an answer bound it has nothing of, so an aggregate over large tablets takes the pages its work allows."
-      details: "Found by O186's in-process A/B (2026-12-02): once O186's walks met their bytes before their limit, an archived count of 400,000 ticks took 14 pages a run against 4. Read from the source, the same holds on the tree before O186 for any aggregate over a tablet past 1 MiB, a tablet of 365-byte sales ending its page after about 2,870. O204's sizing of an aggregate's walk by its work would end it; short of that, an aggregate's page could read on after a full walk while its work has room, keeping F142's rule for a cut partition."
+      what: "An aggregate's page reads on past a walk full of its answer bound, inside a sorted partition it cut too, and ends at its work, its deadline, the budget or its tablets' end, so an aggregate over large tablets takes the pages its work allows."
+      details: "Found by O186's in-process A/B (2026-12-02): once O186's walks met their bytes before their limit, an archived count of 400,000 ticks took 14 pages a run against 4. Read from the source, the same holds on the tree before O186 for any aggregate over a tablet past 1 MiB, a tablet of 365-byte sales ending its page after about 2,870. Decided with the user (2026-12-13): an aggregate's page reads on after a full walk while its work has room, and inside a partition it cut too, the next walk going on from the cut's position (F142's resume). Filed beside it and fixed in the same change, item 493 (I493). Reproduced first: about 2.1 MiB of sales in one tablet, and a sensor of about 2 MiB, each took four pages, two ended `AnswerBytes`. The tests' first versions asked pages of 64 KiB of answer and passed on the unfixed tree: the client sends an aggregate's page with no answer bound (`ScanBuilder::start`), so it is always the default 1 MiB."
+    acceptance:
+      - integration: { text: "An aggregate over a tablet of small partitions past its 1 MiB answer bound reads on to its work, resident and archived; no page ends `AnswerBytes`, every page reads its tablets to their end, and every row is counted and folded once", test: "shoal/tests/scan_aggregates.rs::an_aggregates_page_reads_on_past_its_answer_bound", status: met }
+      - integration: { text: "An aggregate over a sorted partition past its walk's bytes reads on inside it from where its walk cut it, filtered and not, resident and archived; no page ends `AnswerBytes`, every page reads its tablets to their end, and every row is folded once", test: "shoal/tests/scan_aggregates.rs::an_aggregate_reads_on_inside_a_partition_it_cut", status: met }
+      - integration: { text: "A page in partitions still ends at a walk full of its answer bound, labelled `AnswerBytes`", test: "shoal/tests/scan_pages.rs::a_page_reads_its_shards_tablets_in_order_until_a_bound", status: met }
+      - performance: { text: "In process, an archived count of 400,000 ticks in four tablets takes the pages its work allows, about 4 a run rather than 14 (count-pages-archived)", metric: "count-pages-archived", at-most: 4 }
+    performance:
+      labels: ["Full walk ends the page", "Reads on to its work"]
+      note: "In process on europa (`what_a_count_of_small_partitions_costs`, release, 2026-12-13): 400,000 ticks in four tablets on the Optane XFS, the node's shards on cpus 8 and 9, the client under `taskset -c 12-14`, one process a side, each way the median of three runs; the commit before (`54e87946` with the tests) then the fix. In process a page is a loopback round trip, so ten fewer pages moved no time; the sum took 0.454 s against 0.451, and every resident way 4 pages either side."
+      metrics:
+        - name: an archived count of 400,000 ticks, pages a run
+          key: count-pages-archived
+          unit: pages
+          better: lower
+          before: 14
+          after: 4
+        - name: an archived sum of 400,000 ticks, pages a run
+          key: sum-pages-archived
+          unit: pages
+          better: lower
+          before: 14
+          after: 4
+        - name: an archived count of 400,000 ticks, seconds
+          key: tick-count-seconds-archived
+          unit: s
+          better: lower
+          before: 0.121
+          after: 0.122
+        - name: an archived count of 400,000 ticks, walks a run
+          key: count-walks-archived
+          unit: walks
+          better: lower
+          before: 16
+          after: 18
+  - id: "I493"
+    title: "Item 493: a filtered page cut inside a partition is labelled as if its deadline had passed"
+    status: done
+    needs: ["O188"]
+    docs: ["../../../appendix/resolved/aggregate-pages-read-on-to-their-work.md"]
+    description:
+      why: "A page in rows held to its spec on the loop that cuts a sorted partition ends there by F142's rule, but the full walk's arm leaves it unmarked full, so its page ends labelled `Deadline`."
+      what: "A page held to its spec on the loop that cuts a partition ends there labelled by the bound that sized its walk, `AnswerBytes` or `Work`."
+      details: "Found while planning I479 (2026-12-13), reading `PageTask::walk_span`'s full arm: since O188 a held page reads on past a walk full of its bytes unless its work sized the walk, and a cut walk cannot be read on (`can_read_on_held` is false inside a partition), so `read_tablet` returns the tablet left and the page's loop, finding no bound met and the page not full, names it `Deadline`. Filed and fixed in I479's change, as decided with the user. Reproduced first: a filtered scan of a document of 500 lines in pages of 64 KiB ended all six of its cut pages `Deadline`."
+    acceptance:
+      - integration: { text: "A filtered scan of rows over a sorted partition past its page's answer bound hands out every kept row once and ends no page `Deadline`", test: "shoal/tests/scan_rows.rs::a_filtered_page_cut_inside_a_partition_ends_by_its_bound", status: met }
   - id: "I480"
     title: "Item 480: shoalctl's view past 65,535 lines scrolls back and never reaches its end"
     status: done
@@ -2036,9 +2081,9 @@ nodes:
     helps: ["I479"]
     docs: ["../../../appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer"]
     description:
-      why: "An aggregate's page answers no body, yet each of its walks is sized by `read_chunk`, the fewer of its 1 MiB answer bound and its work left, and a walk that meets that bound ends its page with three quarters of its 4 MiB of work left (item 479)."
-      what: "An aggregate's walk is sized by the work its page has left, its draw from the scan budget judged apart, so its page ends at its work and takes fewer walks of a tablet."
-      details: "Found by O186's plan (2026-12-02), and filed apart from it as decided with the user. O186's A/B then showed what the bound costs past a walk: once its walks met their bytes before their limit, an archived count took 14 pages a run against 4, each ended full at its answer bound (I479). The tradeoff: a walk's draw is sized by the same `read_chunk`, so a walk sized by its work would draw up to 4 MiB of a shard's default 8 MiB scan budget, two aggregate pages in flight holding all of it. The draw would need sizing apart from the walk's byte bound, or a page of small partitions would shed other scans."
+      why: "An aggregate's page answers no body, yet each of its walks is sized by `read_chunk`, the fewer of its 1 MiB answer bound and its work left, so since item 479's fix its page reads a tablet in about four walks where its work would allow one, each a round trip of its shard's loop and a draw."
+      what: "An aggregate's walk is sized by the work its page has left, its draw from the scan budget judged apart, so its page reads its work in fewer walks of a tablet."
+      details: "Found by O186's plan (2026-12-02), and filed apart from it as decided with the user. O186's A/B then showed what the bound costs past a walk: once its walks met their bytes before their limit, an archived count took 14 pages a run against 4, each ended full at its answer bound (I479). Since I479 (2026-12-13) a walk full of that bound is read on from, past the partition that did not fit or inside the one it cut, so the page ends at its work: the archived count takes 4 pages a run again, in 18 walks. What is left is walks. The tradeoff: a walk's draw is sized by the same `read_chunk`, so a walk sized by its work would draw up to 4 MiB of a shard's default 8 MiB scan budget, two aggregate pages in flight holding all of it. The draw would need sizing apart from the walk's byte bound, or a page of small partitions would shed other scans."
   - id: "O205"
     title: "O205 A capture step encodes its small tablets' planned partitions"
     optional: true

@@ -520,6 +520,17 @@ impl WalkPage {
         self.next.is_some() && self.position.is_empty() && self.paced < PACED_BOUND
     }
 
+    /// Whether a scan's page answered as an aggregate can read its tablet on from where this walk stopped, full,
+    /// cut inside a partition or neither: such a page answers no body, so a walk full of the bytes its answer
+    /// bound sized it by ends nothing of its answer, and the page reads on, from inside a partition it cut at the
+    /// position it was cut at (F142), but for a device that held it back
+    /// ([item 479](../../../../docs/src/appendix/resolved/aggregate-pages-read-on-to-their-work.md))
+    #[must_use]
+    pub fn can_read_on_inside(&self) -> bool {
+        // as can_read_on, but for its bytes and its position
+        self.next.is_some() && self.paced < PACED_BOUND
+    }
+
     /// The page's partitions as an answer's body in partitions, the page's draw going with them
     ///
     /// Takes the partitions and the draw out of the page, leaving its figures - its cursor, its

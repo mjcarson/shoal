@@ -228,7 +228,10 @@ then carries half a page, and the scan asks about twice as many pages of it.
   a page reads no more than its work and a record past it looking
   ([Resolved #385](../appendix/resolved/position-search-bounded.md)).
 - **A page cut inside a partition ends there**: `next` is the partition's key and `position` is set,
-  and nothing after that partition is on the page.
+  and nothing after that partition is on the page. That is a walk's page. Since
+  [Resolved #479](../appendix/resolved/aggregate-pages-read-on-to-their-work.md) a scan's page answered as an aggregate
+  goes on inside the partition in its next walk, from that position (`resume`), as the scan's next page would; a
+  scan's page in rows or partitions ends there.
 - **A window's fold never passes the window's last record's last key** unless the window reaches the
   partition's end, or a fragment's rows would be handed out before the records they sort among.
 - **A page that may cut reads no partition ahead that it will not hand out whole.**
@@ -315,3 +318,5 @@ partitions, every range disjoint. An archived scan's wall time is its device's p
 - [F126](encodes-in-steps.md) and [F127](folds-in-steps.md), the steps and the fold it reuses
 - [O172](../appendix/optimizations.md#o172-a-partition-handed-out-part-way-under-an-overlay-or-fragments-reads-more-than-its-page), which bounds a page under an overlay or fragments by its window, and
   [item 476](../appendix/resolved/overlay-judged-with-its-archive.md), the overlay judged by its rows alone
+- [Resolved #479](../appendix/resolved/aggregate-pages-read-on-to-their-work.md), an aggregate's page going on inside
+  a partition its walk cut, in its next walk

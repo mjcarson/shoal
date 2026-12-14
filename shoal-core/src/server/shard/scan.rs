@@ -1147,7 +1147,9 @@ enum WalkedTablet {
     /// Read to its end
     Done,
     /// Left part way at this key, and whether it could be read on from there at once: it stopped at a
-    /// bound of its own, inside no partition and short of nothing its device held back (item 429)
+    /// bound of its own, inside no partition and short of nothing its device held back (item 429); an
+    /// aggregate's page also at a walk full of its bytes, and inside a partition it cut, from the page's
+    /// position ([item 479](../../../../docs/src/appendix/resolved/aggregate-pages-read-on-to-their-work.md))
     Left {
         /// Where it was left
         key: u64,
@@ -1570,6 +1572,11 @@ impl<D: ShoalDatabase> PageTask<D> {
     /// short of its work, if it did not read on
     /// ([item 429](../../../../docs/src/appendix/resolved/sub-walks-to-the-pages-bound.md)).
     ///
+    /// An aggregate's page answers no body, so it reads on from a walk full of its bytes too, and from inside
+    /// a partition its walk cut, the next walk going on from the position it was cut at as the scan's next
+    /// page would (F142): it ends only at its own bounds, its work among them, and at its tablets' end
+    /// ([item 479](../../../../docs/src/appendix/resolved/aggregate-pages-read-on-to-their-work.md)).
+    ///
     /// Returns whether the tablet was read to its end, left at a key, or refused where it stood.
     ///
     /// # Arguments
@@ -1589,8 +1596,10 @@ impl<D: ShoalDatabase> PageTask<D> {
         let mut resume = cursor
             .filter(|cursor| !cursor.position.is_empty())
             .map(|cursor| cursor.position.clone());
-        // the key this tablet's last walk left it at, once one has
+        // the key this tablet's last walk left it at, once one has, and where inside the partition at that
+        // key, if the walk cut it (item 479)
         let mut left = None;
+        let mut left_inside: Vec<u8> = Vec::new();
         loop {
             match self.walk_tablet(tablet, page, after, resume.take(), left).await? {
                 WalkedTablet::Done => return Ok(TabletRead::Done),
@@ -1600,11 +1609,18 @@ impl<D: ShoalDatabase> PageTask<D> {
                     // read on from where the walk stopped while it stopped at its own bound, moved, and no
                     // bound of the page is met; the page's progress moves first, so whatever stops the
                     // next walk ends the page at this key, its rows handed out once
-                    let moved = left.is_none_or(|last| key > last);
+                    // it moved to a later key, or on inside the partition at the same key, which only an
+                    // aggregate's page reads on inside: the walk's position is the page's since it was taken
+                    // (item 479)
+                    let moved = left.is_none_or(|last| key > last || (key == last && page.position != left_inside));
                     if again && moved && self.bound_met(page, deadline).is_none() {
                         page.reached = Some(key);
                         after = Some(key);
                         left = Some(key);
+                        left_inside.clone_from(&page.position);
+                        // a partition the walk cut is gone on inside from where it was cut, as the scan's
+                        // next page would go on (F142); one it left whole is read on past
+                        resume = (!left_inside.is_empty()).then(|| left_inside.clone());
                         continue;
                     }
                     return Ok(TabletRead::Left(key));
@@ -2192,6 +2208,13 @@ impl<D: ShoalDatabase> PageTask<D> {
     /// As [`PageTask::walk_tablet`], whose rules it keeps. A walk of named keys is left at the last of them
     /// it covered, in their order.
     ///
+    /// A walk that comes back full ends its page by the bound that sized it, its answer's bytes or its work,
+    /// unless the page reads on from it: a page whose rows are held to its spec on the loop from a walk full of
+    /// its bytes alone (O188), and a page answered as an aggregate from a walk full of its bytes or cut inside a
+    /// partition, since it holds nothing of its answer bound; either is full of its work alone
+    /// ([item 479](../../../../docs/src/appendix/resolved/aggregate-pages-read-on-to-their-work.md)). A page in
+    /// rows cut inside a partition always ends there (F142, item 493).
+    ///
     /// # Arguments
     ///
     /// * `tablet` - The tablet
@@ -2383,17 +2406,33 @@ impl<D: ShoalDatabase> PageTask<D> {
             Ok(read) => {
                 // a tablet left because the page had no room for its next partition, or inside
                 // one it cut, ended the page at its bytes whichever of them were the fewer (F142)
+                let aggregate = page.aggregate.is_some();
                 if read.full {
                     let answer_left = self.ask.answer_bytes.saturating_sub(page.bytes);
                     let work_left = self.ask.work.saturating_sub(page.work);
+                    // whether the page's work sized the walk: an aggregate's answer holds nothing, so its walk was
+                    // sized by its work wherever that was no more than its answer bound (item 479)
+                    let by_work = if aggregate {
+                        work_left <= answer_left
+                    } else {
+                        work_left < answer_left
+                    };
                     // a page whose rows are held to its spec on the loop counts a row dropped or projected
                     // there against its walk's bytes as its whole row, so a walk can come back full of rows
                     // that put almost nothing in its answer: such a page is full of its work alone, and reads
                     // on otherwise, its own bounds judging its answer after every walk
                     // ([O188](../../../../docs/src/appendix/optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond)'s side C)
                     let held = self.loop_spec(page).is_some();
-                    if !held || work_left < answer_left {
-                        page.ended = if work_left < answer_left {
+                    // a page answered as an aggregate holds nothing of its answer bound, so it is full of its work
+                    // alone, and reads on otherwise, inside a partition it cut too
+                    // ([item 479](../../../../docs/src/appendix/resolved/aggregate-pages-read-on-to-their-work.md))
+                    let reads_on = held || aggregate;
+                    // a page in rows cut inside a partition ends there, held to its spec or not, by the bound
+                    // that sized its walk (F142,
+                    // [item 493](../../../../docs/src/appendix/resolved/aggregate-pages-read-on-to-their-work.md))
+                    let cut = !read.position.is_empty() && !aggregate;
+                    if by_work || !reads_on || cut {
+                        page.ended = if by_work {
                             ScanEnded::Work
                         } else {
                             ScanEnded::AnswerBytes
@@ -2402,11 +2441,12 @@ impl<D: ShoalDatabase> PageTask<D> {
                     }
                 }
                 // whether it could be read on from where it stopped, judged before its partitions are taken: a
-                // page held to its spec on the loop reads on past a walk full of its bytes alone (O188)
-                let again = if read.full && !self.full {
-                    read.can_read_on_held()
-                } else {
-                    read.can_read_on()
+                // page held to its spec on the loop reads on past a walk full of its bytes alone (O188), and an
+                // aggregate's past one full of them or cut inside a partition (item 479)
+                let again = match (read.full && !self.full, aggregate) {
+                    (true, true) => read.can_read_on_inside(),
+                    (true, false) => read.can_read_on_held(),
+                    (false, _) => read.can_read_on(),
                 };
                 // read to its end, or left at a key
                 Ok(match self.take(page, read).await? {

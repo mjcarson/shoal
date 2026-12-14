@@ -88,7 +88,8 @@ cannot afford.
 
 **Reading on after a `full` walk.** A full walk's next partition does not fit what the page has left. Reading
 it on would hand it out whole, passing the page's answer bound by a partition, which only a page's first
-partition may do.
+partition may do. An aggregate's page has no answer to pass, so since
+[Resolved #479](aggregate-pages-read-on-to-their-work.md) it reads on after a full walk while its work has room.
 
 ## Invariants to uphold
 
@@ -101,9 +102,15 @@ partition may do.
   [O188](../optimizations.md#o188-a-resident-partitions-encode-step-costs-its-loop-about-half-a-microsecond) a page whose rows are held to its spec on the loop reads on from a walk full of its bytes alone, unless
   its work was the bound that walk met (`can_read_on_held`): such a walk counts each row it dropped or projected as its
   whole row, so it can be full while the page's answer holds almost nothing. Never from a cut, or a walk its device
-  held back.
+  held back. Since [Resolved #479](aggregate-pages-read-on-to-their-work.md) a page answered as an aggregate, which
+  holds nothing of its answer bound, reads on from a full walk unless its work was the bound that walk met
+  (`can_read_on_inside`), and from inside a partition its walk cut, the next walk going on from the cut's position;
+  never from a walk its device held back. A page in rows cut inside a partition ends there, held or not, by the
+  bound that sized its walk (item 493).
 - **Every further walk moves the page past where it stood**, or the page ends: a walk that leaves the tablet
-  where the last one did is never repeated.
+  where the last one did is never repeated. Since [Resolved #479](aggregate-pages-read-on-to-their-work.md) where
+  it stood is a key and, inside a partition an aggregate's walk cut, a position at it: a walk that reached the same
+  key at another position moved.
 - **A page's first draw and each walk's draw are sized by `read_chunk`**, one rule.
 
 ## Still open

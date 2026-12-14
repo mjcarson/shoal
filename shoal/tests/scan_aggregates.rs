@@ -10,7 +10,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 use shoal::aggregates::{AggregateKind, Aggregates, AggregateFields, Number, Partial};
 use shoal::client::{Errors, Shoal};
 use shoal::shared::placement::tablet_of;
-use shoal::shared::protocol::scan::TokenError;
+use shoal::shared::protocol::scan::{ScanEnded, TokenError};
 use shoal::shared::protocol::stats::ScanFigures;
 use shoal::shared::traits::PartitionKeySupport;
 use shoal::storage::FileSystem;
@@ -126,16 +126,20 @@ fn reading(sensor: u64, at: u64) -> Reading {
     }
 }
 
-/// The first ticks whose partitions lie in some tablets, in id order, each counting a function of its id
+/// The first ids whose partitions lie in some tablets, in id order
 ///
 /// One key in 4,096 lies in a given tablet, so a tablet of more partitions than a walk hands a page takes tens of
 /// millions of ids looked at: they are looked at in rounds, each split among a few threads.
 ///
 /// # Arguments
 ///
-/// * `count` - How many ticks
+/// * `count` - How many ids
 /// * `tablets` - The tablets they lie in
-fn ticks_in_tablets(count: usize, tablets: std::ops::Range<usize>) -> Vec<Tick> {
+/// * `key_of` - An id's partition key in its table
+fn ids_in_tablets<K>(count: usize, tablets: std::ops::Range<usize>, key_of: K) -> Vec<u64>
+where
+    K: Fn(&u64) -> u64 + Copy + Send,
+{
     // the ids a round looks at, and the threads it is split among
     const ROUND: u64 = 1 << 24;
     let threads = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get).min(8) as u64;
@@ -151,7 +155,7 @@ fn ticks_in_tablets(count: usize, tablets: std::ops::Range<usize>) -> Vec<Tick> 
                     let tablets = tablets.clone();
                     scope.spawn(move || {
                         (low..low + share)
-                            .filter(|id| tablets.contains(&tablet_of(Tick::get_partition_key_from_values(id))))
+                            .filter(|id| tablets.contains(&tablet_of(key_of(id))))
                             .collect::<Vec<u64>>()
                     })
                 })
@@ -164,9 +168,21 @@ fn ticks_in_tablets(count: usize, tablets: std::ops::Range<usize>) -> Vec<Tick> 
         ids.extend(found.into_iter().flatten());
         start += share * threads;
     }
-    // the first of them, each a tick
+    // the first of them
     ids.truncate(count);
-    ids.into_iter()
+    ids
+}
+
+/// The first ticks whose partitions lie in some tablets, in id order, each counting a function of its id
+///
+/// # Arguments
+///
+/// * `count` - How many ticks
+/// * `tablets` - The tablets they lie in
+fn ticks_in_tablets(count: usize, tablets: std::ops::Range<usize>) -> Vec<Tick> {
+    // the ids found, each a tick
+    ids_in_tablets(count, tablets, |id| Tick::get_partition_key_from_values(id))
+        .into_iter()
         .map(|id| Tick {
             id,
             n: (id % 13) as u32 + 1,
@@ -863,6 +879,215 @@ async fn a_count_past_walk_max_limit_in_one_tablet_is_every_row() -> Result<(), 
     let total = ticks_total(&client, Aggregates::new().sum(TickAggregate::N)).await?;
     assert_eq!((total.rows, total.sum(TickAggregate::N)), (rows, Some(Number::Int(summed))));
     assert_eq!(ticks_scanned(&client).await?, rows);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A node's scan figures once every page it answered is counted: a page is counted as its task ends, which
+/// may be a moment after its client has its answer, so two readings apart must agree
+///
+/// # Arguments
+///
+/// * `pool` - The node
+async fn settled(pool: &ShoalPool<TallyDb>) -> ScanFigures {
+    loop {
+        // two readings a little apart, the pages answered the same in both
+        let first = walks(pool);
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let second = walks(pool);
+        if first.client.answered == second.client.answered {
+            return second;
+        }
+    }
+}
+
+/// Why each of a node's scan pages ended since an earlier reading of its figures, once it has counted the
+/// pages a client took since then, each end's count in [`ScanEnded`]'s order
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `before` - Its figures before the pages were asked
+/// * `pages` - The pages the client took
+async fn ends_since(pool: &ShoalPool<TallyDb>, before: &ScanFigures, pages: u64) -> [u64; 6] {
+    // a page is counted as its task ends, a moment after its client may have its answer
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let now = walks(pool);
+        if now.client.answered - before.client.answered >= pages {
+            // each end's count since the earlier reading
+            return std::array::from_fn(|at| now.client.ended[at] - before.client.ended[at]);
+        }
+        assert!(std::time::Instant::now() < deadline, "the node counted {:?} of {pages} pages", now.client);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+/// Hold an aggregate's pages to its work: every page read its tablets to their end within its 4 MiB, so each
+/// ended `Tablets`, and none at the answer bound it holds nothing of
+///
+/// # Arguments
+///
+/// * `ended` - Why each of its pages ended, in [`ScanEnded`]'s order
+/// * `pages` - The pages it took
+/// * `case` - What it folded, for a failure's message
+fn assert_read_to_work(ended: [u64; 6], pages: u64, case: &str) {
+    // no page ended at its answer bound, which an aggregate's page holds nothing of
+    assert_eq!(ended[ScanEnded::AnswerBytes as usize - 1], 0, "{case}: pages ended {ended:?}");
+    // and every page read its tablets to their end, the rows of each executor under a page's work
+    assert_eq!(ended[ScanEnded::Tablets as usize - 1], pages, "{case}: {pages} pages ended {ended:?}");
+}
+
+/// The first sales whose partitions lie in one tablet, in id order
+///
+/// # Arguments
+///
+/// * `count` - How many sales
+/// * `tablet` - The tablet they lie in
+fn sales_in_tablet(count: usize, tablet: usize) -> Vec<Sale> {
+    // the ids found, each a sale
+    ids_in_tablets(count, tablet..tablet + 1, |id| Sale::get_partition_key_from_values(id))
+        .into_iter()
+        .map(sale)
+        .collect()
+}
+
+/// A count and every term of a set of sales, held to the sales written and to pages each read to its work
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `pool` - The node
+/// * `sales` - The sales written
+/// * `state` - Whether they are resident or archived, for a failure's message
+async fn sales_read_on(
+    client: &Shoal<TallyDbClient>,
+    pool: &ShoalPool<TallyDb>,
+    sales: &[Sale],
+    state: &str,
+) -> Result<(), TestError> {
+    // a count alone, then every term
+    for (way, asked) in [("count", Aggregates::new()), ("terms", every_term())] {
+        // the node's figures once every page asked before is counted
+        let before = settled(pool).await;
+        let mut running = client.aggregate(SaleScan::new(), asked).start().await?;
+        let total = running.total().await?;
+        let pages = running.stats().pages;
+        let ended = ends_since(pool, &before, pages).await;
+        // every sale counted once, and each term the client's own
+        assert_eq!(total.rows, sales.len() as u64, "{state} {way}: a sale was counted twice or missed");
+        if way == "terms" {
+            assert_totals(&total, sales);
+        }
+        // its pages ended at their tablets' end, never at an answer bound
+        assert_read_to_work(ended, pages, &format!("{state} {way}"));
+    }
+    Ok(())
+}
+
+/// An aggregate over a tablet of partitions past its pages' 1 MiB answer bound reads on to its work, resident and
+/// archived after a restart: about 2.1 MiB of sales in one tablet are counted and summed in one page of it, which
+/// ends at its tablets' end and never `AnswerBytes`, an answer bound it holds nothing of
+/// ([item 479](../../docs/src/appendix/resolved/aggregate-pages-read-on-to-their-work.md))
+#[tokio::test]
+async fn an_aggregates_page_reads_on_past_its_answer_bound() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let mut conf = utils::build_config(&temp_dir);
+    let (client, pool) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
+    // 6,000 sales of about 365 bytes in tablet 7: twice an aggregate's answer bound, half a page's work
+    let sales = sales_in_tablet(6_000, 7);
+    insert_sales(&client, &sales).await?;
+    // resident: every sale counted and folded from memory
+    sales_read_on(&client, &pool, &sales, "resident").await?;
+    // archived: after a restart that evicts what it archived, every sale read from its archive
+    pool.exit()?;
+    drop(client);
+    conf.resources.memory = 1;
+    let (client, pool) = utils::start_with_conf::<TallyDb>(conf).await?;
+    wait_sales_archived(&client, &pool).await?;
+    sales_read_on(&client, &pool, &sales, "archived").await?;
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// An aggregate of the readings, filtered to one kind in three and not, held to the readings it keeps and to
+/// pages each read to its work
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `pool` - The node
+/// * `readings` - The readings written
+/// * `state` - Whether they are resident or archived, for a failure's message
+async fn readings_read_on(
+    client: &Shoal<TallyDbClient>,
+    pool: &ShoalPool<TallyDb>,
+    readings: &[Reading],
+    state: &str,
+) -> Result<(), TestError> {
+    // every reading, and those of one kind in three
+    for kind in [None, Some(0u32)] {
+        let scan = match kind {
+            Some(kind) => ReadingScan::new().filters(ReadingFilter {
+                kind: Some(vec![kind]),
+                ..Default::default()
+            }),
+            None => ReadingScan::new(),
+        };
+        let kept: Vec<&Reading> = readings
+            .iter()
+            .filter(|reading| kind.is_none_or(|kind| reading.kind == kind))
+            .collect();
+        // the sum and greatest of each kept reading's time and the sum of its values
+        let asked = Aggregates::new()
+            .sum(ReadingAggregate::At)
+            .max(ReadingAggregate::At)
+            .sum(ReadingAggregate::Value);
+        // the node's figures once every page asked before is counted
+        let before = settled(pool).await;
+        let mut running = client.aggregate(scan, asked).start().await?;
+        let total = running.total().await?;
+        let pages = running.stats().pages;
+        let ended = ends_since(pool, &before, pages).await;
+        // every reading kept folded once
+        assert_eq!(total.rows, kept.len() as u64, "{state} {kind:?}: a reading was folded twice or missed");
+        let ats: i128 = kept.iter().map(|reading| i128::from(reading.at)).sum();
+        assert_eq!(total.sum(ReadingAggregate::At), Some(Number::Int(ats)), "{state} {kind:?}");
+        let most = kept.iter().map(|reading| reading.at).max().expect("a reading kept");
+        assert_eq!(total.max(ReadingAggregate::At), Some(Number::Int(i128::from(most))), "{state} {kind:?}");
+        let values: f64 = kept.iter().map(|reading| f64::from(reading.value)).sum();
+        let summed = total.sum(ReadingAggregate::Value).expect("a sum").as_f64();
+        assert!((summed - values).abs() < 1e-6, "{state} {kind:?}: the values summed to {summed}, not {values}");
+        // its pages ended at their tablets' end, never at an answer bound
+        assert_read_to_work(ended, pages, &format!("{state} {kind:?}"));
+    }
+    Ok(())
+}
+
+/// An aggregate over a sorted partition past its walks' 1 MiB reads on inside it from where each walk cut it,
+/// filtered and not, resident and archived after a restart: its about 2 MiB are folded in one page, which ends at
+/// its tablets' end and never `AnswerBytes`, and every reading is folded once
+/// ([item 479](../../docs/src/appendix/resolved/aggregate-pages-read-on-to-their-work.md))
+#[tokio::test]
+async fn an_aggregate_reads_on_inside_a_partition_it_cut() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let mut conf = utils::build_config(&temp_dir);
+    let (client, pool) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
+    // 2,000 readings of a kibibyte in one partition, cut by a walk of 1 MiB once or twice, and a few elsewhere
+    let mut readings: Vec<Reading> = (0..2_000).map(|at| reading(7, at)).collect();
+    readings.extend((0..50).map(|at| reading(8, at)));
+    insert_readings(&client, &readings).await?;
+    // resident: the partition cut a step of its encode at a time
+    readings_read_on(&client, &pool, &readings, "resident").await?;
+    // archived: after a restart that evicts what it archived, the partition cut a record at a time
+    pool.exit()?;
+    drop(client);
+    conf.resources.memory = 1;
+    let (client, pool) = utils::start_with_conf::<TallyDb>(conf).await?;
+    wait_readings_archived(&client, &pool).await?;
+    readings_read_on(&client, &pool, &readings, "archived").await?;
     pool.exit()?;
     drop(client);
     Ok(())

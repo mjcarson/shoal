@@ -626,6 +626,59 @@ async fn a_sorted_table_is_answered_in_rows_across_a_split_partition() -> Result
     Ok(())
 }
 
+/// A filtered page of a sorted table that cuts a partition ends there by the bound that sized its walk, its answer's
+/// bytes, never as if its deadline had passed, and every kept line is handed out once in sort order: a page whose rows
+/// are held to its filter on the loop reads on past a walk full of its bytes, but never from inside a partition
+/// ([item 493](../../docs/src/appendix/resolved/aggregate-pages-read-on-to-their-work.md))
+#[tokio::test]
+async fn a_filtered_page_cut_inside_a_partition_ends_by_its_bound() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let conf = utils::build_single_shard_config(&temp_dir);
+    let (client, pool) = utils::start_with_conf::<RowsDb>(conf).await?;
+    // a few small documents, and one of 500 lines of a kibibyte, cut by a walk of 64 KiB several times
+    let mut lines: Vec<Line> = (0..30).flat_map(|doc| (0..4).map(move |seq| line(doc, seq))).collect();
+    lines.extend((0..500).map(|seq| line(9000, seq)));
+    insert_lines(&client, &lines).await?;
+    // lines of one kind of three, in pages of 64 KiB of answer and the default work
+    let filter = LineFilter {
+        kind: Some(vec![1]),
+        ..Default::default()
+    };
+    let mut scan = Scan::of("Line", bytes_of(&LineScan::new().filters(filter).spec()));
+    scan.answer_bytes = 64 << 10;
+    let (pages, rows) = scan.whole::<Line>(&pool);
+    // the large document was cut, and every page that cut it ended at its answer's bytes, none at its deadline
+    let ended: Vec<(ScanEnded, bool, u64)> = pages
+        .iter()
+        .map(|page| (page.ended, !page.position.is_empty(), page.work))
+        .collect();
+    let cut: Vec<&ScanRead> = pages.iter().filter(|page| !page.position.is_empty()).collect();
+    assert!(cut.len() >= 3, "the large document was cut {} times: {ended:?}", cut.len());
+    assert!(
+        pages.iter().all(|page| page.ended != ScanEnded::Deadline),
+        "a page ended as if its deadline had passed: {ended:?}"
+    );
+    assert!(
+        cut.iter().all(|page| page.ended == ScanEnded::AnswerBytes),
+        "a page cut inside a partition ended by another bound than its walk's: {ended:?}"
+    );
+    // every kept line once, in sort order within its document
+    let mut by_doc: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for (key, row) in &rows {
+        assert_eq!(*key, row.get_partition_key());
+        assert_eq!(row.kind, 1);
+        by_doc.entry(row.doc).or_default().push(row.seq);
+    }
+    let expected: Vec<u64> = (0..500).filter(|seq| seq % 3 == 1).collect();
+    assert_eq!(by_doc.get(&9000), Some(&expected), "the large document's lines");
+    for doc in 0..30 {
+        assert_eq!(by_doc.get(&doc), Some(&vec![1]), "document {doc}");
+    }
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
 /// A page is refused by name when its body and its spec do not go together: partitions with a
 /// filter or a projection, rows with no spec, and a spec that is not its table's
 #[tokio::test]
