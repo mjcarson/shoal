@@ -1338,7 +1338,25 @@ async fn an_aggregate_with_a_limit_or_in_partitions_is_refused_at_its_start() ->
 ///
 /// * `runs` - How many runs
 /// * `read` - One run: its pages and its answers' bytes
-async fn timed<F, Fut>(runs: usize, mut read: F) -> Result<(std::time::Duration, u64, u64), TestError>
+async fn timed<F, Fut>(runs: usize, read: F) -> Result<(std::time::Duration, u64, u64), TestError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(u64, u64), TestError>>,
+{
+    // every run's time, the median of them
+    let (took, pages, bytes) = timed_runs(runs, read).await?;
+    Ok((took[runs / 2], pages, bytes))
+}
+
+/// Every run's time of one way of reading, least first, and what its last run's client was answered and how
+/// many pages it took
+/// ([O204](../../docs/src/appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer))
+///
+/// # Arguments
+///
+/// * `runs` - How many runs
+/// * `read` - One run: its pages and its answers' bytes
+async fn timed_runs<F, Fut>(runs: usize, mut read: F) -> Result<(Vec<std::time::Duration>, u64, u64), TestError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<(u64, u64), TestError>>,
@@ -1351,7 +1369,7 @@ where
         took.push(started.elapsed());
     }
     took.sort();
-    Ok((took[runs / 2], last.0, last.1))
+    Ok((took, last.0, last.1))
 }
 
 /// What every shard of a node's walk pages did since it started, read through each shard
@@ -1378,7 +1396,9 @@ fn walks(pool: &ShoalPool<TallyDb>) -> ScanFigures {
 /// [O185](../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)
 /// the reads they made of their archives' records and of their maps' runs; and since
 /// [O186](../../docs/src/appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions)
-/// their walks of a tablet and why each ended, and the map reads the scans' cache answered
+/// their walks of a tablet and why each ended, and the map reads the scans' cache answered; and since
+/// [O204](../../docs/src/appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer)
+/// what their devices held them for and what their tasks and merges spent
 #[derive(Debug, Clone, Copy)]
 struct LoopSteps {
     /// The walks of a tablet the pages took
@@ -1405,6 +1425,16 @@ struct LoopSteps {
     reads: u64,
     /// The reads of the archive maps' runs from the device
     map_reads: u64,
+    /// The scans' busy time on the node's devices, in microseconds (F128)
+    busy_us: u64,
+    /// The pages' takes that waited for their device's pace, and how long, in microseconds (O155)
+    take_waits: (u64, u64),
+    /// The scan reads that waited for a place among their device's reads in flight, and how long, in microseconds
+    read_waits: (u64, u64),
+    /// The cpu the pages' tasks spent, in nanoseconds
+    task_cpu_ns: u64,
+    /// The cpu the pages' merges spent, in nanoseconds
+    merge_cpu_ns: u64,
 }
 
 impl LoopSteps {
@@ -1430,6 +1460,12 @@ impl LoopSteps {
             captures_past: now.captures.past_cpu[0] - was.captures.past_cpu[0],
             reads: now.reads - was.reads,
             map_reads: now.map_reads - was.map_reads,
+            // the node's devices' figures, which every shard reads alike
+            busy_us: after.busy_us - before.busy_us,
+            take_waits: (after.take_waits - before.take_waits, after.take_wait_us - before.take_wait_us),
+            read_waits: (after.read_waits - before.read_waits, after.read_wait_us - before.read_wait_us),
+            task_cpu_ns: now.task_cpu_ns - was.task_cpu_ns,
+            merge_cpu_ns: now.merge_cpu_ns - was.merge_cpu_ns,
         }
     }
 }
@@ -1663,9 +1699,9 @@ async fn what_a_count_of_small_partitions_costs() -> Result<(), TestError> {
     let sale_rows = sales.len() as u64;
     let units: i128 = sales.iter().map(|sale| i128::from(sale.units)).sum();
     println!(
-        "| State | Way | Median seconds | Rows a second | Pages | Walks | Walks a page | Ended at limit | Ended at bytes | Ended at range | Ended short | Captures | Capture cpu µs | Captures past 100 µs | Archive reads | Map reads | Map reads cached |"
+        "| State | Way | Median seconds | Rows a second | Pages | Walks | Walks a page | Ended at limit | Ended at bytes | Ended at range | Ended short | Captures | Capture cpu µs | Captures past 100 µs | Archive reads | Map reads | Map reads cached | Slowest seconds | Device busy µs | Take waits | Take wait µs | Read waits | Read wait µs | Task cpu ms | Merge cpu ms |"
     );
-    println!("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+    println!("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
     let mut pool = Some(pool);
     let mut client = Some(client);
     for state in ["resident", "archived"] {
@@ -1683,7 +1719,7 @@ async fn what_a_count_of_small_partitions_costs() -> Result<(), TestError> {
         let node = pool.as_ref().expect("a node");
         // every tick handed out and decoded, the control: a page in rows keeps its walks' bound
         let before = walks(node);
-        let (took, pages, _) = timed(TICK_RUNS, || async {
+        let (took, pages, _) = timed_runs(TICK_RUNS, || async {
             let mut scan = client.scan(TickScan::new()).start().await?;
             let mut read = 0u64;
             while let Some(page) = scan.next_page().await {
@@ -1693,13 +1729,13 @@ async fn what_a_count_of_small_partitions_costs() -> Result<(), TestError> {
             Ok((scan.stats().pages, scan.stats().bytes))
         })
         .await?;
-        print_tick_way(state, "rows", took, rows, pages, LoopSteps::between(&before, &walks(node)));
+        print_tick_way(state, "rows", &took, rows, pages, LoopSteps::between(&before, &walks(node)));
         // a count alone, and a sum of every tick
         let ways: [(&str, Aggregates<TickAggregate>); 2] =
             [("count", Aggregates::new()), ("sum", Aggregates::new().sum(TickAggregate::N))];
         for (way, asked) in ways {
             let before = walks(node);
-            let (took, pages, _) = timed(TICK_RUNS, || {
+            let (took, pages, _) = timed_runs(TICK_RUNS, || {
                 let asked = asked.clone();
                 async move {
                     let mut running = client.aggregate(TickScan::new(), asked).start().await?;
@@ -1713,7 +1749,7 @@ async fn what_a_count_of_small_partitions_costs() -> Result<(), TestError> {
                 }
             })
             .await?;
-            print_tick_way(state, way, took, rows, pages, LoopSteps::between(&before, &walks(node)));
+            print_tick_way(state, way, &took, rows, pages, LoopSteps::between(&before, &walks(node)));
         }
         // a count alone and a sum of every sale packed four tablets deep, whose walks meet an aggregate's answer
         // bound at about a quarter of a page's work (O204)
@@ -1723,7 +1759,7 @@ async fn what_a_count_of_small_partitions_costs() -> Result<(), TestError> {
         ];
         for (way, asked) in ways {
             let before = walks(node);
-            let (took, pages, _) = timed(TICK_RUNS, || {
+            let (took, pages, _) = timed_runs(TICK_RUNS, || {
                 let asked = asked.clone();
                 async move {
                     let mut running = client.aggregate(SaleScan::new(), asked).start().await?;
@@ -1737,24 +1773,29 @@ async fn what_a_count_of_small_partitions_costs() -> Result<(), TestError> {
                 }
             })
             .await?;
-            print_tick_way(state, way, took, sale_rows, pages, LoopSteps::between(&before, &walks(node)));
+            print_tick_way(state, way, &took, sale_rows, pages, LoopSteps::between(&before, &walks(node)));
         }
     }
     pool.take().expect("a node").exit()?;
     Ok(())
 }
 
-/// Print one way's row of [`what_a_count_of_small_partitions_costs`]'s table, its walks and steps a run
+/// Print one way's row of [`what_a_count_of_small_partitions_costs`]'s table, its walks and steps a run, and
+/// since [O204](../../docs/src/appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer)
+/// its slowest run, what its devices held it for and its tasks' and merges' cpu
 ///
 /// # Arguments
 ///
 /// * `state` - Whether the rows were resident or archived
 /// * `way` - How they were read
-/// * `took` - The median run's wall time
+/// * `runs_took` - Every run's wall time, least first
 /// * `rows` - The rows read
 /// * `pages` - The pages its last run took
 /// * `steps` - What its runs walked, held their shards' loops for and read, every run's together
-fn print_tick_way(state: &str, way: &str, took: std::time::Duration, rows: u64, pages: u64, steps: LoopSteps) {
+fn print_tick_way(state: &str, way: &str, runs_took: &[std::time::Duration], rows: u64, pages: u64, steps: LoopSteps) {
+    // the median run's time, and the slowest's (O204)
+    let took = runs_took[runs_took.len() / 2];
+    let slowest = runs_took[runs_took.len() - 1];
     // every figure a run's, the runs' together divided among them
     let runs = TICK_RUNS as u64;
     #[allow(clippy::cast_precision_loss)]
@@ -1765,8 +1806,14 @@ fn print_tick_way(state: &str, way: &str, took: std::time::Duration, rows: u64, 
     // the captures' own cpu each, in microseconds
     #[allow(clippy::cast_precision_loss)]
     let capture_us = steps.capture_cpu_ns as f64 / steps.captures.max(1) as f64 / 1_000.0;
+    // the tasks' and merges' cpu a run, in milliseconds
+    #[allow(clippy::cast_precision_loss)]
+    let (task_ms, merge_ms) = (
+        steps.task_cpu_ns as f64 / runs as f64 / 1e6,
+        steps.merge_cpu_ns as f64 / runs as f64 / 1e6,
+    );
     println!(
-        "| {state} | {way} | {:.3} | {rate:.0} | {pages} | {} | {walks_a_page:.2} | {} | {} | {} | {} | {} | {capture_us:.1} | {} | {} | {} | {} |",
+        "| {state} | {way} | {:.3} | {rate:.0} | {pages} | {} | {walks_a_page:.2} | {} | {} | {} | {} | {} | {capture_us:.1} | {} | {} | {} | {} | {:.3} | {} | {} | {} | {} | {} | {task_ms:.2} | {merge_ms:.2} |",
         took.as_secs_f64(),
         steps.walks / runs,
         steps.ended_limit / runs,
@@ -1777,7 +1824,13 @@ fn print_tick_way(state: &str, way: &str, took: std::time::Duration, rows: u64, 
         steps.captures_past / runs,
         steps.reads / runs,
         steps.map_reads / runs,
-        steps.map_cached / runs
+        steps.map_cached / runs,
+        slowest.as_secs_f64(),
+        steps.busy_us / runs,
+        steps.take_waits.0 / runs,
+        steps.take_waits.1 / runs,
+        steps.read_waits.0 / runs,
+        steps.read_waits.1 / runs
     );
 }
 
