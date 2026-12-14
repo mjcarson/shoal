@@ -573,7 +573,7 @@ tracing:
 scans:                         # F116
   enabled: true
   pages_in_flight: 2
-  ceiling: 100MiB              # F119: a second, every shard's scans of one device together
+  ceiling: 100MiB              # F119: a second, every shard's scans of one device together; unset, 256MiB SSD, 100MiB disk (O208)
   trickle: 2MiB                # F119: a second, while a foreground read is in flight on the device
   device_time: 75ms            # F128: a device's busy time a second its scans take
   device_reads: 16             # F128: scan reads in flight on a device (O146); never under 4 (O155)

@@ -95,7 +95,8 @@ With the change the slower members held 13 tablets at most while the faster stoo
   lane runs short, leaving its back to stealers. It needs a rule for where the tail begins, and leaves 64 tablets a
   stream out of reach until then.
 - **Raising europa's byte ceiling.** It is what holds europa while it reads, but not what left it idle; filed apart as
-  [O208](../../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device).
+  [O208](../../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device),
+  applied since (2026-12-14).
 
 ## Invariants to uphold
 
@@ -113,8 +114,10 @@ With the change the slower members held 13 tablets at most while the faster stoo
   [O209](../../appendix/optimizations.md#o209-a-pages-map-reads-ahead-only-through-its-batch-which-o187-made-a-few-tablets).
 - **A page asks a few more times at the scan's tail**, its lanes nearly empty: Big alone took 1.7% more pages a
   million partitions.
-- **Europa is held by its byte ceiling throughout now**, 99 MiB a second while it reads
-  ([O208](../../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device)).
+- ~~**Europa is held by its byte ceiling throughout now**, 99 MiB a second while it reads~~
+  ([O208](../../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device)). Since
+  O208 a solid state device's ceiling is 256 MiB, and europa is held by its share, 117 MiB a second while it reads, Big
+  alone 1.130 times as fast on the cluster ([the record](../../../../shoal-spike-scan/results/o208/README.md)).
 - **Leaders answer more of a scan beside the cell**: 0.39 of its pages against 0.28, as europa, which leads most
   groups, takes the tail it leads once none it follows waits ([Q38](copies-two-ways.md)). On the lab that is the
   Optane, which carries both.

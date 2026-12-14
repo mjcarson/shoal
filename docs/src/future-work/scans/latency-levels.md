@@ -10,7 +10,8 @@ rests on, and [M40](milestones.md#m40-latency-levels-a-request-names) builds it.
 
 A scan is held to its pace whether anything competes with it or not. Three caps bind always:
 
-- **A device's byte ceiling**, 100 MiB a second for every shard's scans of it together
+- **A device's byte ceiling**, ~~100 MiB a second~~ since [O208](../../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device)
+  256 MiB a second of a solid state device and 100 MiB of a rotational one, for every shard's scans of it together
   ([F119](../../features/scan-pacing.md)).
 - **A device's time**, 75 ms of its busy time a second, at what the scans' own reads have shown a byte costs
   ([F128](../../features/device-time-pace.md)).

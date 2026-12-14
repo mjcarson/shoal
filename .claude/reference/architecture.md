@@ -886,7 +886,9 @@ go through `shoal`.**
   page's copy is checked before what its reads found**, so a page read across an install quarantines nothing.
   Since [F119](docs/src/features/scan-pacing.md) a scan page's
   archived reads take their bytes from their device's pace (`server/scans.rs`, set on each table's `ArchiveMap`): its
-  ceiling always and its trickle too while any shard has a foreground read in flight there. **A foreground read is
+  ceiling always and its trickle too while any shard has a foreground read in flight there. Since O208 a device's ceiling
+  is `scans.ceiling` where named, else by what the kernel says of its disk (`conf::scan_ceiling`: 256 MiB solid state,
+  100 MiB rotational), read once as `Paces::of` makes its pace. **A foreground read is
   counted from before it asks its device until its last byte is read, on its own shard's cache line, and never while
   its outcome waits to be sent**. Since [F128](docs/src/features/device-time-pace.md) its device time too, from a share
   of the device's busy time a second at what the scans' own reads have shown a byte costs (**every scan read charged
@@ -1089,7 +1091,7 @@ tracing:
 scans:                         # F116: a scan's walk pages, admitted apart from the drivers'
   enabled: true
   pages_in_flight: 2           # O198: four a place more wait in the shard's place queue
-  ceiling: 100MiB              # F119: a second, every shard's scans of one device together
+  ceiling: 100MiB              # F119: a second, every shard's scans of one device together; unset, 256MiB SSD, 100MiB disk (O208)
   trickle: 2MiB                # F119: a second, while a foreground read is in flight on the device
   device_time: 75ms            # F128: a device's busy time a second its scans take, at what their reads show a byte costs
   device_reads: 16             # F128: scan reads in flight on a device at once (O146); never under 4 (O155)

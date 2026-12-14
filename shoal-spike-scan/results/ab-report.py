@@ -596,6 +596,8 @@ def pace_rows(label, capture):
             rows.append({
                 "round": label, "arm": arm_id, "member": host,
                 "partitions/s": partitions,
+                # the scans' busy time on its devices a second over the arm, against their share of 75 ms (O208)
+                "busy ms a second": moved("busy_us") / 1000 / secs,
                 "busy ms a MiB": moved("busy_us") / 1000 / (byte_count / (1 << 20)) if byte_count else None,
                 "KiB a read": byte_count / 1024 / reads if reads else None,
                 "reads/s": reads / secs,
@@ -630,8 +632,10 @@ def pace(dirs):
     rows = []
     for root in dirs:
         setting = os.path.basename(os.path.dirname(os.path.normpath(root))) or root
-        for round_, _, capture in rounds(root, "big"):
-            rows.extend(pace_rows(f"{setting} r{round_}", capture))
+        for round_, side, capture in rounds(root, "big"):
+            # an A/B round names its side, so a side's rows are read together (O208)
+            label = f"{setting} r{round_}" if side == "?" else f"{setting} r{round_} {side}"
+            rows.extend(pace_rows(label, capture))
     if not rows:
         sys.exit(f"no big rounds under {dirs}")
     names = [name for name in rows[0] if name not in ("round", "arm", "member")]

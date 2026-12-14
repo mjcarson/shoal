@@ -25,7 +25,9 @@ step.
 second that its node's scans may take of it together (`scans.device_time`, 75 ms unless set). It
 holds a tenth of that at once. A scan's read takes its device time from the share before it is
 issued, at what a byte of the device costs. On the lab's devices that is about 32 MiB a second of a
-970 EVO, 115 MiB of the Optane (which the byte ceiling holds to 100) and under one of a disk.
+970 EVO, 115 MiB of the Optane (which ~~the byte ceiling holds to 100~~ a solid state device's byte ceiling of 256
+MiB leaves to its share since [O208](../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device),
+where 100 held it) and under one of a disk.
 
 **What a byte costs is learned from the scans' own reads.** A device is busy for its scans while any
 scan read is in flight on it. Reads in flight together are counted once, as a device counts its own
@@ -123,7 +125,9 @@ both new settings through to every node's file as written
   minutes, while the cost still climbs against a device that stays slower.
 - **The byte ceiling stays the bound.** A cost learned on a cold device, or beside a foreground that
   slowed every read, can be wrong either way, and the ceiling bounds the scans whatever the cost
-  says.
+  says. Since [O208](../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device)
+  its default is by what the kernel says of the device's disk, 256 MiB a solid state one and 100 MiB a rotational
+  one, never by the cost a byte, which a wrong cost would lift with the share.
 - **A group a take, never a read alone.** A read paced alone goes out alone once the share binds,
   so the share would be spent on one read's latency after another, the most a device can be shown
   to cost a byte. A group of the reads the device holds in flight spends it as the device spends its
@@ -162,7 +166,10 @@ both new settings through to every node's file as written
 - **A byte ceiling of 32 MiB a second** (the plan's second choice). It is X18's figure for one kind
   of device: 75 ms a second of a 970 EVO, 21 ms of the Optane, and more than a disk's whole time.
 - **A byte ceiling for each class of device, set by the operator**: an operator would have to know
-  what each device costs a byte, at the runs a scan reads.
+  what each device costs a byte, at the runs a scan reads. ~~Still rejected~~ Since
+  [O208](../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device) the
+  ceiling's default follows what the kernel says of the disk, measured beside the cell on the lab, and the operator
+  sets nothing; a ceiling named in `scans.ceiling` is still every device's.
 - **The device's own busy time from `/proc/diskstats`**: it counts every reader, the WAL's flushes
   and every get, so a scan would be charged for its foreground's time. It also needs a path to name
   a block device.

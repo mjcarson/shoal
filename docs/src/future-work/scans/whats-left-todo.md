@@ -571,7 +571,10 @@ asks twice the tablets its last page read into, 4 to 64. On M23's Big rounds, fo
 them, Big alone read 1.31 times as many partitions a second and a whole scan beside the cell took 0.49 of the time,
 the cell unmoved. Europa answered 0.72 of the pages and stood idle for none of a scan. Two optimizations were found
 on the way and wait beside the rest: O208, europa's byte ceiling, one figure for every device; and O209, a smaller
-batch reading less of a Zen1 member's map ahead, 2.2% of its partitions a second.
+batch reading less of a Zen1 member's map ahead, 2.2% of its partitions a second. **O208 was applied on 2026-12-14**
+([the record](../../../../shoal-spike-scan/results/o208/README.md)): a device's ceiling follows what the kernel says of
+its disk, 256 MiB a solid state one and 100 MiB a rotational one, and on the same Big rounds europa read at its share,
+117 MiB a second, Big alone 1.130 times as fast, the cell's p99s beside the scan overlapping.
 
 **X40 is reported and saved positions are built** (2026-11-15, [the record](saved-positions-priced.md),
 [F150](../../features/saved-positions.md)), both boxes green. At the depth a lab-sized node holds of the smallest

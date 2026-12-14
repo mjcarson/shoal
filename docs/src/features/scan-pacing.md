@@ -7,7 +7,9 @@ from its trickle, `scans.trickle`, as well while one does. Every partition read 
 makes is counted in flight on its device from before it asks for a byte until its last is read. So a
 scan reads a device as fast as its ceiling allows while the device has nothing else to read, slows
 to its trickle the moment a get needs it, and never stops altogether. Unless named, the ceiling is
-100 MiB a second and the trickle 2 MiB, ~~both provisional until X18~~ kept by M23 as the bounds
+~~100 MiB a second~~ 256 MiB a second of a device the kernel calls solid state and 100 MiB of a rotational disk
+since [O208](../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device),
+and the trickle 2 MiB, ~~both provisional until X18~~ kept by M23 as the bounds
 under a share of each device's busy time, 75 ms a second, since [F128](device-time-pace.md). A driver's page
 reads as fast as it always did.
 
@@ -86,12 +88,13 @@ beside the wait for a capture ([F115](bench-scans.md)).
 
 | Setting | Means | Default |
 | --- | --- | --- |
-| `scans.ceiling` | Bytes a second every shard's scans read of one device together | 100 MiB, ~~provisional until [X18](../future-work/scans/spikes.md#x18-table-reads-paced-by-idle-time)~~ the bound under the share since [F128](device-time-pace.md) |
+| `scans.ceiling` | Bytes a second every shard's scans read of one device together, named for every device | ~~100 MiB~~ by what the kernel says of the device's disk since [O208](../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device): 256 MiB a solid state one, 100 MiB a rotational one. ~~Provisional until [X18](../future-work/scans/spikes.md#x18-table-reads-paced-by-idle-time)~~ the bound under the share since [F128](device-time-pace.md) |
 | `scans.trickle` | Bytes a second they read of it while a foreground read is in flight on it | 2 MiB, ~~provisional until X18~~ kept by F128 |
 
 Both are sizes (`50MiB`, `512KiB`). A node that answers scans refuses to start with either at zero,
 since a scan reading at none would never end, or with a trickle past its ceiling, since every
-trickled byte is drawn from the ceiling too.
+trickled byte is drawn from the ceiling too. With no ceiling named, the trickle is held to the
+smaller of the two a device could get, a rotational disk's (O208).
 
 Since F128 two more settings join them: `scans.device_time`, the share of each device's busy time a
 second (75 ms), and `scans.device_reads`, the scan reads in flight on a device at once (~~four~~ sixteen since [O146](../appendix/optimizations.md#o146-four-scan-reads-a-device-held-a-scan-alone-to-two-thirds-of-its-rate), never fewer than four since [O155](../appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold)).
@@ -167,6 +170,9 @@ The two are kept apart, and the limitation is recorded.
 - **A device is its device number.** A btrfs subvolume or a stack of device-mapper targets can give
   one disk two numbers, and so two paces; and a table root on a pool device's disk is paced apart
   from that device's recovery ceiling.
+- **A device's ceiling knows only whether its disk is rotational** (O208). The probe tells a disk
+  from a solid state device and nothing finer, so an Optane and a 970 EVO take one default, 256 MiB;
+  the 970 EVO's share holds it far under that.
 - ~~**The index pages a page's view reads are not paced**; they are read before its steps, in its read
   task, as F117 left them. M23's plan step reads them.~~ Since
   [Resolved #392](../appendix/resolved/scan-map-reads-paced-and-read-ahead.md) they are: a scan page's
@@ -255,6 +261,13 @@ plan's to decide~~ M23's plan, with the user on 2026-10-31, kept both and bounde
 of each device's busy time as well, 75 ms a second ([F128](device-time-pace.md),
 [Q34](../future-work/scans/contract.md#questions-to-answer)).
 
+**A solid state device's ceiling past its share** ([O208](../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device),
+2026-12-14): under the share the 100 MiB ceiling bound one device on the lab, europa's Optane, busy 63 ms a second of
+its 75 while it read a scan of Big. With every member at 256 MiB it read at its share, 117 MiB a second, Big alone
+read 1.130 times as many partitions a second on the cluster, and the cell's p99s beside the scan overlapped
+([the record](../../../shoal-spike-scan/results/o208/README.md)). So a solid state device's default is 256 MiB since,
+and a rotational disk's stays 100.
+
 ## Tests
 
 | Test | Proves |
@@ -264,7 +277,8 @@ of each device's busy time as well, 75 ms a second ([F128](device-time-pace.md),
 | `every_shard_on_a_device_shares_its_pace` (same) | Every shard asking for one device is handed one pace, a path not made yet its parent's |
 | `a_page_waits_for_its_trickle_while_a_read_is_in_flight` (same) | A page's ~~credits~~ chunks come at the trickle while a read is in flight, at once while none is, and only a page that waited says so |
 | `a_ceiling_holds_no_more_than_its_burst` (`shoal-core/src/server/devices/mod.rs`) | A bucket made with less than a second's worth holds no more, a request past it takes all of it, and a refund is held again up to it; `a_ceiling_lets_its_rate_through_and_no_more` holds the object store's ceiling unchanged |
-| `a_scans_pace_is_read_as_sizes_and_refused_where_it_reads_nothing` (`shoal-core/src/server/conf.rs`) | The defaults, a pace read as sizes, and a pace of nothing or a trickle past its ceiling refused by name |
+| `a_scans_pace_is_read_as_sizes_and_refused_where_it_reads_nothing` (`shoal-core/src/server/conf.rs`) | The defaults, a pace read as sizes, and a pace of nothing or a trickle past its ceiling refused by name; since O208 no ceiling named by default, a named one every device's, and a trickle past a disk's refused |
+| `a_devices_ceiling_follows_what_the_kernel_says_of_it` (`shoal-core/src/server/scans.rs`) | O208: a device's pace takes 256 MiB on a solid state disk and 100 MiB on a rotational one unless a ceiling is named for every device |
 | `scan_pages_add_and_summarize_by_member` (`shoal-loadgen/src/window.rs`) | The bench keeps a page's paced time by member and summarizes it |
 
 `faults::hold_partition_reads(table, held)` holds a table's partition reads in flight on their

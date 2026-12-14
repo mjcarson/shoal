@@ -269,7 +269,7 @@ each key as a node's `shoal.yml` writes it under `scans`
 
 ```yaml
 scans:
-  ceiling: 64MiB          # a second, every shard's scans of one device together; 100MiB unless set
+  ceiling: 64MiB          # a second, every shard's scans of one device together, named for every device; unset, 256MiB a solid state device and 100MiB a rotational one (O208)
   trickle: 4MiB           # a second, while a get or a write is reading the device; 2MiB unless set
   device_time: 50ms       # a device's busy time a second the scans take of it; 75ms unless set
   device_reads: 8         # scan reads in flight on a device at once; 16 unless set, never under 4
