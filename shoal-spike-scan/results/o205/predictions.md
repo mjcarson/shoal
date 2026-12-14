@@ -50,13 +50,13 @@ Otherwise the result goes to the user before anything is applied.
 
 ## In process
 
-**The harness.** `what_a_sparse_scan_costs` (`shoal/tests/scan_pages.rs`, ignored), as O174 ran it:
+**The harness.** [`what_a_sparse_scan_costs`](code:shoal/tests/scan_pages.rs::what_a_sparse_scan_costs) (`shoal/tests/scan_pages.rs`, ignored), as O174 ran it:
 
 - One shard, and an unsorted table of 256 items, each alone in a tablet of its own.
 - Scanned whole in partitions at a page's default bounds, three runs a way: resident, then archived after two
   restarts and a third at `memory = 1` once every row was evicted.
 - Each state on an idle loop and on a busy one: every second-inbox step paced as a never-idle loop's
-  (`faults::force_idle_steps`), beside four tasks each keeping a get in flight.
+  ([`faults::force_idle_steps`](code:shoal-core/src/server/faults.rs::force_idle_steps)), beside four tasks each keeping a get in flight.
 - Side B's harness also prints the partitions its capture steps encoded (`capture_encoded`), which side A's has no
   figure for.
 
