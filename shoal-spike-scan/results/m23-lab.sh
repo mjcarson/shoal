@@ -531,11 +531,14 @@ build_ok() {
     [ -z "$(git -C "$BUILD" status --porcelain --untracked-files=no)" ] || die "$BUILD has uncommitted changes"
 }
 
-# X16's schema's programs built for the Zen1 hosts in the exit's worktree, from its own target dir
+# X16's schema's programs built for the Zen1 hosts in the exit's worktree, from its own target dir, as one codegen
+# unit unless CARGO_PROFILE_RELEASE_CODEGEN_UNITS names another, so two sides' builds differ only by their change
+# (ab-one-codegen-unit, 2026-12-14)
 cmd_build() {
     [ -d "$BUILD" ] || die "no worktree at $BUILD: \`git worktree add --detach $BUILD <commit>\` beside a glommio link at $LAB/glommio"
     [ -e "$LAB/glommio" ] || die "no glommio at $LAB/glommio: link it to the repository's sibling checkout"
     (cd "$BUILD" && CARGO_TARGET_DIR="$BUILD/target/deploy" RUSTFLAGS="-C target-cpu=znver1" \
+        CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}" \
         cargo build -q --release -p shoal-spike-scan) || die "the build failed"
     sha256sum "$BUILD/target/deploy/release/x16-node" "$BUILD/target/deploy/release/x16"
 }
