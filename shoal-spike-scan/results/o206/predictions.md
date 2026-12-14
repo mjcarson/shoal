@@ -2,8 +2,8 @@
 
 ## The candidate (chosen with the user, 2026-12-14)
 
-**Small roots laid into their body's buffers.** `PartitionBody::into_range` copies each root of at most
-`LAID_ROOT_MOST` (2 KiB) into the body's own buffers, behind its head and before its padding, so a run of small
+**Small roots laid into their body's buffers.** [`PartitionBody::into_range`](code:shoal-core/src/server/tables/walk/body.rs::PartitionBody::into_range) copies each root of at most
+[`LAID_ROOT_MOST`](code:shoal-core/src/server/tables/walk/body.rs::LAID_ROOT_MOST) (2 KiB) into the body's own buffers, behind its head and before its padding, so a run of small
 partitions is one part a 64 KiB buffer, as a rows body's chunks are. A root past the bound is still written from where
 it lies, as O175 left every root.
 
