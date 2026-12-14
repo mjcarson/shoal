@@ -2216,7 +2216,17 @@ nodes:
     description:
       why: "A table's filter matches each row against each field's values by a linear search (`iter().any`, `shoal-derive/src/tables.rs`), so a scan whose filter names thousands of values compares every row it reads against every one."
       what: "A filter's values are looked up rather than searched, once its spec is read, so a long filter costs a row about what a short one does."
-      details: "Found by reading while building O176's harness (2026-12-03). Nothing is built or measured for it; its benchmark is `what_a_spec_costs` (`shoal/tests/scan_cpu.rs`) with the titles checked first."
+      details: "Found by reading while building O176's harness (2026-12-03). Decided with the user (2026-12-14): scans, gets and conditions are in scope, a condition (and an unsorted exists) judging one row through the line search, since a lookup built for one row never pays; the A/B in process on mimalloc alone, as O176's was (`what_a_spec_costs`, `shoal/tests/scan_cpu.rs`), with ways of titles alone (3, 30, 300, 3,000), of 10,000 kinds and of a get of 10,000 items by 3 and 3,000 titles, by a rule written before either side runs (`shoal-spike-scan/results/o207/predictions.md`)."
+    acceptance:
+      - unit: "A filter field's lookup holds exactly what a line search of its values holds: strings and integers, owned and archived rows, duplicate values, an empty list and values that collide"
+      - unit: "The derive holds a filter field's values for lookup only past its type's measured cut-over, and never a type it does not know by name (a bool, a date)"
+      - integration: "A scan in rows and an aggregate under a filter of 3,000 titles keep exactly the rows the titles name, resident and archived"
+      - integration: "A sorted and an unsorted get, and a sorted exists, under a filter of 3,000 values keep exactly what the values name, resident and archived"
+      - integration: "A conditional write whose condition names 3,000 values judges its one row as one naming a few does, by the line search"
+      - performance: "In process, a resident scan in rows of 200,000 64 B items filtered by 3,000 titles alone costs its shard less cpu a page than the commit before, the ranges disjoint: at most side A's least (spec-titles-3000-cpu-page)"
+      - performance: "On side B, the 3,000-titles-alone way costs its shard at most 1.1 times what the 3-titles-alone way does a page, medians, and the 10,000-kinds way at most 1.1 times the one-kind way (spec-titles-3000-over-3)"
+      - performance: "No way of the harness, scan or get, is slower than the commit before beyond its ranges, by its shard's cpu or its wall time"
+      - performance: "The cut-over is measured: what_a_lookup_costs prints a line search's and a lookup's ns a row by the values a filter names, for strings and integers, and each type's LISTED_MOST is set from it"
   - id: "O208"
     title: "O208 A device's scan byte ceiling is one figure whatever the device"
     optional: true

@@ -753,38 +753,100 @@ async fn what_a_body_in_partitions_costs() -> Result<(), TestError> {
 /// The kind every filter of O176's harness keeps, one in a hundred
 const SPEC_KIND: u32 = 7;
 
-/// The ways O176's harness reads the table, each in rows at a page's default bounds or as an aggregate:
-/// the titles its filter names beside its kind, if it names a filter
-const SPEC_WAYS: [(&str, Option<usize>, bool); 5] = [
-    ("no filter", None, false),
-    ("one kind", Some(0), false),
-    ("one kind, 300 titles", Some(300), false),
-    ("one kind, 3,000 titles", Some(3_000), false),
-    ("aggregate, one kind, 3,000 titles", Some(3_000), true),
+/// The titles a filter of titles alone names that the table holds, the rest past its last item (O207)
+const SPEC_HELD_TITLES: usize = 3;
+
+/// The items each of O207's gets names, the table's first
+const SPEC_GET_ITEMS: u64 = 10_000;
+
+/// The gets a run of one of O207's get ways sends, one after the other
+const SPEC_GETS: u64 = 20;
+
+/// The filter one of O176's or O207's ways names
+#[derive(Debug, Clone, Copy)]
+enum SpecFilter {
+    /// No filter, every row kept
+    Nothing,
+    /// One kind and as many titles of its items, the titles checked only for the kind's rows (O176)
+    KindAndTitles(usize),
+    /// Titles alone, checked for every row: three the table holds and the rest past its last item, so
+    /// every count keeps the same rows
+    /// ([O207](../../docs/src/appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row))
+    Titles(usize),
+    /// Kinds alone: the one kind and the rest kinds no item has, so every count keeps the kind's rows (O207)
+    Kinds(usize),
+}
+
+/// How one of O176's or O207's ways reads the table
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpecRead {
+    /// Scanned whole in rows at a page's default bounds
+    Rows,
+    /// Scanned whole as a sum of its rows' kinds
+    Aggregate,
+    /// Got by its first items, a get at a time (O207)
+    Gets,
+}
+
+/// The ways O176's and O207's harness reads the table: O176's five, then O207's filters of titles alone,
+/// of many kinds, and gets by titles alone
+const SPEC_WAYS: [(&str, SpecFilter, SpecRead); 12] = [
+    ("no filter", SpecFilter::Nothing, SpecRead::Rows),
+    ("one kind", SpecFilter::KindAndTitles(0), SpecRead::Rows),
+    ("one kind, 300 titles", SpecFilter::KindAndTitles(300), SpecRead::Rows),
+    ("one kind, 3,000 titles", SpecFilter::KindAndTitles(3_000), SpecRead::Rows),
+    ("aggregate, one kind, 3,000 titles", SpecFilter::KindAndTitles(3_000), SpecRead::Aggregate),
+    ("3 titles", SpecFilter::Titles(3), SpecRead::Rows),
+    ("30 titles", SpecFilter::Titles(30), SpecRead::Rows),
+    ("300 titles", SpecFilter::Titles(300), SpecRead::Rows),
+    ("3,000 titles", SpecFilter::Titles(3_000), SpecRead::Rows),
+    ("10,000 kinds", SpecFilter::Kinds(10_000), SpecRead::Rows),
+    ("gets, 3 titles", SpecFilter::Titles(3), SpecRead::Gets),
+    ("gets, 3,000 titles", SpecFilter::Titles(3_000), SpecRead::Gets),
 ];
 
-/// A filter of one kind and some titles: the titles of the kind's first items the table holds, then
-/// titles past the table's last item, which match nothing
+/// The filter one of the harness's ways names, if it names one
 ///
 /// # Arguments
 ///
-/// * `titles` - How many titles it names, none for the kind alone
+/// * `shape` - What the filter names
 /// * `count` - The rows the table holds
-fn spec_filter(titles: usize, count: u64) -> ItemFilter {
-    // the kind's items in id order, then ids the table never held
-    let held = (u64::from(SPEC_KIND)..count).step_by(100);
-    let named: Vec<String> = held
-        .chain(count..)
-        .take(titles)
-        .map(|id| format!("item {id}"))
-        .collect();
-    ItemFilter {
-        kind: Some(vec![SPEC_KIND]),
-        title: (titles > 0).then_some(named),
+fn spec_filter(shape: SpecFilter, count: u64) -> Option<ItemFilter> {
+    // the titles of the kind's items in id order, then of ids the table never held
+    let titles = |held: usize, titles: usize| -> Vec<String> {
+        (u64::from(SPEC_KIND)..count)
+            .step_by(100)
+            .take(held)
+            .chain(count..)
+            .take(titles)
+            .map(|id| format!("item {id}"))
+            .collect()
+    };
+    match shape {
+        SpecFilter::Nothing => None,
+        // one kind, and as many of its items' titles as the table holds before any past it
+        SpecFilter::KindAndTitles(named) => Some(ItemFilter {
+            kind: Some(vec![SPEC_KIND]),
+            title: (named > 0).then(|| titles(named, named)),
+        }),
+        // the same few held titles whatever the count, the rest matching nothing
+        SpecFilter::Titles(named) => Some(ItemFilter {
+            kind: None,
+            title: Some(titles(SPEC_HELD_TITLES, named)),
+        }),
+        // the one kind, then kinds past the hundred the items take
+        SpecFilter::Kinds(named) => {
+            // every kind past the one held is one no item has
+            let absent = (100u32..).take(named.saturating_sub(1));
+            Some(ItemFilter {
+                kind: Some(std::iter::once(SPEC_KIND).chain(absent).collect()),
+                title: None,
+            })
+        }
     }
 }
 
-/// Scan the table whole one of O176's ways through the client, over its connection to the node, and
+/// Read the table one of O176's or O207's ways through the client, over its connection to the node, and
 /// say what the run cost the node, as one JSON line
 ///
 /// # Arguments
@@ -792,38 +854,63 @@ fn spec_filter(titles: usize, count: u64) -> ItemFilter {
 /// * `client` - The client
 /// * `pool` - The node
 /// * `labels` - The run's way and its number
-/// * `filter` - The scan's filter, if it names one
-/// * `aggregate` - Whether the scan is a sum of its rows' kinds rather than its rows
+/// * `filter` - The way's filter, if it names one
+/// * `reading` - Whether the way scans in rows, sums or gets, and the items each get names
 /// * `kept` - The rows the way keeps
 async fn spec_run(
     client: &Shoal<ExecDbClient>,
     pool: &ShoalPool<ExecDb>,
     labels: (&str, usize),
     filter: Option<ItemFilter>,
-    aggregate: bool,
+    reading: (SpecRead, u64),
     kept: u64,
 ) -> Result<serde_json::Value, TestError> {
+    let (reading, items) = reading;
     let (way, run) = labels;
     // the scan as its way asks it
-    let ask = match filter {
+    let ask = match filter.clone() {
         Some(filter) => ItemScan::new().filters(filter),
         None => ItemScan::new(),
+    };
+    // and the gets, built before the run so it times only their sends
+    let gets: Vec<ItemGet> = match reading {
+        SpecRead::Gets => (0..SPEC_GETS)
+            .map(|_| {
+                let get = ItemGet::new((0..items).collect());
+                match filter.clone() {
+                    Some(filter) => get.filters(filter),
+                    None => get,
+                }
+            })
+            .collect(),
+        SpecRead::Rows | SpecRead::Aggregate => Vec::new(),
     };
     let before = walks(pool);
     let cpu_before = shards_cpu();
     let started = Instant::now();
-    // every row the way keeps, handed out a page at a time or folded into a sum
-    let read = if aggregate {
-        let asked = shoal::aggregates::Aggregates::new().sum(ItemAggregate::Kind);
-        let mut running = client.aggregate(ask, asked).start().await?;
-        running.total().await?.rows
-    } else {
-        let mut scan = client.scan(ask).start().await?;
-        let mut read = 0u64;
-        while let Some(paged) = scan.next_page().await {
-            read += paged?.len() as u64;
+    // every row the way keeps, handed out a page at a time, folded into a sum or got
+    let read = match reading {
+        SpecRead::Aggregate => {
+            let asked = shoal::aggregates::Aggregates::new().sum(ItemAggregate::Kind);
+            let mut running = client.aggregate(ask, asked).start().await?;
+            running.total().await?.rows
         }
-        read
+        SpecRead::Rows => {
+            let mut scan = client.scan(ask).start().await?;
+            let mut read = 0u64;
+            while let Some(paged) = scan.next_page().await {
+                read += paged?.len() as u64;
+            }
+            read
+        }
+        SpecRead::Gets => {
+            let mut read = 0u64;
+            for get in gets {
+                let response = client.send_one(get).await?;
+                read += response.access::<Item>()?.map_or(0, |rows| rows.len() as u64);
+            }
+            read
+        }
     };
     let took = started.elapsed();
     let cpu = shards_cpu().saturating_sub(cpu_before);
@@ -844,6 +931,7 @@ async fn spec_run(
         "seconds": took.as_secs_f64(),
         "rows": read,
         "pages": pages,
+        "gets": if reading == SpecRead::Gets { SPEC_GETS } else { 0 },
         "refused": after.client.refused - before.client.refused,
         "walks": now.pages - was.pages,
         "specs_read": specs,
@@ -864,11 +952,17 @@ async fn spec_run(
 /// unsorted items of 64 bytes, one a partition, across every tablet of one shard, scanned whole through
 /// the client in rows at a page's default bounds with no filter, with one kind in a hundred, and with
 /// that kind and 300 and 3,000 titles beside it, the last about 60 KiB of spec, and as a sum under the
-/// largest filter. Every row is resident: a spec's reads are the same wherever the rows lie. Each run's
-/// wall time, its pages, the specs its node read and their bytes, the node's shard thread's cpu, its
-/// pages' steps and tasks, three runs a way, a JSON line each. A measurement, not a check: run it on a
-/// quiet host in release, its shard placed by the physical cores it keeps off. `SHOAL_O176_ROWS` sets
-/// the table's rows (200,000), for a quick run
+/// largest filter. Every row is resident: a spec's reads are the same wherever the rows lie.
+///
+/// [O207](../../docs/src/appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row)'s
+/// ways follow: the table scanned by 3, 30, 300 and 3,000 titles alone, each checked for every row and
+/// each keeping the same three, by 10,000 kinds, which keep the one kind's rows, and twenty gets of its
+/// first 10,000 items by 3 and by 3,000 titles alone.
+///
+/// Each run's wall time, its pages, the specs its node read and their bytes, the node's shard thread's
+/// cpu, its pages' steps and tasks, three runs a way, a JSON line each. A measurement, not a check: run
+/// it on a quiet host in release, its shard placed by the physical cores it keeps off. `SHOAL_O176_ROWS`
+/// sets the table's rows (200,000), for a quick run
 ///
 /// `SHOAL_O176_DIR=/optane/o176 SHOAL_O176_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal --test scan_cpu -- --ignored --nocapture --exact what_a_spec_costs`
 #[tokio::test(flavor = "multi_thread")]
@@ -901,10 +995,19 @@ async fn what_a_spec_costs() -> Result<(), TestError> {
     utils::report_placement(pool.shard_cpus());
     let rows: Vec<Item> = (0..count).map(|id| sized_item(id, 64)).collect();
     insert_items(&client, &rows).await?;
-    for (way, titles, aggregate) in SPEC_WAYS {
-        // the rows the way keeps: its kind's, and of them those its titles name
-        let filter = titles.map(|titles| spec_filter(titles, count));
-        let kept = rows
+    for (way, shape, reading) in SPEC_WAYS {
+        // the rows the way reads: every row a scan reads, or the first items a get names, every one held,
+        // since a get of an item the table lacks waits on its disk
+        let filter = spec_filter(shape, count);
+        let items = SPEC_GET_ITEMS.min(count);
+        let (read, times) = match reading {
+            SpecRead::Rows | SpecRead::Aggregate => (rows.as_slice(), 1),
+            // truncation cannot happen: a get names fewer items than the table holds
+            #[allow(clippy::cast_possible_truncation)]
+            SpecRead::Gets => (&rows[..items as usize], SPEC_GETS),
+        };
+        // and of them those it keeps: its kinds', and of them those its titles name
+        let kept = read
             .iter()
             .filter(|row| match &filter {
                 None => true,
@@ -913,9 +1016,10 @@ async fn what_a_spec_costs() -> Result<(), TestError> {
                         && filter.title.as_ref().is_none_or(|titles| titles.contains(&row.title))
                 }
             })
-            .count() as u64;
+            .count() as u64
+            * times;
         for run in 0..3 {
-            let line = spec_run(&client, &pool, (way, run), filter.clone(), aggregate, kept).await?;
+            let line = spec_run(&client, &pool, (way, run), filter.clone(), (reading, items), kept).await?;
             println!("{line}");
         }
     }
