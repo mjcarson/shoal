@@ -552,7 +552,8 @@ const BODY_WAYS: [(&str, bool, Option<(u32, u32, u32)>); 3] = [
 ];
 
 /// Scan the table whole one way through the client, over its connection to the node, and say what the
-/// run cost the node, as one JSON line
+/// run cost the node, as one JSON line: with the allocator it ran on and its start and end on the
+/// monotonic clock, so a profile taken with `perf record -k mono` puts each sample in its run (O206)
 ///
 /// # Arguments
 ///
@@ -574,8 +575,10 @@ async fn body_run(
     // the scan as its way asks it
     let ask = if partitions { ItemScan::new().partitions() } else { ItemScan::new() };
     let before = walks(pool);
-    // every thread's time on its cpu, the node's executors' and the client's alike (O177)
+    // every thread's time on its cpu, the node's executors' and the client's alike (O177), and the run's
+    // start on the clock a profile's samples are stamped with (O206)
     let threads_before = threads_cpu();
+    let started_mono = monotonic_ns();
     let started = Instant::now();
     let mut builder = client.scan(ask);
     if let Some((rows, answer, work)) = page {
@@ -588,6 +591,8 @@ async fn body_run(
         read += paged?.len() as u64;
     }
     let took = started.elapsed();
+    // and its end on that clock, so a profile puts each sample in the run that took it
+    let ended_mono = monotonic_ns();
     let threads = threads_cpu_between(&threads_before, &threads_cpu());
     // the node's executors are the shards' threads, its connection's writer among them; every other
     // thread is the client's, the test's own and its runtime's workers
@@ -601,11 +606,14 @@ async fn body_run(
     let steps = |figures: &ScanFigures| figures.scan.captures.all.cpu_ns + figures.scan.encodes.all.cpu_ns;
     let task_polls: [u64; 3] = [0, 1, 2].map(|at| now.polls.tasks.past[at] - was.polls.tasks.past[at]);
     Ok(serde_json::json!({
+        "allocator": allocator_name(),
         "state": state,
         "body_bytes": body,
         "way": way,
         "run": run,
         "seconds": took.as_secs_f64(),
+        "started_mono_ns": started_mono,
+        "ended_mono_ns": ended_mono,
         "rows": read,
         "pages": stats.pages,
         "bytes": stats.bytes,
@@ -674,7 +682,9 @@ async fn until_archived(client: &Shoal<ExecDbClient>, pool: &ShoalPool<ExecDb>) 
 /// thread's cpu, which its connection's writer runs on too, its pages' steps, merges and tasks, and
 /// its reads, three runs a way, a JSON line each. A measurement, not a check: run it on a quiet host
 /// in release, its storage on a filesystem that reads directly, its shard placed by the physical
-/// cores it keeps off. `SHOAL_O175_ROWS` sets the rows of each table (200,000), for a quick run
+/// cores it keeps off. `SHOAL_O175_ROWS` sets the rows of each table (200,000), for a quick run, and
+/// `SHOAL_SCAN_CPU_ALLOCATOR=mimalloc` runs it on the node's allocator rather than the system's. Each line
+/// names its allocator and its run's start and end on the monotonic clock, for a profile (O206)
 ///
 /// `SHOAL_O175_DIR=/optane/o175 SHOAL_O175_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal --test scan_cpu -- --ignored --nocapture --exact what_a_body_in_partitions_costs`
 #[tokio::test(flavor = "multi_thread")]

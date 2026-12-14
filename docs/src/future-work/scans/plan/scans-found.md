@@ -2184,7 +2184,14 @@ nodes:
     description:
       why: "After O175 a resident scan in partitions still costs its shard 1.12 times a kibibyte row's cpu in rows and 1.08 a 64 B row's, the excess all outside the parts the scan class counts: its writer, its sends and its drops."
       what: "What a scan in partitions spends outside its counted parts is profiled and placed, so it costs its shard no more than the same scan in rows, as F132 promised."
-      details: "Found by O175's in-process A/B (2026-12-03), its figures in `shoal-spike-scan/results/o175/README.md`. Unknown until profiled: a body in partitions is two parts a row to its writer where a rows body is a few a page, and each resident partition is a buffer of its own freed as its range goes."
+      details: "Found by O175's in-process A/B (2026-12-03), its figures in `shoal-spike-scan/results/o175/README.md`. Unknown until profiled: a body in partitions is two parts a row to its writer where a rows body is a few a page, and each resident partition is a buffer of its own freed as its range goes. Decided with the user (2026-12-14): profiled first, in process on europa as O175 was, the shard's cycles in user and kernel under both allocators, and the placement brought to the user before any candidate is chosen or built; every A/B round runs on mimalloc and on the system's malloc in turn, judged on mimalloc; a candidate is applied if a resident scan in partitions at the largest page costs its shard less a row, the ranges disjoint, at 64 B and at a kibibyte, and no way is slower beyond its ranges, and any gap left to rows is placed and filed as an O node of its own."
+    status: in-progress
+    acceptance:
+      - performance: { text: "The excess is placed: a profile of the shard's cycles, user and kernel, under mimalloc and the system's malloc, splits what a resident scan in partitions at the largest page spends outside its counted parts against the same scan in rows, ns a row by group (the writer, the sends and the kernel's copy and loopback, the drops, the allocations), at 64 B and at a kibibyte" }
+      - unit: { text: "The chosen candidate's mechanism holds, by a test that fails on the tree before it (named once the candidate is chosen with the user)" }
+      - performance: { text: "In process, on mimalloc, the shard's cpu a row of a resident scan in partitions at the largest page is lower than the commit before, the ranges disjoint, at 64 B (body-partitions-cpu-small-resident-max-mimalloc) and at a kibibyte (body-partitions-cpu-kib-resident-max-mimalloc)" }
+      - performance: { text: "No way of the harness, rows or partitions, resident or archived, is slower than the commit before beyond its ranges, by its shard's cpu a row or its wall time, on either allocator" }
+      - feature: { text: "Whatever gap remains between a scan in partitions and the same scan in rows is placed and filed as an O node of its own" }
   - id: "O207"
     title: "O207 A filter of many values searched in a line for every row"
     optional: true
