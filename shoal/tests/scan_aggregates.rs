@@ -946,8 +946,19 @@ fn assert_read_to_work(ended: [u64; 6], pages: u64, case: &str) {
 /// * `count` - How many sales
 /// * `tablet` - The tablet they lie in
 fn sales_in_tablet(count: usize, tablet: usize) -> Vec<Sale> {
+    // the sales of a span of one tablet
+    sales_in_tablets(count, tablet..tablet + 1)
+}
+
+/// The first sales whose partitions lie in some tablets, in id order
+///
+/// # Arguments
+///
+/// * `count` - How many sales
+/// * `tablets` - The tablets they lie in
+fn sales_in_tablets(count: usize, tablets: std::ops::Range<usize>) -> Vec<Sale> {
     // the ids found, each a sale
-    ids_in_tablets(count, tablet..tablet + 1, |id| Sale::get_partition_key_from_values(id))
+    ids_in_tablets(count, tablets, |id| Sale::get_partition_key_from_values(id))
         .into_iter()
         .map(sale)
         .collect()
@@ -1523,7 +1534,11 @@ const TICK_RUNS: usize = 3;
 /// What a count of small partitions costs, packed so a tablet holds more of them than one walk hands a page: the
 /// wall time of a scan handing every tick out, a count alone and a sum of every tick, resident and archived, with
 /// the walks of a tablet each way took a run, why each ended, and what they held their shards' loops for and read
-/// ([O186](../../docs/src/appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions)). A
+/// ([O186](../../docs/src/appendix/optimizations.md#o186-an-aggregates-walk-past-walk_max_limit-partitions)); and
+/// since [O204](../../docs/src/appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer)
+/// the same of a count and a sum of 44,000 sales packed into four tablets, about 11,000 a tablet, more than a
+/// page's 4 MiB of work: a walk of an aggregate's 1 MiB answer bound holds about 2,200 of them in memory and 2,400
+/// archived. A
 /// measurement, not a check, run as [`what_an_aggregate_costs_beside_a_scan_of_rows`] is
 ///
 /// `SHOAL_AGGREGATE_DIR=/optane/o186 SHOAL_AGGREGATE_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal --test scan_aggregates -- --ignored --nocapture --exact what_a_count_of_small_partitions_costs`
@@ -1556,6 +1571,11 @@ async fn what_a_count_of_small_partitions_costs() -> Result<(), TestError> {
     insert_ticks(&client, &ticks).await?;
     let rows = ticks.len() as u64;
     let summed: i128 = ticks.iter().map(|tick| i128::from(tick.n)).sum();
+    // 44,000 sales in the same four tablets of their own table, about 11,000 and 4 MiB a tablet (O204)
+    let sales = sales_in_tablets(44_000, 0..4);
+    insert_sales(&client, &sales).await?;
+    let sale_rows = sales.len() as u64;
+    let units: i128 = sales.iter().map(|sale| i128::from(sale.units)).sum();
     println!(
         "| State | Way | Median seconds | Rows a second | Pages | Walks | Walks a page | Ended at limit | Ended at bytes | Ended at range | Ended short | Captures | Capture cpu µs | Captures past 100 µs | Archive reads | Map reads | Map reads cached |"
     );
@@ -1569,6 +1589,7 @@ async fn what_a_count_of_small_partitions_costs() -> Result<(), TestError> {
             client.take();
             let (restarted, started) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
             wait_ticks_archived(&restarted, &started, std::time::Duration::from_secs(120)).await?;
+            wait_sales_archived(&restarted, &started).await?;
             client = Some(restarted);
             pool = Some(started);
         }
@@ -1607,6 +1628,30 @@ async fn what_a_count_of_small_partitions_costs() -> Result<(), TestError> {
             })
             .await?;
             print_tick_way(state, way, took, rows, pages, LoopSteps::between(&before, &walks(node)));
+        }
+        // a count alone and a sum of every sale packed four tablets deep, whose walks meet an aggregate's answer
+        // bound at about a quarter of a page's work (O204)
+        let ways: [(&str, Aggregates<SaleAggregate>); 2] = [
+            ("sales count", Aggregates::new()),
+            ("sales sum", Aggregates::new().sum(SaleAggregate::Units)),
+        ];
+        for (way, asked) in ways {
+            let before = walks(node);
+            let (took, pages, _) = timed(TICK_RUNS, || {
+                let asked = asked.clone();
+                async move {
+                    let mut running = client.aggregate(SaleScan::new(), asked).start().await?;
+                    let total = running.total().await?;
+                    // every sale counted once, and its units summed where a sum was asked
+                    assert_eq!(total.rows, sale_rows);
+                    if let Some(sum) = total.sum(SaleAggregate::Units) {
+                        assert_eq!(sum, Number::Int(units));
+                    }
+                    Ok((running.stats().pages, running.stats().bytes))
+                }
+            })
+            .await?;
+            print_tick_way(state, way, took, sale_rows, pages, LoopSteps::between(&before, &walks(node)));
         }
     }
     pool.take().expect("a node").exit()?;
