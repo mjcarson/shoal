@@ -33,7 +33,7 @@ Both sets ran [`what_a_sparse_scan_costs`](../../../shoal/tests/scan_pages.rs) (
 - **The data.** An unsorted table of one row in each of 256 tablets, scanned whole in partitions at a page's default
   bounds: resident, then archived after two restarts and a third at `memory = 1` once every row was evicted.
 - **The loops.** Each state on an idle loop and on a busy one: every second-inbox step paced as a never-idle loop's
-  (`faults::force_idle_steps`), beside four tasks each keeping a get in flight, its gets read over the scan's own run
+  ([`faults::force_idle_steps`](code:shoal-core/src/server/faults.rs::force_idle_steps)), beside four tasks each keeping a get in flight, its gets read over the scan's own run
   and over a fixed 6 s window holding it. A control of the foreground alone first.
 - **The host.** Europa, release, the one shard on cpu 8 (`SHOAL_O174_EXCLUDE_CORES=0,...,7`), the client on 12 to 14,
   storage on the Optane, the `powersave` governor as for O174 and O204. The tmdb node was stopped for the rounds and
