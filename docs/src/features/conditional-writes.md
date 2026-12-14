@@ -43,7 +43,7 @@ they share every piece except the partition lookup.
 | --- | --- |
 | `WriteCondition<T>` | `Absent`: no row, or a tombstone. `Matches(T::Filters)`: a row that passes the table's own filter. An empty filter matches any row, so `Matches(Default::default())` means "a row exists" |
 | `ConditionRefusal` | `RowExists` (expected none, found one), `RowMissing` (expected one, found none), `RowMismatch` (found one that fails the filter). `Copy`, rkyv and serde. Appended since: `Placement`, `KeyCollision` and `OrderEntry`, and `RowTooLarge`, an update, conditional or not, that would grow its row past its node's row bound ([Resolved #378](../appendix/resolved/update-row-bound.md)), judged after the condition holds |
-| `WriteCondition::judge` / `judge_archived` | The only two places a condition is evaluated, on a row or its archived form. Both reuse the derive's `is_filtered` / `is_filtered_archived`, so a condition is evaluated exactly as a get's filter is |
+| `WriteCondition::judge` / `judge_archived` | The only two places a condition is evaluated, on a row or its archived form. Both reuse the derive's `is_filtered` / `is_filtered_archived`, so a condition is evaluated exactly as a get's filter is. Since [O207](../appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row) a get and a scan look a long field's values up in a set built once for the rows they read; a condition judges one row, which a set never pays for, so it searches every field in a line (`is_filtered` is `is_filtered_by` with a set that holds nothing) |
 
 The filter is the table's `Filter` type. A condition can therefore name only fields marked
 `#[shoal(filter)]`. Values given for one field are alternatives, and every field named must

@@ -519,7 +519,7 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             #table_names_ident::#variant_ident => Box::pin(async move {
                 // the spec its page's admission read for this table, never read again here (O176)
                 let spec = spec.of::<#variant_ident>()?;
-                match spec.projection {
+                match spec.spec.projection {
                     #(#projection_arms)*
                     // a scan that named no projection is answered with whole rows
                     _ => {
@@ -602,7 +602,7 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
         quote! {
             #table_names_ident::#variant_ident => match batch.spec {
                 // a page whose spec filters or projects has its rows held to it on the loop (O188)
-                Some(spec) => match spec.of::<#variant_ident>()?.projection {
+                Some(spec) => match spec.of::<#variant_ident>()?.spec.projection {
                     #(#projection_arms)*
                     // a page that projects nothing takes its kept rows whole
                     _ => self.#field_ident.encode_batch_as::<#variant_ident>(batch, out),

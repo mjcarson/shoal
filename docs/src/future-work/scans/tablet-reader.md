@@ -212,7 +212,9 @@ its rows never sent.
 
 The resident and archived partitions are merged by key and folded by the table's own folds. Each
 live row is held to the page's filter where it lies, archived (`is_filtered_archived`, the evaluator a
-get's filter already uses, [Query Execution](../../tables/query-execution.md)), a projection is built
+get's filter already uses, [Query Execution](../../tables/query-execution.md); since
+[O207](../../appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row)
+`is_filtered_archived_by`, its long fields looked up in a set the page builds once with its spec), a projection is built
 row by row as a get's is ([F2](../../features/projections.md)), and rows are encoded into rkyv chunks of
 at most 64 KiB, each drawn from the scan budget before it is allocated. Every step yields; the queue
 has a latency goal, so a yield is real ([S13](../../object-storage/isolation.md#shared-executors-or-dedicated-ones)).

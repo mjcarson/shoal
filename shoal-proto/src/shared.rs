@@ -5,6 +5,7 @@ pub mod auth;
 pub mod capacity;
 pub mod checksum;
 pub mod dataset;
+pub mod filters;
 pub mod devices;
 pub mod domains;
 pub mod grants;

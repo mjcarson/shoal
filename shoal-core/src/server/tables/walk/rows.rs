@@ -42,6 +42,7 @@ use rkyv::util::AlignedVec;
 use rkyv::vec::{ArchivedVec, VecResolver};
 use rkyv::{Archive, Place, Serialize};
 
+use super::spec::HeldSpec;
 use super::{WalkedKind, WalkedPartition};
 use crate::server::budget::{Budget, Permit, Shed, DRAW_WAIT};
 use crate::server::faults::{self, PollPart};
@@ -50,7 +51,6 @@ use crate::server::steps::{Steps, STEP};
 use crate::server::ServerError;
 use crate::shared::partitions::{ArchivedPartition, PartitionValidator, PartitionedRow};
 use crate::shared::protocol::scan::{padding_of, ChunkHead, ChunkKind, CHUNK_HEAD_LEN};
-use crate::shared::queries::ScanSpec;
 use crate::shared::rearchive::Rearchive;
 use crate::shared::responses::{ArchivedGetRows, ArchivedRowGroup, RowGroup};
 use crate::shared::row_ref::RowRef;
@@ -571,7 +571,7 @@ where
 /// Fails if a partition does not validate, or a chunk cannot be serialized.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub async fn encode<R, P>(
-    spec: &ScanSpec<R>,
+    spec: &HeldSpec<R>,
     partitions: &[WalkedPartition],
     open: bool,
     body: &mut RowsBody,
@@ -589,7 +589,7 @@ where
     let named = |key: u64, error: rkyv::rancor::Error| {
         ServerError::GlommioGeneric(format!("walked partition {key:016x} does not validate as rows: {error}"))
     };
-    let filter = spec.filters.as_ref();
+    let filter = spec.spec.filters.as_ref();
     let mut chunk = Gathering::<P>::new();
     // the chunk placed last that a partition ended inside, kept up to that end so a shed can make it again (O183)
     let mut marked: Option<Gathering<'_, P>> = None;
@@ -676,7 +676,7 @@ where
                 steps.take(each as usize).await;
                 // a row the filter drops is read and never handed out
                 if let Some(filter) = filter {
-                    let kept = R::is_filtered_archived(filter, row);
+                    let kept = spec.keeps_archived(filter, row);
                     // what holding a row to a filter cost is not in the row's bytes, so the core
                     // is offered up after each
                     steps.offer().await;

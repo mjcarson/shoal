@@ -30,9 +30,9 @@ use crate::server::steps::Steps;
 use crate::server::ServerError;
 use crate::shared::aggregates::{AggregateError, AggregateTerm, Partial};
 use crate::shared::partitions::{ArchivedPartition, PartitionedRow};
-use crate::shared::queries::ScanSpec;
 use crate::shared::traits::ShoalTableSupport;
 
+use super::spec::HeldSpec;
 use super::WalkedPartition;
 
 /// A page's aggregate being folded: a table's partitions folded into it a step at a time
@@ -123,7 +123,7 @@ impl AggregateBody {
 /// Fails if a partition does not validate, a term names a field its table does not aggregate, or an
 /// integer sum passes 128 bits, which no page's rows can.
 pub async fn fold<R>(
-    spec: &ScanSpec<R>,
+    spec: &HeldSpec<R>,
     partitions: &[WalkedPartition],
     body: &mut AggregateBody,
     steps: &mut Steps,
@@ -147,7 +147,7 @@ where
     let failed = |key: u64, error: AggregateError| {
         ServerError::GlommioGeneric(format!("an aggregate's row of partition {key:016x} did not fold: {error}"))
     };
-    let filter = spec.filters.as_ref();
+    let filter = spec.spec.filters.as_ref();
     let folds = !body.partial.terms.is_empty();
     for partition in partitions {
         let key = partition.key;
@@ -176,7 +176,7 @@ where
                 steps.take(each as usize).await;
                 // a row the filter drops is read and never counted
                 if let Some(filter) = filter {
-                    let kept = R::is_filtered_archived(filter, row);
+                    let kept = spec.keeps_archived(filter, row);
                     if !kept {
                         // what holding a row to a filter cost is not in its bytes
                         steps.offer().await;

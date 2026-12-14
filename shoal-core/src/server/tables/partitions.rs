@@ -31,6 +31,25 @@ use crate::shared::traits::{
     RkyvSupport, ShoalProjection, ShoalSortedTable, ShoalTableSupport, ShoalUnsortedTable, SortKey,
 };
 
+/// A query's filter held for lookup, once for every row it reads on this shard
+/// ([O207](../../../../docs/src/appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row))
+///
+/// A query that reads one row at most is left to search its filter in a line, as a conditional write
+/// and an unsorted exists always are: a lookup built for one row costs more than the search it saves
+/// (`what_a_lookup_costs`, about 2.4 ns a title built against 2 ns a title searched).
+///
+/// # Arguments
+///
+/// * `filters` - The query's filter, if it names one
+/// * `rows_past_one` - Whether the query may read more than one row here
+pub fn filter_set_for<R: ShoalTableSupport>(filters: Option<&R::Filters>, rows_past_one: bool) -> R::FilterSet {
+    // only a filter held to more than one row is worth a lookup
+    match filters {
+        Some(filter) if rows_past_one => R::filter_set(filter),
+        _ => R::FilterSet::default(),
+    }
+}
+
 /// Whether an update would grow a row past a bound: the row it leaves measures past the bound and more
 /// than the row did before it ([item 378](../../../../docs/src/appendix/resolved/update-row-bound.md))
 ///
@@ -1370,6 +1389,26 @@ impl<R: ShoalUnsortedTable> UnsortedPartition<R> {
         params: &UnsortedGet<R>,
         found: &mut RowSink<'a, P>,
     ) -> bool {
+        // a set that holds nothing searches the filter in a line, as a get of one row does
+        self.get_by(params, &R::FilterSet::default(), found)
+    }
+
+    /// Get some rows from this partition, its get's long filter fields looked up in their set
+    /// ([O207](../../../../docs/src/appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row))
+    ///
+    /// Returns true if data was returned and false if it wasn't
+    ///
+    /// # Arguments
+    ///
+    /// * `params` - The parameters to use to get the rows
+    /// * `set` - The get's filter held for lookup, built from its own filter
+    /// * `found` - Where to record the row this partition answers with
+    pub fn get_by<'a, P: ShoalProjection<Row = R>>(
+        &'a self,
+        params: &UnsortedGet<R>,
+        set: &R::FilterSet,
+        found: &mut RowSink<'a, P>,
+    ) -> bool {
         // a get that already holds every row it asked for has nothing to take from us
         if params.limit_reached(found.len()) {
             return false;
@@ -1381,7 +1420,7 @@ impl<R: ShoalUnsortedTable> UnsortedPartition<R> {
         // skip any rows that don't match our filter
         if let Some(filter) = &params.filters {
             // check if this row should be filtered out
-            if !R::is_filtered(filter, row) {
+            if !R::is_filtered_by(filter, set, row) {
                 // skip this row since it doesn't match our filteri
                 return false;
             }
@@ -1565,6 +1604,26 @@ where
         params: &UnsortedGet<R>,
         found: &mut RowSink<'a, P>,
     ) -> bool {
+        // a set that holds nothing searches the filter in a line, as a get of one row does
+        self.get_by(params, &R::FilterSet::default(), found)
+    }
+
+    /// Get some rows from this partition, its get's long filter fields looked up in their set
+    /// ([O207](../../../../docs/src/appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row))
+    ///
+    /// Returns true if data was returned and false if it wasn't
+    ///
+    /// # Arguments
+    ///
+    /// * `params` - The parameters to use to get the rows
+    /// * `set` - The get's filter held for lookup, built from its own filter
+    /// * `found` - Where to record the row this partition answers with
+    pub fn get_by<'a, P: ShoalProjection<Row = R>>(
+        &'a self,
+        params: &UnsortedGet<R>,
+        set: &R::FilterSet,
+        found: &mut RowSink<'a, P>,
+    ) -> bool {
         // a get that already holds every row it asked for has nothing to take from us
         if params.limit_reached(found.len()) {
             return false;
@@ -1575,7 +1634,7 @@ where
         }
         // if this row is loaded then use the get on the row
         match self {
-            MaybeLoaded::Loaded { partition, .. } => partition.get(params, found),
+            MaybeLoaded::Loaded { partition, .. } => partition.get_by(params, set, found),
             MaybeLoaded::Accessible(read) => {
                 // access our data
                 let access = read.archived();
@@ -1586,7 +1645,7 @@ where
                 // skip any rows that don't match our filter
                 if let Some(filter) = &params.filters {
                     // check if this row should be filtered out
-                    if !R::is_filtered_archived(filter, archived) {
+                    if !R::is_filtered_archived_by(filter, set, archived) {
                         // skip this row since it doesn't match our filteri
                         return false;
                     }
@@ -2430,10 +2489,12 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
     /// # Arguments
     ///
     /// * `params` - The parameters of the get these rows were visited for
+    /// * `set` - The get's filter held for lookup, built from its own filter (O207)
     /// * `rows` - The rows this gets selection visited, in sort order
     /// * `found` - Where to record the rows this partition answers with
     fn collect_rows<'a, P: ShoalProjection<Row = T>, I: Iterator<Item = &'a T>>(
         params: &SortedGet<T>,
+        set: &T::FilterSet,
         rows: I,
         found: &mut RowSink<'a, P>,
     ) where
@@ -2452,7 +2513,7 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
                 // skip any rows that don't match our filter
                 if let Some(filter) = &params.filters {
                     // check if this row should be filtered out
-                    if !T::is_filtered(filter, row) {
+                    if !T::is_filtered_by(filter, set, row) {
                         // skip this row since it doesn't match our filter
                         continue;
                     }
@@ -2479,8 +2540,9 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
     /// # Arguments
     ///
     /// * `params` - The parameters of the exists these rows were visited for
+    /// * `set` - The exists' filter held for lookup, built from its own filter (O207)
     /// * `rows` - The rows this exists selection visited, in sort order
-    fn any_row<'a, I: Iterator<Item = &'a T>>(params: &SortedExists<T>, rows: I) -> bool
+    fn any_row<'a, I: Iterator<Item = &'a T>>(params: &SortedExists<T>, set: &T::FilterSet, rows: I) -> bool
     where
         T: 'a,
     {
@@ -2489,7 +2551,7 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
             // skip any rows that don't match our filter
             if let Some(filter) = &params.filters {
                 // check if this row should be filtered out
-                if !T::is_filtered(filter, row) {
+                if !T::is_filtered_by(filter, set, row) {
                     // skip this row since it doesn't match our filter
                     continue;
                 }
@@ -2519,15 +2581,33 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
         params: &'a SortedGet<T>,
         found: &mut RowSink<'a, P>,
     ) {
+        // a set that holds nothing searches the filter in a line
+        self.get_by(params, &T::FilterSet::default(), found);
+    }
+
+    /// Get some rows from this partition, its get's long filter fields looked up in their set
+    /// ([O207](../../../../docs/src/appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row))
+    ///
+    /// # Arguments
+    ///
+    /// * `params` - The parameters to use to get the rows
+    /// * `set` - The get's filter held for lookup, built from its own filter
+    /// * `found` - Where to record the rows this partition answers with
+    pub fn get_by<'a, P: ShoalProjection<Row = T>>(
+        &'a self,
+        params: &'a SortedGet<T>,
+        set: &T::FilterSet,
+        found: &mut RowSink<'a, P>,
+    ) {
         hotpath::measure_block!("SortedPartition::get", {
             // visit the rows this get selected, however it chose to select them
             match &params.sort_select {
                 // this get asked for the whole partition, so walk it (tombstones are skipped)
-                SortSelect::All => Self::collect_rows(params, self.live_row_values(), found),
+                SortSelect::All => Self::collect_rows(params, set, self.live_row_values(), found),
                 // this get named its rows, so seek each of them instead of walking to it
                 SortSelect::Keys(keys) => {
                     let rows = keys.iter().filter_map(|sort_key| self.live_row(sort_key));
-                    Self::collect_rows(params, rows, found);
+                    Self::collect_rows(params, set, rows, found);
                 }
                 // this get bounded its rows, so seek to the lower bound and walk to the upper one
                 SortSelect::Range(range) => {
@@ -2535,7 +2615,7 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
                     if range.is_empty() {
                         return;
                     }
-                    Self::collect_rows(params, self.live_rows_in_range(range), found);
+                    Self::collect_rows(params, set, self.live_rows_in_range(range), found);
                 }
             }
         })
@@ -2551,14 +2631,26 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
     ///
     /// * `params` - The parameters to use to check for rows
     pub fn exists(&self, params: &SortedExists<T>) -> bool {
+        // a set that holds nothing searches the filter in a line
+        self.exists_by(params, &T::FilterSet::default())
+    }
+
+    /// Check if any of the rows this exists selected are in this partition, its long filter fields
+    /// looked up in their set ([O207](../../../../docs/src/appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row))
+    ///
+    /// # Arguments
+    ///
+    /// * `params` - The parameters to use to check for rows
+    /// * `set` - The exists' filter held for lookup, built from its own filter
+    pub fn exists_by(&self, params: &SortedExists<T>, set: &T::FilterSet) -> bool {
         // visit the rows this exists selected, however it chose to select them
         match &params.sort_select {
             // this exists asks about this partition and not about any row in particular
-            SortSelect::All => Self::any_row(params, self.live_row_values()),
+            SortSelect::All => Self::any_row(params, set, self.live_row_values()),
             // this exists named its rows, so seek each of them instead of walking to it
             SortSelect::Keys(keys) => {
                 let rows = keys.iter().filter_map(|sort_key| self.live_row(sort_key));
-                Self::any_row(params, rows)
+                Self::any_row(params, set, rows)
             }
             // this exists bounded its rows, so seek to the lower bound and walk to the upper
             SortSelect::Range(range) => {
@@ -2566,7 +2658,7 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
                 if range.is_empty() {
                     return false;
                 }
-                Self::any_row(params, self.live_rows_in_range(range))
+                Self::any_row(params, set, self.live_rows_in_range(range))
             }
         }
     }
@@ -3317,9 +3409,10 @@ where
     /// # Arguments
     ///
     /// * `params` - The parameters of the get these rows were visited for
+    /// * `set` - The get's filter held for lookup, built from its own filter (O207)
     /// * `rows` - The archived rows this gets selection visited, in sort order
     /// * `found` - Where to record the rows this partition answers with
-    fn collect_archived<'a, P, I>(params: &SortedGet<R>, rows: I, found: &mut RowSink<'a, P>)
+    fn collect_archived<'a, P, I>(params: &SortedGet<R>, set: &R::FilterSet, rows: I, found: &mut RowSink<'a, P>)
     where
         P: ShoalProjection<Row = R>,
         I: Iterator<Item = &'a <R as Archive>::Archived>,
@@ -3337,7 +3430,7 @@ where
                 // skip any rows that don't match our filter
                 if let Some(filter) = &params.filters {
                     // check if this row should be filtered out
-                    if !R::is_filtered_archived(filter, row) {
+                    if !R::is_filtered_archived_by(filter, set, row) {
                         // skip this row since it doesn't match our filter
                         continue;
                     }
@@ -3364,8 +3457,9 @@ where
     /// # Arguments
     ///
     /// * `params` - The parameters of the exists these rows were visited for
+    /// * `set` - The exists' filter held for lookup, built from its own filter (O207)
     /// * `rows` - The archived rows this exists selection visited, in sort order
-    fn any_archived<'a, I>(params: &SortedExists<R>, rows: I) -> bool
+    fn any_archived<'a, I>(params: &SortedExists<R>, set: &R::FilterSet, rows: I) -> bool
     where
         I: Iterator<Item = &'a <R as Archive>::Archived>,
         <R as Archive>::Archived: 'a,
@@ -3375,7 +3469,7 @@ where
             // skip any rows that don't match our filter
             if let Some(filter) = &params.filters {
                 // check if this row should be filtered out
-                if !R::is_filtered_archived(filter, row) {
+                if !R::is_filtered_archived_by(filter, set, row) {
                     // skip this row since it doesn't match our filter
                     continue;
                 }
@@ -3454,6 +3548,26 @@ where
         seek: &mut Option<SeekBytes<R::Sort>>,
         found: &mut RowSink<'a, P>,
     ) {
+        // a set that holds nothing searches the filter in a line
+        self.get_by(params, &R::FilterSet::default(), seek, found);
+    }
+
+    /// Get some rows from this partition whether it is loaded or still an archive, its get's long
+    /// filter fields looked up in their set ([O207](../../../../docs/src/appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row))
+    ///
+    /// # Arguments
+    ///
+    /// * `params` - The parameters to use to get the rows
+    /// * `set` - The get's filter held for lookup, built from its own filter
+    /// * `seek` - The archived keys of this get, built the first time one is needed
+    /// * `found` - Where to record the rows this partition answers with
+    pub fn get_by<'a, P: ShoalProjection<Row = R>>(
+        &'a self,
+        params: &'a SortedGet<R>,
+        set: &R::FilterSet,
+        seek: &mut Option<SeekBytes<R::Sort>>,
+        found: &mut RowSink<'a, P>,
+    ) {
         // another key's rows of this identity are no rows this get named (item 453)
         if !self.is_named(&params.names) {
             return;
@@ -3461,7 +3575,7 @@ where
         // scan our rows however this partition happens to be held
         match self {
             // this partition is already in memory so scan it directly
-            MaybeLoaded::Loaded { partition, .. } => partition.get(params, found),
+            MaybeLoaded::Loaded { partition, .. } => partition.get_by(params, set, found),
             // this partition is only on disk, so read it where it lies
             //
             // only this arm is measured. the loaded arm above is already counted by
@@ -3482,7 +3596,7 @@ where
                             let rows = pieces
                                 .iter()
                                 .flat_map(|piece| piece.archived().live_row_values());
-                            Self::collect_archived(params, rows, found);
+                            Self::collect_archived(params, set, rows, found);
                         }
                         // this get named its rows, so seek each of them instead of walking to it,
                         // in the one record that holds it
@@ -3492,7 +3606,7 @@ where
                                     .iter()
                                     .find_map(|piece| Self::seek_archived(piece.archived(), raw))
                             });
-                            Self::collect_archived(params, rows, found);
+                            Self::collect_archived(params, set, rows, found);
                         }
                         // this get bounded its rows, so seek to the lower bound and walk up, record
                         // after record
@@ -3504,7 +3618,7 @@ where
                             let rows = pieces.iter().flat_map(|piece| {
                                 Self::archived_rows_in_range(piece.archived(), range, seek)
                             });
-                            Self::collect_archived(params, rows, found);
+                            Self::collect_archived(params, set, rows, found);
                         }
                     }
                 })
@@ -3523,6 +3637,24 @@ where
     /// * `params` - The parameters to use to check for rows
     /// * `seek` - The archived keys of this exists, built the first time one is needed
     pub fn exists(&self, params: &SortedExists<R>, seek: &mut Option<SeekBytes<R::Sort>>) -> bool {
+        // a set that holds nothing searches the filter in a line
+        self.exists_by(params, &R::FilterSet::default(), seek)
+    }
+
+    /// Check if any of the rows this exists selected are in this partition, its long filter fields
+    /// looked up in their set ([O207](../../../../docs/src/appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row))
+    ///
+    /// # Arguments
+    ///
+    /// * `params` - The parameters to use to check for rows
+    /// * `set` - The exists' filter held for lookup, built from its own filter
+    /// * `seek` - The archived keys of this exists, built the first time one is needed
+    pub fn exists_by(
+        &self,
+        params: &SortedExists<R>,
+        set: &R::FilterSet,
+        seek: &mut Option<SeekBytes<R::Sort>>,
+    ) -> bool {
         // another key's rows of this identity are no rows this exists named (item 453)
         if !self.is_named(&params.names) {
             return false;
@@ -3530,7 +3662,7 @@ where
         // check our rows however this partition happens to be held
         match self {
             // this partition is already in memory so check it directly
-            MaybeLoaded::Loaded { partition, .. } => partition.exists(params),
+            MaybeLoaded::Loaded { partition, .. } => partition.exists_by(params, set),
             MaybeLoaded::Accessible(read) => {
                 // this partition came from disk so access it in place, every record of it (F133)
                 let pieces = read.pieces();
@@ -3544,7 +3676,7 @@ where
                         let rows = pieces
                             .iter()
                             .flat_map(|piece| piece.archived().live_row_values());
-                        Self::any_archived(params, rows)
+                        Self::any_archived(params, set, rows)
                     }
                     // this exists named its rows, so seek each of them instead of walking, in the
                     // one record that holds it
@@ -3554,7 +3686,7 @@ where
                                 .iter()
                                 .find_map(|piece| Self::seek_archived(piece.archived(), raw))
                         });
-                        Self::any_archived(params, rows)
+                        Self::any_archived(params, set, rows)
                     }
                     // this exists bounded its rows, so seek to the lower bound and walk up, record
                     // after record
@@ -3566,7 +3698,7 @@ where
                         let rows = pieces.iter().flat_map(|piece| {
                             Self::archived_rows_in_range(piece.archived(), range, seek)
                         });
-                        Self::any_archived(params, rows)
+                        Self::any_archived(params, set, rows)
                     }
                 }
             }
@@ -3807,6 +3939,7 @@ mod tests {
         type Update = String;
         type UpdateData = String;
         type Filters = String;
+        type FilterSet = ();
         type Projection = TestProjectionKind;
         type Aggregates = crate::shared::aggregates::NoAggregates;
 
@@ -3820,13 +3953,20 @@ mod tests {
             crate::shared::traits::archived_len(self)
         }
 
+        /// A test row's filter is one payload, which holds nothing for lookup (O207)
+        fn filter_set(_filter: &Self::Filters) -> Self::FilterSet {}
+
         /// A test row passes a filter naming its payload
-        fn is_filtered(filter: &Self::Filters, row: &Self) -> bool {
+        fn is_filtered_by(filter: &Self::Filters, _set: &Self::FilterSet, row: &Self) -> bool {
             *filter == row.data
         }
 
         /// A test row passes a filter naming its payload
-        fn is_filtered_archived(filter: &Self::Filters, row: &<Self as Archive>::Archived) -> bool {
+        fn is_filtered_archived_by(
+            filter: &Self::Filters,
+            _set: &Self::FilterSet,
+            row: &<Self as Archive>::Archived,
+        ) -> bool {
             filter.as_str() == row.data.as_str()
         }
     }

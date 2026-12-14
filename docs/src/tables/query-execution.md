@@ -122,7 +122,7 @@ the limit check, and the push exist once rather than once per arm:
 for row in rows {
     if params.limit_reached(found.len()) { break; }
     if let Some(filter) = &params.filters {
-        if !T::is_filtered(filter, row) { continue; }
+        if !T::is_filtered_by(filter, set, row) { continue; }
     }
     match identity {
         Some(identity) => found.push_resident(identity(row)),
@@ -130,6 +130,12 @@ for row in rows {
     }
 }
 ```
+
+`set` is the get's filter with its long fields held for lookup, built once on the shard before
+its first partition (`filter_set_for`), so a filter of thousands of titles costs a row a hash and
+a probe rather than a compare with each
+([O207](../appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row)).
+A get that reads one row at most holds nothing in it and searches in a line.
 
 `P` is what this get asked to be answered with. A get that named no projection asks for the whole
 row, whose `from_row` is a clone — ~~so this is exactly what the loop did before

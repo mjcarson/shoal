@@ -26,7 +26,7 @@ use crate::server::messages::{Answer, LoadedPartition, QueryMetadata, SealReply,
 use crate::server::replication::digest::{hash_partition, PartitionDigest, PendingDigest};
 use crate::server::replication::{CommandResult, ResultKind};
 use crate::server::stage_profile::{StageOp, StageStamps};
-use crate::server::tables::partitions::UnsortedPartition;
+use crate::server::tables::partitions::{filter_set_for, UnsortedPartition};
 use crate::server::tables::partitions::PartitionRead;
 use crate::server::tables::PartitionBytes;
 use crate::server::step_clock::CaptureClock;
@@ -50,8 +50,8 @@ use crate::shared::protocol::error::ErrorCode;
 use crate::shared::protocol::stats::{CapturePart, WriteShedCause};
 use crate::shared::protocol::peer::Command;
 use crate::shared::key_names::{KeyEncodings, KeyNamesSupport};
+use crate::server::tables::walk::spec::HeldSpec;
 use crate::shared::queries::{
-    ScanSpec,
     ArchivedUnsortedWrite, ConditionRefusal, UnsortedConditional, UnsortedExists, UnsortedGet, UnsortedQuery,
     UnsortedUpdate, UnsortedWrite, WriteCondition,
 };
@@ -1470,6 +1470,9 @@ where
             // another get parked under this key, and it is left to finish
             Err(error) => return open(refuse(meta, error)),
         };
+        // the get's filter held for lookup once for every row this execution reads, if it may read more
+        // than one (O207)
+        let set = filter_set_for::<R>(get.filters.as_ref(), get.partition_keys.len() > 1);
         // check each of the partition keys this execution was handed
         for partition_key in &get.partition_keys {
             // find where this partitions row belongs in the answer
@@ -1489,7 +1492,7 @@ where
                 // this partition is loaded into memory
                 Some(partition) => {
                     // get this partitions data
-                    if partition.get(&get, &mut rows) {
+                    if partition.get_by(&get, &set, &mut rows) {
                         // mark this partition as recently used in our lru cache
                         self.lru
                             .borrow_mut()
@@ -1605,6 +1608,8 @@ where
         get: &UnsortedGet<R>,
         seal: SealReply<P>,
     ) -> (Uuid, Uuid, StageStamps, Answer<Response<P>>) {
+        // the get's filter held for lookup once for every row it reads, if it may read more than one (O207)
+        let set = filter_set_for::<R>(get.filters.as_ref(), get.partition_keys.len() > 1);
         // point at the rows each named partition holds, in the order they were named
         let mut sink = RowSink::default();
         for partition_key in &get.partition_keys {
@@ -1615,7 +1620,7 @@ where
             // a partition we do not hold cannot be here - can_answer_in_place checked that
             if let Some(partition) = self.partitions.get(partition_key) {
                 // point at this partitions row, if it has one this get wants
-                if partition.get(get, &mut sink) {
+                if partition.get_by(get, &set, &mut sink) {
                     // mark this partition as recently used in our lru cache
                     self.lru
                         .borrow_mut()
@@ -3244,7 +3249,7 @@ where
         &self,
         batch: &EncodeBatch,
         out: &mut Vec<Option<Captured>>,
-        spec: Option<&ScanSpec<R>>,
+        spec: Option<&HeldSpec<R>>,
         projector: Option<&Projector<'_, R>>,
     ) -> Result<EncodeTook, ServerError> {
         // the tablet's own map, and nothing of any other tablet
@@ -3305,7 +3310,7 @@ where
     /// Fails if its projection cannot be serialized.
     fn held_row(
         entry: &MaybeLoaded<UnsortedPartition<R>>,
-        spec: Option<&ScanSpec<R>>,
+        spec: Option<&HeldSpec<R>>,
         projector: Option<&Projector<'_, R>>,
         serializer: &mut StepSerializer<'_>,
         room: u64,
@@ -3320,7 +3325,7 @@ where
         // the page's bounds count it as its whole row, whatever it comes to
         let estimate = partition.size as u64;
         // a row the filter drops copies nothing and hands nothing out, read here as the task would read it
-        if spec.filters.as_ref().is_some_and(|filter| !R::is_filtered(filter, row)) {
+        if !spec.keeps(row) {
             return Ok(Some(EncodeFit::Taken(Captured::Dropped { estimate }, 1)));
         }
         // a page of whole rows takes a kept row whole, as every step does

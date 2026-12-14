@@ -87,6 +87,50 @@ pub(super) struct ShoalTable {
     pub spread: Option<u32>,
 }
 
+/// Build each filter field's check of a row, for `is_filtered_by` or `is_filtered_archived_by`
+///
+/// A filter holds every value its field may take, so a row matches when it holds any one of them.
+/// Separate fields still have to all match, which is what makes a query naming two different fields a
+/// conjunction. A field of a type the derive knows by name is looked up once its set holds it, and
+/// searched in a line until then
+/// ([O207](../../../docs/src/appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row)).
+///
+/// # Arguments
+///
+/// * `filter_fields` - The fields used for filtering (ident, type)
+/// * `holds` - The lookup's method a held field is looked up by: `holds` for a row, `holds_archived`
+///   for an archived one
+fn filter_field_checks(filter_fields: &[(syn::Ident, syn::Type)], holds: &Ident) -> Vec<proc_macro2::TokenStream> {
+    filter_fields
+        .iter()
+        .map(|(ident, ty)| {
+            if crate::structs::filter::is_looked_up(ty) {
+                // looked up in its set if it holds the field, searched in a line if not
+                quote! {
+                    if let Some(ref filter_vals) = filter.#ident {
+                        let kept = match set.#ident {
+                            Some(ref lookup) => lookup.#holds::<#ty>(filter_vals, &row.#ident),
+                            None => filter_vals.iter().any(|filter_val| &row.#ident == filter_val),
+                        };
+                        if !kept {
+                            return false;
+                        }
+                    }
+                }
+            } else {
+                // a type the derive does not know by name is always searched in a line
+                quote! {
+                    if let Some(ref filter_vals) = filter.#ident {
+                        if !filter_vals.iter().any(|filter_val| &row.#ident == filter_val) {
+                            return false;
+                        }
+                    }
+                }
+            }
+        })
+        .collect()
+}
+
 /// Extend a token stream with a ShoalTableSupport implementation
 ///
 /// # Arguments
@@ -108,36 +152,26 @@ pub(super) fn add(
     let update_name = format_ident!("{}Update", name);
     let update_data_name = format_ident!("{}UpdateData", name);
     let projection_enum = format_ident!("{}Projection", name);
-    // build the is_filtered checks for regular rows
-    //
-    // a filter holds every value its field may take, so a row matches when it holds any one
-    // of them. separate filters still have to all match, which is what makes a query naming
-    // two different fields a conjunction
-    let filter_checks: Vec<_> = filter_fields
+    let filter_set_name = format_ident!("{}FilterSet", name);
+    // build the is_filtered checks for regular rows and for archived ones, which look a held field up
+    // by `holds` and `holds_archived`
+    let filter_checks = filter_field_checks(filter_fields, &format_ident!("holds"));
+    let filter_archived_checks = filter_field_checks(filter_fields, &format_ident!("holds_archived"));
+    // hold each field of a type the derive knows by name for lookup, past its type's cut-over (O207)
+    let looked_up: Vec<_> = filter_fields
         .iter()
-        .map(|(ident, _)| {
-            quote! {
-                if let Some(ref filter_vals) = filter.#ident {
-                    if !filter_vals.iter().any(|filter_val| &row.#ident == filter_val) {
-                        return false;
-                    }
-                }
-            }
-        })
+        .filter(|(_, ty)| crate::structs::filter::is_looked_up(ty))
         .collect();
-    // build the is_filtered checks for archived rows
-    let filter_archived_checks: Vec<_> = filter_fields
-        .iter()
-        .map(|(ident, _)| {
+    let filter_set_build = if filter_fields.is_empty() {
+        quote! { #filter_set_name }
+    } else {
+        let built = looked_up.iter().map(|(ident, ty)| {
             quote! {
-                if let Some(ref filter_vals) = filter.#ident {
-                    if !filter_vals.iter().any(|filter_val| &row.#ident == filter_val) {
-                        return false;
-                    }
-                }
+                #ident: filter.#ident.as_deref().and_then(::shoal::shared::filters::Lookup::of::<#ty>),
             }
-        })
-        .collect();
+        });
+        quote! { #filter_set_name { #(#built)* } }
+    };
     // swap each field an update sets with the row's own, so a row is measured as an update would
     // leave it with nothing cloned (item 378)
     let update_swaps: Vec<_> = update_fields
@@ -173,6 +207,9 @@ pub(super) fn add(
             /// Any filters to apply when listing/crawling rows
             type Filters = #filter_name;
 
+            /// The filter's long fields' values held for lookup (O207)
+            type FilterSet = #filter_set_name;
+
             /// The subsets of this tables rows that a get can ask to be answered with
             type Projection = #projection_enum;
 
@@ -201,15 +238,27 @@ pub(super) fn add(
                 ::shoal::shared::traits::archived_len(self)
             }
 
-            fn is_filtered(filter: &Self::Filters, row: &Self) -> bool {
+            /// Hold the filter's long fields' values for lookup, once for every row it is held to (O207)
+            fn filter_set(filter: &Self::Filters) -> Self::FilterSet {
+                let _ = &filter;
+                #filter_set_build
+            }
+
+            /// Whether a row passes the filter, its held fields looked up and the rest searched in a line
+            fn is_filtered_by(filter: &Self::Filters, set: &Self::FilterSet, row: &Self) -> bool {
+                let _ = &set;
                 #(#filter_checks)*
                 true
             }
 
-            fn is_filtered_archived(
+            /// Whether an archived row passes the filter, its held fields looked up and the rest searched
+            /// in a line
+            fn is_filtered_archived_by(
                 filter: &Self::Filters,
+                set: &Self::FilterSet,
                 row: &<Self as ::shoal::rkyv::Archive>::Archived,
             ) -> bool {
+                let _ = &set;
                 #(#filter_archived_checks)*
                 true
             }

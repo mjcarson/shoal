@@ -686,6 +686,14 @@ pub trait ShoalTableSupport:
         > + std::fmt::Debug
         + Clone;
 
+    /// A filter's long fields' values held for lookup, built once for every row the filter is held to
+    /// ([O207](../../../docs/src/appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row))
+    ///
+    /// `{Row}FilterSet`: a [`Lookup`](crate::shared::filters::Lookup) for each filter field of a type
+    /// the derive knows by name, none while its values are few enough to search in a line. Its default
+    /// holds none, so a filter held to it is searched in a line throughout, as a single row's is.
+    type FilterSet: Default + std::fmt::Debug + Send + Sync + 'static;
+
     /// The subsets of this tables rows that a get can ask to be answered with
     ///
     /// This is a unit enum naming every projection declared for this table, plus the whole
@@ -742,15 +750,55 @@ pub trait ShoalTableSupport:
     /// A row whose archive cannot be written.
     fn archived_len(&self) -> Result<usize, rkyv::rancor::Error>;
 
-    /// Determine if a row should be filtered
+    /// Hold a filter's long fields' values for lookup, once for every row it is held to (O207)
+    ///
+    /// A scan builds it once a page and a get once on each shard. A field whose values are no more
+    /// than its type's cut-over, or whose type the derive does not know, is left to its line search.
+    ///
+    /// # Arguments
+    ///
+    /// * `filter` - The filter whose values are held
+    fn filter_set(filter: &Self::Filters) -> Self::FilterSet;
+
+    /// Whether a row passes a filter, each field held as a set looked up and the rest searched in a line
+    /// (O207)
+    ///
+    /// # Arguments
+    ///
+    /// * `filter` - The filter to apply
+    /// * `set` - The filter's values held for lookup, built from this same filter
+    /// * `row` - The row to filter
+    fn is_filtered_by(filter: &Self::Filters, set: &Self::FilterSet, row: &Self) -> bool;
+
+    /// Whether a row where it lies archived passes a filter, each field held as a set looked up and the
+    /// rest searched in a line (O207)
+    ///
+    /// # Arguments
+    ///
+    /// * `filter` - The filter to apply
+    /// * `set` - The filter's values held for lookup, built from this same filter
+    /// * `row` - The archived row to filter
+    fn is_filtered_archived_by(
+        filter: &Self::Filters,
+        set: &Self::FilterSet,
+        row: &<Self as rkyv::Archive>::Archived,
+    ) -> bool;
+
+    /// Determine if a row should be filtered, every field's values searched in a line
+    ///
+    /// This is what a conditional write and an unsorted exists judge their one row by: a lookup built
+    /// for one row never pays for itself (O207).
     ///
     /// # Arguments
     ///
     /// * `filters` - The filters to apply
     /// * `row` - The row to filter
-    fn is_filtered(filter: &Self::Filters, row: &Self) -> bool;
+    fn is_filtered(filter: &Self::Filters, row: &Self) -> bool {
+        // a set that holds nothing searches every field in a line
+        Self::is_filtered_by(filter, &Self::FilterSet::default(), row)
+    }
 
-    /// Determine if a row should be filtered
+    /// Determine if a row should be filtered, every field's values searched in a line
     ///
     /// # Arguments
     ///
@@ -759,7 +807,10 @@ pub trait ShoalTableSupport:
     fn is_filtered_archived(
         filter: &Self::Filters,
         row: &<Self as rkyv::Archive>::Archived,
-    ) -> bool;
+    ) -> bool {
+        // a set that holds nothing searches every field in a line
+        Self::is_filtered_archived_by(filter, &Self::FilterSet::default(), row)
+    }
 }
 
 /// A subset of a tables row that a get can be answered with instead of the whole row

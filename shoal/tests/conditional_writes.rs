@@ -396,6 +396,63 @@ async fn insert_if_matches_replaces_only_the_expected_row() -> Result<(), TestEr
     Ok(())
 }
 
+/// A condition naming 3,000 versions judges its one row as one naming a few does, by the line search a
+/// single row is always judged by, since a lookup built for one row never pays for itself
+/// ([O207](../../docs/src/appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row))
+#[tokio::test]
+async fn a_condition_of_thousands_of_values_judges_its_row() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start::<CondDb>(&temp_dir).await?;
+    client.send_one(account("a", 1, "first")).await?;
+    // versions the row is not at, many and few, and the same with its own among them last
+    let versions = |named: std::ops::Range<u64>, own: Option<u64>| AccountFilter {
+        version: Some(named.chain(own).collect()),
+    };
+    // neither a long nor a short list without the row's version holds
+    assert_eq!(
+        refusal_of(&client, account("a", 9, "late").if_matches(versions(2..3_002, None))).await?,
+        Some(ConditionRefusal::RowMismatch)
+    );
+    assert_eq!(
+        refusal_of(&client, account("a", 9, "late").if_matches(versions(2..5, None))).await?,
+        Some(ConditionRefusal::RowMismatch)
+    );
+    // a long list with it replaces the row, and a short one with the new version replaces it again
+    assert_eq!(
+        refusal_of(&client, account("a", 2, "second").if_matches(versions(3..3_002, Some(1)))).await?,
+        None
+    );
+    assert_eq!(
+        refusal_of(&client, account("a", 3, "third").if_matches(versions(5..7, Some(2)))).await?,
+        None
+    );
+    // and a sorted entry's condition is judged the same way
+    client.send_one(entry("b", "x", 1, "first")).await?;
+    assert_eq!(
+        refusal_of(&client, entry("b", "x", 9, "late").if_matches(entry_versions(2..3_002, None))).await?,
+        Some(ConditionRefusal::RowMismatch)
+    );
+    assert_eq!(
+        refusal_of(&client, entry("b", "x", 2, "second").if_matches(entry_versions(3..3_002, Some(1)))).await?,
+        None
+    );
+    assert_eq!(read_account(&client, "a").await?, Some(account("a", 3, "third")));
+    pool.exit()?;
+    Ok(())
+}
+
+/// A filter matching an entry at some versions, and at one more if named, last
+///
+/// # Arguments
+///
+/// * `named` - The versions named first
+/// * `own` - One more version, named last
+fn entry_versions(named: std::ops::Range<u64>, own: Option<u64>) -> EntryFilter {
+    EntryFilter {
+        version: Some(named.chain(own).collect()),
+    }
+}
+
 /// A delete expecting a version is refused at another, and a deleted row is no row
 #[tokio::test]
 async fn delete_if_matches_and_the_tombstone_is_absent() -> Result<(), TestError> {

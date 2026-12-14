@@ -541,7 +541,9 @@ by its string, an `Option` key's absence by `null`, a newtype by its inner value
 is what checks it.
 
 Filter conditions, by contrast, now do reach the server — they are applied through
-`ShoalTableSupport::is_filtered_archived` like filters on any typed query.
+`ShoalTableSupport::is_filtered_archived_by` like filters on any typed query, a field naming many
+values looked up rather than searched
+([O207](../appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row)).
 
 ## Design notes
 

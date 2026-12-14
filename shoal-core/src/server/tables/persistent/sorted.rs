@@ -28,7 +28,7 @@ use crate::server::replication::{CommandResult, ResultKind};
 use crate::server::tables::persistent::unsorted::{refused_by, refused_write};
 use crate::shared::queries::ConditionRefusal;
 use crate::server::stage_profile::{StageOp, StageStamps};
-use crate::server::tables::partitions::{count_walk_validated, ArchivedSortedPartition, RecordBytes, SharedRecord, SortedPartition};
+use crate::server::tables::partitions::{count_walk_validated, filter_set_for, ArchivedSortedPartition, RecordBytes, SharedRecord, SortedPartition};
 use crate::server::tables::storage::fs::{ChainRead, MAX_BASE_RECORDS};
 use crate::server::tables::PartitionBytes;
 use crate::server::step_clock::CaptureClock;
@@ -55,7 +55,7 @@ use crate::shared::protocol::stats::{CapturePart, WriteShedCause};
 use crate::shared::protocol::peer::Command;
 use crate::shared::key_names::KeyEncodings;
 use crate::shared::queries::{
-    SortedConditional, SortedExists, SortedGet, SortedQuery, SortedWrite, WriteCondition,
+    SortSelect, SortedConditional, SortedExists, SortedGet, SortedQuery, SortedWrite, WriteCondition,
 };
 use crate::shared::queries::{SortedUpdate, UnsortedGet};
 use crate::shared::responses::{Response, ResponseAction, ResponseError};
@@ -224,6 +224,19 @@ pub enum SortedIntents<T: ShoalSortedTable + RkyvSupport> {
         #[rkyv(with = rkyv::with::AsBox)]
         named: NamedSortedIntent<T>,
     },
+}
+
+/// Whether a sorted get or exists may read more than one row: it names more than one partition, or more
+/// than one sort key of its one, or a range or a whole partition
+/// ([O207](../../../../../docs/src/appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row))
+///
+/// # Arguments
+///
+/// * `partition_keys` - The partitions it names
+/// * `sort_select` - The rows of each it selects
+fn reads_past_one<S>(partition_keys: &[u64], sort_select: &SortSelect<S>) -> bool {
+    // one partition and at most one named sort key is one row at most
+    partition_keys.len() > 1 || !matches!(sort_select, SortSelect::Keys(keys) if keys.len() <= 1)
 }
 
 /// An update as a plain intent carries it: its fields what an update query's were before item 453, so a log
@@ -2179,6 +2192,9 @@ where
         // the archived forms of this gets keys, built the first time a partition of it is
         // being read in place - a get every one of whose partitions is resident builds none
         let mut seek = None;
+        // the get's filter held for lookup once for every row it reads, if it may read more than one
+        // (O207)
+        let set = filter_set_for::<R>(get.filters.as_ref(), reads_past_one(&get.partition_keys, &get.sort_select));
         // check each of the partition keys this execution was handed
         for partition_key in &get.partition_keys {
             // find where this partitions rows belong in the answer
@@ -2240,7 +2256,7 @@ where
             if resident {
                 // SAFETY: we looked this partition up above and have not touched the map since
                 if let Some(partition) = self.partitions.get(partition_key) {
-                    partition.get(get, &mut seek, &mut rows);
+                    partition.get_by(get, &set, &mut seek, &mut rows);
                 }
             }
             // this get has to outlive the scan that found these rows, so they are taken as owned
@@ -2359,6 +2375,9 @@ where
     ) -> (Uuid, Uuid, StageStamps, Answer<Response<P>>) {
         // the archived forms of this gets keys, built the first time one is needed
         let mut seek = None;
+        // the get's filter held for lookup once for every row it reads, if it may read more than one
+        // (O207)
+        let set = filter_set_for::<R>(get.filters.as_ref(), reads_past_one(&get.partition_keys, &get.sort_select));
         // point at the rows each named partition holds, in the order they were named
         let mut sink = RowSink::default();
         for partition_key in &get.partition_keys {
@@ -2368,7 +2387,7 @@ where
             }
             // a partition that needs a disk read cannot be here - can_answer_in_place checked
             if let Some(partition) = self.partitions.get(partition_key) {
-                partition.get(get, &mut seek, &mut sink);
+                partition.get_by(get, &set, &mut seek, &mut sink);
             }
             // close this partitions run, whether or not it gave anything
             sink.close_group(*partition_key);
@@ -2443,6 +2462,9 @@ where
         // the archived forms of this exists keys, built the first time a partition of it is
         // being read in place - an exists whose partitions are all resident builds none
         let mut seek = None;
+        // the exists's filter held for lookup once for every row it reads, if it may read more than one
+        // (O207)
+        let set = filter_set_for::<R>(exists_query.filters.as_ref(), reads_past_one(&exists_query.partition_keys, &exists_query.sort_select));
         // check each of the partition keys this execution was handed
         for partition_key in &exists_query.partition_keys {
             // work out whether we hold this partition and whether it might have rows on disk
@@ -2486,7 +2508,7 @@ where
                 // SAFETY: we looked this partition up above and have not touched the map since
                 if let Some(partition) = self.partitions.get(partition_key) {
                     // check whether this partition holds any of the rows we were asked about
-                    if partition.exists(exists_query, &mut seek) {
+                    if partition.exists_by(exists_query, &set, &mut seek) {
                         // this partition holds a row this exists named
                         let response = Response {
                             id: meta.id,

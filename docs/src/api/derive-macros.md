@@ -170,13 +170,15 @@ Movie
 ├── MovieDelete       — a delete query     (structs/delete.rs)
 ├── MovieFilter       — a filter predicate (structs/filter.rs)
 │                       plus Movie::shql_build_filters, for SHQL
+├── MovieFilterSet    — the filter's long fields held for lookup (structs/filter.rs, O207)
 └── impls:
     ├── RkyvSupport
     ├── PartitionKeySupport      — name(), get_partition_key(), ...
     ├── KeyNaming                — a key's name from its values, its row and its archived row (#453)
     ├── TableSchemaSupport       — field roles and type validators, for SHQL
     ├── TableRowFormat           — headers()/row_values(), for shoalctl
-    ├── ShoalTableSupport        — is_filtered / is_filtered_archived, swap_update / archived_len (#378)
+    ├── ShoalTableSupport        — filter_set / is_filtered_by / is_filtered_archived_by (O207),
+    │                              swap_update / archived_len (#378)
     ├── ShoalSortedTable | ShoalUnsortedTable
     ├── ShoalProjection          — the identity projection of the row into itself
     ├── ConditionalWrite         — if_matches, on the row, MovieUpdate and MovieDelete (F68)
@@ -412,19 +414,43 @@ pub struct MovieFilter {
 ```
 
 `None` means the field is unconstrained. A `Some` matches a row whose value is *any* of the
-listed ones, which is what makes `=` and `IN` one representation rather than two. Two
-evaluators are generated from it:
+listed ones, which is what makes `=` and `IN` one representation rather than two. ~~Two
+evaluators are generated from it~~ Since
+[O207](../appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row)
+a filter is first held as a set, and two evaluators are generated that take it:
 
 ```rust
+type FilterSet: Default + Debug + Send + Sync + 'static;
+fn filter_set(filter: &Self::Filters) -> Self::FilterSet;
+fn is_filtered_by(filter: &Self::Filters, set: &Self::FilterSet, row: &Self) -> bool;
+fn is_filtered_archived_by(filter: &Self::Filters, set: &Self::FilterSet, row: &<Self as Archive>::Archived) -> bool;
+// provided: the same with a set that holds nothing, every field searched in a line
 fn is_filtered(filter: &Self::Filters, row: &Self) -> bool;
 fn is_filtered_archived(filter: &Self::Filters, row: &<Self as Archive>::Archived) -> bool;
 ```
 
-`shoal-core/src/shared/traits.rs:410-427`
+`shoal-proto/src/shared/traits.rs`
+
+**The set.** `MovieFilterSet` has an `Option<Lookup>` (`shoal-proto/src/shared/filters.rs`) for
+each filter field whose type the derive knows by name: `String` and the integer primitives. A
+`Lookup` is built only once its field names more values than its type's cut-over
+(`LookedUp::LISTED_MOST`, measured: 4 for a string and 2 for an integer). It holds the positions
+of the filter's own values in an open addressed table, so a row's value is hashed once and
+probed rather than compared with every value. Any other field, a `bool`, a date, a float, an
+enum or an alias of a `String`, is searched in a line as before, since the derive sees only a
+type's syntax. A field is searched in a line, too, while its set holds no lookup.
+
+**Who builds it.**
+
+- A scan builds it once a page, as its spec is read (`HeldSpec`).
+- A get builds it once on each shard it reaches (`filter_set_for`).
+- A get of one row, an unsorted exists and a conditional write never build it. A lookup built
+  for one row never pays for itself, so they call `is_filtered`, a set holding nothing.
 
 The archived variant is what allows filtering without deserializing
 ([Partitions](../tables/partitions.md#maybeloaded)). Both are generated from the same field
-list (`shoal-derive/src/tables.rs:39-60`) so they stay in step.
+list (`shoal-derive/src/tables.rs`) so they stay in step, and a looked up field's match is
+confirmed by the same `==` its line search uses.
 
 Filters are equality only, disjunctive within a field and conjunctive across them: every `Some`
 field must match, and a field matches on any of its values. No ranges, no negation, and no `OR`

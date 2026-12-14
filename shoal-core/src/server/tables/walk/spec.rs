@@ -8,6 +8,10 @@
 //! names a projection judged as it is read. The page's ask carries it through its route to another
 //! executor, its wait for its copies and its task, and every walk's rows and folds take it as it is.
 //!
+//! Its filter's long fields are held for lookup as it is read, beside it in a [`HeldSpec`], so every
+//! row the page reads is looked up in them rather than searched in a line
+//! ([O207](../../../../../docs/src/appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row)).
+//!
 //! # Invariants
 //!
 //! **Every read of a spec a peer sent goes through [`read`]**, which counts it on the thread that read
@@ -18,6 +22,9 @@
 //!
 //! **A [`ReadSpec`] is read back only as the table it was read for.** [`ReadSpec::of`] refuses any
 //! other by name, so a page's spec can never be taken as another table's.
+//!
+//! **A [`HeldSpec`]'s set is built from its own spec's filter, and used with no other** (O207). It holds
+//! the positions of that filter's values, never the values.
 
 use std::any::Any;
 use std::sync::Arc;
@@ -70,11 +77,62 @@ pub fn specs_read() -> (u64, u64) {
     SPECS_READ.with(std::cell::Cell::get)
 }
 
+/// A scan's spec as its table's own types, with its filter's long fields held for lookup
+/// ([O207](../../../../../docs/src/appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row))
+pub struct HeldSpec<R: ShoalTableSupport> {
+    /// The spec as its page carried it
+    pub spec: ScanSpec<R>,
+    /// Its filter's long fields' values held for lookup, built once from `spec`'s filter
+    pub set: R::FilterSet,
+}
+
+impl<R: ShoalTableSupport> HeldSpec<R> {
+    /// Hold a spec, its filter's long fields held for lookup
+    ///
+    /// # Arguments
+    ///
+    /// * `spec` - The spec, as its table's types
+    #[must_use]
+    pub fn new(spec: ScanSpec<R>) -> Self {
+        // built once, for every row the page reads; a spec with no filter holds nothing
+        let set = spec.filters.as_ref().map(R::filter_set).unwrap_or_default();
+        HeldSpec { spec, set }
+    }
+
+    /// Whether a row where it lies archived is kept by the spec's filter, given the filter it names
+    ///
+    /// # Arguments
+    ///
+    /// * `filter` - The spec's filter
+    /// * `row` - The row, archived
+    #[inline]
+    #[must_use]
+    pub fn keeps_archived(&self, filter: &R::Filters, row: &<R as Archive>::Archived) -> bool {
+        // the held fields looked up, the rest searched in a line
+        R::is_filtered_archived_by(filter, &self.set, row)
+    }
+
+    /// Whether a resident row is kept by the spec's filter, kept by a spec that names none
+    ///
+    /// # Arguments
+    ///
+    /// * `row` - The row
+    #[inline]
+    #[must_use]
+    pub fn keeps(&self, row: &R) -> bool {
+        // the held fields looked up, the rest searched in a line
+        self.spec
+            .filters
+            .as_ref()
+            .is_none_or(|filter| R::is_filtered_by(filter, &self.set, row))
+    }
+}
+
 /// A scan's spec read once as its table's own types, held for its page's life
 /// ([O176](../../../../../docs/src/appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet))
 #[derive(Clone)]
 pub struct ReadSpec {
-    /// The spec, a `ScanSpec<R>` of the table it was read for
+    /// The spec, a `HeldSpec<R>` of the table it was read for
     typed: Arc<dyn Any + Send + Sync>,
     /// Whether it keeps every row and every field, the only scan answered in partitions
     plain: bool,
@@ -83,7 +141,7 @@ pub struct ReadSpec {
 }
 
 impl ReadSpec {
-    /// Hold a spec read as its table's, judged as it is held
+    /// Hold a spec read as its table's, judged as it is held and its filter's long fields held for lookup
     ///
     /// # Arguments
     ///
@@ -98,7 +156,7 @@ impl ReadSpec {
         let plain = spec.is_plain();
         let projected = spec.is_projected();
         ReadSpec {
-            typed: Arc::new(spec),
+            typed: Arc::new(HeldSpec::new(spec)),
             plain,
             projected,
         }
@@ -121,13 +179,13 @@ impl ReadSpec {
     /// # Errors
     ///
     /// A spec read for another table, by name: a page's spec is only ever read back as its own table's.
-    pub fn of<R>(&self) -> Result<&ScanSpec<R>, ServerError>
+    pub fn of<R>(&self) -> Result<&HeldSpec<R>, ServerError>
     where
         R: ShoalTableSupport,
         ScanSpec<R>: 'static,
     {
         // the one type it was held as
-        self.typed.downcast_ref::<ScanSpec<R>>().ok_or_else(|| {
+        self.typed.downcast_ref::<HeldSpec<R>>().ok_or_else(|| {
             ServerError::GlommioGeneric(format!(
                 "a scan's spec was read for another table than {}",
                 std::any::type_name::<R>()

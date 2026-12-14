@@ -56,6 +56,14 @@ own and a merge, past the record bound, as a record of its own. A scan page's fo
 step's bytes or its read's, never deserialized nor written again, so its page holds it once
 ([Resolved #377](resolved/resident-row-held-once.md)). A lone row in a fragment is still folded ([item 481](known-issues.md#481-a-lone-row-past-half-the-scan-budget-in-a-fragment-is-held-twice-by-its-page)).
 
+**Filter set** (`{Row}FilterSet`) — A filter with its long fields' values held for lookup: for each
+filter field of a type the derive knows by name (`String`, the integer primitives) that names more
+values than its type's cut-over (`LookedUp::LISTED_MOST`), a **lookup**, an open addressed table of
+those values' positions, so a row's value is hashed and probed rather than compared with every value.
+A scan builds it once a page, a get once on each shard; a get of one row, an unsorted exists and a
+conditional write hold nothing in it and search in a line
+([O207](optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row)).
+
 **Floor** (a node's) — What a node holds resident that eviction cannot free: its executors and their
 rings, its groups, its indexes, the allocator's pages, and rows past their last archive. A node is
 **past its floor** when it is past `node_memory` by more than its evictable rows hold, so no eviction

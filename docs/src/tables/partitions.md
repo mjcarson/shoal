@@ -40,7 +40,7 @@ MaybeLoaded::Accessible(read) => {
     for row in access.live_row_values() {
         if params.limit_reached(found) { break; }
         if let Some(filter) = &params.filters {
-            if !R::is_filtered_archived(filter, row) { continue; }
+            if !R::is_filtered_archived_by(filter, set, row) { continue; }
         }
         match P::ARCHIVED_IDENTITY {
             Some(_) => found.push_archived(row),
@@ -52,8 +52,11 @@ MaybeLoaded::Accessible(read) => {
 
 `.../tables/partitions.rs`
 
-Note `is_filtered_archived` — the derive macro generates a filter that operates on
-`<R as Archive>::Archived`, so rows that fail the filter are never deserialized. A selective
+Note `is_filtered_archived_by` — the derive macro generates a filter that operates on
+`<R as Archive>::Archived`, so rows that fail the filter are never deserialized. Its `set` holds
+the filter's long fields for lookup, built once for the get on its shard, and a row's archived
+value is hashed as its resident one would be
+([O207](../appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row)). A selective
 query over a large partition deserializes only what it returns. This is the payoff for
 choosing rkyv as the on-disk format.
 
