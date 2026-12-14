@@ -48,7 +48,7 @@ Otherwise the result goes to the user before anything is applied.
 
 ## In process
 
-**The harness.** `what_a_spec_costs` (`shoal/tests/scan_cpu.rs`, ignored), on one shard. The table is unsorted:
+**The harness.** [`what_a_spec_costs`](code:shoal/tests/scan_cpu.rs::what_a_spec_costs) (`shoal/tests/scan_cpu.rs`, ignored), on one shard. The table is unsorted:
 200,000 items, each a partition of its own, with 64 B bodies spread over every tablet. Each run is one JSON line:
 its wall time, its pages, the specs its node read, and the shard thread's cpu.
 

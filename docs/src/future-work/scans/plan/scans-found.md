@@ -2215,18 +2215,33 @@ nodes:
     docs: ["../../../appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row"]
     description:
       why: "A table's filter matches each row against each field's values by a linear search (`iter().any`, `shoal-derive/src/tables.rs`), so a scan whose filter names thousands of values compares every row it reads against every one."
-      what: "A filter's values are looked up rather than searched, once its spec is read, so a long filter costs a row about what a short one does."
-      details: "Found by reading while building O176's harness (2026-12-03). Decided with the user (2026-12-14): scans, gets and conditions are in scope, a condition (and an unsorted exists) judging one row through the line search, since a lookup built for one row never pays; the A/B in process on mimalloc alone, as O176's was (`what_a_spec_costs`, `shoal/tests/scan_cpu.rs`), with ways of titles alone (3, 30, 300, 3,000), of 10,000 kinds and of a get of 10,000 items by 3 and 3,000 titles, by a rule written before either side runs (`shoal-spike-scan/results/o207/predictions.md`)."
+      what: "A filter's long fields are looked up in a set built once, a page for a scan and a shard for a get, rather than searched, so a long filter costs a row about what a short one does."
+      details: "Found by reading while building O176's harness (2026-12-03). Decided with the user (2026-12-14): scans, gets and conditions are in scope, a condition (and an unsorted exists, and a get of one row) judging one row through the line search, since a lookup built for one row never pays; the A/B in process on mimalloc alone, as O176's was (`what_a_spec_costs`, `shoal/tests/scan_cpu.rs`), with ways of titles alone (3, 30, 300, 3,000), of 10,000 kinds and of a get of 10,000 items by 3 and 3,000 titles, by a rule written before either side ran (`shoal-spike-scan/results/o207/predictions.md`). **Applied** (2026-12-14): the derive's `{Row}FilterSet` holds a `Lookup` (`shoal-proto/src/shared/filters.rs`) for each `String` or integer filter field past its measured cut-over (4 strings, 2 integers); 3,000 titles alone cost a scan's page 0.152 times, disjoint, and no way was slower. Found on the way: O233 (a parked get copies its filter for each partition it reads) and O234 (in place a title's lookup costs a resident row 29 to 42 ns, not the 10 measured in isolation). The record is `shoal-spike-scan/results/o207/README.md`."
+    status: done
+    performance:
+      labels: ["The commit before", "O207"]
+      metrics:
+        - { name: "a resident scan of 200,000 64 B items by 3,000 titles alone, the shard's cpu, ms a page", key: "spec-titles-3000-cpu-page", unit: "ms", better: lower, before: [102.683, 100.783, 105.031], after: [15.612, 15.57, 15.662] }
+        - { name: "the same by 300 titles alone, ms a page", key: "spec-titles-300-cpu-page", unit: "ms", better: lower, before: [23.034, 22.753, 23.364], after: [15.293, 15.237, 15.357] }
+        - { name: "the same by 30 titles alone, ms a page", key: "spec-titles-30-cpu-page", unit: "ms", better: lower, before: [15.73, 15.687, 16.149], after: [15.529, 15.501, 15.951] }
+        - { name: "the same by 3 titles alone, searched in a line on both sides, ms a page", key: "spec-titles-3-cpu-page", unit: "ms", better: lower, before: [14.793, 14.752, 14.827], after: [14.559, 14.507, 14.603] }
+        - { name: "the same by 10,000 kinds, ms a page", key: "spec-kinds-10000-cpu-page", unit: "ms", better: lower, before: [67.897, 67.804, 67.998], after: [14.838, 14.737, 14.969] }
+        - { name: "the same by one kind and 3,000 titles (O176's way), one codegen unit and mimalloc, ms a page", key: "spec-filter-cpu-page-cgu1-mimalloc", unit: "ms", better: lower, before: [15.633, 15.581, 15.644], after: [14.797, 14.742, 14.906] }
+        - { name: "a get of 10,000 items by 3,000 titles alone, the shard's cpu, ms a get", key: "get-titles-3000-cpu", unit: "ms", better: lower, before: [10.556, 10.526, 10.578], after: [4.074, 4.032, 4.106] }
+        - { name: "a get of 10,000 items by 3 titles alone, ms a get", key: "get-titles-3-cpu", unit: "ms", better: lower, before: [3.919, 3.909, 3.932], after: [3.737, 3.727, 3.859] }
+        - { name: "3,000 titles alone against 3 titles alone, the shard's cpu a page, medians", key: "spec-titles-3000-over-3", better: lower, before: 6.941, after: 1.072 }
+        - { name: "10,000 kinds against one kind, the shard's cpu a page, medians", key: "spec-kinds-10000-over-one-kind", better: lower, before: 4.518, after: 1.006 }
+      note: "`what_a_spec_costs` (shoal/tests/scan_cpu.rs, ignored): 200,000 64 B items, one a partition, over every tablet of one shard, resident, scanned whole through the client in rows at a page's default bounds (a filtered scan is 8 pages), by O176's ways and O207's: titles alone at 3, 30, 300 and 3,000, each keeping the same three rows, 10,000 kinds keeping the one kind's rows, and twenty gets of the first 10,000 items by 3 and by 3,000 titles. In process on europa, release, one codegen unit, mimalloc, the shard on cpu 8, the client on 12 to 14, storage on the Optane, the tmdb node stopped; eae75aec against bf6f1e9b, four rounds a side A B B A B A A B, each the median of three runs, 2026-12-14. Figures are [median, least, greatest] over the rounds. About 1.5 to 2% of every way is the build (no filter 0.983)."
     acceptance:
-      - unit: "A filter field's lookup holds exactly what a line search of its values holds: strings and integers, owned and archived rows, duplicate values, an empty list and values that collide"
-      - unit: "The derive holds a filter field's values for lookup only past its type's measured cut-over, and never a type it does not know by name (a bool, a date)"
-      - integration: "A scan in rows and an aggregate under a filter of 3,000 titles keep exactly the rows the titles name, resident and archived"
-      - integration: "A sorted and an unsorted get, and a sorted exists, under a filter of 3,000 values keep exactly what the values name, resident and archived"
-      - integration: "A conditional write whose condition names 3,000 values judges its one row as one naming a few does, by the line search"
-      - performance: "In process, a resident scan in rows of 200,000 64 B items filtered by 3,000 titles alone costs its shard less cpu a page than the commit before, the ranges disjoint: at most side A's least (spec-titles-3000-cpu-page)"
-      - performance: "On side B, the 3,000-titles-alone way costs its shard at most 1.1 times what the 3-titles-alone way does a page, medians, and the 10,000-kinds way at most 1.1 times the one-kind way (spec-titles-3000-over-3)"
-      - performance: "No way of the harness, scan or get, is slower than the commit before beyond its ranges, by its shard's cpu or its wall time"
-      - performance: "The cut-over is measured: what_a_lookup_costs prints a line search's and a lookup's ns a row by the values a filter names, for strings and integers, and each type's LISTED_MOST is set from it"
+      - unit: { text: "A filter field's lookup holds exactly what a line search of its values holds: strings and integers, owned and archived rows, duplicate values, an empty list and values that collide", test: "shoal-proto/src/shared/filters.rs::tests::a_lookup_holds_what_a_line_search_holds", status: "met" }
+      - unit: { text: "The derive holds a filter field's values for lookup only past its type's measured cut-over, and never a type it does not know by name (a bool, an alias of a String)", test: "shoal/tests/filter_lookups.rs::a_filter_is_looked_up_only_past_its_cut_over", status: "met" }
+      - integration: { text: "A scan in rows and an aggregate under a filter of 3,000 titles keep exactly the rows the titles name, resident and archived", test: "shoal/tests/filter_lookups.rs::a_scan_of_thousands_of_titles_keeps_what_they_name", status: "met" }
+      - integration: { text: "A sorted and an unsorted get, and a sorted exists, under a filter of 3,000 values keep exactly what the values name, resident and archived", test: "shoal/tests/filter_lookups.rs::a_get_of_thousands_of_values_keeps_what_they_name", status: "met" }
+      - integration: { text: "A conditional write whose condition names 3,000 values judges its one row as one naming a few does, by the line search", test: "shoal/tests/conditional_writes.rs::a_condition_of_thousands_of_values_judges_its_row", status: "met" }
+      - performance: { text: "In process, a resident scan in rows of 200,000 64 B items filtered by 3,000 titles alone costs its shard less cpu a page than the commit before, the ranges disjoint: at most side A's least (spec-titles-3000-cpu-page)", metric: "spec-titles-3000-cpu-page", at-most: 100.783 }
+      - performance: { text: "On side B, the 3,000-titles-alone way costs its shard at most 1.1 times what the 3-titles-alone way does a page, medians (1.072), and the 10,000-kinds way at most 1.1 times the one-kind way (1.006)", metric: "spec-titles-3000-over-3", at-most: 1.1 }
+      - performance: { text: "No way of the harness, scan or get, is slower than the commit before beyond its ranges, by its shard's cpu or its wall time", test: "shoal/tests/scan_cpu.rs::what_a_spec_costs", status: "met" }
+      - performance: { text: "The cut-over is measured: what_a_lookup_costs prints a line search's and a lookup's ns a row by the values a filter names, for strings and integers, and each type's LISTED_MOST is set from it (in isolation; in place a title's lookup costs a resident row more, O234)", test: "shoal-proto/src/shared/filters.rs::tests::what_a_lookup_costs", status: "met" }
   - id: "O208"
     title: "O208 A device's scan byte ceiling is one figure whatever the device"
     optional: true
@@ -2449,6 +2464,17 @@ nodes:
       details: "Found by O207's harness (2026-12-14), by a debug smoke run and then by reading `UnsortedGet::to_blocked` (`shoal-proto/src/shared/queries/unsorted.rs`) and its sorted and exists twins. Not measured in release: in the debug smoke run, twenty gets of 10,000 items of a table holding 2,000 each parked 8,000 times, and took 98 s by 3,000 titles against 70 s by 3, about 175 µs more a park, what cloning 3,000 strings costs in a debug build. Nothing is built for it, and nothing waits on it."
     acceptance:
       - performance: { text: "A get naming many partitions its shard must read, under a filter of 3,000 values, costs its shard no more cpu a get than under 3 values, beyond the reads themselves, the ranges overlapping" }
+  - id: "O234"
+    title: "O234 A string filter's lookup costs a resident row about four times what it costs in isolation"
+    optional: true
+    needs: ["O207"]
+    docs: ["../../../appendix/optimizations.md#o234-a-string-filters-lookup-costs-a-resident-row-about-four-times-what-it-costs-in-isolation"]
+    description:
+      why: "In O207's A/B a title's lookup cost a resident scan's row 29 to 42 ns, against the 10 ns `what_a_lookup_costs` measured over archived titles side by side, so a filter of 5 to about 30 strings may cost a resident scan more looked up than it did searched."
+      what: "What a lookup costs a resident row is placed, and the cut-over set from rows as a scan holds them, or a lookup skips by length first, so no string filter costs a row more looked up than searched."
+      details: "Found by O207's in-process A/B (2026-12-14, `shoal-spike-scan/results/o207/README.md#in-place-a-lookup-costs-more-than-in-isolation`). By 30, 300 or 3,000 titles alone, each looked up, a resident scan of 200,000 items cost its shard 29 to 42 ns a row more than by 3 titles, searched in a line; at 30 titles a lookup cost about what a line search of 30 does in place. The likely cause, not measured: a resident row's title is an allocation of its own, which a lookup reads to hash for every row, while a line search reads it only for a value of the row's own length. No way of O207's harness was slower; none measured 5 to 29 titles."
+    acceptance:
+      - performance: { text: "A resident scan by 5, 10 and 20 titles alone, of the rows' lengths and of lengths they lack, costs its shard no more a page looked up than searched in a line, the ranges overlapping or lower" }
   - id: "I491"
     title: "Item 491: a scrub is called served from the groups one member counts"
     docs: ["../../../appendix/known-issues.md#491-a-scrub-is-called-served-from-the-groups-one-member-counts"]
