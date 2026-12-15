@@ -90,9 +90,9 @@ sides alike and in every O187 capture too: the lead of a group moving during the
   the kind of disk the kernel says it is on: [`SSD_SCAN_CEILING`](code:shoal-core/src/server/conf.rs::SSD_SCAN_CEILING),
   256 MiB, or [`HDD_SCAN_CEILING`](code:shoal-core/src/server/conf.rs::HDD_SCAN_CEILING), F119's 100 MiB.
 - **A device's pace is made by its disk** ([`Paces::made`](code:shoal-core/src/server/scans.rs::Paces::made)), from
-  the probe `Paces::of` already read once a device for item 467's wakes, so a test that stands every device in as a
+  the probe [`Paces::of`](code:shoal-core/src/server/scans.rs::Paces::of) already read once a device for item 467's wakes, so a test that stands every device in as a
   disk (`SHOAL_TEST_ROTATIONAL=1`) gives every pace the disk's ceiling.
-- **`Scans::check`** refuses a trickle past the smallest ceiling a device could be held to: the named one, or a
+- **[`Scans::check`](code:shoal-core/src/server/conf.rs::Scans::check)** refuses a trickle past the smallest ceiling a device could be held to: the named one, or a
   rotational disk's when none is named.
 - An inventory's `scans:` is passed through to every node as written, so shoaladm needed no change.
 
@@ -100,6 +100,6 @@ sides alike and in every O187 capture too: the lead of a group moving during the
 
 | Test | What breaks if the change is reverted |
 | --- | --- |
-| `shoal-core`'s `scans::tests::a_devices_ceiling_follows_what_the_kernel_says_of_it` | Before the change, written first: "a solid state device's scans were held to 104857600 bytes a second", left 104857600, right 268435456 |
-| `conf::tests::a_scans_pace_is_read_as_sizes_and_refused_where_it_reads_nothing` | The defaults it reads: no ceiling named, 256 MiB a solid state device, 100 a disk; a named one every device's; an unnamed one never written; a trickle past a disk's ceiling refused |
+| `shoal-core`'s [`scans::tests::a_devices_ceiling_follows_what_the_kernel_says_of_it`](code:shoal-core/src/server/scans.rs::tests::a_devices_ceiling_follows_what_the_kernel_says_of_it) | Before the change, written first: "a solid state device's scans were held to 104857600 bytes a second", left 104857600, right 268435456 |
+| [`conf::tests::a_scans_pace_is_read_as_sizes_and_refused_where_it_reads_nothing`](code:shoal-core/src/server/conf.rs::tests::a_scans_pace_is_read_as_sizes_and_refused_where_it_reads_nothing) | The defaults it reads: no ceiling named, 256 MiB a solid state device, 100 a disk; a named one every device's; an unnamed one never written; a trickle past a disk's ceiling refused |
 | `shoal-bench`'s `deploy_render` | An inventory's `scans: {ceiling: 32MiB}` reaching a node as a ceiling named for every device |

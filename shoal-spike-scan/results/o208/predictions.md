@@ -32,7 +32,7 @@ about 87,000 of them; the whole scan of Big beside the cell took 31.2 s.
 ## The change
 
 A device's scan byte ceiling follows what the kernel says of its disk, as a pool device's recovery ceiling already
-does (`DeviceSpec::recovery_rate`, 256 MiB a solid state device, 64 MiB a rotational one): unless `scans.ceiling`
+does ([`DeviceSpec::recovery_rate`](code:shoal-proto/src/shared/devices.rs::DeviceSpec::recovery_rate), 256 MiB a solid state device, 64 MiB a rotational one): unless `scans.ceiling`
 names one figure for every device, a solid state device's scans are held to its solid state default and a rotational
 disk's to 100 MiB, today's. Decided with the user on 2026-12-14, against two other ways:
 - **One default raised for every device.** A disk's ceiling would then bound nothing a disk can do when its learned
