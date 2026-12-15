@@ -96,6 +96,10 @@ sides alike and in every O187 capture too: the lead of a group moving during the
   rotational disk's when none is named.
 - An inventory's `scans:` is passed through to every node as written, so shoaladm needed no change.
 
+**Confirmed on its own build** (75b93331, 2026-12-15, one Big round, no `scans:` section in the inventory): europa's
+scans kept its Optane busy 74.6 ms a second, the Zen1 members' 75.2 and 75.1, every device at its share, and Big alone
+read 134,200 partitions a second over its measured minute, side B's. Every host was identical to its snapshot after.
+
 ## Tests
 
 | Test | What breaks if the change is reverted |
