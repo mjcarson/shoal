@@ -151,7 +151,8 @@ flowchart TD
 - **Dealt evenly, and taken by whoever is free.** Every tablet is dealt once, in an order drawn from the
   scan's id, to the eligible member dealt the fewest so far, a tie drawn from the scan's id, the tablet
   and the member, so each member's lane holds an even share and concurrent scans deal differently. Each
-  member's streams read its own lane from the front. A member out of tablets takes one from the back of
+  member's streams read its own lane from the front (since [O209](batch-near-in-key.md) a page's first tablet from the
+  front, the rest its nearest in key order). A member out of tablets takes one from the back of
   the longest other lane holding one it holds a copy of, the end that lane's own streams reach last,
   its cursor and floor with it. A tablet shed goes back on the lane of the member that shed it. A stream
   with nothing it may take waits while a stream elsewhere holds a tablet that may be put back, and is

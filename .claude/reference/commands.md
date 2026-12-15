@@ -2078,6 +2078,19 @@ python3 -I shoal-spike-scan/results/ab-report.py big ../shoal-benchmarks/shoal-s
     > shoal-spike-scan/results/o187/cluster-report.md   # each member's dry seconds, paced MiB/s while reading, tablets taken
 python3 -I shoal-spike-scan/results/ab-report.py pace ../shoal-benchmarks/shoal-spike-scan/results/o187/cluster/m23 \
     > shoal-spike-scan/results/o187/pace.md             # every member's pace, europa's since O187
+# O209's cluster A/B, as O187's: the commit before (wt-before, c5b2dc45) against a stream's batch taken nearest in key
+# order (wt-after, the predictions' commit 386f6565, its code ad7a8ca8), in target/lab/o209-ab beside the three links.
+# The rule and predictions are shoal-spike-scan/results/o209/predictions.md, committed before any round
+reef test -p shoal-client --lib -- scans::cluster                      # the driver's tests, O209's two among them
+LAB=target/lab/o209-ab BUILD=$PWD/target/lab/o209-ab/wt-before sh shoal-spike-scan/results/m23-lab.sh build
+LAB=target/lab/o209-ab BUILD=$PWD/target/lab/o209-ab/wt-after sh shoal-spike-scan/results/m23-lab.sh build
+BIG_ONLY=1 AB_SIDES=1 AB_ORDER="A B B A A B B A" AB_A=$PWD/target/lab/o209-ab/wt-before AB_B=$PWD/target/lab/o209-ab/wt-after \
+    BUILD=$PWD/target/lab/o209-ab/wt-before LAB=target/lab/o209-cluster OUT=../shoal-benchmarks/shoal-spike-scan/results/o209/cluster \
+    sh shoal-spike-scan/results/m23-lab.sh start          # snapshot first; QUICK=1 in a LAB of its own; then fetch, verify
+python3 -I shoal-spike-scan/results/ab-report.py big ../shoal-benchmarks/shoal-spike-scan/results/o209/cluster/m23 \
+    > shoal-spike-scan/results/o209/cluster-report.md   # the Zen1 members' map bytes a read and a partition, cached pages
+python3 -I shoal-spike-scan/results/ab-report.py pace ../shoal-benchmarks/shoal-spike-scan/results/o209/cluster/m23 \
+    > shoal-spike-scan/results/o209/pace.md             # each device's busy ms a MiB and KiB a read
 # X41, a scan answer's hop between shards, measured, not taken: two pinned executors in process, and the same built for
 # znver1 on a Zen1 host, its node stopped and its governor at performance for the run
 cargo run -p shoal-spike --release -- hop --host 10 --writer 11 --sink 14

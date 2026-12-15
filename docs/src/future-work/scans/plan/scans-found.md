@@ -2277,8 +2277,33 @@ nodes:
     docs: ["../../../appendix/optimizations.md#o209-a-pages-map-reads-ahead-only-through-its-batch-which-o187-made-a-few-tablets"]
     description:
       why: "Since O181 a scan page reads its map ahead only through its own tablets, and since O187 a cluster scan's page asks four to six of them, so a 970 EVO's map reads fell from 30.3 KB to 21.7 and its share bought 2.2% fewer partitions a second."
-      what: "A page's map is read ahead through the tablets its stream will ask next, or by a floor of pages, so a smaller batch costs a slow device's share nothing in smaller map reads."
-      details: "Found by O187's A/B on the lab (2026-12-03): the Zen1 members read 35,200 partitions a second against 35,980, disjoint, their device's time a MiB 3.60 to 3.67 ms against 3.50 to 3.55. Nothing is built for it."
+      what: "A cluster stream takes its batch past its first tablet nearest in key order within its own lane, so a page's few tablets lie together and a node's reads of its map and records run on into the next."
+      details: "Found by O187's A/B on the lab (2026-12-03): the Zen1 members read 35,200 partitions a second against 35,980, disjoint, their device's time a MiB 3.60 to 3.67 ms against 3.50 to 3.55. Decided with the user (2026-12-15): the client alone, a stream's batch taken from its own lane nearest in key order to its first tablet, steals unchanged; the page naming its stream's next tablets on the wire (every hello capability bit spent) and a floor of map pages (O181's waste) rejected. **Applied** (2026-12-15) by the rule written before the rounds (`shoal-spike-scan/results/o209/predictions.md`), every clause holding: the Zen1 members read Big alone 1.070 times as fast and Big alone over its arm went 1.044 times as fast, both disjoint, the whole scan beside the cell and the cell's p99s overlapping. Most of the gain was records read on into a page's next tablets (O191), 4.8 times as many; Keyword alone read 1.25 times as fast. The code is `take_near` (ad7a8ca8), the record [batch-near-in-key](../batch-near-in-key.md)."
+    status: done
+    performance:
+      labels: ["A stream's batch from its lane's front", "Its batch nearest in key order"]
+      metrics:
+        - { name: "the Zen1 members' partitions a second, Big alone", key: "zen1-partitions-s", better: higher, before: [35450, 35030, 35720], after: [37940, 37710, 38150] }
+        - { name: "Big alone, partitions a second over its arm", key: "big-alone-partitions-s", better: higher, before: [135500, 134300, 136500], after: [141500, 141100, 142400] }
+        - { name: "the whole scan of Big beside the cell, s", key: "whole-scan-beside-s", unit: "s", better: lower, before: [33.45, 32.0, 34.0], after: [31.7, 30.7, 32.4] }
+        - { name: "the cell's read p99 beside the scan, ms", key: "cell-read-p99-beside-ms", unit: "ms", better: lower, before: [2.906, 2.483, 2.921], after: [2.9, 2.875, 2.931] }
+        - { name: "the cell's insert p99 beside the scan, ms", key: "cell-insert-p99-beside-ms", unit: "ms", better: lower, before: [31.76, 28.5, 32.38], after: [32.2, 31.12, 32.73] }
+        - { name: "the Zen1 members' map bytes a read, Big alone", key: "zen1-map-bytes-read", better: higher, before: [24720, 24460, 24990], after: [38240, 38180, 38520] }
+        - { name: "the Zen1 members' map reads a 1,000 partitions, Big alone", key: "zen1-map-reads-k-partitions", better: lower, before: [2.094, 2.076, 2.111], after: [1.505, 1.501, 1.532] }
+        - { name: "the Zen1 members' map pages from the scans' cache a page read, Big alone", key: "zen1-map-cached-page-read", better: higher, before: [0.1351, 0.1329, 0.1383], after: [0.2962, 0.2859, 0.2975] }
+        - { name: "the Zen1 members' records read on and kept a 1,000 partitions, Big alone", key: "zen1-read-on-kept-k-partitions", better: higher, before: [27.52, 26.27, 29.6], after: [131.61, 123.59, 137.23] }
+        - { name: "the Zen1 members' data reads a 1,000 partitions, Big alone", key: "zen1-data-reads-k-partitions", better: lower, before: [40.67, 40.53, 40.69], after: [37.13, 36.94, 37.42] }
+        - { name: "the Zen1 members' device busy ms a MiB, Big alone", key: "zen1-busy-ms-mib", unit: "ms", better: lower, before: [3.496, 3.472, 3.555], after: [3.301, 3.262, 3.328] }
+        - { name: "europa's paced MiB a second while it reads Big alone", key: "europa-paced-mib-s", better: higher, before: [117.9, 117.1, 118.5], after: [121.1, 120.8, 122.3] }
+        - { name: "Keyword alone, partitions a second over its arm", key: "keyword-alone-partitions-s", better: higher, before: [429900, 392500, 438000], after: [535900, 494400, 546500] }
+        - { name: "node cpu ms a 1,000 partitions over Big alone's arm", key: "node-cpu-ms-k-partitions", unit: "ms", better: lower, before: [14.52, 14.38, 14.65], after: [14.06, 13.85, 14.21] }
+      note: "M23's Big rounds on the lab's cluster (`m23-lab.sh`, `BIG_ONLY=1 AB_SIDES=1`), the commit before (c5b2dc45) against O209's (386f6565, its code ad7a8ca8), each built for znver1 with one codegen unit, A B B A A B B A, a fresh cluster a round, the hosts under `performance`, every scan setting the product's default, 2026-12-15. Figures are [median, least, greatest] over four rounds a side, from `ab-report.py big` and `pace`; the records read on and the data reads from each Zen1 node's own `scan.read_on`, `scan.kept`, `scan.reads` and `scan.map_reads` over Big alone's arm. The cell ran at its loaded rate on both sides, about 1,740 inserts a second beside the scan, the 970 EVOs settled by the quick run before."
+    acceptance:
+      - unit: { text: "A stream's page takes its own lane's tablets on its slot nearest above its first in key order, and below it once none is left above", test: "shoal-client/src/client/scans/cluster/tests.rs::a_streams_page_takes_its_lanes_tablets_nearest_in_key", status: "met" }
+      - unit: { text: "A stream left with nothing of its own still takes from the back of another member's lane, and O187's tail stays in every stealer's reach (a_faster_member_reads_the_tail_rather_than_waiting_on_whole_batches)", test: "shoal-client/src/client/scans/cluster/tests.rs::a_stream_left_with_nothing_of_its_own_takes_from_the_back_of_another_lane", status: "met" }
+      - performance: { text: "On the lab's cluster the Zen1 members read more partitions a second over Big alone than at the commit before, the ranges disjoint: at least side A's greatest (zen1-partitions-s)", metric: "zen1-partitions-s", at-least: 35720 }
+      - performance: { text: "Big alone reads no fewer partitions a second over its arm, and the whole scan of Big beside the cell takes no longer, by disjoint ranges (big-alone-partitions-s, whole-scan-beside-s)", test: "shoal-spike-scan/results/o209/cluster-report.md", status: "met" }
+      - performance: { text: "The cell's read and insert p99 beside the scan are not higher by disjoint ranges (cell-read-p99-beside-ms, cell-insert-p99-beside-ms)", test: "shoal-spike-scan/results/o209/cluster-report.md", status: "met" }
   - id: "O210"
     title: "O210 A sorted partition written fresh stays an overlay after its merge"
     optional: true

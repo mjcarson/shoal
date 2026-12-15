@@ -574,7 +574,12 @@ on the way and wait beside the rest: O208, europa's byte ceiling, one figure for
 batch reading less of a Zen1 member's map ahead, 2.2% of its partitions a second. **O208 was applied on 2026-12-14**
 ([the record](../../../../shoal-spike-scan/results/o208/README.md)): a device's ceiling follows what the kernel says of
 its disk, 256 MiB a solid state one and 100 MiB a rotational one, and on the same Big rounds europa read at its share,
-117 MiB a second, Big alone 1.130 times as fast, the cell's p99s beside the scan overlapping.
+117 MiB a second, Big alone 1.130 times as fast, the cell's p99s beside the scan overlapping. **O209 was applied on
+2026-12-15** ([the record](batch-near-in-key.md)): a stream takes its batch past its first tablet nearest in key
+order within its own lane, so a node's reads of a page's map and records run on into its next tablets. On the same
+rounds the Zen1 members read Big alone 1.070 times as fast, Big alone over its arm went 1.044 times as fast and Keyword
+alone 1.25 times, the cell's p99s overlapping. Most of it was records read on into a page's next tablets, part of what
+O213 was filed for.
 
 **X40 is reported and saved positions are built** (2026-11-15, [the record](saved-positions-priced.md),
 [F150](../../features/saved-positions.md)), both boxes green. At the depth a lab-sized node holds of the smallest

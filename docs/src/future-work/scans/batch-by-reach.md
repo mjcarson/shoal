@@ -107,11 +107,14 @@ With the change the slower members held 13 tablets at most while the faster stoo
 
 ## Limitations
 
-- **A smaller batch reads less of a Zen1 member's map ahead.** Since
+- ~~**A smaller batch reads less of a Zen1 member's map ahead.** Since
   [O181](../../appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss)
   a page reads its map ahead only through its own tablets. Four to six of them make map reads of 21.7 KB rather than
-  30.3, so a 970 EVO's share bought 2.2% fewer partitions a second, the ranges disjoint. Filed as
-  [O209](../../appendix/optimizations.md#o209-a-pages-map-reads-ahead-only-through-its-batch-which-o187-made-a-few-tablets).
+  30.3, so a 970 EVO's share bought 2.2% fewer partitions a second, the ranges disjoint.~~ Filed as
+  [O209](../../appendix/optimizations.md#o209-a-pages-map-reads-ahead-only-through-its-batch-which-o187-made-a-few-tablets),
+  applied since (2026-12-15, [the record](batch-near-in-key.md)): a stream takes its batch past its first tablet
+  nearest in key order within its lane, so its four to six lie together, and the Zen1 members' map reads were 38.2 KB,
+  their records read on into the page's next tablets, and their partitions a second 1.070 times as many.
 - **A page asks a few more times at the scan's tail**, its lanes nearly empty: Big alone took 1.7% more pages a
   million partitions.
 - ~~**Europa is held by its byte ceiling throughout now**, 99 MiB a second while it reads~~
@@ -166,7 +169,7 @@ overlapping. So O187 is taken.
   its pace while it read its byte ceiling on both sides. Its takes waited 250 to 255 times a second for about 14.7 ms
   on side A and 429 to 431 times for about 12.9 ms on side B: the ceiling binding the longer, not a turn.
 - **The Zen1 members read 2.2% less a second.** Their device's time a MiB rose from 3.50 to 3.55 ms to 3.60 to
-  3.67, their map reads 21.7 KB against 30.3 (O209). Their share of the pages fell to 0.14 each, as europa took the
+  3.67, their map reads 21.7 KB against 30.3 (O209, [applied since](batch-near-in-key.md)). Their share of the pages fell to 0.14 each, as europa took the
   tail.
 - **The nodes spent 0.79 of the cpu a partition over the arm**, the Optane's partitions cheaper to read than the
   970 EVOs', and a page's ask smaller to plan.
@@ -199,7 +202,7 @@ overlapping. So O187 is taken.
 
 - [O208](../../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device) and
   [O209](../../appendix/optimizations.md#o209-a-pages-map-reads-ahead-only-through-its-batch-which-o187-made-a-few-tablets),
-  found by it.
+  found by it, both applied since ([O209's record](batch-near-in-key.md)).
 - [O187](../../appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages), filed by
   [F156's lab leg](../../features/shard-aggregates.md#on-the-lab).
 - [O182](one-stream-a-shard.md), whose A/B moved europa's share; [X38](copies-two-ways.md), whose walk had europa answer

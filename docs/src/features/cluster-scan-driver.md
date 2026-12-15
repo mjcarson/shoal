@@ -36,7 +36,10 @@ F145's, and a scan of a standalone node takes F145's path unchanged.
   cursors), and since [O187](../future-work/scans/batch-by-reach.md) over twice the tablets its last page read into,
   4 to 64 (`BATCH_MIN`, `BATCH`): **every stream takes from its own lane before any stream takes from another's**, and
   a stream left with nothing then takes from the back of the longest other lane, a tablet it follows before one it
-  leads. Whatever a page did not finish goes back to the front of its member's lane as the page is answered, so no
+  leads. A page's first tablet is its own lane's front, and since
+  [O209](../future-work/scans/batch-near-in-key.md) each after it is its own lane's nearest to the batch in key order,
+  above its lowest before below, so a stream sweeps its lane upward and a node's reads of the page's map and records
+  run on into its next tablets. Whatever a page did not finish goes back to the front of its member's lane as the page is answered, so no
   tablet is held by a stream between pages ~~and the scan's tail is shared like the rest of it~~. A page in flight
   holds its batch out of every other stream's reach, so until O187 a slower member's pages held its last 64 tablets a
   stream while a faster member stood idle; a page now holds few more than it reads, and the scan's tail stays in the
@@ -105,6 +108,14 @@ finished and the one it stopped in, at least `BATCH_MIN` (4) and at most `BATCH`
 twice as many next, so a count or a page of small partitions grows back to 64 in four pages. A stream's first page asks
 a whole batch, as before. A tablet asked alone, a page that moved nothing and a failure leave it where it was.
 
+**A stream's batch lies together in key order** ([O209](../future-work/scans/batch-near-in-key.md)). A node reads a
+page's map ahead, and its runs on into records, only through the page's own tablets
+([O181](../future-work/scans/map-ahead-own-tablets.md), O191). Four to six tablets from the front of a lane dealt in
+the scan's order lay about 150 of a Zen1 slot's tablets apart, past every read. So past its first tablet a stream takes
+its own lane's nearest (`take_near`), and a page answered part way puts its unread tablets back at the front, where
+its stream's next page begins. Steals stay one at a time from a lane's back. On the lab's cluster the Zen1 members read
+Big alone 1.070 times as fast and Keyword alone 1.25 times.
+
 **Its own lane before anyone's.** A stream looked at first that may steal takes a small scan's every tablet from the
 lanes they were dealt to before their own streams are asked, which the session token row found: forty scans of one
 tablet were all read by the same member.
@@ -160,6 +171,8 @@ and some at the other, and a token resumed elsewhere at whatever the policy is t
 - **Nothing a scan waits for is in the past once it has asked**, and **no tablet is refused past the scan's patience
   without the scan ending by name.**
 - **Every stream takes from its own lane before any takes from another's.**
+- **A stream's batch past its first tablet is its own lane's nearest in key order, and a steal takes from the back of
+  another lane** (O209).
 - **A stream's page asks no more than twice the tablets its last page read into**, from `BATCH_MIN` to `BATCH`, so the
   tablets it will not reach wait in a lane where another member may take them (O187).
 - **A client pinned to its endpoints never scans a cluster**, and **a scan reads one cluster's copies**, ending by name
@@ -173,8 +186,8 @@ and some at the other, and a token resumed elsewhere at whatever the policy is t
 A scan's start waits for the client's first map, at once on a connected client, and deals its tablets once, a
 tablet's copies looked at each. A page's ask fills at most 64 tablets (~~always 64~~ twice what its stream's last page
 read into since O187) from its lane, whose front holds what it reads
-next; a lane is looked through for a tablet its slot holds, and a stream that steals looks through the others' from
-their backs. A page's facts are built from its own tablets. None of it is on a node: a node's page is F152's. What a
+next; a lane is looked through for a tablet its slot holds, once a tablet past a batch's first for the nearest in key
+order since O209, and a stream that steals looks through the others' from their backs. A page's facts are built from its own tablets. None of it is on a node: a node's page is F152's. What a
 cluster's scan costs beside the reference cell is measured by M25's exit.
 
 ## Tests
@@ -196,6 +209,8 @@ cluster's scan costs beside the reference cell is measured by M25's exit.
 | `a_faster_member_reads_the_tail_rather_than_waiting_on_whole_batches` (`scans::cluster`, O187) | A slower member's pages hold whole batches of the scan's tail, out of a faster member's reach, while it stands idle |
 | `a_stream_asks_twice_the_tablets_its_last_page_read_into` (`scans::cluster`, O187) | A stream's next page asks a whole batch whatever its pages read, or a page that read its whole batch asks no more |
 | `a_pages_ask_counts_the_tablets_it_took_from_another_lane` (`scans::cluster`, O187) | A page's facts count no tablet taken from another member's lane, or count a tablet put back part read twice |
+| `a_streams_page_takes_its_lanes_tablets_nearest_in_key` (`scans::cluster`, O209) | A stream's page takes its lane's front in the dealt order, its few tablets far apart in key order, or a page answered part way does not ask the rest of its run next |
+| `a_stream_left_with_nothing_of_its_own_takes_from_the_back_of_another_lane` (`scans::cluster`, O209) | A stealer takes nearest in key order, or from anywhere but the back of the longest other lane |
 | `a_scan_reads_every_tablet_once_from_followers_spread_over_nodes` (`cluster_fixture.rs`) | A cluster's scan misses or repeats a note or a tablet, reads from one node, reads its leaders first, or a pinned client scans a cluster |
 | `a_quorum_scan_takes_one_barrier_a_group` (`cluster_fixture.rs`) | A `Quorum` scan takes more barriers than it read groups, its floors sent under groups the node does not know |
 | `a_session_token_is_its_groups_floor` (`cluster_fixture.rs`) | A scan held after a write reads a copy that has not applied it, or ends instead of asking another copy |
