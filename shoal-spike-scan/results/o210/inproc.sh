@@ -16,9 +16,14 @@ AB=$REPO/target/lab/o210
 OUT=${OUT:-/home/mcarson/projects/claude/shoal-benchmarks/shoal-spike-scan/results/o210/inproc}
 DATA=/optane/o210
 mkdir -p "$OUT"
-# each side's test binary, as its build named it, absolute since each build named an absolute target dir
+# each side's test binary, as its build named it: absolute for a target dir outside the checkout it was built in, and
+# relative to the repo for one inside it
 bin_of() {
-    sed -n "s/.*Executable tests\/scan_cpu.rs (\(.*\))/\1/p" "$AB/build-$1.log" | tail -1
+    named=$(sed -n "s/.*Executable tests\/scan_cpu.rs (\(.*\))/\1/p" "$AB/build-$1.log" | tail -1)
+    case $named in
+        /*) echo "$named" ;;
+        *) echo "$REPO/$named" ;;
+    esac
 }
 for side in a b; do
     bin=$(bin_of $side)
