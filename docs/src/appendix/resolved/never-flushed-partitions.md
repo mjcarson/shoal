@@ -107,6 +107,10 @@ partition that has been continuously resident since the answer was recorded.
   shard, so no other writer can put rows in this partition's archive.
 - A partition dropped from memory takes the answer with it: `evict` removes the whole map entry,
   and the next write rebuilds it through `SortedPartition::new`, which assumes disk again.
+- Since [O210](../optimizations.md#o210-a-sorted-partition-written-fresh-stays-an-overlay-after-its-merge-so-a-scan-reads-its-archive) the same argument starts a partition with the answer already given: an
+  insert whose judgment finds nothing of the partition resident and the archive map ruling its
+  key out starts it through `SortedPartition::whole`, with `check_disk` clear, so it is never
+  asked about at all, and stays whole once its merge archives it.
 
 ## Alternatives rejected
 
@@ -148,7 +152,11 @@ that makes no lookups is a partition `can_answer_in_place` accepts, because
   `mark_absent_from_disk`. A fifth needs the same argument made for it. Since [O201](../optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call),
   `merge_counted` is one, by `merge_from_disk`'s argument: the loader decoded every piece of the
   archive under the resident rows. So is a decoded copy that lands on a partition evicted since its read
-  was asked, which is the whole partition, as a folded chain is.
+  was asked, which is the whole partition, as a folded chain is. Since [O210](../optimizations.md#o210-a-sorted-partition-written-fresh-stays-an-overlay-after-its-merge-so-a-scan-reads-its-archive) a partition
+  may also start clear (`SortedPartition::whole`), by this item's own argument: its first insert
+  found nothing of it resident and the archive map ruling its key out unasked for a read, so nothing
+  of it is on disk and every row a merge later archives passes through the copy first. A judgment
+  that tried a read (`skip_disk`) never starts one so, since the read may have failed.
 - **An archive may only be built from this shard's intents over this partition's previous
   archive.** The fix rests on this and nothing else. A compaction that could pull rows in from
   anywhere else — another shard's log, a repair stream, a restored backup — makes a cleared flag a
@@ -171,9 +179,12 @@ that makes no lookups is a partition `can_answer_in_place` accepts, because
 - **A partition that is not resident and not on disk is still asked about on every get.** Getting
   a partition key nothing has ever written costs one archive-map probe per get, forever. See
   **Alternatives rejected** for what recording it would cost instead.
-- **The ephemeral sorted table still asks once per partition.** Down from once per query, but
+- ~~**The ephemeral sorted table still asks once per partition.** Down from once per query, but
   `NoStorage::load_partition` is a function whose answer is known at compile time. The fast path
-  in [TODOs](../todos.md) is what removes the last one.
+  in [TODOs](../todos.md) is what removes the last one.~~ **Since [O210](../optimizations.md#o210-a-sorted-partition-written-fresh-stays-an-overlay-after-its-merge-so-a-scan-reads-its-archive) a partition
+  the ephemeral sorted table started never asks**: `NoStorage` rules every key out, so the
+  partition's first insert starts it whole. A get of a key it never held still probes, as the
+  bullet above says of every table.
 - **This fix is not measured.** It makes the sorted table eligible for the borrowing path; what
   that is worth on the grid's read arms is a capture nobody has taken, and
   [F27](../../features/grouped-responses.md) predicted the macro layer would not move precisely
@@ -183,7 +194,8 @@ that makes no lookups is a partition `can_answer_in_place` accepts, because
 
 | Test | What it catches |
 | --- | --- |
-| `a_partition_that_was_never_on_disk_is_looked_up_once` (`shoal/tests/disk_lookups.rs`) | The whole of it: six gets over two never-flushed sorted partitions, one persistent and one ephemeral, must produce exactly two `block_on_load` spans. Reverting `mark_absent_from_disk` gives six |
+| `a_partition_that_was_never_on_disk_is_looked_up_once` (`shoal/tests/disk_lookups.rs`) | The whole of it: six gets over two never-flushed sorted partitions, one persistent and one ephemeral, must produce exactly two `block_on_load` spans. Reverting `mark_absent_from_disk` gives six. Since [O210](../optimizations.md#o210-a-sorted-partition-written-fresh-stays-an-overlay-after-its-merge-so-a-scan-reads-its-archive) its partitions would start whole and ask nothing, so it arms `faults::sorted_partitions_over_disk` to start them as every partition started before |
+| `a_partition_written_fresh_is_never_looked_up` (`shoal/tests/disk_lookups.rs`) | O210's half: the same writes and gets with nothing armed produce no `block_on_load` span. Before O210 they produced two |
 | `a_repeated_get_answers_the_same_rows_and_names_their_partition` (`shoal/tests/persistent_sorted_table.rs`) | That the borrowing path this unblocks answers what the copying path answered — the same rows, in the same order, with the same group index. It was written for that comparison and did not make it until now |
 | `get_by_sort_key_reads_from_disk`, `get_by_range_reads_from_disk`, `projection_survives_a_blocked_disk_read` (`shoal/tests/persistent_sorted_table.rs`) | That a partition which really is on disk is still read. A `mark_absent_from_disk` that cleared the flag unconditionally rather than only on `!will_load` would answer every one of these short |
 | `get_by_sort_key_spans_memory_and_disk`, `get_by_range_spans_memory_and_disk` (`shoal/tests/persistent_sorted_table.rs`) | The harder half of the same thing: a partition holding some of its rows in memory and the rest in an archive. These are what fail if the flag is cleared for a partition that was written *and* flushed |

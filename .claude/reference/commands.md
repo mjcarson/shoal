@@ -2091,6 +2091,25 @@ python3 -I shoal-spike-scan/results/ab-report.py big ../shoal-benchmarks/shoal-s
     > shoal-spike-scan/results/o209/cluster-report.md   # the Zen1 members' map bytes a read and a partition, cached pages
 python3 -I shoal-spike-scan/results/ab-report.py pace ../shoal-benchmarks/shoal-spike-scan/results/o209/cluster/m23 \
     > shoal-spike-scan/results/o209/pace.md             # each device's busy ms a MiB and KiB a read
+# O210 (2026-12-15): a sorted partition a write starts where the archive map rules its key out is whole, so a walk or
+# scan of it reads no archive once merged; and the test of Resolved #80 arms faults::sorted_partitions_over_disk to
+# start its partitions as every one started before. tablet_walk's rows and their scan twins, and disk_lookups' two,
+# which run one at a time in their binary
+reef test -p shoal --test tablet_walk -- fresh_sorted_partitions_walk_from_memory_once_merged
+reef test -p shoal --test disk_lookups
+# O210's A/B in process on europa: side A the commit before (abcf1b45, worktree ../shoal-o210-a) and side B O210's code
+# commit, each what_an_encode_step_costs (scan_cpu) built in release as one codegen unit into target/lab/o210/<side>,
+# one after the other, each build's log at target/lab/o210/build-<side>.log where inproc.sh finds its binary
+(cd ../shoal-o210-a && CARGO_TARGET_DIR=$PWD/../shoal/target/lab/o210/a CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+    cargo test --release -p shoal --test scan_cpu --no-run > ../shoal/target/lab/o210/build-a.log 2>&1)
+CARGO_TARGET_DIR=$PWD/target/lab/o210/b CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+    cargo test --release -p shoal --test scan_cpu --no-run > target/lab/o210/build-b.log 2>&1
+# four rounds a side, A B B A A B B A, on mimalloc, europa's tmdb node stopped and started again by its trap, never
+# reef.service; then each way's sides beside each other and O210's two performance criteria judged
+systemd-run --user --unit o210-inproc -p LimitNOFILE=524288 -p LimitMEMLOCK=infinity \
+    sh $PWD/shoal-spike-scan/results/o210/inproc.sh
+python3 -I shoal-spike-scan/results/o210/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o210/inproc \
+    > shoal-spike-scan/results/o210/inproc-report.md
 # X41, a scan answer's hop between shards, measured, not taken: two pinned executors in process, and the same built for
 # znver1 on a Zen1 host, its node stopped and its governor at performance for the run
 cargo run -p shoal-spike --release -- hop --host 10 --writer 11 --sink 14

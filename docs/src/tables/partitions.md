@@ -365,9 +365,17 @@ pub struct SortedPartition<T: ShoalSortedTable> {
 
 `check_disk` answers: *might there be more of this partition on disk?*
 
-It starts `true` for a newly created partition (`.../tables/partitions.rs:294-303`), because a
-partition created by an insert may be shadowing an archive copy. It is set to `false` in three
-kinds of place, and the third of them is the newest:
+~~It starts `true` for a newly created partition (`.../tables/partitions.rs:294-303`), because a
+partition created by an insert may be shadowing an archive copy.~~ It starts `true`
+(`SortedPartition::new`) for a partition an insert creates where it cannot rule out an archive of
+the key, because such a partition may be shadowing an archive copy. It starts `false`
+(`SortedPartition::whole`) where the insert's judgment found nothing of the partition resident and
+the archive map rules its key out
+([O210](../appendix/optimizations.md#o210-a-sorted-partition-written-fresh-stays-an-overlay-after-its-merge-so-a-scan-reads-its-archive)):
+nothing of it is anywhere, so every row a merge later archives of it passes through that copy
+first, by the argument below. Before O210 such a partition started `true` too and kept it after
+its merge archived it, so every scan of it read the archive and folded the copy over it. It is set
+to `false` in three kinds of place, and the third of them is the newest:
 
 - once the full archive copy has been merged in (`SortedPartition::merge_from_disk`, or
   `merge_counted` for a copy the loader decoded from its pieces, O201);

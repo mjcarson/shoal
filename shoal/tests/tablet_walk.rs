@@ -916,6 +916,98 @@ async fn resident_changes_shadow_their_archives() -> Result<(), TestError> {
     Ok(())
 }
 
+/// How many rotated intent logs of a table are still waiting for their merge under a node's storage, and how
+/// many files its archive directory holds
+///
+/// A rotated log is named `-inactive-` until the merge that compacts it deletes it, so a table with none left
+/// holds every row but its active log's in its archives.
+///
+/// # Arguments
+///
+/// * `root` - The node's storage root
+/// * `table` - The table's directory name
+fn waiting_logs_and_archives(root: &std::path::Path, table: &str) -> (usize, usize) {
+    let (mut waiting, mut archives) = (0, 0);
+    // every directory under the root, walked by hand
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            // a file of the table's own intent log or archive directory, never its map's intents under its archives
+            let name_of = |path: Option<&std::path::Path>| {
+                path.and_then(std::path::Path::file_name).and_then(|name| name.to_str()).unwrap_or("").to_owned()
+            };
+            let parent = path.parent();
+            if name_of(parent.and_then(std::path::Path::parent)) != table {
+                continue;
+            }
+            match name_of(parent).as_str() {
+                "intents" if name_of(Some(&path)).contains("-inactive-") => waiting += 1,
+                "archives" => archives += 1,
+                _ => (),
+            }
+        }
+    }
+    (waiting, archives)
+}
+
+/// A sorted partition first written where its archive map holds nothing of its key is whole from its first
+/// row, so once its merge archives it a walk hands it out from memory and reads no archive for it
+/// ([O210](../../docs/src/appendix/optimizations.md#o210-a-sorted-partition-written-fresh-stays-an-overlay-after-its-merge-so-a-scan-reads-its-archive))
+///
+/// Before O210 the copy said it might have rows on disk (`check_disk`) whatever the map said, so once its merge
+/// archived it every walk read the archive and merged the copy over it, as if new rows over an archive not read.
+#[tokio::test]
+async fn fresh_sorted_partitions_walk_from_memory_once_merged() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    // one shard, room for every row resident, and an intent log rotated every 4 KiB so the rows are merged as they
+    // are written; the test map's delta of 256 entries holds every key, so its probe never answers a false maybe
+    let mut conf = utils::build_single_shard_config(&temp_dir);
+    conf.resources.memory = 1 << 30;
+    conf.storage.default.filesystem.latency_sensitive.intent_log_size = 4 << 10;
+    let (client, pool) = utils::start_with_conf::<WalkDb>(conf).await?;
+    // sixty groups of four new rows, then forty more after them so the sixty lie in rotated logs, a group a bundle
+    let mut groups: BTreeMap<u64, Vec<Entry>> = BTreeMap::new();
+    for group in 0..100 {
+        let rows: Vec<Entry> = (0..4).map(|seq| entry(group, seq)).collect();
+        insert_all(&client, rows.clone()).await?;
+        groups.insert(entry(group, 0).get_partition_key(), rows);
+    }
+    // every rotated log merged into the archives, and some archive written
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (waiting, archives) = waiting_logs_and_archives(temp_dir.path(), "Entry");
+        if waiting == 0 && archives > 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{waiting} rotated logs never merged, {archives} archive files");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // every group handed out whole from memory, and no archive read for any of them
+    let walk = walk_tablets(&pool, "Entry", every_tablet(), 16);
+    let walked: BTreeMap<u64, Vec<Entry>> = walk
+        .partitions
+        .iter()
+        .map(|partition| (partition.key, sorted_of!(Entry, partition)))
+        .collect();
+    assert_eq!(walked, groups);
+    assert_eq!(
+        (walk.resident, walk.archived, walk.reads),
+        (100, 0, 0),
+        "the groups as (from memory, from an archive, archive reads)"
+    );
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
 /// A page holds no more than its bound of partitions or bytes, always one at least, and a walk
 /// resumed from any cursor hands out the rest of the range
 #[tokio::test]
@@ -1448,6 +1540,12 @@ fn an_archived_tablet_walks_from_its_archives_as_a_scan() {
 #[test]
 fn resident_changes_shadow_their_archives_as_a_scan() {
     as_scan(resident_changes_shadow_their_archives);
+}
+
+/// [`fresh_sorted_partitions_walk_from_memory_once_merged`] with every page a scan's (F117, O210)
+#[test]
+fn fresh_sorted_partitions_walk_from_memory_once_merged_as_a_scan() {
+    as_scan(fresh_sorted_partitions_walk_from_memory_once_merged);
 }
 
 /// [`pages_are_bounded_and_resume_from_their_cursor`] with every page a scan's (F117)

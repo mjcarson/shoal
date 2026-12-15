@@ -68,7 +68,9 @@ unless set, one partition always. Three steps make it:
    met by partitions certain to be handed out (`PendingWalk::capture`). A whole partition is
    copied as its archived bytes. A tombstone, or a sorted partition with no live row, is a
    *shadow* that hides its archived copy. A sorted partition a write started before it was read,
-   which holds only its new rows (`check_disk`), is an *overlay*. In the same step, with nothing
+   which holds only its new rows (`check_disk`), is an *overlay*. One a write started where the
+   archive map ruled its key out is whole, and stays whole once its merge archives it
+   ([O210](../appendix/optimizations.md#o210-a-sorted-partition-written-fresh-stays-an-overlay-after-its-merge-so-a-scan-reads-its-archive)). In the same step, with nothing
    awaited, the table's storage takes the archive map's view of the range up to the last captured
    key (`StorageSupport::archived_walk`, `ArchiveMap::scan_range`), so both halves describe one
    moment: the page's boundary.

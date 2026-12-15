@@ -1889,6 +1889,9 @@ pub struct SortedPartition<T: ShoalSortedTable> {
     /// The size of this partition
     size: usize,
     /// Whether this partition might have data on disk
+    ///
+    /// True for a partition a write started where an archive of its key could not be ruled out, false for one started
+    /// where the archive map ruled it out (O210), and cleared once what disk holds of it is merged in or known absent.
     pub check_disk: bool,
     /// How many of our rows are tombstones
     ///
@@ -2040,7 +2043,9 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
     /// ([Resolved #196](../../../../docs/src/appendix/resolved/row-charge-undercount.md)).
     const NODE_BYTES: usize = std::mem::size_of::<(T::Sort, MaybeRow<T>)>() * 11 + 16;
 
-    /// Create a new partition
+    /// Create a new partition that may have rows on disk nobody has read yet (`check_disk`)
+    ///
+    /// What a write starts where it cannot rule out an archive of the key, which a later read merges under it.
     ///
     /// # Arguments
     ///
@@ -2052,6 +2057,25 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
             size: 0,
             check_disk: true,
             tombstones: 0,
+        }
+    }
+
+    /// Create a new partition nothing of which is on disk, so what it holds is the whole partition
+    ///
+    /// What a write starts where the archive map rules its key out and nothing of it is resident: every row a merge
+    /// later archives of it passes through this copy first, so it stays whole once archived
+    /// ([O210](../../../../docs/src/appendix/optimizations.md#o210-a-sorted-partition-written-fresh-stays-an-overlay-after-its-merge-so-a-scan-reads-its-archive),
+    /// [Resolved #80](../../../../docs/src/appendix/resolved/never-flushed-partitions.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The key to this partition
+    #[must_use]
+    pub fn whole(key: u64) -> Self {
+        // a new partition, with nothing left on disk to read
+        SortedPartition {
+            check_disk: false,
+            ..Self::new(key)
         }
     }
 

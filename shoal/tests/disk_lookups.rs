@@ -11,15 +11,21 @@
 //! `PersistentTable::block_on_load` opens, one per lookup, so the test measures the lookups the
 //! shipping code actually makes rather than a probe added for it.
 //!
-//! **This binary holds one test.** The counter and the subscriber that feeds it are process wide,
-//! and a second test running beside this one would add its own lookups to the same number.
+//! Since O210 a partition written where nothing of its key is on disk starts whole and asks nothing, so the test of
+//! Resolved #80 arms `faults::sorted_partitions_over_disk` to start its partitions as every one started before.
+//!
+//! **This binary's tests run one at a time.** The counter, the subscriber that feeds it and the fault are process
+//! wide, and a test running beside another would add its own lookups to the same number.
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
+use shoal::server::faults;
+use shoal::shared::identity::TableId;
 use shoal::storage::FileSystem;
 use shoal::tables::{EphemeralSortedTable, PersistentSortedTable};
 use shoal_derive::{db, ShoalSortedTable};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, Once, PoisonError};
 use tracing::span::Attributes;
 use tracing::Id;
 use tracing_subscriber::layer::SubscriberExt;
@@ -101,21 +107,38 @@ pub struct TestDb {
     pub memory: EphemeralSortedTable<MemoryRecord>,
 }
 
-/// A partition that was only ever written to is asked about once, not on every get
+/// The tests of this binary, one at a time: the counter, its subscriber and the fault they arm are process wide
+static TURN: Mutex<()> = Mutex::new(());
+
+/// Count every partition lookup this process makes, from the first test that asks on
+fn count_lookups() {
+    // a subscriber is set once a process
+    static INIT: Once = Once::new();
+    INIT.call_once(|| tracing_subscriber::registry().with(CountDiskLookups).init());
+}
+
+/// Write four rows into one new partition of each table, read both back three times, and say how many times the
+/// writes and the gets asked storage about a partition
 ///
-/// Both tables here are read three times over a partition that has never been flushed. Each
-/// should ask storage exactly once: the first get does not know whether an archive exists, and
-/// every get after it does.
-#[tokio::test]
-async fn a_partition_that_was_never_on_disk_is_looked_up_once() -> Result<(), TestError> {
-    // count every partition lookup this process makes
-    tracing_subscriber::registry().with(CountDiskLookups).init();
+/// # Arguments
+///
+/// * `over_disk` - Whether the partitions start as new rows over an archive not yet read, as every one did before
+///   O210, rather than whole where the archive map rules their key out
+async fn lookups_of_new_partitions(over_disk: bool) -> Result<usize, TestError> {
+    // count every lookup, from here on
+    count_lookups();
+    // each table's new partitions start over the disk, or whole where nothing of them is on disk
+    for table in ["StoredRecord", "MemoryRecord"] {
+        faults::sorted_partitions_over_disk(TableId::of(table).0, over_disk);
+    }
     // get a new temp dir for this test
     let temp_dir = utils::test_dir();
     // run a single shard so both partitions land on the same one
     let conf = utils::build_single_shard_config(&temp_dir);
     // start a shoal server and build a client
     let (client, pool) = utils::start_with_conf::<TestDb>(conf).await?;
+    // the lookups made before this test's writes
+    let before = DISK_LOOKUPS.load(Ordering::SeqCst);
     // write several rows into one partition of each table, so neither answer is empty
     for sort_key in ["a", "b", "c", "d"] {
         // the table with a storage engine behind it
@@ -156,13 +179,50 @@ async fn a_partition_that_was_never_on_disk_is_looked_up_once() -> Result<(), Te
             "the ephemeral table did not answer with the rows it was given"
         );
     }
-    // six gets over two partitions asked storage twice - once per partition
+    // the lookups the writes and gets made
+    let lookups = DISK_LOOKUPS.load(Ordering::SeqCst) - before;
+    // put the tables' new partitions back as they start
+    for table in ["StoredRecord", "MemoryRecord"] {
+        faults::sorted_partitions_over_disk(TableId::of(table).0, false);
+    }
+    // Shutdown server
+    pool.exit()?;
+    Ok(lookups)
+}
+
+/// A partition that was only ever written to is asked about once, not on every get
+///
+/// Both tables here are read three times over a partition that has never been flushed, each started as new rows
+/// over an archive not yet read, as every partition was before O210. Each should ask storage exactly once: the first
+/// get does not know whether an archive exists, and every get after it does.
+#[tokio::test]
+async fn a_partition_that_was_never_on_disk_is_looked_up_once() -> Result<(), TestError> {
+    // one test of this binary at a time
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    // six gets over two partitions that assume disk asked storage twice - once per partition
     assert_eq!(
-        DISK_LOOKUPS.load(Ordering::SeqCst),
+        lookups_of_new_partitions(true).await?,
         2,
         "a partition that storage said was not on disk was asked about again"
     );
-    // Shutdown server
-    pool.exit()?;
+    Ok(())
+}
+
+/// A partition written where nothing of its key is on disk is whole from its first row, so no write or get of it
+/// asks storage at all
+/// ([O210](../../docs/src/appendix/optimizations.md#o210-a-sorted-partition-written-fresh-stays-an-overlay-after-its-merge-so-a-scan-reads-its-archive))
+///
+/// The persistent table's archive map rules the key out when the first row is written, and the ephemeral table has
+/// no archive at all, so both partitions start whole.
+#[tokio::test]
+async fn a_partition_written_fresh_is_never_looked_up() -> Result<(), TestError> {
+    // one test of this binary at a time
+    let _turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+    // six gets over two partitions started whole asked storage nothing
+    assert_eq!(
+        lookups_of_new_partitions(false).await?,
+        0,
+        "a partition that started whole asked storage about itself"
+    );
     Ok(())
 }

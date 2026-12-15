@@ -345,7 +345,10 @@ narrowed when it first arrived and is never decoded again
 [Query Execution](../tables/query-execution.md).
 
 **check_disk** — A flag on `SortedPartition` meaning "there may be more of this partition in
-an archive". Set on creation; cleared once the full archive copy has been merged in, when a
+an archive". ~~Set on creation;~~ Set on creation where an archive of the key cannot be ruled
+out, and left clear on creation where the archive map rules the key out and nothing of it is
+resident ([O210](optimizations.md#o210-a-sorted-partition-written-fresh-stays-an-overlay-after-its-merge-so-a-scan-reads-its-archive));
+cleared once the full archive copy has been merged in, when a
 partition is built out of an archive that was already read, or when storage answers that there is
 no archive at all ([Resolved #80](resolved/never-flushed-partitions.md)). It decides two things:
 whether a query is parked on a disk read, and whether a get may be answered out of the rows the

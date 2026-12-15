@@ -1899,9 +1899,12 @@ guarded on the engine: `commit` could report that its response needs no parking,
 measurable against `macro/insert_ephemeral` and `macro/get_ephemeral`, which is what makes them
 worth attempting at all. **The probe half is now much smaller than it was.**
 [Resolved #80](resolved/never-flushed-partitions.md) records the engine's answer, so a resident
-partition is asked once rather than once per query — what is left is the first get of each
-partition, and every get of a partition the table has never held. That last case is the one this
-would still remove, and it is the same case the persistent table also pays.
+partition is asked once rather than once per query — what is left is ~~the first get of each
+partition, and~~ every get of a partition the table has never held. Since
+[O210](optimizations.md#o210-a-sorted-partition-written-fresh-stays-an-overlay-after-its-merge-so-a-scan-reads-its-archive)
+a partition the table started is whole from its first row, since `NoStorage` rules every key out, so no
+get of it asks. That last case is the one this would still remove, and it is the same case the
+persistent table also pays.
 
 ~~**A projection that leaves out the partition key.** A projection has to carry its table's partition
 key, because the shard collecting the shares of a split get asks each row which partition it came

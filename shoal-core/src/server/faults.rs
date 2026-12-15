@@ -256,6 +256,44 @@ pub fn sorted_inserts_blind(table: u64) -> bool {
         && BLIND_INSERTS.lock().unwrap_or_else(PoisonError::into_inner).contains(&table)
 }
 
+/// Whether any table's sorted inserts start every partition as new rows over an archive not yet read: one load while
+/// none does
+static OVER_DISK_ANY: AtomicBool = AtomicBool::new(false);
+
+/// The tables whose sorted inserts start every partition as new rows over an archive not yet read, by table identity
+static OVER_DISK: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Have a table's sorted inserts start every partition as new rows over an archive not yet read (`check_disk`), even
+/// where the archive map rules its key out, as every insert did before O210, or start it whole there again
+/// ([O210](../../../docs/src/appendix/optimizations.md#o210-a-sorted-partition-written-fresh-stays-an-overlay-after-its-merge-so-a-scan-reads-its-archive))
+///
+/// A test of what such a partition asks of storage
+/// ([Resolved #80](../../../docs/src/appendix/resolved/never-flushed-partitions.md)) arms it for its own table.
+///
+/// # Arguments
+///
+/// * `table` - The table's identity
+/// * `over` - Whether its new partitions assume rows on disk
+pub fn sorted_partitions_over_disk(table: u64, over: bool) {
+    let mut tables = OVER_DISK.lock().unwrap_or_else(PoisonError::into_inner);
+    tables.retain(|held| *held != table);
+    if over {
+        tables.push(table);
+    }
+    OVER_DISK_ANY.store(!tables.is_empty(), Ordering::Relaxed);
+}
+
+/// Whether a table's sorted inserts start every partition as new rows over an archive not yet read: one load while
+/// none does
+///
+/// # Arguments
+///
+/// * `table` - The table's identity
+#[must_use]
+pub fn sorted_partitions_start_over_disk(table: u64) -> bool {
+    OVER_DISK_ANY.load(Ordering::Relaxed) && OVER_DISK.lock().unwrap_or_else(PoisonError::into_inner).contains(&table)
+}
+
 /// Whether this process's peer hellos withhold `CAP_NAMED_BUNDLES_V1`, as a build before item 453 never offers it
 static NAMED_BUNDLES_WITHHELD: AtomicBool = AtomicBool::new(false);
 

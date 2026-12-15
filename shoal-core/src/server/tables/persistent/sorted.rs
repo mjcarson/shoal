@@ -1881,7 +1881,10 @@ where
     /// partition's previous archive, and every intent in that log was applied to the partition
     /// in memory when it was accepted. A partition dropped from memory takes this answer with
     /// it, since eviction removes the whole entry and the next write rebuilds it from
-    /// [`SortedPartition::new`], which assumes disk again.
+    /// [`SortedPartition::new`], which assumes disk again. The same argument starts a partition
+    /// whole ([`SortedPartition::whole`]) where its first write finds nothing of it resident and the
+    /// archive map rules its key out
+    /// ([O210](../../../../docs/src/appendix/optimizations.md#o210-a-sorted-partition-written-fresh-stays-an-overlay-after-its-merge-so-a-scan-reads-its-archive)).
     ///
     /// # Arguments
     ///
@@ -1993,16 +1996,20 @@ where
     /// archive map's memory, else a read; a partition is its first key's
     /// ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
     ///
+    /// Says beside its judgment whether nothing of the partition is resident and the archive map rules it out, so
+    /// nothing of it is anywhere and the partition the insert starts is whole
+    /// ([O210](../../../../docs/src/appendix/optimizations.md#o210-a-sorted-partition-written-fresh-stays-an-overlay-after-its-merge-so-a-scan-reads-its-archive)).
+    ///
     /// # Arguments
     ///
     /// * `row` - The row inserted
     /// * `id` - Its partition's identity
     /// * `skip_disk` - Whether a read of the partition was tried already and found nothing
-    fn judge_insert_named(&self, row: &R, id: u64, skip_disk: bool) -> order::NamedJudged {
+    fn judge_insert_named(&self, row: &R, id: u64, skip_disk: bool) -> (order::NamedJudged, bool) {
         order::with_names(|name, held| {
             // the inserted key's name, and the key a resident partition's live rows are
             row.key_name(id, name);
-            let (live, whole) = match self.partitions.get(&id) {
+            let (resident, live, whole) = match self.partitions.get(&id) {
                 Some(partition) => {
                     let live = partition.live_key_name(held).is_some();
                     // an archive is the whole partition, and a loaded one is unless it is new rows over an
@@ -2011,14 +2018,46 @@ where
                         MaybeLoaded::Loaded { partition, .. } => !partition.check_disk,
                         MaybeLoaded::Accessible(_) => true,
                     };
-                    (live, whole)
+                    (true, live, whole)
                 }
-                None => (false, false),
+                None => (false, false, false),
             };
             // the archive map asked only where nothing resident answers
             let may_hold = !live && !whole && !skip_disk && self.storage.may_hold_archived(id);
-            order::judge_named_insert(name, live.then_some(held.as_slice()), whole, may_hold, skip_disk)
+            // a partition nothing resident holds that the map rules out unasked for a read is nowhere at all; one
+            // a read was tried for is not judged so, since the read may have failed (Resolved #80)
+            let absent = !resident && !skip_disk && !may_hold;
+            let judged = order::judge_named_insert(name, live.then_some(held.as_slice()), whole, may_hold, skip_disk);
+            (judged, absent)
         })
+    }
+
+    /// Whether a partition a write starts is whole: nothing of it is anywhere, so every row a merge later archives
+    /// of it passes through the copy first, rather than new rows over an archive not yet read
+    /// ([O210](../../../../docs/src/appendix/optimizations.md#o210-a-sorted-partition-written-fresh-stays-an-overlay-after-its-merge-so-a-scan-reads-its-archive))
+    ///
+    /// # Arguments
+    ///
+    /// * `absent` - Whether the write's judgment found nothing of it resident and the archive map ruled it out
+    fn starts_whole(&self, absent: bool) -> bool {
+        // a test may have this table start every partition over the disk, as every one started before O210
+        absent && !crate::server::faults::sorted_partitions_start_over_disk(self.table_name.table_id().0)
+    }
+
+    /// Start a partition for a write's first row, whole or as new rows over an archive not yet read
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition's key
+    /// * `whole` - Whether nothing of it is anywhere, as [`Self::starts_whole`] judged
+    fn start_partition(key: u64, whole: bool) -> SortedPartition<R> {
+        if whole {
+            // nothing on disk to read under it
+            SortedPartition::whole(key)
+        } else {
+            // an archive of its key may hold rows this copy lacks until it is read
+            SortedPartition::new(key)
+        }
     }
 
     /// Insert some data into a partition in this shards table
@@ -2039,7 +2078,8 @@ where
         // logged, read first where the partition may hold that key's rows on disk
         // ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
         let skip_disk = meta.skip_disk == Some(key);
-        match self.judge_insert_named(&row, key, skip_disk) {
+        let (judged, absent) = self.judge_insert_named(&row, key, skip_disk);
+        match judged {
             order::NamedJudged::Collision => {
                 order::note_key_collision(self.table_name, key);
                 return refused_write(meta, ConditionRefusal::KeyCollision);
@@ -2059,6 +2099,9 @@ where
                 }
             }
         }
+        // a partition this row starts is whole where nothing of it is anywhere, judged before its slot is held
+        // ([O210](../../../../docs/src/appendix/optimizations.md#o210-a-sorted-partition-written-fresh-stays-an-overlay-after-its-merge-so-a-scan-reads-its-archive))
+        let whole = self.starts_whole(absent);
         // wrap our row in an insert intent
         let intent = SortedIntents::Insert(row);
         // find the partition this row joins, once, and hold it across the commit
@@ -2129,8 +2172,8 @@ where
             },
             // a partition we have never seen starts with this row
             (Entry::Vacant(vacant), _) => {
-                // start an empty partition and insert this row into it
-                let mut partition = SortedPartition::new(key);
+                // start an empty partition, whole where nothing of it is on disk, and insert this row into it
+                let mut partition = Self::start_partition(key, whole);
                 let inserted = partition.insert(row);
                 vacant.insert(MaybeLoaded::Loaded {
                     partition: Box::new(partition),
@@ -2763,7 +2806,7 @@ where
         // disk below is judged again by the write it guards (item 453)
         let collides = match (&conditional.write, self.partitions.get(&key)) {
             (SortedWrite::Insert { row, .. }, _) => {
-                self.judge_insert_named(row, key, meta.skip_disk == Some(key)) == order::NamedJudged::Collision
+                self.judge_insert_named(row, key, meta.skip_disk == Some(key)).0 == order::NamedJudged::Collision
             }
             (SortedWrite::Delete { names, .. }, Some(partition)) => !partition.is_named(names),
             (SortedWrite::Update(update), Some(partition)) => !partition.is_named(&update.names),
@@ -3312,7 +3355,7 @@ where
         // key's row would say to it (item 453)
         if named {
             let refused = match &conditional.write {
-                SortedWrite::Insert { row, .. } => match self.judge_insert_named(row, key, skip_disk) {
+                SortedWrite::Insert { row, .. } => match self.judge_insert_named(row, key, skip_disk).0 {
                     order::NamedJudged::Collision => {
                         order::note_key_collision(self.table_name, key);
                         Some(refused_by(ConditionRefusal::KeyCollision))
@@ -3389,9 +3432,12 @@ where
     /// * `skip_disk` - Whether a read of its partition was tried already
     fn apply_insert(&mut self, row: R, named: bool, generation: u64, skip_disk: bool) -> ApplyStep {
         let key = row.get_partition_key();
-        // a named insert into another key's partition is refused alike on every copy
+        // a named insert into another key's partition is refused alike on every copy, and its judgment says
+        // whether nothing of the partition is anywhere; an unnamed one, below wire 26, asks nothing of the map
+        let mut absent = false;
         if named {
-            match self.judge_insert_named(&row, key, skip_disk) {
+            let (judged, ruled_out) = self.judge_insert_named(&row, key, skip_disk);
+            match judged {
                 order::NamedJudged::Collision => {
                     order::note_key_collision(self.table_name, key);
                     return refused_by(ConditionRefusal::KeyCollision);
@@ -3399,12 +3445,16 @@ where
                 order::NamedJudged::NeedsLoad => return ApplyStep::NeedsLoad(key),
                 order::NamedJudged::Put => (),
             }
+            absent = ruled_out;
         }
+        // a partition this row starts is whole where nothing of it is anywhere
+        // ([O210](../../../../docs/src/appendix/optimizations.md#o210-a-sorted-partition-written-fresh-stays-an-overlay-after-its-merge-so-a-scan-reads-its-archive))
+        let whole = self.starts_whole(absent);
         let entry = self
             .partitions
             .entry(key)
             .or_insert_with(|| MaybeLoaded::Loaded {
-                partition: Box::new(SortedPartition::new(key)),
+                partition: Box::new(Self::start_partition(key, whole)),
                 generation,
             });
         let (size_diff, _) = match entry {
