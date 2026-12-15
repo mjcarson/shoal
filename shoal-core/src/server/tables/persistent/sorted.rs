@@ -688,7 +688,10 @@ enum DiskNext<'b, R: ShoalSortedTable> {
 /// which lie over every record, are kept by the fold across every record. Since
 /// [Resolved #377](../../../../docs/src/appendix/resolved/resident-row-held-once.md) it says too
 /// when its next entry is the one row of a record of one live row past a step's bytes, no fragment
-/// holding its key, which its fold hands out where it lies.
+/// holding its key, which its fold hands out where it lies; and since
+/// [item 481](../../../../docs/src/appendix/resolved/fragment-row-held-once.md) when it is the one
+/// row of such a fragment, the newest holding its key, which its fold hands out where it lies once it
+/// is done with every fragment.
 struct DiskRows<'b, 'f: 'b, R: ShoalSortedTable> {
     /// The rows of the record of the base read now, none for a partition with no archive
     base: Option<ArchivedRows<'b, R>>,
@@ -698,11 +701,13 @@ struct DiskRows<'b, 'f: 'b, R: ShoalSortedTable> {
     lone: bool,
     /// Each fragment's rows, oldest first, read across every record of the base
     fragments: &'b mut Vec<ArchivedRows<'f, R>>,
+    /// Whether each fragment, oldest first, is one live row past a step's bytes (item 481)
+    fragments_lone: &'b [bool],
     /// The next entry, merged and not yet taken
     head: Option<ArchivedEntry<'b, R>>,
-    /// Whether the next entry is the lone row of the record read now, which no fragment holds
-    /// (item 377)
-    head_lone: bool,
+    /// Where the next entry lies if it is a lone row handed out there: the record read now, which no
+    /// fragment holds it over (item 377), or the newest fragment holding its key (item 481)
+    head_kept: Option<Kept>,
 }
 
 impl<'b, 'f: 'b, R: ShoalSortedTable> DiskRows<'b, 'f, R>
@@ -718,19 +723,23 @@ where
     /// * `more` - Whether a record of the base is left after it
     /// * `lone` - Whether that record is one live row past a step's bytes (item 377)
     /// * `fragments` - Each fragment's rows, oldest first, as the records before it left them
+    /// * `fragments_lone` - Whether each fragment, oldest first, is one live row past a step's bytes
+    ///   (item 481)
     fn new<B: StableBytes>(
         base: Option<&'b ValidatedArchive<SortedPartition<R>, B>>,
         more: bool,
         lone: bool,
         fragments: &'b mut Vec<ArchivedRows<'f, R>>,
+        fragments_lone: &'b [bool],
     ) -> Self {
         DiskRows {
             base: base.map(archived_rows),
             more,
             lone,
             fragments,
+            fragments_lone,
             head: None,
-            head_lone: false,
+            head_kept: None,
         }
     }
 
@@ -764,24 +773,28 @@ where
         // every record holding it moves past it, and the newest one's entry is the one read
         let mut chosen = self.base.as_mut().and_then(|base| base.next_if(|(sort, _)| *sort == lowest));
         // the base's own row, unless a fragment holds its key too, is a lone record's (item 377)
-        let mut from_base = chosen.is_some();
-        for fragment in self.fragments.iter_mut() {
+        let mut kept = (chosen.is_some() && self.lone).then_some(Kept::Record);
+        for (at, fragment) in self.fragments.iter_mut().enumerate() {
             if let Some(entry) = fragment.next_if(|(sort, _)| *sort == lowest) {
+                // the newest fragment holding the key is the one read, and a lone row's if it is one
+                // (item 481)
                 chosen = Some(entry);
-                from_base = false;
+                let lone = self.fragments_lone.get(at).copied().unwrap_or(false);
+                kept = lone.then_some(Kept::Fragment(at));
             }
         }
         self.head = chosen;
-        self.head_lone = from_base && self.lone;
+        self.head_kept = kept;
         true
     }
 
-    /// Whether the entry the last peek saw is the lone row of the record of the base read now, one
-    /// live row past a step's bytes that no fragment holds the key of, which its fold hands out where
-    /// it lies rather than writing it again (item 377)
-    fn head_is_lone(&self) -> bool {
+    /// Where the entry the last peek saw lies, if it is a lone row its fold hands out there rather than
+    /// writing it again: the record of the base read now, one live row past a step's bytes that no
+    /// fragment holds the key of (item 377), or a fragment of one such row, the newest holding its key
+    /// (item 481)
+    fn head_kept(&self) -> Option<Kept> {
         // set by the merge that chose the head, and cleared when it is taken
-        self.head.is_some() && self.head_lone
+        self.head.and(self.head_kept)
     }
 
     /// The next entry, without taking it, or that there is none, or that the next record of the base
@@ -801,7 +814,7 @@ where
     fn take(&mut self) {
         // the head is the entry peeked
         self.head = None;
-        self.head_lone = false;
+        self.head_kept = None;
     }
 }
 
@@ -865,8 +878,9 @@ struct PartState {
 }
 
 /// Whether an archived partition is one live row past a step's bytes, which a fold hands out where it
-/// lies, never deserialized and written again
-/// ([Resolved #377](../../../../docs/src/appendix/resolved/resident-row-held-once.md))
+/// lies, never deserialized and written again: a part, a record of the base
+/// ([Resolved #377](../../../../docs/src/appendix/resolved/resident-row-held-once.md)), or a fragment
+/// over them ([item 481](../../../../docs/src/appendix/resolved/fragment-row-held-once.md))
 ///
 /// A smaller row is merged into a piece with its neighbours, as every row was, so a page's pieces stay
 /// a step's bytes. Its `check_disk` is handed out as it lies, as an archived record's always is
@@ -1016,6 +1030,9 @@ enum Kept {
     Part,
     /// The record of the base the merge reads now, its one row
     Record,
+    /// A fragment over the base, by its place among them oldest first, its one row
+    /// ([item 481](../../../../docs/src/appendix/resolved/fragment-row-held-once.md))
+    Fragment(usize),
 }
 
 /// Where a fold's merge stopped over one record of a partition's base (O168)
@@ -4452,7 +4469,12 @@ where
     /// its row never deserialized nor written again and what was drawn for it kept as its piece's, so a
     /// page holds such a row once; an archived row at a resident lone row's key is hidden by it, and a
     /// lone record is handed out only where no part's row and no fragment's holds its key
-    /// ([Resolved #377](../../../../docs/src/appendix/resolved/resident-row-held-once.md)).
+    /// ([Resolved #377](../../../../docs/src/appendix/resolved/resident-row-held-once.md)). A fragment
+    /// of one such row, the newest holding its key where no part's row holds it, is handed out where
+    /// it lies too, placed among the pieces once the fold is done with every fragment and what its read
+    /// drew kept as its piece's; a fragment of many rows is folded, since no archive's bytes let its
+    /// rows be cut out of it
+    /// ([item 481](../../../../docs/src/appendix/resolved/fragment-row-held-once.md)).
     ///
     /// # Arguments
     ///
@@ -4490,6 +4512,14 @@ where
                 fragments_held.push(ValidatedArchive::<SortedPartition<R>, RecordBytes>::from_record(record).map_err(named)?);
                 steps.take(len).await;
             }
+            // whether each is one live row past a step's bytes, which the merge hands out where it lies
+            // where no newer fragment and no part holds its key, and where among the pieces it went if
+            // it did (item 481)
+            let fragments_lone: Vec<bool> = fragments_held
+                .iter()
+                .map(|fragment| lone_row(fragment.archived(), fragment.len()))
+                .collect();
+            let mut fragments_kept: Vec<Option<usize>> = vec![None; fragments_held.len()];
             let mut fragment_rows: Vec<ArchivedRows<'_, R>> = fragments_held.iter().map(archived_rows).collect();
             let mut folded = FoldedPieces::<R>::new(key);
             // each part's rows held apart from its bounds, and what its step drew taken by the room,
@@ -4524,7 +4554,7 @@ where
                 // its rows merged with the fragments' and the parts' own until the merge needs the next
                 // record, every part is done, or the budget sheds a piece
                 let merged = 'merge: {
-                    let mut disk = DiskRows::<R>::new(record.as_ref(), next.is_some(), lone, &mut fragment_rows);
+                    let mut disk = DiskRows::<R>::new(record.as_ref(), next.is_some(), lone, &mut fragment_rows, &fragments_lone);
                     while at_part < parts.len() {
                         // the part's own rows validated once, as the merge first reaches them, a
                         // record validated on a walk's path (O173)
@@ -4570,7 +4600,7 @@ where
                                 None
                             };
                             // the row read, and whether it is a lone row past a step handed out where
-                            // it lies, its part's or its record's (item 377)
+                            // it lies, its part's or its record's (item 377) or a fragment's (item 481)
                             let (sort, row, kept) = match (own_next, disk_next) {
                                 (None, None) => break,
                                 // the resident row is the newer where both hold a key
@@ -4584,9 +4614,9 @@ where
                                     (own.0, own.1, rows.lone.then_some(Kept::Part))
                                 }
                                 (Some(_), Some(on_disk)) | (None, Some(on_disk)) => {
-                                    let lone = disk.head_is_lone();
+                                    let kept = disk.head_kept();
                                     disk.take();
-                                    (on_disk.0, on_disk.1, lone.then_some(Kept::Record))
+                                    (on_disk.0, on_disk.1, kept)
                                 }
                                 (Some(own), None) => {
                                     rows.take_own();
@@ -4607,6 +4637,12 @@ where
                                 match kept {
                                     Kept::Part => rows.state.kept = Some(at),
                                     Kept::Record => record_kept = Some(at),
+                                    // placed once the fold is done with every fragment (item 481)
+                                    Kept::Fragment(fragment) => {
+                                        if let Some(slot) = fragments_kept.get_mut(fragment) {
+                                            *slot = Some(at);
+                                        }
+                                    }
                                 }
                                 continue;
                             }
@@ -4677,10 +4713,19 @@ where
                     return Ok(Err(shed));
                 }
             }
-            // the fragments, any record of the base no part reached and any part never reached, let
-            // go with the fold
+            // the fragments let go with the fold, but a lone row's, handed out where it lies, its read's
+            // room the piece's now (item 481)
             drop(fragment_rows);
-            drop(fragments_held);
+            for (at_fragment, (fragment, kept)) in fragments_held.into_iter().zip(fragments_kept).enumerate() {
+                match kept {
+                    Some(at) => {
+                        folded.place(at, fragment.into_raw())?;
+                        room.kept_fragment(at_fragment);
+                    }
+                    None => drop(fragment),
+                }
+            }
+            // any record of the base no part reached and any part never reached, let go with the fold
             drop(base);
             drop(held);
             room.ended();

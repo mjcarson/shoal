@@ -172,8 +172,11 @@ At the defaults a node keeps about 64 MiB:
   archive is read. ~~So is a partition with fragments over it, past half~~: since
   [O168](../appendix/optimizations.md#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made)
   a partition with fragments over it is held about once, its bytes and one record's room. ~~At the defaults
-  that is a row past 32 MiB.~~ A lone row in a fragment is still held twice until a merge writes it into the
-  base ([item 481](../appendix/known-issues.md#481-a-lone-row-past-half-the-scan-budget-in-a-fragment-is-held-twice-by-its-page)).
+  that is a row past 32 MiB.~~ ~~A lone row in a fragment is still held twice until a merge writes it into the
+  base (item 481).~~ A lone row in a fragment is handed out where it lies too, and a page whose fold room could
+  never fit its budget draws the least, every fragment of a step or more left out
+  ([Resolved #481](../appendix/resolved/fragment-row-held-once.md), 2026-12-15). Only a record bound past half the
+  budget could ever have refused it: at the defaults a fragment is at most 1 MiB.
 - ~~**A row larger than the node's own bound can still be refused by a scan.** An update can grow a row
   past the body bound, and a row can be written through a peer whose frame is larger than this node's,
   since each node floors its budget by its own settings (item 378).~~ Since

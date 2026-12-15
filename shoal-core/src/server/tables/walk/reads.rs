@@ -1141,11 +1141,12 @@ impl PendingWalk {
                 // run's gap, and the room a fold over its fragments makes its pieces in, which no
                 // other record of it needs since each is handed out where its read put it (F134): a
                 // record's room and the fragments', since the fold gives each record's read back once
-                // it has read past it, never a copy of the whole (O168)
-                let folded = super::fold_room(&ahead.chain, self.archived.bound());
-                let need = chain_need(&map, &ahead.chain)
-                    .saturating_add(folded)
-                    .saturating_add(RUN_GAP);
+                // it has read past it, never a copy of the whole (O168), or a lone row's fragment's
+                // where the fragments' could never fit the budget beside its reads (item 481)
+                let own = chain_need(&map, &ahead.chain);
+                let limit = draws.as_deref().map_or(u64::MAX, PageDraws::limit);
+                let folded = super::fold_room(&ahead.chain, self.archived.bound()).beside(own, limit);
+                let need = own.saturating_add(folded).saturating_add(RUN_GAP);
                 // past the wave's first partition, none the budget could not hold with the rest: a
                 // wave read ahead of a first partition the budget holds alone left it no room, and
                 // the page was shed on every ask (item 370)

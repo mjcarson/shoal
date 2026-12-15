@@ -101,7 +101,9 @@ asks, under a layout version of their own.
   row**, and **draws every piece it makes through its `FoldRoom` as it makes it**, the last among them
   ([O168](../appendix/optimizations.md#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made)).
   `DiskRows` says the next record is needed only with its head empty, so nothing of a record outlives it; the
-  fragments, which lie over every record, are held to the fold's end. A room gives back no more than its page
+  fragments, which lie over every record, are held to the fold's end, and a fragment of one live row past a step's
+  bytes is placed among the pieces there, where it lies
+  ([Resolved #481](../appendix/resolved/fragment-row-held-once.md)). A room gives back no more than its page
   counted for the reads, so a read that followed a moved partition never takes its page's count below what it holds.
 - **A fold lets each part go, and gives back what its step drew, once it is done with the part, and never borrows a
   part across records of the base**: `PartRows` is made for each record from the part's held rows and where the fold

@@ -157,9 +157,11 @@ partition of small rows past half the budget is served too, where it was refused
 - **A partition spread past the records its map allows** has records past the bound that hold many rows. No room is drawn
   ahead for them, so their pieces are drawn as the fold makes them, and the fold may wait for that room while it holds
   the reads. So may a table whose record bound was lowered since it was merged.
-- **A lone row in a fragment** is written again into a piece: a fragment is held to the fold's end, and its rows are
+- ~~**A lone row in a fragment** is written again into a piece: a fragment is held to the fold's end, and its rows are
   folded over the base. Its page holds it twice, the fragment and its piece, until a merge writes it into the base:
-  [item 481](../known-issues.md#481-a-lone-row-past-half-the-scan-budget-in-a-fragment-is-held-twice-by-its-page), filed by this fix.
+  item 481, filed by this fix.~~ Since [Resolved #481](fragment-row-held-once.md) (2026-12-15) a fragment of one lone
+  row is handed out where it lies too, and a page whose fold room could never fit its budget draws the least, every
+  fragment of a step or more left out.
 - ~~**A row an update grew, or one written through a peer of a larger frame,** can still be past the floor
   (item 378).~~ Neither can since [Resolved #378](update-row-bound.md) (2026-12-04): an update is held to its node's
   row bound, and every member of a cluster names one frame.

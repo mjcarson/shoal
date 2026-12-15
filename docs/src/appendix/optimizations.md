@@ -6391,7 +6391,10 @@ halved, 39.2 to 46.5 ms against 20.7 to 36.0, and is the same at the smaller siz
   [Resolved #377](resolved/resident-row-held-once.md) (2026-12-04): an overlay's fold draws its read and a record's room through a `FoldRoom`, and a
   record of one row past a step is handed out where its read put it.
 - The fragments are held to the fold's end, and their rows land in the pieces too, so a partition whose fragments are
-  large holds them twice.
+  large holds them twice. ~~A fragment of one lone row is too.~~ Since [Resolved #481](resolved/fragment-row-held-once.md)
+  (2026-12-15) a fragment of one live row past a step's bytes is handed out where it lies, and a page whose fold room
+  could never fit its budget draws the least, every fragment of a step or more left out. A fragment of many rows is still
+  held beside its pieces.
 - ~~A part's own rows (an overlay's or a resident rest's) are held to the fold's end beside the pieces made from them.~~
   Done by [Resolved #377](resolved/resident-row-held-once.md): the fold lets each part go, and gives its draw back, once it is done with it, and hands a
   part of one row past a step out where its step wrote it.

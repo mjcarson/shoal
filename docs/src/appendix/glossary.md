@@ -54,7 +54,9 @@ cluster before wire 23 is activated).
 **Lone row** (walk) — A sorted row past a step's bytes (64 KiB), which an encode step takes as a piece of its
 own and a merge, past the record bound, as a record of its own. A scan page's fold hands it out where it lies, its
 step's bytes or its read's, never deserialized nor written again, so its page holds it once
-([Resolved #377](resolved/resident-row-held-once.md)). A lone row in a fragment is still folded ([item 481](known-issues.md#481-a-lone-row-past-half-the-scan-budget-in-a-fragment-is-held-twice-by-its-page)).
+([Resolved #377](resolved/resident-row-held-once.md)). ~~A lone row in a fragment is still folded (item 481).~~ So is a
+fragment of one lone row, the newest holding its key, once its fold is done with every fragment
+([Resolved #481](resolved/fragment-row-held-once.md)).
 
 **Filter set** (`{Row}FilterSet`) — A filter with its long fields' values held for lookup: for each
 filter field of a type the derive knows by name (`String`, the integer primitives) that names more

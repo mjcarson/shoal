@@ -111,6 +111,8 @@ fn turn() -> MutexGuard<'static, ()> {
     faults::fix_ahead_time(None);
     faults::fix_encode_copy_time(None);
     faults::fix_encode_row_cost(None);
+    // nor the sorted table's inserts left blind by a test that failed while they were (item 481)
+    faults::blind_sorted_inserts(TableId::of("Entry").0, false);
     guard
 }
 
@@ -1375,16 +1377,102 @@ async fn a_row_past_half_the_budget_is_served_on_split_pages() -> Result<(), Tes
     scan_lone(&pool, &big, "a resident row");
     pool.exit()?;
     drop(client);
-    // archived by a start and evicted, with rows written over it since, an overlay of its archive
+    // archived by a start and evicted, with rows written over it since, an overlay of its archive; blind,
+    // since an insert into an evicted partition reads it back whole since item 453, which leaves no
+    // overlay (item 481 found it so)
     let (client, pool) = utils::start_with_conf::<PageDb>(conf.clone()).await?;
     until_archived_one_page_at_a_time(&pool);
-    insert_entries(&client, &(1000..1004).map(wide).collect::<Vec<Entry>>()).await?;
+    insert_blind(&client, &(1000..1004).map(wide).collect::<Vec<Entry>>()).await?;
     big.extend((1000..1004).map(|seq| (seq, wide(seq).body)));
     scan_lone(&pool, &big, "an archived row under new rows");
     // and another written past half the budget over the archive, a new row of the overlay
-    insert_entries(&client, &[lone(451)]).await?;
+    insert_blind(&client, &[lone(451)]).await?;
     big.insert(451, lone(451).body);
     scan_lone(&pool, &big, "a new row over archived rows");
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// How many rows the big group holds as [`a_lone_row_in_a_fragment_is_served_on_split_pages`] writes
+/// it: a record of about 100 KiB, whose read and a [`lone`] row's fragment fit the budget together
+const FRAGMENT_BIG_ROWS: u64 = 100;
+
+/// [`lone_conf`]'s node at a record bound of 1 MiB, the default, which a batch of one [`lone`] row
+/// counts under, so a merge writes it as a fragment rather than writing its partition whole
+/// ([item 481](../../docs/src/appendix/resolved/fragment-row-held-once.md))
+///
+/// # Arguments
+///
+/// * `temp_dir` - The server's storage directory
+fn fragment_lone_conf(temp_dir: &tempfile::TempDir) -> Conf {
+    let mut conf = lone_conf(temp_dir);
+    // a bound a lone row's batch counts under, in place of the split tests' 64 KiB
+    let throughput = &mut conf.storage.default.filesystem.throughput_sensitive;
+    *throughput = throughput.clone().max_record_bytes(1 << 20);
+    conf
+}
+
+/// Write rows of the sorted table blind, so an insert into a partition not resident overlays it rather
+/// than reading it back first, as it did before item 453
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `rows` - The rows
+async fn insert_blind(client: &Shoal<PageDbClient>, rows: &[Entry]) -> Result<(), TestError> {
+    // blind for these rows alone, and never past them
+    faults::blind_sorted_inserts(TableId::of("Entry").0, true);
+    let written = insert_entries(client, rows).await;
+    faults::blind_sorted_inserts(TableId::of("Entry").0, false);
+    written
+}
+
+/// A sorted row past half the node's scan budget in a fragment over its partition's base is handed
+/// out on a client's split pages, over the archive and under new rows written over it since, never
+/// refused for its size, every row once with the value written last
+/// ([item 481](../../docs/src/appendix/resolved/fragment-row-held-once.md))
+///
+/// A page that cuts a partition folds the fragments that meet its window over the window's records,
+/// and drew their reads and as much again as the room its fold makes pieces in, so a fragment holding
+/// a row past half the budget was refused `ResponseTooLarge` by the row's partition. Its row is handed
+/// out where it lies now, and its page draws the room a lone row's fragment needs.
+#[tokio::test]
+async fn a_lone_row_in_a_fragment_is_served_on_split_pages() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = fragment_lone_conf(&temp_dir);
+    // the small groups and a big group of a hundred rows, archived by a start
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf.clone()).await?;
+    let mut entries: Vec<Entry> = (0..20).flat_map(|group| (0..5).map(move |seq| entry(group, seq))).collect();
+    entries.extend((0..FRAGMENT_BIG_ROWS).map(wide));
+    insert_entries(&client, &entries).await?;
+    pool.exit()?;
+    drop(client);
+    // its 51st row written again past half the budget over its archive, alone in a session of its own,
+    // which the next start writes as a fragment over the base
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf.clone()).await?;
+    until_archived_one_page_at_a_time(&pool);
+    insert_blind(&client, &[lone(51)]).await?;
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<PageDb>(conf).await?;
+    until_archived_one_page_at_a_time(&pool);
+    // a driver's walk reads the big group as its base and its fragment
+    let key = wide(0).get_partition_key();
+    // truncation cannot happen: a tablet is twelve bits
+    #[allow(clippy::cast_possible_truncation)]
+    let tablet = tablet_of(key) as u16;
+    let walked = pool.walk(shoal::server::shard::walk::WalkAsk::tablet(TableId::of("Entry"), tablet))?.expect("a driver's page");
+    assert!(walked.reads >= 2, "the big group was read in {} reads, so it holds no fragment", walked.reads);
+    drop(walked);
+    let mut big: BTreeMap<u64, String> = (0..FRAGMENT_BIG_ROWS).map(|seq| (seq, wide(seq).body)).collect();
+    big.insert(51, lone(51).body);
+    scan_lone(&pool, &big, "a row in a fragment over its archive");
+    // rows written over the archive since, an overlay of it and its fragment
+    insert_blind(&client, &(1000..1004).map(wide).collect::<Vec<Entry>>()).await?;
+    big.extend((1000..1004).map(|seq| (seq, wide(seq).body)));
+    scan_lone(&pool, &big, "a row in a fragment under new rows");
     pool.exit()?;
     drop(client);
     Ok(())

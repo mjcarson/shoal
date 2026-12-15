@@ -761,11 +761,18 @@ nodes:
           after: [1.32, 1.31, 1.36]
   - id: "I481"
     title: "Item 481: a lone row in a fragment held twice"
-    docs: ["../../../appendix/known-issues.md#481-a-lone-row-past-half-the-scan-budget-in-a-fragment-is-held-twice-by-its-page"]
+    status: done
+    docs: ["../../../appendix/resolved/fragment-row-held-once.md"]
     description:
       why: "A fragment is held to its fold's end and its rows written again into the page's pieces, so a row past a step's bytes in a fragment is held twice and, past half the scan budget, refused `ResponseTooLarge`."
-      what: "A fragment of one live row past a step's bytes is handed out where it lies, as a base record's lone row is, so its page holds it once."
-      details: "Found by I377's fix (2026-12-04), by reading the source; not reproduced. Fix direction: the fold knows each fragment's rows; a fragment of one row whose key no newer fragment and no part holds needs no copy. A fragment of many rows cannot be cut out of its record."
+      what: "A fragment of one live row past a step's bytes is handed out where it lies, as a base record's lone row is, so its page holds it once; where a page's fold room could never fit its budget, it draws room leaving out every fragment of a step or more, so such a row is served."
+      details: "Found by I377's fix (2026-12-04), by reading the source; reproduced (2026-12-15): a row of 1.8 MB in a fragment under 3 MiB refused needing 3,880,296 bytes, 3,882,584 under new rows, and an 800 KB one on split pages 1,877,912 of 1.25 MiB. Found while planning: a fragment never counts past the record bound (1 MiB by default) and the scan floor is 64 MiB by default, so the refusal needs a record bound past half the budget; at the defaults the row was copied and held twice, never refused. Decided with the user (2026-12-15): draw as today, and only where that room and the partition's own hold could never fit the whole budget draw the least, every fragment of a step or more left out, the fold drawing what it makes past it; no release measurement, the tests' peak bounds the evidence. Still open: a lone row's fragment within the budget is still drawn twice ahead, though held once."
+    acceptance:
+      - unit: { text: "A fold's room ahead names its most and its least, the least leaving out every fragment of a step or more, and a page draws the least only where the most and its own reads could never fit the budget", test: "shoal-core/src/server/tables/walk.rs::draws_tests::a_fold_room_falls_back_to_its_least_only_past_the_budget", status: met }
+      - unit: { text: "A fold's room keeps a fragment it hands out where it lies as that piece's, never given back", test: "shoal-core/src/server/tables/walk.rs::draws_tests::a_fold_room_keeps_a_fragment_it_hands_out", status: met }
+      - integration: { text: "A lone row past half the scan budget in a fragment is served whole, over an archived partition and under new rows written over it, each page's peak within its bytes and a lone row's room, the row a piece of its own", test: "shoal/tests/scan_edges.rs::a_lone_row_in_a_fragment_past_half_the_budget_is_served", status: met }
+      - integration: { text: "A lone row past half the scan budget in a fragment is served on a client's split pages, every row once", test: "shoal/tests/scan_pages.rs::a_lone_row_in_a_fragment_is_served_on_split_pages", status: met }
+      - integration: { text: "A fragment of many rows past half the scan budget is still refused by name, and its budget's use returns to nothing", test: "shoal/tests/scan_edges.rs::a_fragment_of_many_rows_past_the_budget_is_refused_by_name", status: met }
   - id: "I482"
     title: "Item 482: two standalone updates past the row bound together"
     docs: ["../../../appendix/known-issues.md#482-two-standalone-updates-of-one-row-judged-during-one-log-await-can-together-grow-it-past-its-row-bound"]
@@ -2566,6 +2573,14 @@ nodes:
       why: "A pass judges a placement group without a holder its map has down and steps it as done, and its served state reads the same as a pass that reached every holder."
       what: "An operator's scrub wait can tell a pass served short of a holder from one that reached them all."
       details: "Left out of Resolved #475 on purpose, filed in `todos.md` (*A scrub's figures say what its passes passed over*). Only the pass's INFO line counts them now (`passed_over`, `unlisted`). Its shape waits on item 491, which changes what the gauges count."
+  - id: "lone-walk-overlay-since-i453"
+    title: "bounded_records' lone-row walk tests no overlay since item 453"
+    description:
+      why: "Since item 453 a standalone insert into an evicted partition reads it back whole, so `every_walk_of_a_lone_row_past_a_step_hands_out_what_a_get_reads`' two overlay cases walk a resident partition and no longer test a lone row under new rows or new over its archive."
+      what: "The walk's overlay cases write their rows blind, under a lock every `bounded_records.rs` test takes, and hold their pages to reading the archive, so the overlay path is tested again."
+      details: "Found by I481 (2026-12-15) with a probe of the page: 'an archived lone line under new lines' and 'a new lone line over the archive' read 0 archives, the partition resident (`resident 1`). Its siblings in `scan_edges.rs` (`an_overlaid_row_past_half_the_budget_is_served`) and `scan_pages.rs` (`a_row_past_half_the_budget_is_served_on_split_pages`) lost their overlay the same way and were fixed in I481 by arming `faults::blind_sorted_inserts`; both binaries serialize their tests (`turn()`). `bounded_records.rs` has no lock, and `blind_sorted_inserts` is process wide by table, so its fix needs one every test takes, or the case moved to a binary that has one."
+    acceptance:
+      - integration: { text: "The lone-row walk's two overlay cases read their partition's archive (a page's reads at least one) and hand out the lines a get reads, each lone line a piece of its own", test: "shoal/tests/bounded_records.rs::every_walk_of_a_lone_row_past_a_step_hands_out_what_a_get_reads" }
 ---
 # Found on the way, any time
 

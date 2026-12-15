@@ -1328,13 +1328,17 @@ impl PageDraws {
 /// has passed it, and what its step drew given back; and a part or a record that is one live row past
 /// a step's bytes is handed out where it lies, what was drawn for it kept as its piece's, never given
 /// back nor drawn again
-/// ([Resolved #377](../../../../docs/src/appendix/resolved/resident-row-held-once.md)).
+/// ([Resolved #377](../../../../docs/src/appendix/resolved/resident-row-held-once.md)). So is a
+/// fragment of one such row whose key no newer fragment and no part holds, once the fold is done with
+/// every fragment ([item 481](../../../../docs/src/appendix/resolved/fragment-row-held-once.md)).
 pub struct FoldRoom<'a> {
     /// A scan page's draws on its node's scan budget, none for a page that draws nothing or a fold
     /// whose caller draws for it
     draws: Option<&'a mut PageDraws>,
     /// What each record of the base holds of the page, its read's buffer and copy, in sort order
     records: Vec<u64>,
+    /// What each fragment holds of the page, its read's buffer and copy, oldest first (item 481)
+    fragments: Vec<u64>,
     /// What the page counts held for the fold's reads, base and fragments, not given back yet
     reads: u64,
     /// What the page drew for each part's rows, in the parts' order (item 377)
@@ -1351,6 +1355,7 @@ impl<'a> FoldRoom<'a> {
         FoldRoom {
             draws: None,
             records: Vec::new(),
+            fragments: Vec::new(),
             reads: 0,
             parts: Vec::new(),
             parts_held: 0,
@@ -1363,11 +1368,13 @@ impl<'a> FoldRoom<'a> {
     ///
     /// * `draws` - A scan page's draws on its node's scan budget, none for a page that draws nothing
     /// * `records` - What each record of the base holds of the page, in sort order
+    /// * `fragments` - What each fragment holds of the page, oldest first
     /// * `reads` - What the page counts held for the fold's reads, which is all it gives back
-    fn new(draws: Option<&'a mut PageDraws>, records: Vec<u64>, reads: u64) -> Self {
+    fn new(draws: Option<&'a mut PageDraws>, records: Vec<u64>, fragments: Vec<u64>, reads: u64) -> Self {
         FoldRoom {
             draws,
             records,
+            fragments,
             reads,
             parts: Vec::new(),
             parts_held: 0,
@@ -1430,6 +1437,20 @@ impl<'a> FoldRoom<'a> {
     pub fn kept_record(&mut self, record: usize) {
         // no longer the reads', and never more than the page counts held for them
         let kept = self.records.get(record).copied().unwrap_or(0).min(self.reads);
+        self.reads -= kept;
+    }
+
+    /// Keep a fragment the fold hands out where it lies as one of its pieces, a lone row no newer
+    /// fragment and no part holds the key of: its read's room is the piece's now, never given back by
+    /// the fold nor drawn again
+    /// ([item 481](../../../../docs/src/appendix/resolved/fragment-row-held-once.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `fragment` - Its place among the fragments, oldest first, from 0
+    pub fn kept_fragment(&mut self, fragment: usize) {
+        // no longer the reads', and never more than the page counts held for them
+        let kept = self.fragments.get(fragment).copied().unwrap_or(0).min(self.reads);
         self.reads -= kept;
     }
 
@@ -1674,19 +1695,61 @@ fn chain_bytes(chain: &ChainEntry) -> u64 {
     chain.bytes()
 }
 
+/// The room a fold makes its pieces in beside its reads, which its page draws ahead with them: the most
+/// its fragments' rows could need, and the least, where every fragment of a step's bytes or more is one
+/// live row its fold hands out where it lies
+/// ([item 481](../../../../docs/src/appendix/resolved/fragment-row-held-once.md))
+///
+/// Nothing in an archive's map says how many rows a fragment holds, so a page draws before its read
+/// what a fragment of many rows would need. Where that could never fit its budget beside the
+/// partition's own reads, it draws the least instead, and its fold draws any piece it makes past it as
+/// it makes it: a lone row's fragment needs none, and one of many rows is refused once its pieces pass
+/// the budget, after its read rather than before it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FoldAhead {
+    /// The room every fragment's rows need, written again into pieces beside the fragment's read
+    pub most: u64,
+    /// The room only the fragments under a step's bytes need, those past it taken for lone rows
+    pub least: u64,
+}
+
+impl FoldAhead {
+    /// The room a page draws ahead beside a partition's own hold: the most, unless the two could never
+    /// fit the whole budget, and then the least (item 481)
+    ///
+    /// Judged by the partition alone, never by what else its page holds: a partition the most fits
+    /// alone is shed from a full page as before, and fits the next, whose fold needs no more than it
+    /// drew.
+    ///
+    /// # Arguments
+    ///
+    /// * `own` - What the page holds or will hold for the partition beside the room: its reads, and its
+    ///   steps' parts under an overlay
+    /// * `limit` - The most the node's scan budget may hold
+    #[must_use]
+    pub(super) fn beside(self, own: u64, limit: u64) -> u64 {
+        // the room a fragment of many rows needs wherever the budget could ever hold it
+        if own.saturating_add(self.most) <= limit {
+            return self.most;
+        }
+        self.least
+    }
+}
+
 /// The room a fold over an archived partition's fragments makes its pieces in beside its reads, which
 /// its page draws ahead with them, or none for a partition with no fragment, whose records are handed
 /// out where their reads put them
-/// ([O168](../../../../docs/src/appendix/optimizations.md#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made))
+/// ([O168](../../../../docs/src/appendix/optimizations.md#o168-a-fold-over-fragments-holds-every-record-of-its-partition-until-its-last-piece-is-made),
+/// [item 481](../../../../docs/src/appendix/resolved/fragment-row-held-once.md))
 ///
 /// # Arguments
 ///
 /// * `chain` - Where its records are
 /// * `bound` - The record bound its table's merges cut by, past which a record is one row
-fn fold_room(chain: &ChainEntry, bound: usize) -> u64 {
+fn fold_room(chain: &ChainEntry, bound: usize) -> FoldAhead {
     // records handed out as they lie make no pieces
     if chain.fragments.is_empty() {
-        return 0;
+        return FoldAhead::default();
     }
     fold_room_over(chain.base_records(), &chain.fragments, bound)
 }
@@ -1701,14 +1764,17 @@ fn fold_room(chain: &ChainEntry, bound: usize) -> u64 {
 /// folds it, so it needs no room
 /// ([Resolved #377](../../../../docs/src/appendix/resolved/resident-row-held-once.md)). A partition
 /// spread past the records its map allows has records past the bound of many rows, whose pieces are
-/// drawn as the fold makes them.
+/// drawn as the fold makes them. A fragment is never past the bound, so nothing but its read says
+/// whether it is one row: the least room leaves out every fragment of a step's bytes or more, as a
+/// lone row's fragment the fold hands out where it lies
+/// ([item 481](../../../../docs/src/appendix/resolved/fragment-row-held-once.md)).
 ///
 /// # Arguments
 ///
 /// * `base` - The records of its base it folds, in sort order
 /// * `fragments` - The fragments over them
 /// * `bound` - The record bound its table's merges cut by
-fn fold_room_over<'e>(base: impl Iterator<Item = &'e ArchiveEntry>, fragments: &[ArchiveEntry], bound: usize) -> u64 {
+fn fold_room_over<'e>(base: impl Iterator<Item = &'e ArchiveEntry>, fragments: &[ArchiveEntry], bound: usize) -> FoldAhead {
     // one record's rows at a time, beside every fragment's; a record past the bound is a lone row
     // the fold never copies (item 377)
     let bound = bound as u64;
@@ -1717,8 +1783,20 @@ fn fold_room_over<'e>(base: impl Iterator<Item = &'e ArchiveEntry>, fragments: &
         .filter(|size| *size <= bound)
         .max()
         .unwrap_or(0);
-    let fragments: u64 = fragments.iter().map(|entry| entry.size as u64).sum();
-    largest.saturating_add(fragments).saturating_add(STEP as u64)
+    // every fragment's rows written again, and only those of fragments under a step where a fragment
+    // past one is a lone row handed out as it lies (item 481)
+    let every: u64 = fragments.iter().map(|entry| entry.size as u64).sum();
+    let small: u64 = fragments
+        .iter()
+        .map(|entry| entry.size as u64)
+        .filter(|size| *size < STEP as u64)
+        .sum();
+    // a step's slack beside either
+    let slack = largest.saturating_add(STEP as u64);
+    FoldAhead {
+        most: slack.saturating_add(every),
+        least: slack.saturating_add(small),
+    }
 }
 
 /// The least block a scan's read is charged to its device and teaches it by: a flash device's page, which a read of
@@ -3482,7 +3560,7 @@ impl PendingWalk {
         // the archive an overlay's rows lie over, or an evicted partition's rest lies in, read as
         // the map holds it after the last step, drawn and paced as a read alone is
         let mut archived = None;
-        let (mut records, mut reads) = (Vec::new(), 0u64);
+        let (mut records, mut fragments, mut reads) = (Vec::new(), Vec::new(), 0u64);
         if parts.iter().any(|part| part.overlay) {
             if let Some(chain) = self.chain_now(key).await? {
                 // what its reads take of its device, in the whole blocks they read (item 449)
@@ -3491,11 +3569,15 @@ impl PendingWalk {
                 // room the fold makes its pieces in beside them, a record of its base and its
                 // fragments, since the fold gives each record back as it passes it (O168), never a
                 // copy of the parts or the archive, so a fold the budget could never hold is refused
-                // before its archive is read (O163, item 377)
+                // before its archive is read (O163, item 377); and where the fragments' room could
+                // never fit beside its parts and reads, the room a lone row's fragment needs (item 481)
                 if let Some(draws) = draws.as_deref_mut() {
                     reads = self.read_need(&chain);
                     records = self.record_needs(chain.base_records());
-                    if let Err(shed) = draws.cover_ahead(reads, self.fold_room_under(&chain)).await {
+                    fragments = self.record_needs(chain.fragments.iter());
+                    let own = parts.iter().fold(reads, |own, part| own.saturating_add(part.drawn));
+                    let ahead = self.fold_room_under(&chain).beside(own, draws.limit());
+                    if let Err(shed) = draws.cover_ahead(reads, ahead).await {
                         return Ok(Err(shed));
                     }
                 }
@@ -3512,7 +3594,7 @@ impl PendingWalk {
         // the archive given back as the fold passes it, each part let go and what its step drew given
         // back once the fold has passed it, and a lone row past a step handed out where it lies, its
         // draw kept as its piece's, so the page holds the partition about once (O168, item 377)
-        let room = FoldRoom::new(draws, records, reads);
+        let room = FoldRoom::new(draws, records, fragments, reads);
         let made = match (self.pieces)(key, parts, archived, steps, room).await? {
             Ok(made) => made,
             Err(shed) => return Ok(Err(shed)),
@@ -3564,8 +3646,10 @@ impl PendingWalk {
         // an overlay's archive as the map holds it now: its read's buffers and the room its fold makes
         // pieces in beside them; with none, a step's pieces made before the part they come from is let go
         let chain = if overlay { self.chain_now(key).await? } else { None };
+        // the least room, so only what the page could never hold whatever its fragments hold is refused
+        // here (item 481)
         let (archive_read, room) = match &chain {
-            Some(chain) => (self.read_need(chain), self.fold_room_under(chain)),
+            Some(chain) => (self.read_need(chain), self.fold_room_under(chain).least),
             None => (0, STEP as u64),
         };
         // a piece its table counted as nothing projects nothing, and is judged as its steps go
@@ -4462,11 +4546,15 @@ impl PendingWalk {
                             // made in the room its wave drew ahead with its reads where the view named
                             // them, and drawn here where its read followed it onto them: a record's
                             // room, never a copy of the whole, since the fold gives each record's read
-                            // back once it has read past it (O168)
+                            // back once it has read past it (O168), and a lone row's fragment's where
+                            // the fragments' could never fit beside the read (item 481)
                             let folding = !read.fragments.is_empty();
                             if folding {
                                 let shed = match draws.as_mut() {
-                                    Some(draws) => draws.cover_ahead(0, fold_room(&read.chain, self.archived.bound())).await.err(),
+                                    Some(draws) => {
+                                        let ahead = fold_room(&read.chain, self.archived.bound()).beside(self.read_need(&read.chain), draws.limit());
+                                        draws.cover_ahead(0, ahead).await.err()
+                                    }
                                     None => None,
                                 };
                                 if let Some(shed) = shed {
@@ -4975,10 +5063,14 @@ impl PendingWalk {
         page.resident += 1;
         // the room the fold makes its pieces in, drawn beside what it folds before any is made: a
         // record's room and the fragments', since the fold gives each record's read back as it passes
-        // it (O168)
+        // it (O168), or a lone row's fragment's where the fragments' could never fit beside the reads
+        // and the parts (item 481)
         let reads = window.drew.saturating_add(kept.drew);
+        let fragment_needs = self.record_needs(kept.entries.iter());
         if let Some(draws) = draws.as_deref_mut() {
-            if let Err(shed) = draws.cover_ahead(0, fold_room_over(window.entries.iter(), &kept.entries, self.archived.bound())).await {
+            let room = fold_room_over(window.entries.iter(), &kept.entries, self.archived.bound());
+            let ahead = room.beside(reads.saturating_add(parts_held), draws.limit());
+            if let Err(shed) = draws.cover_ahead(0, ahead).await {
                 draws.release(reads.saturating_add(parts_held));
                 return Ok(Split::Shed(shed));
             }
@@ -4992,7 +5084,7 @@ impl PendingWalk {
         // the parts went with the fold, each given back as it passed it or kept as the piece a lone
         // row past a step is handed out as, and the pieces it made were drawn as it made them, so
         // what the fold holds of them is its room's to give back, shed or not (item 377)
-        let room = FoldRoom::new(draws.as_deref_mut(), std::mem::take(&mut window.needs), reads);
+        let room = FoldRoom::new(draws.as_deref_mut(), std::mem::take(&mut window.needs), fragment_needs, reads);
         let made = match (self.pieces)(key, parts, archived, steps, room).await? {
             Ok(made) => made,
             Err(shed) => return Ok(Split::Shed(shed)),
@@ -5523,10 +5615,13 @@ impl PendingWalk {
             let walked = if !kept.reads.is_empty() || window.straddles {
                 // the room the fold makes its pieces in, drawn beside what it folds before any is made: a
                 // record's room and the fragments', never a copy of the window, since the fold gives each
-                // record's read back once it has read past it (O168)
+                // record's read back once it has read past it (O168), or a lone row's fragment's where the
+                // fragments' could never fit beside the reads (item 481)
                 let reads = window.drew.saturating_add(kept.drew);
+                let fragment_needs = self.record_needs(kept.entries.iter());
                 if let Some(draws) = draws.as_deref_mut() {
-                    if let Err(refused) = draws.cover_ahead(0, fold_room_over(window.entries.iter(), &kept.entries, self.archived.bound())).await {
+                    let room = fold_room_over(window.entries.iter(), &kept.entries, self.archived.bound());
+                    if let Err(refused) = draws.cover_ahead(0, room.beside(reads, draws.limit())).await {
                         draws.release(reads);
                         return Ok(Split::Shed(refused));
                     }
@@ -5546,7 +5641,7 @@ impl PendingWalk {
                 };
                 // the records' reads given back as the fold passes them, and its pieces drawn as it
                 // makes them, so nothing is held for a partition no row of which lived
-                let room = FoldRoom::new(draws.as_deref_mut(), window.needs, reads);
+                let room = FoldRoom::new(draws.as_deref_mut(), window.needs, fragment_needs, reads);
                 match (self.pieces)(key, vec![part], Some(read), steps, room).await? {
                     Ok(made) => made,
                     Err(refused) => return Ok(Split::Shed(refused)),
@@ -5995,7 +6090,12 @@ impl PendingWalk {
         };
         // each record of its base given back once the fold has read past it, and each piece drawn as
         // it is made (O168)
-        let room = FoldRoom::new(draws, self.record_needs(read.chain.base_records()), reads);
+        let room = FoldRoom::new(
+            draws,
+            self.record_needs(read.chain.base_records()),
+            self.record_needs(read.chain.fragments.iter()),
+            reads,
+        );
         // its fragments folded over its base, for a test that records a long poll's parts (item 471)
         enter_poll_part(PollPart::Fold);
         let folded = (self.pieces)(key, vec![part], Some(read), steps, room).await?;
@@ -6006,12 +6106,14 @@ impl PendingWalk {
     /// record of its base no larger than its table's record bound and every fragment, and a step's
     /// slack, since the fold gives each record back as it passes it (O168) and hands a record past the
     /// bound, a lone row, out where it lies
-    /// ([Resolved #377](../../../../docs/src/appendix/resolved/resident-row-held-once.md))
+    /// ([Resolved #377](../../../../docs/src/appendix/resolved/resident-row-held-once.md)); its most
+    /// and its least, the least leaving out every fragment of a step's bytes or more as a lone row's
+    /// ([item 481](../../../../docs/src/appendix/resolved/fragment-row-held-once.md))
     ///
     /// # Arguments
     ///
     /// * `chain` - Where its records are
-    fn fold_room_under(&self, chain: &ChainEntry) -> u64 {
+    fn fold_room_under(&self, chain: &ChainEntry) -> FoldAhead {
         // an overlay is folded over every record, whether fragments lie over them or not
         fold_room_over(chain.base_records(), &chain.fragments, self.archived.bound())
     }
@@ -7186,8 +7288,10 @@ mod batch_tests {
 
 #[cfg(test)]
 mod draws_tests {
-    use super::{FoldRoom, PageDraws};
+    use super::{fold_room_over, FoldAhead, FoldRoom, PageDraws};
     use crate::server::budget::Budget;
+    use crate::server::steps::STEP;
+    use crate::server::tables::storage::fs::map::ArchiveEntry;
     use glommio::LocalExecutorBuilder;
 
     /// A fold's room draws each piece it makes past the room its page drew ahead only where the piece
@@ -7208,7 +7312,7 @@ mod draws_tests {
                 draws.cover_ahead(reads, MIB + MIB / 4).await.expect("the budget has room");
                 assert_eq!(budget.used(), 4 * MIB + MIB / 2);
                 {
-                    let mut room = FoldRoom::new(Some(&mut draws), vec![MIB, MIB, MIB], reads);
+                    let mut room = FoldRoom::new(Some(&mut draws), vec![MIB, MIB, MIB], vec![MIB / 4], reads);
                     // the first record's pieces fit in the room drawn ahead, which draws nothing more
                     for _ in 0..16 {
                         room.made(64 << 10).await.expect("inside the room drawn");
@@ -7236,7 +7340,7 @@ mod draws_tests {
                 // followed a moved partition, gives back what was counted and never more
                 let mut moved = PageDraws::new(budget.clone(), 0, 0);
                 moved.cover(MIB).await.expect("the budget has room");
-                let mut room = FoldRoom::new(Some(&mut moved), vec![3 * MIB / 4, 3 * MIB / 4], MIB);
+                let mut room = FoldRoom::new(Some(&mut moved), vec![3 * MIB / 4, 3 * MIB / 4], Vec::new(), MIB);
                 room.passed(0);
                 room.passed(1);
                 room.ended();
@@ -7276,7 +7380,7 @@ mod draws_tests {
                 let ahead = MIB / 2 + (64 << 10);
                 draws.cover_ahead(reads, ahead).await.expect("the budget has room");
                 {
-                    let mut room = FoldRoom::new(Some(&mut draws), vec![MIB / 2, 2 * MIB], reads);
+                    let mut room = FoldRoom::new(Some(&mut draws), vec![MIB / 2, 2 * MIB], Vec::new(), reads);
                     room.parts(parts);
                     // the first part's pieces in the room drawn ahead, then the part let go
                     room.made(MIB / 4).await.expect("inside the room drawn ahead");
@@ -7303,7 +7407,7 @@ mod draws_tests {
                 // a fold shed part way gives back every part and read it still holds at its end
                 let mut shed = PageDraws::new(budget.clone(), 0, 0);
                 shed.cover(2 * MIB).await.expect("the budget has room");
-                let mut room = FoldRoom::new(Some(&mut shed), vec![MIB], MIB);
+                let mut room = FoldRoom::new(Some(&mut shed), vec![MIB], Vec::new(), MIB);
                 room.parts(vec![MIB / 2, MIB / 2]);
                 room.part_passed(0);
                 room.ended();
@@ -7316,6 +7420,107 @@ mod draws_tests {
                 unbudgeted.kept_record(0);
                 unbudgeted.ended();
                 drop(shed);
+                drop(draws);
+                assert_eq!(budget.used(), 0);
+            })
+            .expect("an executor")
+            .join()
+            .expect("the test ran");
+    }
+
+    /// A record of an archive of `size` bytes, for a fold's room
+    ///
+    /// # Arguments
+    ///
+    /// * `size` - Its bytes
+    fn entry(size: usize) -> ArchiveEntry {
+        // where it lies says nothing of the room its rows need
+        ArchiveEntry {
+            key: 0,
+            archive: uuid::Uuid::nil(),
+            offset: 0,
+            size,
+        }
+    }
+
+    /// A fold's room ahead names the most its fragments' rows could need and the least, which leaves
+    /// out every fragment of a step's bytes or more as a lone row its fold hands out where it lies, and
+    /// a page draws the least only where the most and the partition's own hold could never fit the
+    /// whole budget, judged by the partition alone
+    /// ([item 481](../../../../docs/src/appendix/resolved/fragment-row-held-once.md))
+    #[test]
+    fn a_fold_room_falls_back_to_its_least_only_past_the_budget() {
+        const MIB: u64 = 1 << 20;
+        let step = STEP as u64;
+        // a base of a record of a quarter mebibyte and one past the bound, a small fragment and one of
+        // 1.8 MB
+        let base = [entry(256 << 10), entry(8 << 20)];
+        let fragments = [entry(4 << 10), entry(1_800_000)];
+        let room = fold_room_over(base.iter(), &fragments, 1 << 20);
+        // the most counts every fragment beside the largest record within the bound and a step, and the
+        // least the small fragment alone
+        assert_eq!(room.most, (256 << 10) + (4 << 10) + 1_800_000 + step);
+        assert_eq!(room.least, (256 << 10) + (4 << 10) + step);
+        // a fragment just under a step is counted in both, and one at a step in the most alone
+        let edge = fold_room_over(std::iter::empty(), &[entry(STEP - 1), entry(STEP)], 1 << 20);
+        assert_eq!(edge.most, (STEP as u64 - 1) + step + step);
+        assert_eq!(edge.least, (STEP as u64 - 1) + step);
+        // the most wherever it fits the budget beside the partition's own hold, the least only past it
+        let limit = 3 * MIB;
+        assert_eq!(room.beside(MIB / 2, limit), room.most);
+        assert_eq!(room.beside(limit - room.most, limit), room.most);
+        assert_eq!(room.beside(limit - room.most + 1, limit), room.least);
+        assert_eq!(room.beside(2 * MIB, limit), room.least);
+        // nothing overflows, and a partition with no fragment needs no room either way
+        assert_eq!(room.beside(u64::MAX, limit), room.least);
+        assert_eq!(FoldAhead::default().beside(MIB, limit), 0);
+        assert_eq!(room.beside(MIB, u64::MAX), room.most);
+    }
+
+    /// A fold's room keeps what a fragment's read drew as the piece it hands the fragment out as, a
+    /// lone row, never giving it back nor drawing it again, and gives the other fragments' back at its
+    /// end, never more than the page counts held for its reads
+    /// ([item 481](../../../../docs/src/appendix/resolved/fragment-row-held-once.md))
+    #[test]
+    fn a_fold_room_keeps_a_fragment_it_hands_out() {
+        LocalExecutorBuilder::default()
+            .spawn(|| async move {
+                const MIB: u64 = 1 << 20;
+                let budget = Budget::new("a test's scan budget", 8 * MIB);
+                // a page that read a record of a quarter mebibyte, a small fragment and a lone row's of
+                // 2 MiB, with the least room ahead: a record's and the small fragment's and a step's
+                let mut draws = PageDraws::new(budget.clone(), 0, 0);
+                let reads = MIB / 4 + (4 << 10) + 2 * MIB;
+                let ahead = MIB / 4 + (4 << 10) + (64 << 10);
+                draws.cover_ahead(reads, ahead).await.expect("the budget has room");
+                {
+                    let mut room = FoldRoom::new(Some(&mut draws), vec![MIB / 4], vec![4 << 10, 2 * MIB], reads);
+                    // the record's rows and the small fragment's made into a piece inside the room
+                    room.made(MIB / 4 + (4 << 10)).await.expect("inside the room drawn ahead");
+                    room.passed(0);
+                    // the lone row's fragment handed out where it lies: nothing given back, nothing drawn
+                    room.kept_fragment(1);
+                    // a fragment past those it counts keeps nothing
+                    room.kept_fragment(2);
+                    room.ended();
+                }
+                // the page holds the piece it made and the fragment it handed out, and drew no more
+                // than its reads and the room ahead
+                assert_eq!(draws.held, MIB / 4 + (4 << 10) + 2 * MIB);
+                assert_eq!(budget.used(), reads + ahead);
+                // a fold whose fragments need more than the page counts for its reads keeps what was
+                // counted and never more
+                let mut moved = PageDraws::new(budget.clone(), 0, 0);
+                moved.cover(MIB).await.expect("the budget has room");
+                let mut room = FoldRoom::new(Some(&mut moved), Vec::new(), vec![2 * MIB], MIB);
+                room.kept_fragment(0);
+                room.ended();
+                assert_eq!(moved.held, MIB);
+                // and a room that draws nothing keeps nothing
+                let mut unbudgeted = FoldRoom::unbudgeted();
+                unbudgeted.kept_fragment(0);
+                unbudgeted.ended();
+                drop(moved);
                 drop(draws);
                 assert_eq!(budget.used(), 0);
             })

@@ -34,6 +34,7 @@ use shoal::shared::protocol::error::ErrorCode;
 use shoal::shared::protocol::stats::ScanFigures;
 use shoal::shared::traits::PartitionKeySupport;
 use shoal::storage::FileSystem;
+use shoal::tables::walk::walked_sorted;
 use shoal::tables::{PersistentSortedTable, PersistentUnsortedTable};
 use shoal::server::conf::Conf;
 use shoal::ShoalPool;
@@ -135,10 +136,13 @@ fn groups_in_one_tablet(from: u64, count: usize) -> (u16, Vec<u64>) {
 /// process-wide static, and every test walks a table of one name
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-/// Take this binary's turn, whichever test before it panicked, with no page read held
+/// Take this binary's turn, whichever test before it panicked, with no page read held and no insert
+/// blind
 fn turn() -> std::sync::MutexGuard<'static, ()> {
     let turn = SERIAL.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     faults::hold_page_reads(TableId::of("Wide").0, false);
+    // a test that armed blind inserts and failed leaves none armed for the next (item 481)
+    faults::blind_sorted_inserts(TableId::of("Wide").0, false);
     turn
 }
 
@@ -1341,9 +1345,15 @@ async fn an_overlaid_row_past_half_the_budget_is_served() -> Result<(), TestErro
     let (client, pool) = utils::start_with_conf::<EdgeDb>(conf).await?;
     until_evicted(&pool, &[under_tablet, over_tablet]);
     // two small rows written over the first since, either side of its archived row; and the row past
-    // half the budget written over the second's archive
-    insert_all(&client, &[wide(under[0], 51), wide(under[0], 151)]).await?;
-    insert_all(&client, &[lone(over[0], 101)]).await?;
+    // half the budget written over the second's archive; blind, since an insert into an evicted
+    // partition reads it back whole since item 453, which leaves no overlay (item 481 found it so)
+    faults::blind_sorted_inserts(TableId::of("Wide").0, true);
+    let mut overlaid = insert_all(&client, &[wide(under[0], 51), wide(under[0], 151)]).await;
+    if overlaid.is_ok() {
+        overlaid = insert_all(&client, &[lone(over[0], 101)]).await;
+    }
+    faults::blind_sorted_inserts(TableId::of("Wide").0, false);
+    overlaid?;
     // each handed out whole, every row, never refused for its size
     let mut largest = 0;
     for (tablet, rows, case) in [
@@ -1353,6 +1363,8 @@ async fn an_overlaid_row_past_half_the_budget_is_served() -> Result<(), TestErro
         let page = served(&pool, "Wide", tablet, case)?;
         assert_eq!(page.partitions.len(), 1, "{case}");
         assert_eq!(page.partitions[0].rows, rows, "{case}");
+        // an overlay reads the archive its rows lie over, which a partition read back whole never does
+        assert!(page.reads >= 1, "{case}: its archive was never read, so no overlay lay over it");
         largest = largest.max(page.bytes);
     }
     // neither page held its row twice, its read or its step's beside a copy
@@ -1428,6 +1440,205 @@ async fn a_resident_partition_past_half_the_budget_is_served() -> Result<(), Tes
     eprintln!("resident partition: {} bytes, peak {} of {}", page.bytes, budget.peak(), budget.limit());
     assert!(budget.peak() <= bound, "the page drew {} for {} bytes, past {bound}", budget.peak(), page.bytes);
     drop(page);
+    assert_eq!(budget.used(), 0);
+    drop(client);
+    pool.exit()?;
+    Ok(())
+}
+
+/// The record bound the fragments past half [`LONE_SCAN_MEMORY`] are written under: a merge writes a
+/// batch counting past its bound whole, never as a fragment, so at the default of 1 MiB no fragment
+/// could hold a [`lone`] row ([item 481](../../docs/src/appendix/resolved/fragment-row-held-once.md))
+const FRAGMENT_RECORD_BYTES: usize = 4 << 20;
+
+/// A node's conf for a fragment past half its scan budget: [`lone_conf`]'s, at a record bound of
+/// [`FRAGMENT_RECORD_BYTES`]
+///
+/// # Arguments
+///
+/// * `temp_dir` - The node's storage
+fn fragment_conf(temp_dir: &tempfile::TempDir) -> Conf {
+    let mut conf = lone_conf(temp_dir);
+    // a bound a batch of one lone row, or of many small rows as large, counts under
+    let throughput = &mut conf.storage.default.filesystem.throughput_sensitive;
+    *throughput = throughput.clone().max_record_bytes(FRAGMENT_RECORD_BYTES);
+    conf
+}
+
+/// Write rows over partitions already archived, blind, in a session of their own on a node started
+/// for them, so the next start's merge writes each partition's as one fragment over its base
+///
+/// A standalone insert into an evicted partition reads it back before it lands since item 453, and a
+/// merge then writes the partition whole; a blind insert overlays it as before, and its rows alone in
+/// their session are a fragment (`fragment-over-a-small-sorted-record-in-tests`).
+///
+/// # Arguments
+///
+/// * `conf` - The node's conf
+/// * `tablets` - The tablets the partitions lie in, waited on until nothing of them is resident
+/// * `batches` - The rows, each batch a bundle of its own
+async fn write_fragments(conf: &Conf, tablets: &[u16], batches: &[Vec<Wide>]) -> Result<(), TestError> {
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
+    until_evicted(&pool, tablets);
+    // the table's inserts blind for this session alone, and never past it
+    faults::blind_sorted_inserts(TableId::of("Wide").0, true);
+    let mut written = Ok(());
+    for batch in batches {
+        written = insert_all(&client, batch).await;
+        if written.is_err() {
+            break;
+        }
+    }
+    faults::blind_sorted_inserts(TableId::of("Wide").0, false);
+    written?;
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// How many archive reads a driver's walk of a tablet issues, a record a read, so a partition read as
+/// its base and a fragment over it is read twice
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `tablet` - The tablet
+fn driver_reads(pool: &ShoalPool<EdgeDb>, tablet: u16) -> u64 {
+    // one page holds a tablet of one partition, and a driver's page draws nothing
+    let page = pool
+        .walk(WalkAsk::tablet(TableId::of("Wide"), tablet))
+        .expect("the node took the page")
+        .expect("a driver's page");
+    page.reads
+}
+
+/// How many of a page's pieces hold a row of `body` bytes, each asserted to hold it alone
+///
+/// # Arguments
+///
+/// * `page` - The page
+/// * `body` - The row's body's bytes
+/// * `case` - What the page holds, for an assertion's message
+fn lone_pieces(page: &WalkPage, body: usize, case: &str) -> usize {
+    let mut lone = 0;
+    for partition in &page.partitions {
+        for piece in partition.pieces() {
+            let rows = walked_sorted::<Wide>(piece).expect("a piece reads back");
+            // a lone row is handed out where it lies, a piece of its own
+            if rows.iter().any(|row| row.body.len() == body) {
+                assert_eq!(rows.len(), 1, "{case}: the lone row shares a piece of {} rows", rows.len());
+                lone += 1;
+            }
+        }
+    }
+    lone
+}
+
+/// A sorted row past half its node's scan budget in a fragment over its partition's base is handed
+/// out on a scan's page, held once, the fragment a piece of its own: over an archived partition, and
+/// under new rows written over the archive since
+/// ([item 481](../../docs/src/appendix/resolved/fragment-row-held-once.md))
+///
+/// A fragment lies over every record of its base, so a page's fold held it to its end and wrote its
+/// rows again into pieces, and its page drew the fragment's read and as much again as the room its
+/// fold makes pieces in. Past half the budget that was refused by name before the archive was read,
+/// though the node admitted the row. A fragment of one live row past a step's bytes is handed out
+/// where it lies now, and a page whose fold room could never fit the budget beside its reads draws
+/// the room a lone row's fragment needs.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lone_row_in_a_fragment_past_half_the_budget_is_served() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = fragment_conf(&temp_dir);
+    // two partitions of a hundred kibibyte rows at even places, each alone in its tablet, archived by a
+    // start
+    let (under_tablet, under) = groups_in_one_tablet(0, 1);
+    let (over_tablet, over) = (1..)
+        .map(|from| groups_in_one_tablet(from, 1))
+        .find(|(tablet, _)| *tablet != under_tablet)
+        .expect("another tablet");
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
+    let rows: Vec<Wide> = [under[0], over[0]]
+        .iter()
+        .flat_map(|group| (0..100).map(move |at| wide(*group, at * 2)))
+        .collect();
+    insert_all(&client, &rows).await?;
+    pool.exit()?;
+    drop(client);
+    // the row past half the budget written over each, alone, which the next start writes as a fragment
+    let tablets = [under_tablet, over_tablet];
+    write_fragments(&conf, &tablets, &[vec![lone(under[0], 101)], vec![lone(over[0], 101)]]).await?;
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf).await?;
+    until_evicted(&pool, &tablets);
+    for tablet in tablets {
+        assert!(driver_reads(&pool, tablet) >= 2, "tablet {tablet}'s partition holds no fragment");
+    }
+    // two small rows written over the second's archive, either side of its lone row, an overlay
+    faults::blind_sorted_inserts(TableId::of("Wide").0, true);
+    let overlaid = insert_all(&client, &[wide(over[0], 51), wide(over[0], 151)]).await;
+    faults::blind_sorted_inserts(TableId::of("Wide").0, false);
+    overlaid?;
+    // each handed out whole, every row, the fragment read and its row a piece of its own
+    let mut largest = 0;
+    for (tablet, rows, case) in [
+        (under_tablet, 101, "a lone row in a fragment over an archived partition"),
+        (over_tablet, 103, "a lone row in a fragment under new rows"),
+    ] {
+        let page = served(&pool, "Wide", tablet, case)?;
+        assert_eq!(page.partitions.len(), 1, "{case}");
+        assert_eq!(page.partitions[0].rows, rows, "{case}");
+        assert!(page.reads >= 2, "{case}: read in {} reads, so neither its base nor its fragment", page.reads);
+        assert_eq!(lone_pieces(&page, LONE_BODY_BYTES, case), 1, "{case}: the lone row in a piece of its own");
+        largest = largest.max(page.bytes);
+    }
+    // neither page held its row twice, its fragment's read beside a piece it was written again into
+    let budget = pool.scan_budget();
+    let bound = largest + LONE_ROOM;
+    eprintln!("in a fragment: largest {largest} bytes, peak {} of {}", budget.peak(), budget.limit());
+    assert!(budget.peak() <= bound, "a page drew {} for at most {largest} bytes, past {bound}", budget.peak());
+    assert_eq!(budget.used(), 0);
+    drop(client);
+    pool.exit()?;
+    Ok(())
+}
+
+/// A fragment of many rows past half its node's scan budget is still refused by name at every ask,
+/// and every draw its page made comes back
+/// ([item 481](../../docs/src/appendix/resolved/fragment-row-held-once.md))
+///
+/// Only a fragment of one live row is handed out where it lies; a fragment of many is folded into
+/// pieces, held to its fold's end beside them. A page whose fold room could never fit its budget
+/// draws the room a lone row's fragment needs and its fold draws the rest as it makes it, so such a
+/// fragment is refused once its pieces pass the budget, after its read rather than before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fragment_of_many_rows_past_the_budget_is_refused_by_name() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = fragment_conf(&temp_dir);
+    // a hundred kibibyte rows at even places, archived by a start
+    let (tablet, groups) = groups_in_one_tablet(0, 1);
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf.clone()).await?;
+    let rows: Vec<Wide> = (0..100).map(|at| wide(groups[0], at * 2)).collect();
+    insert_all(&client, &rows).await?;
+    pool.exit()?;
+    drop(client);
+    // 1,750 kibibyte rows at odd places over it, about 1.8 MB, which the next start writes as one
+    // fragment
+    let many: Vec<Wide> = (0..1_750).map(|at| wide(groups[0], at * 2 + 1)).collect();
+    write_fragments(&conf, &[tablet], &[many]).await?;
+    let (client, pool) = utils::start_with_conf::<EdgeDb>(conf).await?;
+    until_evicted(&pool, &[tablet]);
+    assert!(driver_reads(&pool, tablet) >= 2, "the partition holds no fragment");
+    // refused by name every time it is asked, never shed to be asked again
+    for _ in 0..3 {
+        let (refusal, sheds) = scan_tablet(&pool, tablet, Duration::from_secs(2)).expect_err("a fragment of many rows past the budget was handed out");
+        assert_eq!(refusal.code, ErrorCode::ResponseTooLarge, "{refusal:?} after {sheds} sheds");
+        assert_eq!(sheds, 0, "the page was shed {sheds} times before it was refused");
+        assert!(refusal.msg.contains(&format!("{:016x}", key_of(groups[0]))), "{refusal:?}");
+    }
+    // nothing was ever drawn past the budget, and every draw came back
+    let budget = pool.scan_budget();
+    assert!(budget.peak() <= budget.limit());
     assert_eq!(budget.used(), 0);
     drop(client);
     pool.exit()?;

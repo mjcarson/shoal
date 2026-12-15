@@ -973,23 +973,6 @@ preferred-leader rule could weigh as it weighs a member's `lead_weight`; or have
 chunk work to a member with a store, as a forward. Refusing the configuration would refuse a node that serves tables
 only beside nodes that serve objects.
 
-### 481. A lone row past half the scan budget in a fragment is held twice by its page
-
-`walk_pieces` (`shoal-core/src/server/tables/persistent/sorted.rs`), a fragment's rows
-
-**Low.** Since [Resolved #377](resolved/resident-row-held-once.md) a row past a step's bytes is handed out where it
-lies, a resident part's or a base record's, so its page holds it once. A fragment is not: it lies over every record of
-its base, so the fold validates it once, holds it to its end and folds its rows into the page's pieces. A row past a
-step's bytes in a fragment, one a merge wrote over a large partition's base, is held twice, as the fragment's and as
-its piece. Past half the scan budget its page is refused `ResponseTooLarge` by its partition's key until a merge writes
-the row into the base. At the defaults that is a row past 32 MiB written over a partition already past a record's
-bound.
-
-**Established by reading the source**, while fixing item 377. Not reproduced.
-
-**Fix direction:** hand a fragment's lone live row out where it lies, as a base record's is: the fold knows each
-fragment's rows, and a row whose key no newer fragment and no part holds needs no copy. A fragment of many rows would
-need its rows cut out of its record, which no archive's bytes allow, so only a fragment of one row is so.
 ### 482. Two standalone updates of one row judged during one log await can together grow it past its row bound
 
 `update` (`shoal-core/src/server/tables/persistent/unsorted.rs`, `sorted.rs`), a standalone table's judgment of an
