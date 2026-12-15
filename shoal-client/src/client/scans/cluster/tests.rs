@@ -1,7 +1,7 @@
 //! The cluster scan state machine against synthetic routes and answers
 //! ([F153](../../../../../../docs/src/features/cluster-scan-driver.md))
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -1118,5 +1118,172 @@ fn a_stream_asks_twice_the_tablets_its_last_page_read_into() {
         assert_eq!(again.len(), 1, "only the stream answered asks again");
         ask = again.remove(0);
         assert_eq!(ask.tablets.len(), next, "a page read {finish:?} tablets whole of {}", page.tablets.len());
+    }
+}
+
+/// Each member's slot for its copy of a tablet, as a test reads a lane
+type Copies = BTreeMap<NodeId, u16>;
+
+/// The tablets a stream's batch takes from its own lane nearest in key order: the first on its slot, then
+/// those above it in ascending order, then those below it in descending order once none is left above
+///
+/// # Arguments
+///
+/// * `lane` - The member's lane, in its order, each tablet with its copies' slots
+/// * `node` - The member
+/// * `slot` - The stream's slot
+/// * `count` - How many its batch takes
+fn nearest_in_key(lane: &[(u16, Copies)], node: NodeId, slot: u16, count: usize) -> Vec<u16> {
+    // the lane's tablets on the stream's slot, in the lane's order
+    let mine: Vec<u16> = lane
+        .iter()
+        .filter(|(_, slots)| slots.get(&node) == Some(&slot))
+        .map(|(tablet, _)| *tablet)
+        .collect();
+    let Some(first) = mine.first().copied() else {
+        return Vec::new();
+    };
+    // those above the first nearest first, then those below it nearest first
+    let mut above: Vec<u16> = mine.iter().copied().filter(|tablet| *tablet > first).collect();
+    above.sort_unstable();
+    let mut below: Vec<u16> = mine.iter().copied().filter(|tablet| *tablet < first).collect();
+    below.sort_unstable_by(|a, b| b.cmp(a));
+    std::iter::once(first).chain(above).chain(below).take(count).collect()
+}
+
+/// A stream's page takes its own lane's tablets on its slot nearest its first in key order, above it
+/// before below it, so a page's few tablets lie together and its map's read ahead through them reaches
+/// the next; a page answered part way asks the rest of that run next, as the stream sweeps its lane in key
+/// order ([O209](../../../../../../docs/src/appendix/optimizations.md#o209-a-pages-map-reads-ahead-only-through-its-batch-which-o187-made-a-few-tablets))
+#[test]
+fn a_streams_page_takes_its_lanes_tablets_nearest_in_key() {
+    let frame = frame();
+    let routes = routes(&frame);
+    let tablets: TabletSet = (0..TABLET_COUNT_U16).collect();
+    let mut state = scan_with(&routes, ReadLevel::One, &tablets, Vec::new(), 1, Duration::from_secs(60));
+    let now = Instant::now();
+    // every lane as it was dealt
+    let lanes: BTreeMap<NodeId, Vec<(u16, Copies)>> = routes
+        .members
+        .iter()
+        .map(|member| (member.node, state.lane_for_tests(member.node)))
+        .collect();
+    // each stream's first page: its lane's first tablet on its slot and the nearest to it in key order
+    let mut asks = state.next_asks(64, now).expect("patient");
+    assert!(!asks.is_empty(), "no stream asked a page");
+    for ask in &asks {
+        let expected: TabletSet = nearest_in_key(&lanes[&ask.node], ask.node, ask.slot, super::BATCH)
+            .into_iter()
+            .collect();
+        assert!(
+            ask.tablets == expected,
+            "the stream on slot {} of {:?} asked {:?}, not its lane's {} tablets nearest its first in key order {:?}",
+            ask.slot,
+            ask.node,
+            ask.tablets.iter().collect::<Vec<_>>(),
+            super::BATCH,
+            expected.iter().collect::<Vec<_>>()
+        );
+    }
+    // the first stream followed, each page reading one tablet whole and stopping in its next: it asks the
+    // next four of its first page's run in key order, the rest held in flight by the others
+    let mut ask = asks.remove(0);
+    let run: Vec<u16> = ask.tablets.iter().collect();
+    for at in 1..=run.len() - super::BATCH_MIN {
+        let page = page_of(&ask);
+        let answer = partway(&routes, &page, 10, 1);
+        state.judge(&ask, &page, &answer, now).expect("no token");
+        let done = answer.finished(&page);
+        state.take(&ask, &answer, &done, true, now).expect("patient");
+        let mut again = state.next_asks(64, now).expect("patient");
+        assert_eq!(again.len(), 1, "only the stream answered asks again");
+        ask = again.remove(0);
+        let expected: TabletSet = run[at..at + super::BATCH_MIN].iter().copied().collect();
+        assert!(
+            ask.tablets == expected,
+            "page {at} asked {:?}, not the next {} of its run {:?}",
+            ask.tablets.iter().collect::<Vec<_>>(),
+            super::BATCH_MIN,
+            expected.iter().collect::<Vec<_>>()
+        );
+    }
+}
+
+/// A stream left with nothing of its own takes from the back of the longest other lane, a tablet at a
+/// time, as before its own lane was read nearest in key order: stealers reach first what a lane's own
+/// streams reach last ([O209](../../../../../../docs/src/appendix/optimizations.md#o209-a-pages-map-reads-ahead-only-through-its-batch-which-o187-made-a-few-tablets))
+#[test]
+fn a_stream_left_with_nothing_of_its_own_takes_from_the_back_of_another_lane() {
+    let frame = frame();
+    let routes = routes(&frame);
+    let tablets: TabletSet = (0..TABLET_COUNT_U16).collect();
+    // any copy alike, so a stealer takes in one pass
+    let mut state = ClusterState::new(
+        routes.clone(),
+        table(),
+        ReadLevel::One,
+        Prefer::Voters,
+        uuid::Uuid::now_v7(),
+        &tablets,
+        &[],
+        Vec::new(),
+        1,
+        Duration::from_secs(60),
+    );
+    let now = Instant::now();
+    // the member whose pages are answered, whole; every other member's pages are held in flight
+    let reader = routes.members[0].node;
+    let mut stolen = 0usize;
+    for round in 0.. {
+        assert!(round < 10_000, "the reader never took from another lane");
+        // every lane as it stands before this round's asks, in the scan's order of members
+        let mut lanes: Vec<(NodeId, VecDeque<(u16, Copies)>)> = routes
+            .members
+            .iter()
+            .map(|member| (member.node, state.lane_for_tests(member.node).into_iter().collect()))
+            .collect();
+        let asks = state.next_asks(64, now).expect("patient");
+        let mine: Vec<ClusterAsk> = asks.into_iter().filter(|ask| ask.node == reader).collect();
+        assert!(!mine.is_empty(), "the reader asked nothing with tablets left to take");
+        for ask in &mine {
+            // a page that took from another lane took all of it so, its own lane read
+            if ask.taken > 0 {
+                assert_eq!(ask.taken, ask.tablets.len(), "a page took part of its tablets from another lane");
+                // each from the back of the longest other lane holding one on the stream's slot
+                let mut expected = TabletSet::new();
+                for _ in 0..ask.tablets.len() {
+                    let mut others: Vec<usize> = (0..lanes.len())
+                        .filter(|at| lanes[*at].0 != reader && !lanes[*at].1.is_empty())
+                        .collect();
+                    others.sort_by_key(|at| (std::cmp::Reverse(lanes[*at].1.len()), *at));
+                    let taken = others.iter().find_map(|at| {
+                        let lane = &mut lanes[*at].1;
+                        let back = lane
+                            .iter()
+                            .rposition(|(_, slots)| slots.get(&reader) == Some(&ask.slot))?;
+                        lane.remove(back).map(|(tablet, _)| tablet)
+                    });
+                    expected.insert(taken.expect("a tablet the stealer could take"));
+                }
+                assert!(
+                    ask.tablets == expected,
+                    "a stealing page asked {:?}, not the backs of the longest lanes {:?}",
+                    ask.tablets.iter().collect::<Vec<_>>(),
+                    expected.iter().collect::<Vec<_>>()
+                );
+                stolen += 1;
+            }
+        }
+        if stolen > 0 {
+            break;
+        }
+        // the reader's pages read whole, so its lane runs out
+        for ask in mine {
+            let page = page_of(&ask);
+            let answer = whole(&routes, &page, 10);
+            state.judge(&ask, &page, &answer, now).expect("no token");
+            let done = answer.finished(&page);
+            state.take(&ask, &answer, &done, true, now).expect("patient");
+        }
     }
 }

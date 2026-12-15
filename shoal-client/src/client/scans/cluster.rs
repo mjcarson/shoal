@@ -13,6 +13,9 @@
 //! [`BATCH`], so a page in flight holds few more tablets than it reads and the scan's tail stays in the
 //! lanes, where a faster member's streams take it rather than wait for the slower members' pages
 //! ([O187](../../../../../docs/src/appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages)).
+//! Past its first tablet a stream takes its own lane's tablets nearest the batch in key order, so a page's
+//! few tablets lie together and a node's read of its map ahead through them reaches the next
+//! ([O209](../../../../../docs/src/appendix/optimizations.md#o209-a-pages-map-reads-ahead-only-through-its-batch-which-o187-made-a-few-tablets)).
 //!
 //! What a page's answer says is taken here: each tablet's group, from its map; each group's boundary,
 //! which raises the group's floor; and each refusal, which sends its tablet to another copy, to rest, or
@@ -275,6 +278,47 @@ fn order_of(tablets: &TabletSet, seed: u64) -> Vec<u16> {
     order
 }
 
+/// Take from a member's own lane the tablet nearest a stream's batch in key order: the least above the
+/// batch's lowest that fits, or once none is left above, the greatest below it
+/// ([O209](../../../../../docs/src/appendix/optimizations.md#o209-a-pages-map-reads-ahead-only-through-its-batch-which-o187-made-a-few-tablets))
+///
+/// A page reads its tablets in ascending order, and a node reads its map ahead only through them
+/// ([O181](../../../../../docs/src/appendix/optimizations.md#o181-a-walk-of-one-tablet-in-no-key-order-reads-its-maps-sixteen-pages-ahead-for-its-next-walk-to-miss)),
+/// so a batch taken nearest in key order lies within the reads its walks run on through, where one taken
+/// in the lane's dealt order lies a few hundred of a shard's tablets apart. Gaps inside the batch's span
+/// fill first, the batch's own tablets being out of the lane.
+///
+/// # Arguments
+///
+/// * `lane` - The member's own lane
+/// * `low` - The lowest tablet of the stream's batch
+/// * `fits` - Whether the stream may read a tablet
+fn take_near(lane: &mut VecDeque<LaneTablet>, low: u16, fits: impl Fn(&LaneTablet) -> bool) -> Option<LaneTablet> {
+    // the nearest above the batch's lowest and the nearest below it, each with its place in the lane
+    let mut above: Option<(u16, usize)> = None;
+    let mut below: Option<(u16, usize)> = None;
+    for (at, dealt) in lane.iter().enumerate() {
+        // a tablet that would not be nearer than the nearest found is passed over before it is judged
+        let nearer = if dealt.tablet > low {
+            above.is_none_or(|(tablet, _)| dealt.tablet < tablet)
+        } else {
+            below.is_none_or(|(tablet, _)| dealt.tablet > tablet)
+        };
+        if !nearer || !fits(dealt) {
+            continue;
+        }
+        // a nearer tablet the stream may read, on its side of the batch's lowest
+        if dealt.tablet > low {
+            above = Some((dealt.tablet, at));
+        } else {
+            below = Some((dealt.tablet, at));
+        }
+    }
+    // above before below, so a stream sweeps its lane upward from where its pages began
+    let (_, at) = above.or(below)?;
+    lane.remove(at)
+}
+
 /// How long a tablet or a stream waits after some rounds in a row, doubling from a least to a most
 ///
 /// # Arguments
@@ -482,6 +526,31 @@ impl ClusterState {
             .iter()
             .zip(&self.lanes)
             .map(|(node, lane)| (*node, lane.len()))
+            .collect()
+    }
+
+    /// Each tablet waiting in a member's lane, in its lane's order, with the slot each member's copy of it is on
+    ///
+    /// # Arguments
+    ///
+    /// * `node` - The member whose lane is read
+    #[cfg(test)]
+    pub(super) fn lane_for_tests(&self, node: NodeId) -> Vec<(u16, BTreeMap<NodeId, u16>)> {
+        // a member the scan does not know has no lane
+        let Some(member) = self.members.iter().position(|held| *held == node) else {
+            return Vec::new();
+        };
+        // each tablet, and every copy's slot by its member's node
+        self.lanes[member]
+            .iter()
+            .map(|dealt| {
+                let slots = dealt
+                    .slots
+                    .iter()
+                    .map(|(held, slot)| (self.members[*held], *slot))
+                    .collect();
+                (dealt.tablet, slots)
+            })
             .collect()
     }
 
@@ -824,6 +893,13 @@ impl ClusterState {
     /// Fill a stream's page from its member's lane, then, when it may steal, from the others', with
     /// the tablets its member's copies on its slot hold
     ///
+    /// Its first tablet is its own lane's first that fits, which after a page answered part way is that
+    /// page's lowest tablet unread, and each after it its own lane's nearest in key order, above the
+    /// batch's lowest before below it ([`take_near`]), so the stream sweeps its lane upward in key order and
+    /// a page's few tablets lie within the map reads its walks run on through
+    /// ([O209](../../../../../docs/src/appendix/optimizations.md#o209-a-pages-map-reads-ahead-only-through-its-batch-which-o187-made-a-few-tablets)).
+    /// A stream left with nothing of its own takes from the back of the others' lanes, a tablet at a time.
+    ///
     /// # Arguments
     ///
     /// * `at` - The stream, by its index
@@ -836,6 +912,8 @@ impl ClusterState {
         // no more than its pages read into, so the tablets it does not reach wait in a lane for any stream
         while self.streams[at].batch.len() < self.streams[at].want {
             let empty = self.streams[at].batch.is_empty();
+            // the batch's lowest tablet, which it is kept ascending by, and none before its first
+            let low = self.streams[at].batch.first().copied();
             let ClusterState {
                 lanes,
                 tablets,
@@ -875,9 +953,14 @@ impl ClusterState {
                 }
                 dealt.slot_of(member) == Some(slot)
             };
-            // its own lane alone, as the only lane of a slice of one, unless it may steal
+            // its own lane alone, as the only lane of a slice of one, unless it may steal: its first tablet
+            // the lane's first that fits, and each after it the lane's nearest to the batch in key order,
+            // so a page's few tablets lie together and its map's read ahead through them reaches the next
+            // (O209); a stealer takes from the back of the others' lanes, a tablet at a time, as ever
             let taken = if steal {
                 scan_lanes::take(lanes, member, *prefer, fits)
+            } else if let Some(low) = low {
+                take_near(&mut lanes[member], low, fits).map(|dealt| (dealt, false))
             } else {
                 scan_lanes::take(std::slice::from_mut(&mut lanes[member]), 0, *prefer, fits)
             };
