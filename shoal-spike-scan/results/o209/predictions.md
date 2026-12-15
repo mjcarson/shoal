@@ -40,7 +40,7 @@ runs on through its page's later tablets hardly ever.
 ## The change
 
 `ad7a8ca8`: a stream's first tablet is its own lane's first that fits, as before. Each one after it is its own lane's
-nearest to the batch in key order (`take_near`): the least above the batch's lowest, then the greatest below it once
+nearest to the batch in key order ([`take_near`](code:shoal-client/src/client/scans/cluster.rs::take_near)): the least above the batch's lowest, then the greatest below it once
 none is left above. A page answered part way puts its unread tablets back at its lane's front, so the stream's next
 page begins at its lowest unread and sweeps on upward. Steals are unchanged, from the back of the longest other lane
 a tablet at a time, and so is the batch's size.
