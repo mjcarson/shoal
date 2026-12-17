@@ -2495,6 +2495,17 @@ sh shoal-spike-scan/results/m26-exit-lab.sh snapshot && sh shoal-spike-scan/resu
 QUICK=1 sh shoal-spike-scan/results/m26-exit-lab.sh start   # one round, short arms, a tenth of each bucket
 sh shoal-spike-scan/results/m26-exit-lab.sh start           # then status, stop, fetch, verify
 python3 -I shoal-spike-scan/results/m26-exit-report.py shoal-spike-scan/results/m26-exit/captures > shoal-spike-scan/results/m26-exit/report.md
+# o190-beside-the-cell on the lab (2026-12-17): M26's side cluster at 10 GiB a node, a round ABBA by side, each arm after a
+# restart onto its side's environment (side A: `M26_RESIDENT_WHOLE=1` in a drop-in of shoal-m26.service, which m26-node
+# reads to arm `faults::capture_resident_whole`), a get pass of every Inline object through each member at `One`
+# (F171), then the cell beside EVENT_REPEAT whole listings of Inline in one window; one build, one codegen unit. The quick
+# pass sets EVENT_REPEAT; the report reads `env/` beside the captures to check each arm ran its side
+sh shoal-spike-scan/results/o190-lab.sh snapshot && sh shoal-spike-scan/results/o190-lab.sh build \
+    && sh shoal-spike-scan/results/o190-lab.sh data && sh shoal-spike-scan/results/o190-lab.sh check
+QUICK=1 sh shoal-spike-scan/results/o190-lab.sh start          # one round, A then B, one listing an arm
+EVENT_REPEAT=50 sh shoal-spike-scan/results/o190-lab.sh start  # then status, stop, fetch, verify
+python3 -I shoal-spike-scan/results/o190/lab-report.py ../shoal-benchmarks/shoal-spike-scan/results/o190/lab/captures \
+    > shoal-spike-scan/results/o190/lab-report.md            # --prefix o190q for the quick pass
 # a declared order in the schema (F163, M27): `#[shoal(partition, place)]`, `order`/`order = desc`, `cover` and a table's
 # `spread = N`, each rule refused by name with its span (a sorted or ephemeral table among them); a declared identity is
 # its placement's tablet over its whole key's hash. The encodings held to their values' order, the derive's rules, the

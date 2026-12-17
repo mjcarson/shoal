@@ -2398,20 +2398,63 @@ nodes:
       - feature: { text: "The todos entry and item 66 say what was decided, and link the recipe", test: "docs/src/appendix/todos.md", status: "met" }
   - id: "o190-beside-the-cell"
     title: "A listing of recently read rows beside the cell"
-    status: in-progress
+    status: done
     optional: true
     needs: ["O190", "F171"]
     docs: ["../../../appendix/todos.md#a-listing-of-recently-read-rows-beside-the-cell"]
     description:
       why: "No lab run has put a listing that captures resident rows as their fields on the shard's loop beside the reference cell; M26's exit listed Inline after a restart, from its devices."
       what: "The cell's budget is judged on the lab beside a listing of Inline whose every object was got after the restart, before and after O190."
-      details: "Left by O190 (2026-12-06), as decided with the user, which was measured in process alone, the loop's encode-step cpu and steps past 100 µs among its figures. Decided with the user (2026-12-17): every copy of every row got after the restart through each member at `One` (F171's `--get-buckets`), nodes at 10 GiB since every copy resident does not fit M26's 6; side A the same binary with `faults::capture_resident_whole` armed by an environment variable at the node's start; the listing repeated (F171's `--event-repeat`) so its window holds enough of the cell's reads for a p99. The harness is `shoal-spike-scan/results/o190-lab.sh`."
+      details: "Left by O190 (2026-12-06), as decided with the user, which was measured in process alone, the loop's encode-step cpu and steps past 100 µs among its figures. Decided with the user (2026-12-17): every copy of every row got after the restart through each member at `One` (F171's `--get-buckets`), nodes at 10 GiB since every copy resident does not fit M26's 6; side A the same binary with `faults::capture_resident_whole` armed by an environment variable at the node's start; the listing repeated (F171's `--event-repeat`) so its window holds enough of the cell's reads for a p99. The harness is `shoal-spike-scan/results/o190-lab.sh`. Run 2026-12-17 (four rounds, 50 listings a window): W7 held after O190 at the medians, the read p99 at 0.916 of its budget and the insert at 0.845, against 1.01 and 0.977 shared whole, the ranges overlapping and the read p99 during the listings the same; the cluster listed 0.711 times as fast with O190 (O236), and three capture steps passed 1 ms on their own cpu with it, none without (I495). The record is `shoal-spike-scan/results/o190/README.md`."
+    performance:
+      labels: ["Shared whole", "Fields"]
+      note: "On the lab (2026-12-17): M26's side cluster `m26`, europa (Ryzen 9 7945HX, Optane, 6 shards) and titan and hyperion (Ryzen Embedded V1756B, Zen1, 970 EVO, 1 GbE, 5 each), 10 GiB a node, governors `performance`, tmdb nodes stopped. One znver1 build of `a3a12065` as one codegen unit, side A with `M26_RESIDENT_WHOLE=1` arming `faults::capture_resident_whole`. Four rounds ABBA by round, each arm after a restart and a get pass of every Inline object through each member at `One`, then the cell (rw50) warmed 100 s beside 50 whole listings of Inline (262,144 objects of 16 KiB) back to back. Medians and ranges over the four rounds, `shoal-spike-scan/results/o190/lab-report.py`."
+      metrics:
+        - name: Cell read p99's share of W7's budget beside the listings
+          key: w7-read-budget-share
+          better: lower
+          before: [1.0134, 0.9589, 1.137]
+          after: [0.9164, 0.7531, 1.0685]
+        - name: Cell insert p99's share of W7's budget beside the listings
+          key: w7-insert-budget-share
+          better: lower
+          before: [0.9772, 0.9381, 1.015]
+          after: [0.8454, 0.7118, 0.9977]
+        - name: Cell read p99 during the listings, ms
+          better: lower
+          before: [4.121, 3.829, 4.439]
+          after: [4.028, 3.661, 4.327]
+        - name: Listing of recently read rows beside the cell, entries a second
+          key: listing-entries-a-second-recently-read
+          better: higher
+          before: [249084, 241630, 263668]
+          after: [177029, 155345, 198495]
+        - name: Seconds a whole listing beside the cell
+          better: lower
+          before: [1.0524, 0.9942, 1.0849]
+          after: [1.4816, 1.3207, 1.6875]
+        - name: Zen1 hosts' loop ns an entry
+          better: lower
+          before: [1458.6, 1374.9, 1539.1]
+          after: [1701.3, 1684.4, 1725.2]
+        - name: europa's loop ns an entry
+          better: lower
+          before: [600.8, 571.0, 630.9]
+          after: [675.3, 660.8, 738.4]
+        - name: Page merge polls past 100 µs an arm
+          better: lower
+          before: [365.5, 354, 401]
+          after: [187.5, 178, 198]
+        - name: Scan steps past 100 µs by the wall since the restart
+          better: lower
+          before: [85, 60, 218]
+          after: [59, 44, 77]
     acceptance:
-      - feature: { text: "Every whole listing beside the cell lists every object of Inline once, on both sides in every round", test: "shoal-spike-scan/results/o190/README.md" }
-      - feature: { text: "Every member reads at least 99% of the listing's entries from memory on both sides, with no Resident or budget eviction pass in an arm, so the listing is of rows read since the restart", test: "shoal-spike-scan/results/o190/README.md" }
-      - perf: "After O190, W7's read clause holds at the median beside a listing of recently read Inline: the cell's read p99 during at most max(1.10 × before, before + 0.1 ms), its share of that budget at most 1.0 (w7-read-budget-share)"
-      - perf: "After O190, W7's insert clause holds at the median likewise, its share of the budget at most 1.0 (w7-insert-budget-share)"
-      - feature: { text: "Both sides are judged in the same rounds, ABBA, each figure's median, range, B/A and disjointness recorded, and any W7 miss filed as an item or an optimization", test: "shoal-spike-scan/results/o190/README.md" }
+      - feature: { text: "Every whole listing beside the cell lists every object of Inline once, on both sides in every round", test: "shoal-spike-scan/results/o190/README.md", status: met }
+      - feature: { text: "Every member reads at least 99% of the listing's entries from memory on both sides, with no Resident or budget eviction pass in an arm, so the listing is of rows read since the restart", test: "shoal-spike-scan/results/o190/README.md", status: met }
+      - perf: { text: "After O190, W7's read clause holds at the median beside a listing of recently read Inline: the cell's read p99 during at most max(1.10 × before, before + 0.1 ms), its share of that budget at most 1.0", metric: w7-read-budget-share, at-most: 1.0 }
+      - perf: { text: "After O190, W7's insert clause holds at the median likewise, its share of the budget at most 1.0", metric: w7-insert-budget-share, at-most: 1.0 }
+      - feature: { text: "Both sides are judged in the same rounds, ABBA, each figure's median, range, B/A and disjointness recorded, and any W7 miss filed as an item or an optimization", test: "shoal-spike-scan/results/o190/README.md", status: met }
   - id: "F171"
     title: "F171 The bench gets every described object through each member, and repeats its scan event"
     status: done
@@ -2429,6 +2472,26 @@ nodes:
       - integration: { text: "A whole `bench run` with `--get-buckets` against a node in process gets every described object once, records it in the capture, and puts none", test: "examples/bench_dataset/tests/objects.rs::a_get_pass_run_gets_every_described_object_and_puts_none", status: met }
       - integration: { text: "After two restarts, a run's get pass leaves every row its listing then lists resident: none read from its archive", test: "examples/bench_dataset/tests/objects.rs::a_get_pass_leaves_every_listed_row_resident", status: met }
       - integration: { text: "A scan event repeated twice lists its bucket whole twice inside one during window, with one request and one done mark; once, as before", test: "examples/bench_dataset/tests/scans.rs::a_repeated_scan_event_lists_twice_inside_one_during_window", status: met }
+  - id: "I495"
+    title: "Item 495: a listing of recently read rows holds a capture step past 1 ms on its own cpu a few times an arm since O190"
+    optional: true
+    docs: ["../../../appendix/known-issues.md#495-a-listing-of-recently-read-rows-holds-a-capture-step-past-1-ms-on-its-own-cpu-a-few-times-an-arm-since-o190"]
+    description:
+      why: "With a recently read row captured as its fields (O190), four of twelve member-arms on the lab had a capture step held 0.56 to 2.78 ms on its own cpu, three past 1 ms, against W7's 100 µs step clause; shared whole, no capture step passed 148 µs. Each counted keys and no rows, no fault and no switch, held by its view's or its step's rest."
+      what: "What holds such a capture step is attributed on the Zen1 hosts, and no capture step of a listing of recently read rows passes 1 ms on its own cpu."
+      details: "Found by o190-beside-the-cell's lab run (2026-12-17, shoal-spike-scan/results/o190/README.md), four rounds a side of one build. Not established what held them: the captures keep each member's longest step whole only. By reading, mimalloc's purge fits (1 to 2.5 ms of madvise calls counted as the thread's own cpu, note allocator-bursts-are-runs-of-calls, O230): side B's encode steps allocate and free each row's fields on the loop. First step: o180-alloc.bt or o180-steps.bt beside o190-lab.sh's side B. Three steps in four arms against none in four is few."
+    acceptance:
+      - perf: "On o190-lab.sh's harness with O190, no capture step of the listings passes 1 ms on its own cpu in four rounds, and what held the steps that did is named, by a trace on the Zen1 hosts"
+  - id: "O236"
+    title: "O236 A listing of recently read rows lists about 29% slower beside the cell since O190"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o236-a-listing-of-recently-read-rows-lists-about-29-slower-beside-the-cell-since-o190"]
+    description:
+      why: "With a recently read row captured as its fields (O190), the lab's cluster listed 177,029 entries a second beside the cell against 249,084 with it shared whole, the ranges apart, where in process O190 listed 1.41 times as fast; its loop costs only 12% more an entry on europa, which answered 85 to 90% of the entries."
+      what: "What paces a listing of recently read rows' pages beside the cell is attributed, and taken out where it is worth it, so it lists at least as fast as with the row shared whole without bringing back the whole-row copies at its pages' merges."
+      details: "Found by o190-beside-the-cell's lab run (2026-12-17, shoal-spike-scan/results/o190/README.md): M26's side cluster at 10 GiB a node, the cell beside 50 listings of Inline back to back, four rounds ABBA of one build. Side B's pages hold 673 to 693 entries to side A's 88 or 89, two in flight a shard, so a europa shard handed out about 26,000 entries a second on side B and 37,000 on side A. The captures count each part's cpu and polls, not a page's time from ask to answer nor where it waited."
+    acceptance:
+      - perf: "On o190-lab.sh's harness a listing of recently read rows with O190 lists at least as many entries a second beside the cell as with the row shared whole, the ranges overlapping or better (listing-entries-a-second-recently-read), its merges' polls past 100 µs no more than O190's 188 an arm"
   - id: "O214"
     title: "O214 A map commit writes and opens a large run's footer in one poll"
     optional: true

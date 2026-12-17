@@ -4250,6 +4250,14 @@ repartitions the crate's units: inlining moves across code the change never touc
 
 ## A listing of recently read rows beside the cell
 
+**Done** (2026-12-17, [the record](../../../shoal-spike-scan/results/o190/README.md)): W7 held after O190 at the
+medians beside 50 listings of `Inline` whose every copy was got after the restart, the read p99 at 0.916 of its
+budget and the insert p99 at 0.845, against 1.01 and 0.977 with the row shared whole, the ranges overlapping. Found on
+the way: [O236](optimizations.md#o236-a-listing-of-recently-read-rows-lists-about-29-slower-beside-the-cell-since-o190),
+the listing 29% slower beside the cell with O190, and
+[item 495](known-issues.md#495-a-listing-of-recently-read-rows-holds-a-capture-step-past-1-ms-on-its-own-cpu-a-few-times-an-arm-since-o190),
+three capture steps past 1 ms on their own cpu.
+
 Left by [O190](optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page)
 (2026-12-06), as decided with the user. A listing's page now captures a row a get left resident as its archive's bytes
 as its fields on its shard's loop, about 320 bytes deserialized and serialized a row, where it shared the row before and
@@ -4270,8 +4278,8 @@ its devices, and its listings of resident rows ran in the load's short arm, judg
   second or two, too few of the cell's reads for a p99, so `--event-repeat` lists it whole several times inside one
   window. Decided with the user: side A is the same build with `faults::capture_resident_whole` armed at the node's
   start by an environment variable.
-- **Why not yet.** The loop's added cost a row is a loaded row's under F158, and the shard thread's whole cost a row
-  falls. Nothing waits on it.
+- ~~**Why not yet.** The loop's added cost a row is a loaded row's under F158, and the shard thread's whole cost a row
+  falls. Nothing waits on it.~~
 
 ## A node's scan figures a device at a time
 

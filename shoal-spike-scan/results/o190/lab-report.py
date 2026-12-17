@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """o190-beside-the-cell's lab report: the cell beside a listing of recently read rows, side A against side B.
 
-    python3 -I shoal-spike-scan/results/o190/lab-report.py <captures> [--objects N]
+    python3 -I shoal-spike-scan/results/o190/lab-report.py <captures> [--objects N] [--prefix o190q]
 
-<captures> holds each arm's capture from o190-lab.sh, `o190-r<round>-<A|B>` or a quick pass's `o190q-r<round>-<A|B>`,
-whole or slimmed with the cell's series beside the listing kept (`rw50/b1/scan`). Side A shares a row held as its
+<captures> holds each arm's capture from o190-lab.sh, `o190-r<round>-<A|B>`, or with `--prefix o190q` a quick pass's
+`o190q-r<round>-<A|B>`, whole or slimmed with the cell's series beside the listing kept (`rw50/b1/scan`). Side A shares a row held as its
 archive's bytes whole, as every listing did before O190; side B captures it as its fields (O190). Each arm follows a
 restart of every node and a get pass (F171) of every Inline object through each member at `One`. If an `env`
 directory sits beside <captures>, each arm's `env/<label>.txt` names the environment its nodes ran with, and the
@@ -43,12 +43,18 @@ GROUPS = (("Zen1 hosts'", ("titan", "hyperion")), ("europa's", ("europa",)))
 MEMBERS = ("europa", "titan", "hyperion")
 
 
-def load(root):
-    """Every arm's capture under a directory, whole or slimmed, by its round and its side, with its label"""
+def load(root, prefix):
+    """Every arm's capture of one run under a directory, whole or slimmed, by its round and its side, with its label
+
+    Arguments:
+        root: the directory
+        prefix: the run's labels' prefix, `o190` for the rounds or `o190q` for a quick pass, whose rounds share numbers
+    """
     arms = {}
     for path in sorted(pathlib.Path(root).iterdir()):
         match = ARM.match(path.name)
-        if not match:
+        # another run's arm, whose round would stand in for this one's
+        if not match or match.group(1) != prefix:
             continue
         file = path if path.is_file() else path / "bench.json"
         if file.exists():
@@ -200,14 +206,18 @@ def spread(values):
 def main():
     """Every figure a side, then each side's rounds within W7's budget"""
     args = sys.argv[1:]
-    objects = 262144
+    objects, prefix = 262144, "o190"
     if "--objects" in args:
         at = args.index("--objects")
         objects = int(args[at + 1])
         del args[at:at + 2]
+    if "--prefix" in args:
+        at = args.index("--prefix")
+        prefix = args[at + 1]
+        del args[at:at + 2]
     if len(args) != 1:
         sys.exit(__doc__)
-    arms = load(args[0])
+    arms = load(args[0], prefix)
     if not arms:
         sys.exit(f"no capture of o190-lab.sh's arms under {args[0]}")
     by_side = {"A": {}, "B": {}}

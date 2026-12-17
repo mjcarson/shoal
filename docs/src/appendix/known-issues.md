@@ -793,6 +793,39 @@ round. If it is the merge, `finish_range` reads its clock every 16 entries taken
 the resume path a full answer takes (the alternative #468 set aside as its whole fix). If it is a page's first look or
 the hand-out, bound that.
 
+### 495. A listing of recently read rows holds a capture step past 1 ms on its own cpu a few times an arm since O190
+
+`shoal-core/src/server/shard/scan.rs` (a scan page's capture step, timed by `StepClock` as `captures`, its parts by
+`CaptureClock`: the view's `Rest`, and the step's `Rest`); `shoal-core/src/server/tables/persistent/unsorted.rs`
+(`walk_row`, O190's capture of an `Accessible` row as its fields)
+
+**Low, against [W7](../future-work/scans/isolation.md#the-budget)'s step clause.** On the lab, o190-beside-the-cell's
+four rounds (2026-12-17, M26's side cluster at 10 GiB a node, the cell beside 50 listings of `Inline` back to back,
+every copy of every row got after the restart; [the record](../../../shoal-spike-scan/results/o190/README.md)): with
+a recently read row captured as its fields (O190, side B), four of the twelve member-arms had a capture step held
+0.56 to 2.78 ms on its own cpu, three of those steps past 1 ms (two on europa in one arm, the longer 2.13 ms; one on
+titan, 2.78 ms). With the row shared whole as before O190 (side A, `faults::capture_resident_whole` armed), the
+longest capture step of all twelve member-arms was 148 µs on its own cpu. Each of the four counted 49 to 167 keys and
+no rows, with no page fault and no switch (`captures.longest`): three were held by their view's rest, the call to the
+table's storage, the view made around its scan and what the capture dropped as its plan ended, and one, titan's, by
+the step's rest, its table's dispatch and the page made.
+
+**Established by measuring it**, four rounds a side, ABBA by round, one build with the side switched by the node's
+environment. Three steps in four arms against none in four is few, so whether O190 brought them or the rounds drew
+them is not settled either.
+
+**Not established: what held them.** The captures keep only each member's longest step whole. By reading, mimalloc's
+purge fits: it holds a poll for 1 to 2.5 ms as a run of `madvise(MADV_DONTNEED)` calls back to back, each a system
+call counted as the thread's own cpu, landing inside whatever step frees past its delay (reef's note
+`allocator-bursts-are-runs-of-calls`, [O230](optimizations.md#o230-a-paced-scans-shards-still-purge-what-its-pages-free-outside-its-encode-steps)).
+Side B's encode steps allocate and free each row's fields on the loop, about 13 million an arm, where side A's
+allocate nothing for a row.
+
+**Fix direction:** attribute first: `o180-alloc.bt`'s madvise trace, or `o180-steps.bt`'s per-step split, on the Zen1
+hosts beside `o190-lab.sh`'s side B for a quick round. If it is the purge, a fields capture's buffers kept in the
+room the shard keeps between steps (as [O202](optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps)
+did for an encode step's copies) would keep them out of the loop's steps.
+
 ### 488. An ordered read of whole rows beside the cell keeps the cost a byte a read of entries taught its devices, and reads a quarter of its rows
 
 `shoal-core/src/server/scans.rs` (`TablePace::place`, `end_place`, `WAKE_GAP`)

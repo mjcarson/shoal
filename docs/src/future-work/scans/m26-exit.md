@@ -203,6 +203,14 @@ archived entries a read on the Zen1 hosts against 3.10, both apart, its device b
 1,040): a cluster's pages take shuffled tablets, so a run reads across other pages' records to reach its own page's
 next tablet ([the record](../../../../shoal-spike-scan/results/o191/README.md)).
 
+**Since [O190](../../appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page)**
+(2026-12-17) a listing captures a row a get left resident as its fields. On this harness at 10 GiB a node, the cell
+beside 50 listings of `Inline` whose every copy was got after the restart, four rounds of one build with the row
+shared whole on side A, W7 held at the medians with O190: the cell's read p99 at 0.916 of its budget and its insert p99
+at 0.845, against 1.01 and 0.977 shared whole, two rounds of four within the read clause on each side, as beside
+`Inline` read from its archives here. A listing of the resident rows took about a second, europa answering nearly nine
+entries in ten ([the record](../../../../shoal-spike-scan/results/o190/README.md)).
+
 ## What was found on the way
 
 - **The bench's default object mixes beside a listing by its event**, fixed at `c94fb56c` by the quick pass, and a

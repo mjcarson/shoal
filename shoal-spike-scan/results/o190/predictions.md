@@ -7,7 +7,7 @@ event are [F171](../../../docs/src/features/bench-get-pass-and-event-repeat.md).
 ## What is being tested
 
 [O190](../../../docs/src/appendix/optimizations.md#o190-a-listing-shares-a-recently-read-row-whole-its-inline-bytes-counted-against-its-page)
-made a listing's encode step capture a row a get left resident as its archive's bytes (`MaybeLoaded::Accessible`) as
+made a listing's encode step capture a row a get left resident as its archive's bytes ([`MaybeLoaded::Accessible`](code:shoal-core/src/server/tables/partitions.rs::MaybeLoaded::Accessible)) as
 its fields on the shard's loop, about 320 bytes deserialized and serialized a row. Before it the step shared the row
 whole: nothing on the loop, but the page's fold copied the whole row off the loop on the same thread, and the page
 counted its inline bytes against its work and its draw. O190 was measured in process alone. Its lab check, decided
@@ -17,7 +17,7 @@ before and after O190.
 The sides, one build (decided with the user on 2026-12-17):
 
 - **Side A** is the node with `M26_RESIDENT_WHOLE=1` in a drop-in of its unit, which arms
-  `faults::capture_resident_whole` at its start: an `Accessible` row is shared whole, as before O190. A `Loaded` row is
+  [`faults::capture_resident_whole`](code:shoal-core/src/server/faults.rs::capture_resident_whole) at its start: an `Accessible` row is shared whole, as before O190. A `Loaded` row is
   shared whole too, as before F158, and only object 0 is one: a listing's preload puts it again in every capture.
 - **Side B** is the same node without it: O190.
 
@@ -38,7 +38,7 @@ on a cluster bootstrapped and loaded fresh.
 - **No device paces either listing.** The scans' ceiling and device time count device reads, and a resident row reads
   none. What paces it is the pages in flight, the scan budget each page draws from, and each link's share (25% of its
   speed) of the answers' bytes, which are fields alone on both sides.
-- **A shared row is copied whole at its fold** (`SharedRecord::handed_out`), on the shard's thread in the page's merge,
+- **A shared row is copied whole at its fold** ([`SharedRecord::handed_out`](code:shoal-core/src/server/tables/walk.rs::SharedRecord::handed_out)), on the shard's thread in the page's merge,
   which W7 counts by its polls past 100 µs (item 471).
 
 ## Predictions

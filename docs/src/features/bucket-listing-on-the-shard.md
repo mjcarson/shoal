@@ -275,8 +275,24 @@ What it says:
   merge leaves the rows of its log's tail loaded, so some rows were loaded after the single restart and captured as
   rows. The read leg's rows are otherwise held as their archives' bytes.
 
-No lab run has put such a listing beside the reference cell: M26's exit listed `Inline` beside the cell after a
-restart, from its fields records. That check is [filed](../appendix/todos.md#a-listing-of-recently-read-rows-beside-the-cell).
+~~No lab run has put such a listing beside the reference cell: M26's exit listed `Inline` beside the cell after a
+restart, from its fields records. That check is [filed](../appendix/todos.md#a-listing-of-recently-read-rows-beside-the-cell).~~
+**On the lab beside the reference cell** (2026-12-17, [the record](../../../shoal-spike-scan/results/o190/README.md)):
+M26's side cluster at 10 GiB a node, the cell beside 50 listings of `Inline` back to back, every copy of every row got
+after the restart through each member ([F171](bench-get-pass-and-event-repeat.md)), four rounds ABBA of one build,
+the row shared whole on side A:
+
+- **W7 held at the medians with O190**, the cell's read p99 at 0.916 of its budget and its insert p99 at 0.845, two
+  rounds of four within the read clause and four within the insert clause. Shared whole they were 1.01 and 0.977. The
+  read p99 during the listings was the same on both sides, 4.03 ms against 4.12, the ranges overlapping: what moved
+  the shares was the windows before.
+- **The loop paid, the merges gained.** Captured as its fields a row cost the loop 1,701 ns an entry on the Zen1 hosts
+  against 1,459, and 675 on europa against 601. The page merges' polls past 100 µs fell from 366 an arm to 188, the
+  whole-row copies gone.
+- **It listed slower beside the cell**, 177,029 entries a second against 249,084, the ranges apart, where in process
+  it listed 1.41 times as fast. Filed as [O236](../appendix/optimizations.md#o236-a-listing-of-recently-read-rows-lists-about-29-slower-beside-the-cell-since-o190).
+- **Three capture steps passed 1 ms on their own cpu**, keys and no rows, where shared whole none passed 148 µs. Filed
+  as [item 495](../appendix/known-issues.md#495-a-listing-of-recently-read-rows-holds-a-capture-step-past-1-ms-on-its-own-cpu-a-few-times-an-arm-since-o190).
 
 The lab's figures, the cell beside a listing of a cluster's bucket and entries a second a member, are M26's exit's.
 

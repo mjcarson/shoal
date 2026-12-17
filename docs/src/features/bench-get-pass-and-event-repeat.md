@@ -102,6 +102,12 @@ left to be judged on the lab
 No query path is touched. What a pass costs the cluster is a get of every copy, outside every window, before the
 arm's warmup: on M26's side cluster 262,144 objects of 16 KiB through each of three members.
 
+On the lab (2026-12-17, o190-beside-the-cell, [the record](../../../shoal-spike-scan/results/o190/README.md)), every
+pass of 262,144 objects of 16 KiB found every object on every member: europa answered its own in 3.6 to 6.3 s, and
+titan and hyperion theirs in 37.4 to 39.6 s, about 113 MB/s across their 1 GbE links to the driver on europa. Every
+member then read every entry of the listings after it from memory. A whole listing of the resident rows took about a
+second beside the cell, so fifty back to back (`--event-repeat 50`) made a window of 50 to 85 s.
+
 ## Tests
 
 | Test | What breaks if the feature is reverted |
