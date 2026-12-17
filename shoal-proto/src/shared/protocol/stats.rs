@@ -1136,7 +1136,9 @@ pub const STEP_BOUNDS_US: [u64; 3] = [100, 1_000, 10_000];
 /// a step does.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PollHolds {
-    /// The future's own cpu across every poll, in nanoseconds
+    /// The future's own cpu across every poll, in nanoseconds: a page's part's polls' wall unless a
+    /// test asked for its thread's clock, since
+    /// [O212](../../../../docs/src/appendix/optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice)
     pub cpu_ns: u64,
     /// Its polls that held their thread past each of [`STEP_BOUNDS_US`] by the wall
     pub past: [u64; 3],
@@ -1808,11 +1810,15 @@ pub struct WalkClassFigures {
     /// The pages' merges' and their wave readers' own cpu on their shards, in nanoseconds: every
     /// poll of a page's merge, folds and reads in its shard's scan or medium queue, apart from its
     /// loop steps, which `captures` and `encodes` count
-    /// ([F157](../../../../docs/src/features/scan-cpu-by-part.md)); zero from a build before it
+    /// ([F157](../../../../docs/src/features/scan-cpu-by-part.md)); zero from a build before it.
+    /// Since [O212](../../../../docs/src/appendix/optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice)
+    /// each poll's wall, so it counts what the kernel took from the thread inside a poll, unless a test
+    /// asked for the thread's clock
     pub merge_cpu_ns: u64,
     /// The scan pages' tasks' own cpu on their shards, in nanoseconds: each tablet's walk asked and
     /// waited for, and the rows it handed validated, held to the filter, projected and encoded, or
-    /// folded into an aggregate (F157); zero for a driver's pages and from a build before it
+    /// folded into an aggregate (F157); zero for a driver's pages and from a build before it. Each
+    /// poll's wall since O212, as `merge_cpu_ns` is
     pub task_cpu_ns: u64,
     /// The polls of the pages' merges, their wave readers and the scan pages' tasks that held their
     /// shard's thread past each of [`STEP_BOUNDS_US`] by the wall, each part apart: work in its scan
@@ -1861,7 +1867,8 @@ pub struct PollFigures {
     pub longest_us: u64,
     /// Every poll of the part, past a bound or not; zero from a build before O189
     pub polls: u64,
-    /// The part's own cpu across those polls, in nanoseconds; zero from a build before O189
+    /// The part's own cpu across those polls, in nanoseconds; zero from a build before O189. Their
+    /// wall since O212, unless a test asked for the thread's clock
     pub cpu_ns: u64,
 }
 

@@ -3169,7 +3169,7 @@ where
                 let started = Instant::now();
                 // the merge's own cpu read across its polls alone, so its waits for reads, credit
                 // and encode steps are never counted as its work (F157), and its polls by the wall
-                // (item 375)
+                // (item 375), its own cpu too unless a test asked for its thread's clock (O212)
                 let (outcome, holds) = PolledCpu::of(faults::PolledKind::Merge, Box::pin(pending.finish(steps, draws, pace))).await;
                 let _ = loop_tx
                     .send(ServerMsg::Walked {

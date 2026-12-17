@@ -20,11 +20,17 @@ clock and the figures it gives.
 ## What it does
 
 **A future's own cpu is read across each of its polls alone**
-(`shoal-core/src/server/step_clock.rs`). `PolledCpu` wraps a future and sums its thread's own cpu
-(`CLOCK_THREAD_CPUTIME_ID`) from the start to the end of every poll, saying the sum beside its output; `CountedCpu`
-hands each poll's cpu to a count as it goes, so a future dropped before its end, as a page's wave reader is when its
-page ends, has its polls counted. Between two polls nothing is read, so neither its waits nor the tasks its executor
-ran meanwhile are its own.
+(`shoal-core/src/server/step_clock.rs`). `PolledCpu` wraps a future and sums ~~its thread's own cpu
+(`CLOCK_THREAD_CPUTIME_ID`) from the start to the end of every poll~~ its own cpu over every poll, saying the sum beside
+its output; `CountedCpu` hands each poll's cpu to a count as it goes, so a future dropped before its end, as a page's
+wave reader is when its page ends, has its polls counted. Between two polls nothing is read, so neither its waits nor
+the tasks its executor ran meanwhile are its own.
+
+**Since [O212](../appendix/optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice) (2026-12-17) a page's part counts each poll's wall as its own cpu** and reads no thread clock
+(`PollClock::Wall`). The thread's `CLOCK_THREAD_CPUTIME_ID` at both ends of a poll (`PollClock::Thread`), which is what
+this page built, is read only where a test asks for it: `faults::exact_poll_cpu(true)`, or `SHOAL_EXACT_POLL_CPU=1` for
+the measurements in `shoal/tests/scan_cpu.rs`. A page's merge, its wave readers and its task take the clock as they are
+made (`PollClock::of_pages`).
 
 **Every walk page's and scan page's parts off the loop are counted with it**, each class's figures beside F130's
 loop steps:
@@ -49,6 +55,12 @@ says what the counted parts leave out.
   and a page's figure is added whatever the page came to, a refusal or a given-up page too.
 - **The readers' cpu counted at every poll**, since a wave's reader is dropped with its page and a sum said at its end
   would be lost with it.
+- **Each poll's wall as its own cpu, since O212.** The thread's clock is a system call on Linux (about 470 ns on
+  europa's 7.0 kernel, where the monotonic clock is 34), and two a poll came to 4 to 5% of a scan's shard, since an
+  archived walk's readers poll 7.6 times and its merge 4. A shard's thread is pinned, so a poll's wall is its own cpu
+  but for what the kernel took from it inside the poll: a switch out, or a wait it blocked in. An interrupt's time is
+  the thread's own cpu either way on a kernel without irq time accounting, as europa's and the lab's are. Nothing a node
+  decides reads these sums, only its figures, so the user chose the wall and the thread's clock on a test's ask.
 
 ## Alternatives rejected
 
@@ -62,12 +74,23 @@ says what the counted parts leave out.
 - **The thread's whole cpu read at a page's start and end.** A page's task shares its thread with every other task of
   its shard, so it would count theirs.
 - **`getrusage(RUSAGE_THREAD)`.** Microsecond resolution, and a system call as the cpu clock is.
+- **The thread's task clock read from a mapped perf event** ([O212](../appendix/optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice)), which user space reads with no system call.
+  Europa's `perf_event_paranoid` is 4, which refuses every perf event to an unprivileged process, and the lab's nodes
+  run as the unprivileged `shoal`, so it would fall back to the system call everywhere. Only a hardware counter is
+  read from the mapped page with no system call besides, and it counts cycles, not time.
+- **The thread's clock read only on a poll whose wall passed a bound**, as O212 first sketched it. A poll's length is
+  known only at its end, so its start's read is taken on every poll or on none: at best one system call a poll.
 
 ## Limitations
 
-- **Two system calls a poll**, 0.45 µs on europa and 0.62 µs on a Zen1 host for each read (F130's figures). A poll of a
+- ~~**Two system calls a poll**, 0.45 µs on europa and 0.62 µs on a Zen1 host for each read (F130's figures). A poll of a
   scan's work is a step of 64 KiB or the part of one before an await, so the reads are a few parts in a thousand of
-  what they time; a page whose merge awaits a read for every partition pays them a partition.
+  what they time; a page whose merge awaits a read for every partition pays them a partition.~~ They were 4 to 5% of a
+  scan's shard by O189's profile, and since [O212](../appendix/optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice) a node reads none.
+- **An upper bound, since O212.** Each poll's wall counts what the kernel took from its thread inside the poll, a
+  preemption (an io_uring worker on the shard's cpu, [O147](../appendix/optimizations.md#o147-each-shards-io_uring-workers-run-on-the-shards-own-cpu))
+  or a wait it blocked in, as the part's own cpu. A measurement that judges a part's own cpu apart from them asks for the
+  thread's clock.
 - **Totals, not steps.** A long poll is not counted as a step past W7's 100 µs, which the step clause would judge; the
   todo keeps that part ([the scan queue's steps timed](../appendix/todos.md#the-scan-queues-steps-timed)). ~~Nor is its
   length.~~ Since [Resolved #375](../appendix/resolved/page-hold-was-a-shared-cpu.md) each part's polls past each bound
@@ -83,6 +106,9 @@ says what the counted parts leave out.
 - **A page's parts are counted on its own shard's loop**, from what its end carries, so a shard's figures are its own
   work and a node's are their sum.
 - **A counted future hands each poll's cpu over as the poll ends**, never at its end alone, so dropping it loses none.
+- **A page's part reads no thread clock unless a test asked** (O212). A test that judges a part's own cpu below its wall
+  arms `faults::exact_poll_cpu`, which is process wide, so it keeps its binary or a serial lock. A step whose cpu teaches
+  a bound or is judged, F130's, keeps the thread's clock.
 
 ## Performance
 
@@ -110,6 +136,8 @@ neither a get's nor a write's path reads it.
 | `shoal/tests/scan_cpu.rs` `where_a_scans_cpu_lands` (ignored) | The measurement X42 was read from: each part's cpu a row beside the shards' threads', resident and archived, four ways |
 | `shoal-proto` `stats::tests::a_pages_long_polls_are_counted_by_the_wall` | A future's polls not counted past each bound by the wall, its longest lost, the parts summed together across shards, or a build before them read as anything but none ([Resolved #375](../appendix/resolved/page-hold-was-a-shared-cpu.md)) |
 | `shoal/tests/scan_encodes.rs` `a_pages_long_polls_off_its_loop_are_counted` | A page's merge or reader poll held past 100 µs, on its cpu or off it, not counted in its part, or a driver's counted as a scan's (Resolved #375) |
+| `shoal-core` `step_clock::tests::a_polls_wall_counts_what_its_thread_slept` | A poll read by its wall not counting its wall as its own cpu, or one read by the thread's clock counting what its thread slept inside it (O212) |
+| `shoal/tests/scan_encodes.rs` `a_pages_polls_are_counted_by_their_wall_unless_asked` | A page's merge or reader poll held 2 ms off its cpu not counted whole as its part's cpu by default, or counted so once a test asks for the thread's clock (O212) |
 
 ## Related
 

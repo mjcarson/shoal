@@ -1854,6 +1854,35 @@ pub fn long_polls_recorded() -> bool {
     LONG_POLLS_RECORDED.load(Ordering::Acquire)
 }
 
+/// Whether a test asked for a page's merge, wave reader and task polls to read their thread's own cpu
+/// clock, which a node's polls otherwise never read
+/// ([O212](../../../docs/src/appendix/optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice))
+static EXACT_POLL_CPU: AtomicBool = AtomicBool::new(false);
+
+/// Have every page's merge, wave reader and task made from now on read its thread's own cpu clock at
+/// both ends of each poll, two system calls a poll, or count each poll's wall as its own cpu again
+/// ([O212](../../../docs/src/appendix/optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice))
+///
+/// A measurement that judges a part's own cpu apart from what the kernel took from its thread inside
+/// its polls asks for it. Process wide, as every stretch is, so a test that asks keeps its binary or a
+/// serial lock. A future reads the flag once, as it is made.
+///
+/// # Arguments
+///
+/// * `exact` - Whether to read the thread's clock
+pub fn exact_poll_cpu(exact: bool) {
+    // read by each page's part as it is made
+    EXACT_POLL_CPU.store(exact, Ordering::Release);
+}
+
+/// Whether a test asked for a page's parts to read their thread's own cpu clock: one load
+/// ([O212](../../../docs/src/appendix/optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice))
+#[must_use]
+pub fn exact_poll_cpu_asked() -> bool {
+    // one load
+    EXACT_POLL_CPU.load(Ordering::Acquire)
+}
+
 /// Keep one long poll, if a test records them and the recording has room
 ///
 /// # Arguments

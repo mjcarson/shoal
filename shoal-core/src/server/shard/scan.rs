@@ -2956,8 +2956,9 @@ where
         let spawned = glommio::spawn_local_into(
             async move {
                 // the task's own cpu read across its polls alone, its waits for its walks never
-                // counted as its work (F157), its polls by the wall (item 375), and what an ordered
-                // page counted of itself (item 450)
+                // counted as its work (F157), its polls by the wall (item 375), its own cpu too unless
+                // a test asked for its thread's clock (O212), and what an ordered page counted of
+                // itself (item 450)
                 let ((outcome, ordered, kept_dropped), holds) = PolledCpu::of(faults::PolledKind::Task, Box::pin(task.run())).await;
                 let _ = loop_tx
                     .send(ServerMsg::Scanned(Box::new(Scanned {

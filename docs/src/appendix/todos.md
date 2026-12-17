@@ -4073,7 +4073,9 @@ with the page's outcome to be counted on the loop, as F123's counts are.
 page's task are each timed by their own cpu across their polls alone (`PolledCpu`, `CountedCpu`), so an await is
 never counted, and their sums are a class's `merge_cpu_ns` and `task_cpu_ns`. A poll is the work between two
 yields, so what is left is counting each poll as a step, its length beside the step clause's bound, which the sums
-do not say.
+do not say. Since [O212](optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice) (2026-12-17) their own cpu is each poll's wall, with no read of the thread's clock,
+unless a test asks (`faults::exact_poll_cpu`): a poll counted as a step would need the thread's clock back, two system
+calls a poll, or be judged by its wall.
 
 **And for an ordered page's index since [item 450](resolved/ordered-index-steps-counted.md)** (2026-11-23): each step
 of its index, its range read and, for a page of entries, its entries handed out, is one future each of whose polls is

@@ -69,6 +69,27 @@ fn allocator_name() -> &'static str {
     }
 }
 
+/// Have a measurement's pages read their parts' own cpu by their thread's clock if
+/// `SHOAL_EXACT_POLL_CPU=1` asks, or by each poll's wall as a node does
+/// ([O212](../../docs/src/appendix/optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice))
+///
+/// X42's figures and O189's were taken by the thread's clock, before O212 made the wall a node's.
+fn arm_poll_clock() {
+    // asked for by the environment, the wall otherwise
+    let exact = std::env::var("SHOAL_EXACT_POLL_CPU").is_ok_and(|value| value == "1");
+    shoal::server::faults::exact_poll_cpu(exact);
+}
+
+/// The clock a run's page parts read their own cpu by, as its JSON line says it (O212)
+fn poll_clock_name() -> &'static str {
+    // the flag the measurement armed
+    if shoal::server::faults::exact_poll_cpu_asked() {
+        "thread"
+    } else {
+        "wall"
+    }
+}
+
 // SAFETY: every call goes to one allocator, the one chosen at the first, so a block is always
 // freed or grown by the allocator that made it
 unsafe impl GlobalAlloc for Chosen {
@@ -454,12 +475,15 @@ async fn start(conf: Conf) -> Result<(Shoal<ExecDbClient>, ShoalPool<ExecDb>), T
 /// parts leave out. A measurement, not a check: run it on a quiet host in release, its storage on a
 /// filesystem that reads directly, its shards placed by the physical cores they keep off; and since
 /// [O173](../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it)
-/// the bytes each way validated a row
+/// the bytes each way validated a row. Since O212 a part's own cpu is its polls' wall, as a node counts
+/// it, unless `SHOAL_EXACT_POLL_CPU=1` asks for its thread's clock, which X42 read it by
 ///
 /// `SHOAL_SCAN_CPU_DIR=/optane/f157 SHOAL_SCAN_CPU_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal --test scan_cpu -- --ignored --nocapture where_a_scans_cpu_lands`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a measurement of where a scan's cpu lands, printed rather than judged"]
 async fn where_a_scans_cpu_lands() -> Result<(), TestError> {
+    // the clock its pages' parts read their own cpu by, the wall unless the environment asks (O212)
+    arm_poll_clock();
     // under the directory named, or cargo's own
     let temp_dir = match std::env::var("SHOAL_SCAN_CPU_DIR") {
         Ok(dir) => {
@@ -607,6 +631,7 @@ async fn body_run(
     let task_polls: [u64; 3] = [0, 1, 2].map(|at| now.polls.tasks.past[at] - was.polls.tasks.past[at]);
     Ok(serde_json::json!({
         "allocator": allocator_name(),
+        "poll_clock": poll_clock_name(),
         "state": state,
         "body_bytes": body,
         "way": way,
@@ -684,12 +709,16 @@ async fn until_archived(client: &Shoal<ExecDbClient>, pool: &ShoalPool<ExecDb>) 
 /// in release, its storage on a filesystem that reads directly, its shard placed by the physical
 /// cores it keeps off. `SHOAL_O175_ROWS` sets the rows of each table (200,000), for a quick run, and
 /// `SHOAL_SCAN_CPU_ALLOCATOR=mimalloc` runs it on the node's allocator rather than the system's. Each line
-/// names its allocator and its run's start and end on the monotonic clock, for a profile (O206)
+/// names its allocator and its run's start and end on the monotonic clock, for a profile (O206), and the
+/// clock its pages' parts were read by: their polls' wall unless `SHOAL_EXACT_POLL_CPU=1` asks for their
+/// thread's (O212)
 ///
 /// `SHOAL_O175_DIR=/optane/o175 SHOAL_O175_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal --test scan_cpu -- --ignored --nocapture --exact what_a_body_in_partitions_costs`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a measurement of what a body in partitions costs, printed rather than judged"]
 async fn what_a_body_in_partitions_costs() -> Result<(), TestError> {
+    // the clock its pages' parts read their own cpu by, the wall unless the environment asks (O212)
+    arm_poll_clock();
     // the rows of each table, and the physical cores the shard keeps off: a taskset places only the
     // client's threads
     let count: u64 = std::env::var("SHOAL_O175_ROWS")
@@ -1289,6 +1318,7 @@ async fn encode_run(
     let cpu_a_key = if encode_keys == 0 { 0.0 } else { encode_cpu as f64 / encode_keys as f64 };
     Ok(serde_json::json!({
         "allocator": allocator_name(),
+        "poll_clock": poll_clock_name(),
         "table": table.name(),
         "body_bytes": body,
         "way": way.name(),
@@ -1568,6 +1598,7 @@ async fn merge_run(
     let (was, now) = (&before.scan, &after.scan);
     Ok(serde_json::json!({
         "allocator": allocator_name(),
+        "poll_clock": poll_clock_name(),
         "state": state,
         "body_bytes": body,
         "rows": count,
@@ -1624,12 +1655,17 @@ async fn merge_run(
 /// and `SHOAL_SCAN_CPU_ALLOCATOR=mimalloc` runs the binary on the allocator a node program runs with.
 /// `SHOAL_O191_AB` runs every way eight times instead, a page's reading on held and on alternating, the
 /// first of each pair alternating too, each line saying its side and what was read on and kept
-/// ([O191](../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job))
+/// ([O191](../../docs/src/appendix/optimizations.md#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job)).
+/// Since [O212](../../docs/src/appendix/optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice)
+/// each part's own cpu is its polls' wall, as a node counts it, unless `SHOAL_EXACT_POLL_CPU=1` asks for
+/// its thread's clock, which O189's figures were read by; each line names the clock
 ///
 /// `SHOAL_O189_DIR=/optane/o189 SHOAL_O189_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal --test scan_cpu -- --ignored --nocapture --exact what_a_merge_costs`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "a measurement of what a scan page's merge costs, printed rather than judged"]
 async fn what_a_merge_costs() -> Result<(), TestError> {
+    // the clock its pages' parts read their own cpu by, the wall unless the environment asks (O212)
+    arm_poll_clock();
     // the rows of the full tables, and the physical cores the shard keeps off: a taskset places only the
     // client's threads
     let count: u64 = std::env::var("SHOAL_O189_ROWS")

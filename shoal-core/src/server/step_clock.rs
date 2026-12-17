@@ -36,9 +36,20 @@
 //! **A future's own cpu is read across each of its polls alone**
 //! ([F157](../../../docs/src/features/scan-cpu-by-part.md)): a task that awaits holds no clock across
 //! the await, so its waits for I/O, a timer or another thread are never its cpu, and the tasks its
-//! executor runs between its polls are theirs. The thread's clock is read at each poll's start and
-//! end, two system calls a poll; a poll of a scan's work is a step of 64 KiB, or the part of one
-//! before an await, so the reads are a few parts in a thousand of what it times.
+//! executor runs between its polls are theirs. ~~The thread's clock is read at each poll's start and
+//! end, two system calls a poll~~: they came to 4 to 5% of a scan's shard, since an archived walk's
+//! readers poll 7.6 times and its merge 4
+//! ([O212](../../../docs/src/appendix/optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice)).
+//!
+//! **A page's part counts each poll's wall as its own cpu, and reads no thread clock, unless a test
+//! asked** (O212, [`PollClock`]): a page's merge, wave readers and task are made with
+//! [`PollClock::of_pages`], which is the wall unless `faults::exact_poll_cpu` was set. A pinned shard's
+//! thread spends a poll's wall on its cpu but for what the kernel took from it inside the poll, a switch
+//! out or a wait it blocked in, so the figure is an upper bound by that; an interrupt's time is the
+//! thread's own cpu either way on a kernel without irq time accounting, as europa's and the lab's are.
+//! Nothing a node decides reads it, only its figures. A test that judges a part's own cpu apart from
+//! its thread's switches asks for the thread's clock, and a step whose cpu teaches a bound or is judged
+//! (a [`StepClock`], a [`StepPolls`]) always reads it.
 //!
 //! **A task's step is timed a poll at a time**
 //! ([item 450](../../../docs/src/appendix/resolved/ordered-index-steps-counted.md)): an ordered page's step
@@ -243,28 +254,69 @@ impl StepTime {
     }
 }
 
+/// How a poll's own cpu is read
+/// ([O212](../../../docs/src/appendix/optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PollClock {
+    /// The thread's own cpu clock at both ends of the poll, inside its wall: two system calls a poll,
+    /// 0.47 µs each on europa
+    Thread,
+    /// The poll's wall alone, which a pinned shard's thread spends on its cpu but for what the kernel
+    /// took from it inside the poll, a switch out or a wait it blocked in; no system call
+    Wall,
+}
+
+impl PollClock {
+    /// The clock a page's merge, wave readers and task read their polls by: the wall, unless a test
+    /// asked for the thread's clock
+    /// ([O212](../../../docs/src/appendix/optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice))
+    #[must_use]
+    pub fn of_pages() -> Self {
+        // one load of the flag a measurement sets
+        if faults::exact_poll_cpu_asked() {
+            PollClock::Thread
+        } else {
+            PollClock::Wall
+        }
+    }
+}
+
 /// Poll a future once and say how long the poll held its thread by the wall and how much of its
 /// thread's own cpu it took, in nanoseconds
 ///
-/// The cpu is read after the wall at the start and before it at the end, so its interval lies
-/// inside the wall's, and it is clamped besides; a poll whose thread's cpu could not be read counts
-/// its wall, as a [`StepClock`] does, so a poll is never taken for less than it may have held. The
-/// wall was always read at both ends; since [Resolved #375](../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md)
+/// By the thread's clock the cpu is read after the wall at the start and before it at the end, so its
+/// interval lies inside the wall's, and it is clamped besides; a poll whose thread's cpu could not be
+/// read counts its wall, as a [`StepClock`] does, so a poll is never taken for less than it may have
+/// held. By the wall alone its cpu is its wall, the same bound, with no read of the thread's clock
+/// ([O212](../../../docs/src/appendix/optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice)).
+/// The wall was always read at both ends; since [Resolved #375](../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md)
 /// it is said too, so a long poll costs its count a comparison and no clock.
 ///
 /// # Arguments
 ///
 /// * `inner` - The future
 /// * `context` - The poll's context
-fn poll_timed<F: Future + Unpin>(inner: &mut F, context: &mut Context<'_>) -> (Poll<F::Output>, PollTime) {
+/// * `clock` - How the poll's own cpu is read
+fn poll_timed<F: Future + Unpin>(
+    inner: &mut F,
+    context: &mut Context<'_>,
+    clock: PollClock,
+) -> (Poll<F::Output>, PollTime) {
     // the wall first, so the cpu's interval lies inside the wall's
     let wall = Instant::now();
-    let began = thread_cpu_ns();
+    let began = match clock {
+        PollClock::Thread => thread_cpu_ns(),
+        PollClock::Wall => None,
+    };
     let polled = Pin::new(inner).poll(context);
     // the cpu first at the end, so its interval ends inside the wall's
-    let ended = thread_cpu_ns();
+    let ended = match clock {
+        PollClock::Thread => thread_cpu_ns(),
+        PollClock::Wall => None,
+    };
     let wall_ns = u64::try_from(wall.elapsed().as_nanos()).unwrap_or(u64::MAX);
-    // the thread's own share of the poll, never past its wall; the wall itself if either read failed
+    // the thread's own share of the poll, never past its wall; the wall itself if the clock was not
+    // read or either read failed
     let cpu_ns = match (began, ended) {
         (Some(began), Some(ended)) => ended.saturating_sub(began).min(wall_ns),
         _ => wall_ns,
@@ -427,11 +479,15 @@ pub struct PollTime {
 /// ([F157](../../../docs/src/features/scan-cpu-by-part.md), [Resolved #375](../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md))
 ///
 /// Its waits are never counted: between two polls it holds no clock, so what its thread did then,
-/// another task's work or nothing, is not its own.
+/// another task's work or nothing, is not its own. A page's part reads each poll's own cpu by the wall
+/// unless a test asked for its thread's clock
+/// ([O212](../../../docs/src/appendix/optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice)).
 #[derive(Debug)]
 pub struct PolledCpu<F> {
     /// The future
     inner: F,
+    /// How each of its polls' own cpu is read
+    clock: PollClock,
     /// Its polls so far: their own cpu, those past each bound and the longest
     holds: PollHolds,
     /// Whose work it is, if a test may record its long polls by their parts
@@ -441,7 +497,7 @@ pub struct PolledCpu<F> {
 }
 
 impl<F: Future + Unpin> PolledCpu<F> {
-    /// Time a future's own cpu and its polls
+    /// Time a future's own cpu by its thread's clock, and its polls
     ///
     /// # Arguments
     ///
@@ -450,14 +506,16 @@ impl<F: Future + Unpin> PolledCpu<F> {
     pub fn new(inner: F) -> Self {
         PolledCpu {
             inner,
+            clock: PollClock::Thread,
             holds: PollHolds::default(),
             kind: None,
             part: PollPart::Rest,
         }
     }
 
-    /// Time a page's merge's or task's own cpu and its polls, and, while a test records long polls,
-    /// keep each past 100 µs by the wall split into the parts its work marks
+    /// Time a page's merge's or task's own cpu and its polls, its own cpu by the wall unless a test
+    /// asked for its thread's clock (O212), and, while a test records long polls, keep each past 100 µs
+    /// by the wall split into the parts its work marks
     /// ([item 471](../../../docs/src/appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page))
     ///
     /// # Arguments
@@ -468,6 +526,8 @@ impl<F: Future + Unpin> PolledCpu<F> {
     pub fn of(kind: PolledKind, inner: F) -> Self {
         PolledCpu {
             inner,
+            // the flag read once, as the page's part is made (O212)
+            clock: PollClock::of_pages(),
             holds: PollHolds::default(),
             kind: Some(kind),
             part: PollPart::Rest,
@@ -488,10 +548,11 @@ impl<F: Future + Unpin> Future for PolledCpu<F> {
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         // nothing in it is pinned in place: the inner future is Unpin
         let this = self.get_mut();
-        // split into its parts while a test records a page's long polls, timed as always otherwise
+        // split into its parts while a test records a page's long polls, read by the thread's clock as
+        // the recording asks, and timed by its own clock otherwise
         let (polled, time) = match this.kind {
             Some(kind) if faults::long_polls_recorded() => poll_parts(kind, &mut this.part, &mut this.inner, context),
-            _ => poll_timed(&mut this.inner, context),
+            _ => poll_timed(&mut this.inner, context, this.clock),
         };
         this.holds.count(time.wall_ns, time.cpu_ns);
         match polled {
@@ -507,12 +568,14 @@ impl<F: Future + Unpin> Future for PolledCpu<F> {
 pub struct CountedCpu<F, C> {
     /// The future
     inner: F,
+    /// How each of its polls' own cpu is read
+    clock: PollClock,
     /// What each poll's time is handed to
     count: C,
 }
 
 impl<F: Future + Unpin, C: FnMut(PollTime) + Unpin> CountedCpu<F, C> {
-    /// Count a future's polls as it is polled
+    /// Count a future's polls as it is polled, each one's own cpu by its thread's clock
     ///
     /// # Arguments
     ///
@@ -520,7 +583,20 @@ impl<F: Future + Unpin, C: FnMut(PollTime) + Unpin> CountedCpu<F, C> {
     /// * `count` - What each poll's time is handed to
     #[must_use]
     pub fn new(inner: F, count: C) -> Self {
-        CountedCpu { inner, count }
+        CountedCpu::with_clock(inner, PollClock::Thread, count)
+    }
+
+    /// Count a future's polls as it is polled, each one's own cpu read by a clock
+    /// ([O212](../../../docs/src/appendix/optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice))
+    ///
+    /// # Arguments
+    ///
+    /// * `inner` - The future, boxed if it is not `Unpin`
+    /// * `clock` - How each poll's own cpu is read
+    /// * `count` - What each poll's time is handed to
+    #[must_use]
+    pub fn with_clock(inner: F, clock: PollClock, count: C) -> Self {
+        CountedCpu { inner, clock, count }
     }
 }
 
@@ -536,7 +612,8 @@ impl<F: Future + Unpin, C: FnMut(PollTime) + Unpin> Future for CountedCpu<F, C> 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         // nothing in it is pinned in place: the inner future and the count are Unpin
         let this = self.get_mut();
-        let (polled, time) = poll_timed(&mut this.inner, context);
+        // the poll timed by its own clock, and its time handed over as it ends
+        let (polled, time) = poll_timed(&mut this.inner, context, this.clock);
         (this.count)(time);
         polled
     }
@@ -839,6 +916,45 @@ mod tests {
                 drop(dropped);
                 assert!(counted.get() >= 2_000_000, "a first poll of 2 ms counted {} ns", counted.get());
                 assert!(counted.get() < 4_000_000, "a first poll of 2 ms counted {} ns", counted.get());
+            })
+            .expect("an executor")
+            .join()
+            .expect("the test ran");
+    }
+
+    /// A poll read by its wall counts what its thread spent blocked inside it as its own cpu, its wall to
+    /// the nanosecond, and one read by its thread's clock leaves the block out
+    /// ([O212](../../../docs/src/appendix/optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice))
+    #[test]
+    fn a_polls_wall_counts_what_its_thread_slept() {
+        glommio::LocalExecutorBuilder::default()
+            .spawn(|| async move {
+                // each clock in turn over a future whose one poll blocks its thread 5 ms
+                let mut counted = Vec::new();
+                for clock in [super::PollClock::Wall, super::PollClock::Thread] {
+                    let times = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+                    let sink = times.clone();
+                    let blocked = super::CountedCpu::with_clock(
+                        Box::pin(async {
+                            std::thread::sleep(Duration::from_millis(5));
+                            7
+                        }),
+                        clock,
+                        move |time: super::PollTime| sink.borrow_mut().push(time),
+                    );
+                    assert_eq!(blocked.await, 7);
+                    // one poll, which held its thread the 5 ms by the wall
+                    let times = times.borrow().clone();
+                    assert_eq!(times.len(), 1, "{clock:?}: {times:?}");
+                    assert!(times[0].wall_ns >= 5_000_000, "{clock:?}: {times:?}");
+                    counted.push((clock, times[0]));
+                }
+                // by the wall its cpu is its wall, the block in it; by the thread's clock it is far less
+                let (_, wall) = counted[0];
+                assert_eq!(wall.cpu_ns, wall.wall_ns, "{wall:?}");
+                let (_, thread) = counted[1];
+                assert!(thread.cpu_ns < 2_000_000, "a block of 5 ms counted {thread:?} on its cpu");
+                assert!(thread.cpu_ns <= thread.wall_ns, "{thread:?}");
             })
             .expect("an executor")
             .join()

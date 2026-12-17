@@ -92,6 +92,9 @@ runtime spent 4 to 50 ms a run, the most where every row was handed out.
 - **One table**: rows of about a kibibyte, a partition each. A table of many rows a partition pays the loop's and the
   merge's cost a partition rather than a row, so its task's share is larger; a row of many fields costs its task more to
   validate. Neither was measured.
+- **Read by the thread's clock.** Each part's own cpu was its thread's cpu clock at both ends of each poll, two system
+  calls a poll, which were themselves 4 to 5% of a scan's shard ([O212](../../appendix/optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice)). Since O212 a node counts
+  each poll's wall instead, and `SHOAL_EXACT_POLL_CPU=1` has `where_a_scans_cpu_lands` read them as these figures were.
 - **The node's own threads**: the shards are the threads glommio names `unnamed-` in the test's process. What the
   client's runtime spent is apart from them; what the kernel spent on their behalf in its own threads is in neither.
 

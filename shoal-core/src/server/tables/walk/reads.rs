@@ -68,7 +68,7 @@ use crate::server::budget::{Permit, Shed};
 use crate::server::errors::ShoalError;
 use crate::server::faults;
 use crate::server::scans::{PageWatch, PagePace};
-use crate::server::step_clock::{CountedCpu, PollTime};
+use crate::server::step_clock::{CountedCpu, PollClock, PollTime};
 use crate::shared::protocol::stats::PollHolds;
 use crate::server::tables::partitions::RecordBytes;
 use crate::server::tables::storage::fs::index::RunReads;
@@ -1249,8 +1249,9 @@ impl PendingWalk {
             figures.clone(),
         );
         // its own cpu and its wall counted at every poll, so a reader its page drops still says what
-        // it took (F157) and how long each poll held its shard (item 375)
-        let reader = CountedCpu::new(Box::pin(reader), move |time: PollTime| {
+        // it took (F157) and how long each poll held its shard (item 375), its own cpu by the wall
+        // unless a test asked for its thread's clock (O212)
+        let reader = CountedCpu::with_clock(Box::pin(reader), PollClock::of_pages(), move |time: PollTime| {
             let mut holds = figures.holds.get();
             holds.count(time.wall_ns, time.cpu_ns);
             figures.holds.set(holds);

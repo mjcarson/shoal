@@ -94,6 +94,7 @@ fn turn() -> MutexGuard<'static, ()> {
     faults::stretch_page_polls(faults::PagePoll::Reader, None);
     faults::stretch_page_polls(faults::PagePoll::Task, None);
     faults::record_long_polls(false);
+    faults::exact_poll_cpu(false);
     turn
 }
 
@@ -545,6 +546,65 @@ async fn a_pages_long_polls_off_its_loop_are_counted() -> Result<(), TestError> 
     assert_eq!(group_of(&driver), expected);
     assert!(after.driver.polls.merges.past[1] > before.driver.polls.merges.past[1], "{:?}", after.driver.polls);
     assert_eq!(after.scan.polls.merges.past, before.scan.polls.merges.past, "a driver's poll counted as a scan's");
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A page's merge and wave reader polls count their wall as their own cpu, so a poll held 2 ms off
+/// its cpu counts the 2 ms, with no read of its thread's clock; once a test asks for the thread's
+/// clock the same poll counts only what it spent on its cpu
+/// ([O212](../../docs/src/appendix/optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pages_polls_are_counted_by_their_wall_unless_asked() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let conf = utils::build_single_shard_config(&temp_dir);
+    // the group, archived by a start's merge and left on disk by the next, so a page reads it in a
+    // wave and merges it
+    let (client, pool) = utils::start_with_conf::<EncodeDb>(conf.clone()).await?;
+    let rows: Vec<Entry> = (0..ROWS).map(|seq| entry(seq, 1)).collect();
+    write(&client, &rows).await?;
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<EncodeDb>(conf.clone()).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    pool.exit()?;
+    drop(client);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (client, pool) = utils::start_with_conf::<EncodeDb>(conf).await?;
+    let expected: BTreeMap<String, Entry> = rows.iter().map(|row| (row.seq.clone(), row.clone())).collect();
+    // a poll of each part held 2 ms off its cpu, a scan's page at a time, by the wall and then by
+    // the thread's clock
+    let held = Duration::from_millis(2);
+    let held_ns = u64::try_from(held.as_nanos()).expect("a short hold");
+    for exact in [false, true] {
+        faults::exact_poll_cpu(exact);
+        for part in [faults::PagePoll::Merge, faults::PagePoll::Reader] {
+            faults::stretch_page_polls(part, Some((held, faults::Stretch::Sleep)));
+            let before = walks(&pool).scan;
+            let scan = page(&pool, WalkClass::Scan);
+            let after = walks(&pool).scan;
+            faults::stretch_page_polls(part, None);
+            assert_eq!((scan.archived, scan.resident), (1, 0), "{part:?}: the group read from its archive");
+            assert_eq!(group_of(&scan), expected, "{part:?}: the page's rows");
+            // the part's own cpu over the page: its polls' wall, the sleep in it, or its thread's
+            // clock, which leaves the sleep out
+            let (now, then) = match part {
+                faults::PagePoll::Merge => (after.polls.merges, before.polls.merges),
+                faults::PagePoll::Reader => (after.polls.readers, before.polls.readers),
+                faults::PagePoll::Task => (after.polls.tasks, before.polls.tasks),
+            };
+            let cpu_ns = now.cpu_ns - then.cpu_ns;
+            assert!(now.past[1] > then.past[1], "{part:?}, exact {exact}: the held poll was not counted");
+            if exact {
+                assert!(cpu_ns < held_ns, "{part:?}: the thread's clock counted {cpu_ns} ns over a sleep of {held:?}");
+            } else {
+                assert!(cpu_ns >= held_ns, "{part:?}: its wall counted {cpu_ns} ns over a sleep of {held:?}");
+            }
+        }
+    }
+    faults::exact_poll_cpu(false);
     pool.exit()?;
     drop(client);
     Ok(())

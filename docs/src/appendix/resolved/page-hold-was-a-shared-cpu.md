@@ -146,7 +146,9 @@ comparison and no clock. Each class's `WalkClassFigures::polls` counts, by part 
 - **A get past a millisecond is attributed before it is filed against the engine**: the shard on its cpu,
   waiting for it or asleep. Only time on its cpu is the shard's own.
 - **`poll_timed` reads the wall before the thread's cpu at the start and after it at the end**, so a
-  poll's cpu lies inside its wall, and its callers count both from one reading.
+  poll's cpu lies inside its wall, and its callers count both from one reading. Since
+  [O212](../optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice) a page's part reads no thread clock unless a test asks, and its cpu is its wall, which
+  lies inside it too.
 
 ## Still open
 

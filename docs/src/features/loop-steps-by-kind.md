@@ -46,6 +46,14 @@ and it is clamped to it as well. A step past a bound on its own cpu is past it b
 the steps past 100 µs by the wall alone, whose thread was off its cpu for part of them, are
 `past[0] - past_cpu[0]` (`StepFigures::past_by_wall_alone`).
 
+**A step keeps the thread's clock** though a page's merge, wave readers and task count each poll's
+wall as their own cpu since [O212](../appendix/optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice)
+(2026-12-17): a step's own cpu teaches an encode step's rows
+([item 372](../appendix/resolved/encode-cost-relearned.md)) and the order index's cost a key
+([item 468](../appendix/resolved/ordered-index-steps-by-their-cost.md)), and the step clause is judged
+on it, so a preemption counted as its work would shrink a bound or fail a scan. Its three system
+calls a step, the counters' and the clock's two, are left as they are.
+
 **The figures from before stay as they were.** `steps`, `steps_past` and `longest_step_us` count
 every step by the wall in whole microseconds, as F123 does, from the same sample. So
 ~~`captures.all.steps + encodes.all.steps` is `steps`~~ `captures.all.steps + encodes.all.steps +
