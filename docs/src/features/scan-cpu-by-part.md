@@ -123,8 +123,13 @@ europa, two shards (on cpus 16 and 1, beside europa's tmdb node, which no `tasks
 | archived, every row | 24 ns | 1,296 ns | 230 ns | 4,905 ns | 5% |
 | archived, filtered | 23 ns | 1,247 ns | 122 ns | 4,325 ns | 3% |
 
-The clock's own cost was not measured apart: no figure a query or an object operation counts was changed, and
-neither a get's nor a write's path reads it.
+~~The clock's own cost was not measured apart~~: no figure a query or an object operation counts was changed, and
+neither a get's nor a write's path reads it. **The clock's own cost was measured by
+[O212](../appendix/optimizations.md#o212-a-scan-pages-every-poll-reads-its-threads-cpu-clock-by-syscall-twice)**
+(2026-12-17), which took it out of a node's page parts: in process on europa (`what_a_merge_costs`, one shard, mimalloc,
+eight rounds), the shard thread's cpu an archived kibibyte row fell from 2,367 ns to 2,220, and every way of the harness
+fell 6 to 22%, disjoint. The figures above were read by the thread's clock, as `SHOAL_EXACT_POLL_CPU=1` reads them
+still ([the record](../../../shoal-spike-scan/results/o212/README.md)).
 
 ## Tests
 
