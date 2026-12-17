@@ -150,10 +150,11 @@ every peer link's hello rather than committed.
 
 ## Still open
 
-- **On a standalone node, two updates of one row judged during the same log await** can together pass the bound: each
+- ~~**On a standalone node, two updates of one row judged during the same log await** can together pass the bound: each
   is judged against the row before either applies, as F164 accepts for its order entries. A log awaits only under its
-  backpressure. The row is kept, since both were logged. Filed as
-  [item 482](../known-issues.md#482-two-standalone-updates-of-one-row-judged-during-one-log-await-can-together-grow-it-past-its-row-bound).
+  backpressure. The row is kept, since both were logged.~~ Filed as item 482, which is not a defect
+  ([Resolved #482](updates-judged-in-turn.md)): a shard handles one query at a time and a standalone update holds its
+  partition through its log's await, so no second update of the row is judged until the first has applied.
 - **A row already past the bound stays**, refused by a scan as before, until an update shrinks it or it is deleted.
 - **A restore or a snapshot of rows past the bound** installs them as they are.
 - **A cluster below wire 25** proposes updates unbounded, as before.

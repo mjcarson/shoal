@@ -775,11 +775,14 @@ nodes:
       - integration: { text: "A fragment of many rows past half the scan budget is still refused by name, and its budget's use returns to nothing", test: "shoal/tests/scan_edges.rs::a_fragment_of_many_rows_past_the_budget_is_refused_by_name", status: met }
   - id: "I482"
     title: "Item 482: two standalone updates past the row bound together"
-    docs: ["../../../appendix/known-issues.md#482-two-standalone-updates-of-one-row-judged-during-one-log-await-can-together-grow-it-past-its-row-bound"]
+    status: done
+    docs: ["../../../appendix/resolved/updates-judged-in-turn.md"]
     description:
-      why: "A standalone node judges an update against its row before logging it and applies it after the log's await, so two updates of one row judged during one backpressured await can together leave a row past its row bound."
-      what: "A standalone update is judged against its row as every update already logged for it will leave it, so no pair of updates grows a row past its bound."
-      details: "Found by I378's fix (2026-12-04), by reading the source; not reproduced. F164 accepts the same gap for a declared table's order entries. Fix direction: count the growth each logged-but-unapplied update was judged at against its partition until it applies, or apply before the commit's await and undo on a failed commit."
+      why: "A standalone node was read as judging an update against its row before logging it and applying it after the log's await, so two updates of one row judged during one backpressured await could together leave a row past its row bound."
+      what: "Item 482 is closed as no defect, since a shard handles one message at a time and a standalone write holds its partition through its commit's await. A second update is judged against the row the first left, and a test pins it."
+      details: "Found by I378's fix (2026-12-04), by reading the source; not reproduced. Closed (2026-12-17) by reading the source: the shard's loop awaits each message whole (`handle_query` then `execute_query` then `tables.handle`, all `&mut self`), the shard owns its tables and a table its partitions with no Rc, RefCell or raw pointer, and unsorted `update` holds its `&mut MaybeLoaded`, sorted `update` its row's `&mut`, across `storage.commit(..).await`. So nothing reaches the partition between the judgment and the apply; F164's \"another write may land during the log's await\" was the same misreading. A test of sixteen updates sent together passed on the tree as filed. No engine change: the comments in `insert`, `update` and `put_row_over`, F164's page and #378's Still open corrected."
+    acceptance:
+      - integration: { text: "Updates of one row sent together, each within the row bound alone and past it together, are judged in turn: exactly one is applied and the other refused `RowTooLarge`, sorted and unsorted, and each row is served by a scan of its archive after a restart", test: "shoal/tests/row_bound.rs::updates_of_one_row_in_flight_together_are_judged_in_turn", status: met }
   - id: "I378"
     title: "Item 378: a row past its node's body bound refusable"
     status: done

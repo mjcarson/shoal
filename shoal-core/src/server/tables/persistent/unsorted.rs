@@ -1400,8 +1400,8 @@ where
             _ => unsafe { std::hint::unreachable_unchecked() },
         };
         // a declared table's entry put once its write is logged, at the log's generation, over
-        // whatever entry its partition held then: another write may have landed during the log's
-        // await, so the judgment above is not trusted to still hold (F164)
+        // whatever entry its partition holds: the partition the judgment above saw, since this write
+        // holds its table through the log's await and nothing else reaches it (F164, Resolved #482)
         if let Some(order) = &self.order {
             order::put_row_over(order, &row, key, self.partitions.get(&key), self.generation);
         }
@@ -2064,8 +2064,8 @@ where
                         // a partition that was not read above is loaded, and updates in place
                         None => partition.update_loaded(&update, self.generation),
                     }
-                    // and its entry put as the update left it: another update may have landed during the
-                    // log's await, so whether this one moved the cover is not trusted (F164)
+                    // and its entry put as the update left it, encoded again from the row it holds now,
+                    // which nothing else reached during the log's await (F164, Resolved #482)
                     if let Some(order) = &self.order {
                         order::put_partition(order, partition, key, self.generation);
                     }

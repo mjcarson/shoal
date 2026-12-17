@@ -808,6 +808,7 @@
   - [479, 493. An aggregate's page reads on to its work](appendix/resolved/aggregate-pages-read-on-to-their-work.md)
   - [480. Long views scroll to their end](appendix/resolved/long-views-scroll-to-their-end.md)
   - [481. A fragment's lone row held once](appendix/resolved/fragment-row-held-once.md)
+  - [482. Standalone updates judged in turn](appendix/resolved/updates-judged-in-turn.md)
   - [484. An order index's page reads counted](appendix/resolved/order-index-page-reads-counted.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)
 - [Review, August 2026](appendix/review-2026-08.md)

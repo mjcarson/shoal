@@ -261,8 +261,10 @@ pub(crate) fn put_judged(order: &OrderIndex, id: u64, generation: u64) {
 /// Put a row's entry over whatever entry its partition holds now, removing that one if it is another
 /// key's, so the index names exactly the row the partition ends with
 ///
-/// What a write judged before an await puts once it lands, and what a replay of a log puts: another
-/// write may have replaced the partition between, and the last write is the one the partition keeps.
+/// What a replay of a log puts, since the log's earlier writes may have replaced the partition and the
+/// last write is the one the partition keeps; and what a standalone write judged before its log's await
+/// puts once it lands, over the partition it judged, since it holds its table through that await
+/// ([Resolved #482](../../../../docs/src/appendix/resolved/updates-judged-in-turn.md)).
 ///
 /// # Arguments
 ///

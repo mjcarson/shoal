@@ -40,7 +40,10 @@ also found [item 435](../appendix/resolved/replayed-intent-logs-compacted.md), f
   is judged for its collision before its condition. A cluster's coordinator refuses a row past its bound
   `InvalidRequest` before proposing it.
 - **On a standalone node** a write is judged before it is logged and its entry put once it is, over whatever entry its
-  partition holds then (`put_row_over`), since another write may land during the log's await. A start's replay keeps the
+  partition holds then (`put_row_over`), ~~since another write may land during the log's await~~. Nothing lands during
+  the log's await, since the write holds its table through it, so that entry is the one judged
+  ([Resolved #482](../appendix/resolved/updates-judged-in-turn.md)); a replay puts over what the log's earlier writes
+  left. A start's replay keeps the
   index as an apply would: the start loads every partition a replayed delete names, so each delete removes its row's
   entry in log order.
 - **Commits ride their jobs.** A segment's job commits `Through::Generation(g)` ~~after its archives are written~~ or in its
@@ -75,7 +78,8 @@ also found [item 435](../appendix/resolved/replayed-intent-logs-compacted.md), f
 - **A refusal is decided by what every copy holds alike**: resident rows, the archive map and the index at the same
   applied index, or a read of the partition. A page that is not cached changes the path, not the verdict.
 - **The entry put in the same synchronous apply as the row on a cluster**, from the judgment's buffers. On a standalone
-  node the judgment comes before the log's await and its put after it, encoded again from the row.
+  node the judgment comes before the log's await and its put after it, encoded again from the row, which no other write
+  can reach between them ([Resolved #482](../appendix/resolved/updates-judged-in-turn.md)).
 - **A commit retried in place**, not failed at once, since a commit is idempotent on the maps it sealed and a failure
   fatal to a job ends the table's compactions.
 - **The check made from rows, not compared between copies.** Each copy's index is held to that copy's rows, so a

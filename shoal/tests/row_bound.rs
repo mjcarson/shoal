@@ -22,6 +22,7 @@ use shoal::storage::FileSystem;
 use shoal::tables::{PersistentSortedTable, PersistentUnsortedTable};
 use shoal::ShoalPool;
 use shoal_derive::{db, ShoalSortedTable, ShoalUnsortedTable};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 mod utils;
@@ -153,6 +154,31 @@ fn until_evicted(pool: &ShoalPool<BoundDb>, table: &str, tablet: u16) {
     }
 }
 
+/// Scan a row's tablet from its archive and hold its page to the frame: the row alone, under the frame,
+/// and holding the field an update grew
+///
+/// # Arguments
+///
+/// * `pool` - The node, started again since the row was written
+/// * `table` - The table's name
+/// * `key` - The row's partition key, alone in its tablet
+fn assert_scanned_within_frame(pool: &ShoalPool<BoundDb>, table: &str, key: u64) -> Result<(), TestError> {
+    // wait for the row to leave memory, so the scan reads it from its archive
+    until_evicted(pool, table, tablet(key));
+    // one page of its tablet, refused by name if the row passed the scan budget's floor
+    let page = scan_page(pool, table, tablet(key)).map_err(|refusal| {
+        TestError::from(std::io::Error::other(format!(
+            "a scan of {table} was refused: {:?} {}",
+            refusal.code, refusal.msg
+        )))
+    })?;
+    // the row is handed out within the frame, its grown field still in it
+    assert_eq!(page.partitions.len(), 1, "a scan of {table} handed out no partition");
+    assert!(page.bytes < u64::from(FRAME_BYTES), "{table}'s row holds {} bytes, past the frame", page.bytes);
+    assert!(page.bytes >= FIELD_BYTES as u64, "{table}'s row lost its grown field: {} bytes", page.bytes);
+    Ok(())
+}
+
 /// Send one write and return why it was refused, or `None` if it was applied
 ///
 /// # Arguments
@@ -235,17 +261,7 @@ async fn an_update_past_the_row_bound_is_refused_by_name() -> Result<(), TestErr
     let (client, pool) = utils::start_with_conf::<BoundDb>(conf(&temp_dir)).await?;
     // each row is read from its archive as the refusal left it, and fits a page alone
     for (table, key) in [("Note", note_key), ("Line", line_key)] {
-        until_evicted(&pool, table, tablet(key));
-        let page = scan_page(&pool, table, tablet(key))
-            .map_err(|refusal| {
-                TestError::from(std::io::Error::other(format!(
-                    "a scan of {table} was refused: {:?} {}",
-                    refusal.code, refusal.msg
-                )))
-            })?;
-        assert_eq!(page.partitions.len(), 1, "a scan of {table} handed out no partition");
-        assert!(page.bytes < u64::from(FRAME_BYTES), "{table}'s row holds {} bytes, past the frame", page.bytes);
-        assert!(page.bytes >= FIELD_BYTES as u64, "{table}'s row lost its first field: {} bytes", page.bytes);
+        assert_scanned_within_frame(&pool, table, key)?;
     }
     drop(client);
     pool.exit()?;
@@ -274,6 +290,104 @@ async fn a_conditional_update_past_the_bound_is_refused() -> Result<(), TestErro
     assert_eq!(refusal_of(&client, small.if_matches(NoteFilter { version: Some(vec![1]) })).await?, None);
     let row = get_note(&client, 3).await?.expect("the row");
     assert_eq!((row.version, row.head.len(), row.tail.len()), (2, FIELD_BYTES, 1024));
+    drop(client);
+    pool.exit()?;
+    Ok(())
+}
+
+/// The field lengths a row's two updates leave, the one applied grown and the other empty
+///
+/// # Arguments
+///
+/// * `pair` - What its head's update and its tail's were answered, in that order
+fn grown_by(pair: &[Option<ConditionRefusal>]) -> (usize, usize) {
+    // the update answered with no refusal is the one its row holds
+    if pair[0].is_none() {
+        (FIELD_BYTES, 0)
+    } else {
+        (0, FIELD_BYTES)
+    }
+}
+
+/// Updates of one row sent together, each within the row bound alone and past it together, are judged
+/// in turn: a shard handles one query at a time and a standalone write holds its partition through its
+/// log's await, so a row's second update is judged against the row its first left and refused by name,
+/// unsorted and sorted, and every row is served by a scan of its archive after a restart
+/// ([Resolved #482](../../docs/src/appendix/resolved/updates-judged-in-turn.md))
+#[tokio::test(flavor = "multi_thread")]
+async fn updates_of_one_row_in_flight_together_are_judged_in_turn() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start_with_conf::<BoundDb>(conf(&temp_dir)).await?;
+    // four rows of each kind with both fields empty
+    let ids: [u64; 4] = [11, 12, 13, 14];
+    let notes: Vec<Note> = ids
+        .iter()
+        .map(|id| Note { id: *id, version: 0, head: String::new(), tail: String::new() })
+        .collect();
+    let lines: Vec<Line> = ids
+        .iter()
+        .map(|doc| Line { doc: *doc, seq: 1, head: String::new(), tail: String::new() })
+        .collect();
+    // each row of a table in a tablet of its own, so a scan of its tablet hands out it alone
+    let note_keys: Vec<u64> = notes.iter().map(PartitionKeySupport::get_partition_key).collect();
+    let line_keys: Vec<u64> = lines.iter().map(PartitionKeySupport::get_partition_key).collect();
+    for keys in [&note_keys, &line_keys] {
+        let tablets: HashSet<u16> = keys.iter().map(|key| tablet(*key)).collect();
+        assert_eq!(tablets.len(), keys.len(), "two rows share a tablet; pick other keys");
+    }
+    for note in &notes {
+        assert_eq!(refusal_of(&client, note.clone()).await?, None);
+    }
+    for line in &lines {
+        assert_eq!(refusal_of(&client, line.clone()).await?, None);
+    }
+    // both fields of every row grown at once, its head's update and its tail's side by side: either
+    // alone fits the bound and the two together do not, and each answer waits on its log's sync, so a
+    // row's second update reaches its shard while its first is still in flight
+    let (head, tail) = ("h".repeat(FIELD_BYTES), "t".repeat(FIELD_BYTES));
+    let mut updates: Vec<BoundDbQueryKinds> = Vec::with_capacity(ids.len() * 4);
+    for id in ids {
+        updates.push(note_update(id, Some(head.clone()), None).into());
+        updates.push(note_update(id, None, Some(tail.clone())).into());
+    }
+    for id in ids {
+        updates.push(line_update(id, 1, Some(head.clone()), None).into());
+        updates.push(line_update(id, 1, None, Some(tail.clone())).into());
+    }
+    let answers = futures::future::join_all(updates.into_iter().map(|query| refusal_of(&client, query)))
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
+    // every row took exactly one of its two updates, the other refused by name
+    for (row, pair) in answers.chunks(2).enumerate() {
+        let applied = pair.iter().filter(|answer| answer.is_none()).count();
+        let refused = pair
+            .iter()
+            .filter(|answer| **answer == Some(ConditionRefusal::RowTooLarge))
+            .count();
+        assert_eq!((applied, refused), (1, 1), "row {row}'s two updates were answered {pair:?}");
+    }
+    // and holds the field of the one it took, the other left empty
+    let (note_answers, line_answers) = answers.split_at(ids.len() * 2);
+    for (id, pair) in ids.iter().zip(note_answers.chunks(2)) {
+        let note = get_note(&client, *id).await?.expect("the note");
+        assert_eq!((note.head.len(), note.tail.len()), grown_by(pair), "note {id}'s fields");
+    }
+    for (doc, pair) in ids.iter().zip(line_answers.chunks(2)) {
+        let line = get_line(&client, *doc).await?.expect("the line");
+        assert_eq!((line.head.len(), line.tail.len()), grown_by(pair), "line {doc}'s fields");
+    }
+    // a start compacts every intent log, and every loop evicts what it compacted
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<BoundDb>(conf(&temp_dir)).await?;
+    // every row is read from its archive as its updates left it, and fits a page alone
+    for key in note_keys {
+        assert_scanned_within_frame(&pool, "Note", key)?;
+    }
+    for key in line_keys {
+        assert_scanned_within_frame(&pool, "Line", key)?;
+    }
     drop(client);
     pool.exit()?;
     Ok(())

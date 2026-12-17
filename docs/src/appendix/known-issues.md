@@ -973,26 +973,6 @@ preferred-leader rule could weigh as it weighs a member's `lead_weight`; or have
 chunk work to a member with a store, as a forward. Refusing the configuration would refuse a node that serves tables
 only beside nodes that serve objects.
 
-### 482. Two standalone updates of one row judged during one log await can together grow it past its row bound
-
-`update` (`shoal-core/src/server/tables/persistent/unsorted.rs`, `sorted.rs`), a standalone table's judgment of an
-update against its node's row bound
-
-**Low.** Since [Resolved #378](resolved/update-row-bound.md) a standalone node refuses an update that would grow its row
-past the node's row bound, judged on the row before the update is logged, since a refused update must never reach the
-intent log. The log's commit awaits only under its backpressure, and the row is updated after the await. Two updates of
-one row that both reach that await are each judged against the row before either applies, so two updates of different
-fields, each within the bound alone, can together leave a row past it. Both were logged, so the row is kept, and a scan
-of its table refuses it `ResponseTooLarge` until an update shrinks it. F164 accepts the same for a declared table's
-order entries, judged before the log and put over whatever entry the partition holds after it. A cluster judges every
-update at apply in committed order and has no such gap.
-
-**Established by reading the source**, while fixing item 378. Not reproduced: it needs the log's backpressure held
-between two updates of one row.
-
-**Fix direction:** judge an update against the row as every update already logged for it will leave it, by counting
-the growth each logged-but-unapplied update was judged at against its partition until it applies; or apply an update
-to its row before its commit's await and undo it if the commit fails. Either keeps the log free of refused updates.
 ### 483. shoaladm's upgrade, rollback and `reconfigure` take a node's own lag of none for caught up
 
 `shoaladm/src/deploy/upgrade.rs`, `caught_up` and `restart_and_wait`
