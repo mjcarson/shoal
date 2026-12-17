@@ -443,3 +443,72 @@ async fn an_order_kind_reads_placement_values_in_order() {
     pool.exit().expect("the node stops");
 }
 
+
+/// A scan event repeated lists its bucket whole that many times back to back inside one window: one
+/// `requested` mark and one `done`, and every listing counted whole in the seconds the bench cuts between
+/// them; once, it lists once and says so as it always did
+/// ([F171](../../../docs/src/features/bench-get-pass-and-event-repeat.md))
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeated_scan_event_lists_twice_inside_one_during_window() {
+    use shoal_loadgen::events::cut_background;
+    use shoal_loadgen::objects::ObjectDriver;
+    use shoal_loadgen::spec::EventKind;
+    use shoaladm::bench::events::{self, EventPlan};
+    use shoaladm::bench::hosts::Restore;
+    let _turn = serial();
+    let dir = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let (pool, client, _driver) = preloaded(&dir).await;
+    // every image the description names, put and acknowledged
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dataset-objects");
+    let described = Dataset::open::<CatalogClient>(&root).expect("the described dataset opens");
+    let puts = ObjectDriver::new(vec![client.clone()], described.objects.clone(), 100.0);
+    puts.preload(None, 8, &Progress::none()).await.expect("a first preload puts objects");
+    for repeat in [2_u32, 1] {
+        // the scan event of the bucket, a second into a three second arm, through the client's pages
+        let plan = EventPlan {
+            kind: EventKind::Scan,
+            node: None,
+            node_id: None,
+            target: None,
+            addr: None,
+            unit: String::new(),
+            table: Some("Images".to_string()),
+            devices: Vec::new(),
+            backup_dir: String::new(),
+            at: Duration::from_secs(1),
+            restart_at: Duration::from_secs(2),
+            timeout: Duration::from_secs(120),
+            scan_streams: Some(2),
+            seed: 7,
+            order_rows: false,
+            repeat,
+        };
+        let scans = ScanDriver::new(vec![ScanMember {
+            name: "alone".to_string(),
+            node: None,
+            client: client.clone(),
+        }])
+        .with_path(ScanPath::Pages, None);
+        let clock = ArmClock::start(Duration::from_secs(3));
+        let restore = Arc::new(Mutex::new(Restore::default()));
+        let run = events::run(plan, client.clone(), Some(Arc::new(scans)), None, clock, restore, Progress::none()).await;
+        assert_eq!(run.outcome, "finished", "{repeat}: {:?}", run.marks);
+        // one mark asked for every listing, and one for the last's end
+        let kinds: Vec<&str> = run.marks.iter().map(|mark| mark.kind.as_str()).collect();
+        assert_eq!(kinds, ["requested", "done"], "{repeat}");
+        // the bench's cut at those marks holds every listing whole, every image once a listing
+        let (requested, done) = (run.marks[0].second(), run.marks[1].second());
+        let cut = cut_background(run.seconds.len(), 0, requested, Some(done));
+        let during = Window::sum(&run.seconds[cut.during.clone()]);
+        let summary = during.summary(Duration::from_secs(1));
+        let scan = summary.scan.as_ref().expect("the window saw the listings' pages");
+        assert_eq!((scan.scans, scan.rows), (u64::from(repeat), 400 * u64::from(repeat)), "{repeat}: {scan:?}");
+        // the done note leads with the total, and says each listing's time only when there were more
+        let note = run.marks[1].note.clone().unwrap_or_default();
+        match repeat {
+            1 => assert!(note.contains(" partitions in ") && !note.contains("whole scans"), "{note}"),
+            _ => assert!(note.starts_with("2 whole scans: ") && note.contains(", each "), "{note}"),
+        }
+    }
+    drop(pool);
+}

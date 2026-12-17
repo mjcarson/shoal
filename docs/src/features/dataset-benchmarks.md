@@ -82,6 +82,9 @@ The file then splits in file order:
   every read is of a row that exists. It is inserted in bundles of the run's largest, or of
   sixty-four rows where that is larger and a frame carries that many of the widest table's mean
   row, judged as a run's bundles are ([Resolved #210](../appendix/resolved/bench-preload-frame.md)).
+  After it, since [F171](bench-get-pass-and-event-repeat.md), `--get-buckets` gets every object a
+  bucket describes once through each member at `One`, putting nothing, so a listing reads rows read
+  since their nodes started.
 - **The insert pool**, the rest. A reader thread streams it from the file again for each arm
   that inserts, so a dataset larger than memory is never held.
 
@@ -186,7 +189,9 @@ An event runs beside an arm's workers on the arm's own clock, leaving marks:
   through a client's scan pages since [F154](bench-client-scans.md), or every member's admin walk where
   `--scan-path walk` names it, with `--scan-streams` pages in flight, from the copies `--scan-copies` names
   (rotated unless named, read as followers on client pages; followers, leaders or voters,
-  [X38](../future-work/scans/copies-two-ways.md)); done at its last page, the arm cut at its marks.
+  [X38](../future-work/scans/copies-two-ways.md)); done at its last page, the arm cut at its marks. Since
+  [F171](bench-get-pass-and-event-repeat.md) `--event-repeat N` scans it whole N times back to back between the
+  same two marks.
 
 Each admin operation is the cluster tab's own line, followed through the record it writes. The
 arm keeps running until it is done, up to `--event-timeout` past its time.

@@ -235,6 +235,7 @@
   - [F168. The bench's ordered kind](features/bench-ordered-scans.md)
   - [F169. SHQL's ordered SCAN and shoalctl](features/shql-ordered-scan.md)
   - [F170. A table arm offered at a rate](features/bench-offered-rate.md)
+  - [F171. A get pass through each member, and a repeated scan event](features/bench-get-pass-and-event-repeat.md)
 
 # Direction
 

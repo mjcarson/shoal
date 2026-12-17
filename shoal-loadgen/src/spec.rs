@@ -675,6 +675,12 @@ pub struct BenchSpec {
     /// digest moves
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub list_buckets: Vec<String>,
+    /// The buckets a get pass reads before the arms are measured: every object each describes, got once
+    /// through each member at `One`, so every copy of its row is left resident as read since its node
+    /// started, and nothing put ([F171](../../docs/src/features/bench-get-pass-and-event-repeat.md)). It
+    /// makes no arm of its own, and is left out when none, so no earlier spec's digest moves
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub get_buckets: Vec<String>,
     /// The declared tables an ordered arm reads, each an arm of ordered scans of one placement value after
     /// another, drawn from the rows the preload wrote ([F168](../../docs/src/features/bench-ordered-scans.md));
     /// left out when none, so no earlier spec's digest moves
@@ -684,6 +690,22 @@ pub struct BenchSpec {
     /// left out when it does not (F168)
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub order_rows: bool,
+    /// How many times the `scan` event scans or lists its table whole, back to back inside its one
+    /// window: the first asked when the event starts, and the last's end marking it done
+    /// ([F171](../../docs/src/features/bench-get-pass-and-event-repeat.md)). Once, as every event before
+    /// it, when none is named, and left out then, so no earlier spec's digest moves
+    #[serde(skip_serializing_if = "is_once")]
+    pub event_repeat: u32,
+}
+
+/// Whether a count is one, which a spec leaves out as every spec before it was written
+///
+/// # Arguments
+///
+/// * `count` - The count a spec holds
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_once(count: &u32) -> bool {
+    *count == 1
 }
 
 /// What is done between an arm that wrote and the next ([F94](../../docs/src/features/bench-object-endpoints.md))
@@ -775,8 +797,10 @@ impl Default for BenchSpec {
             scan_copies: ScanCopies::Rotated,
             scan_path: ScanPath::Pages,
             list_buckets: Vec::new(),
+            get_buckets: Vec::new(),
             order_tables: Vec::new(),
             order_rows: false,
+            event_repeat: 1,
         }
     }
 }
@@ -856,9 +880,10 @@ impl ArmPlan {
 
 impl BenchSpec {
     /// Whether the run takes the default object mixes: its dataset describes a bucket, it names no mix,
-    /// and it lists no bucket, by an arm of its own or by its `scan` event, since a mix's puts would change
-    /// a bucket while it is listed ([F80](../../docs/src/features/object-wire.md),
-    /// [F161](../../docs/src/features/bench-listings.md))
+    /// it lists no bucket, by an arm of its own or by its `scan` event, and it gets none, since a mix's
+    /// puts would change a bucket while it is listed or after its get pass read it
+    /// ([F80](../../docs/src/features/object-wire.md), [F161](../../docs/src/features/bench-listings.md),
+    /// [F171](../../docs/src/features/bench-get-pass-and-event-repeat.md))
     ///
     /// # Arguments
     ///
@@ -868,7 +893,11 @@ impl BenchSpec {
     pub fn takes_default_objects(&self, describes_objects: bool, is_bucket: impl Fn(&str) -> bool) -> bool {
         // a bucket the scan event lists, which a mix would put into under its listing
         let event_lists = self.events.contains(&EventKind::Scan) && self.event_table.as_deref().is_some_and(&is_bucket);
-        describes_objects && self.objects.is_empty() && self.list_buckets.is_empty() && !event_lists
+        describes_objects
+            && self.objects.is_empty()
+            && self.list_buckets.is_empty()
+            && self.get_buckets.is_empty()
+            && !event_lists
     }
 
     /// How much of a file is loaded before anything is measured: its own preload, or the spec's
@@ -928,6 +957,17 @@ impl BenchSpec {
         }
         if self.order_tables.iter().any(|table| table.is_empty() || table.contains('/')) {
             problems.push("an ordered table's name must be non-empty and have no '/'".to_string());
+        }
+        // a get pass reads buckets by their markers' names, as a listing does (F171)
+        if self.get_buckets.iter().any(|bucket| bucket.is_empty() || bucket.contains('/')) {
+            problems.push("a got bucket's name must be non-empty and have no '/'".to_string());
+        }
+        // the scan event runs at least once, and only the scan event repeats (F171)
+        if self.event_repeat == 0 {
+            problems.push("--event-repeat must be at least 1".to_string());
+        }
+        if self.event_repeat > 1 && !self.events.contains(&EventKind::Scan) {
+            problems.push("--event-repeat repeats the scan event, and no `scan` event was given (--events)".to_string());
         }
         if self.order_rows && self.order_tables.is_empty() && self.event_table.is_none() {
             problems.push("order_rows reads whole rows of the ordered tables or the event's, and no table is named".to_string());
@@ -1600,6 +1640,59 @@ mod tests {
                 bundles,
                 ..spec.clone()
             };
+            assert!(bad.problems().iter().any(|problem| problem.contains(says)), "{says}: {:?}", bad.problems());
+        }
+    }
+
+    /// A spec naming neither a get pass nor a repeated event writes neither, so its digest is what it
+    /// was, and a spec file without the repeat reads it as once; each named moves the digest and leaves
+    /// the arms as they were ([F171](../../docs/src/features/bench-get-pass-and-event-repeat.md))
+    #[test]
+    fn a_spec_naming_no_get_pass_or_repeat_keeps_its_digest() {
+        // the cell beside a scan event of a bucket, neither named
+        let spec = BenchSpec {
+            dataset: "data".into(),
+            workloads: vec!["rw50".parse().unwrap()],
+            bundles: vec![1],
+            events: vec![EventKind::Scan],
+            event_table: Some("Inline".to_string()),
+            ..BenchSpec::default()
+        };
+        assert_eq!(spec.event_repeat, 1);
+        let written = serde_yaml::to_string(&spec).expect("a spec writes");
+        assert!(!written.contains("get_buckets") && !written.contains("event_repeat"), "{written}");
+        let read: BenchSpec = serde_yaml::from_str(&written).expect("a spec reads back");
+        assert_eq!((read.event_repeat, read.digest()), (1, spec.digest()));
+        // a spec file that never heard of either reads as once and none
+        let old: BenchSpec = serde_yaml::from_str("dataset: data\nworkloads: [rw50]\nevents: [scan]\n").expect("an old spec reads");
+        assert_eq!((old.event_repeat, old.get_buckets.len()), (1, 0));
+        // each named is written, read back, moves the digest, and leaves the arms alone
+        let ids = |spec: &BenchSpec| spec.arms().iter().map(|arm| arm.id.0.clone()).collect::<Vec<_>>();
+        let got = BenchSpec {
+            get_buckets: vec!["Inline".to_string()],
+            ..spec.clone()
+        };
+        let repeated = BenchSpec {
+            event_repeat: 4,
+            ..spec.clone()
+        };
+        for named in [&got, &repeated] {
+            assert_ne!(named.digest(), spec.digest());
+            assert!(named.problems().is_empty(), "{:?}", named.problems());
+            assert_eq!(ids(named), ids(&spec));
+            let written = serde_yaml::to_string(named).expect("a spec writes");
+            let back: BenchSpec = serde_yaml::from_str(&written).expect("a written spec reads back");
+            assert_eq!(&back, named, "{written}");
+        }
+        // a get pass takes the default object mixes away, as a listing does
+        assert!(spec.takes_default_objects(true, |name| name == "Posters"));
+        assert!(!got.takes_default_objects(true, |name| name == "Posters"));
+        // none at all, a repeat with no scan event, and a bucket no name could be, are refused
+        for (bad, says) in [
+            (BenchSpec { event_repeat: 0, ..spec.clone() }, "at least 1"),
+            (BenchSpec { events: vec![EventKind::None], ..repeated.clone() }, "no `scan` event"),
+            (BenchSpec { get_buckets: vec!["a/b".to_string()], ..spec.clone() }, "got bucket"),
+        ] {
             assert!(bad.problems().iter().any(|problem| problem.contains(says)), "{says}: {:?}", bad.problems());
         }
     }

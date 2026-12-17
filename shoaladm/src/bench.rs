@@ -132,6 +132,17 @@ fn dry_run(ctx: &Context) {
             if paced.workers == 1 { "" } else { "s" }
         );
     }
+    // the get pass after each preload, before the arm that follows it (F171)
+    if !spec.get_buckets.is_empty() {
+        println!(
+            "after each preload every object {} describes would be got once through each member at One, putting nothing",
+            spec.get_buckets.join(", ")
+        );
+    }
+    // the scan event's whole scans back to back (F171)
+    if spec.event_repeat > 1 && arms.iter().any(|arm| arm.event == EventKind::Scan) {
+        println!("the scan event would scan its table whole {} times back to back in its one window", spec.event_repeat);
+    }
     // a node started by hand has no inventory, so no host whose devices could be read
     if ctx.args.addr.is_none() {
         println!("each run's device counters would be read on every host of the inventory before and after it");

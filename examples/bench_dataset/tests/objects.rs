@@ -19,7 +19,7 @@ use shoal::storage::fs::conf::{
 use shoal::ShoalPool;
 use shoal_loadgen::dataset::Dataset;
 use shoal_loadgen::driver::ArmClock;
-use shoal_loadgen::objects::{make, ObjectArm, ObjectDriver, ObjectMix};
+use shoal_loadgen::objects::{make, ObjectArm, ObjectDriver, ObjectMix, ObjectPreload};
 use shoal_loadgen::progress::Progress;
 use shoal_loadgen::results::Capture;
 use shoal_loadgen::window::{OpKind, Window};
@@ -546,3 +546,122 @@ async fn an_ordered_run_writes_a_capture() {
     drop(pool);
 }
 
+
+/// `shoaladm bench run --get-buckets` gets every object its bucket describes once through the node
+/// before the arms, puts none of them, and records what the node answered
+/// ([F171](../../../docs/src/features/bench-get-pass-and-event-repeat.md))
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_get_pass_run_gets_every_described_object_and_puts_none() {
+    let storage = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let mut pool = ShoalPool::<Catalog>::start(conf(storage.path())).expect("the node starts");
+    let addr = pool
+        .ready(Duration::from_secs(30))
+        .expect("the node is ready")
+        .to_string();
+    let out = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dataset = format!("{}/dataset-objects", env!("CARGO_MANIFEST_DIR"));
+    let dir = out.path().join("got").display().to_string();
+    // one object put for the listing, then all 400 described got, then the bucket listed
+    bench(&[
+        "run", "--addr", &addr, "--dataset", &dataset, "--list-buckets", "Images", "--get-buckets", "Images",
+        "--scan-streams", "2", "--preload", "1", "--duration", "2", "--warmup", "0", "--runs", "1", "--yes-write",
+        "--allow-dirty", "--basic", "--out", &dir,
+    ])
+    .await
+    .expect("the run finishes");
+    let capture = Capture::read(&out.path().join("got")).expect("a capture");
+    assert!(capture.complete, "{:?}", capture.error);
+    // one pass, before the one arm, through the one node, which held only the object put
+    assert_eq!(capture.get_passes.len(), 1, "{:?}", capture.get_passes);
+    let pass = &capture.get_passes[0];
+    assert_eq!((pass.before.0.as_str(), pass.run), ("list/Images/c2/none", 0));
+    assert_eq!(pass.buckets, ["Images"]);
+    let gets = pass.members.get(&addr).expect("the node by its address");
+    assert_eq!((gets.gets, gets.missing, gets.mismatched), (400, 399, 0), "{gets:?}");
+    assert!(gets.failed.is_empty(), "{gets:?}");
+    // and the pass put nothing: every whole listing lists the one object, a listing cut by the arm's end
+    // at most one more
+    let scan = capture.arms[0].runs[0].measured.scan.clone().expect("the arm's windows saw the listing's pages");
+    assert!(scan.scans >= 1 && scan.rows <= scan.scans + 1, "{scan:?}");
+    drop(pool);
+}
+
+/// Every shard's scan figures of a node, added up
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn figures(pool: &ShoalPool<Catalog>) -> shoal::shared::protocol::stats::ScanFigures {
+    let mut figures = shoal::shared::protocol::stats::ScanFigures::default();
+    for answer in pool
+        .read_verb(None, shoal::server::replication::ReadVerb::Walks)
+        .expect("the shards answered")
+    {
+        let shard: shoal::shared::protocol::stats::ScanFigures =
+            shoal::serde_json::from_value(answer.expect("a shard's figures")).expect("figures read back");
+        figures.absorb(&shard);
+    }
+    figures
+}
+
+/// Restart a node until every row it holds is archived and none is resident: a start's merge leaves
+/// the rows it archived resident, so a second start, with nothing left to merge, holds none of them
+/// (reef's note `rows-held-as-archive-bytes-in-tests`)
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `dir` - Where it stores its tables
+async fn restart_archived(pool: ShoalPool<Catalog>, dir: &Path) -> (ShoalPool<Catalog>, String) {
+    let mut pool = pool;
+    for _ in 0..2 {
+        // stopped, its port let go, and started again over the same storage
+        pool.exit().expect("the node stops");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        pool = ShoalPool::<Catalog>::start(conf(dir)).expect("the node starts again");
+    }
+    let addr = pool
+        .ready(Duration::from_secs(30))
+        .expect("the node is ready")
+        .to_string();
+    (pool, addr)
+}
+
+/// A run's get pass leaves every row its listing then lists resident, read since the node started:
+/// after two restarts every row is archived, and the list arm after the pass reads none from its
+/// archive ([F171](../../../docs/src/features/bench-get-pass-and-event-repeat.md))
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_get_pass_leaves_every_listed_row_resident() {
+    let storage = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    // every described object put through the node's client
+    let (pool, client) = node(storage.path()).await;
+    let driver = ObjectDriver::new(vec![client.clone()], described().objects.clone(), ObjectPreload::Percent(100.0));
+    driver.preload(None, 8, &Progress::none()).await.expect("the objects are put");
+    drop(driver);
+    drop(client);
+    // every row on disk alone
+    let (pool, addr) = restart_archived(pool, storage.path()).await;
+    let out = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dataset = format!("{}/dataset-objects", env!("CARGO_MANIFEST_DIR"));
+    let dir = out.path().join("resident").display().to_string();
+    let before = figures(&pool);
+    bench(&[
+        "run", "--addr", &addr, "--dataset", &dataset, "--list-buckets", "Images", "--get-buckets", "Images",
+        "--scan-streams", "2", "--preload", "1", "--duration", "2", "--warmup", "0", "--runs", "1", "--yes-write",
+        "--allow-dirty", "--basic", "--out", &dir,
+    ])
+    .await
+    .expect("the run finishes");
+    let after = figures(&pool);
+    let capture = Capture::read(&out.path().join("resident")).expect("a capture");
+    assert!(capture.complete, "{:?}", capture.error);
+    // the pass found every object
+    let gets = &capture.get_passes[0].members[&addr];
+    assert_eq!((gets.gets, gets.missing, gets.mismatched), (400, 0, 0), "{gets:?}");
+    // and the listings after it read every row from memory, none from its archive
+    let scan = capture.arms[0].runs[0].measured.scan.clone().expect("the arm's windows saw the listing's pages");
+    assert!(scan.scans >= 1 && scan.rows >= 400, "{scan:?}");
+    assert_eq!(after.scan.archived - before.scan.archived, 0, "a row was read from its archive: {after:?}");
+    assert!(after.scan.resident - before.scan.resident >= scan.rows, "{before:?} against {after:?}");
+    drop(pool);
+}

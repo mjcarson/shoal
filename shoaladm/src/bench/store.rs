@@ -596,6 +596,7 @@ mod tests {
             error: None,
             verify_end: None,
             preload_sheds: std::collections::BTreeMap::new(),
+            get_passes: Vec::new(),
         };
         let slimmed = super::slim(&whole, &["put100/s1m/".to_string()], false);
         // the series of the arm named, and none of the other
@@ -693,6 +694,7 @@ mod tests {
             error: None,
             verify_end: None,
             preload_sheds: std::collections::BTreeMap::new(),
+            get_passes: Vec::new(),
         };
         // a slim not asked keeps the nodes' series whole, scan figures and all, since the scan
         // labs' reports read them from slims

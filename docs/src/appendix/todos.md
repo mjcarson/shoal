@@ -4263,6 +4263,13 @@ its devices, and its listings of resident rows ran in the load's short arm, judg
 - **The check.** M26's exit's harness (`m26-exit-lab.sh`) with an arm that gets every object of `Inline` after the
   restart and then lists it beside the cell, judged by W7's budget as M26's rounds were, before and after O190 on the
   side cluster.
+- **Its flags** (2026-12-17, [F171](../features/bench-get-pass-and-event-repeat.md)). A default get leaves only its
+  leader's copy resident, and a listing's pages are dealt to followers first, so `--get-buckets Inline` gets every
+  object once through each member at `One`. Every copy of 262,144 rows of 16 KiB counts about 4 GiB a node, past what
+  a 6 GiB node gives its rows, so the side cluster's nodes run at 10 GiB. And a listing of resident rows ends in a
+  second or two, too few of the cell's reads for a p99, so `--event-repeat` lists it whole several times inside one
+  window. Decided with the user: side A is the same build with `faults::capture_resident_whole` armed at the node's
+  start by an environment variable.
 - **Why not yet.** The loop's added cost a row is a loaded row's under F158, and the shard thread's whole cost a row
   falls. Nothing waits on it.
 

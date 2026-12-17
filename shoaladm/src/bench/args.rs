@@ -358,6 +358,11 @@ pub struct BenchRunArgs {
     /// objects put at their described sizes first (F161)
     #[clap(long, value_parser = list::<String>)]
     pub list_buckets: Option<List<String>>,
+    /// The buckets got whole before the arms are measured, comma separated, by their markers' names:
+    /// every object each describes, got once through each member at `One`, so every copy of its row is
+    /// left resident as read since its node started. It makes no arm and puts nothing (F171)
+    #[clap(long, value_parser = list::<String>)]
+    pub get_buckets: Option<List<String>>,
     /// The declared tables read in order as arms of their own, comma separated: each an arm of ordered scans
     /// of one placement value after another, `order/{Table}`, drawn from the rows the preload wrote (F168)
     #[clap(long, value_parser = list::<String>)]
@@ -461,6 +466,10 @@ pub struct BenchRunArgs {
     /// The longest an event arm waits past its time for its event, in seconds
     #[clap(long)]
     pub event_timeout: Option<u64>,
+    /// How many times the `scan` event scans or lists its table whole, back to back inside its one
+    /// window; once if not given (F171)
+    #[clap(long)]
+    pub event_repeat: Option<u32>,
     /// The node an event acts on: an inventory name, `leader`, or `last`
     #[clap(long)]
     pub victim: Option<String>,
@@ -623,6 +632,10 @@ impl BenchRunArgs {
         if let Some(List(buckets)) = &self.list_buckets {
             spec.list_buckets.clone_from(buckets);
         }
+        // the buckets a get pass reads, which chooses no workload (F171)
+        if let Some(List(buckets)) = &self.get_buckets {
+            spec.get_buckets.clone_from(buckets);
+        }
         if let Some(List(tables)) = &self.order_tables {
             spec.order_tables.clone_from(tables);
         }
@@ -640,7 +653,7 @@ impl BenchRunArgs {
         take!(
             workers, duration, warmup, runs, seed, distribution, retries,
             read_keys, read_level, reads, preload, on_exhaust, max_parse_errors, tables,
-            event_at, restart_at, event_timeout, routing, scan_copies, scan_path
+            event_at, restart_at, event_timeout, event_repeat, routing, scan_copies, scan_path
         );
         if self.in_flight.is_some() {
             spec.in_flight = self.in_flight;
@@ -1128,6 +1141,80 @@ mod tests {
         assert_eq!(spec(&["--scan-path", "pages"]).scan_path, ScanPath::Pages);
         assert_eq!(spec(&["--scan-path", "count"]).scan_path, ScanPath::Count);
         let words = ["shoaladm", "bench", "run", "--dataset", "d", "--scan-path", "both"];
+        assert!(Cli::try_parse_from(words).is_err());
+    }
+
+    /// `--get-buckets` names the buckets a get pass reads before the arms, by flag or spec file, and
+    /// chooses no workload; a name no bucket could have is refused
+    /// ([F171](../../docs/src/features/bench-get-pass-and-event-repeat.md))
+    #[test]
+    fn the_get_buckets_flag_names_buckets_got_before_the_arms() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = |line: &[&str]| match parse(line) {
+            BenchCommand::Run(args) => args,
+            other => panic!("not a run: {other:?}"),
+        };
+        // none by default, and the flag's buckets in its order
+        let plain = args(&["run", "--dataset", "d", "--workloads", "rw50"]).spec().unwrap();
+        assert!(plain.get_buckets.is_empty());
+        let run = args(&["run", "--dataset", "d", "--workloads", "rw50", "--get-buckets", "Inline,Posters"]);
+        let spec = run.spec().unwrap();
+        assert_eq!(spec.get_buckets, vec!["Inline".to_string(), "Posters".to_string()]);
+        assert!(run.problems(&spec).is_empty(), "{:?}", run.problems(&spec));
+        // a get pass is no workload: a run naming it alone still runs the defaults, or opens the wizard
+        let alone = args(&["run", "--dataset", "d", "--get-buckets", "Inline"]);
+        assert!(!alone.workloads_chosen().unwrap());
+        assert_eq!(alone.spec().unwrap().workloads, shoal_loadgen::spec::BenchSpec::default().workloads);
+        // and by a spec file
+        let path = dir.path().join("got.yml");
+        std::fs::write(&path, "dataset: d\nworkloads: [rw50]\nget_buckets: [Inline]\n").unwrap();
+        let file = args(&["run", "--spec", &path.display().to_string()]).spec().unwrap();
+        assert_eq!(file.get_buckets, vec!["Inline".to_string()]);
+        // a name with a slash is refused, as a listed bucket's is
+        let bad = args(&["run", "--dataset", "d", "--workloads", "rw50", "--get-buckets", "a/b"]);
+        let spec = bad.spec().unwrap();
+        assert!(bad.problems(&spec).iter().any(|problem| problem.contains("got bucket")), "{:?}", bad.problems(&spec));
+    }
+
+    /// `--event-repeat` runs the scan event's whole scan that many times, once when it is not given,
+    /// and refuses none, a repeat with no scan event, and a count that is not one
+    /// ([F171](../../docs/src/features/bench-get-pass-and-event-repeat.md))
+    #[test]
+    fn the_event_repeat_flag_repeats_the_scan_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let args = |line: &[&str]| match parse(line) {
+            BenchCommand::Run(args) => args,
+            other => panic!("not a run: {other:?}"),
+        };
+        let base = ["run", "--dataset", "d", "--workloads", "rw50", "--events", "scan", "--event-table", "Inline"];
+        // once by default, and the flag's count over it
+        assert_eq!(args(&base).spec().unwrap().event_repeat, 1);
+        let mut line = base.to_vec();
+        line.extend_from_slice(&["--event-repeat", "3"]);
+        let run = args(&line);
+        let spec = run.spec().unwrap();
+        assert_eq!(spec.event_repeat, 3);
+        assert!(run.problems(&spec).is_empty(), "{:?}", run.problems(&spec));
+        // a spec file's count, and a file without one read as once
+        for (name, text, repeat) in [
+            ("twice.yml", "dataset: d\nworkloads: [rw50]\nevents: [scan]\nevent_repeat: 2\n", 2),
+            ("once.yml", "dataset: d\nworkloads: [rw50]\nevents: [scan]\n", 1),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            assert_eq!(args(&["run", "--spec", &path.display().to_string()]).spec().unwrap().event_repeat, repeat, "{name}");
+        }
+        // none at all, and a repeat beside no scan event, are refused
+        let mut zero = base.to_vec();
+        zero.extend_from_slice(&["--event-repeat", "0"]);
+        let run = args(&zero);
+        let spec = run.spec().unwrap();
+        assert!(run.problems(&spec).iter().any(|problem| problem.contains("at least 1")), "{:?}", run.problems(&spec));
+        let run = args(&["run", "--dataset", "d", "--workloads", "rw50", "--events", "none", "--event-repeat", "2"]);
+        let spec = run.spec().unwrap();
+        assert!(run.problems(&spec).iter().any(|problem| problem.contains("no `scan` event")), "{:?}", run.problems(&spec));
+        // and a count that is no number at the line
+        let words = ["shoaladm", "bench", "run", "--dataset", "d", "--event-repeat", "x"];
         assert!(Cli::try_parse_from(words).is_err());
     }
 }

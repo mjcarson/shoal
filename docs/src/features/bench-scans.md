@@ -93,11 +93,12 @@ carries no event but `none` (`EventKind::fits_scans`).
 ### The `scan` event
 
 `--events none,scan` runs every table arm a second time with a scan beside it: at `--event-at` a
-`requested` mark, then one whole scan of `--event-table`, or of the dataset's first table, with the
+`requested` mark, then ~~one whole scan~~ one whole scan, or since [F171](bench-get-pass-and-event-repeat.md)
+`--event-repeat` whole scans back to back, of `--event-table`, or of the dataset's first table, with the
 first `--scan-streams` value or two a shard of every member. The arm is kept running while the scan
 is, up to `--event-timeout`, as an admin operation's is; its last page leaves a `done` mark with its
 pages, partitions and time, and the arm runs ten seconds past it so the after window has something in
-it. The scan's pages are recorded in windows of their own on the arm's clock, which the arm's seconds
+it. A repeat leaves one `requested` and one `done` mark, the last scan's, so the window spans them all. The scan's pages are recorded in windows of their own on the arm's clock, which the arm's seconds
 take in before they are cut by `cut_background`, from the asking to the last page. The foreground's
 `p99_ratio_permille` is unchanged by them: the `scan` kind is present during the scan alone, and the
 ratio is taken only over kinds present before and during.

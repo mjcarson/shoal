@@ -18,8 +18,10 @@
 //!
 //! A `scan` is no admin operation to follow: the bench drives it itself, one whole scan of a table
 //! through every member's admin walk, the arm kept running until its last page
-//! ([F115](../../../docs/src/features/bench-scans.md)). Its pages are recorded on the arm's clock in
-//! windows of their own, which the arm's seconds take in before they are cut.
+//! ([F115](../../../docs/src/features/bench-scans.md)), or that many back to back under
+//! `--event-repeat` inside one window ([F171](../../../docs/src/features/bench-get-pass-and-event-repeat.md)).
+//! Its pages are recorded on the arm's clock in windows of their own, which the arm's seconds take in
+//! before they are cut.
 //!
 //! What the event did is cut into windows afterwards from the arm's seconds
 //! (`shoal_loadgen::events`).
@@ -33,6 +35,7 @@ use shoal_loadgen::driver::ArmClock;
 use shoal_loadgen::events::{converged, Catchup, Mark};
 use shoal_loadgen::progress::{BenchEvent, Progress};
 use shoal_loadgen::scans::{record_whole, ScanDriver};
+use shoal_loadgen::seed::Seeded;
 use shoal_loadgen::spec::EventKind;
 use shoal_loadgen::window::Window;
 use std::sync::{Arc, Mutex};
@@ -88,6 +91,9 @@ pub struct EventPlan {
     pub seed: u64,
     /// Whether a scan of a declared table reads its whole rows rather than its entries (M27's exit)
     pub order_rows: bool,
+    /// How many times a scan reads its table whole, back to back inside its one window; one for
+    /// every other event ([F171](../../../docs/src/features/bench-get-pass-and-event-repeat.md))
+    pub repeat: u32,
 }
 
 /// What an event did
@@ -423,12 +429,16 @@ where
     run
 }
 
-/// Scan a table whole beside the arm's load, the arm kept running until the scan's last page
+/// Scan a table whole beside the arm's load, once or more back to back, the arm kept running until
+/// the last scan's last page
 ///
 /// The arm is cut from the `requested` mark, left just before the first page is asked, to the
-/// `done` mark at the last page's answer, and kept running past it so the after window has
-/// something in it. A scan refused for good fails the event by its refusal; one the timeout cut
-/// short is unfinished.
+/// `done` mark at the last scan's last page's answer, and kept running past it so the after window
+/// has something in it. With a repeat the scans run one after another inside that one window, each
+/// counted whole in the second it ended
+/// ([F171](../../../docs/src/features/bench-get-pass-and-event-repeat.md)), so the bench's cut,
+/// which takes the first `done`, spans them all. A scan refused for good fails the event by its
+/// refusal; one the timeout cut short is unfinished, and no later scan is asked.
 ///
 /// # Arguments
 ///
@@ -450,19 +460,45 @@ where
     let scans = scans.ok_or_else(|| eyre!("a scan event needs a client of every member"))?;
     let table = plan.table.clone().ok_or_else(|| eyre!("a scan event needs a table (--event-table)"))?;
     let streams = plan.scan_streams.unwrap_or_else(|| scans.default_streams()).max(1);
+    let repeat = plan.repeat.max(1);
     let seconds: Arc<Mutex<Vec<Window>>> = Arc::new(Mutex::new(Vec::new()));
-    mark(run, clock, progress, "requested", Some(format!("scan {table} with {streams} pages in flight")));
-    // the scan on a task of its own, while this keeps the arm running under it
+    // one mark for every scan, its note as it was for one
+    let times = if repeat > 1 { format!(", {repeat} times back to back") } else { String::new() };
+    mark(run, clock, progress, "requested", Some(format!("scan {table} with {streams} pages in flight{times}")));
+    // the scans on a task of their own, while this keeps the arm running under them
     let task = {
         let (scans, table, clock, seconds, seed) = (scans.clone(), table.clone(), clock.clone(), seconds.clone(), plan.seed);
         let rows = plan.order_rows;
-        // a declared table is read every placement value in turn in its order, its entries or with --order-rows its
-        // whole rows, as a table's scan reads it whole (F168, M27's exit)
         tokio::spawn(async move {
-            match scans.orders(&table) {
-                true => scans.order_every_client(&table, rows, seed, &clock, &seconds).await,
-                false => scans.scan_whole(&table, streams, seed, &clock, &seconds).await,
+            let mut ends = Vec::with_capacity(repeat as usize);
+            for round in 0..repeat {
+                // a later scan is asked only while the arm's clock still runs
+                if round > 0 && !clock.live() {
+                    break;
+                }
+                // the first scan's order is the run's, as one scan's always was; each later one draws its own
+                let seed = match round {
+                    0 => seed,
+                    _ => Seeded::stream(seed, &format!("scan-event/{round}")).next_u64(),
+                };
+                // a declared table is read every placement value in turn in its order, its entries or with
+                // --order-rows its whole rows, as a table's scan reads it whole (F168, M27's exit)
+                let end = match scans.orders(&table) {
+                    true => scans.order_every_client(&table, rows, seed, &clock, &seconds).await,
+                    false => scans.scan_whole(&table, streams, seed, &clock, &seconds).await,
+                };
+                // a whole scan before the last counted in the second it ended; the last is counted below,
+                // beside its done mark
+                let whole = end.finished && end.failure.is_none();
+                if whole && round + 1 < repeat {
+                    record_whole(&seconds, &clock, end.took);
+                }
+                ends.push(end);
+                if !whole {
+                    break;
+                }
             }
+            ends
         })
     };
     let cap = clock.started().elapsed() + plan.timeout;
@@ -475,18 +511,34 @@ where
         clock.extend_to((now + Duration::from_secs(2)).min(cap));
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    let end = task.await.map_err(|error| eyre!("the scan's task ended: {error}"))?;
-    if end.finished {
-        // the whole scan counted where it ended, and the arm run on past it
-        record_whole(&seconds, clock, end.took);
-        let note = format!("{} pages, {} partitions in {:.1}s", end.pages, end.partitions, end.took.as_secs_f64());
+    let ends = task.await.map_err(|error| eyre!("the scan's task ended: {error}"))?;
+    let finished = ends.len() == repeat as usize && ends.iter().all(|end| end.finished && end.failure.is_none());
+    if finished {
+        // the last whole scan counted where it ended, and the arm run on past it
+        let last = ends.last().expect("a scan ran");
+        record_whole(&seconds, clock, last.took);
+        let note = match repeat {
+            1 => format!("{} pages, {} partitions in {:.1}s", last.pages, last.partitions, last.took.as_secs_f64()),
+            _ => {
+                // the total first, which a report reads as the event's time, then each scan's
+                let pages: u64 = ends.iter().map(|end| end.pages).sum();
+                let partitions: u64 = ends.iter().map(|end| end.partitions).sum();
+                let total: f64 = ends.iter().map(|end| end.took.as_secs_f64()).sum();
+                let each: Vec<String> = ends.iter().map(|end| format!("{:.1}s", end.took.as_secs_f64())).collect();
+                format!(
+                    "{repeat} whole scans: {pages} pages, {partitions} partitions in {total:.1}s, each {}",
+                    each.join(", ")
+                )
+            }
+        };
         mark(run, clock, progress, "done", Some(note));
         clock.extend_to((clock.started().elapsed() + AFTER_DONE).min(cap));
     }
     run.seconds = std::mem::take(&mut *seconds.lock().expect("the scan's seconds"));
-    match end.failure {
+    // the first refusal fails the event
+    match ends.into_iter().find_map(|end| end.failure) {
         Some(failure) => Err(eyre!("the scan of {table} failed: {failure}")),
-        None => Ok(end.finished),
+        None => Ok(finished),
     }
 }
 

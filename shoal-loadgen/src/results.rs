@@ -434,6 +434,58 @@ pub struct VerifyFacts {
     pub misread: u64,
 }
 
+/// A get pass: every object some buckets describe, got once through each member before an arm, outside
+/// every window, putting nothing ([F171](../../docs/src/features/bench-get-pass-and-event-repeat.md))
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetPass {
+    /// The arm whose run it came before
+    pub before: ArmId,
+    /// Which run of that arm, from 0
+    pub run: u32,
+    /// The buckets it read, by their markers' names
+    pub buckets: Vec<String>,
+    /// How many gets each member kept in flight
+    pub concurrency: usize,
+    /// What each member answered, by the name its node was deployed as
+    pub members: BTreeMap<String, MemberGets>,
+}
+
+/// What one member answered a get pass, every described object asked of it once at `One`
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MemberGets {
+    /// How many objects were asked for
+    pub gets: u64,
+    /// How many of them it found none of: described, but never put or since deleted
+    pub missing: u64,
+    /// How many it answered with other bytes than their description makes
+    pub mismatched: u64,
+    /// How many gets failed, by code, and so left nothing read
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub failed: BTreeMap<String, u64>,
+    /// How long it took, in seconds
+    pub secs: f64,
+}
+
+impl MemberGets {
+    /// What a member answered, from the read back its gets came to and how long they took
+    ///
+    /// # Arguments
+    ///
+    /// * `facts` - The read back of every described object through the member
+    /// * `took` - How long it took
+    #[must_use]
+    pub fn from_facts(facts: VerifyFacts, took: std::time::Duration) -> Self {
+        // a read back's lost objects are, here, described objects the member holds none of
+        MemberGets {
+            gets: facts.checked,
+            missing: facts.lost,
+            mismatched: facts.misread,
+            failed: facts.errors,
+            secs: took.as_secs_f64(),
+        }
+    }
+}
+
 /// Deleting what an arm put, outside every window, so the next arm finds the store as the preload
 /// left it ([F94](../../docs/src/features/bench-object-endpoints.md))
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -966,6 +1018,11 @@ pub struct Capture {
     /// capture from before it, of a node that is no cluster member, or of members that shed nothing
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub preload_sheds: BTreeMap<String, shoal::shared::protocol::stats::WriteSheds>,
+    /// Every get pass the run made before an arm, once after each preload
+    /// ([F171](../../docs/src/features/bench-get-pass-and-event-repeat.md)); left out of a capture that
+    /// made none, as every capture before F171
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub get_passes: Vec<GetPass>,
 }
 
 impl Capture {
@@ -1101,6 +1158,7 @@ mod tests {
             error: None,
             verify_end: None,
             preload_sheds: std::collections::BTreeMap::new(),
+            get_passes: Vec::new(),
         };
         let dir = tempfile::tempdir().unwrap();
         capture.write(dir.path()).unwrap();

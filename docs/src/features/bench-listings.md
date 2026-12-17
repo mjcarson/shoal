@@ -53,6 +53,10 @@ event calls `scan_whole`, so naming a bucket with `--event-table` lists it.
   no default object mixes, and a run whose `scan` event lists a bucket runs no default object mixes either
   (`BenchSpec::takes_default_objects`), since their puts would change the bucket under its listing. M26's exit's quick
   pass found it: its captures of the cell beside a listing ran the default mixes too.
+- **It can read the bucket before the listing**, since [F171](bench-get-pass-and-event-repeat.md): `--get-buckets`
+  gets every object the bucket describes once through each member at `One`, after the bucket is filled and before
+  the arm's clock starts, so the listing reads rows read since their nodes started, every copy resident, and puts
+  nothing.
 
 ## Design choices
 
@@ -103,4 +107,5 @@ Nothing on a node's path: a list arm is a client's listing. What a listing costs
 ## Related
 
 [F115](bench-scans.md), the scan kind and event; [F154](bench-client-scans.md), scans through client pages;
-[F159](client-listing.md), the listing it drives; [W12](../future-work/scans/performance.md).
+[F159](client-listing.md), the listing it drives; [F171](bench-get-pass-and-event-repeat.md), a get pass before
+it and a listing event repeated; [W12](../future-work/scans/performance.md).

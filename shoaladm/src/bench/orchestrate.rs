@@ -33,10 +33,10 @@ use shoal_loadgen::pick::Picker;
 use shoal_loadgen::progress::{BenchEvent, Control, Phase, Progress};
 use shoal_loadgen::scans::{ScanDriver, ScanMember, ScanPath};
 use shoal_loadgen::results::{
-    Capture, CodeFacts, DatasetFacts, DeviceShape, EventFacts, MemberMemory, NodeFacts, PacedResult, PoolShape, Provenance,
-    RunResult, SchemaFacts, SecondPhase, SecondSample, ServerSample, VerifyFacts, FORMAT,
+    Capture, CodeFacts, DatasetFacts, DeviceShape, EventFacts, GetPass, MemberGets, MemberMemory, NodeFacts, PacedResult,
+    PoolShape, Provenance, RunResult, SchemaFacts, SecondPhase, SecondSample, ServerSample, VerifyFacts, FORMAT,
 };
-use shoal_loadgen::spec::{ArmPlan, BenchSpec, BetweenArms, EventKind, Mode, OnExhaust, Override, Paced, Reads};
+use shoal_loadgen::spec::{ArmPlan, BenchSpec, BetweenArms, EventKind, Mode, OnExhaust, Override, Paced, ReadLevel, Reads};
 use shoal_loadgen::window::{KindWindow, Window, WindowSummary};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
@@ -300,6 +300,58 @@ impl Cluster {
         }
         if members.is_empty() {
             bail!("no member answered a scan's admin: {}", errors.join("; "));
+        }
+        Ok(members)
+    }
+
+    /// Every member, each by its name with a client pinned to it: the deployed nodes', or the one
+    /// address's ([F171](../../../docs/src/features/bench-get-pass-and-event-repeat.md))
+    ///
+    /// A get pass asks every member for its own copies. A client routed by topology sends a read at
+    /// `One` to whichever member it finds first while it learns where it is, so each of these is
+    /// pinned to its one member, as the driver's clients are under `--routing endpoints`. A member
+    /// that does not answer is an error, since its copies would go unread.
+    ///
+    /// # Errors
+    ///
+    /// When any member does not answer.
+    async fn pinned_members<S>(&self) -> color_eyre::Result<Vec<(String, Arc<Shoal<S>>)>>
+    where
+        S: QuerySupport + Send + Sync + 'static,
+        for<'a> <<S as QuerySupport>::ResponseKinds as Archive>::Archived: rkyv::bytecheck::CheckBytes<
+                rkyv::rancor::Strategy<
+                    rkyv::validation::Validator<
+                        rkyv::validation::archive::ArchiveValidator<'a>,
+                        rkyv::validation::shared::SharedValidator,
+                    >,
+                    rkyv::rancor::Error,
+                >,
+            >,
+    {
+        let deployment = match self {
+            Cluster::Addr { addr } => {
+                // a node started by hand, named by its address, with no credentials
+                let shoal = Shoal::<S>::builder()
+                    .endpoint(addr)
+                    .routing(shoal::client::Routing::Endpoints)
+                    .build()
+                    .await
+                    .map_err(|error| eyre!("could not connect to {addr}: {error:?}"))?;
+                return Ok(vec![(addr.clone(), Arc::new(shoal))]);
+            }
+            Cluster::Owned { deployment, .. } | Cluster::Attach { deployment } => deployment,
+        };
+        // every deployed node, by the name it was deployed as, each through a client of its own alone
+        let record = deployment.state.record()?;
+        let mut members = Vec::new();
+        for (name, node) in &record.nodes {
+            let address: std::net::IpAddr = node.address.parse()?;
+            let addr = crate::deploy::inventory::socket(address, deployment.inventory.ports.client);
+            let client = deployment
+                .connect_with::<S>(&addr, Instant::now() + CONNECT_TIMEOUT, shoal::client::Routing::Endpoints)
+                .await
+                .map_err(|error| eyre!("{name} did not answer a get pass's client: {error}"))?;
+            members.push((name.clone(), client));
         }
         Ok(members)
     }
@@ -657,6 +709,7 @@ where
         error: None,
         verify_end: None,
         preload_sheds: std::collections::BTreeMap::new(),
+        get_passes: Vec::new(),
     };
     capture.write(&ctx.dir)?;
     // everything changed on the hosts is recorded here and put back on every way out
@@ -809,6 +862,15 @@ where
             bail!("{bucket} is listed but the dataset describes none of its objects: give it a {bucket}.yaml");
         }
     }
+    // a get pass reads a schema's bucket whose objects the dataset describes, as a listing does (F171)
+    for bucket in &spec.get_buckets {
+        if !buckets.contains(&bucket.as_str()) {
+            bail!("{bucket} is not a bucket of this schema, whose buckets are {}", buckets.join(", "));
+        }
+        if !ctx.dataset.objects.iter().any(|objects| objects.bucket == *bucket) {
+            bail!("{bucket} is got but the dataset describes none of its objects: give it a {bucket}.yaml");
+        }
+    }
     // the paced stream's table is one of the dataset's, and not the only one unless object arms
     // are the main load (F80)
     if let Some(paced) = &spec.paced {
@@ -864,6 +926,8 @@ where
     // the buckets' driver beside it, made again with every reset, which leaves no object (F80)
     let mut objects: Option<ObjectDriver<Shoal<S>>> = None;
     let mut loaded = false;
+    // whether the get pass ran since the last preload (F171)
+    let mut got = false;
     let mut disturbed = false;
     let told = Told::default();
     for (index, arm) in arms.iter().enumerate() {
@@ -882,6 +946,7 @@ where
                 driver = None;
                 objects = None;
                 loaded = false;
+                got = false;
             }
         }
         // the driver, over a client of every member
@@ -1026,6 +1091,14 @@ where
                     took.as_secs_f64()
                 ));
             }
+        }
+        // the get pass, once after each preload and every put before it, leaves every copy of the
+        // named buckets' rows read before the arm's clock starts (F171)
+        if !got && !spec.get_buckets.is_empty() {
+            let pass = get_pass::<S>(ctx, &cluster, arm, progress).await?;
+            capture.get_passes.push(pass);
+            capture.write(&ctx.dir)?;
+            got = true;
         }
         let current = driver.as_ref().expect("the driver was made");
         // the main load over every table but the paced stream's, and the paced stream over that
@@ -1964,6 +2037,7 @@ where
         scan_streams: spec.scan_streams.first().copied(),
         seed: spec.seed,
         order_rows: spec.order_rows,
+        repeat: spec.event_repeat,
     })
 }
 
@@ -2013,6 +2087,76 @@ where
         }
     }
     Ok(())
+}
+
+/// Get every object the spec's get buckets describe once through each member at `One`, before an
+/// arm's clock starts, so every copy of every row is read since its node started, and put nothing
+/// ([F171](../../../docs/src/features/bench-get-pass-and-event-repeat.md))
+///
+/// Each member is asked through a client pinned to it, one member after another, every get compared
+/// with its bytes made again. What each answered is recorded and said; a get that finds nothing or
+/// fails is counted, never an error, so a capture that put a tenth of a bucket still runs.
+///
+/// # Arguments
+///
+/// * `ctx` - The run
+/// * `cluster` - The cluster whose members are asked
+/// * `arm` - The arm the pass comes before
+/// * `progress` - Where the phase and each member's line are said
+///
+/// # Errors
+///
+/// When a member does not answer its client.
+async fn get_pass<S>(
+    ctx: &Context,
+    cluster: &Cluster,
+    arm: &ArmPlan,
+    progress: &Progress,
+) -> color_eyre::Result<GetPass>
+where
+    S: QuerySupport + Send + Sync + 'static,
+    for<'a> <<S as QuerySupport>::ResponseKinds as Archive>::Archived: rkyv::bytecheck::CheckBytes<
+            rkyv::rancor::Strategy<
+                rkyv::validation::Validator<
+                    rkyv::validation::archive::ArchiveValidator<'a>,
+                    rkyv::validation::shared::SharedValidator,
+                >,
+                rkyv::rancor::Error,
+            >,
+        >,
+{
+    let spec = &ctx.spec;
+    // a client pinned to each member, by the member's name
+    let (names, clients): (Vec<String>, Vec<Arc<Shoal<S>>>) = cluster.pinned_members::<S>().await?.into_iter().unzip();
+    // the gets in flight through a member at once: the most the spec's object concurrency names, or 64
+    let concurrency = spec.concurrency.iter().copied().max().unwrap_or(64);
+    // a driver that never preloads, over the dataset's descriptions
+    let driver = ObjectDriver::new(clients, ctx.dataset.objects.clone(), ObjectPreload::Objects(1));
+    let passes = driver
+        .get_described(&spec.get_buckets, ReadLevel::One, concurrency, progress)
+        .await;
+    // what each member answered, said and kept by its name
+    let mut members = BTreeMap::new();
+    for (name, (facts, took)) in names.into_iter().zip(passes) {
+        let gets = MemberGets::from_facts(facts, took);
+        progress.log(format!(
+            "got {} objects of {} through {name} at One in {:.1}s: {} not found, {} other bytes, failed {:?}",
+            gets.gets,
+            spec.get_buckets.join(", "),
+            gets.secs,
+            gets.missing,
+            gets.mismatched,
+            gets.failed
+        ));
+        members.insert(name, gets);
+    }
+    Ok(GetPass {
+        before: arm.id.clone(),
+        run: arm.run,
+        buckets: spec.get_buckets.clone(),
+        concurrency,
+        members,
+    })
 }
 
 /// Run one arm against the cluster, with its event and the nodes' figures beside it

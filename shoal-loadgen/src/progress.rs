@@ -42,6 +42,9 @@ pub enum Phase {
     Measure,
     /// Reading back what an arm's inserts were acknowledged for
     Verify,
+    /// Getting every object some buckets describe through each member before an arm
+    /// ([F171](../../docs/src/features/bench-get-pass-and-event-repeat.md))
+    Get,
     /// Deleting what an arm put, so the next arm finds the store as the preload left it
     /// ([F94](../../docs/src/features/bench-object-endpoints.md))
     Cleanup,
@@ -68,6 +71,7 @@ impl Phase {
             Phase::Warmup => "warmup".to_string(),
             Phase::Measure => "measure".to_string(),
             Phase::Verify => "verify".to_string(),
+            Phase::Get => "get".to_string(),
             Phase::Cleanup => "cleanup".to_string(),
             Phase::Settle => "settle".to_string(),
             Phase::Teardown => "teardown".to_string(),

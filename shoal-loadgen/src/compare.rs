@@ -546,6 +546,7 @@ mod tests {
             error: None,
             verify_end: None,
             preload_sheds: std::collections::BTreeMap::new(),
+            get_passes: Vec::new(),
         }
     }
 

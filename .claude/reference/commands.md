@@ -2475,6 +2475,16 @@ cargo test -p shoal --test listings shql_list_lists_a_bucket_as_text
 cargo test -p shoal-loadgen --lib a_spec_naming_no_listing_keeps_its_digest
 cargo test -p bench-dataset --test scans a_list_kind_drives_a_buckets_listing
 cargo test -p bench-dataset --test objects a_listing_run_writes_a_capture
+# and F171: `--get-buckets` gets every object a bucket describes once through each member at `One`, through a client
+# pinned to it, after each preload and putting nothing (each member's gets in the capture's `get_passes`), and
+# `--event-repeat N` runs the scan event's whole scan N times back to back between its one `requested` and one `done`;
+# a spec naming neither keeps its digest
+cargo test -p shoal-loadgen --lib -- a_spec_naming_no_get_pass_or_repeat_keeps_its_digest \
+    a_get_pass_gets_every_described_object_through_each_endpoint
+cargo test -p shoaladm --lib -- the_get_buckets_flag_names_buckets_got_before_the_arms \
+    the_event_repeat_flag_repeats_the_scan_event
+cargo test -p bench-dataset --test objects a_get_pass
+cargo test -p bench-dataset --test scans a_repeated_scan_event_lists_twice_inside_one_during_window
 # M26's exit on the lab (2026-11-18): the reference cell beside a listing of a bucket of inline objects and of one of
 # striped objects on a side cluster `m26` (shoal-spike-scan's ListLab, its `m26-node` and `m26`), each listed alone, four
 # rounds, a pool device a host made for the run and removed after it; the tmdb node, timers and governors held and put

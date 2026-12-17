@@ -1111,7 +1111,51 @@ impl<E: ObjectEndpoint> ObjectDriver<E> {
             work.sort_unstable();
             work
         };
-        self.check_all(work, concurrency).await
+        // spread over every endpoint, at the store's default as every read back is
+        self.check_all(work, &self.clients, ReadLevel::Default, concurrency).await
+    }
+
+    /// Get every object some buckets describe, at their described sizes, once through each endpoint
+    /// in turn at a level, and compare each with its bytes made again; nothing is put
+    /// ([F171](../../docs/src/features/bench-get-pass-and-event-repeat.md))
+    ///
+    /// A member that a read at `One` is pinned to answers it from its own copy, so a pass through
+    /// every member leaves every copy of every row read since its node started. Each endpoint's gets
+    /// run on their own, one endpoint after another, so each one's time is its own. An object never
+    /// put is counted lost, which here means described and not found.
+    ///
+    /// # Arguments
+    ///
+    /// * `buckets` - The buckets, by their markers' names
+    /// * `level` - The level every get is asked at
+    /// * `concurrency` - How many gets are in flight at once through an endpoint
+    /// * `progress` - Where the phase is said
+    pub async fn get_described(
+        &self,
+        buckets: &[String],
+        level: ReadLevel,
+        concurrency: usize,
+        progress: &Progress,
+    ) -> Vec<(VerifyFacts, Duration)> {
+        progress.send(BenchEvent::Phase(Phase::Get));
+        // every object each named bucket describes, by dataset and index, at its described sizes
+        let work: Vec<(usize, Option<u64>, u64)> = self
+            .datasets
+            .iter()
+            .enumerate()
+            .filter(|(_, dataset)| buckets.contains(&dataset.bucket))
+            .flat_map(|(at, dataset)| (0..dataset.description.objects).map(move |object| (at, None, object)))
+            .collect();
+        // through each endpoint in turn, each timed on its own
+        let mut passes = Vec::with_capacity(self.clients.len());
+        for client in &self.clients {
+            let started = Instant::now();
+            let facts = self
+                .check_all(work.clone(), std::slice::from_ref(client), level, concurrency)
+                .await;
+            passes.push((facts, started.elapsed()));
+        }
+        passes
     }
 
     /// Read back a sample of what the last arm put at its size, past each namespace's preload,
@@ -1159,23 +1203,32 @@ impl<E: ObjectEndpoint> ObjectDriver<E> {
             taken += 1;
             work.push(*item);
         }
-        self.check_all(work, concurrency).await
+        // spread over every endpoint, at the store's default as every read back is
+        self.check_all(work, &self.clients, ReadLevel::Default, concurrency).await
     }
 
-    /// Read back a list of objects and compare each one's bytes
+    /// Read back a list of objects through some endpoints and compare each one's bytes
     ///
     /// # Arguments
     ///
     /// * `work` - The objects, by dataset, size and index
+    /// * `clients` - The endpoints the reads are spread over, in turn by stream
+    /// * `level` - The level every read is asked at
     /// * `concurrency` - How many reads are in flight at once
-    async fn check_all(&self, work: Vec<(usize, Option<u64>, u64)>, concurrency: usize) -> VerifyFacts {
+    async fn check_all(
+        &self,
+        work: Vec<(usize, Option<u64>, u64)>,
+        clients: &[Arc<E>],
+        level: ReadLevel,
+        concurrency: usize,
+    ) -> VerifyFacts {
         // the list shared over the streams in order
         let work = Arc::new(work);
         let cursor = Arc::new(AtomicU64::new(0));
         let facts = Arc::new(Mutex::new(VerifyFacts::default()));
         let mut handles = Vec::with_capacity(concurrency);
         for stream in 0..concurrency.max(1) {
-            let client = self.clients[stream % self.clients.len()].clone();
+            let client = clients[stream % clients.len()].clone();
             let datasets = self.datasets.clone();
             let work = work.clone();
             let cursor = cursor.clone();
@@ -1186,7 +1239,7 @@ impl<E: ObjectEndpoint> ObjectDriver<E> {
                     let Some((at, size, object)) = work.get(next).copied() else {
                         return;
                     };
-                    let checked = check(&*client, &datasets[at], size, object).await;
+                    let checked = check(&*client, &datasets[at], size, object, level).await;
                     let mut facts = facts.lock().expect("the facts");
                     facts.checked += 1;
                     match checked {
@@ -1484,7 +1537,7 @@ enum Checked {
     Failed(String),
 }
 
-/// Read an acknowledged object back and compare it with its bytes made again
+/// Read an object back at a level and compare it with its bytes made again
 ///
 /// # Arguments
 ///
@@ -1492,16 +1545,19 @@ enum Checked {
 /// * `dataset` - Its dataset
 /// * `size` - The size, or none for the description's own
 /// * `object` - Its index
+/// * `level` - The level it is read at: the store's default for a read back, which judges an
+///   acknowledged object by what the store committed whatever level the arms read at, and a get
+///   pass's own ([F171](../../docs/src/features/bench-get-pass-and-event-repeat.md))
 async fn check<E: ObjectEndpoint>(
     client: &E,
     dataset: &ObjectDataset,
     size: Option<u64>,
     object: u64,
+    level: ReadLevel,
 ) -> Checked {
     let path = object_path(dataset, size, object);
-    // an acknowledged object is judged by what the store committed, so the read back is at the
-    // store's default whatever level the arms read at
-    match client.get(dataset, &path, ReadLevel::Default).await {
+    // the object read at the level asked, and its bytes judged against the description's
+    match client.get(dataset, &path, level).await {
         Ok(bytes) if bytes == make(dataset, size, object) => Checked::Same,
         Ok(_) => Checked::Different,
         Err(error) => match error.kind {
@@ -1801,6 +1857,46 @@ mod tests {
         let asked = memory.levels.lock().unwrap().clone();
         assert!(!asked.is_empty(), "the read back read nothing");
         assert!(asked.iter().all(|entry| *entry == ("get", ReadLevel::Default)), "{asked:?}");
+    }
+
+    /// A get pass asks every described object of the buckets it names once through each endpoint, at
+    /// its level, counts the ones never put as lost, and puts nothing
+    /// ([F171](../../docs/src/features/bench-get-pass-and-event-repeat.md))
+    #[tokio::test]
+    async fn a_get_pass_gets_every_described_object_through_each_endpoint() {
+        use crate::spec::ReadLevel;
+        let one = Memory::default();
+        let (two, one) = (std::sync::Arc::new(one.another()), std::sync::Arc::new(one));
+        // 64 described, 8 of them put at their described sizes
+        let driver = super::ObjectDriver::new(vec![one.clone(), two.clone()], vec![dataset(64)], super::ObjectPreload::Objects(8));
+        driver.preload(None, 2, &crate::progress::Progress::none()).await.unwrap();
+        let held = one.objects.lock().unwrap().len();
+        assert_eq!(held, 8);
+        one.levels.lock().unwrap().clear();
+        two.levels.lock().unwrap().clear();
+        // every described object asked once through each endpoint, the 56 never put counted lost
+        let passes = driver
+            .get_described(&["Images".to_string()], ReadLevel::One, 4, &crate::progress::Progress::none())
+            .await;
+        assert_eq!(passes.len(), 2);
+        for (facts, _) in &passes {
+            assert_eq!((facts.checked, facts.lost, facts.misread), (64, 56, 0), "{facts:?}");
+            assert!(facts.errors.is_empty(), "{facts:?}");
+        }
+        // each endpoint was asked all 64 itself, every one a get at one
+        for endpoint in [&one, &two] {
+            let asked = endpoint.levels.lock().unwrap().clone();
+            assert_eq!(asked.len(), 64, "{asked:?}");
+            assert!(asked.iter().all(|entry| *entry == ("get", ReadLevel::One)), "{asked:?}");
+        }
+        // nothing was put
+        assert_eq!(one.objects.lock().unwrap().len(), held);
+        // and a bucket it does not name is not read
+        let passes = driver
+            .get_described(&["Other".to_string()], ReadLevel::One, 4, &crate::progress::Progress::none())
+            .await;
+        assert!(passes.iter().all(|(facts, _)| facts.checked == 0), "{passes:?}");
+        assert_eq!(one.levels.lock().unwrap().len(), 64);
     }
 
     /// An object not found is a miss to a read and lost to a read back, and other bytes than

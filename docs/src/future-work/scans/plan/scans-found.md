@@ -2398,13 +2398,37 @@ nodes:
       - feature: { text: "The todos entry and item 66 say what was decided, and link the recipe", test: "docs/src/appendix/todos.md", status: "met" }
   - id: "o190-beside-the-cell"
     title: "A listing of recently read rows beside the cell"
+    status: in-progress
     optional: true
-    needs: ["O190"]
+    needs: ["O190", "F171"]
     docs: ["../../../appendix/todos.md#a-listing-of-recently-read-rows-beside-the-cell"]
     description:
       why: "No lab run has put a listing that captures resident rows as their fields on the shard's loop beside the reference cell; M26's exit listed Inline after a restart, from its devices."
       what: "The cell's budget is judged on the lab beside a listing of Inline whose every object was got after the restart, before and after O190."
-      details: "Left by O190 (2026-12-06), as decided with the user, which was measured in process alone, the loop's encode-step cpu and steps past 100 µs among its figures."
+      details: "Left by O190 (2026-12-06), as decided with the user, which was measured in process alone, the loop's encode-step cpu and steps past 100 µs among its figures. Decided with the user (2026-12-17): every copy of every row got after the restart through each member at `One` (F171's `--get-buckets`), nodes at 10 GiB since every copy resident does not fit M26's 6; side A the same binary with `faults::capture_resident_whole` armed by an environment variable at the node's start; the listing repeated (F171's `--event-repeat`) so its window holds enough of the cell's reads for a p99. The harness is `shoal-spike-scan/results/o190-lab.sh`."
+    acceptance:
+      - feature: { text: "Every whole listing beside the cell lists every object of Inline once, on both sides in every round", test: "shoal-spike-scan/results/o190/README.md" }
+      - feature: { text: "Every member reads at least 99% of the listing's entries from memory on both sides, with no Resident or budget eviction pass in an arm, so the listing is of rows read since the restart", test: "shoal-spike-scan/results/o190/README.md" }
+      - perf: "After O190, W7's read clause holds at the median beside a listing of recently read Inline: the cell's read p99 during at most max(1.10 × before, before + 0.1 ms), its share of that budget at most 1.0 (w7-read-budget-share)"
+      - perf: "After O190, W7's insert clause holds at the median likewise, its share of the budget at most 1.0 (w7-insert-budget-share)"
+      - feature: { text: "Both sides are judged in the same rounds, ABBA, each figure's median, range, B/A and disjointness recorded, and any W7 miss filed as an item or an optimization", test: "shoal-spike-scan/results/o190/README.md" }
+  - id: "F171"
+    title: "F171 The bench gets every described object through each member, and repeats its scan event"
+    status: done
+    optional: true
+    docs: ["../../../features/bench-get-pass-and-event-repeat.md"]
+    description:
+      why: "The bench could not leave a bucket's rows resident as read since a restart: its object mixes draw at random and re-put their preload, and a default get warms only the leader's copy while a listing reads followers. A listing of resident rows also ends in a second or two, too short a window for the cell's p99."
+      what: "`--get-buckets` gets every described object of a bucket once through each member at `One`, after the preload and putting nothing, so every copy is resident; `--event-repeat N` runs the scan event's whole scan or listing N times back to back inside one during window."
+      details: "Built 2026-12-17 for o190-beside-the-cell, as decided with the user."
+    acceptance:
+      - unit: { text: "A spec naming neither a get pass nor a repeat digests as before and reads `event_repeat` as 1 from a file without it; each named moves the digest, leaving the arms the same", test: "shoal-loadgen/src/spec.rs::a_spec_naming_no_get_pass_or_repeat_keeps_its_digest", status: met }
+      - unit: { text: "`--get-buckets` reaches the spec and chooses no workload; an empty name or one with a slash is refused", test: "shoaladm/src/bench/args.rs::the_get_buckets_flag_names_buckets_got_before_the_arms", status: met }
+      - unit: { text: "`--event-repeat` reaches the spec, defaults to 1, and refuses 0 or a repeat with no scan event", test: "shoaladm/src/bench/args.rs::the_event_repeat_flag_repeats_the_scan_event", status: met }
+      - unit: { text: "A get pass asks every described index once through each endpoint at `One`, and puts nothing", test: "shoal-loadgen/src/objects.rs::a_get_pass_gets_every_described_object_through_each_endpoint", status: met }
+      - integration: { text: "A whole `bench run` with `--get-buckets` against a node in process gets every described object once, records it in the capture, and puts none", test: "examples/bench_dataset/tests/objects.rs::a_get_pass_run_gets_every_described_object_and_puts_none", status: met }
+      - integration: { text: "After two restarts, a run's get pass leaves every row its listing then lists resident: none read from its archive", test: "examples/bench_dataset/tests/objects.rs::a_get_pass_leaves_every_listed_row_resident", status: met }
+      - integration: { text: "A scan event repeated twice lists its bucket whole twice inside one during window, with one request and one done mark; once, as before", test: "examples/bench_dataset/tests/scans.rs::a_repeated_scan_event_lists_twice_inside_one_during_window", status: met }
   - id: "O214"
     title: "O214 A map commit writes and opens a large run's footer in one poll"
     optional: true

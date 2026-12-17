@@ -176,9 +176,11 @@ impl BenchS3Args {
             }
             None => BenchSpec::default(),
         };
-        // no table, no event, and every arm's objects deleted after it
+        // no table, no event, no get pass, and every arm's objects deleted after it
         spec.workloads.clear();
         spec.events = vec![EventKind::None];
+        spec.event_repeat = 1;
+        spec.get_buckets.clear();
         spec.between_arms = BetweenArms::Delete;
         // every flag that was given, as `bench run` lays them
         if let Some(dataset) = &self.dataset {
@@ -476,6 +478,7 @@ async fn drive(
         error: None,
         verify_end: None,
         preload_sheds: std::collections::BTreeMap::new(),
+        get_passes: Vec::new(),
     };
     capture.write(dir)?;
     let result = run_arms(&args, &spec, &dataset, credentials, &endpoints, &store_buckets, &mut capture, dir, progress, &control).await;
