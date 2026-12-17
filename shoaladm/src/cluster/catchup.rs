@@ -12,9 +12,17 @@
 //! last reported, up to a detector tick old (500 ms by default), so two nodes' reads of one poll
 //! differ by up to a tick of a steady load: the reads judged against are a poll older than the
 //! node's own, and a poll is longer than a tick.
+//!
+//! [`Judge`] is that poll by poll, shared by the bench's catch-up and shoaladm's upgrade, rollback
+//! and reconfigure, which wait on a restarted node the same way
+//! ([Resolved #483](../../../docs/src/appendix/resolved/upgrade-judged-against-the-others.md)).
 
+use shoal::Shoal;
 use shoal::serde_json::Value;
+use shoal::shared::protocol::admin::AdminKind;
+use shoal::shared::traits::QuerySupport;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// One copy of a group, as a member's `Replication` read reports it
@@ -74,13 +82,15 @@ fn copies(read: &Value) -> Vec<Copy> {
 /// members' copies of that group reported, read a poll before its own; zero is caught up. A copy
 /// installing a snapshot is at least one behind. It cannot be judged while:
 ///
-/// - nothing answered for the other members;
 /// - the node has reported no shard, or has groups still starting;
 /// - a group the other members say it hosts is missing from its report, or its copy is not up;
-/// - a group has members elsewhere and no other member reported a copy of it.
+/// - a group has members elsewhere and no other member reported a copy of it, which is every
+///   such group when nothing answered for the other members.
 ///
 /// A group whose every member is on the node is judged by its own commit, since no other copy
-/// can say more.
+/// can say more. So a node whose every group lives on it alone, as a one-node deployment's do, is
+/// judged with no other member read at all
+/// ([Resolved #483](../../../docs/src/appendix/resolved/upgrade-judged-against-the-others.md)).
 ///
 /// # Arguments
 ///
@@ -89,10 +99,6 @@ fn copies(read: &Value) -> Vec<Copy> {
 /// * `others` - The other members' `Replication` reads, taken a poll before its own
 #[must_use]
 pub fn behind(node: Uuid, itself: &Value, others: &[Value]) -> Option<u64> {
-    // with nothing read for the other members there is nothing to judge it against
-    if others.is_empty() {
-        return None;
-    }
     // a node that has not reported a shard, or still starts a group, is not back yet
     let shards = itself["shards"].as_array()?;
     if shards.is_empty() || itself["starting"].as_u64().unwrap_or(0) > 0 {
@@ -139,9 +145,88 @@ pub fn behind(node: Uuid, itself: &Value, others: &[Value]) -> Option<u64> {
     Some(worst)
 }
 
+/// Judges a node that came back, poll by poll, against what the other members' copies had
+/// committed a poll before
+///
+/// Each poll reads every other member, then the node, and judges the node against the others'
+/// reads from the poll before ([`behind`]), keeping this poll's for the next. So the first poll is
+/// never judged, and the reads judged against are always a poll older than the node's own, which
+/// holds only while a poll is longer than a member's report tick (500 ms by default).
+#[derive(Debug, Clone)]
+pub struct Judge {
+    /// The node that came back
+    node: Uuid,
+    /// What the other members that answered reported at the poll before, once there was one
+    earlier: Option<Vec<Value>>,
+}
+
+impl Judge {
+    /// A judge of a node that came back, with no poll taken yet
+    ///
+    /// # Arguments
+    ///
+    /// * `node` - The node that came back
+    #[must_use]
+    pub fn new(node: Uuid) -> Self {
+        Judge { node, earlier: None }
+    }
+
+    /// Judge one poll from its reads, and keep the other members' for the next poll
+    ///
+    /// The node's own read is judged against the other members' reads of the poll before, never
+    /// against `others_now`, so the first poll, or one whose own read failed, is unjudged.
+    ///
+    /// # Arguments
+    ///
+    /// * `others_now` - The `Replication` reads of the other members that answered at this poll
+    /// * `own` - The node's own `Replication` read at this poll, if it answered
+    pub fn judge(&mut self, others_now: Vec<Value>, own: Option<&Value>) -> Option<u64> {
+        // the node against what the others had committed at the poll before, if both were read
+        let gap = match (&self.earlier, own) {
+            (Some(earlier), Some(own)) => behind(self.node, own, earlier),
+            _ => None,
+        };
+        // and the others as they are now, for the next poll to judge against
+        self.earlier = Some(others_now);
+        gap
+    }
+
+    /// Take one poll: read every other member, then the node, and judge it
+    ///
+    /// A member that does not answer is left out of this poll, so a group it alone holds a copy
+    /// of elsewhere leaves the next poll unjudged. The node itself is read only once there is a
+    /// poll before to judge it against.
+    ///
+    /// # Arguments
+    ///
+    /// * `itself` - An admin client of the node that came back
+    /// * `others` - Admin clients of the other members
+    pub async fn sample<S>(&mut self, itself: &Arc<Shoal<S>>, others: &[Arc<Shoal<S>>]) -> Option<u64>
+    where
+        S: QuerySupport + Send + Sync + 'static,
+    {
+        // every other member that answers, read now for the next poll to judge against
+        let mut now = Vec::with_capacity(others.len());
+        for other in others {
+            if let Ok(read) = super::read(other, AdminKind::Replication).await {
+                now.push(read);
+            }
+        }
+        // the node's own copies, read after the others and only once there is a poll to judge by
+        let own = if self.earlier.is_some() {
+            super::read(itself, AdminKind::Replication).await.ok()
+        } else {
+            None
+        };
+        // judged against the poll before, keeping this poll's reads for the next
+        self.judge(now, own.as_ref())
+    }
+}
+
 #[cfg(test)]
-mod tests {
-    use super::behind;
+pub(crate) mod fixtures {
+    //! `Replication` reads as a node builds them, for the tests here and the upgrade's
+
     use shoal::serde_json::{json, Value};
     use uuid::Uuid;
 
@@ -153,7 +238,7 @@ mod tests {
     /// * `members` - The nodes its members are on
     /// * `applied` - The last index the copy applied
     /// * `committed` - The last index it was told the group committed
-    fn copy(group: u64, members: &[Uuid], applied: u64, committed: u64) -> Value {
+    pub(crate) fn copy(group: u64, members: &[Uuid], applied: u64, committed: u64) -> Value {
         // each member as the shard address the report names it by
         let members: Vec<Value> = members
             .iter()
@@ -177,7 +262,7 @@ mod tests {
     /// # Arguments
     ///
     /// * `groups` - The copies its shard reports
-    fn read(groups: Vec<Value>) -> Value {
+    pub(crate) fn read(groups: Vec<Value>) -> Value {
         // the node's own gap, as each copy reports it
         let lag_max = groups
             .iter()
@@ -197,9 +282,16 @@ mod tests {
     }
 
     /// Three nodes, the first the one that came back
-    fn nodes() -> [Uuid; 3] {
+    pub(crate) fn nodes() -> [Uuid; 3] {
         [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()]
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::{copy, nodes, read};
+    use super::{behind, Judge};
+    use shoal::serde_json::json;
 
     /// A node is behind by the most entries any copy applied short of the others' commit
     #[test]
@@ -292,9 +384,53 @@ mod tests {
         let others = [read(vec![copy(1, &all, 900, 900)])];
         let itself = read(vec![copy(1, &all, 900, 900), copy(2, &[back, c], 500, 500)]);
         assert_eq!(behind(back, &itself, &others), None);
-        // and nothing read for the others at all
+        // and nothing read for the others at all, its group having members elsewhere
         let itself = read(vec![copy(1, &all, 900, 900)]);
         assert_eq!(behind(back, &itself, &[]), None);
+    }
+
+    /// A node whose every group lives on it alone, as a one-node deployment's do, is judged by
+    /// its own commit with no other member read (item 483)
+    #[test]
+    fn a_node_whose_groups_live_on_it_alone_is_judged_with_no_other_read() {
+        let [back, _, _] = nodes();
+        // two groups on the node alone, one with two entries committed and not applied
+        let itself = read(vec![copy(1, &[back], 900, 900), copy(2, &[back], 498, 500)]);
+        assert_eq!(behind(back, &itself, &[]), Some(2));
+        // and caught up once it applied them
+        let itself = read(vec![copy(1, &[back], 900, 900), copy(2, &[back], 500, 500)]);
+        assert_eq!(behind(back, &itself, &[]), Some(0));
+        // still never while a group starts
+        let mut starting = read(vec![copy(1, &[back], 900, 900)]);
+        starting["starting"] = json!(1);
+        assert_eq!(behind(back, &starting, &[]), None);
+    }
+
+    /// A judge never judges its first poll, and judges each later one against the other members'
+    /// reads of the poll before, not its own (item 483)
+    #[test]
+    fn a_judge_reads_the_node_against_the_poll_before() {
+        let [back, b, c] = nodes();
+        let all = [back, b, c];
+        let mut judge = Judge::new(back);
+        // the first poll: the others at 1,000, and nothing before it to judge the node by
+        let first = vec![read(vec![copy(1, &all, 1_000, 1_000)])];
+        let itself = read(vec![copy(1, &all, 1_000, 1_000)]);
+        assert_eq!(judge.judge(first, Some(&itself)), None);
+        // the second: the others moved on to 1,500, the node applied the 1,000 they had committed
+        // at the first; judged against the first poll, it is caught up
+        let second = vec![read(vec![copy(1, &all, 1_500, 1_500)])];
+        assert_eq!(judge.judge(second, Some(&itself)), Some(0));
+        // the third: the others at 2,000 and the node still at 1,000; judged against the second
+        // poll's 1,500 it is 500 behind, not the 1,000 short of this poll's reads
+        let third = vec![read(vec![copy(1, &all, 2_000, 2_000)])];
+        assert_eq!(judge.judge(third, Some(&itself)), Some(500));
+        // a poll whose own read failed is unjudged, though its others' reads are kept
+        let fourth = vec![read(vec![copy(1, &all, 2_500, 2_500)])];
+        assert_eq!(judge.judge(fourth, None), None);
+        // and the poll after it is judged by them: at 2,500 it is caught up
+        let at = read(vec![copy(1, &all, 2_500, 2_500)]);
+        assert_eq!(judge.judge(Vec::new(), Some(&at)), Some(0));
     }
 
     /// A group whose every member is on the node is judged by its own commit

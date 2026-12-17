@@ -4,8 +4,9 @@
 //! ([F55](../../../docs/src/features/cluster-upgrade.md)): judge the cluster healthy, then for
 //! each node - the control leader last - push the inventory's program, run it once to prove
 //! it starts on this cpu, keep the program it replaces as `<program>.prev`, restart the unit
-//! and wait until the node is an up member again and its own groups have caught up. A node
-//! that does not come back is swapped back onto its previous program and the upgrade stops.
+//! and wait until the node is an up member again and its groups have caught up, judged against
+//! what the other members committed. A node that does not come back is swapped back onto its
+//! previous program and the upgrade stops.
 //! Activating the new wire version is the rollback point and is only done when asked.
 //!
 //! Only the program changes: the configuration, the unit, the schema and every file under the
@@ -27,6 +28,7 @@ use super::ops::{
 use super::remote::{quote, Host, SIGILL_STATUS};
 use super::render::{Entry, Layout};
 use super::state::{ClusterRecord, NodeRecord};
+use crate::cluster::catchup::Judge;
 use crate::cluster::ClusterModel;
 
 /// How many lines of a node's journal a failed upgrade prints
@@ -37,6 +39,13 @@ const JOURNAL_LINES: usize = 50;
 /// Short, because a node that does not answer is one being repaired, and waiting for it
 /// would only delay the repair.
 const BEFORE_RESTART_POLL: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How many polls in a row a restarted node has to be caught up in before the wait moves on
+///
+/// Two, as the bench's catch-up holds a node (`shoal_loadgen::events::converged`), so one poll
+/// that lands between a load's batches is not taken for the end of its catch-up
+/// ([Resolved #483](../../../docs/src/appendix/resolved/upgrade-judged-against-the-others.md)).
+const HELD_POLLS: u32 = 2;
 
 /// What a node's host said about the program it runs
 struct Installed {
@@ -161,25 +170,58 @@ pub struct BackWhen {
     pub groups: u64,
 }
 
-/// Whether a node has caught up, as it sees itself
+/// Whether a node has caught up: started as it sees itself, and judged at none behind the others
 ///
 /// A node whose control thread answers while its shards are still starting has no groups to
-/// lag behind, so writes admitted and a lag of zero say nothing on their own. Every shard it
-/// had has to have reported, with at least the groups it had, and none of them still starting
+/// lag behind, so writes admitted say nothing on their own. Every shard it had has to have
+/// reported, with at least the groups it had, and none of them still starting
 /// ([Resolved #137](../../../docs/src/appendix/resolved/upgrade-waits-for-groups.md)).
+///
+/// Its own lag (`lag_max`) is never read. A copy is told of a commit only by its leader, so a
+/// node restarted behind reads no lag until each leader reaches it, and a node under steady
+/// writes reads a few entries on most polls. What says it caught up is its copies' applied index
+/// against what the other members' copies had committed a poll before
+/// ([`crate::cluster::catchup::behind`],
+/// [Resolved #483](../../../docs/src/appendix/resolved/upgrade-judged-against-the-others.md)).
 ///
 /// # Arguments
 ///
 /// * `model` - The cluster as the node itself sees it
 /// * `back` - What the node has to show
+/// * `behind` - How many entries it was judged behind the other members, or none if unjudged
 #[must_use]
-pub fn caught_up(model: &ClusterModel, back: BackWhen) -> bool {
+pub fn caught_up(model: &ClusterModel, back: BackWhen, behind: Option<u64>) -> bool {
     // every shard reported, with every group it had, and none of them is still starting
     let started = model.shards_reporting >= back.shards.max(1)
         && model.groups >= back.groups.max(1)
         && model.starting == 0;
-    // it admits writes, none of its groups lags its leader, and none is installing a snapshot
-    started && model.default_writes == "admitted" && model.lag_max == 0 && model.installing == 0
+    // it admits writes and installs no snapshot
+    let serving = model.default_writes == "admitted" && model.installing == 0;
+    // and its copies applied what the other members had committed a poll before
+    started && serving && behind == Some(0)
+}
+
+/// Counts the polls in a row a restarted node was caught up in
+///
+/// Any poll in which it was unjudged or behind starts the count again, so the wait moves on only
+/// once it held at caught up for [`HELD_POLLS`] polls in a row.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Hold {
+    /// The polls in a row it was caught up in
+    run: u32,
+}
+
+impl Hold {
+    /// Count one poll, and say whether the node has now held at caught up long enough
+    ///
+    /// # Arguments
+    ///
+    /// * `caught_up` - Whether it was caught up at this poll
+    fn count(&mut self, caught_up: bool) -> bool {
+        // a poll unjudged or behind starts the run again
+        self.run = if caught_up { self.run + 1 } else { 0 };
+        self.run >= HELD_POLLS
+    }
 }
 
 /// What to say before a rollback, once the cluster has committed a schema
@@ -1059,6 +1101,11 @@ impl Deployment {
 
     /// Restart a node's unit and wait until it is back: active, an up member, and caught up
     ///
+    /// Caught up is judged against every other member, which is dialled once they are all up
+    /// again: each poll reads them, then the node, and judges the node's copies against what
+    /// theirs had committed a poll before. It has to hold at none behind for two polls in a row
+    /// ([Resolved #483](../../../docs/src/appendix/resolved/upgrade-judged-against-the-others.md)).
+    ///
     /// # Arguments
     ///
     /// * `record` - What the deployment recorded
@@ -1097,6 +1144,9 @@ impl Deployment {
         let unit = quote(&self.inventory.unit_name_of(name));
         let address: std::net::IpAddr = node.address.parse()?;
         let addr = super::inventory::socket(address, self.inventory.ports.client);
+        // the node by its id, which the other members' reports name its copies' members by
+        let id = Uuid::parse_str(&node.node)
+            .map_err(|error| eyre!("its recorded id {} is not a uuid: {error}", node.node))?;
         // what the node has to show to count as back: the shards and groups it had before this
         // restart if it answers now, else the cores it is configured with. a node being
         // repaired is down and answers nothing
@@ -1118,8 +1168,9 @@ impl Deployment {
             Some(name),
             &format!("restarting {}", self.inventory.unit_name_of(name)),
         );
+        let restarted = Instant::now();
         host.run(&format!("sudo -n systemctl restart {unit}"))?;
-        let deadline = Instant::now() + UP_TIMEOUT;
+        let deadline = restarted + UP_TIMEOUT;
         // the unit is running, and a failed one is failed now rather than at the deadline
         loop {
             let output = host.output(&format!("sudo -n systemctl is-active {unit}"), None)?;
@@ -1135,34 +1186,63 @@ impl Deployment {
         // the cluster sees it up again beside every other node
         let member = self.any_member_as_admin::<S>(record).await?;
         wait_for_members(&member, ids, voters).await?;
+        // every other member, whose copies' commit the node is judged against
+        let others = self
+            .others_as_admin::<S>(record, name, BEFORE_RESTART_POLL)
+            .await?;
         // and the node itself answers, admits writes, and has caught its groups up
         step(Some(name), "waiting for it to catch up");
         let itself = self.connect_as_admin::<S>(&addr, deadline).await?;
+        let mut judge = Judge::new(id);
+        let mut hold = Hold::default();
+        // the first gap it was judged at, which the closing step reports
+        let mut first = None;
         let mut last;
+        // a poll (1 s) is longer than a member's report tick (500 ms by default), which the
+        // judgment needs: the others' reads it is judged against are a poll older than its own
         loop {
+            // the other members, then the node, judged against their reads of the poll before
+            let behind = judge.sample(&itself, &others).await;
+            first = first.or(behind);
+            // and the node as it sees itself: started, admitting writes, installing nothing
             match crate::cluster::poll(&itself).await {
-                Ok(model) if caught_up(&model, back) => break,
                 Ok(model) => {
+                    // two polls in a row caught up, so one lucky poll is not taken for the end
+                    if hold.count(caught_up(&model, back, behind)) {
+                        break;
+                    }
+                    let judged = behind.map_or_else(|| "not judged".to_string(), |gap| format!("behind {gap}"));
                     last = format!(
-                        "{} of {} shards reported, {} of {} groups, {} starting, writes {}, lag {}, {} installing",
+                        "{} of {} shards reported, {} of {} groups, {} starting, writes {}, {judged}, {} installing",
                         model.shards_reporting,
                         back.shards,
                         model.groups,
                         back.groups,
                         model.starting,
                         model.default_writes,
-                        model.lag_max,
                         model.installing
                     );
                 }
-                Err(error) => last = error,
+                Err(error) => {
+                    // a poll that could not be read is no poll caught up in
+                    hold.count(false);
+                    last = error;
+                }
             }
             if Instant::now() > deadline {
                 bail!("it had not caught up after {UP_TIMEOUT:?}: {last}");
             }
             tokio::time::sleep(POLL_INTERVAL).await;
         }
-        step(Some(name), "back and caught up");
+        // what a lab run reads: how far behind it was first judged, and how long until it held
+        step(
+            Some(name),
+            &format!(
+                "back and caught up: first judged {} behind, at none {HELD_POLLS} polls in a row {:.1} s after its restart",
+                first.unwrap_or(0),
+                restarted.elapsed().as_secs_f64()
+            ),
+        );
         Ok(())
     }
 
@@ -1557,7 +1637,46 @@ mod tests {
             .contains("\"d\""));
     }
 
-    /// A node has caught up only when it admits writes, lags nothing and installs nothing
+    /// A node as it sees itself, from its own `Replication` read, admitting writes
+    ///
+    /// # Arguments
+    ///
+    /// * `replication` - The node's own `Replication` read
+    fn seen_by_itself(replication: &shoal::serde_json::Value) -> ClusterModel {
+        use shoal::serde_json::json;
+        // only the replication read and writes admitted matter to a catch up
+        let readiness = json!({ "data": { "default_writes": { "Ok": null } } });
+        ClusterModel::from_frames(&json!({}), &readiness, replication, &json!([]), &json!([]), &json!([]))
+    }
+
+    /// A node restarted behind reads no lag of its own until each leader reaches it, so its own
+    /// lag of none is no catch up: the other members committed 60,000 entries and it applied
+    /// 10,000, all it was told of (item 483)
+    #[test]
+    fn a_node_with_no_lag_of_its_own_behind_the_others_is_not_caught_up() {
+        use crate::cluster::catchup::behind;
+        use crate::cluster::catchup::fixtures::{copy, nodes, read};
+        let back = BackWhen { shards: 1, groups: 1 };
+        let [node, b, c] = nodes();
+        let all = [node, b, c];
+        // the members that stayed up, at 60,000
+        let others = [read(vec![copy(1, &all, 60_000, 60_000)]), read(vec![copy(1, &all, 60_000, 60_000)])];
+        // the node that came back, at what it was told: 10,000 applied of 10,000 committed
+        let own = read(vec![copy(1, &all, 10_000, 10_000)]);
+        let model = seen_by_itself(&own);
+        assert_eq!(model.lag_max, 0);
+        // 50,000 entries behind its group is not caught up
+        let gap = behind(node, &own, &others);
+        assert_eq!(gap, Some(50_000));
+        assert!(!caught_up(&model, back, gap), "a node 50,000 entries behind the others was taken for caught up");
+        // and once it applied the 60,000 they had committed, it is
+        let own = read(vec![copy(1, &all, 60_000, 60_000)]);
+        let model = seen_by_itself(&own);
+        assert!(caught_up(&model, back, behind(node, &own, &others)));
+    }
+
+    /// A node has caught up only when it admits writes, is judged at none behind the other
+    /// members and installs nothing; unjudged is never caught up (items 137, 483)
     #[test]
     fn caught_up_needs_no_lag_and_no_install() {
         let back = BackWhen {
@@ -1567,15 +1686,38 @@ mod tests {
         let mut model = healthy();
         model.shards_reporting = 6;
         model.groups = 36;
-        assert!(caught_up(&model, back));
+        assert!(caught_up(&model, back, Some(0)));
+        // judged behind the others
+        assert!(!caught_up(&model, back, Some(3)));
+        // not judged at all
+        assert!(!caught_up(&model, back, None));
+        // its own lag is never read: a few entries under steady writes is no reason to wait
         model.lag_max = 3;
-        assert!(!caught_up(&model, back));
+        assert!(caught_up(&model, back, Some(0)));
         model.lag_max = 0;
         model.installing = 1;
-        assert!(!caught_up(&model, back));
+        assert!(!caught_up(&model, back, Some(0)));
         model.installing = 0;
         model.default_writes = "unknown".to_string();
-        assert!(!caught_up(&model, back));
+        assert!(!caught_up(&model, back, Some(0)));
+    }
+
+    /// The wait moves on only after two polls in a row caught up, and any poll unjudged or behind
+    /// starts the count again (item 483)
+    #[test]
+    fn the_wait_moves_on_after_two_polls_in_a_row_at_none() {
+        let mut hold = Hold::default();
+        // one poll caught up is not enough
+        assert!(!hold.count(true));
+        // a poll unjudged or behind between two caught up ones starts the run again
+        assert!(!hold.count(false));
+        assert!(!hold.count(true));
+        // two in a row is
+        assert!(hold.count(true));
+        // and a miss after it starts the count again
+        assert!(!hold.count(false));
+        assert!(!hold.count(true));
+        assert!(hold.count(true));
     }
 
     /// A node whose shards are still starting has not caught up, whatever its lag says (item 137)
@@ -1590,22 +1732,22 @@ mod tests {
         };
         // the control thread answers and no shard has reported: zero lag, zero groups
         let mut model = healthy();
-        assert!(!caught_up(&model, back));
+        assert!(!caught_up(&model, back, Some(0)));
         // some shards reported
         model.shards_reporting = 4;
         model.groups = 24;
-        assert!(!caught_up(&model, back));
+        assert!(!caught_up(&model, back, Some(0)));
         // every shard reported, and some groups are still starting
         model.shards_reporting = 6;
         model.groups = 36;
         model.starting = 5;
-        assert!(!caught_up(&model, back));
+        assert!(!caught_up(&model, back, Some(0)));
         // every group is up
         model.starting = 0;
-        assert!(caught_up(&model, back));
+        assert!(caught_up(&model, back, Some(0)));
         // a repair, where nothing was known before: one shard and one group at least
         let unknown = BackWhen { shards: 1, groups: 1 };
-        assert!(!caught_up(&healthy(), unknown));
+        assert!(!caught_up(&healthy(), unknown, Some(0)));
     }
 
     /// Only a version every member speaks and that is above the activated one is activated

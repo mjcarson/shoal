@@ -839,12 +839,28 @@ nodes:
           points: [[100, null, 7.9], [1024, null, 8.3], [65536, null, 8.1], [16777216, null, 7.9]]
   - id: "I483"
     title: "Item 483: an upgrade's wait takes a node's own lag of none for caught up"
+    status: in-progress
     needs: ["I379"]
-    docs: ["../../../appendix/known-issues.md#483-shoaladms-upgrade-rollback-and-reconfigure-take-a-nodes-own-lag-of-none-for-caught-up"]
+    docs: ["../../../appendix/resolved/upgrade-judged-against-the-others.md"]
     description:
       why: "shoaladm's upgrade, rollback and reconfigure move to the next node once a restarted node reports no lag of its own, which a node behind reads until each of its groups' leaders reaches it."
-      what: "The rolling wait judges a restarted node by its copies' applied index against what the other members' copies committed, as the bench's catch-up does since I379."
-      details: "Found by I379's fix (2026-12-04), by reading the source; not reproduced. A copy's `committed` is the leader's commit as last sent to it, so `upgrade::caught_up`'s `lag_max == 0` passes a node not yet reached. Fix direction: `restart_and_wait` takes `crate::cluster::catchup::behind` over an admin client of every other member, read a poll before the node."
+      what: "The rolling wait judges a restarted node by its copies' applied index against what the other members' copies committed a poll before, through the bench's catch-up judgment (`cluster::catchup::Judge`), and moves on after two polls in a row at none; the node's own `lag_max` is no longer read."
+      details: "Found by I379's fix (2026-12-04), by reading the source. Reproduced (2026-12-17) by a unit test against the unfixed tree: a node at 10,000 applied of 10,000 committed, the others at 60,000, read as caught up. A copy's `committed` is the leader's commit as last sent to it, so `upgrade::caught_up`'s `lag_max == 0` passed a node not yet reached, and under steady writes could revert a healthy one. Built: the bench's loop became `Judge` (`sample` reads every other member then the node, `judge` is the pure step), the admin read moved to `crate::cluster::read`, `behind` judges a node whose groups live on it alone with no other read (a one-node deployment), `caught_up` takes the judged gap in place of `lag_max`, and `restart_and_wait` dials every other member once all are up (`Deployment::others_as_admin`) and holds for two polls in a row (`HELD_POLLS`). Its lab record is `shoal-spike-scan/results/i483/`."
+    acceptance:
+      - unit: "A node with no lag of its own, behind the others' commit, is not caught up"
+        status: met
+        test: "shoaladm/src/deploy/upgrade.rs::tests::a_node_with_no_lag_of_its_own_behind_the_others_is_not_caught_up"
+      - unit: "The wait moves on only after two polls in a row at none"
+        status: met
+        test: "shoaladm/src/deploy/upgrade.rs::tests::the_wait_moves_on_after_two_polls_in_a_row_at_none"
+      - unit: "The judgment is against the others' reads of the poll before"
+        status: met
+        test: "shoaladm/src/cluster/catchup.rs::tests::a_judge_reads_the_node_against_the_poll_before"
+      - unit: "A node whose groups live on it alone is judged with no other read"
+        status: met
+        test: "shoaladm/src/cluster/catchup.rs::tests::a_node_whose_groups_live_on_it_alone_is_judged_with_no_other_read"
+      - integration: "On the lab under rw50, the fixed wait holds a restarted titan until it is judged at none, where the build before moved on while it was behind"
+        test: "shoal-spike-scan/results/i483/README.md"
   - id: "I379"
     title: "Item 379: a bench's restart timed on a survivor"
     status: done

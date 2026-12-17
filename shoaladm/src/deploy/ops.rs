@@ -2395,6 +2395,57 @@ impl Deployment {
         self.any_member_as(record, true).await
     }
 
+    /// Connect to every deployed node but one as the cluster's admin, keeping those that answer
+    ///
+    /// What an upgrade's wait judges a restarted node against: every other member's copies
+    /// ([Resolved #483](../../../docs/src/appendix/resolved/upgrade-judged-against-the-others.md)).
+    /// A node that does not answer within `wait` is left out, not an error.
+    ///
+    /// # Arguments
+    ///
+    /// * `record` - The cluster record
+    /// * `name` - The node to leave out, by its inventory name
+    /// * `wait` - How long to keep trying each node
+    ///
+    /// # Errors
+    ///
+    /// When a recorded address is not an address.
+    pub async fn others_as_admin<S>(
+        &self,
+        record: &ClusterRecord,
+        name: &str,
+        wait: Duration,
+    ) -> color_eyre::Result<Vec<Arc<Shoal<S>>>>
+    where
+        S: QuerySupport + Send + Sync + 'static,
+        for<'a> <<S as QuerySupport>::ResponseKinds as Archive>::Archived:
+            rkyv::bytecheck::CheckBytes<
+                rkyv::rancor::Strategy<
+                    rkyv::validation::Validator<
+                        rkyv::validation::archive::ArchiveValidator<'a>,
+                        rkyv::validation::shared::SharedValidator,
+                    >,
+                    rkyv::rancor::Error,
+                >,
+            >,
+    {
+        let mut others = Vec::with_capacity(record.nodes.len().saturating_sub(1));
+        for (other, node) in &record.nodes {
+            // the node itself is the one judged, never one judged against
+            if other == name {
+                continue;
+            }
+            // each other node's client address, tried until its short deadline
+            let address: std::net::IpAddr = node.address.parse()?;
+            let addr = super::inventory::socket(address, self.inventory.ports.client);
+            // one that does not answer is left out of every poll
+            if let Ok(shoal) = self.connect_as_admin::<S>(&addr, Instant::now() + wait).await {
+                others.push(shoal);
+            }
+        }
+        Ok(others)
+    }
+
     /// Connect to whichever deployed node answers first
     ///
     /// # Arguments

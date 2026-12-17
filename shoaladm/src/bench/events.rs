@@ -26,7 +26,7 @@
 
 use color_eyre::eyre::{bail, eyre};
 use shoal::serde_json::Value;
-use shoal::shared::protocol::admin::{AdminKind, AdminOutcome, AdminRequest};
+use shoal::shared::protocol::admin::{AdminKind, AdminRequest};
 use shoal::shared::traits::QuerySupport;
 use shoal::Shoal;
 use shoal_loadgen::driver::ArmClock;
@@ -40,8 +40,8 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use super::hosts::{dropin_path, remove_dropin_script, Change, Restore};
-use crate::cluster::catchup::behind;
-use crate::cluster::{ClusterAction, Follow};
+use crate::cluster::catchup::Judge;
+use crate::cluster::{read, ClusterAction, Follow};
 use crate::deploy::ops::AdminLogin;
 use crate::deploy::remote::{quote, Host};
 
@@ -214,8 +214,10 @@ async fn bring_back(target: &str, unit: &str, restore: &Arc<Mutex<Restore>>) -> 
 /// The node is dialed once it answers again, on a connection of its own as shoaladm's upgrade
 /// waits on one. Each second every other member's `Replication` read is taken, then the node's
 /// own, and a sample is how many entries its copies applied short of what the others' copies had
-/// committed a poll before ([`behind`]); caught up is two samples in a row at none, the node within
-/// a poll of its groups. A read is its node's last report, up to a detector tick old, so the reads
+/// committed a poll before ([`Judge`], which shoaladm's upgrade judges a restarted node by too
+/// since [Resolved #483](../../../docs/src/appendix/resolved/upgrade-judged-against-the-others.md),
+/// unchanged here); caught up is two samples in a row at none, the node within a poll of its
+/// groups. A read is its node's last report, up to a detector tick old, so the reads
 /// of one poll differ by that much of a steady load and are never judged against each other. A
 /// second it cannot be judged in, the first, a group still starting or a member unread, leaves no
 /// sample. A member's own lag never says whether the node caught up: a copy is told of a commit
@@ -260,30 +262,19 @@ where
         .await
         .map_err(|error| eyre!("{node} did not answer after its restart: {error}"))?;
     let mut samples = Vec::new();
-    // what the members that stayed up had committed at the poll before, which the node is judged
-    // against: a member's read is its shards' last report, up to a detector tick old, so two reads
-    // of one poll differ by that much of a steady load
-    let mut earlier: Option<Vec<shoal::serde_json::Value>> = None;
+    // the node judged against what the members that stayed up had committed at the poll before:
+    // a member's read is its shards' last report, up to a detector tick old, so two reads of one
+    // poll differ by that much of a steady load
+    let mut judge = Judge::new(node);
     while clock.started().elapsed() < deadline {
-        // the members that stayed up, read now for the next poll to judge against
-        let mut others = Vec::with_capacity(returning.others.len());
-        for other in &returning.others {
-            if let Ok(read) = read(other, AdminKind::Replication).await {
-                others.push(read);
+        // the members that stayed up, then the node's own copies, judged a poll apart
+        if let Some(gap) = judge.sample(&itself, &returning.others).await {
+            samples.push((clock.elapsed_ms(), gap));
+            // two samples in a row at none is the end of its catch-up
+            if converged(&samples).is_some() {
+                break;
             }
         }
-        // the node's own copies, judged against what the others had committed a poll ago
-        if let Some(earlier) = &earlier {
-            if let Ok(own) = read(&itself, AdminKind::Replication).await {
-                if let Some(gap) = behind(node, &own, earlier) {
-                    samples.push((clock.elapsed_ms(), gap));
-                    if converged(&samples).is_some() {
-                        break;
-                    }
-                }
-            }
-        }
-        earlier = Some(others);
         tokio::time::sleep(POLL).await;
     }
     let converged_ms = converged(&samples);
@@ -605,32 +596,6 @@ struct PoolDevice {
     failed: bool,
     /// Whether it places now: on the map, in an era that has not ended
     placed: bool,
-}
-
-/// Read one of the cluster's admin views
-///
-/// # Arguments
-///
-/// * `admin` - A client of a member
-/// * `kind` - The read
-async fn read<S>(admin: &Arc<Shoal<S>>, kind: AdminKind) -> color_eyre::Result<Value>
-where
-    S: QuerySupport + Send + Sync + 'static,
-{
-    let name = kind.name();
-    let response = admin
-        .admin(&AdminRequest {
-            op: Uuid::new_v4(),
-            expected_version: 0,
-            kind,
-        })
-        .await
-        .map_err(|error| eyre!("{name}: {error:?}"))?;
-    match response.outcome {
-        Ok(AdminOutcome::Read(value)) => Ok(value),
-        Ok(other) => Err(eyre!("{name} answered {other:?}")),
-        Err(error) => Err(eyre!("{name}: {} ({:?})", error.msg, error.code())),
-    }
 }
 
 /// A node's pool devices, from its member's report and the committed pool map

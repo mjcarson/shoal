@@ -63,15 +63,18 @@ europa restarted at 08:19:53).
 ## Still open
 
 - A node being repaired has no pre-restart counts, so the wait falls back to its configured cores
-  and one group. If `resources.cores` is unset, a repair could still move on once one shard has
-  reported with no group starting.
+  and one group. If `resources.cores` is unset, a repair could ~~still move on once one shard has
+  reported with no group starting~~ move on with fewer shards than it had. Since
+  [Resolved #483](upgrade-judged-against-the-others.md) it also has to report every group the other
+  members say it hosts, each judged caught up against their copies, so only a node whose groups no
+  other member reports is held by the configured cores alone.
 
 ## Tests
 
 | Test | What breaks if this is reverted |
 | --- | --- |
 | `a_node_still_starting_its_shards_has_not_caught_up` (`shoaladm/src/deploy/upgrade.rs`) | A node with no shard reported, some shards reported, or groups still starting is judged caught up |
-| `caught_up_needs_no_lag_and_no_install` (`shoaladm/src/deploy/upgrade.rs`) | Lag, an install or refused writes stop being checked |
+| `caught_up_needs_no_lag_and_no_install` (`shoaladm/src/deploy/upgrade.rs`) | ~~Lag~~ Being judged behind the other members or not judged ([Resolved #483](upgrade-judged-against-the-others.md)), an install or refused writes stop being checked |
 
 ## Related
 

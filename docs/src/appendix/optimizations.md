@@ -5343,7 +5343,9 @@ the cpu a partition, which is what O149 was filed for.
 **How a restart was timed.** By `reconfigure --force` on hyperion inside the cell's measured window, which
 stops the node with SIGTERM, starts it, and waits until the node itself has every shard and group up, admits
 writes, ~~lags its leaders by nothing~~ reports no lag of its own (a copy is told of a commit only by its
-leader, so this need not mean it caught up, [item 483](known-issues.md#483-shoaladms-upgrade-rollback-and-reconfigure-take-a-nodes-own-lag-of-none-for-caught-up))
+leader, so this need not have meant it caught up, and the five seconds are the wait's, not a measured catch-up;
+since [Resolved #483](resolved/upgrade-judged-against-the-others.md) the wait judges the node against the other
+members' copies instead)
 and installs no snapshot (shoaladm's rule since
 [Resolved #137](resolved/upgrade-waits-for-groups.md)). The bench's `kill` event was not used, for two
 reasons. The bench never takes a node of an attached cluster down. And its catch-up reads the lag a member

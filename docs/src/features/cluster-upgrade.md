@@ -56,13 +56,21 @@ upgrade, rebuild it (or point `server:` at another build) and run `upgrade`.
      - until every recorded node is an up member again, with the voters bootstrap asked for (the
        wait `bootstrap` and `add` use);
      - until **the node itself** answers and reports `caught_up`: default writes admitted,
-       `lag_max == 0` and no snapshot installing. `Readiness` and `Replication` are node-local,
+       ~~`lag_max == 0`~~ and no snapshot installing. `Readiness` and `Replication` are node-local,
        so this is the restarted node's own view, not a peer's. **Since
        [Resolved #137](../appendix/resolved/upgrade-waits-for-groups.md)** it also has to report
        as many shards and groups as it did before the restart (read just before it, or its
        configured cores and one group for a node being repaired), with none still starting.
        ~~Those three alone passed a node whose shards had not started, since zero groups lag
        nothing.~~
+     - **and, since [Resolved #483](../appendix/resolved/upgrade-judged-against-the-others.md),
+       until its copies are judged caught up against every other member**, two polls in a row.
+       Once every member is up it dials each other node as the admin, and every second reads
+       their `Replication`, then the node's, and judges each of the node's copies' `applied`
+       against the largest `committed` the others' copies reported a poll before
+       (`cluster::catchup::Judge`, the bench's catch-up judgment). ~~Its own `lag_max == 0`~~ is
+       no longer read: a copy is told of a commit only by its leader, so a node restarted behind
+       read none.
    - **If the node does not come back**, swap `.prev` back in, the file with it, restart, and wait again. Then
      stop the upgrade with an error that names:
      - the node and the step it failed at;
@@ -146,15 +154,18 @@ upgrade, rebuild it (or point `server:` at another build) and run `upgrade`.
   between. The defaults are minutes and a restart is seconds, but nothing checks this.
 - **`.prev` is one generation.** Two upgrades without a rollback between them leave the first
   build nowhere on the host.
-- **`caught_up` wants `lag_max == 0`.** A node under steady write load can show a lag of a few
+- ~~**`caught_up` wants `lag_max == 0`.** A node under steady write load can show a lag of a few
   entries on most polls. The wait polls once a second for three minutes, so a single zero is
   enough, but a heavily loaded cluster could time out and revert a healthy node. **And a zero
   need not mean caught up:** a copy is told of a commit only by its group's leader, so a node
   restarted behind reads no lag until each leader reaches it, and the wait can move on to the
-  next node while this one is behind
-  ([item 483](../appendix/known-issues.md#483-shoaladms-upgrade-rollback-and-reconfigure-take-a-nodes-own-lag-of-none-for-caught-up)).
-  The bench's catch-up judges a node against the other members' copies instead
-  ([Resolved #209, #379](../appendix/resolved/bench-catch-up-on-the-victim.md)).
+  next node while this one is behind (item 483).~~ **Since
+  [Resolved #483](../appendix/resolved/upgrade-judged-against-the-others.md) the wait judges the
+  node against the other members' copies**, as the bench's catch-up does
+  ([Resolved #209, #379](../appendix/resolved/bench-catch-up-on-the-victim.md)), and never reads
+  its own lag, so neither the early move nor the revert under load is left. What is left:
+  caught up means within a poll (a second) of its groups, a member that stops answering
+  mid-wait is not dialled again, and the wait adds at least two seconds a node.
 - **After an activation, `--rollback` fails.** The older build refuses to start below the
   activated wire version. The wait fails and the swap is reverted, so the node comes back on
   the new build, and the error explains why. The same holds after an `ExtendSchema`, for a
@@ -170,9 +181,11 @@ upgrade, rebuild it (or point `server:` at another build) and run `upgrade`.
   a pair ([Resolved #267, 268](../appendix/resolved/upgrade-keeps-the-file.md)).
 - **Every replacement is a rename**, and every rename is within the program's own directory, so
   a crash leaves one whole program at the path the unit runs.
-- **One node at a time, and the next starts only once the last is `caught_up` as it sees
-  itself**, with every shard and group it had back and none starting, and every recorded node is
-  up with the voters.
+- **One node at a time, and the next starts only once the last is `caught_up`** ~~as it sees
+  itself~~, with every shard and group it had back and none starting, judged at none behind the
+  other members' copies two polls in a row
+  ([Resolved #483](../appendix/resolved/upgrade-judged-against-the-others.md)), and every recorded
+  node is up with the voters.
 - **An upgrade never activates unless `--activate` was given, and a rollback never does.**
 - **`stage` and `upgrade` push and install the program through the same two functions**
   (`push_binary`, `install_binary`), so a digest check added to one is in both.
@@ -180,7 +193,9 @@ upgrade, rebuild it (or point `server:` at another build) and run `upgrade`.
 ## Performance
 
 None claimed. A node is down for its restart and its catch-up: about the length of a
-`systemctl restart`, plus however long its groups take to reach their leaders. The push costs
+`systemctl restart`, plus however long its groups take to reach their leaders. Since
+[Resolved #483](../appendix/resolved/upgrade-judged-against-the-others.md) the wait adds at least
+two one-second polls a node, since the first is never judged and caught up has to hold twice. The push costs
 what `stage`'s did, once per node.
 
 ## Tests
@@ -189,7 +204,10 @@ what `stage`'s did, once per node.
 | --- | --- | --- |
 | `an_unhealthy_cluster_is_refused_by_name` | `shoaladm/src/deploy/upgrade.rs` | A node is restarted while another is down or leaving, writes are refused, a set is short a copy, or a plan is moving data |
 | `the_leader_is_upgraded_last` | `shoaladm/src/deploy/upgrade.rs` | The leader is restarted mid-run, a narrowed run restarts other nodes, or a typo in a node name is ignored |
-| `caught_up_needs_no_lag_and_no_install` | `shoaladm/src/deploy/upgrade.rs` | The next node is restarted while this one is still behind its leaders |
+| `caught_up_needs_no_lag_and_no_install` | `shoaladm/src/deploy/upgrade.rs` | The next node is restarted while this one is judged behind the other members, or not judged at all |
+| `a_node_with_no_lag_of_its_own_behind_the_others_is_not_caught_up` | `shoaladm/src/deploy/upgrade.rs` | A node at no lag of its own, 50,000 entries behind the others' commit, is taken for caught up (Resolved #483) |
+| `the_wait_moves_on_after_two_polls_in_a_row_at_none` | `shoaladm/src/deploy/upgrade.rs` | One poll at none moves the upgrade on (Resolved #483) |
+| `a_judge_reads_the_node_against_the_poll_before` | `shoaladm/src/cluster/catchup.rs` | The node is judged on the first poll, or against the others' reads of its own poll (Resolved #483) |
 | `only_a_higher_common_version_is_activated` | `shoaladm/src/deploy/upgrade.rs` | `--activate` sends a version a member does not speak, or one already activated |
 | `upgrade_parses_its_nodes_and_refuses_a_forced_rollback` | `shoaladm/src/cli.rs` | The node list is not positional, or a rollback can activate |
 | `a_cluster_extends_to_a_schema_every_member_holds` | `shoaladm/src/cluster/model.rs` | `--activate` sends `ExtendSchema` before every member not removed runs a build that holds it, to a schema no member holds, or to the committed one (F93) |

@@ -973,27 +973,6 @@ preferred-leader rule could weigh as it weighs a member's `lead_weight`; or have
 chunk work to a member with a store, as a forward. Refusing the configuration would refuse a node that serves tables
 only beside nodes that serve objects.
 
-### 483. shoaladm's upgrade, rollback and `reconfigure` take a node's own lag of none for caught up
-
-`shoaladm/src/deploy/upgrade.rs`, `caught_up` and `restart_and_wait`
-
-**Low**, an operator's wait, not the engine's. An upgrade, a rollback or a `reconfigure` restarts one node at a time and
-moves to the next once the node itself is `caught_up`: every shard reported with every group, none starting, writes
-admitted, no snapshot installing and `lag_max == 0`. That last is the node's own committed-to-applied gap, and a copy's
-`committed` is the commit its group's leader last sent it (`cluster_committed`, the `GroupReport` build in
-`shoal-core/src/server/shard/groups.rs`). So a node restarted behind reads no lag until each of its groups' leaders has
-reached it, and the wait can move on to the next node while this one is still behind: a rolling restart that takes the
-next node down before this one caught up. Under steady writes the same figure is a few entries on most polls, which the
-upgrade page already names as a limitation ([Cluster upgrade](../features/cluster-upgrade.md#limitations)).
-
-**Established by reading the source**, while
-[Resolved #209, #379](resolved/bench-catch-up-on-the-victim.md) fixed the bench's catch-up, which had the same question
-asked of the wrong node. Not reproduced.
-
-**Fix direction:** judge the node as the bench now does, by `crate::cluster::catchup::behind`: each of its copies'
-applied index against the largest commit the other members' copies reported a poll before its own, through a client
-of every other member.
-
 ### 485. A segment merge onto a corrupt record under the workspace's load does not quarantine its copy within 30 s
 
 `shoal/tests/cluster_fixture.rs`, `a_segment_merge_onto_a_corrupt_record_has_its_copy_repaired`

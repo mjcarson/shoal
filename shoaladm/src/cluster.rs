@@ -91,6 +91,43 @@ where
     Ok(model)
 }
 
+/// Read one of the cluster's admin views
+///
+/// Shared by the bench's events and the catch-up's [`catchup::Judge`], so one read means the same
+/// to both.
+///
+/// # Arguments
+///
+/// * `admin` - A client of a member
+/// * `kind` - The read
+///
+/// # Errors
+///
+/// When the read was not sent, was refused, or was answered with something other than a read.
+pub async fn read<S>(admin: &Arc<Shoal<S>>, kind: shoal::shared::protocol::admin::AdminKind) -> color_eyre::Result<shoal::serde_json::Value>
+where
+    S: QuerySupport + Send + Sync + 'static,
+{
+    use color_eyre::eyre::eyre;
+    use shoal::shared::protocol::admin::{AdminOutcome, AdminRequest};
+    // the read's name, for every error it can end in
+    let name = kind.name();
+    let response = admin
+        .admin(&AdminRequest {
+            op: Uuid::new_v4(),
+            expected_version: 0,
+            kind,
+        })
+        .await
+        .map_err(|error| eyre!("{name}: {error:?}"))?;
+    // only a read's answer is the view
+    match response.outcome {
+        Ok(AdminOutcome::Read(value)) => Ok(value),
+        Ok(other) => Err(eyre!("{name} answered {other:?}")),
+        Err(error) => Err(eyre!("{name}: {} ({:?})", error.msg, error.code())),
+    }
+}
+
 /// Poll the frames a cluster tab draws, and the leader's figures under them when the node
 /// answers them
 ///

@@ -73,10 +73,14 @@ a poll before it.
   others had committed a poll (a second) before is within a poll of its group, which holds under a
   load and does not hold for a node seconds behind.
 - A copy installing a snapshot is at least one behind.
-- **A poll is not judged** while nothing was read of the others, while the node has reported no shard
+- **A poll is not judged** while ~~nothing was read of the others,~~ the node has reported no shard
   or has groups starting, while a group the others say it hosts is missing from its report or not
   up, or while a group with members elsewhere was reported by none of them.
-- A group whose every member is on the node is judged by its own commit.
+- A group whose every member is on the node is judged by its own commit. ~~A poll that read no
+  other member was refused before that rule was reached.~~ Since
+  [Resolved #483](upgrade-judged-against-the-others.md) it reaches it, so a node whose every group
+  lives on it alone is judged with no other read; a group with members elsewhere is unjudged then,
+  as before.
 
 It is the rule shoal-bench's catch-up arms have judged a returning node by since
 [F43](../../features/node-recovery.md) (`shoal-bench/src/workloads/harness/catchup.rs`), against
@@ -110,7 +114,8 @@ is one path.
 
 - **`upgrade::caught_up` on the returning node**, item 379's fix direction. It reads the node's own
   committed-to-applied gap, which says nothing until each leader reaches the node and is a few
-  entries under load, as the cause says. It is filed against the upgrade as item 483.
+  entries under load, as the cause says. It was filed against the upgrade as item 483, since
+  [resolved](upgrade-judged-against-the-others.md) by giving the upgrade this judgment.
 - **The leaders' view of each follower's matched index.** openraft's leader knows it, and it would be
   the exact figure, but no report carries it. Adding it moves a report every node sends and every
   build reads, for a measurement the other copies' `committed` already bounds within a poll.
@@ -142,10 +147,11 @@ is one path.
 
 ## Still open
 
-- **shoaladm's upgrade, rollback and `reconfigure` still wait on a node's own gap**
-  (`upgrade::caught_up`), with the same weakness
-  ([item 483](../known-issues.md#483-shoaladms-upgrade-rollback-and-reconfigure-take-a-nodes-own-lag-of-none-for-caught-up)).
-  The judgment here lives under `cluster` so the upgrade can take it up.
+- ~~**shoaladm's upgrade, rollback and `reconfigure` still wait on a node's own gap**
+  (`upgrade::caught_up`), with the same weakness (item 483). The judgment here lives under `cluster`
+  so the upgrade can take it up.~~ Resolved by
+  [#483](upgrade-judged-against-the-others.md): the upgrade's wait takes this judgment through
+  `cluster::catchup::Judge`, which the event's `catch_up` takes too.
 - A sample is a lower bound. When only some of a group's other copies answer, the largest commit among
   them may be under the leader's, and the node is judged against that.
 - **Caught up means within a poll of its groups**, a second of commits, not level with them: a node
@@ -162,7 +168,7 @@ is one path.
 | `cluster::catchup::tests::the_survivors_lag_says_nothing_of_the_victim` | The defect's shape: survivors and node both at a `lag_max` of zero, the node 50,000 behind |
 | `cluster::catchup::tests::a_group_it_should_host_and_does_not_report_is_unjudged` | A group missing or not up, a group starting, or no shard reported, is never caught up |
 | `cluster::catchup::tests::an_installing_copy_is_never_caught_up` | A copy installing a snapshot is at least one behind |
-| `cluster::catchup::tests::a_group_no_other_copy_answered_is_unjudged` | A group no other member reported, or no other member read, leaves the poll unjudged |
+| `cluster::catchup::tests::a_group_no_other_copy_answered_is_unjudged` | A group with members elsewhere that no other member reported, or no other member read, leaves the poll unjudged |
 | `cluster::catchup::tests::a_group_with_no_copy_elsewhere_is_judged_by_its_own_commit` | A group on the node alone is judged by its own commit |
 | `deploy::ops::tests::an_admin_login_never_prints_its_password` | The login carried to the event's task prints its principal and never its password |
 

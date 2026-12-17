@@ -809,6 +809,7 @@
   - [480. Long views scroll to their end](appendix/resolved/long-views-scroll-to-their-end.md)
   - [481. A fragment's lone row held once](appendix/resolved/fragment-row-held-once.md)
   - [482. Standalone updates judged in turn](appendix/resolved/updates-judged-in-turn.md)
+  - [483. An upgrade judged against the others](appendix/resolved/upgrade-judged-against-the-others.md)
   - [484. An order index's page reads counted](appendix/resolved/order-index-page-reads-counted.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)
 - [Review, August 2026](appendix/review-2026-08.md)
