@@ -67,4 +67,22 @@ on a cluster bootstrapped and loaded fresh.
 
 ## Amended after the quick pass
 
-(Before any round: the quick pass's figures that set N, and any prediction it changed, with its reason.)
+The quick pass (`QUICK=1`, 2026-12-17 07:43 to 07:51 UTC: one round, side A then side B, the full bucket, 5 s of
+warmup and 15 measured, one listing an arm; [lab-quick-report.md](lab-quick-report.md)) ran every step, and the checks
+that had to hold before any round held:
+
+- each arm's nodes ran the environment its label names (`env/o190q-r1-*.txt`);
+- side A walked 16,720 bytes an entry and side B 336, on every member;
+- every member read every entry from memory, and nothing was evicted by the process's memory, a shard's budget or a
+  floor;
+- every member's get pass got all 262,144 objects, none missing.
+
+**N is 50.** A whole listing of the resident rows took 0.6 s on side B and 0.7 s on side A beside the cell
+(262,144 entries, about 348,000 a second, the window 0.75 s), so one listing's window held about 6,500 of the cell's
+reads. Fifty back to back make side B's window about 30 s, the arms run with `EVENT_REPEAT=50`.
+
+No prediction is changed. Three already read differently in the one round, and are judged on the rounds as written:
+
+- prediction 3 said 40 s or more for a Zen1 member's get pass, and it took 37.4 to 39.4 s, about 113 MB/s;
+- prediction 6 said side B lists 1.2 to 2 times as fast, and both sides listed at the same rate in the one round;
+- prediction 10 said 1 to 4 s for a whole listing, and it took 0.6 to 0.7 s.
