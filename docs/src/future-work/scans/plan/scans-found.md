@@ -839,13 +839,13 @@ nodes:
           points: [[100, null, 7.9], [1024, null, 8.3], [65536, null, 8.1], [16777216, null, 7.9]]
   - id: "I483"
     title: "Item 483: an upgrade's wait takes a node's own lag of none for caught up"
-    status: in-progress
+    status: done
     needs: ["I379"]
     docs: ["../../../appendix/resolved/upgrade-judged-against-the-others.md"]
     description:
       why: "shoaladm's upgrade, rollback and reconfigure move to the next node once a restarted node reports no lag of its own, which a node behind reads until each of its groups' leaders reaches it."
       what: "The rolling wait judges a restarted node by its copies' applied index against what the other members' copies committed a poll before, through the bench's catch-up judgment (`cluster::catchup::Judge`), and moves on after two polls in a row at none; the node's own `lag_max` is no longer read."
-      details: "Found by I379's fix (2026-12-04), by reading the source. Reproduced (2026-12-17) by a unit test against the unfixed tree: a node at 10,000 applied of 10,000 committed, the others at 60,000, read as caught up. A copy's `committed` is the leader's commit as last sent to it, so `upgrade::caught_up`'s `lag_max == 0` passed a node not yet reached, and under steady writes could revert a healthy one. Built: the bench's loop became `Judge` (`sample` reads every other member then the node, `judge` is the pure step), the admin read moved to `crate::cluster::read`, `behind` judges a node whose groups live on it alone with no other read (a one-node deployment), `caught_up` takes the judged gap in place of `lag_max`, and `restart_and_wait` dials every other member once all are up (`Deployment::others_as_admin`) and holds for two polls in a row (`HELD_POLLS`). Its lab record is `shoal-spike-scan/results/i483/`."
+      details: "Found by I379's fix (2026-12-04), by reading the source. Reproduced (2026-12-17) by a unit test against the unfixed tree: a node at 10,000 applied of 10,000 committed, the others at 60,000, read as caught up. A copy's `committed` is the leader's commit as last sent to it, so `upgrade::caught_up`'s `lag_max == 0` passed a node not yet reached, and under steady writes could revert a healthy one. Built: the bench's loop became `Judge` (`sample` reads every other member then the node, `judge` is the pure step), the admin read moved to `crate::cluster::read`, `behind` judges a node whose groups live on it alone with no other read (a one-node deployment), `caught_up` takes the judged gap in place of `lag_max`, and `restart_and_wait` dials every other member once all are up (`Deployment::others_as_admin`) and holds for two polls in a row (`HELD_POLLS`). Fixed in a1829703. On the lab (2026-12-17, rw50 at 16 a bundle on a side cluster, titan stopped 25 to 29 s and started again by each side's `reconfigure --force titan`, two rounds a side): the fix first judged titan 59,609 and 24,882 behind and let it go 72.0 s and 22.9 s after its restart, under load; the build before did not move on while titan was behind, but its wait on titan's own lag let titan go 68.6 s and 97.2 s after the restart, the second 15.0 s after the load ended, the steady-load half of the item. The early move on was not reproduced on the lab, so the fifth criterion is unmet as written; it stands on the source and the unit test. A bare restart kept titan down about 4 s and left nothing to judge. Found on the way: item 494, every round's load stalled while leads were handed back to titan as it still applied. Its lab record is `shoal-spike-scan/results/i483/`."
     acceptance:
       - unit: "A node with no lag of its own, behind the others' commit, is not caught up"
         status: met
@@ -860,7 +860,15 @@ nodes:
         status: met
         test: "shoaladm/src/cluster/catchup.rs::tests::a_node_whose_groups_live_on_it_alone_is_judged_with_no_other_read"
       - integration: "On the lab under rw50, the fixed wait holds a restarted titan until it is judged at none, where the build before moved on while it was behind"
-        test: "shoal-spike-scan/results/i483/README.md"
+        status: unmet
+        test: "shoal-spike-scan/results/i483/README.md (lab run, 2026-12-17)"
+  - id: "I494"
+    title: "Item 494: a restarted member handed its leads back while it still applies"
+    docs: ["../../../appendix/known-issues.md#494-a-restarted-member-is-handed-its-leads-back-while-it-still-applies-its-backlog-and-the-load-stalls"]
+    description:
+      why: "The lead balancer hands a group back to its preferred voter once that voter's matched log is within `BALANCE_LAG` of the leader's, and `MayLead` answers only for the disk and the links, so a member restarted behind is handed its leads while it still applies tens of thousands of entries, and the group's writes, and a closed-loop client's whole load, wait behind its backlog."
+      what: "A lead is handed back only to a voter whose copy has applied what it was told committed, within `BALANCE_LAG`, so a returning member takes its leads once it has caught up."
+      details: "Found by I483's lab run (2026-12-17), by reading the source (`groups.rs`, the balancer and the `MayLead` answer) and on the lab; not reproduced by a test. In every round that stopped titan 25 to 29 s under rw50 at 16 a bundle, the load fell under 2,000 inserts a second, often to none, for 2 to 23 s, each stall beginning within a second of europa handing titan a lead; in the fixed wait's rounds the stall ended 2 to 5 s before titan was judged at none. Which hand-back held which writes was not established. Fix direction: `MayLead` answers no while a copy's applied is more than `BALANCE_LAG` short of its commit, or the leader asks the existing `Applied` read (F45); confirm first by logging a stalled group's leader and its applied against its commit."
   - id: "I379"
     title: "Item 379: a bench's restart timed on a survivor"
     status: done

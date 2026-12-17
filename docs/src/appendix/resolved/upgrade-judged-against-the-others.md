@@ -48,8 +48,38 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 198 filtered out
 ```
 
 That the report's `committed` is the leader's commit as last sent was established by reading the source, as the
-cause says, and on the lab by I379's run, which found titan 31,000 to 44,000 entries behind when its own lag read
-none.
+cause says. I379's run found titan 31,000 to 44,000 entries behind just after its restart, though the lag it read
+there was a survivor's, not titan's.
+
+**On the lab** (2026-12-17), a three-node side cluster at a factor of three ran beside the user's `tmdb` under an
+attached `rw50` load at 16 a bundle. Each round stopped titan for 25 to 29 s, then started it again with the side's
+own `reconfigure --force titan`, which waits on it as an upgrade does. There were two rounds a side, alternating.
+The record is `shoal-spike-scan/results/i483/`, and its logs are in `../shoal-benchmarks` at the same path. Seconds
+are after titan's restart.
+
+| Build | Round | Let titan go | Load ended | First judged behind |
+| --- | --- | --- | --- | --- |
+| `83a8c698`, before | 1 | 68.6 s | 76.1 s | (not judged) |
+| `a1829703`, the fix | 1 | 72.0 s | 77.4 s | 59,609 |
+| `83a8c698`, before | 2 | **97.2 s** | **82.2 s** | (not judged) |
+| `a1829703`, the fix | 2 | 22.9 s | 74.3 s | 24,882 |
+
+- **The fix held titan until it was judged at none, and let it go under load**, from 59,609 and 24,882 entries
+  behind at its first judgment, about 2 s after the restart.
+- **The build before did not move on while titan was behind.** What it showed is the cause's third point.
+  - In round 2 the load ran at 7,000 to 22,000 inserts a second from 9 s after the restart to its end, and the old
+    wait let titan go only 15.0 s after the load ended.
+  - A load longer than the wait's three minutes would have timed it out and reverted a healthy node.
+  - It prints which condition held it only on a timeout. Titan logged no snapshot install and had started its groups
+    about 2 s after each restart, so it was most likely titan's own lag of a few entries a poll.
+- **The early move on was not reproduced on the lab.** Every leader reached titan within its first poll, and its
+  own gap stayed open while it applied its backlog. That a node not yet reached reads no lag stands on the source and
+  the unit test above.
+- A bare `reconfigure --force titan`, tried first, kept titan down about 4 s, and the fix's first judgment already
+  read it at 0 behind. That is why each round stopped titan first.
+- **Found on the way:** in every round the whole load stalled while titan caught up, each stall beginning within a
+  second of a lead handed back to titan while it still applied its backlog. That is filed as
+  [item 494](../known-issues.md#494-a-restarted-member-is-handed-its-leads-back-while-it-still-applies-its-backlog-and-the-load-stalls).
 
 ## The fix
 
@@ -123,6 +153,10 @@ up.
 - **Nothing ties the poll to a cluster's `failure_detector.interval_ms`.** One set past a second reads a caught-up
   node as behind under a load, and the wait would time out.
 - The wait adds at least two polls a node: the first poll is never judged, and caught up has to hold twice.
+- **A node's catch-up under load is held back by its own leads**: the balancer hands a restarted member its leads
+  once it has matched the log, before it has applied it, and the group's writes wait on it
+  ([item 494](../known-issues.md#494-a-restarted-member-is-handed-its-leads-back-while-it-still-applies-its-backlog-and-the-load-stalls)).
+  The wait judges the node correctly through it, but a round's catch-up ran 22.9 to 72.0 s on the lab.
 
 ## Tests
 
@@ -135,7 +169,7 @@ up.
 | `cluster::catchup::tests::a_node_whose_groups_live_on_it_alone_is_judged_with_no_other_read` | A one-node deployment's upgrade is never judged, waits three minutes and reverts |
 | `deploy::upgrade::tests::a_node_still_starting_its_shards_has_not_caught_up` | Item 137's conditions are dropped with the lag |
 
-The wait's path itself, the dials and the polls, is covered by the lab run.
+The wait's path itself, the dials and the polls, is covered by the lab run (`shoal-spike-scan/results/i483/`).
 
 ## Related
 
@@ -143,3 +177,5 @@ The wait's path itself, the dials and the polls, is covered by the lab run.
 - [Resolved #209, #379](bench-catch-up-on-the-victim.md): the bench's catch-up, whose judgment this shares.
 - [Resolved #137](upgrade-waits-for-groups.md): the wait's other conditions, a node's shards and groups started.
 - [Runbook 7](../../operations/runbooks.md#7-rolling-upgrade): the procedure by hand.
+- [Item 494](../known-issues.md#494-a-restarted-member-is-handed-its-leads-back-while-it-still-applies-its-backlog-and-the-load-stalls):
+  found by the lab run, a restarted member handed its leads while it still applies.

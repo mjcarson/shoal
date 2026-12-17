@@ -973,6 +973,36 @@ preferred-leader rule could weigh as it weighs a member's `lead_weight`; or have
 chunk work to a member with a store, as a forward. Refusing the configuration would refuse a node that serves tables
 only beside nodes that serve objects.
 
+### 494. A restarted member is handed its leads back while it still applies its backlog, and the load stalls
+
+`shoal-core/src/server/shard/groups.rs`, the lead balancer (`handing a group to the voter its lead belongs with`) and
+its `MayLead` answer
+
+**Medium**: a node's return stalls a group's writes for seconds to tens of seconds, and a closed-loop client's whole
+load with it. A leader hands a group back to the voter its lead belongs with once the lead has settled and every
+other voter's **matched** log index is within `BALANCE_LAG` of the leader's last entry. It first asks the voter
+`MayLead`, which answers only whether its disk is under the append reserve and its links are impaired. Neither
+check reads what the voter has **applied**. A member restarted behind receives its groups' logs within a second or
+two, so it is matched long before it has applied them, and is handed each lead it prefers while it still has tens
+of thousands of entries to apply. A write the new leader commits then waits behind that backlog to be applied and
+answered.
+
+**Established by reading the source, and observed on the lab** by
+[I483's run](../../../shoal-spike-scan/results/i483/README.md), not reproduced by a test. Each round stopped titan of
+a three-node side cluster for 25 to 29 s under an attached `rw50` load at 16 a bundle, then started it again. In
+every round the load fell under 2,000 inserts a second, often to none, for 2 to 23 s. Each stall began within about
+a second of europa handing titan a lead, two every 5 s from 1 to 7 s after the restart. In both rounds of the fixed
+wait, the stall ended 2 to 5 s before that wait judged titan at none behind the other members (59,609 behind at
+first, at none 72.0 s after the restart, the stall 44.6 to 66.6 s; 24,882 behind, at none at 22.9 s, the stall 3.9
+to 20.9 s). Which hand-back held which writes was not established: a stall can follow one hand-back of several, and
+an early hand-back in one round stalled nothing.
+
+**Fix direction:** judge the voter by what it applied, not only by what it matched. Either have `MayLead` answer no
+while any of the member's copies of the group has applied less than its commit by more than `BALANCE_LAG`, or have
+the leader ask the existing `Applied` read ([F45](../features/replica-migration.md)) and compare it to its own
+commit. The first is one answer the member already holds. The second needs no new message. Confirm first by logging,
+for a stalled group, its leader and that leader's applied against its commit.
+
 ### 485. A segment merge onto a corrupt record under the workspace's load does not quarantine its copy within 30 s
 
 `shoal/tests/cluster_fixture.rs`, `a_segment_merge_onto_a_corrupt_record_has_its_copy_repaired`
