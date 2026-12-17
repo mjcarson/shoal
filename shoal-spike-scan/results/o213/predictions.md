@@ -55,7 +55,7 @@ devices. A Zen1 host reads about three tablets' records for each of its own, whi
 ## The change
 
 **Commit `2ca8b347` (side B):**
-- The scan deals its tablets in runs of up to 64 of a slot's tablets (`scan_lanes::deal_runs`, `RUN`).
+- The scan deals its tablets in runs of up to 64 of a slot's tablets ([`scan_lanes::deal_runs`](code:shoal-proto/src/shared/scan_lanes.rs::deal_runs), [`RUN`](code:shoal-client/src/client/scans/cluster.rs::RUN)).
 - Each run starts at the next tablet of the drawn order not dealt yet, and goes to the eligible member dealt the
   fewest so far.
 - It then follows that member's next tablets on the same slot. It passes over a tablet the member leads, and ends at
@@ -73,7 +73,7 @@ too rises:
 | A tablet at a time | 0.352 |
 | In runs | 0.62 to 0.67 |
 
-The lanes stay within 26 tablets of each other (`a_members_lane_holds_runs_of_its_slots_tablets_in_key_order`, eight
+The lanes stay within 26 tablets of each other ([`a_members_lane_holds_runs_of_its_slots_tablets_in_key_order`](code:shoal-client/src/client/scans/cluster/tests.rs::a_members_lane_holds_runs_of_its_slots_tablets_in_key_order), eight
 scans). The six-shard member at lead weight two, europa's shape, goes from 0.336 to 0.393: it leads about half its
 groups, so a run passes over every other tablet.
 

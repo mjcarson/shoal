@@ -579,7 +579,11 @@ its disk, 256 MiB a solid state one and 100 MiB a rotational one, and on the sam
 order within its own lane, so a node's reads of a page's map and records run on into its next tablets. On the same
 rounds the Zen1 members read Big alone 1.070 times as fast, Big alone over its arm went 1.044 times as fast and Keyword
 alone 1.25 times, the cell's p99s overlapping. Most of it was records read on into a page's next tablets, part of what
-O213 was filed for.
+O213 was filed for. **O213 was applied on 2026-12-17** ([the record](deal-in-runs.md)): a cluster scan deals its tablets to lanes
+in runs along each member's slot, passing over those it leads. On M26's cluster the Zen1 hosts listed `Inline` alone
+at 0.81 of the device bytes an entry and 1.24 times as fast. On M23's Big rounds they read Big alone 1.096 times as
+fast and a whole scan beside the cell took 0.938 of the time, the cell's p99s and every member's dry seconds
+overlapping. O237 was found on the way: Keyword's pages drop three times the records their runs read on into.
 
 **X40 is reported and saved positions are built** (2026-11-15, [the record](saved-positions-priced.md),
 [F150](../../features/saved-positions.md)), both boxes green. At the depth a lab-sized node holds of the smallest

@@ -29,7 +29,11 @@ F145's, and a scan of a standalone node takes F145's path unchanged.
 - **Every tablet is dealt once** to the lane of a member holding a voter copy of it (`RouteTable::copies`: up and not
   quarantined; no route names a learner), followers first unless the scan names leaders or any copy
   (`.copies(Prefer)`), the member dealt the fewest so far, its order and its ties drawn from the scan's id. A tablet
-  with no copy to ask rests until a map gives it one.
+  with no copy to ask rests until a map gives it one. ~~Tablets are dealt one at a time.~~ Since
+  [O213](../future-work/scans/deal-in-runs.md) they are dealt in runs: each tablet not dealt yet of the drawn order
+  starts one, and the run follows its member's next tablets on that tablet's slot, up to `RUN` (64). It passes over
+  those the member may not be dealt and ends at one another run holds, or once its member is a run ahead of the
+  member dealt the fewest (`scan_lanes::deal_runs`).
 - **Each member's executors are read by streams of their own**, `streams_per_shard` (~~two~~ one since [O182](../future-work/scans/one-stream-a-shard.md), at most eight since
   [Resolved #411](../appendix/resolved/cluster-scan-facts-and-streams.md)) a slot it holds copies on,
   each asking one page at a time of that member's node over at most 64 tablets (`BATCH`, as many as a page carries
@@ -116,6 +120,15 @@ its own lane's nearest (`take_near`), and a page answered part way puts its unre
 its stream's next page begins. Steals stay one at a time from a lane's back. On the lab's cluster the Zen1 members read
 Big alone 1.070 times as fast and Keyword alone 1.25 times.
 
+**A lane holds runs of its slots' tablets** ([O213](../future-work/scans/deal-in-runs.md)). With tablets dealt one at
+a time, a member's lane held about a third of each of its slots' tablets, scattered through the slot's key order. So a
+page's reading on crossed other members' tablets' records to reach its own, and on the lab a listing read as many
+device bytes an entry with it as without. Dealt in runs along the member's own slot, a five-shard member's tablets have
+their slot's next tablet in the lane for about two thirds of them. Placement lays a slot's tablets in threes, each led
+by another member, so under followers a run passes over the tablets its member leads. On the lab's cluster the Zen1
+hosts listed `Inline` at 0.81 of the device bytes an entry and 1.24 times as fast, and read Big alone 1.096 times as
+fast, the scan's tail across members unmoved.
+
 **Its own lane before anyone's.** A stream looked at first that may steal takes a small scan's every tablet from the
 lanes they were dealt to before their own streams are asked, which the session token row found: forty scans of one
 tablet were all read by the same member.
@@ -173,6 +186,8 @@ and some at the other, and a token resumed elsewhere at whatever the policy is t
 - **Every stream takes from its own lane before any takes from another's.**
 - **A stream's batch past its first tablet is its own lane's nearest in key order, and a steal takes from the back of
   another lane** (O209).
+- **A run is dealt along its member's own slot, never takes a tablet its member may not be dealt, and leaves the
+  lanes within a run of each other** (O213).
 - **A stream's page asks no more than twice the tablets its last page read into**, from `BATCH_MIN` to `BATCH`, so the
   tablets it will not reach wait in a lane where another member may take them (O187).
 - **A client pinned to its endpoints never scans a cluster**, and **a scan reads one cluster's copies**, ending by name
@@ -184,7 +199,8 @@ and some at the other, and a token resumed elsewhere at whatever the policy is t
 ## Performance
 
 A scan's start waits for the client's first map, at once on a connected client, and deals its tablets once, a
-tablet's copies looked at each. A page's ask fills at most 64 tablets (~~always 64~~ twice what its stream's last page
+tablet's copies looked at each, in runs along each member's slots since O213 (a set of each member's slot's tablets
+built once, a successor looked up a tablet). A page's ask fills at most 64 tablets (~~always 64~~ twice what its stream's last page
 read into since O187) from its lane, whose front holds what it reads
 next; a lane is looked through for a tablet its slot holds, once a tablet past a batch's first for the nearest in key
 order since O209, and a stream that steals looks through the others' from their backs. A page's facts are built from its own tablets. None of it is on a node: a node's page is F152's. What a
@@ -211,6 +227,8 @@ cluster's scan costs beside the reference cell is measured by M25's exit.
 | `a_pages_ask_counts_the_tablets_it_took_from_another_lane` (`scans::cluster`, O187) | A page's facts count no tablet taken from another member's lane, or count a tablet put back part read twice |
 | `a_streams_page_takes_its_lanes_tablets_nearest_in_key` (`scans::cluster`, O209) | A stream's page takes its lane's front in the dealt order, its few tablets far apart in key order, or a page answered part way does not ask the rest of its run next |
 | `a_stream_left_with_nothing_of_its_own_takes_from_the_back_of_another_lane` (`scans::cluster`, O209) | A stealer takes nearest in key order, or from anywhere but the back of the longest other lane |
+| `a_members_lane_holds_runs_of_its_slots_tablets_in_key_order` (`scans::cluster`, O213) | A member's lane holds its slot's next tablet for about a third of its tablets, dealt one at a time, or the lanes spread past a run |
+| `every_tablet_is_dealt_once_in_runs_along_its_members_next` (`shoal-proto`'s `scan_lanes`, O213) | A run takes a tablet its member may not be dealt, a tablet is dealt twice or never, the lanes spread past a run, or a run of one deals otherwise than a tablet at a time |
 | `a_scan_reads_every_tablet_once_from_followers_spread_over_nodes` (`cluster_fixture.rs`) | A cluster's scan misses or repeats a note or a tablet, reads from one node, reads its leaders first, or a pinned client scans a cluster |
 | `a_quorum_scan_takes_one_barrier_a_group` (`cluster_fixture.rs`) | A `Quorum` scan takes more barriers than it read groups, its floors sent under groups the node does not know |
 | `a_session_token_is_its_groups_floor` (`cluster_fixture.rs`) | A scan held after a write reads a copy that has not applied it, or ends instead of asking another copy |

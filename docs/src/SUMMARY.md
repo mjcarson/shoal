@@ -375,6 +375,7 @@
       - [O182. A client's scan asks one page at a time of each executor](future-work/scans/one-stream-a-shard.md)
       - [O187. A cluster scan's stream asks as many tablets as its pages read](future-work/scans/batch-by-reach.md)
       - [O209. A cluster stream's page takes its lane's tablets nearest in key order](future-work/scans/batch-near-in-key.md)
+      - [O213. A cluster scan's tablets dealt to lanes in runs](future-work/scans/deal-in-runs.md)
     - [What's left to do](future-work/scans/whats-left-todo.md)
       - [The whole plan, full width](future-work/scans/whole-plan.md)
   - [Block volumes](future-work/volumes/overview.md)

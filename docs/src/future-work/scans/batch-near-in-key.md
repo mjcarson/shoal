@@ -61,7 +61,9 @@ Nothing on a node, on the wire or in `shoal-proto` changed. A node reads a page'
   took away.
 - **Dealing a scan's tablets to lanes in runs** ([O213](../../appendix/optimizations.md#o213-a-clusters-scan-deals-its-pages-shuffled-tablets-so-their-walks-read-on-past-other-pages-records)).
   It moves every member's share and makes a stealer's take coarser, so it needs its own A/B. This change takes the
-  batch together within a lane and leaves the deal alone.
+  batch together within a lane and leaves the deal alone. **O213 was taken on 2026-12-17** ([its record](deal-in-runs.md)):
+  runs along a member's slot, the lanes kept within a run of each other and steals unchanged. The Zen1 hosts listed
+  `Inline` at 0.81 of the device bytes an entry and read Big alone 1.096 times as fast again.
 
 ## Invariants to uphold
 
@@ -133,7 +135,8 @@ is faster, not slower, and the whole scan beside the cell and the cell's p99s be
   page's next tablets now lie a few of its shard's tablets on, and in each merge job their records lie right after its
   own, so O191's reading on reaches them: 131.6 records read on and kept a thousand partitions against 27.5. This is
   what [O213](../../appendix/optimizations.md#o213-a-clusters-scan-deals-its-pages-shuffled-tablets-so-their-walks-read-on-past-other-pages-records)
-  was filed for, met within a lane rather than by the deal.
+  was filed for, met within a lane rather than by the deal. Dealing in runs (O213, [its record](deal-in-runs.md)) then
+  took the Zen1 members' records read on and kept from 141 to 265 a thousand partitions.
 - **The map's reads larger and fewer.** 38.2 KB a read against 24.7, 1.51 a thousand partitions against 2.09, the
   scans' cache answering 0.296 of a page read against 0.135. Its bytes a partition rose 1.12 times, the pages between a
   page's tablets read with them.
