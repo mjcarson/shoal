@@ -3,7 +3,10 @@
 //! [W6](../../../docs/src/future-work/scans/distribution.md#choosing-copies))
 //!
 //! Every tablet a scan reads is dealt once, at its start, to a lane of one member holding a copy of it,
-//! the member dealt the fewest so far taking it, so each member's lane holds an even share. A member's
+//! the member dealt the fewest so far taking it, so each member's lane holds an even share. A caller
+//! that names each member's next tablet deals in runs of them ([`deal_runs`]), so a member's lane holds
+//! stretches of its slots' key order rather than tablets scattered through it
+//! ([O213](../../../docs/src/appendix/optimizations.md#o213-a-clusters-scan-deals-its-pages-shuffled-tablets-so-their-walks-read-on-past-other-pages-records)). A member's
 //! streams read its own lane from the front; once it is empty a member takes a tablet from the back of
 //! the longest other lane holding one it may read, the end that lane's own streams reach last. Which
 //! copies a tablet is dealt to and taken by is [`Prefer`]'s: followers then leaders unless a scan names
@@ -16,7 +19,8 @@
 //! # Invariants
 //!
 //! **Every tablet is dealt to exactly one lane**, and a take moves it out of the lane it is in, so a
-//! tablet is held by one stream at a time.
+//! tablet is held by one stream at a time. A run ends at a tablet another run holds, and never takes
+//! one its member may not be dealt.
 //!
 //! **A member never takes a tablet it holds no copy of**, unless the tablet has no copy anyone can ask,
 //! which any member may take so its refusal says why.
@@ -111,12 +115,44 @@ pub trait Dealt {
     }
 }
 
+/// The members a tablet may be dealt to: its copies a choice deals to first, every copy when it has
+/// none of them, and every member when it has no copy the scan can ask
+///
+/// # Arguments
+///
+/// * `holders` - The tablet's copies the scan can ask
+/// * `members` - How many members there are
+/// * `prefer` - Which copies are dealt to first
+fn eligible(holders: &[Holder], members: usize, prefer: Prefer) -> Vec<usize> {
+    // the copies the choice prefers
+    let preferred: Vec<usize> = holders
+        .iter()
+        .filter(|holder| prefer.deals_to(holder) && holder.member < members)
+        .map(|holder| holder.member)
+        .collect();
+    if !preferred.is_empty() {
+        return preferred;
+    }
+    // every copy, when none is preferred
+    let copies: Vec<usize> = holders
+        .iter()
+        .filter(|holder| holder.member < members)
+        .map(|holder| holder.member)
+        .collect();
+    if !copies.is_empty() {
+        return copies;
+    }
+    // every member, when it has no copy the scan can ask
+    (0..members).collect()
+}
+
 /// Deal every tablet once to the lane of a member holding a copy of it, in the order given, so each
 /// member's lane holds an even share
 ///
 /// A tablet goes to the eligible member dealt the fewest so far, a tie broken by the lowest draw
 /// `tie` gives the tablet and the member. Its copies [`Prefer`] deals to first are eligible, every copy
-/// when it has none of them, and every member when it has no copy the scan can ask.
+/// when it has none of them, and every member when it has no copy the scan can ask. This is
+/// [`deal_runs`] with runs of one tablet.
 ///
 /// # Arguments
 ///
@@ -132,37 +168,86 @@ pub fn deal<T>(
     members: usize,
     prefer: Prefer,
     tie: impl Fn(u16, usize) -> u64,
+    make: impl FnMut(u16, Vec<Holder>) -> T,
+) -> Vec<VecDeque<T>> {
+    // a run of one tablet follows nothing
+    deal_runs(order, holders, |_, _| None, members, prefer, 1, tie, make)
+}
+
+/// Deal every tablet once to the lane of a member holding a copy of it, in runs that follow each
+/// member's next tablet, so a member's lane holds stretches of its slots' key order and an even share
+/// ([O213](../../../docs/src/appendix/optimizations.md#o213-a-clusters-scan-deals-its-pages-shuffled-tablets-so-their-walks-read-on-past-other-pages-records))
+///
+/// Each tablet of `order` not dealt yet starts a run, and goes to the eligible member dealt the fewest
+/// so far, a tie broken by the lowest draw `tie` gives the tablet and the member, as [`deal`]'s does.
+/// The run then follows `next` from it, that member's next tablet: one already dealt ends it, one the
+/// member is not eligible for (under followers, one it leads) is passed over and left for another run,
+/// and it ends once it holds `run` tablets or its member has been dealt `run` more than the member dealt
+/// the fewest, so the lanes stay within a run of each other however unevenly the members may be dealt
+/// to. A run's tablets go onto the back of its member's lane in the order `next` reaches them, so a run's
+/// place in a lane is its start's place in `order`.
+///
+/// # Arguments
+///
+/// * `order` - The tablets, in the order runs start from them
+/// * `holders` - Each tablet's copies the scan can ask
+/// * `next` - A member's next tablet after one, as its walks read them, if the scan reads one
+/// * `members` - How many members there are
+/// * `prefer` - Which copies are dealt to first
+/// * `run` - The most tablets a run holds, at least one
+/// * `tie` - The draw a tie between members is broken by, for a tablet and a member
+/// * `make` - What a lane holds for a tablet and its copies
+#[allow(clippy::too_many_arguments)]
+pub fn deal_runs<T>(
+    order: &[u16],
+    holders: impl Fn(u16) -> Vec<Holder>,
+    next: impl Fn(u16, usize) -> Option<u16>,
+    members: usize,
+    prefer: Prefer,
+    run: usize,
+    tie: impl Fn(u16, usize) -> u64,
     mut make: impl FnMut(u16, Vec<Holder>) -> T,
 ) -> Vec<VecDeque<T>> {
     let mut lanes: Vec<VecDeque<T>> = (0..members).map(|_| VecDeque::new()).collect();
     let mut dealt = vec![0usize; members];
-    for &tablet in order {
-        let holders = holders(tablet);
-        // the members it may be dealt to: the copies the choice prefers, every copy else
-        let mut eligible: Vec<usize> = holders
-            .iter()
-            .filter(|holder| prefer.deals_to(holder) && holder.member < members)
-            .map(|holder| holder.member)
-            .collect();
-        if eligible.is_empty() {
-            eligible = holders
-                .iter()
-                .filter(|holder| holder.member < members)
-                .map(|holder| holder.member)
-                .collect();
+    // the tablets already in a lane, so each is dealt once and a run ends where it meets one
+    let mut placed: std::collections::HashSet<u16> = std::collections::HashSet::with_capacity(order.len());
+    for &start in order {
+        if placed.contains(&start) {
+            continue;
         }
-        if eligible.is_empty() {
-            eligible = (0..members).collect();
-        }
-        // the one dealt the fewest so far, a draw breaking a tie
-        let Some(to) = eligible
+        let start_holders = holders(start);
+        // the one dealt the fewest so far among those it may go to, a draw breaking a tie
+        let Some(to) = eligible(&start_holders, members, prefer)
             .into_iter()
-            .min_by_key(|member| (dealt[*member], tie(tablet, *member)))
+            .min_by_key(|member| (dealt[*member], tie(start, *member)))
         else {
             continue;
         };
+        placed.insert(start);
         dealt[to] += 1;
-        lanes[to].push_back(make(tablet, holders));
+        lanes[to].push_back(make(start, start_holders));
+        // the run follows its member's next tablets, passing over those it may not be dealt
+        let mut taken = 1;
+        let mut at = start;
+        while taken < run.max(1) && dealt[to] < dealt.iter().min().copied().unwrap_or(0) + run.max(1) {
+            let Some(after) = next(at, to) else {
+                break;
+            };
+            at = after;
+            // a tablet another run holds ends this one
+            if placed.contains(&after) {
+                break;
+            }
+            let after_holders = holders(after);
+            if !eligible(&after_holders, members, prefer).contains(&to) {
+                continue;
+            }
+            placed.insert(after);
+            dealt[to] += 1;
+            lanes[to].push_back(make(after, after_holders));
+            taken += 1;
+        }
     }
     lanes
 }
@@ -229,7 +314,7 @@ pub fn share_streams(streams: usize, shards: &[usize]) -> Vec<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{deal, take, Dealt, Holder, Prefer};
+    use super::{deal, deal_runs, eligible, take, Dealt, Holder, Prefer};
     use std::collections::VecDeque;
 
     /// A tablet in a lane, for these tests
@@ -355,6 +440,105 @@ mod tests {
                 }
             }
             assert_eq!(lanes, deal(&order, holders, 3, prefer, tie, |id, holders| Tablet { id, holders }));
+        }
+    }
+
+    /// Every tablet is dealt once in runs that follow each member's next tablet, passing over those its
+    /// member may not be dealt and ending where another run holds one; the lanes stay even within a run,
+    /// a run of one deals as `deal` does, and the same inputs deal the same lanes
+    /// ([O213](../../../docs/src/appendix/optimizations.md#o213-a-clusters-scan-deals-its-pages-shuffled-tablets-so-their-walks-read-on-past-other-pages-records))
+    #[test]
+    fn every_tablet_is_dealt_once_in_runs_along_its_members_next() {
+        // three members, each tablet's leader the tablet modulo three and the next two its followers,
+        // and two slots a member, a tablet on slot (tablet / 3) % 2 of each: a slot's key order runs in
+        // threes, each led by another member, as the placement rule lays tablets out
+        let holders = |tablet: u16| {
+            let leader = usize::from(tablet) % 3;
+            (0..3)
+                .map(|offset| Holder {
+                    member: (leader + offset) % 3,
+                    follows: offset != 0,
+                })
+                .collect::<Vec<_>>()
+        };
+        let slot = |tablet: u16| (tablet / 3) % 2;
+        let count = 960u16;
+        // the next tablet on a tablet's slot, which every member shares here
+        let next = |tablet: u16, _member: usize| (tablet + 1..count).find(|after| slot(*after) == slot(tablet));
+        // a drawn order, so runs start all over the key space
+        let order: Vec<u16> = (0..u32::from(count))
+            .map(|at| u16::try_from((at * 389) % u32::from(count)).expect("below the count"))
+            .collect();
+        let tie = |tablet: u16, member: usize| (u64::from(tablet) * 31 + member as u64 * 17) % 101;
+        let run = 16;
+        for prefer in [Prefer::Followers, Prefer::Leaders, Prefer::Voters] {
+            let lanes = deal_runs(&order, holders, next, 3, prefer, run, tie, |id, holders| Tablet { id, holders });
+            // every tablet once
+            let mut seen: Vec<u16> = lanes.iter().flatten().map(|dealt| dealt.id).collect();
+            seen.sort_unstable();
+            assert_eq!(seen, (0..count).collect::<Vec<_>>(), "{prefer:?}");
+            // the lanes even within a run
+            let lens: Vec<usize> = lanes.iter().map(VecDeque::len).collect();
+            assert!(lens.iter().max().unwrap() - lens.iter().min().unwrap() <= run, "{prefer:?}: {lens:?}");
+            // the lanes a tablet at a time, which a run is measured against
+            let singly = deal(&order, holders, 3, prefer, tie, |id, holders| Tablet { id, holders });
+            // how many of a lane's tablets have their member's next it may take in the lane too, as a stream
+            // sweeping the lane in key order meets them
+            let along = |lane: &VecDeque<Tablet>, member: usize| {
+                let ids: std::collections::BTreeSet<u16> = lane.iter().map(|dealt| dealt.id).collect();
+                ids.iter()
+                    .filter(|tablet| {
+                        // the member's next past those it may not take
+                        let mut at = **tablet;
+                        loop {
+                            let Some(after) = next(at, member) else {
+                                return false;
+                            };
+                            if eligible(&holders(after), 3, prefer).contains(&member) {
+                                return ids.contains(&after);
+                            }
+                            at = after;
+                        }
+                    })
+                    .count()
+            };
+            let (mut runs, mut one) = (0usize, 0usize);
+            for (member, lane) in lanes.iter().enumerate() {
+                // each to a copy the choice prefers, every tablet here having one
+                for dealt in lane {
+                    let leads = usize::from(dealt.id) % 3 == member;
+                    match prefer {
+                        Prefer::Followers => assert!(!leads, "{} dealt to its leader", dealt.id),
+                        Prefer::Leaders => assert!(leads, "{} dealt to a follower", dealt.id),
+                        Prefer::Voters => {}
+                    }
+                }
+                // how many of its tablets have its next in its lane, in runs and a tablet at a time
+                let (mine, singly_mine) = (along(lane, member), along(&singly[member], member));
+                println!("{prefer:?} member {member}: {mine} of {} in runs, {singly_mine} a tablet at a time", lane.len());
+                runs += mine;
+                one += singly_mine;
+            }
+            // most tablets have their member's next in its lane too, where a tablet at a time leaves about a
+            // quarter so; what a run passes over under followers, a third of every span, is left to other
+            // runs a tablet or two at a time, and a run ends where another run took a tablet. Under leaders a
+            // tablet has one member it may go to, so its lanes lie so however they are dealt
+            let count = usize::from(count);
+            let chosen = prefer != Prefer::Leaders;
+            assert!(
+                runs * 5 >= count * 3 && runs >= one && (!chosen || runs >= 2 * one),
+                "{prefer:?}: {runs} of {count} tablets have their member's next in its lane in runs, {one} dealt a \
+                 tablet at a time"
+            );
+            // the same inputs deal the same lanes
+            let again = deal_runs(&order, holders, next, 3, prefer, run, tie, |id, holders| Tablet { id, holders });
+            assert_eq!(lanes, again, "{prefer:?}");
+            // and a run of one deals as a tablet at a time does
+            assert_eq!(
+                deal_runs(&order, holders, next, 3, prefer, 1, tie, |id, holders| Tablet { id, holders }),
+                singly,
+                "{prefer:?}"
+            );
         }
     }
 }

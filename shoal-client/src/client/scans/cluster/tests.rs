@@ -1287,3 +1287,111 @@ fn a_stream_left_with_nothing_of_its_own_takes_from_the_back_of_another_lane() {
         }
     }
 }
+
+/// A frame shaped as the lab's cluster: a member of six shards at lead weight two, as europa is, and
+/// two of five shards at one, as the Zen1 hosts are, at a factor of three
+fn lab_frame() -> TopologyFrame {
+    let mut frame = frame();
+    for (member, (shards, weight)) in frame.members.iter_mut().zip([(6u16, 2u32), (5, 1), (5, 1)]) {
+        member.shards = shards;
+        member.lead_weight = weight;
+    }
+    frame
+}
+
+/// How a member's lane lies along its slots' key order: the share of its tablets whose next tablet on
+/// their slot is in its lane too, and that share passing over the tablets the member leads
+///
+/// # Arguments
+///
+/// * `routes` - The routes the scan was dealt by
+/// * `lane` - The member's lane, each tablet with its copies' slots
+/// * `node` - The member
+fn lane_adjacency(routes: &RouteTable, lane: &[(u16, Copies)], node: NodeId) -> (f64, f64) {
+    // every tablet on each of the member's slots, in key order, and whether the member leads it
+    let mut slots: BTreeMap<u16, Vec<(u16, bool)>> = BTreeMap::new();
+    for tablet in 0..TABLET_COUNT_U16 {
+        let held = routes
+            .copies(usize::from(tablet))
+            .find(|(member, _)| routes.members[usize::from(*member)].node == node);
+        if let Some((_, addr)) = held {
+            let leads = routes.leader(table(), usize::from(tablet)).is_some_and(|leader| leader.node == node);
+            slots.entry(addr.shard).or_default().push((tablet, leads));
+        }
+    }
+    let mine: BTreeSet<u16> = lane.iter().map(|(tablet, _)| *tablet).collect();
+    // each lane tablet's next on its slot, and its next the member does not lead
+    let (mut next, mut next_followed, mut counted, mut counted_followed) = (0usize, 0usize, 0usize, 0usize);
+    for order in slots.values() {
+        for (at, (tablet, _)) in order.iter().enumerate() {
+            if !mine.contains(tablet) {
+                continue;
+            }
+            if let Some((after, _)) = order.get(at + 1) {
+                counted += 1;
+                next += usize::from(mine.contains(after));
+            }
+            if let Some((after, _)) = order[at + 1..].iter().find(|(_, leads)| !leads) {
+                counted_followed += 1;
+                next_followed += usize::from(mine.contains(after));
+            }
+        }
+    }
+    // shares of what was counted
+    #[allow(clippy::cast_precision_loss)]
+    let shares = (
+        next as f64 / counted.max(1) as f64,
+        next_followed as f64 / counted_followed.max(1) as f64,
+    );
+    shares
+}
+
+/// A member's lane holds runs of its slots' consecutive tablets, passing over only those it leads, so a
+/// page's walks read on into their own page's records rather than across other members' tablets: on a
+/// cluster shaped as the lab's, most of a five-shard member's tablets have their slot's next in its lane
+/// too, where a deal of tablets one at a time in a drawn order leaves about a third
+/// ([O213](../../../../../../docs/src/appendix/optimizations.md#o213-a-clusters-scan-deals-its-pages-shuffled-tablets-so-their-walks-read-on-past-other-pages-records))
+#[test]
+fn a_members_lane_holds_runs_of_its_slots_tablets_in_key_order() {
+    let frame = lab_frame();
+    let routes = routes(&frame);
+    let tablets: TabletSet = (0..TABLET_COUNT_U16).collect();
+    // several scans, each dealt by its own id
+    let mut shares: BTreeMap<NodeId, Vec<(f64, f64)>> = BTreeMap::new();
+    let mut lengths: BTreeMap<NodeId, Vec<usize>> = BTreeMap::new();
+    for _ in 0..8 {
+        let state = scan_with(&routes, ReadLevel::One, &tablets, Vec::new(), 1, Duration::from_secs(60));
+        for member in &routes.members {
+            let lane = state.lane_for_tests(member.node);
+            shares
+                .entry(member.node)
+                .or_default()
+                .push(lane_adjacency(&routes, &lane, member.node));
+            lengths.entry(member.node).or_default().push(lane.len());
+        }
+    }
+    for (member, at) in frame.members.iter().zip(0..) {
+        let seen = &shares[&member.node];
+        #[allow(clippy::cast_precision_loss)]
+        let (next, followed) = (
+            seen.iter().map(|(next, _)| next).sum::<f64>() / seen.len() as f64,
+            seen.iter().map(|(_, followed)| followed).sum::<f64>() / seen.len() as f64,
+        );
+        println!(
+            "member {at} of {} shards at lead weight {}: next on its slot in its lane {next:.3}, passing over \
+             what it leads {followed:.3}, lanes {:?}",
+            member.shards, member.lead_weight, lengths[&member.node]
+        );
+        // every lane within a run of every other, as X38 deals an even share
+        let least = lengths.values().flat_map(|seen| seen.iter()).min().copied().unwrap_or(0);
+        let most = lengths[&member.node].iter().max().copied().unwrap_or(0);
+        assert!(most <= least + super::RUN, "member {at}'s lane held {most} tablets where one held {least}");
+        // the five-shard members, which lead about a quarter of their tablets
+        if member.shards == 5 {
+            assert!(
+                next >= 0.55,
+                "member {at}'s lane holds its slot's next tablet for {next:.3} of its tablets, not runs"
+            );
+        }
+    }
+}

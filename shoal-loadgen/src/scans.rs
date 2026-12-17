@@ -520,7 +520,9 @@ impl std::str::FromStr for ScanPath {
 /// the tablet and the member. Under [`ScanCopies::Followers`] its followers are eligible, and its
 /// leader only when it has none this driver can ask; under [`ScanCopies::Voters`] every copy is. A
 /// tablet with no copy this driver can ask goes to whichever member was dealt the fewest. The rule
-/// is [`shoal::shared::scan_lanes::deal`]'s, which the client's driver deals by too.
+/// is [`shoal::shared::scan_lanes::deal`]'s, a tablet at a time: each of this driver's walks reads one
+/// tablet, so nothing reads on into the next. The client's driver deals in runs of a slot's tablets
+/// since O213 ([`shoal::shared::scan_lanes::deal_runs`]), so its pages' walks read on into their own.
 ///
 /// # Arguments
 ///

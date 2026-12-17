@@ -4,7 +4,11 @@
 //!
 //! The scan deals every tablet it reads once, at its start, to the lane of one of its voter copies,
 //! followers first unless it names another choice ([`Prefer`]), in an order and with ties drawn from
-//! its id ([X38](../../../../../docs/src/future-work/scans/copies-two-ways.md)). Each member has streams
+//! its id ([X38](../../../../../docs/src/future-work/scans/copies-two-ways.md)). It deals in runs of up to
+//! [`RUN`] of a member's slot's tablets in key order, passing over those the member may not be dealt, so
+//! a page's walks read on into its own next tablets rather than across other members'
+//! ([O213](../../../../../docs/src/appendix/optimizations.md#o213-a-clusters-scan-deals-its-pages-shuffled-tablets-so-their-walks-read-on-past-other-pages-records)).
+//! Each member has streams
 //! of its own a slot it holds copies on, each asking one page at a time of that member's node over
 //! tablets taken from its lane and, once that is empty, from the back of the longest other lane holding a
 //! tablet it may read, so a member whose device is faster reads more. Whatever a page did not finish goes
@@ -40,6 +44,7 @@
 //! ([M25's amendments](../../../../../docs/src/future-work/scans/contract.md#amended-at-m25s-plan-2026-11-15)).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::ops::Bound;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -62,6 +67,11 @@ pub(super) const BATCH: usize = 64;
 /// its second tablet asks two more past it, so it ends at its answer's bytes, not at its batch's end
 /// ([O187](../../../../../docs/src/appendix/optimizations.md#o187-what-holds-europas-share-of-a-scan-through-client-pages))
 pub(super) const BATCH_MIN: usize = 4;
+
+/// The most tablets one run of a member's slot is dealt to its lane in: as many as a page asks at most,
+/// so a stream's first page can take a whole run
+/// ([O213](../../../../../docs/src/appendix/optimizations.md#o213-a-clusters-scan-deals-its-pages-shuffled-tablets-so-their-walks-read-on-past-other-pages-records))
+pub(super) const RUN: usize = BATCH;
 
 /// The shortest a tablet rests before it is dealt again, once every copy refused it or it had none
 const RESTING_MIN: Duration = Duration::from_millis(20);
@@ -413,21 +423,49 @@ impl ClusterState {
             }
         }
         let dealable: Vec<u16> = order.iter().copied().filter(|tablet| copies.contains_key(tablet)).collect();
-        // dealt once, each to the member dealt the fewest so far among the copies it prefers
+        // each member's tablets on each of its slots, in key order, which its walks read them in
+        let mut on_slot: BTreeMap<(usize, u16), BTreeSet<u16>> = BTreeMap::new();
+        for (tablet, lane) in &copies {
+            for (member, slot) in &lane.slots {
+                on_slot.entry((*member, *slot)).or_default().insert(*tablet);
+            }
+        }
+        // a member's next tablet after one on that one's slot
+        let next = |tablet: u16, member: usize| {
+            let slot = copies.get(&tablet)?.slot_of(member)?;
+            on_slot
+                .get(&(member, slot))?
+                .range((Bound::Excluded(tablet), Bound::Unbounded))
+                .next()
+                .copied()
+        };
+        // dealt once in runs of a slot's tablets, each run to the member dealt the fewest so far among the
+        // copies it prefers, so a page's walks read on into its own next tablets (O213)
         let members = state.members.len();
         let tie = |tablet: u16, member: usize| mix(seed ^ ((u64::from(tablet) << 16) | member as u64));
         let holders: BTreeMap<u16, Vec<Holder>> = copies
             .iter()
             .map(|(tablet, lane)| (*tablet, lane.holders.clone()))
             .collect();
-        state.lanes = scan_lanes::deal(
+        let lanes = scan_lanes::deal_runs(
             &dealable,
             |tablet| holders.get(&tablet).cloned().unwrap_or_default(),
+            next,
             members,
             prefer,
+            RUN,
             tie,
-            |tablet, _| copies.remove(&tablet).expect("each tablet is dealt once"),
+            |tablet, holders| (tablet, holders),
         );
+        // each lane holds the tablet's copies and slots as they were found
+        state.lanes = lanes
+            .into_iter()
+            .map(|lane| {
+                lane.into_iter()
+                    .map(|(tablet, _)| copies.remove(&tablet).expect("each tablet is dealt once"))
+                    .collect()
+            })
+            .collect();
         for tablet in copyless {
             state.rest(tablet, None, now);
         }
