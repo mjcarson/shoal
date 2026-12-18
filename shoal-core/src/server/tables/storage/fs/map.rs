@@ -2419,6 +2419,8 @@ impl ArchiveMap {
             .truncate(true)
             .dma_open(&self.intent_path)
             .await?;
+        // the log created, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
         // wrap our file in a stream writer
         let writer = DmaStreamWriterBuilder::new(file)
             .with_buffer_size(self.conf.throughput_sensitive.buffer_size)
@@ -3305,6 +3307,8 @@ impl ArchiveMap {
     pub async fn compact_map(&self) -> Result<DmaStreamWriter, ServerError> {
         // commit the delta into the runs
         self.commit().await?;
+        // committed, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
         // delete our current intent log if it exists
         if let Err(error) = glommio::io::remove(&self.intent_path).await {
             // only a log that is not there is no failure
@@ -3314,6 +3318,8 @@ impl ArchiveMap {
                 return Err(ServerError::from(error));
             }
         }
+        // the log removed, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
         // get a new map intent writer
         let writer = self.new_writer().await?;
         Ok(writer)

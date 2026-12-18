@@ -66,7 +66,8 @@ pub fn merge_step() -> impl std::future::Future<Output = ()> {
 /// A load when nothing measures, and a read of the clock through the vDSO when something does: no kernel entry,
 /// which would move how late a poll sees its goal's timer
 /// ([O215](../../../docs/src/appendix/optimizations.md#o215-a-merges-step-sees-its-goals-timer-up-to-a-millisecond-late-on-a-saturated-shard)).
-/// For a merge's step that yields some other way, as a declared order's follow does.
+/// For a merge's step that yields some other way, as a declared order's follow does, and after each await of a map's
+/// commit, so a long settle poll names the stretch between two of its awaits.
 #[track_caller]
 pub fn mark_step() {
     // the call site is the step

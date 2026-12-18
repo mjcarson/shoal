@@ -354,7 +354,13 @@ collecting a shard's heap every 10,000 slow allocations, as no deployed node doe
 ([O194](../appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations)), and
 what they leave is that collection landing in a page's encode or a cursor's decode. At the node's setting, four
 rounds at 256: 83 [63, 101] before and 0.5 [0, 2] after, a ratio of 0.006, the three left each a settle poll with no
-step in it, 1.1 to 1.3 ms, not attributed (`shoal-spike-scan/results/o214/README.md`).
+step in it, 1.1 to 1.3 ms, ~~not attributed~~ attributed since by marks after every await of the commit: of 17 in eight
+runs of `on` alone, six were a merge's writer zeroing its filter, sized for both runs' keys, in one poll, about 350
+page faults each, and **a merge's filter is zeroed 64 KiB a step since** (`Bloom::new_in_steps`). The rest landed
+in whatever stretch allocated or freed as the allocator returned memory
+([O195](../appendix/optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds)) or
+first touched it ([O218](../appendix/optimizations.md#o218-a-shards-poll-faults-in-huge-pages-for-tens-of-milliseconds)): with mimalloc's purge off, a diagnostic's setting, settle's polls past 1 ms fell from 18 in eight
+runs to 5, and none was the commit's own work (`shoal-spike-scan/results/o214/README.md`).
 
 ### A cold commit on a paged map
 
@@ -402,6 +408,7 @@ Since [O214](../appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-l
 | `shoal-core` `index::tests::a_stage_in_steps_loses_no_change_and_hides_none` | with every step yielding, changes and removals made between a stage's steps all answer, and every key answers its newest chain throughout; with the take-out not comparing the change it fails at once |
 | `shoal-core` `map::tests::a_map_pages_its_footers_only_once_its_gate_allows` | ungated whole, standalone paged, a cluster paged only at wire 28 |
 | `shoal-core` `bloom::tests::a_filter_is_put_back_from_its_parts` | a filter taken apart is put back equal, and parts that make no filter are refused |
+| `shoal-core` `bloom::tests::a_filter_zeroed_in_steps_is_the_filter_made_whole` | a merge's filter zeroed a 64 KiB step at a time is the filter `Bloom::new` makes, empty, unfiltered and of 200,000 keys, and a task beside it runs between its steps (O214) |
 
 `utils::build_config` pages every integration test's maps at a delta of 256 and
 `build_pressured_config` at a delta of 16 with no cache, so the persistent table, resident read,

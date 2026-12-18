@@ -24,6 +24,9 @@ one release binary, a cluster of one of four shards, new 1 KiB partitions 32 and
 | `confirm` | `2e7a704d` | two rounds at both depths, the measure as committed ([report](confirm-report.md)) |
 | `collect-*` | `2e7a704d` | `on` at 256, two rounds at the node's collection ceiling and two at mimalloc's default, twice in turn |
 | `ceiling` | `2e7a704d` | **the A/B at the node's allocator setting**: four rounds at 256 ([report](ceiling-report.md)) |
+| `attribute` | `8475dfbc` and changes | `on` at 256, eight rounds, every await of a map's commit marked |
+| `attribute2` | `8475dfbc` and changes | the same with a merge's filter zeroed in steps, as committed after |
+| `attribute2-purge-off` | `8475dfbc` and changes | the same, mimalloc's purge off, a diagnostic's setting and no node's ([report](attribution-report.md) of all three) |
 
 **Every run up to `confirm` ran at mimalloc's default heap collection**, every 10,000 slow allocations, as O192's
 harness did, and no deployed node does: every unit `shoaladm` renders has set `MIMALLOC_GENERIC_COLLECT=1000000`
@@ -137,10 +140,64 @@ of every side and setting.
 - **At the node's setting `mapheld`'s long settle polls are nearly all the take-out**, 63 to 101 a run, and `on`
   leaves 0, 2, 0 and 1.
 - **Those three are each a settle poll with no step in it**, 1.09 to 1.28 ms, their time mostly system by
-  `getrusage` (2,535 of 3,608 µs), whose split a millisecond's poll barely samples. Not attributed: what of settle runs after its last step is the manifest's save,
+  `getrusage` (2,535 of 3,608 µs), whose split a millisecond's poll barely samples. ~~Not attributed: what of settle runs after its last step is the manifest's save,
   whose temporary file is removed by a blocking `std::fs::remove_file`, and the old runs' drop, whose free can come
-  as a purge (O195).
+  as a purge (O195).~~ [Attributed](#the-last-settle-polls-attributed) since: a merge's filter zeroed whole, and
+  the allocator's purge and first touches wherever they land; the manifest's save held none.
 - **`on`'s other polls past 1 ms** are apply's four, write's 2 to 4 and read's 3 to 15 a run.
+
+## The last settle polls, attributed
+
+`attribute`, `attribute2` and `attribute2-purge-off` (12:46 to 13:12 UTC, `on` alone at 256, eight rounds each at
+the node's collection ceiling, one after the other; [report](attribution-report.md), its sides named `filter-whole`,
+`filter-stepped` and `filter-stepped-purge-off`). Every await of a map's commit is marked
+([`steps::mark_step`](code:shoal-core/src/server/steps.rs::mark_step)), so a settle poll names the stretch between
+two of them, and each long-item poll's tally carries what `getrusage` says its thread used across it: user and
+system time and minor faults. `attribute2`'s tree is the one committed after it, and `attribute2-purge-off`'s that
+tree and a test.
+
+Settle's polls past 1 ms, all of them one item's, by the stretch that held them, each side's eight runs summed (the
+longest poll, the system time and the minor faults of the stretch's polls):
+
+| Stretch | Filter zeroed whole | Filter in steps | In steps, purge off |
+| --- | --- | --- | --- |
+| A merge's writer made: its filter zeroed whole ([`Bloom::new`](code:shoal-core/src/server/tables/storage/fs/index/bloom.rs::Bloom::new)) | **6** (1.9 ms; 8.1 ms system; 2,129 faults) | - | - |
+| One step of a merge's filter zeroed ([`Bloom::new_in_steps`](code:shoal-core/src/server/tables/storage/fs/index/bloom.rs::Bloom::new_in_steps)) | - | 1 (1.9 ms; 1.8; 137) | 2 (7.0 ms; 7.5; 65) |
+| A merge's end: its run built, its writer and cursors let go | **5** (1.3 ms; 5.1; 16) | the cursors 4 (1.6 ms; 7.2; 50), the writer 1 (1.4 ms, mostly user) | - |
+| A retired run let go | 1 (1.2 ms; 1.2; 0) | - | - |
+| A merge's 64 entries, begun at a read or a step | 3 (3.1 ms; 4.1; 88) | 8 (9.3 ms; 26.8; 188) | 1 (1.0 ms; 0.8; 87) |
+| A run's page written, begun at a read or a step | 1 (1.1 ms; 1.1; 65) | 1 (1.3 ms; 1.1; 65) | 1 (1.1 ms; 0.7; 1) |
+| A step of the delta's collection, 1,024 entries | - | 2 (1.2 ms; 2.3; 56) | - |
+| A rotation's commit, begun as its log closed | 1 (1.1 ms; 1.3; 4) | 1 (4.5 ms; 4.6; 4) | 1 (1.0 ms; 0.9; 1) |
+| **All** | **17**, 1 [0, 8] a run | **18**, 2 [0, 5] | **5**, 0 [0, 4] |
+
+- **The commit's own stretch was a merge's filter.** [`RunWriter::create`](code:shoal-core/src/server/tables/storage/fs/index/run.rs::RunWriter::create) zeroed the filter, sized for both runs' keys
+  at 10 bits a key (1.2 MiB a million keys), in one poll, and the faults say why it was long: about 350 a poll, some
+  1.4 MiB of pages, consistent with what mimalloc's purge had returned to the kernel faulting back in as the
+  allocator zeroed it. **Zeroed 64 KiB a step** since, that
+  stretch is gone; one step passed 1 ms once in eight runs, and twice with the purge off.
+- **The rest is the allocator's, landing where it lands.** The merge's cursors let go held 1.2 to 1.6 ms of system
+  time with few faults, four times, as a free that touches a segment whose purge delay has run out does: it returns
+  the segment's whole expired range,
+  [O195](../../../docs/src/appendix/optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds)'s
+  burst, and the cursors' buffers, grown as a merge begins, are freed at its end. **With the purge off**, none of
+  those, nor a retired run's, nor most of the merge's entries: settle's polls past 1 ms fell from 18 in eight runs to
+  5, four of them in the first round at 1.00 to 1.06 ms. The manifest's save held none on any side.
+- **What the purge off leaves is the kernel's first touch.** Its longest settle poll was one 64 KiB step of a filter's
+  zeroing, 7.0 ms of mostly system time with 64 faults. On europa transparent huge pages are on where asked
+  (`madvise`), and so is their defrag; mimalloc asks for them over its arenas, so a fault there may compact memory to
+  find one. The host had stalled on compaction 406,649 times since boot (78% failed), its swap 7.3 of 8 GiB used.
+  Consistent with that, not traced: it is
+  [O218](../../../docs/src/appendix/optimizations.md#o218-a-shards-poll-faults-in-huge-pages-for-tens-of-milliseconds)'s
+  stall, whose cause is not established either.
+- **The host was noisier than the morning's.** read's polls past 1 ms were 960 and 1,051 in eight runs with the
+  purge on and 314 with it off, against 4 to 54 a run in `collect-ceiling-*` but for its first run's 485, nearly all
+  system time, so settle's counts here are not comparable to `ceiling`'s 0.5 a run, and the sides, run one after the other, are no A/B: inserts a second 121,087, 116,007 and 123,427 a run,
+  every range overlapping.
+- **So the criterion stays unmet, and no stretch of the commit's own work holds a poll.** What does is the
+  allocator's returns and first touches, O195's and O218's;
+  [O219](../../../docs/src/appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget), a purge spent from a
+  budget, is the lever for the first.
 
 ## The predictions
 

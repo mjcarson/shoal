@@ -2901,8 +2901,24 @@ type StepKey = Option<(&'static str, u32)>;
 /// Touched only by a poll past 1 ms of its own cpu whose longest item passed the goal, so a lock is no cost to the
 /// rest.
 #[allow(clippy::type_complexity)]
-static LONG_ITEMS: std::sync::Mutex<std::collections::BTreeMap<(&'static str, StepKey, StepKey), (u64, u64)>> =
+static LONG_ITEMS: std::sync::Mutex<std::collections::BTreeMap<(&'static str, StepKey, StepKey), ItemTally>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The long-item polls held between two steps of one phase: how many, the longest item, and what the kernel says
+/// their threads used across them (O214)
+#[derive(Debug, Clone, Copy, Default)]
+struct ItemTally {
+    /// The polls
+    polls: u64,
+    /// The longest item's wall, in nanoseconds
+    longest_ns: u64,
+    /// Their user time, in microseconds
+    user_us: u64,
+    /// Their system time, in microseconds
+    system_us: u64,
+    /// Their minor faults
+    minor_faults: u64,
+}
 
 /// A step's call site as a key
 ///
@@ -3118,6 +3134,9 @@ static MERGE_PHASE_LONG_USER_US: [AtomicU64; MERGE_PHASES] = [NO_POLLS; MERGE_PH
 /// Their system time summed, in microseconds
 static MERGE_PHASE_LONG_SYSTEM_US: [AtomicU64; MERGE_PHASES] = [NO_POLLS; MERGE_PHASES];
 
+/// Their minor faults summed, so a poll the kernel held filling pages is told from one it held some other way (O214)
+static MERGE_PHASE_LONG_MINOR_FAULTS: [AtomicU64; MERGE_PHASES] = [NO_POLLS; MERGE_PHASES];
+
 /// A merge's polls past 1 ms: their user and system time in microseconds, their minor and major faults, and the
 /// times their thread gave its cpu up and had it taken, summed
 static MERGE_LONG_KERNEL: [AtomicU64; 6] = [NO_POLLS; 6];
@@ -3154,18 +3173,30 @@ pub fn thread_usage() -> Option<[u64; 6]> {
 /// * `phases` - The set of phases it ran in
 /// * `used` - What its thread used across it, as `thread_usage` says, each its difference
 /// * `merge` - Whether it was a merge's
-pub fn count_long_merge_poll(phases: u16, used: [u64; 6], merge: bool) {
+/// * `held` - The item that held it, where `count_merge_poll` found one past the goal (O214)
+pub fn count_long_merge_poll(phases: u16, used: [u64; 6], merge: bool, held: Option<LongestItem>) {
     // a merge's long polls whole
     if merge {
         for (counter, figure) in MERGE_LONG_KERNEL.iter().zip(used) {
             counter.fetch_add(figure, Ordering::Relaxed);
         }
     }
-    // and under each phase they ran in
+    // and under each phase they ran in, and under the steps of the item that held it, so a stretch the kernel
+    // held is told from one its own loop did
+    let mut items = held.and_then(|_| LONG_ITEMS.lock().ok());
     for phase in MergePhase::ALL {
         if phases & phase.bit() != 0 {
             MERGE_PHASE_LONG_USER_US[phase as usize].fetch_add(used[0], Ordering::Relaxed);
             MERGE_PHASE_LONG_SYSTEM_US[phase as usize].fetch_add(used[1], Ordering::Relaxed);
+            MERGE_PHASE_LONG_MINOR_FAULTS[phase as usize].fetch_add(used[2], Ordering::Relaxed);
+            if let (Some(items), Some(held)) = (items.as_mut(), held) {
+                let tally = items
+                    .entry((phase.name(), step_key(held.from), step_key(held.to)))
+                    .or_default();
+                tally.user_us += used[0];
+                tally.system_us += used[1];
+                tally.minor_faults += used[2];
+            }
         }
     }
 }
@@ -3209,7 +3240,15 @@ fn raise_to(max: &AtomicU64, value: u64) {
 /// * `time` - Its wall and its own cpu
 /// * `longest_item` - Its longest item, the wall between two of its steps, and the steps it ran between (O214)
 /// * `merge` - Whether it was a merge's, a segment's or an intent log's, which alone the job counts take
-pub fn count_merge_poll(phases: u16, time: crate::server::step_clock::PollTime, longest_item: LongestItem, merge: bool) {
+///
+/// Returns whether one item held it: a poll past 1 ms of its own cpu whose longest item passed the goal on its
+/// cpu (O214).
+pub fn count_merge_poll(
+    phases: u16,
+    time: crate::server::step_clock::PollTime,
+    longest_item: LongestItem,
+    merge: bool,
+) -> bool {
     let cpu = time.cpu_ns;
     let longest_item_ns = longest_item.ns;
     // a merge's polls counted whole, past each bound and at their longest
@@ -3226,7 +3265,7 @@ pub fn count_merge_poll(phases: u16, time: crate::server::step_clock::PollTime, 
     }
     // and every job's long polls under each phase they ran in, a merge's or not
     if cpu <= 100_000 {
-        return;
+        return false;
     }
     let alone = phases.count_ones() == 1;
     // an item past the merge queue's goal, the one a measurement names where it names one, held the poll (O214);
@@ -3251,15 +3290,16 @@ pub fn count_merge_poll(phases: u16, time: crate::server::step_clock::PollTime, 
                 // and the steps its longest item ran between, so the item can be found in the source
                 if let Ok(mut items) = LONG_ITEMS.lock() {
                     let key = (phase.name(), step_key(longest_item.from), step_key(longest_item.to));
-                    let counted = items.entry(key).or_insert((0, 0));
-                    counted.0 += 1;
-                    counted.1 = counted.1.max(longest_item_ns);
+                    let tally = items.entry(key).or_default();
+                    tally.polls += 1;
+                    tally.longest_ns = tally.longest_ns.max(longest_item_ns);
                 }
             }
         }
         raise_to(&MERGE_PHASE_LONGEST[at], cpu);
         raise_to(&MERGE_PHASE_LONGEST_ITEM[at], longest_item_ns);
     }
+    cpu > 1_000_000 && long_item
 }
 
 /// What one merge job took, from its start to its end, and where its wall went
@@ -3328,6 +3368,8 @@ pub struct PhasePolls {
     pub long_user_us: u64,
     /// Their system time, in microseconds
     pub long_system_us: u64,
+    /// Their minor faults (O214)
+    pub long_minor_faults: u64,
 }
 
 /// Every compaction job's polls since the counts were last reset, as a measurement reads them (O192)
@@ -3391,6 +3433,7 @@ pub fn merge_polls() -> MergePolls {
                     longest_item_ns: load(&MERGE_PHASE_LONGEST_ITEM[at]),
                     long_user_us: load(&MERGE_PHASE_LONG_USER_US[at]),
                     long_system_us: load(&MERGE_PHASE_LONG_SYSTEM_US[at]),
+                    long_minor_faults: load(&MERGE_PHASE_LONG_MINOR_FAULTS[at]),
                 }
             })
             .collect(),
@@ -3432,6 +3475,7 @@ pub fn reset_merge_polls() {
         .chain(MERGE_JOBS.iter())
         .chain(MERGE_PHASE_LONG_USER_US.iter())
         .chain(MERGE_PHASE_LONG_SYSTEM_US.iter())
+        .chain(MERGE_PHASE_LONG_MINOR_FAULTS.iter())
         .chain(MERGE_LONG_KERNEL.iter())
     {
         counter.store(0, Ordering::Relaxed);
@@ -3455,6 +3499,12 @@ pub struct LongItemAt {
     pub polls: u64,
     /// The longest such item's wall, in nanoseconds
     pub longest_ns: u64,
+    /// Their user time, in microseconds, as their threads' `getrusage` says
+    pub user_us: u64,
+    /// Their system time, in microseconds
+    pub system_us: u64,
+    /// Their minor faults
+    pub minor_faults: u64,
 }
 
 /// Every phase's long-item polls past 1 ms by the steps their longest item ran between, since the counts were last
@@ -3468,12 +3518,15 @@ pub fn merge_long_items() -> Vec<LongItemAt> {
         .map(|items| {
             items
                 .iter()
-                .map(|((phase, from, to), (polls, longest_ns))| LongItemAt {
+                .map(|((phase, from, to), tally)| LongItemAt {
                     phase,
                     from: named(*from, "poll start"),
                     to: named(*to, "poll end"),
-                    polls: *polls,
-                    longest_ns: *longest_ns,
+                    polls: tally.polls,
+                    longest_ns: tally.longest_ns,
+                    user_us: tally.user_us,
+                    system_us: tally.system_us,
+                    minor_faults: tally.minor_faults,
                 })
                 .collect()
         })

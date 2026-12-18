@@ -145,19 +145,31 @@ def main():
     if any(run.get("long_items") for run in runs):
         print("### Where the long-item polls were held, summed over a side's runs")
         print()
-        print("| Depth | Side | Phase | From | To | Polls | Longest item, µs |")
-        print("| ---: | --- | --- | --- | --- | ---: | ---: |")
+        print("| Depth | Side | Phase | From | To | Polls | Longest item, µs | User, µs | System, µs | Minor faults |")
+        print("| ---: | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |")
         for depth, sides in sorted(groups.items()):
             for side, side_runs in sorted(sides.items()):
                 held = {}
                 for run in side_runs:
                     for item in run.get("long_items", []):
                         key = (item["phase"], short(item["from"]), short(item["to"]))
-                        polls, longest = held.get(key, (0, 0))
-                        held[key] = (polls + item["polls"], max(longest, item["longest_ns"]))
+                        polls, longest, user, system, faults = held.get(key, (0, 0, 0, 0, 0))
+                        # what the kernel says their threads used, where the runs say (since O214's last settle poll)
+                        held[key] = (
+                            polls + item["polls"],
+                            max(longest, item["longest_ns"]),
+                            user + item.get("user_us", 0),
+                            system + item.get("system_us", 0),
+                            faults + item.get("minor_faults", 0),
+                        )
                 # the most held first, eight a side
-                for (phase, start, end), (polls, longest) in sorted(held.items(), key=lambda kv: -kv[1][0])[:8]:
-                    print(f"| {depth} | {side} | {phase} | {start} | {end} | {polls:,} | {longest / 1000:,.0f} |")
+                for (phase, start, end), (polls, longest, user, system, faults) in sorted(
+                    held.items(), key=lambda kv: -kv[1][0]
+                )[:8]:
+                    print(
+                        f"| {depth} | {side} | {phase} | {start} | {end} | {polls:,} | {longest / 1000:,.0f} | "
+                        f"{user:,} | {system:,} | {faults:,} |"
+                    )
         print()
 
 

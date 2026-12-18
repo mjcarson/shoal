@@ -143,6 +143,8 @@ impl Manifest {
         body.extend_from_slice(&archived);
         let mut hasher = GxHasher::default();
         hasher.write(&body);
+        // serialized, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
         // a temp file here is only ever a save that never reached its rename, which holds
         // nothing the committed manifest needs
         // ([Resolved #135](../../../../../../../docs/src/appendix/resolved/leftover-temp-map.md))
@@ -155,6 +157,8 @@ impl Manifest {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
             Err(error) => return Err(ServerError::IO(error)),
         }
+        // a temp file looked for, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
         // nobody else writes this shard's map, so a file here now is a second writer
         let temp = OpenOptions::new()
             .create_new(true)
@@ -162,18 +166,34 @@ impl Manifest {
             .truncate(true)
             .dma_open(temp_path)
             .await?;
+        // its file created, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
         let mut writer = DmaStreamWriterBuilder::new(temp).build();
         writer.write_all(&hasher.finish().to_le_bytes()).await?;
         writer.write_all(&body).await?;
+        // it written, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
         writer.sync().await?;
+        // it synced, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
         writer.close().await?;
+        // it closed, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
         // renamed over the last, and the directory synced so the rename and every run it names
         // are durable
         glommio::io::rename(temp_path, path).await?;
+        // it renamed, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
         if let Some(parent) = path.parent() {
             let dir = glommio::io::Directory::open(parent).await?;
+            // its directory opened, a mark for a measurement's timed poll (O214)
+            crate::server::steps::mark_step();
             dir.sync().await?;
+            // its directory synced, a mark for a measurement's timed poll (O214)
+            crate::server::steps::mark_step();
             dir.close().await?;
+            // its directory closed, a mark for a measurement's timed poll (O214)
+            crate::server::steps::mark_step();
         }
         Ok(())
     }

@@ -47,7 +47,11 @@
 //! before O214 (`faults::hold_map_commit_steps`): a flush's entries taken out of the delta in one loop, and every
 //! run's footer written whole and read back. Each line's `long_items` names, by phase, the two steps each long-item
 //! poll's longest item ran between (`file:line`, or the poll's own start or end), how many and the longest, since every
-//! step keeps its call site (`faults::merge_long_items`).
+//! step keeps its call site (`faults::merge_long_items`), and what the kernel says their threads used across them:
+//! user and system time and minor faults (`user_us`, `system_us`, `minor_faults`), as each phase's long polls carry
+//! their minor faults (`long_minor_faults`). Every await of a map's commit is marked too, so a settle poll names the
+//! stretch between two of them; O214's last settle polls were so found to be the allocator's, its purge's returns
+//! (O195) and its first touches of fresh pages, wherever an allocation or a free landed, the commit's own work stepped.
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
@@ -449,6 +453,7 @@ fn poll_fields(polls: &MergePolls, line: &mut serde_json::Map<String, Value>) {
                 "longest_item_ns": phase.longest_item_ns,
                 "long_user_us": phase.long_user_us,
                 "long_system_us": phase.long_system_us,
+                "long_minor_faults": phase.long_minor_faults,
             });
             (phase.name.to_owned(), figures)
         })
@@ -704,7 +709,10 @@ async fn one_run(run: &Run, side: Side, depth: usize, round: u64, label: &str) -
     // where each phase's long-item polls were held, by the steps their longest item ran between (O214)
     let long_items: Vec<Value> = long_items
         .iter()
-        .map(|item| json!({"phase": item.phase, "from": item.from, "to": item.to, "polls": item.polls, "longest_ns": item.longest_ns}))
+        .map(|item| {
+            json!({"phase": item.phase, "from": item.from, "to": item.to, "polls": item.polls, "longest_ns": item.longest_ns,
+                "user_us": item.user_us, "system_us": item.system_us, "minor_faults": item.minor_faults})
+        })
         .collect();
     line.insert("long_items".into(), Value::Array(long_items));
     println!("MERGE_HOLD {}", Value::Object(line));

@@ -1249,7 +1249,7 @@ impl<F: std::future::Future + Unpin> std::future::Future for TimedPolls<F> {
             _ => wall_ns,
         };
         let phases = this.phases.take();
-        crate::server::faults::count_merge_poll(
+        let held = crate::server::faults::count_merge_poll(
             phases,
             crate::server::step_clock::PollTime { wall_ns, cpu_ns },
             longest_item,
@@ -1261,7 +1261,8 @@ impl<F: std::future::Future + Unpin> std::future::Future for TimedPolls<F> {
             for (at, figure) in used.iter_mut().enumerate() {
                 *figure = after[at].saturating_sub(before[at]);
             }
-            crate::server::faults::count_long_merge_poll(phases, used, this.merge);
+            // and under the steps of the item that held it, where one did (O214)
+            crate::server::faults::count_long_merge_poll(phases, used, this.merge, held.then_some(longest_item));
         }
         polled
     }
@@ -2212,6 +2213,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         if self.map.rotate_due(self.map_writer.current_flushed_pos()) {
             // the log has grown past its bound: commit, and begin it again
             self.map_writer.close().await?;
+            // the log closed, a mark for a measurement's timed poll (O214)
+            crate::server::steps::mark_step();
             self.map_writer = self.map.compact_map().await?;
             self.phases.fold += started.elapsed();
         } else if self.map.flush_due() {

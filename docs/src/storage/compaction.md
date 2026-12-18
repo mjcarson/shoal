@@ -611,9 +611,11 @@ Since O192:
   [O214](../appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll). A stage
   installs its run first and takes what it wrote out of the delta 64 entries a step, each only while the delta still
   holds that change, where the 16,384 entries of a flush were taken out in one loop. A paged run's directory and
-  filter are written a 64 KiB block a step, and the run is built from its writer, never read back. A run is still
-  whole, and written in one poll, on a cluster before wire 28 and for a rehome. `faults::hold_map_commit_steps` runs
-  the commit as before O214, the rest of the merge stepped.
+  filter are written a 64 KiB block a step, and the run is built from its writer, never read back. A merge's filter,
+  sized for both runs' keys, is zeroed 64 KiB a step as its writer is made (`Bloom::new_in_steps`), where zeroed whole
+  it faulted back in, in one poll, what the allocator's purge had returned. A run is still whole, and written in one
+  poll, on a cluster before wire 28 and for a rehome. `faults::hold_map_commit_steps` runs the commit as before O214,
+  the rest of the merge stepped.
 - **A timed poll names its longest item** (O214): each step keeps its call site (`#[track_caller]`), and a poll a
   measurement times says the longest wall between two of its steps, less its time off its cpu, and the two steps it
   ran between (`faults::merge_long_items`). It was meant to tell an unstepped item from a step that ran on past a
@@ -624,7 +626,13 @@ Since O192:
   Most were mimalloc walking the shard's heap inside them, at the default no deployed node runs
   ([O194](../appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations)): at
   the node's setting a phase's polls past 1 ms fell by nine in ten and more. A measurement of a merge's polls names
-  `MIMALLOC_GENERIC_COLLECT=1000000`, as every unit `shoaladm` renders does.
+  `MIMALLOC_GENERIC_COLLECT=1000000`, as every unit `shoaladm` renders does. Every await of a map's commit is marked
+  as a step is (`steps::mark_step`), and each long poll's tally keeps its thread's user and system time and minor
+  faults: what settle kept at the node's setting was the allocator's returns
+  ([O195](../appendix/optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds))
+  and first touches
+  ([O218](../appendix/optimizations.md#o218-a-shards-poll-faults-in-huge-pages-for-tens-of-milliseconds)), wherever
+  they landed, and none was left of the commit's own work.
 
 What it costs is a merge's wall: it now takes its share of a busy shard in steps, where it once
 held the shard until it suspended. `faults::hold_merge_yields` runs a node as before O192, in

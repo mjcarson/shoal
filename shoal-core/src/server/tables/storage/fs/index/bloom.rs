@@ -58,9 +58,58 @@ impl Bloom {
     /// * `bits_per_key` - The bits a key, zero for a filter that rules nothing out
     #[must_use]
     pub fn new(keys: usize, bits_per_key: u32) -> Self {
+        // a filter that rules nothing out has no words
+        let Some((words, probes)) = Self::shape(keys, bits_per_key) else {
+            return Bloom::default();
+        };
+        // every word zeroed at once
+        Bloom {
+            words: vec![0u64; words],
+            probes,
+        }
+    }
+
+    /// A filter sized for some keys at some bits a key, its words zeroed a merge's step at a time
+    /// ([O214](../../../../../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll))
+    ///
+    /// A merge's filter is sized for both runs' keys, megabytes at millions of keys, and one zeroed whole held its
+    /// shard in one poll for up to 1.9 ms: the allocator zeroes memory it hands out again itself, and every page of it
+    /// that its purge returned to the kernel faults back in as it is written. Reserved untouched, then zeroed
+    /// [`STEP`](crate::server::steps::STEP) at a time, each poll faults in at most a step's pages.
+    ///
+    /// # Arguments
+    ///
+    /// * `keys` - How many keys it will hold at most
+    /// * `bits_per_key` - The bits a key, zero for a filter that rules nothing out
+    pub async fn new_in_steps(keys: usize, bits_per_key: u32) -> Self {
+        // a filter that rules nothing out has no words
+        let Some((words, probes)) = Self::shape(keys, bits_per_key) else {
+            return Bloom::default();
+        };
+        // reserved, which touches none of it, then zeroed a step's words at a time
+        let step = crate::server::steps::STEP / std::mem::size_of::<u64>();
+        let mut zeroed: Vec<u64> = Vec::with_capacity(words);
+        while zeroed.len() < words {
+            let next = zeroed.len().saturating_add(step).min(words);
+            zeroed.resize(next, 0);
+            crate::server::steps::merge_step().await;
+        }
+        Bloom {
+            words: zeroed,
+            probes,
+        }
+    }
+
+    /// The words and the probes of a filter of some keys at some bits a key, none for one that rules nothing out
+    ///
+    /// # Arguments
+    ///
+    /// * `keys` - How many keys it will hold at most
+    /// * `bits_per_key` - The bits a key, zero for a filter that rules nothing out
+    fn shape(keys: usize, bits_per_key: u32) -> Option<(usize, u32)> {
         // no bits a key, or no keys, is a filter that rules nothing out
         if bits_per_key == 0 || keys == 0 {
-            return Bloom::default();
+            return None;
         }
         // whole blocks covering the bits asked for
         let bits = (keys as u64).saturating_mul(u64::from(bits_per_key));
@@ -70,8 +119,8 @@ impl Bloom {
             .clamp(1, MAX_PROBES);
         // truncation cannot happen: a filter is bounded far below usize by the keys of one run
         #[allow(clippy::cast_possible_truncation)]
-        let words = vec![0u64; blocks as usize * BLOCK_WORDS];
-        Bloom { words, probes }
+        let words = blocks as usize * BLOCK_WORDS;
+        Some((words, probes))
     }
 
     /// A filter from the words and the probes a run's file kept apart from its footer, if they make one
@@ -247,5 +296,38 @@ mod tests {
         assert_eq!(Bloom::from_parts(vec![0; 7], 7), None);
         assert_eq!(Bloom::from_parts(vec![0; 8], 8), None);
         assert_eq!(Bloom::from_parts(vec![0; 8], 0), None);
+    }
+
+    /// A filter zeroed in steps is the filter made whole, and gives its core up between its steps (O214)
+    #[test]
+    fn a_filter_zeroed_in_steps_is_the_filter_made_whole() {
+        glommio::LocalExecutor::default().run(async {
+            // every step yields, so a task beside the zeroing runs between each two of its steps
+            crate::server::steps::always_yield(true);
+            // none, no bits, one step's words and several steps' words alike
+            for (keys, bits) in [(0, 10), (1_000, 0), (1_000, 10), (200_000, 10)] {
+                assert_eq!(Bloom::new_in_steps(keys, bits).await, Bloom::new(keys, bits), "{keys} keys at {bits} bits");
+            }
+            // a filter of four steps' words, a task beside it counting the turns it was given meanwhile
+            let done = std::rc::Rc::new(std::cell::Cell::new(false));
+            let turns = std::rc::Rc::new(std::cell::Cell::new(0u32));
+            let beside = glommio::spawn_local({
+                let (done, turns) = (done.clone(), turns.clone());
+                async move {
+                    while !done.get() {
+                        turns.set(turns.get() + 1);
+                        glommio::executor().yield_now().await;
+                    }
+                }
+            });
+            let filter = Bloom::new_in_steps(200_000, 10).await;
+            done.set(true);
+            beside.await;
+            crate::server::steps::always_yield(false);
+            // 31,256 words, zeroed 8,192 at a time
+            assert_eq!(filter.words().len(), 31_256);
+            assert!(filter.words().iter().all(|word| *word == 0));
+            assert!(turns.get() >= 3, "the task beside it ran {} times", turns.get());
+        });
     }
 }

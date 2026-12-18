@@ -499,6 +499,8 @@ impl Run {
             .file
             .read_at_aligned(u64::from(page) * PAGE_SIZE as u64, PAGE_SIZE)
             .await?;
+        // the page read, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
         Page::new(&read).inspect_err(|_| self.report(page))
     }
 
@@ -523,6 +525,8 @@ impl Run {
     /// Close the run's handle
     pub async fn close(self) -> Result<(), ServerError> {
         self.file.close().await?;
+        // its file closed and the rest of it let go after, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
         Ok(())
     }
 }
@@ -572,9 +576,17 @@ impl RunWriter {
             .write(true)
             .dma_open(&path)
             .await?;
+        // the file created, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
         let writer = DmaStreamWriterBuilder::new(file)
             .with_buffer_size(WRITE_BUFFER)
             .build();
+        // its stream built, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
+        // the filter, sized for every key it may be given, zeroed a step at a time: a merge's is megabytes (O214)
+        let filter = Bloom::new_in_steps(keys, bits_per_key).await;
+        // its filter made, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
         Ok(RunWriter {
             id,
             path,
@@ -583,7 +595,7 @@ impl RunWriter {
             first_keys: Vec::new(),
             last_key: None,
             archives: ArchiveTable::default(),
-            filter: Bloom::new(keys, bits_per_key),
+            filter,
             entries: 0,
             removed: 0,
         })
@@ -626,6 +638,8 @@ impl RunWriter {
         self.first_keys.push(first);
         let bytes = self.page.encode(&mut self.archives);
         self.writer.write_all(&bytes).await?;
+        // the page written, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
         Ok(())
     }
 
@@ -650,6 +664,8 @@ impl RunWriter {
             return Ok(None);
         };
         self.write_page().await?;
+        // its last page written, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
         // held, written whole as before O214 and read back as any open reads it, so one binary measures both
         if crate::server::faults::map_commit_steps_held() {
             self.write_whole_as_before(last_key).await?;
@@ -662,12 +678,23 @@ impl RunWriter {
             RunFooter::Whole => self.write_whole(last_key).await?,
             RunFooter::Paged => self.write_paged(last_key).await?,
         };
+        // its footer written, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
         // durable before any manifest names it
         self.writer.sync().await?;
+        // it synced, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
         self.writer.close().await?;
+        // its writer closed, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
         // opened for reads, what it keeps in memory the parts this writer built, read back never (O214)
         let file = OpenOptions::new().read(true).dma_open(&self.path).await?;
-        Ok(Some(Run::with_parts(self.id, self.path, file, parts)))
+        // it opened for reads, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
+        let run = Run::with_parts(self.id, self.path, file, parts);
+        // its run built, the rest of this writer let go after, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
+        Ok(Some(run))
     }
 
     /// The whole footer of what was pushed, its parts taken from this writer

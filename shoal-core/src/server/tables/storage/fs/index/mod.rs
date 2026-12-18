@@ -1128,6 +1128,8 @@ impl PagedIndex {
         let drop_removed = self.runs.borrow().is_empty();
         let (id, path) = self.next_run();
         let mut writer = RunWriter::create(path, id, changes.len(), self.conf.filter_bits).await?;
+        // its writer created, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
         for (at, (key, change)) in changes.iter().enumerate() {
             // a step a batch of entries written (O192)
             if at % INDEX_STEP == INDEX_STEP - 1 {
@@ -1139,6 +1141,8 @@ impl PagedIndex {
             writer.push(*key, (**change).clone()).await?;
         }
         let run = writer.finish(footer).await?;
+        // its run finished, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
         // installed first: from here a reader finds each change in the run, in the delta until it is taken out
         // below, or in both, the same change, and never in neither (O214)
         let mut runs: Vec<Rc<Run>> = Vec::with_capacity(self.runs.borrow().len() + 1);
@@ -1216,6 +1220,8 @@ impl PagedIndex {
         // sized for every key of both, which is at most what it holds
         let keys = usize::try_from(newer.entries + older.entries).unwrap_or(usize::MAX);
         let mut writer = RunWriter::create(path, id, keys, self.conf.filter_bits).await?;
+        // its writer created, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
         let whole: Rc<[(u64, u64)]> = Rc::from([(0, u64::MAX)]);
         let mut merge = MergeCursor::new(vec![
             Source::Run(RunCursor::new(newer.clone(), whole.clone())),
@@ -1234,7 +1240,14 @@ impl PagedIndex {
             }
             writer.push(key, change).await?;
         }
-        writer.finish(footer).await
+        let merged = writer.finish(footer).await?;
+        // its run finished and its writer let go, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
+        // the cursors let go, and their buffers with them
+        drop(merge);
+        // its cursors let go, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
+        Ok(merged)
     }
 
     /// Flush the delta and merge the runs that are due, then commit a manifest naming them
@@ -1251,6 +1264,8 @@ impl PagedIndex {
     pub async fn commit(&self, state: MapState, footer: RunFooter) -> Result<(), ServerError> {
         // the delta first, as the newest run
         self.stage(footer).await?;
+        // the delta staged, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
         // then merges, until the sizes are geometric again
         let ratio = self.conf.merge_ratio.max(2);
         let mut retired: Vec<Rc<Run>> = Vec::new();
@@ -1262,6 +1277,8 @@ impl PagedIndex {
             let oldest = runs.len() == 2;
             let started = std::time::Instant::now();
             let merged = self.merge(&runs[0], &runs[1], oldest, footer).await?;
+            // two runs merged, a mark for a measurement's timed poll (O214)
+            crate::server::steps::mark_step();
             // a merge holds the compactor for as long as it takes, so a large one says so
             let entries = merged.as_ref().map_or(0, |run| run.entries);
             let removed = merged.as_ref().map_or(0, |run| run.removed);
@@ -1288,14 +1305,22 @@ impl PagedIndex {
             state,
         };
         manifest.save(&self.manifest_path, &self.temp_path).await?;
+        // the manifest saved, a mark for a measurement's timed poll (O214)
+        crate::server::steps::mark_step();
         // no durable manifest names a retired run now, so its file goes; a lookup still reading
         // it holds its handle, which outlives the unlink
         for run in retired {
             self.cache.borrow_mut().forget(run.id);
             self.scan_cache.borrow_mut().forget(run.id);
+            // its pages forgotten, a mark for a measurement's timed poll (O214)
+            crate::server::steps::mark_step();
             glommio::io::remove(&run.path).await?;
+            // its file removed, a mark for a measurement's timed poll (O214)
+            crate::server::steps::mark_step();
             if let Ok(run) = Rc::try_unwrap(run) {
                 run.close().await?;
+                // it closed and let go, a mark for a measurement's timed poll (O214)
+                crate::server::steps::mark_step();
             }
         }
         Ok(())
