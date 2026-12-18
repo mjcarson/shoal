@@ -51,3 +51,33 @@ The fork's `996af4d` makes a budget's returns come in episodes. One starts only 
 whole, and spends it in one go. A 25 µs budget renewed at 25% then returns about 25 µs, then nothing for 100 µs. The
 rounds run at that commit. The predictions above stand as written, since the burst gate's figures are what an episode
 is meant to meet.
+
+## The fork priced per call and per unit (`51a7662`), before any round
+
+Written 2026-12-18, after the lab's first cell and before `QUICK=1` or any round at the fork's `51a7662`. The
+lab found the fork's one price, a unit's, read about 11 µs a unit on the Zen1 hosts, where a return there costs 20 to
+25 µs a call and 0.7 to 1.2 µs a unit ([the lab's record](README.md#why-a-zen1-returns-cost-is-its-calls-not-its-bytes)).
+`51a7662` learns the two apart and sizes a piece as what is left of the budget past one call's part, at a unit's part
+each. The budget, its share and its episodes are as they were.
+
+In process the old price made small pieces on europa too: `b50`'s 44.37 MiB returned a second over its 341.2
+returns is about 133 KiB a return, against `d100`'s about 259 KiB. These runs take `d100` and `b50` alone, at
+the same four rounds of 6 GiB and four of 4 GiB; the old `b50`'s figures above are the comparison, from another
+build.
+
+| Figure, `b50` at `51a7662` | Predicted |
+| --- | --- |
+| bursts past 100 µs a run | at most a quarter of `d100`'s, and at most 30, more than the old `b50`'s 2.5: a piece may now be a whole 2 MiB, and a long call the kernel is slow on is longer |
+| bursts past 500 µs, any round | none, each past 100 µs a single return |
+| returns a second | 1.0 to 1.2 times `d100`'s, from the old 1.26 at 6 GiB and 1.55 at 4 GiB: a piece still ends at a huge page's boundary, where `d100`'s call runs on |
+| a return's mean size (MiB a second over returns a second) | at least twice the old `b50`'s 133 KiB, near `d100`'s |
+| MiB returned a second at 6 GiB | 0.75 to 1.0 times `d100`'s, from the old 0.65 |
+| TLB shootdowns sent a second | at most 1.1 times `d100`'s at both memories, from the old 1.33 under pressure |
+| resident at the window's end at 6 GiB | within 3% of `d100`'s |
+| inserts a second, insert p99 | within 5% and 10% |
+| at 4 GiB, partitions evicted for memory | within 5% of `d100`'s at the medians, the ranges overlapping; four rounds may not tell it apart, as before |
+| at 4 GiB, checks past the floor | none on either side |
+
+Europa's returns cost about a call whatever their length, so in process the price should read a small unit's part,
+and a 50 µs episode return two or three whole pieces. What these runs cannot show is a Zen1 host's call: the lab's
+second cell is the measure of that.
