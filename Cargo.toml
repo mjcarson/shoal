@@ -81,6 +81,9 @@ criterion = { version = "0.7", features = ["html_reports"] }
 [patch.crates-io]
 openraft = { path = "../openraft" }
 base2histogram = { path = "../base2histogram" }
+# O219: a thread's purge spends from a budget (MIMALLOC_PURGE_BUDGET), mimalloc v2 2.2.4 as published
+# beside Shoal's change; unset, every purge is mimalloc's own
+libmimalloc-sys = { path = "../libmimalloc-sys" }
 
 # a dev or test binary's debug info compressed by its linker: about four fifths of every test
 # binary is DWARF (449 MB of a 576 MB `scans`), and zlib takes it to 220 MB. The code is the same,
