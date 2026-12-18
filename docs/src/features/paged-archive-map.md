@@ -343,6 +343,19 @@ the end of that arm the archive maps held 38 MiB a node before and 10 to 14 MiB 
 scale the maps are small and their pages cached, so the bench measures the probe, the delta and the
 flushes; what paging costs a cold read is in the drive above.
 
+### The commit in steps (O214)
+
+In process on europa (`what_a_merge_holds`, four shards, new 1 KiB partitions, eight rounds a side of one binary), a
+map's commit as before [O214](../appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll) (`mapheld`, the delta taken out in one loop and every run's footer written whole and
+read back) against the commit in steps: a merge's settle phase held its shard past 1 ms of its own cpu 89 [42, 112]
+times a 30 s window at 256 in flight and 11 [7, 19] after, the ranges apart, and 5.5 to 0.5 at 32, with inserts a
+second and a merge job's wall unchanged. Nearly all of the before was the delta's take-out. Those runs left mimalloc
+collecting a shard's heap every 10,000 slow allocations, as no deployed node does
+([O194](../appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations)), and
+what they leave is that collection landing in a page's encode or a cursor's decode. At the node's setting, four
+rounds at 256: 83 [63, 101] before and 0.5 [0, 2] after, a ratio of 0.006, the three left each a settle poll with no
+step in it, 1.1 to 1.3 ms, not attributed (`shoal-spike-scan/results/o214/README.md`).
+
 ### A cold commit on a paged map
 
 X10's rate and rows legs, taken again for [F79](bucket-schema.md) on 2026-10-11 at three million

@@ -7,7 +7,9 @@
 # `mapheld` its map's commit as before O214 (faults::hold_map_commit_steps: the delta taken out in one loop, every run
 # written whole and read back), the rest of the merge stepped, so both sides are one binary. Europa's tmdb node, the
 # maintenance timers and the governor are held for the runs and put back on every way out; reef.service is never
-# touched.
+# touched. mimalloc collects a shard's heap every MIMALLOC_GENERIC_COLLECT slow allocations, 1,000,000 unless set, as
+# every unit shoaladm renders (O194). The runs named runs, diag, diag2, diag3 and confirm ran at mimalloc's own 10,000,
+# before the script named it, and collect-default-* so on purpose.
 #
 #   QUICK=1 sh inproc.sh          # one round, a 3 s warmup and an 8 s window, to prove every arm runs
 #   sh inproc.sh                  # the A/B: eight rounds of both depths, on and mapheld in turn
@@ -44,7 +46,7 @@ restore() {
     note "restored: governor $(cat /sys/devices/system/cpu/cpu1/cpufreq/scaling_governor), shoal-tmdb $(systemctl is-active shoal-tmdb), reef $(systemctl is-active reef)"
 }
 cd "$REPO"
-note "$NAME at $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- shoal shoal-core shoal-proto shoal-derive || echo " with changes, diff sha256 $(git diff HEAD -- shoal shoal-core shoal-proto shoal-derive | sha256sum | cut -c1-16)"): sides $SIDES, depths $DEPTHS, $ROUNDS rounds, ${WARMUP}s + ${SECS}s, reef $(systemctl is-active reef)"
+note "$NAME at $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- shoal shoal-core shoal-proto shoal-derive || echo " with changes, diff sha256 $(git diff HEAD -- shoal shoal-core shoal-proto shoal-derive | sha256sum | cut -c1-16)"): sides $SIDES, depths $DEPTHS, $ROUNDS rounds, ${WARMUP}s + ${SECS}s, mimalloc's collection every ${MIMALLOC_GENERIC_COLLECT:-1000000} slow allocations, reef $(systemctl is-active reef)"
 # the binary, built before anything is held
 CARGO_TARGET_DIR=$TARGET cargo test --release -p shoal --test merge_holds --no-run > "$OUT/build-$NAME.log" 2>&1 || { echo "the build failed"; exit 1; }
 BIN=$(sed -n 's/.*Executable tests\/merge_holds.rs (\(.*\))/\1/p' "$OUT/build-$NAME.log" | tail -1)
@@ -62,6 +64,7 @@ sudo -n cpupower frequency-set -g performance > /dev/null
 note "held: shoal-tmdb (was $node) and the timers stopped, governor $(cat /sys/devices/system/cpu/cpu1/cpufreq/scaling_governor) (was $was)"
 rm -rf "$DATA"; mkdir -p "$DATA"
 SHOAL_MERGE_HOLD_DIR=$DATA SHOAL_MERGE_HOLD_ALLOCATOR=mimalloc MIMALLOC_PURGE_DELAY=100 \
+    MIMALLOC_GENERIC_COLLECT=${MIMALLOC_GENERIC_COLLECT:-1000000} \
     MERGE_HOLD_SIDES=$SIDES MERGE_HOLD_DEPTHS=$DEPTHS MERGE_HOLD_ROUNDS=$ROUNDS MERGE_HOLD_WARMUP=$WARMUP \
     MERGE_HOLD_SECS=$SECS MERGE_HOLD_LABEL=europa \
     "$BIN" --ignored --nocapture --exact what_a_merge_holds > "$OUT/$NAME.txt" 2>&1

@@ -2499,19 +2499,52 @@ nodes:
     helps: ["O192"]
     docs: ["../../../appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll"]
     description:
-      why: "After O192 every loop of a merge's map commit steps, yet its settle phase still held a shard past 1 ms of its own cpu 20 to 91 times a 30 s window, the longest 2.7 ms, since a flush took its 16,384 entries out of the delta in one loop and a run's footer is serialized and read back whole, each in one poll."
-      what: "A flush takes its entries out of the delta in steps and a run's directory and filter are written and read a 64 KiB block a step behind wire 28, so no settle-phase poll past 1 ms is one item's."
-      details: "Decided with the user on 2026-12-18: a paged run format (SHOALRN2) whose filter and page keys are sections of their own, written only once wire 28 (PAGED_FOOTER_WIRE_VERSION) is activated, and a run built from its writer with nothing read back, so a footer stored wrongly is found at the next open. Each merge step marks the clock while polls are timed, so a long poll whose longest item stayed under the goal is told as O215's late timer; faults::hold_map_commit_steps runs the commit as before (merge_holds.rs side mapheld)."
+      why: "After O192 every loop of a merge's map commit steps, yet its settle phase still held a shard past 1 ms of its own cpu 20 to 91 times a 30 s window, the longest 2.7 ms: a flush took its 16,384 entries out of the delta in one loop, and a run's footer was serialized and read back whole, each in one poll."
+      what: "A flush takes its entries out of the delta 64 a step, and a run's directory and filter are written and read a 64 KiB block a step behind wire 28 (SHOALRN2), built from its writer with nothing read back; at a node's allocator setting settle's polls past 1 ms fell from 83 a run to 0.5."
+      details: "Decided with the user on 2026-12-18: a paged run format whose filter and page keys are sections of their own, written only once wire 28 (PAGED_FOOTER_WIRE_VERSION) is activated, and a run built from its writer, so a footer stored wrongly is found at the next open. Built at cff99370; since 2e7a704d a long poll names its longest item by its steps. Its A/B (shoal-spike-scan/results/o214/README.md) first ran at mimalloc's default heap collection, as O192's harness did and no deployed node does (O194), whose collections held most of every phase's long polls; at the node's ceiling the three settle polls left in four runs were each a poll with no step in it, 1.1 to 1.3 ms, the manifest's save or a free's purge, not told apart. The criterion is unmet; closing it is the user's call."
     acceptance:
-      - perf: "In process on europa (what_a_merge_holds at 32 and 256 in flight, o214/inproc.sh), no settle-phase poll past 1 ms of its own cpu whose longest item passed the merge queue's goal, O215's late timers apart (settle-polls-past-1ms)"
+      - kind: "performance"
+        text: "In process on europa (what_a_merge_holds, 256 in flight, o214/inproc.sh at a node's allocator setting), no settle-phase poll past 1 ms of its own cpu that one item held (settle-polls-past-1ms)"
+        metric: "settle-polls-past-1ms"
+        at-most: 0
+    performance:
+      labels: ["mapheld, the commit as before", "on"]
+      note: "In process on europa, what_a_merge_holds through o214/inproc.sh: four shards, new 1 KiB partitions, a 30 s window, both sides one binary; medians and ranges a run. At a node's allocator setting (MIMALLOC_GENERIC_COLLECT=1000000, O194): four rounds at 256 at 2e7a704d. At mimalloc's default collection, as O192's harness ran: eight rounds of both depths at dcaaff56."
+      metrics:
+        - name: "settle polls past 1 ms a run, 256 in flight, a node's allocator setting"
+          key: "settle-polls-past-1ms"
+          before: [83, 63, 101]
+          after: [0.5, 0, 2]
+        - name: "merge polls past 1 ms a run, 256 in flight, a node's allocator setting"
+          key: "merge-polls-past-1ms-256"
+          before: [96.5, 74, 109]
+          after: [13.5, 11, 24]
+        - name: "inserts a second, 256 in flight, a node's allocator setting"
+          key: "merge-holds-inserts-256"
+          better: "higher"
+          before: [114965, 112305, 117369]
+          after: [118133, 114982, 121583]
+        - name: "a merge job, 256 in flight, a node's allocator setting"
+          key: "merge-job-ms-256"
+          unit: "ms"
+          before: [294.2, 287.3, 300.2]
+          after: [289.1, 283.4, 299.1]
+        - name: "settle polls past 1 ms a run, 256 in flight, mimalloc's default collection"
+          key: "settle-polls-past-1ms-default-collect"
+          before: [89, 42, 112]
+          after: [11, 7, 19]
+        - name: "settle polls past 1 ms a run, 32 in flight, mimalloc's default collection"
+          key: "settle-polls-past-1ms-32-default-collect"
+          before: [5.5, 1, 15]
+          after: [0.5, 0, 2]
   - id: "O215"
     title: "O215 A merge's step sees its goal's timer up to a millisecond late on a saturated shard"
     optional: true
     helps: ["O192"]
     docs: ["../../../appendix/optimizations.md#o215-a-merges-step-sees-its-goals-timer-up-to-a-millisecond-late-on-a-saturated-shard"]
     description:
-      why: "With a step after every item, 0.3 to 1% of a merge's polls still ran 1.0 to 1.5 ms of their own cpu at 256 in flight, mostly user time with an involuntary switch each, as if the preempt timer's completion were seen late, and a rare poll held tens of ms."
-      what: "Where the merge queue's timer completion waits is known, and a merge's polls end within its goal and an item on a saturated shard, or the reason they cannot is recorded."
+      why: "With a step after every item, a merge's polls still ran 1.0 to 1.5 ms of their own cpu at 256 in flight in every phase, each one item past the goal on the thread's clock; most were mimalloc's heap collection at its default (O194), which the harness ran and no node does."
+      what: "A merge's polls past 1 ms at a node's allocator setting are measured against O192's and what is left of them attributed, and they end within the goal and an item on a saturated shard, or the reason they cannot is recorded."
   - id: "O218"
     title: "O218 A shard's poll faults in huge pages for tens of milliseconds"
     optional: true

@@ -621,6 +621,10 @@ Since O192:
   its thread's own clock, at the sites of ordinary per-item work, a frame's decode, a partition's write, a page's
   encode, normally microseconds
   ([O215](../appendix/optimizations.md#o215-a-merges-step-sees-its-goals-timer-up-to-a-millisecond-late-on-a-saturated-shard)).
+  Most were mimalloc walking the shard's heap inside them, at the default no deployed node runs
+  ([O194](../appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations)): at
+  the node's setting a phase's polls past 1 ms fell by nine in ten and more. A measurement of a merge's polls names
+  `MIMALLOC_GENERIC_COLLECT=1000000`, as every unit `shoaladm` renders does.
 
 What it costs is a merge's wall: it now takes its share of a busy shard in steps, where it once
 held the shard until it suspended. `faults::hold_merge_yields` runs a node as before O192, in

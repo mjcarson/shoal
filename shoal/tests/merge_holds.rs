@@ -10,7 +10,13 @@
 //! window, one JSON line a run. Its binary picks its allocator at its first allocation, the system's or mimalloc,
 //! as a deployed node runs it:
 //!
-//! `SHOAL_MERGE_HOLD_DIR=/optane/o192 SHOAL_MERGE_HOLD_ALLOCATOR=mimalloc MIMALLOC_PURGE_DELAY=100 cargo test --release -p shoal --test merge_holds -- --ignored --nocapture what_a_merge_holds`
+//! `SHOAL_MERGE_HOLD_DIR=/optane/o192 SHOAL_MERGE_HOLD_ALLOCATOR=mimalloc MIMALLOC_PURGE_DELAY=100 MIMALLOC_GENERIC_COLLECT=1000000 cargo test --release -p shoal --test merge_holds -- --ignored --nocapture what_a_merge_holds`
+//!
+//! Name both `MIMALLOC_*` settings, as every unit `shoaladm` renders does: without `MIMALLOC_GENERIC_COLLECT`
+//! each shard walks its whole heap every 10,000 slow allocations
+//! ([O194](../../docs/src/appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations)),
+//! about a millisecond inside whatever poll allocates, which no deployed node does; O192's and most of O214's runs
+//! were so.
 //!
 //! Its runs are named by the environment: `MERGE_HOLD_SHARDS` (`4`), `MERGE_HOLD_EXCLUDE_CORES` (the physical
 //! cores no shard takes, `12,13,14,15`), `MERGE_HOLD_CLIENT_CPUS` (the cpus the client's threads run on,
@@ -36,7 +42,8 @@
 //! short, and its longest item (`longest_item_ns`). O214's runs found every poll past 1 ms of every phase so, the
 //! late timer
 //! [O215](../../docs/src/appendix/optimizations.md#o215-a-merges-step-sees-its-goals-timer-up-to-a-millisecond-late-on-a-saturated-shard)
-//! reads them as among them. A fourth side, `mapheld`, holds the archive map's commit to its form
+//! reads them as among them, and most of them O194's collection: at the node's ceiling a phase's polls past 1 ms
+//! fell by nine in ten and more. Each long poll names the two steps its longest item ran between (`long_items`). A fourth side, `mapheld`, holds the archive map's commit to its form
 //! before O214 (`faults::hold_map_commit_steps`): a flush's entries taken out of the delta in one loop, and every
 //! run's footer written whole and read back. Each line's `long_items` names, by phase, the two steps each long-item
 //! poll's longest item ran between (`file:line`, or the poll's own start or end), how many and the longest, since every
