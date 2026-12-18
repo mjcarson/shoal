@@ -15,6 +15,9 @@
 #   sh inproc.sh                  # four rounds of every side, the order moving on by one a round
 #   MERGE_HOLD_NODE_MEMORY=4GiB NAME=pressed SIDES=d100,b50 sh inproc.sh
 #                                 # at a node memory under the run's peak, where the node evicts (O195's pressed/)
+#   ALT_BIN=<merge_holds binary> NAME=prices SIDES=d100,b50,xb50 sh inproc.sh
+#                                 # beside the tree's build, another (the fork at another commit, built and copied
+#                                 # aside), run by every side named with an x before it
 #
 # The sides (every one at MIMALLOC_GENERIC_COLLECT=1000000, as deployed since O194, MIMALLOC_PURGE_DELAY=100, every
 # deployed node's since item 353, and MIMALLOC_VERBOSE=1, so its output holds the options mimalloc took):
@@ -22,6 +25,7 @@
 #   b<N>        a thread's purge spends from a budget of N µs, renewed at 25% of its time
 #   b<N>s<P>    the same, renewed at P% of its time
 #   off         PURGE_DELAY=-1, nothing returned: the floor, which a deployed node may not run (Resolved #149)
+#   x<side>     <side>'s settings, run by ALT_BIN rather than the tree's build
 set -u
 export PATH=/home/mcarson/.cargo/bin:/home/mcarson/.local/bin:$PATH
 REPO=/home/mcarson/projects/claude/shoal
@@ -64,10 +68,15 @@ side_env() {
         b*)
             case "${1#b}" in ''|*[!0-9]*) echo "unknown side $1" >&2; exit 1 ;; esac
             echo "MIMALLOC_PURGE_DELAY=100 MIMALLOC_PURGE_BUDGET=${1#b}" ;;
+        x*) side_env "${1#x}" ;;
         *) echo "unknown side $1" >&2; exit 1 ;;
     esac
 }
-for side in $SIDES; do side_env "$side" > /dev/null || exit 1; done
+for side in $SIDES; do
+    side_env "$side" > /dev/null || exit 1
+    # a side of the other build needs that build
+    case "$side" in x*) [ -x "${ALT_BIN:-}" ] || { echo "side $side needs ALT_BIN, an executable"; exit 1; } ;; esac
+done
 was=$(cat /sys/devices/system/cpu/cpu1/cpufreq/scaling_governor)
 node=$(systemctl is-active shoal-tmdb)
 # the governor, the timers and the node put back as they were found, any tracer stopped, the scratch directory removed
@@ -94,6 +103,13 @@ case "$BIN" in /*) ;; *) BIN=$REPO/$BIN ;; esac
 RUN_BIN=$OUT/bin/merge_holds-$NAME
 cp "$BIN" "$RUN_BIN"
 note "binary $BIN, sha256 $(sha256sum "$RUN_BIN" | cut -c1-16)"
+# the other build, copied aside too, for the sides named with an x
+ALT_RUN_BIN=
+if [ -n "${ALT_BIN:-}" ]; then
+    ALT_RUN_BIN=$OUT/bin/merge_holds-$NAME-alt
+    cp "$ALT_BIN" "$ALT_RUN_BIN"
+    note "other build $ALT_BIN, sha256 $(sha256sum "$ALT_RUN_BIN" | cut -c1-16), for the x sides"
+fi
 trap restore EXIT
 trap 'exit 130' INT TERM
 sudo -n systemctl stop shoal-tmdb e2scrub_all.timer fstrim.timer apt-daily.timer apt-daily-upgrade.timer
@@ -112,6 +128,9 @@ while [ "$round" -le "$ROUNDS" ]; do
         '{ s[NR-1] = $0 } END { for (i = 0; i < n; i++) print s[(i + r - 1) % n] }')
     for side in $order; do
         run=$RUNS/$side-r$round
+        # the tree's build, or the other for a side named with an x
+        bin=$RUN_BIN
+        case "$side" in x*) bin=$ALT_RUN_BIN ;; esac
         rm -rf "$DATA"; mkdir -p "$DATA"
         # the run started stopped, so its pid is known and traced before it runs a line of its own
         # shellcheck disable=SC2046,SC2016
@@ -119,11 +138,11 @@ while [ "$round" -le "$ROUNDS" ]; do
             SHOAL_MERGE_HOLD_DIR=$DATA SHOAL_MERGE_HOLD_ALLOCATOR=mimalloc \
             MERGE_HOLD_SIDES=on MERGE_HOLD_DEPTHS=$DEPTH MERGE_HOLD_ROUNDS=1 MERGE_HOLD_WARMUP=$WARMUP \
             MERGE_HOLD_SECS=$SECS MERGE_HOLD_LABEL=europa \
-            "$RUN_BIN" --ignored --nocapture --exact what_a_merge_holds > "$run.txt" 2>&1 &
+            "$bin" --ignored --nocapture --exact what_a_merge_holds > "$run.txt" 2>&1 &
         pid=$!
         sleep 0.2
         sudo -n BPFTRACE_PERF_RB_PAGES=1024 taskset -c "$TRACE_CPUS" bpftrace -q -o "$run.trace" \
-            "$TRACE" "$pid" "$MASK" "$TRACE_SECS" "$GAP_US" "$RUN_BIN" > "$run.bterr" 2>&1 &
+            "$TRACE" "$pid" "$MASK" "$TRACE_SECS" "$GAP_US" "$bin" > "$run.bterr" 2>&1 &
         tracer=$!
         # the tracer attached once it has printed its first second, at most 30 s
         waited=0

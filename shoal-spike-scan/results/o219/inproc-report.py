@@ -4,7 +4,8 @@ inproc.sh's output. O195's report with O219's sides and its second gate.
 
     python3 -I shoal-spike-scan/results/o219/inproc-report.py <runs directory> [baseline side]
 
-The directory holds a run's files as `<side>-r<round>.{jsonl,trace,env,txt}` (inproc.sh). Each run's trace
+The directory holds a run's files as `<side>-r<round>.{jsonl,trace,env,txt}` (inproc.sh), a side whose name begins
+with `x` run by inproc.sh's other build (`ALT_BIN`) at the settings of the side it names. Each run's trace
 (o195-bursts.bt) is cut to its window on the monotonic clock (the run line's `window_mono_ns`): its bursts and other
 madvises past 50 µs by their end, and its lines a second by the second they close. A *return* is a madvise of
 MADV_DONTNEED or MADV_FREE or a munmap, the allocator handing memory back, and a *burst* a thread's returns back to
@@ -38,6 +39,9 @@ import sys
 def expected(side):
     """The settings a side was meant to run with, as mimalloc prints its options, beside the collection every side
     sets; None for a side this harness does not know"""
+    # a side run by inproc.sh's other build (`x` before a side's name, ALT_BIN) takes the settings of the side it names
+    if side.startswith("x"):
+        return expected(side[1:])
     if side == "d100":
         return {"purge_delay": 100, "purge_budget": 0}
     if side == "off":
@@ -50,7 +54,10 @@ def expected(side):
 
 
 def order(side):
-    """Where a side is shown: today's first, the floor next, then the budgets from the largest"""
+    """Where a side is shown: today's first, the floor next, then the budgets from the largest, each side run by the
+    other build just after the side it names"""
+    if side.startswith("x"):
+        return order(side[1:]) + (1,)
     if side == "d100":
         return (0, 0, 0)
     if side == "off":

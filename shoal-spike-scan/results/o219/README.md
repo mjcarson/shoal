@@ -17,7 +17,8 @@ through `[patch.crates-io]`. With `MIMALLOC_PURGE_BUDGET` unset, every purge is 
 - A thread returns its own due segments in **episodes**. One starts only once the budget has renewed whole, and
   spends it in one go.
 - Each return is a piece of at most 2 MiB that crosses no huge page's boundary. Its size is what is left of the
-  budget at what a 64 KiB unit's return has cost the thread lately.
+  budget at what a 64 KiB unit's return has cost the thread lately (until `51a7662`, which prices a call and a unit
+  apart: [below](#priced-per-call-and-per-unit-the-forks-51a7662-the-users-choice)).
 - What is left once the budget is spent stays due on its segment. The segment goes on the thread's list of purges
   owed, which the thread's later page frees and allocations pay as the budget renews.
 - An arena's purge pass runs as mimalloc makes it, and its time is spent from the budget.
@@ -265,13 +266,116 @@ Bursts of returns past 100 µs over a side-round's two measured arms (240 s):
 | 9. Under pressure, resident the same within 2% | **Missed**, narrowly: 0.960 to 1.045, none told apart |
 | 10. europa checks its floor on both sides, titan and hyperion on neither | Held for europa (5,247 a side-round). **Missed** for the Zen1 hosts: in insert100, titan checked on both sides and hyperion on side B alone |
 
+## Priced per call and per unit (the fork's `51a7662`, the user's choice)
+
+The lab's first cell found the flaw was the piece's price, and the user chose to fix it before any unit sets the budget.
+The fork's `51a7662` learns a return's cost as two parts: a call's part, whatever the return's length, and a 64 KiB
+unit's part past it.
+
+- **The fit.** The two parts are a least-squares fit over the thread's returns, each weighed down by 31/32 at every
+  later one, so the fit reads about the thread's last 32 returns. It is seeded at 15 µs a call and 1 µs a unit.
+- **Outliers.** A return is taken as at most twice what the price says it costs, so one slow call moves the price by
+  under a tenth.
+- **One length.** Returns that spread their units by less than two either way cannot split the cost. While they do,
+  the price keeps its split, scaled to what they took.
+- **A piece** is what the tokens left pay for past one call, at a unit's part each, up to the next huge page's
+  boundary. A whole budget always returns one unit, and tokens that pay for no unit past a call return none.
+- On a Zen1 host at 50 µs this is one piece of about 30 units where the old price made two of one or two.
+
+The fork's tests grew to 12, five of them the price's, and pass in release and under mimalloc's debug checks
+(eight runs and five). [The predictions](predictions.md#the-fork-priced-per-call-and-per-unit-51a7662-before-any-round)
+were committed before any round (`2197b3f7`).
+
+### In process, on europa (2026-12-18, 23:10 to 23:45 UTC)
+
+Run as before, with `d100` and `b50` alone, at the tree's `2197b3f7` and the fork at `51a7662` (sha256
+`4f2bd4aa09bf53ed`, then `2b0052e4cb8ce5cb` once rebuilt). A third run, `prices`, ran the old price beside both
+in the same session. That side, `xb50`, is the same settings run by a binary built with the fork at `996af4d`
+(`83e604c3fd046043`), through `inproc.sh`'s new `ALT_BIN`. The raw runs are in
+`../shoal-benchmarks/shoal-spike-scan/results/o219/inproc-priced/`. The reports are [6 GiB](inproc-priced-report.md),
+[4 GiB](inproc-priced-pressed-report.md) and [the two prices](inproc-prices-report.md).
+
+**Europa was noisier than in the first pass.** At 6 GiB `d100`'s TLB shootdowns taken rose from 1,302 a second to
+2,496 and 3,303 (`runs` and `prices`). Its insert p99.9 rose from 12 ms to 31 and 25 ms, and its longest merge poll
+from 24 ms to 76 and 97 ms. Single 64 KiB
+returns past 100 µs were common on every side.
+
+reef's unit sat at its `MemoryHigh` (1.9 of 2 GiB, 2.7 GiB of it swapped) for part of the evening, and kworkers ran
+on the shards' cpus. The 4 GiB rounds ran on a calmer host, `d100`'s insert p99.9 there at 11 ms as in the first
+pass.
+
+| At 6 GiB, four rounds a side, `prices` | `d100` | `b50`, new price | `xb50`, old price |
+| --- | ---: | ---: | ---: |
+| bursts past 100 µs a run | 214.5 [180, 229] | **23.5** [19, 35] | 22.5 [13, 28] |
+| bursts past 500 µs a run | 18 [15, 24] | 0 [0, 0] | 0 [0, 0] |
+| longest burst, µs | 1,934 [1,463, 2,288] | 257 [245, 373] | 340 [198, 492] |
+| returns a second | 240.7 [214.4, 264.8] | **245.1** [229.6, 256.2] | 332.4 [305.8, 364.2] |
+| MiB returned a second | 65.87 [58.87, 79.85] | 46.99 [39.9, 51.78] | 41.71 [38.18, 46.97] |
+| a return's mean size, KiB | 280 | 196 | 128 |
+| TLB shootdowns sent a second | 1,550 [1,261, 1,877] | **1,179** [855, 1,876] | 1,598 [1,194, 1,650] |
+| process's minor faults a second | 19,074 [17,738, 19,817] | 13,160 [12,243, 17,102] | 16,135 [13,472, 17,025] |
+| resident at the window's end, MiB | 6,696 [6,446, 6,926] | 6,430 [6,288, 6,775] | 6,848 [6,359, 6,941] |
+| inserts a second | 118,105 [111,287, 123,995] | 111,553 [108,204, 118,198] | 119,378 [108,155, 122,910] |
+| insert p99, ms | 7.584 [7.321, 8.044] | 8.059 [7.794, 8.284] | 7.78 [7.195, 8.123] |
+
+- **The price does not move the bursts.** In one session both prices made 0.11 of `d100`'s bursts past 100 µs, none
+  past 500 µs. The rise from the first pass's 2.5 is the host's: what is left past 100 µs is single returns the kernel
+  was slow on, and each episode can meet one.
+- **The new price makes fewer, larger returns.** It made 0.74 of the old price's returns a second and 0.74 of its TLB
+  shootdowns sent. Each return was 1.5 times as large, and the new price returned 1.13 times the MiB a second.
+  Its returns a second were `d100`'s, 1.02 times.
+- **Its resident set ended 0.94 of the old price's**, and 0.96 of `d100`'s, the ranges overlapping.
+- **Inserts and the insert p99** read 0.94 and 1.06 of `d100`'s, the ranges overlapping, in a session whose own
+  `d100` rounds spread 11%.
+
+| At 4 GiB, four rounds a side, `pressed` | `d100` | `b50`, new price |
+| --- | ---: | ---: |
+| bursts past 100 µs a run | 401.5 [289, 447] | **7.5** [7, 9] |
+| bursts past 500 µs a run | 29 [18, 47] | 0 [0, 0] |
+| longest burst, µs | 2,399 [1,715, 3,625] | 143 [129, 159] |
+| returns a second | 455.2 [365.2, 561.1] | 432.2 [379.7, 454.8] |
+| MiB returned a second | 129.5 [107.8, 156.7] | 113.7 [86.61, 117] |
+| TLB shootdowns sent a second | 514.3 [409.4, 616.4] | 476 [417.1, 744.1] |
+| partitions evicted for memory a run | 2,885,116 [2,425,434, 3,472,763] | **2,838,228** [2,732,645, 3,564,362] |
+| checks past the floor a run | 0 [0, 0] | 0 [0, 0] |
+| resident at its peak, MiB | 4,089 [4,052, 4,115] | 4,110 [4,079, 4,208] |
+| inserts a second | 118,716 [113,684, 121,196] | 120,390 [116,412, 124,988] |
+
+- **Both gates hold under pressure.** Bursts past 100 µs were 0.019 of `d100`'s, the longest 159 µs. Evictions were
+  0.984 of `d100`'s, where the old price's pooled rounds read 1.058, and no side checked its floor.
+- **Its returns came down to `d100`'s.** Returns a second were 0.95 of `d100`'s, where the old price's were 1.55,
+  and its TLB shootdowns sent 0.93, where the old price's were 1.33.
+
+The first set at 6 GiB (`runs`, `d100` and `b50` alone, in the noisiest stretch) had `b50` at 0.154 of `d100`'s
+bursts past 100 µs. One of its rounds held a single 64 KiB return of 537 µs, past the in-process gate's 500 µs,
+which no budget can split, `d100`'s longest single return that evening being 340 µs. Its resident set ended 1.033 of
+`d100`'s, the ranges overlapping.
+
+#### Against the predictions
+
+| Prediction | Found |
+| --- | --- |
+| Bursts past 100 µs at most a quarter of `d100`'s, and at most 30 | The quarter held: 0.154, 0.110 and 0.019. **At most 30 missed** in the noisiest set, 35.5, with the old price at 22.5 in the next |
+| None past 500 µs in any round | Held under pressure and in `prices`. **Missed** once in `runs`: one 64 KiB return of 537 µs |
+| Returns a second 1.0 to 1.2 times `d100`'s | Held: 1.09 and 1.02 at 6 GiB, 0.95 under pressure |
+| A return's mean size at least twice the old 133 KiB, near `d100`'s | **Missed** at 6 GiB: 196 KiB, 1.5 times the old price's in the same session. Near `d100`'s under pressure: 269 against 291 KiB. A piece ends where its due run ends, and europa's runs in process are short |
+| MiB returned a second 0.75 to 1.0 times `d100`'s at 6 GiB | **Missed** narrowly: 0.69 and 0.71, the old price at 0.63 |
+| TLB shootdowns sent at most 1.1 times | Held in `prices` (0.76) and under pressure (0.93). **Missed** in `runs`: 1.23 |
+| Resident within 3% at 6 GiB | Not told apart: 1.033 and 0.960, the ranges overlapping |
+| Inserts within 5%, insert p99 within 10% | Held in `runs` and under pressure. In `prices` inserts read 0.945, the ranges overlapping |
+| At 4 GiB, evictions within 5% | Held: 0.984 |
+| At 4 GiB, no check past the floor | Held |
+
 ## What it leaves
 
 - **The cell does not agree, so no unit sets the budget.** Every node and test still runs mimalloc's own purge 100 ms
   after a free. The cut in bursts is real on every host. What it costs on the Zen1 hosts is past the gate's 5%: about
   12% more resident at 6 GiB, and 12 to 25% more evictions under pressure.
-- **The flaw is the piece's price, not the budget.** The fix would learn a cost per call and a cost per unit apart, and
-  size a piece as what is left of the budget past one call's cost, divided by a unit's. On Zen1 one call would then
-  return close to what side A returns in a run. Whether that closes the gap is the next measurement, and the user
-  chooses whether it is taken.
+- **The flaw is the piece's price, not the budget.** The user chose to fix it. The fork's `51a7662` learns a cost per
+  call and a cost per unit apart, and sizes a piece as what is left of the budget past one call's cost, divided by a
+  unit's. In process it kept the bursts where the old price had them, with 0.74 of its returns and TLB shootdowns
+  and 0.94 of its resident set. Under pressure it evicted 0.984 of `d100`'s.
+- **The lab's second cell is the measure** of what it does on a Zen1 host, whose call is the cost
+  ([its predictions](lab-predictions.md#the-second-cell-a-return-priced-per-call-and-per-unit)). No unit sets the budget
+  unless that cell agrees.
 - **O214's criterion still waits on it.**

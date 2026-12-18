@@ -2782,6 +2782,14 @@ python3 -I shoal-spike-scan/results/o194/overhead-report.py ../shoal-benchmarks/
     > shoal-spike-scan/results/o219/lab-overhead-report.md
 python3 -I shoal-spike-scan/results/o219/lab-alloc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o219/lab/cell \
     > shoal-spike-scan/results/o219/lab-alloc-report.md
+# the second cell (2026-12-18, the user's "Fix the pricing"): the fork at 51a7662, a return priced per call and per unit.
+# In process first, then the old price beside the new in one session: ALT_BIN is a merge_holds built with the fork
+# checked out at 996af4d (and back on master after), run by every side named with an x
+OUT=../shoal-benchmarks/shoal-spike-scan/results/o219/inproc-priced SIDES=d100,b50 sh shoal-spike-scan/results/o219/inproc.sh
+ALT_BIN=../shoal-benchmarks/shoal-spike-scan/results/o219/inproc-priced/bin/merge_holds-fork996af4d NAME=prices \
+    OUT=../shoal-benchmarks/shoal-spike-scan/results/o219/inproc-priced SIDES=d100,b50,xb50 sh shoal-spike-scan/results/o219/inproc.sh
+# then the cell as above in a worktree of its own at the second predictions' commit, L=$PWD/target/lab/o219b, its OUTs
+# o219/lab2-quick, lab2 and lab2-pressed, the pressed leg's LAB $PWD/target/lab/o219b-pressed, its reports lab2-*.md
 ```
 
 ## 13. Other stores' S3 endpoints and the store comparison

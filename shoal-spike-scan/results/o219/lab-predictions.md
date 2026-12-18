@@ -88,3 +88,53 @@ legs ([its record](../o194/README.md)), which ran the same cell at the same two 
   is held at least that long. O195's and O219's in-process figures are the poll's measure.
 - **A load heavier in frees.** The cell's rows are one size and its writes one shape. A node with far more writes, or
   with a scan's buffers, frees more at once. That is where the in-process figures were taken.
+
+## The second cell: a return priced per call and per unit
+
+Written 2026-12-18 at 23:50 UTC, before any round of the second cell, after the fork's `51a7662` and its in-process
+runs ([the record](README.md#priced-per-call-and-per-unit-the-forks-51a7662-the-users-choice)).
+
+**What is run.** The same cell, legs and tracing as the first. One build both sides, at the commit that holds these
+predictions, the fork at `51a7662`. Side A is today's unit, and side B takes `MIMALLOC_PURGE_BUDGET=50` through the
+drop-in. A quick pass first, so the 6 GiB leg starts on loaded drives, then the leg at 1350 MiB right after.
+
+**What differs from the first cell.** Only the piece's price:
+
+- A thread on titan or hyperion learns its call's part near 20 to 25 µs and its unit's near 1 µs.
+- A 50 µs episode there is then one call of about 25 to 30 units, up to a huge page's boundary, where the first cell
+  made two calls of about 100 KiB.
+- In process, on europa, the new price made 0.74 of the old price's returns at the same bursts. Its resident set was
+  0.94 of the old price's, and under pressure it evicted 0.984 of `d100`'s.
+
+### Predictions, side B against side A
+
+1. **`env.txt`** shows the budget on every node of side B and on none of side A, as in the first cell.
+2. **Side A is the first cell's**, within its ranges on each host: Zen1 bursts past 100 µs near 240 a side-round at
+   6 GiB, the longest past 1 ms.
+3. **The burst criterion is met on every host, both legs**, side B's bursts past 100 µs at most a quarter of side A's.
+   - On titan and hyperion the ratio is at most the first cell's (0.132 and 0.158 at 6 GiB, 0.186 and 0.240 under
+     pressure): fewer calls each meet fewer of a Zen1 host's slow single returns.
+   - Every burst of side B's past 500 µs is a single return.
+4. **Side B's returns are side A's in count, and larger than the first cell's B.** On every host:
+   - returns a second 0.8 to 1.3 times side A's, where the first cell's B read 1.75 to 4.7 on titan and hyperion;
+   - TLB shootdowns sent at most 1.2 times side A's;
+   - on titan and hyperion, a return's mean size at least 400 KiB, where the first cell's B made 104 KiB;
+   - MiB returned a second 0.75 to 1.1 times side A's, where the first cell's B made 0.51 to 0.63.
+5. **At 6 GiB, resident within 3% on every host**, loaded and at rest, so criterion 6's 5% is met. What each node
+   holds beyond its rows and indexes in insert100 is within 5%, where the first cell read 1.27 on the Zen1 hosts.
+6. **No node evicts for its memory at 6 GiB**, on either side.
+7. **What a client sees does not move:** inserts a second within 2%, and the insert and get p99 within criterion 8's
+   bound on both legs.
+8. **At 1350 MiB, each host's evictions over both arms are within 5% of side A's**, so criterion 9's evictions are met.
+   The first cell read 1.12 to 1.25.
+9. **At 1350 MiB the resident sets are within 2%**, eviction holding both at the budget.
+10. **Floor checks in insert100 at 1350 MiB.** europa checks its floor on both sides, about 5,250 a side-round, as
+    before. On titan and hyperion, side B's checks are within side A's range: none where side A makes none.
+
+### What would say the price is not enough
+
+- **If prediction 5 or 8 misses on titan or hyperion while 4's mean size holds:** what side B holds is no longer the
+  piece's size. It is the episode's rest, or owed purges left on a thread that stops freeing. The record then says so,
+  and the budget stays out of the units.
+- **If 4's mean size misses on Zen1**, the price did not split there, and the fit's `call_ns` and `unit_ns` are the
+  next thing to read, from a node built to print them.
