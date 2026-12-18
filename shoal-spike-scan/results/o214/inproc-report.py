@@ -9,7 +9,8 @@ item, the wall between two of its steps. For each depth it gives the inserts a s
 past 100 µs, 1 ms and 10 ms and the longest, and a merge job's wall, each its median and range a side, every side
 over the base (`mapheld` unless named) and whether the ranges are disjoint; then the settle phase's figures by run,
 the acceptance's count among them (settle polls past 1 ms whose longest item passed the goal); then, a side each, the
-long polls by the phases they ran in, summed over its runs.
+long polls by the phases they ran in, summed over its runs; then, where the runs name them (`long_items`, since the
+commit after the A/B's), the steps each phase's long-item polls were held between, summed over a side's runs.
 """
 
 import json
@@ -140,6 +141,32 @@ def main():
                     f"{figures['longest_ns'] / 1000:,.0f} | {figures['longest_item_ns'] / 1000:,.0f} |"
                 )
     print()
+    # where the long-item polls were held, by the two steps their longest item ran between, where the runs say
+    if any(run.get("long_items") for run in runs):
+        print("### Where the long-item polls were held, summed over a side's runs")
+        print()
+        print("| Depth | Side | Phase | From | To | Polls | Longest item, µs |")
+        print("| ---: | --- | --- | --- | --- | ---: | ---: |")
+        for depth, sides in sorted(groups.items()):
+            for side, side_runs in sorted(sides.items()):
+                held = {}
+                for run in side_runs:
+                    for item in run.get("long_items", []):
+                        key = (item["phase"], short(item["from"]), short(item["to"]))
+                        polls, longest = held.get(key, (0, 0))
+                        held[key] = (polls + item["polls"], max(longest, item["longest_ns"]))
+                # the most held first, eight a side
+                for (phase, start, end), (polls, longest) in sorted(held.items(), key=lambda kv: -kv[1][0])[:8]:
+                    print(f"| {depth} | {side} | {phase} | {start} | {end} | {polls:,} | {longest / 1000:,.0f} |")
+        print()
+
+
+def short(step):
+    """A step's call site without the crate's long path, or the poll's own start or end as it is"""
+    for prefix in ("shoal-core/src/server/tables/storage/fs/", "shoal-core/src/server/"):
+        if step.startswith(prefix):
+            return step[len(prefix):]
+    return step
 
 
 if __name__ == "__main__":

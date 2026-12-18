@@ -37,20 +37,27 @@ pub const MERGE_GOAL: std::time::Duration = std::time::Duration::from_micros(500
 /// active, so a step taken after each frame, partition or map entry ends its poll within a goal and an item. When
 /// nothing is due it costs a load and a comparison of the latency ring's head and tail; outside a glommio executor
 /// it does nothing. A test that holds a merge's steps (`faults::hold_merge_yields`) takes none, as before O192.
-pub async fn merge_step() {
-    // a merge's steps held take nothing
-    if crate::server::faults::merge_yields_held() {
-        return;
+///
+/// Its call site is kept (`#[track_caller]`), so a measurement's long item names the steps it ran between (O214).
+#[track_caller]
+pub fn merge_step() -> impl std::future::Future<Output = ()> {
+    // where the step is taken, a static the compiler hands in
+    let at = std::panic::Location::caller();
+    async move {
+        // a merge's steps held take nothing
+        if crate::server::faults::merge_yields_held() {
+            return;
+        }
+        // a measurement's timed poll marks the step, so its longest item can be told (O214)
+        mark_step_at(at);
+        // a test of what a step lets in between yields at every one (O214)
+        #[cfg(test)]
+        if ALWAYS_YIELD.with(std::cell::Cell::get) {
+            glommio::executor().yield_now().await;
+            return;
+        }
+        glommio::yield_if_needed().await;
     }
-    // a measurement's timed poll marks the step, so its longest item can be told (O214)
-    mark_step();
-    // a test of what a step lets in between yields at every one (O214)
-    #[cfg(test)]
-    if ALWAYS_YIELD.with(std::cell::Cell::get) {
-        glommio::executor().yield_now().await;
-        return;
-    }
-    glommio::yield_if_needed().await;
 }
 
 /// Mark a step of a merge where a measurement times its polls, so a long poll says whether one item held it
@@ -60,10 +67,21 @@ pub async fn merge_step() {
 /// which would move how late a poll sees its goal's timer
 /// ([O215](../../../docs/src/appendix/optimizations.md#o215-a-merges-step-sees-its-goals-timer-up-to-a-millisecond-late-on-a-saturated-shard)).
 /// For a merge's step that yields some other way, as a declared order's follow does.
+#[track_caller]
 pub fn mark_step() {
+    // the call site is the step
+    mark_step_at(std::panic::Location::caller());
+}
+
+/// Mark a step at a call site where a measurement times its polls (O214)
+///
+/// # Arguments
+///
+/// * `at` - The step's call site
+fn mark_step_at(at: &'static std::panic::Location<'static>) {
     // only a measurement's timed polls are marked
     if crate::server::faults::merge_polls_timed() {
-        crate::server::faults::mark_merge_step();
+        crate::server::faults::mark_merge_step(at);
     }
 }
 

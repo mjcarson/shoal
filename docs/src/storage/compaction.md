@@ -613,8 +613,13 @@ Since O192:
   holds that change, where the 16,384 entries of a flush were taken out in one loop. A paged run's directory and
   filter are written a 64 KiB block a step, and the run is built from its writer, never read back. A run is still
   whole, and written in one poll, on a cluster before wire 28 and for a rehome. `faults::hold_map_commit_steps` runs
-  the commit as before O214, the rest of the merge stepped, and each poll a measurement times says its longest item,
-  the wall between two steps, so a poll one unstepped item held is told from a late timer's
+  the commit as before O214, the rest of the merge stepped.
+- **A timed poll names its longest item** (O214): each step keeps its call site (`#[track_caller]`), and a poll a
+  measurement times says the longest wall between two of its steps, less its time off its cpu, and the two steps it
+  ran between (`faults::merge_long_items`). It was meant to tell an unstepped item from a step that ran on past a
+  late timer. It found no poll of the second kind: every poll past 1 ms of every phase was one item past the goal on
+  its thread's own clock, at the sites of ordinary per-item work, a frame's decode, a partition's write, a page's
+  encode, normally microseconds
   ([O215](../appendix/optimizations.md#o215-a-merges-step-sees-its-goals-timer-up-to-a-millisecond-late-on-a-saturated-shard)).
 
 What it costs is a merge's wall: it now takes its share of a busy shard in steps, where it once

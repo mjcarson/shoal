@@ -1209,8 +1209,9 @@ pub struct FileSystemCompactor<T: IntentReadSupport<R>, R: PartitionKeySupport, 
 /// Only a measurement arms it (`faults::time_merge_polls`): each poll costs two reads of the thread's cpu clock and
 /// two of its usage, four system calls. Since
 /// [O214](../../../../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll)
-/// each step of the job marks the clock as well, a read through the vDSO, so each poll says its longest item and a
-/// poll one unstepped item held is told from one whose goal's timer was seen late.
+/// each step of the job marks the clock as well, a read through the vDSO, so each poll says its longest item and the
+/// two steps it ran between, and a poll one item held on its thread's own clock is told from one whose items were
+/// each short.
 struct TimedPolls<F> {
     /// The job
     inner: F,
@@ -1238,7 +1239,7 @@ impl<F: std::future::Future + Unpin> std::future::Future for TimedPolls<F> {
         // the poll's items marked at each step, so its longest is known (O214)
         crate::server::faults::begin_poll_marks();
         let polled = std::pin::Pin::new(&mut this.inner).poll(context);
-        let longest_item_ns = crate::server::faults::end_poll_marks();
+        let longest_item = crate::server::faults::end_poll_marks();
         let ended = crate::server::step_clock::thread_cpu_ns();
         let wall_ns = u64::try_from(wall.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let after = crate::server::faults::thread_usage();
@@ -1251,7 +1252,7 @@ impl<F: std::future::Future + Unpin> std::future::Future for TimedPolls<F> {
         crate::server::faults::count_merge_poll(
             phases,
             crate::server::step_clock::PollTime { wall_ns, cpu_ns },
-            longest_item_ns,
+            longest_item,
             this.merge,
         );
         // a long poll's usage, each figure's difference

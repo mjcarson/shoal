@@ -31,12 +31,16 @@
 //!
 //! Since [O214](../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll)
 //! every step of a merge marks the clock while its polls are timed, so each phase's figures carry its polls past 1 ms
-//! whose longest item, the wall between two steps, passed the merge queue's goal (`past_1ms_long_item`), a poll one
-//! unstepped item held rather than one whose goal's timer was seen late
-//! ([O215](../../docs/src/appendix/optimizations.md#o215-a-merges-step-sees-its-goals-timer-up-to-a-millisecond-late-on-a-saturated-shard)),
-//! and its longest item (`longest_item_ns`). A fourth side, `mapheld`, holds the archive map's commit to its form
+//! whose longest item, the wall between two steps less the poll's time off its cpu, passed the merge queue's goal
+//! (`past_1ms_long_item`), a poll one item held on its thread's own clock rather than one whose items were each
+//! short, and its longest item (`longest_item_ns`). O214's runs found every poll past 1 ms of every phase so, the
+//! late timer
+//! [O215](../../docs/src/appendix/optimizations.md#o215-a-merges-step-sees-its-goals-timer-up-to-a-millisecond-late-on-a-saturated-shard)
+//! reads them as among them. A fourth side, `mapheld`, holds the archive map's commit to its form
 //! before O214 (`faults::hold_map_commit_steps`): a flush's entries taken out of the delta in one loop, and every
-//! run's footer written whole and read back.
+//! run's footer written whole and read back. Each line's `long_items` names, by phase, the two steps each long-item
+//! poll's longest item ran between (`file:line`, or the poll's own start or end), how many and the longest, since every
+//! step keeps its call site (`faults::merge_long_items`).
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
@@ -647,6 +651,7 @@ async fn one_run(run: &Run, side: Side, depth: usize, round: u64, label: &str) -
     let resident_end = resident_bytes().unwrap_or(0);
     let evictions_end = eviction_figures(&pool);
     let polls = faults::merge_polls();
+    let long_items = faults::merge_long_items();
     stop_inserts.store(true, Ordering::Relaxed);
     let mut took = Vec::new();
     for task in tasks {
@@ -689,6 +694,12 @@ async fn one_run(run: &Run, side: Side, depth: usize, round: u64, label: &str) -
     // what the node evicted across the window, by what began it
     line.insert("evictions".into(), evictions_across(&evictions_start, &evictions_end));
     poll_fields(&polls, &mut line);
+    // where each phase's long-item polls were held, by the steps their longest item ran between (O214)
+    let long_items: Vec<Value> = long_items
+        .iter()
+        .map(|item| json!({"phase": item.phase, "from": item.from, "to": item.to, "polls": item.polls, "longest_ns": item.longest_ns}))
+        .collect();
+    line.insert("long_items".into(), Value::Array(long_items));
     println!("MERGE_HOLD {}", Value::Object(line));
     stop(client, pool).await?;
     drop(temp_dir);

@@ -2435,6 +2435,43 @@ mod tests {
         tempfile::tempdir().expect("a temp dir")
     }
 
+    /// A timed poll's longest item is the longest wall between two of its marks, named by the steps it ran between,
+    /// the poll's own start and end among them (O214)
+    #[test]
+    fn a_polls_longest_item_names_the_steps_it_ran_between() {
+        // a step's call site, as `merge_step` hands one in
+        #[track_caller]
+        fn here() -> &'static std::panic::Location<'static> {
+            std::panic::Location::caller()
+        }
+        let (first, second, third) = (here(), here(), here());
+        // the long item between the second and third marks of a poll
+        begin_poll_marks();
+        mark_merge_step(first);
+        mark_merge_step(second);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        mark_merge_step(third);
+        let item = end_poll_marks();
+        assert!(item.ns >= 3_000_000, "the item was {} ns", item.ns);
+        assert_eq!(item.from, Some(second));
+        assert_eq!(item.to, Some(third));
+        // the long item between the poll's start and its first mark, and between its last and its end
+        begin_poll_marks();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        mark_merge_step(first);
+        let item = end_poll_marks();
+        assert_eq!((item.from, item.to), (None, Some(first)));
+        begin_poll_marks();
+        mark_merge_step(first);
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let item = end_poll_marks();
+        assert_eq!((item.from, item.to), (Some(first), None));
+        // a step outside a timed poll marks nothing, and its end finds no poll
+        mark_merge_step(second);
+        assert_eq!(end_poll_marks(), LongestItem::default());
+        assert_eq!(step_key(Some(first)), Some((first.file(), first.line())));
+    }
+
     /// A group held from standing is held until it is let go, once a group, and the rest never
     /// are (item 142)
     #[test]
@@ -2821,13 +2858,60 @@ pub fn map_commit_steps_held() -> bool {
     MAP_COMMIT_STEPS_HELD.load(Ordering::Acquire)
 }
 
+/// Where a step of a merge was taken, its call site, or none for a timed poll's own start or end (O214)
+pub type StepAt = Option<&'static std::panic::Location<'static>>;
+
+/// A timed poll's longest item: its wall and the steps it ran between
+/// ([O214](../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll))
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LongestItem {
+    /// Its wall, in nanoseconds
+    pub ns: u64,
+    /// The step it began at, none for the poll's start
+    pub from: StepAt,
+    /// The step it ended at, none for the poll's end
+    pub to: StepAt,
+}
+
+/// The marks of the timed poll a thread is in (O214)
+#[derive(Debug, Clone, Copy)]
+struct PollMarks {
+    /// When its current item began, at the poll's start or its last step
+    began: std::time::Instant,
+    /// The step its current item began at, none for the poll's start
+    began_at: StepAt,
+    /// Its longest item so far
+    longest: LongestItem,
+}
+
 thread_local! {
-    /// The timed poll this thread is in, if it is in one: when its current item began, at the poll's start or its
-    /// last step, and its longest item so far, in nanoseconds
+    /// The timed poll this thread is in, if it is in one: its current item and its longest so far
     /// ([O214](../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll))
     ///
     /// A thread's own, since a shard polls one job at a time.
-    static POLL_MARKS: std::cell::Cell<Option<(std::time::Instant, u64)>> = const { std::cell::Cell::new(None) };
+    static POLL_MARKS: std::cell::Cell<Option<PollMarks>> = const { std::cell::Cell::new(None) };
+}
+
+/// A step's call site as a key: its file and line, none for a poll's own start or end
+type StepKey = Option<(&'static str, u32)>;
+
+/// The long-item polls past 1 ms by phase and by the steps their longest item ran between: how many, and the
+/// longest item's wall, while polls are timed (O214)
+///
+/// Touched only by a poll past 1 ms of its own cpu whose longest item passed the goal, so a lock is no cost to the
+/// rest.
+#[allow(clippy::type_complexity)]
+static LONG_ITEMS: std::sync::Mutex<std::collections::BTreeMap<(&'static str, StepKey, StepKey), (u64, u64)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// A step's call site as a key
+///
+/// # Arguments
+///
+/// * `at` - The step, none for a poll's own start or end
+fn step_key(at: StepAt) -> StepKey {
+    // its file and line, which name it in the source
+    at.map(|at| (at.file(), at.line()))
 }
 
 /// The nanoseconds from one instant to a later one, zero if it is not later
@@ -2843,9 +2927,13 @@ fn nanos_from(from: std::time::Instant, to: std::time::Instant) -> u64 {
 
 /// Begin marking a timed poll's items, as the poll begins (O214)
 pub fn begin_poll_marks() {
-    // the first item begins with the poll
-    let now = std::time::Instant::now();
-    let _ = POLL_MARKS.try_with(|marks| marks.set(Some((now, 0))));
+    // the first item begins with the poll, at no step
+    let marks = PollMarks {
+        began: std::time::Instant::now(),
+        began_at: None,
+        longest: LongestItem::default(),
+    };
+    let _ = POLL_MARKS.try_with(|cell| cell.set(Some(marks)));
 }
 
 /// Mark a step of a merge inside a timed poll: the item before it ends and the next begins (O214)
@@ -2853,26 +2941,54 @@ pub fn begin_poll_marks() {
 /// A read of the clock through the vDSO and no kernel entry, which would move how late a poll sees its goal's
 /// timer ([O215](../../../docs/src/appendix/optimizations.md#o215-a-merges-step-sees-its-goals-timer-up-to-a-millisecond-late-on-a-saturated-shard)).
 /// Outside a timed poll it marks nothing.
-pub fn mark_merge_step() {
+///
+/// # Arguments
+///
+/// * `at` - The step's call site
+pub fn mark_merge_step(at: &'static std::panic::Location<'static>) {
     // a thread being torn down, or in no timed poll, marks nothing
-    let _ = POLL_MARKS.try_with(|marks| {
-        if let Some((began, longest)) = marks.get() {
-            // the item that ends here against the longest so far, and the next begins now
+    let _ = POLL_MARKS.try_with(|cell| {
+        if let Some(mut marks) = cell.get() {
+            // the item that ends here against the longest so far
             let now = std::time::Instant::now();
-            marks.set(Some((now, longest.max(nanos_from(began, now)))));
+            let ns = nanos_from(marks.began, now);
+            if ns > marks.longest.ns {
+                marks.longest = LongestItem {
+                    ns,
+                    from: marks.began_at,
+                    to: Some(at),
+                };
+            }
+            // and the next begins here
+            marks.began = now;
+            marks.began_at = Some(at);
+            cell.set(Some(marks));
         }
     });
 }
 
-/// End marking a timed poll's items: its longest item, the stretch from its last step to its end among them, in
-/// nanoseconds (O214)
+/// End marking a timed poll's items: its longest item, the stretch from its last step to its end among them (O214)
 #[must_use]
-pub fn end_poll_marks() -> u64 {
+pub fn end_poll_marks() -> LongestItem {
     // the last item ends with the poll, and the marks with it
     let now = std::time::Instant::now();
     POLL_MARKS
-        .try_with(|marks| marks.take().map_or(0, |(began, longest)| longest.max(nanos_from(began, now))))
-        .unwrap_or(0)
+        .try_with(|cell| {
+            cell.take().map_or_else(LongestItem::default, |marks| {
+                // the last item against the longest of the rest
+                let ns = nanos_from(marks.began, now);
+                if ns > marks.longest.ns {
+                    LongestItem {
+                        ns,
+                        from: marks.began_at,
+                        to: None,
+                    }
+                } else {
+                    marks.longest
+                }
+            })
+        })
+        .unwrap_or_default()
 }
 
 /// Whether a test or a measurement holds every order index to tiering alone, as its merges ran before O193
@@ -2978,9 +3094,12 @@ static MERGE_PHASE_PAST_1MS_ALONE: [AtomicU64; MERGE_PHASES] = [NO_POLLS; MERGE_
 static MERGE_PHASE_LONGEST: [AtomicU64; MERGE_PHASES] = [NO_POLLS; MERGE_PHASES];
 
 /// Every job's polls past 1 ms of their own cpu that ran in each phase whose longest item, the wall between two of
-/// a merge's steps, passed the merge queue's goal: a poll one unstepped item held, never one whose goal's timer was
-/// seen late
-/// ([O214](../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll))
+/// a merge's steps less whatever of the poll its thread spent off its cpu, passed the merge queue's goal: a poll one
+/// item held on the thread's own clock, never a step that ran on past its goal with every item short
+/// ([O214](../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll)).
+/// The thread's clock counts what the kernel charges it, and a kernel without `CONFIG_IRQ_TIME_ACCOUNTING` charges it
+/// the interrupts and softirqs that ran while it was on its cpu, so a stall of the core inside an item counts too:
+/// O214's runs found every poll past 1 ms of every phase so (O215).
 static MERGE_PHASE_PAST_1MS_LONG_ITEM: [AtomicU64; MERGE_PHASES] = [NO_POLLS; MERGE_PHASES];
 
 /// The longest item of the polls past 100 µs of their own cpu that ran in each phase, by its wall, in nanoseconds
@@ -3088,10 +3207,11 @@ fn raise_to(max: &AtomicU64, value: u64) {
 ///
 /// * `phases` - The set of phases it ran in, each a phase's bit
 /// * `time` - Its wall and its own cpu
-/// * `longest_item_ns` - Its longest item, the wall between two of its steps, in nanoseconds (O214)
+/// * `longest_item` - Its longest item, the wall between two of its steps, and the steps it ran between (O214)
 /// * `merge` - Whether it was a merge's, a segment's or an intent log's, which alone the job counts take
-pub fn count_merge_poll(phases: u16, time: crate::server::step_clock::PollTime, longest_item_ns: u64, merge: bool) {
+pub fn count_merge_poll(phases: u16, time: crate::server::step_clock::PollTime, longest_item: LongestItem, merge: bool) {
     let cpu = time.cpu_ns;
+    let longest_item_ns = longest_item.ns;
     // a merge's polls counted whole, past each bound and at their longest
     if merge {
         MERGE_POLL_COUNTS[0].fetch_add(1, Ordering::Relaxed);
@@ -3109,9 +3229,12 @@ pub fn count_merge_poll(phases: u16, time: crate::server::step_clock::PollTime, 
         return;
     }
     let alone = phases.count_ones() == 1;
-    // an item past the merge queue's goal, the one a measurement names where it names one, held the poll (O214)
+    // an item past the merge queue's goal, the one a measurement names where it names one, held the poll (O214);
+    // an item is timed by its wall, so whatever of the poll's wall its thread spent off its cpu, an involuntary
+    // switch's, is taken out of it first, and only an item past the goal on its cpu alone counts
     let goal = merge_goal().unwrap_or(crate::server::steps::MERGE_GOAL);
-    let long_item = longest_item_ns > u64::try_from(goal.as_nanos()).unwrap_or(u64::MAX);
+    let off_cpu = time.wall_ns.saturating_sub(cpu);
+    let long_item = longest_item_ns.saturating_sub(off_cpu) > u64::try_from(goal.as_nanos()).unwrap_or(u64::MAX);
     for phase in MergePhase::ALL {
         if phases & phase.bit() == 0 {
             continue;
@@ -3125,6 +3248,13 @@ pub fn count_merge_poll(phases: u16, time: crate::server::step_clock::PollTime, 
             }
             if long_item {
                 MERGE_PHASE_PAST_1MS_LONG_ITEM[at].fetch_add(1, Ordering::Relaxed);
+                // and the steps its longest item ran between, so the item can be found in the source
+                if let Ok(mut items) = LONG_ITEMS.lock() {
+                    let key = (phase.name(), step_key(longest_item.from), step_key(longest_item.to));
+                    let counted = items.entry(key).or_insert((0, 0));
+                    counted.0 += 1;
+                    counted.1 = counted.1.max(longest_item_ns);
+                }
             }
         }
         raise_to(&MERGE_PHASE_LONGEST[at], cpu);
@@ -3188,8 +3318,9 @@ pub struct PhasePolls {
     pub past_1ms_alone: u64,
     /// The longest poll's own cpu that ran in it, in nanoseconds
     pub longest_ns: u64,
-    /// Polls past 1 ms that ran in it whose longest item, the wall between two steps, passed the merge queue's goal:
-    /// those one unstepped item held, never a late timer's (O214)
+    /// Polls past 1 ms that ran in it whose longest item, the wall between two steps less the poll's time off its
+    /// cpu, passed the merge queue's goal: those one item held on the thread's own clock, an item's own work or a
+    /// stall of the core inside it (O214, O215)
     pub past_1ms_long_item: u64,
     /// The longest item of its polls past 100 µs, by its wall, in nanoseconds (O214)
     pub longest_item_ns: u64,
@@ -3305,4 +3436,49 @@ pub fn reset_merge_polls() {
     {
         counter.store(0, Ordering::Relaxed);
     }
+    // and the long items' steps (O214)
+    if let Ok(mut items) = LONG_ITEMS.lock() {
+        items.clear();
+    }
+}
+
+/// Where the long-item polls of one phase were held: the steps their longest item ran between (O214)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LongItemAt {
+    /// The phase
+    pub phase: &'static str,
+    /// The step the item began at, as `file:line`, or `poll start`
+    pub from: String,
+    /// The step it ended at, as `file:line`, or `poll end`
+    pub to: String,
+    /// Polls past 1 ms of their own cpu whose longest item ran between these two and passed the goal
+    pub polls: u64,
+    /// The longest such item's wall, in nanoseconds
+    pub longest_ns: u64,
+}
+
+/// Every phase's long-item polls past 1 ms by the steps their longest item ran between, since the counts were last
+/// reset, most polls first (O214)
+#[must_use]
+pub fn merge_long_items() -> Vec<LongItemAt> {
+    // a step's key as the text a reader finds it by, a poll's own start or end named so
+    let named = |at: StepKey, none: &str| at.map_or_else(|| none.to_owned(), |(file, line)| format!("{file}:{line}"));
+    let mut found: Vec<LongItemAt> = LONG_ITEMS
+        .lock()
+        .map(|items| {
+            items
+                .iter()
+                .map(|((phase, from, to), (polls, longest_ns))| LongItemAt {
+                    phase,
+                    from: named(*from, "poll start"),
+                    to: named(*to, "poll end"),
+                    polls: *polls,
+                    longest_ns: *longest_ns,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    // the most held first
+    found.sort_by(|a, b| b.polls.cmp(&a.polls).then(b.longest_ns.cmp(&a.longest_ns)));
+    found
 }
