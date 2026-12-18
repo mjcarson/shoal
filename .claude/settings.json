@@ -1,5 +1,16 @@
 {
   "hooks": {
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "command": "reef hook permission-request || true",
+            "type": "command"
+          }
+        ],
+        "matcher": "mcp__reef__next_task"
+      }
+    ],
     "PostToolUse": [
       {
         "hooks": [
@@ -9,6 +20,17 @@
           }
         ],
         "matcher": "mcp__reef__status"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "reef hook pre-tool-use || true",
+            "type": "command"
+          }
+        ],
+        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit|ExitPlanMode|mcp__reef__.*"
       }
     ],
     "SessionEnd": [
@@ -36,6 +58,16 @@
         "hooks": [
           {
             "command": "reef hook stop",
+            "type": "command"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "command": "reef hook user-prompt-submit || true",
             "type": "command"
           }
         ]
