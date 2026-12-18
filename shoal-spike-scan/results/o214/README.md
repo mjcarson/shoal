@@ -1,13 +1,13 @@
 # O214 in process: a map commit's delta and footer taken out in steps
 
 [O214](../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll)
-on europa, 2026-12-18. `inproc.sh` is O192's harness again (`what_a_merge_holds` in `shoal/tests/merge_holds.rs`,
+on europa, 2026-12-18. `inproc.sh` is O192's harness again ([`what_a_merge_holds`](code:shoal/tests/merge_holds.rs::what_a_merge_holds) in `shoal/tests/merge_holds.rs`,
 one release binary, a cluster of one of four shards, new 1 KiB partitions 32 and 256 in flight, a 10 s warmup and a
 30 s window, every compaction poll timed by its own cpu). Two sides of one binary, the first moving on by one a round:
 
 - **`on`**: the tree as built. A flush takes what it wrote out of the delta 64 entries a step, and every run is paged
   (a standalone node), its directory and filter written a 64 KiB block a step, built from its writer.
-- **`mapheld`**: `faults::hold_map_commit_steps`, the commit as at `86a58ca8`: the delta taken out in one loop,
+- **`mapheld`**: [`faults::hold_map_commit_steps`](code:shoal-core/src/server/faults.rs::hold_map_commit_steps), the commit as at `86a58ca8`: the delta taken out in one loop,
   every run written whole and read back. The rest of the merge is stepped as on `on`.
 
 `shoal-tmdb`, the maintenance timers and the governor were held for every run and put back after each (the
