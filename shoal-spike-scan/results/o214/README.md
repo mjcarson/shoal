@@ -197,7 +197,9 @@ longest poll, the system time and the minor faults of the stretch's polls):
 - **So the criterion stays unmet, and no stretch of the commit's own work holds a poll.** What does is the
   allocator's returns and first touches, O195's and O218's;
   [O219](../../../docs/src/appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget), a purge spent from a
-  budget, is the lever for the first.
+  budget, is the lever for the first. **O214 is kept open, blocked on O219** (decided with the user, 2026-12-18):
+  once O219 lands, `on` runs again here at the node's setting, eight rounds at 256, and the criterion is judged on
+  that run.
 
 ## The predictions
 
