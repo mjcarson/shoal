@@ -607,6 +607,15 @@ Since O192:
   the job, and a resident copy wins. A pass's and an install's partitions need not be resident.
 - **The map's stage takes the delta a batch at a time.** A change made between batches behind the
   ones taken stays for the next stage, as one made while the run is written always did.
+- **The map's commit steps too**, since
+  [O214](../appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll). A stage
+  installs its run first and takes what it wrote out of the delta 64 entries a step, each only while the delta still
+  holds that change, where the 16,384 entries of a flush were taken out in one loop. A paged run's directory and
+  filter are written a 64 KiB block a step, and the run is built from its writer, never read back. A run is still
+  whole, and written in one poll, on a cluster before wire 28 and for a rehome. `faults::hold_map_commit_steps` runs
+  the commit as before O214, the rest of the merge stepped, and each poll a measurement times says its longest item,
+  the wall between two steps, so a poll one unstepped item held is told from a late timer's
+  ([O215](../appendix/optimizations.md#o215-a-merges-step-sees-its-goals-timer-up-to-a-millisecond-late-on-a-saturated-shard)).
 
 What it costs is a merge's wall: it now takes its share of a busy shard in steps, where it once
 held the shard until it suspended. `faults::hold_merge_yields` runs a node as before O192, in
@@ -631,9 +640,11 @@ the same binary (`shoal/tests/merge_holds.rs`).
 - No throttling: a large rotation floods ~~the medium-priority queue~~ the merge queue with reads and writes.
   Since O192 they are at least cut into steps that give the shard's writes their turn.
 - A partition large enough that serializing it takes past the goal is serialized in one step
-  (`into_records`), and the map's commit writes and opens a run's footer, its filter and its page
-  keys in one poll each
-  ([O214](../appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll)).
+  (`into_records`)~~, and the map's commit writes and opens a run's footer, its filter and its page
+  keys in one poll each~~. Since
+  [O214](../appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll) the map's
+  commit takes its steps, except a whole footer's, which a cluster before wire 28 and a rehome still write in one
+  poll.
 - `changes`, `entries`, and `removals` are drained per job and `loaded` is cleared after each
   write, but an error mid-job leaves all four dirty for the next one.
 - An intent whose base row is gone is dropped with a `warn!` and nothing counts it.

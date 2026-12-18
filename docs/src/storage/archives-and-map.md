@@ -327,9 +327,15 @@ page     [checksum u64][entries u16][fragments u16][format u32]
 counted  the same slot, then [rows u32], × entries, in a page whose format is 1                    (O203)
          [offset u64][archive u32][size u32]                                                       × fragments
 packed   [offset u64][archive u32][records u32] then [size u32] × 4 a cell                       a run's cells (O164)
-run      [page 0][page 1]...[page n-1][footer, padded to a page]
-footer   rkyv RunFooter { first_keys, last_key, archives, filter, entries, removed }
+run      [page 0][page 1]...[page n-1][footer, padded to a page]                                 whole
+footer   rkyv WholeFooter { first_keys, last_key, archives, filter, entries, removed }
 trailer  [footer offset u64][footer length u64][footer checksum u64][b"SHOALRUN"]   the file's last 32 bytes
+paged    [page 0]...[page n-1][keys][filter][footer, padded to a page]                             (O214)
+keys     each page's first key, u64 LE, padded to a page
+filter   the filter's words, u64 LE, padded to a page
+footer   rkyv PagedFooter { last_key, archives, probes, keys, filter, entries, removed }
+section  { offset, words, sums }, a gxhash of each 64 KiB block of the padded section
+trailer  [footer offset u64][footer length u64][footer checksum u64][b"SHOALRN2"]
 ```
 
 `fs/index/page.rs`, `fs/index/run.rs`
@@ -346,6 +352,15 @@ run's first where `write_record` lays it after the one before
 ([O164](../appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones)). A page carries a checksum over everything after it, and one that does
 not match is `ShoalError::MapCorruption`, logged with the run and the page. A run is synced
 before any manifest names it.
+
+~~The footer was `RunFooter`, and every run's was whole.~~ Since [O214](../appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll) a run's footer is whole or
+paged, told apart by its trailer's magic. A **whole** footer (`WholeFooter`, renamed from `RunFooter` and the same
+bytes) is what every run before it had, and what a cluster writes until wire 28 is activated and a rehome always
+writes; it is serialized into a buffer reserved at its size and padded in place, but still in one poll. A **paged**
+run keeps the directory and the filter as sections of their own after its pages, written a 64 KiB block a step, each
+block hashed as it goes, and a small footer naming them by offset, word count and each block's sum, with the archive
+table, the filter's probes and the counts. A commit builds the run from what its writer holds and reads nothing of
+it back, so a run stored wrongly is found at its next open.
 
 The **manifest** is the commit point, and it is saved the way the whole map was:
 
@@ -372,7 +387,11 @@ rebuild-by-scan path ([todos](../appendix/todos.md#archive-map-reconstruction)).
 ### Loading
 
 `ArchiveMap::new` opens the manifest and the runs it names, reading each run's footer and nothing
-else (`PagedIndex::open`). Every `Shard-N.run-*` the manifest does not name is a run a flush or
+else (`PagedIndex::open`). Since [O214](../appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll) a paged run's open checks its small footer against its
+checksum, checks each section begins where the one before it ends (the directory right after the pages it names, the
+footer right after the filter), every sum taken with `checked_add` and `checked_mul` as Resolved #433 has the trailer's,
+before anything is sized by a word count, then reads each section a 64 KiB aligned block a step, every block checked
+against its sum; anything else is `MapCorruption`. A whole run is read as it always was. Every `Shard-N.run-*` the manifest does not name is a run a flush or
 merge wrote before a crash, and is removed before any new run is written. Then the intent log is
 replayed into the delta (`ArchiveMap::replay`): what the runs hold for every key the log names is
 looked up at once, and the intents are applied in order, each moving the counters by what it
@@ -411,8 +430,10 @@ pub async fn compact_map(&self) -> Result<DmaStreamWriter, ServerError> {
 }
 ```
 
-`PagedIndex::commit` writes the delta as a new run and takes what it wrote out of the delta, with
-nothing awaited between, then merges while the newest run's entries times `merge_ratio` (4) are
+`PagedIndex::commit` writes the delta as a new run and takes what it wrote out of the delta, ~~with
+nothing awaited between~~ installing the run first and then, since [O214](../appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll), taking each entry out 64
+a step, only while the delta still holds the change the run wrote, so a reader sees a change in one or both and never
+in neither; then it merges while the newest run's entries times `merge_ratio` (4) are
 at least the next run's; a merge into the oldest run drops the removals no older run can need.
 It then saves the manifest, and only then deletes the runs merged away. ~~Triggered whenever the
 map intent log passes a quarter of the map as last saved, and never below 1 MiB, the fold rewrote

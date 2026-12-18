@@ -2494,12 +2494,16 @@ nodes:
       - perf: "On o190-lab.sh's harness a listing of recently read rows with O190 lists at least as many entries a second beside the cell as with the row shared whole, the ranges overlapping or better (listing-entries-a-second-recently-read), its merges' polls past 100 µs no more than O190's 188 an arm"
   - id: "O214"
     title: "O214 A map commit writes and opens a large run's footer in one poll"
+    status: "in-progress"
     optional: true
     helps: ["O192"]
     docs: ["../../../appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll"]
     description:
-      why: "After O192 every loop of a merge's map commit steps, yet its settle phase still held a shard past 1 ms of its own cpu 20 to 91 times a 30 s window, the longest 2.7 ms, since a run's footer is serialized, hashed and copied, then read back, validated and deserialized, each in one poll."
-      what: "A map commit writes and opens a run's footer in steps, so no poll of a merge's settle phase passes the merge queue's goal by more than an item."
+      why: "After O192 every loop of a merge's map commit steps, yet its settle phase still held a shard past 1 ms of its own cpu 20 to 91 times a 30 s window, the longest 2.7 ms, since a flush took its 16,384 entries out of the delta in one loop and a run's footer is serialized and read back whole, each in one poll."
+      what: "A flush takes its entries out of the delta in steps and a run's directory and filter are written and read a 64 KiB block a step behind wire 28, so no settle-phase poll past 1 ms is one item's."
+      details: "Decided with the user on 2026-12-18: a paged run format (SHOALRN2) whose filter and page keys are sections of their own, written only once wire 28 (PAGED_FOOTER_WIRE_VERSION) is activated, and a run built from its writer with nothing read back, so a footer stored wrongly is found at the next open. Each merge step marks the clock while polls are timed, so a long poll whose longest item stayed under the goal is told as O215's late timer; faults::hold_map_commit_steps runs the commit as before (merge_holds.rs side mapheld)."
+    acceptance:
+      - perf: "In process on europa (what_a_merge_holds at 32 and 256 in flight, o214/inproc.sh), no settle-phase poll past 1 ms of its own cpu whose longest item passed the merge queue's goal, O215's late timers apart (settle-polls-past-1ms)"
   - id: "O215"
     title: "O215 A merge's step sees its goal's timer up to a millisecond late on a saturated shard"
     optional: true

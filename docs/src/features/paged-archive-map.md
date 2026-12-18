@@ -70,7 +70,15 @@ a `PagedIndex` (`shoal-core/src/server/tables/storage/fs/index/`) in place of th
   [O203](../appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot) a page holding a
   chain whose writer counted its live rows lays every slot out 32 bytes long, the rows after the flags, and names
   format 1 in its header's last word, which every page before it left zero: about 127 partitions a page. A page with no
-  counted chain, every page of an unsorted table's map among them, is the bytes it always was.
+  counted chain, every page of an unsorted table's map among them, is the bytes it always was. Since
+  [O214](../appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll) a run's footer is in one of two formats, told apart by its trailer's magic. **Whole**
+  (`SHOALRUN`) is the footer every run had before it, one rkyv archive of the directory, the archive table, the
+  filter and the counts, serialized, hashed and read back in one poll. **Paged** (`SHOALRN2`) puts the directory and
+  the filter after the pages as sections of their own, each its words little endian padded to a page, written and
+  read a 64 KiB block a step with a checksum a block, and keeps a small rkyv footer naming them, the archive table and
+  the counts. A cluster writes paged runs only once wire 28 is activated (`PAGED_FOOTER_WIRE_VERSION`,
+  `ArchiveMap::pages_footers`), a standalone node always; every build since reads both, and a rehome's runs are
+  whole.
 - **A page cache**, the least recently used pages point lookups read.
 - **The manifest**, `maps/Shard-N`: the runs it is made of, the next run's id, and what the map
   counts (`all_archives`, bytes, partitions and chains per tablet, live bytes per archive).
@@ -106,9 +114,12 @@ tablet drop scan the tablets they replace, and a fault or a rehome looks its key
 ### Flush and merge
 
 After a job the compactor settles the map (`settle_map`). Once the delta holds `delta_entries`
-partitions (`flush_due`) it commits: the delta is written as a new run and taken out of the delta
-with nothing awaited between; runs are merged while the newest one's entries times `merge_ratio`
-are at least the next one's, a merge into the oldest dropping removals; the manifest is saved by
+partitions (`flush_due`) it commits: the delta is written as a new run and ~~taken out of the delta
+with nothing awaited between~~ installed, then, since [O214](../appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll), taken out of the delta 64 entries a
+step, each entry only if the delta still holds the change the run wrote; runs are merged while the newest one's entries times `merge_ratio`
+are at least the next one's, a merge into the oldest dropping removals; each run a flush or a merge writes is built
+from what its writer holds, its directory, filter and archive table, and nothing of it is read back (O214); the
+manifest is saved by
 temp file, rename and directory sync; and the runs merged away are deleted. The intent log is
 kept. Once it passes 1 MiB or `delta_entries` times 128 bytes, whichever is more (`rotate_due`),
 `compact_map` commits and then deletes the log and begins it again.
@@ -225,6 +236,12 @@ shared across its tables would be fairer to a hot table and is not needed to bou
   is the longest, and logs at info with how long it took once its run holds a million entries.
 - **A torn page is not rebuilt.** It fails every lookup it serves; there is no rebuild by scan
   ([todos](../appendix/todos.md#archive-map-reconstruction)).
+- **A cluster before wire 28 writes whole footers in one poll.** Until `PAGED_FOOTER_WIRE_VERSION` is activated, and
+  for a rehome's runs, a run's footer is serialized and hashed whole as before [O214](../appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll): about 1.3 MiB
+  a million entries, almost all filter, so a large merge's run holds its shard for its footer.
+- **A footer the device stored wrongly is found at the next open.** A commit builds its run from its writer and reads
+  nothing back (O214), so a run whose footer or sections were stored wrong is refused as `MapCorruption` at its
+  table's next start, never at the commit that wrote it.
 - **A rehome holds what it moves.** A step collects its moving chains in memory to read them in
   archive order, as it held the moving entries before.
 - **No conversion.** A map written before F76 is refused by name at open; the lab's clusters were
@@ -232,16 +249,24 @@ shared across its tables would be fairer to a hot table and is not needed to bou
 
 ## Invariants to uphold
 
-- **The delta and the runs together are the map.** A change is in the delta until the run that
+- **The delta and the runs together are the map.** ~~A change is in the delta until the run that
   holds it is installed, and the two happen with nothing awaited between; `stage` takes out of the
-  delta only what it wrote.
+  delta only what it wrote.~~ Since [O214](../appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll) a run is installed first and what it holds taken out of
+  the delta after it, a step a batch: a reader finds a change in the delta, in the run, or in both, the same change,
+  never in neither. `stage` takes out of the delta only what it wrote, each entry only while the delta still holds
+  that change, so one made between its steps stays.
 - **A flush writes nothing outside the map's directory.** The intent log is deleted only by a
   rotation at its bound, and a replay over runs that hold what it logged changes nothing.
 - **A run is part of the map only once a durable manifest names it.** Runs are synced before the
   manifest is saved, and a run is deleted only after a manifest that does not name it is durable.
   An open removes every run its manifest does not name.
 - **A lookup or a scan takes its view before it awaits.** The delta's answer and the run set, or
-  the delta's entries in the ranges and the run set; never a borrow held across a read.
+  the delta's entries in the ranges and the run set; never a borrow held across a read. Taken together, either is
+  whole however far a stage's take-out has gone (O214). A batch of lookups that steps through the delta takes the run
+  set after its last batch, so a run installed while it stepped is in it.
+- **A run's footer is paged only where every reader reads it** (O214). A cluster pages none until wire 28 is
+  activated, since a build before it refuses a `SHOALRN2` trailer and with it the map; a paged section begins where
+  the one before it ends and the footer where the filter ends, every sum checked, before anything is sized by it.
 - **Every change passes what the map held.** The counters are moved by difference and never
   recounted; a caller that passes the wrong old chain drifts them for good.
 - **A run is immutable.** A cached page is keyed by run and page and never invalidated, which is
@@ -351,6 +376,19 @@ the run does not separate the two reads. **It cost no time:**
 | `shoal-core` `tests::a_map_from_before_paging_is_refused_by_name` | a pre-F76 map is refused saying so, not misread |
 | `shoal` `paged_archive_map::every_partition_reads_back_through_a_paged_map` | 6,000 items under a delta of 16, no cache and constant eviction, restarted: every one reads back, keys never written are absent to a get and an exists, a conditional insert is applied for a new key and refused for one only on disk, a removal survives a restart |
 | `shoal` `paged_archive_map::every_bucket_reads_back_through_a_paged_map` | the same for a sorted table's buckets |
+
+Since [O214](../appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll), what breaks if O214 is reverted:
+
+| Test | What breaks |
+| --- | --- |
+| `shoal-core` `run::tests::a_paged_run_opens_to_the_run_its_writer_built` | a run of 8,600 entries, its directory and its filter several blocks each, opened from its file, equals the run its writer built field for field |
+| `shoal-core` `run::tests::a_whole_run_is_the_bytes_it_always_was` | a whole footer is `rkyv::to_bytes` of the footer, its checksum, zeros and a `SHOALRUN` trailer, as a build before wire 28 reads |
+| `shoal-core` `run::tests::a_paged_runs_flipped_block_is_refused` | a flipped byte of the directory, of the filter's second block or of the footer is `MapCorruption` at the open |
+| `shoal-core` `run::tests::a_paged_section_past_its_footer_is_refused` | a checksummed footer naming sections past the file, overflowing, moved or short a block's sum is `MapCorruption`, never a panic or an allocation sized by it |
+| `shoal-core` `index::tests::a_map_of_whole_and_paged_runs_answers_every_key` | a whole run beside a paged one, reopened, then merged into one paged run and reopened: every key's lookup, batch and scan answers |
+| `shoal-core` `index::tests::a_stage_in_steps_loses_no_change_and_hides_none` | with every step yielding, changes and removals made between a stage's steps all answer, and every key answers its newest chain throughout; with the take-out not comparing the change it fails at once |
+| `shoal-core` `map::tests::a_map_pages_its_footers_only_once_its_gate_allows` | ungated whole, standalone paged, a cluster paged only at wire 28 |
+| `shoal-core` `bloom::tests::a_filter_is_put_back_from_its_parts` | a filter taken apart is put back equal, and parts that make no filter are refused |
 
 `utils::build_config` pages every integration test's maps at a delta of 256 and
 `build_pressured_config` at a delta of 16 with no cache, so the persistent table, resident read,

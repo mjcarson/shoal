@@ -16,6 +16,11 @@
 //! the removals no older run can need. A lookup answers as of its start: it takes the delta's
 //! answer and the runs as they stand before it awaits anything, so a flush or a merge while it
 //! reads changes nothing it sees.
+//!
+//! Since [O214](../../../../../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll)
+//! a flush installs its run first and then takes what it wrote out of the delta a step a batch, so
+//! for a while a change is in the delta and in the run both, the same change: a reader sees it in
+//! one, in the other or in both, never in neither.
 
 pub mod bloom;
 pub mod cache;
@@ -40,7 +45,7 @@ use cache::PageCache;
 use manifest::{Manifest, MapState};
 pub use page::{chain_fits, Change};
 use page::Page;
-pub use run::{CursorReads, RunReads, Unpaced};
+pub use run::{CursorReads, RunFooter, RunReads, Unpaced};
 use run::{run_files, run_path, ReadAhead, Run, RunCursor, RunWriter};
 
 /// How many pages a batch of lookups reads at once
@@ -1088,8 +1093,15 @@ impl PagedIndex {
     /// names it, so a crash before that leaves the intent log to replay what it holds. A rehome
     /// stages runs this way so its destination's map is committed once, at the step's end
     /// ([F47](../../../../../../../docs/src/features/local-rehome.md)).
+    ///
+    /// Since [O214](../../../../../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll)
+    /// the run is installed first and what it holds taken out of the delta after, a step a batch.
+    ///
+    /// # Arguments
+    ///
+    /// * `footer` - The format the run's footer is written in
     #[instrument(name = "PagedIndex::stage", skip_all, err(Debug))]
-    pub async fn stage(&self) -> Result<(), ServerError> {
+    pub async fn stage(&self, footer: RunFooter) -> Result<(), ServerError> {
         // the delta as it is now, in key order, each change shared with the delta, taken a step a batch with its
         // borrow let go before each: a change made meanwhile behind the batches taken stays for the next stage, as
         // one made while the run is written does (O192)
@@ -1126,26 +1138,62 @@ impl PagedIndex {
             }
             writer.push(*key, (**change).clone()).await?;
         }
-        let run = writer.finish().await?;
-        // installed and taken out of the delta together, with nothing awaited between: a reader
-        // sees the change in the delta or in the run, never in neither
+        let run = writer.finish(footer).await?;
+        // installed first: from here a reader finds each change in the run, in the delta until it is taken out
+        // below, or in both, the same change, and never in neither (O214)
         let mut runs: Vec<Rc<Run>> = Vec::with_capacity(self.runs.borrow().len() + 1);
         if let Some(run) = run {
             runs.push(Rc::new(run));
         }
         runs.extend(self.runs.borrow().iter().cloned());
         *self.runs.borrow_mut() = Rc::new(runs);
-        // only what was written leaves the delta; a change made while it was written stays
-        let mut delta = self.delta.borrow_mut();
-        for (key, change) in changes {
-            if delta.get(&key) == Some(&change) {
-                delta.remove(&key);
-                // and its heap with it (O199)
-                self.delta_heap
-                    .set(self.delta_heap.get().saturating_sub(heap_bytes(&change)));
+        // then taken out of the delta, in one loop where a measurement holds the commit as it was before O214
+        if crate::server::faults::map_commit_steps_held() {
+            let mut delta = self.delta.borrow_mut();
+            for (key, change) in changes {
+                self.take_out(&mut delta, key, &change);
             }
+            return Ok(());
+        }
+        // and otherwise a step a batch, the delta's borrow let go before each and each entry's count dropped inside
+        // its batch, where the 16,384 of a flush once held its shard for milliseconds a poll (O214)
+        let mut changes = changes.into_iter();
+        loop {
+            let mut taken = 0;
+            {
+                let mut delta = self.delta.borrow_mut();
+                for (key, change) in changes.by_ref().take(INDEX_STEP) {
+                    self.take_out(&mut delta, key, &change);
+                    taken += 1;
+                }
+            }
+            if taken == 0 {
+                break;
+            }
+            crate::server::steps::merge_step().await;
         }
         Ok(())
+    }
+
+    /// Take a change a run now holds out of the delta, if the delta still holds that change
+    ///
+    /// Only what was written leaves the delta: a change made since it was written, while the run was or between
+    /// the steps that take it out, stays for the next flush (O214).
+    ///
+    /// # Arguments
+    ///
+    /// * `delta` - The delta, borrowed for this step
+    /// * `key` - The partition key
+    /// * `change` - The change the run holds for it
+    fn take_out(&self, delta: &mut BTreeMap<u64, Rc<Change>>, key: u64, change: &Rc<Change>) {
+        // a change the delta no longer holds was replaced, and stays
+        if delta.get(&key) != Some(change) {
+            return;
+        }
+        delta.remove(&key);
+        // and its heap with it (O199)
+        self.delta_heap
+            .set(self.delta_heap.get().saturating_sub(heap_bytes(change)));
     }
 
     /// Merge two adjacent runs into one, the newer one's entry winning a key
@@ -1155,12 +1203,14 @@ impl PagedIndex {
     /// * `newer` - The newer run
     /// * `older` - The run below it
     /// * `drop_removed` - Whether the merged run is the oldest, so its removals shadow nothing
+    /// * `footer` - The format the merged run's footer is written in (O214)
     #[instrument(name = "PagedIndex::merge", skip_all, fields(newer = newer.entries, older = older.entries), err(Debug))]
     async fn merge(
         &self,
         newer: &Rc<Run>,
         older: &Rc<Run>,
         drop_removed: bool,
+        footer: RunFooter,
     ) -> Result<Option<Run>, ServerError> {
         let (id, path) = self.next_run();
         // sized for every key of both, which is at most what it holds
@@ -1184,7 +1234,7 @@ impl PagedIndex {
             }
             writer.push(key, change).await?;
         }
-        writer.finish().await
+        writer.finish(footer).await
     }
 
     /// Flush the delta and merge the runs that are due, then commit a manifest naming them
@@ -1196,10 +1246,11 @@ impl PagedIndex {
     /// # Arguments
     ///
     /// * `state` - What the map counts, as it stands, for the manifest
+    /// * `footer` - The format every run it writes has its footer in (O214)
     #[instrument(name = "PagedIndex::commit", skip_all, err(Debug))]
-    pub async fn commit(&self, state: MapState) -> Result<(), ServerError> {
+    pub async fn commit(&self, state: MapState, footer: RunFooter) -> Result<(), ServerError> {
         // the delta first, as the newest run
-        self.stage().await?;
+        self.stage(footer).await?;
         // then merges, until the sizes are geometric again
         let ratio = self.conf.merge_ratio.max(2);
         let mut retired: Vec<Rc<Run>> = Vec::new();
@@ -1210,7 +1261,7 @@ impl PagedIndex {
             }
             let oldest = runs.len() == 2;
             let started = std::time::Instant::now();
-            let merged = self.merge(&runs[0], &runs[1], oldest).await?;
+            let merged = self.merge(&runs[0], &runs[1], oldest, footer).await?;
             // a merge holds the compactor for as long as it takes, so a large one says so
             let entries = merged.as_ref().map_or(0, |run| run.entries);
             let removed = merged.as_ref().map_or(0, |run| run.removed);
@@ -1316,7 +1367,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::manifest::MapState;
-    use super::{Change, PagedIndex, Probe};
+    use super::{Change, PagedIndex, Probe, RunFooter};
     use crate::server::errors::ShoalError;
     use crate::server::tables::storage::fs::conf::ArchiveMapConf;
     use crate::server::tables::storage::fs::map::{ArchiveEntry, ChainEntry};
@@ -1385,7 +1436,7 @@ mod tests {
         for at in counters.clone() {
             index.apply(key(at), Change::Set(chain(key(at), archive, at)));
         }
-        index.commit(MapState::default()).await.expect("a commit");
+        index.commit(MapState::default(), RunFooter::Paged).await.expect("a commit");
         let mut keys: Vec<u64> = counters.map(key).collect();
         keys.sort_unstable();
         keys
@@ -1497,7 +1548,7 @@ mod tests {
             index.apply(key(7), Change::Removed);
             check("replacements");
             // a commit writes the delta to a run and takes what it wrote off
-            index.commit(MapState::default()).await.expect("a commit");
+            index.commit(MapState::default(), RunFooter::Paged).await.expect("a commit");
             check("a commit");
             assert_eq!(index.delta_heap.get(), 0, "a committed delta still held its chains");
             // and a change after it is counted again
@@ -1526,7 +1577,7 @@ mod tests {
             for at in (0..6_000u64).step_by(5) {
                 index.apply(key(at), Change::Removed);
             }
-            index.commit(MapState::default()).await.expect("a commit");
+            index.commit(MapState::default(), RunFooter::Paged).await.expect("a commit");
             let delta = Uuid::new_v4();
             for at in (0..6_000u64).step_by(7) {
                 index.apply(key(at), Change::Set(chain(key(at), delta, at)));
@@ -1616,7 +1667,7 @@ mod tests {
                 keys.insert(found);
             }
         }
-        index.commit(MapState::default()).await.expect("a commit");
+        index.commit(MapState::default(), RunFooter::Paged).await.expect("a commit");
         keys.len()
     }
 
@@ -1825,7 +1876,7 @@ mod tests {
             for at in 0..6_000 {
                 index.apply(key(at), Change::Set(chain(key(at), archive, at)));
             }
-            index.commit(MapState::default()).await.expect("a commit");
+            index.commit(MapState::default(), RunFooter::Paged).await.expect("a commit");
             assert_eq!(index.run_count(), 1);
             let pages = index.run_pages();
             // a walk of the whole key space in pages of fifty partitions, each page's view ending
@@ -1923,7 +1974,7 @@ mod tests {
             for at in 0..100 {
                 small.apply(key(at), Change::Set(chain(key(at), archive, at)));
             }
-            small.commit(MapState::default()).await.expect("a commit");
+            small.commit(MapState::default(), RunFooter::Paged).await.expect("a commit");
             for at in 1_000..1_002 {
                 small.apply(key(at), Change::Set(chain(key(at), archive, at)));
             }
@@ -1935,7 +1986,7 @@ mod tests {
                 for at in first..last {
                     large.apply(key(at), Change::Set(chain(key(at), archive, at)));
                 }
-                large.commit(MapState::default()).await.expect("a commit");
+                large.commit(MapState::default(), RunFooter::Paged).await.expect("a commit");
             }
             for at in 10_000..10_200 {
                 let mut chained = chain(key(at), archive, at);
@@ -2022,7 +2073,7 @@ mod tests {
                 for at in first..last {
                     index.apply(key(at), Change::Set(chain(key(at), archive, at)));
                 }
-                index.commit(MapState::default()).await.expect("a commit");
+                index.commit(MapState::default(), RunFooter::Paged).await.expect("a commit");
             }
             assert_eq!(index.run_count(), 2);
             for at in 10_000..20_000 {
@@ -2062,7 +2113,7 @@ mod tests {
             for at in 0..1000 {
                 index.apply(key(at), Change::Set(chain(key(at), old, at)));
             }
-            index.commit(MapState::default()).await.expect("a commit");
+            index.commit(MapState::default(), RunFooter::Paged).await.expect("a commit");
             // a newer run: the first hundred moved, the next hundred removed
             for at in 0..100 {
                 index.apply(key(at), Change::Set(chain(key(at), new, at)));
@@ -2070,7 +2121,7 @@ mod tests {
             for at in 100..200 {
                 index.apply(key(at), Change::Removed);
             }
-            index.commit(MapState::default()).await.expect("a commit");
+            index.commit(MapState::default(), RunFooter::Paged).await.expect("a commit");
             assert_eq!(index.run_count(), 2, "the commits were merged");
             // and the delta: the first ten removed, and one key brought back
             for at in 0..10 {
@@ -2121,7 +2172,7 @@ mod tests {
                     model.insert(at, held);
                 }
                 if round % 400 == 399 {
-                    index.commit(MapState::default()).await.expect("a commit");
+                    index.commit(MapState::default(), RunFooter::Paged).await.expect("a commit");
                 }
             }
             // ranges over a few tablets: a tablet is a key's top twelve bits
@@ -2170,7 +2221,7 @@ mod tests {
                 for at in 0..500 {
                     index.apply(key(at), Change::Set(chain(key(at), old, at)));
                 }
-                index.commit(MapState::default()).await.expect("a commit");
+                index.commit(MapState::default(), RunFooter::Paged).await.expect("a commit");
                 index.close().await.expect("a close");
             }
             let index = open(temp_dir.path(), &conf).await;
@@ -2182,7 +2233,7 @@ mod tests {
             for at in 0..500 {
                 index.apply(key(at), Change::Set(chain(key(at), new, at)));
             }
-            index.commit(MapState::default()).await.expect("a commit");
+            index.commit(MapState::default(), RunFooter::Paged).await.expect("a commit");
             assert_eq!(index.run_count(), 1, "the runs were not merged");
             // the started lookup answers as of its start, and a new one as of now
             assert_eq!(lookup.await.expect("a lookup"), Some(chain(key(7), old, 7)));
@@ -2209,9 +2260,9 @@ mod tests {
                 let index = open(temp_dir.path(), &conf).await;
                 // one committed run, then one staged and never committed
                 index.apply(key(1), Change::Set(chain(key(1), archive, 1)));
-                index.commit(MapState::default()).await.expect("a commit");
+                index.commit(MapState::default(), RunFooter::Paged).await.expect("a commit");
                 index.apply(key(2), Change::Set(chain(key(2), archive, 2)));
-                index.stage().await.expect("a stage");
+                index.stage(RunFooter::Paged).await.expect("a stage");
                 assert_eq!(index.run_count(), 2);
                 index.close().await.expect("a close");
             }
@@ -2239,7 +2290,7 @@ mod tests {
                 for at in 0..1000 {
                     index.apply(key(at), Change::Set(chain(key(at), archive, at)));
                 }
-                index.commit(MapState::default()).await.expect("a commit");
+                index.commit(MapState::default(), RunFooter::Paged).await.expect("a commit");
                 index.close().await.expect("a close");
             }
             // a flipped byte in the first page's entries
@@ -2282,6 +2333,183 @@ mod tests {
         });
     }
 
+    /// The magic each of an index's run files ends with, by run id
+    ///
+    /// # Arguments
+    ///
+    /// * `maps` - The directory its files are in
+    fn run_magics(maps: &Path) -> BTreeMap<u64, [u8; 8]> {
+        // the last eight bytes of every run of the shard's map
+        super::run::run_files(maps, "Shard-0")
+            .into_iter()
+            .map(|(id, path)| {
+                let bytes = std::fs::read(path).expect("a run");
+                let magic: [u8; 8] = bytes[bytes.len() - 8..].try_into().expect("a magic");
+                (id, magic)
+            })
+            .collect()
+    }
+
+    /// Hold every key's lookup, batch lookup and scan to what it was last given
+    ///
+    /// # Arguments
+    ///
+    /// * `index` - The index
+    /// * `expected` - Each key's chain, none for a key removed
+    async fn answers_every_key(index: &PagedIndex, expected: &BTreeMap<u64, Option<ChainEntry>>) {
+        // one at a time
+        for (key, chain) in expected {
+            assert_eq!(&index.lookup(*key).await.expect("a lookup"), chain, "key {key:016x}");
+        }
+        // all at once
+        let keys: Vec<u64> = expected.keys().copied().collect();
+        let found = index.lookup_many(&keys).await.expect("lookups");
+        let live: HashMap<u64, ChainEntry> =
+            expected.iter().filter_map(|(key, chain)| chain.clone().map(|chain| (*key, chain))).collect();
+        assert_eq!(found, live);
+        // and in key order
+        let mut scan = index.scan(vec![(0, u64::MAX)]);
+        let mut scanned = Vec::new();
+        while let Some(entry) = scan.next().await.expect("a scan") {
+            scanned.push(entry);
+        }
+        let ordered: Vec<(u64, ChainEntry)> = live.into_iter().collect::<BTreeMap<_, _>>().into_iter().collect();
+        assert_eq!(scanned, ordered);
+    }
+
+    /// A map of runs in both formats answers every key: a whole run beside a paged one, the two merged into a paged
+    /// one, and each reopened
+    /// ([O214](../../../../../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll))
+    #[test]
+    fn a_map_of_whole_and_paged_runs_answers_every_key() {
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let conf = ArchiveMapConf::builder().merge_ratio(4);
+            let maps = temp_dir.path().join("maps");
+            let archive = Uuid::new_v4();
+            let mut expected: BTreeMap<u64, Option<ChainEntry>> = BTreeMap::new();
+            {
+                let index = open(temp_dir.path(), &conf).await;
+                // a whole run of 4,000 keys
+                for at in 0..4_000 {
+                    index.apply(key(at), Change::Set(chain(key(at), archive, at)));
+                    expected.insert(key(at), Some(chain(key(at), archive, at)));
+                }
+                index.commit(MapState::default(), RunFooter::Whole).await.expect("a commit");
+                // then a paged one of 100 more, some of the first moved and some removed, too small to merge
+                for at in 4_000..4_100 {
+                    index.apply(key(at), Change::Set(chain(key(at), archive, at)));
+                    expected.insert(key(at), Some(chain(key(at), archive, at)));
+                }
+                for at in (0..4_000).step_by(97) {
+                    index.apply(key(at), Change::Set(chain(key(at), archive, at + 1_000_000)));
+                    expected.insert(key(at), Some(chain(key(at), archive, at + 1_000_000)));
+                }
+                for at in (1..4_000).step_by(131) {
+                    index.apply(key(at), Change::Removed);
+                    expected.insert(key(at), None);
+                }
+                index.commit(MapState::default(), RunFooter::Paged).await.expect("a commit");
+                assert_eq!(index.run_count(), 2);
+                answers_every_key(&index, &expected).await;
+                index.close().await.expect("a close");
+            }
+            // one run of each format, read back at the open
+            let magics: Vec<[u8; 8]> = run_magics(&maps).into_values().collect();
+            assert_eq!(magics, vec![*b"SHOALRUN", *b"SHOALRN2"]);
+            {
+                let index = open(temp_dir.path(), &conf).await;
+                answers_every_key(&index, &expected).await;
+                // 4,000 more, which merge all three into one paged run
+                for at in 4_100..8_100 {
+                    index.apply(key(at), Change::Set(chain(key(at), archive, at)));
+                    expected.insert(key(at), Some(chain(key(at), archive, at)));
+                }
+                index.commit(MapState::default(), RunFooter::Paged).await.expect("a commit");
+                assert_eq!(index.run_count(), 1);
+                answers_every_key(&index, &expected).await;
+                index.close().await.expect("a close");
+            }
+            // the merged run is paged, and reads back the same
+            let magics: Vec<[u8; 8]> = run_magics(&maps).into_values().collect();
+            assert_eq!(magics, vec![*b"SHOALRN2"]);
+            let index = open(temp_dir.path(), &conf).await;
+            answers_every_key(&index, &expected).await;
+            index.close().await.expect("a close");
+        });
+    }
+
+    /// A stage that takes its run's entries out of the delta in steps loses no change made between them and hides
+    /// none: every key answers its newest chain throughout, a removal included, whatever the steps let in
+    /// (O214)
+    #[test]
+    fn a_stage_in_steps_loses_no_change_and_hides_none() {
+        LocalExecutor::default().run(async {
+            // every step yields, so the task beside the stage runs between each two of its steps
+            crate::server::steps::always_yield(true);
+            let temp_dir = test_dir();
+            let conf = ArchiveMapConf::default();
+            let index = std::rc::Rc::new(open(temp_dir.path(), &conf).await);
+            let archive = Uuid::new_v4();
+            // an older run, so a removal is written and shadows it
+            let mut expected: BTreeMap<u64, Option<ChainEntry>> = BTreeMap::new();
+            for at in 0..5_000 {
+                index.apply(key(at), Change::Set(chain(key(at), archive, at)));
+                expected.insert(key(at), Some(chain(key(at), archive, at)));
+            }
+            index.commit(MapState::default(), RunFooter::Paged).await.expect("a commit");
+            // a delta of 5,000 changes, some removals among them
+            for at in 0..5_000 {
+                let change = if at % 11 == 0 {
+                    Change::Removed
+                } else {
+                    Change::Set(chain(key(at), archive, at + 10_000))
+                };
+                expected.insert(key(at), change.chain().cloned());
+                index.apply(key(at), change);
+            }
+            // the stage, its own task
+            let done = std::rc::Rc::new(std::cell::Cell::new(false));
+            let stage = glommio::spawn_local({
+                let (index, done) = (index.clone(), done.clone());
+                async move {
+                    index.stage(RunFooter::Paged).await.expect("a stage");
+                    done.set(true);
+                }
+            });
+            // beside it, between its steps: a few keys changed, then every key looked up
+            let mut rounds = 0u64;
+            while !done.get() {
+                for at in (rounds * 37 % 5_000..5_000).step_by(1_201).take(3) {
+                    let change = if rounds % 5 == 0 {
+                        Change::Removed
+                    } else {
+                        Change::Set(chain(key(at), archive, rounds * 100_000 + at))
+                    };
+                    expected.insert(key(at), change.chain().cloned());
+                    index.apply(key(at), change);
+                }
+                for (key, chain) in &expected {
+                    assert_eq!(&index.lookup(*key).await.expect("a lookup"), chain, "key {key:016x}, round {rounds}");
+                }
+                rounds += 1;
+                glommio::executor().yield_now().await;
+            }
+            stage.await;
+            // the stage ran in many steps, each change made between them still answers, and the delta's heap is
+            // what a pass over it counts
+            assert!(rounds > 50, "the stage took {rounds} steps");
+            answers_every_key(&index, &expected).await;
+            assert_eq!(index.delta_heap.get(), index.delta_heap_by_pass());
+            // and a commit after it leaves nothing behind
+            index.commit(MapState::default(), RunFooter::Paged).await.expect("a commit");
+            assert_eq!(index.delta_len(), 0);
+            answers_every_key(&index, &expected).await;
+            crate::server::steps::always_yield(false);
+            index.close().await.expect("a close");
+        });
+    }
+
     /// What the index holds in memory is bounded by its settings, not by how many partitions it
     /// names, apart from a filter of about a byte and a quarter a key; and every key is found
     ///
@@ -2300,10 +2528,10 @@ mod tests {
             for at in 0..partitions {
                 index.apply(key(at), Change::Set(chain(key(at), archive, at)));
                 if index.delta_len() >= 1024 {
-                    index.commit(MapState::default()).await.expect("a commit");
+                    index.commit(MapState::default(), RunFooter::Paged).await.expect("a commit");
                 }
             }
-            index.commit(MapState::default()).await.expect("a commit");
+            index.commit(MapState::default(), RunFooter::Paged).await.expect("a commit");
             // a delta of at most 1024, 64 KiB of pages, the directories, and the filters
             let resident = index.resident_bytes();
             let filters = partitions as usize * 10 / 8;

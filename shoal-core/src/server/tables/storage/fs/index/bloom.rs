@@ -74,6 +74,41 @@ impl Bloom {
         Bloom { words, probes }
     }
 
+    /// A filter from the words and the probes a run's file kept apart from its footer, if they make one
+    /// ([O214](../../../../../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll))
+    ///
+    /// Words that are not whole blocks, or probes past what a block takes, or none for a filter that
+    /// has words, are no filter: a lookup would index past its last block or set no bit.
+    ///
+    /// # Arguments
+    ///
+    /// * `words` - The filter's bits, in blocks of eight words
+    /// * `probes` - How many bits each key sets in its block
+    #[must_use]
+    pub fn from_parts(words: Vec<u64>, probes: u32) -> Option<Self> {
+        // whole blocks only, so a key's block is always eight words
+        if !words.len().is_multiple_of(BLOCK_WORDS) || probes > MAX_PROBES {
+            return None;
+        }
+        // a filter with bits sets at least one of them a key
+        if !words.is_empty() && probes == 0 {
+            return None;
+        }
+        Some(Bloom { words, probes })
+    }
+
+    /// The filter's bits, in blocks of eight words, as a run's file keeps them (O214)
+    #[must_use]
+    pub fn words(&self) -> &[u64] {
+        &self.words
+    }
+
+    /// How many bits each key sets in its block (O214)
+    #[must_use]
+    pub fn probes(&self) -> u32 {
+        self.probes
+    }
+
     /// Whether this filter rules nothing out
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -193,5 +228,24 @@ mod tests {
         assert_eq!(filter.bytes(), 0);
         let filter = Bloom::new(0, 10);
         assert!(filter.may_contain(7));
+    }
+
+    /// A filter taken apart into its words and probes is put back the same, and parts that make no
+    /// filter are refused (O214)
+    #[test]
+    fn a_filter_is_put_back_from_its_parts() {
+        // a filter of some keys, taken apart and put back
+        let mut filter = Bloom::new(1000, 10);
+        for key in 0..1000u64 {
+            filter.insert(super::mix(key));
+        }
+        let back = Bloom::from_parts(filter.words().to_vec(), filter.probes()).expect("a filter");
+        assert_eq!(back, filter);
+        // an empty filter, too
+        assert_eq!(Bloom::from_parts(Vec::new(), 0), Some(Bloom::default()));
+        // a part block, too many probes, or none for a filter with bits, is no filter
+        assert_eq!(Bloom::from_parts(vec![0; 7], 7), None);
+        assert_eq!(Bloom::from_parts(vec![0; 8], 8), None);
+        assert_eq!(Bloom::from_parts(vec![0; 8], 0), None);
     }
 }

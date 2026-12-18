@@ -39,7 +39,7 @@ use crate::storage::{ArchiveMapKinds, FilteredFullArchiveMap, FullArchiveMap};
 
 use super::conf::FileSystemTableConf;
 use super::index::manifest::MapState;
-use super::index::{Change, PagedIndex, Probe, Scan};
+use super::index::{Change, PagedIndex, Probe, RunFooter, Scan};
 use super::reader::IntentLogReader;
 
 /// The magic a checksummed archive begins with
@@ -2187,6 +2187,26 @@ impl ArchiveMap {
         }
     }
 
+    /// Whether a commit of this table's map writes its runs' footers paged, their directories and filters a block a
+    /// step, now
+    /// ([O214](../../../../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll))
+    ///
+    /// On a standalone node, and on a cluster node once
+    /// [`PAGED_FOOTER_WIRE_VERSION`](crate::shared::protocol::PAGED_FOOTER_WIRE_VERSION) is activated, since a build
+    /// before it reads a paged run's trailer as no run's and refuses its map. A map no shard gated - one opened
+    /// offline, by a rehome or a test - writes them whole.
+    #[must_use]
+    pub fn pages_footers(&self) -> bool {
+        // paged where the gate says every build that may read this map can read them
+        match self.fields_gate.get() {
+            None => false,
+            Some(FieldsGate::Standalone) => true,
+            Some(FieldsGate::Cluster(map)) => {
+                map.get().activated_wire >= crate::shared::protocol::PAGED_FOOTER_WIRE_VERSION
+            }
+        }
+    }
+
     /// The pace of the device this table's archives are on, if this node paces its scans
     #[must_use]
     pub fn pace(&self) -> Option<&Arc<TablePace>> {
@@ -3251,10 +3271,15 @@ impl ArchiveMap {
     /// and a default build's stood four or five short of it
     /// ([Resolved #229](../../../../../../docs/src/appendix/resolved/hotpath-build.md)). One
     /// allocation a commit, which none of a query's paths makes.
+    ///
+    /// Its runs' footers are paged where the map's gate allows it, and whole otherwise
+    /// ([O214](../../../../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll)).
     pub async fn commit(&self) -> Result<(), ServerError> {
+        // the format every build that may read this map reads
+        let footer = if self.pages_footers() { RunFooter::Paged } else { RunFooter::Whole };
         // laid out apart from the caller's future, which is what keeps every chain through a
         // commit short of the compiler's query depth
-        Box::pin(self.index.commit(self.state())).await
+        Box::pin(self.index.commit(self.state(), footer)).await
     }
 
     /// Write the delta as a run no manifest names yet, if it holds `delta_entries` partitions
@@ -3266,8 +3291,8 @@ impl ArchiveMap {
     pub async fn stage_if_full(&self) -> Result<(), ServerError> {
         // only a delta at its bound is written early
         if self.index.delta_len() >= self.conf.map.delta_entries.max(1) {
-            // laid out apart from the rehome's future, as a commit is
-            Box::pin(self.index.stage()).await?;
+            // laid out apart from the rehome's future, as a commit is, its footer whole as an ungated map's (O214)
+            Box::pin(self.index.stage(RunFooter::Whole)).await?;
         }
         Ok(())
     }
@@ -3565,6 +3590,40 @@ mod tests {
             assert!(!clustered.counts_rows(), "below the wire, nothing counted");
             cell.install(at(ROW_COUNTS_WIRE_VERSION));
             assert!(clustered.counts_rows(), "at the wire, counted");
+            clustered.close_all().await.expect("a close");
+        });
+    }
+
+    /// A map writes its runs' footers paged only where every build that may read it can read them: never ungated,
+    /// always on a standalone node, and on a cluster node once its map has the wire that pages them activated
+    /// ([O214](../../../../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll))
+    #[test]
+    fn a_map_pages_its_footers_only_once_its_gate_allows() {
+        use crate::server::map::{MapCell, TabletMap};
+        use crate::shared::protocol::{PAGED_FOOTER_WIRE_VERSION, ROW_COUNTS_WIRE_VERSION};
+        use super::FieldsGate;
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let conf = table_conf(&temp_dir, ArchiveMapConf::default()).await;
+            // a map no shard gated writes whole footers, and a standalone node's pages them from its start
+            let ungated = ArchiveMap::new("Shard-0", "T", &conf).await.expect("a map");
+            assert!(!ungated.pages_footers(), "an ungated map paged its footers");
+            ungated.set_fields_gate(FieldsGate::Standalone);
+            assert!(ungated.pages_footers(), "a standalone node pages from its start");
+            ungated.close_all().await.expect("a close");
+            // a cluster node's pages them once its map has the wire activated, and not before
+            let at = |wire: u8| {
+                std::sync::Arc::new(TabletMap {
+                    activated_wire: wire,
+                    ..TabletMap::default()
+                })
+            };
+            let cell = MapCell::new(at(ROW_COUNTS_WIRE_VERSION));
+            let clustered = ArchiveMap::new("Shard-1", "T", &conf).await.expect("a map");
+            clustered.set_fields_gate(FieldsGate::Cluster(cell.clone()));
+            assert!(!clustered.pages_footers(), "below the wire, whole");
+            cell.install(at(PAGED_FOOTER_WIRE_VERSION));
+            assert!(clustered.pages_footers(), "at the wire, paged");
             clustered.close_all().await.expect("a close");
         });
     }

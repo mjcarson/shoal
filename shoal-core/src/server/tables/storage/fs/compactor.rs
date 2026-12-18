@@ -1207,7 +1207,10 @@ pub struct FileSystemCompactor<T: IntentReadSupport<R>, R: PartitionKeySupport, 
 /// ([O192](../../../../../../docs/src/appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll))
 ///
 /// Only a measurement arms it (`faults::time_merge_polls`): each poll costs two reads of the thread's cpu clock and
-/// two of its usage, four system calls.
+/// two of its usage, four system calls. Since
+/// [O214](../../../../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll)
+/// each step of the job marks the clock as well, a read through the vDSO, so each poll says its longest item and a
+/// poll one unstepped item held is told from one whose goal's timer was seen late.
 struct TimedPolls<F> {
     /// The job
     inner: F,
@@ -1232,7 +1235,10 @@ impl<F: std::future::Future + Unpin> std::future::Future for TimedPolls<F> {
         let before = crate::server::faults::thread_usage();
         let wall = Instant::now();
         let began = crate::server::step_clock::thread_cpu_ns();
+        // the poll's items marked at each step, so its longest is known (O214)
+        crate::server::faults::begin_poll_marks();
         let polled = std::pin::Pin::new(&mut this.inner).poll(context);
+        let longest_item_ns = crate::server::faults::end_poll_marks();
         let ended = crate::server::step_clock::thread_cpu_ns();
         let wall_ns = u64::try_from(wall.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let after = crate::server::faults::thread_usage();
@@ -1242,7 +1248,12 @@ impl<F: std::future::Future + Unpin> std::future::Future for TimedPolls<F> {
             _ => wall_ns,
         };
         let phases = this.phases.take();
-        crate::server::faults::count_merge_poll(phases, crate::server::step_clock::PollTime { wall_ns, cpu_ns }, this.merge);
+        crate::server::faults::count_merge_poll(
+            phases,
+            crate::server::step_clock::PollTime { wall_ns, cpu_ns },
+            longest_item_ns,
+            this.merge,
+        );
         // a long poll's usage, each figure's difference
         if let (true, Some(before), Some(after)) = (cpu_ns > 1_000_000, before, after) {
             let mut used = [0u64; 6];
@@ -3877,6 +3888,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             }
             order.put(encoding, key, cover, generation).map_err(refused)?;
             if at % 16 == 15 && since.elapsed() >= ORDER_FOLLOW_STEP {
+                // a step, marked for a measurement's timed poll (O214)
+                crate::server::steps::mark_step();
                 glommio::executor().yield_task_queue_now().await;
                 since = Instant::now();
             }
@@ -3885,6 +3898,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         for (at, (_, before)) in old.drain().enumerate() {
             order.remove(&old_bytes[before], generation).map_err(refused)?;
             if at % 16 == 15 && since.elapsed() >= ORDER_FOLLOW_STEP {
+                // a step, marked for a measurement's timed poll (O214)
+                crate::server::steps::mark_step();
                 glommio::executor().yield_task_queue_now().await;
                 since = Instant::now();
             }

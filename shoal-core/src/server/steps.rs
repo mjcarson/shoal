@@ -42,7 +42,47 @@ pub async fn merge_step() {
     if crate::server::faults::merge_yields_held() {
         return;
     }
+    // a measurement's timed poll marks the step, so its longest item can be told (O214)
+    mark_step();
+    // a test of what a step lets in between yields at every one (O214)
+    #[cfg(test)]
+    if ALWAYS_YIELD.with(std::cell::Cell::get) {
+        glommio::executor().yield_now().await;
+        return;
+    }
     glommio::yield_if_needed().await;
+}
+
+/// Mark a step of a merge where a measurement times its polls, so a long poll says whether one item held it
+/// ([O214](../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll))
+///
+/// A load when nothing measures, and a read of the clock through the vDSO when something does: no kernel entry,
+/// which would move how late a poll sees its goal's timer
+/// ([O215](../../../docs/src/appendix/optimizations.md#o215-a-merges-step-sees-its-goals-timer-up-to-a-millisecond-late-on-a-saturated-shard)).
+/// For a merge's step that yields some other way, as a declared order's follow does.
+pub fn mark_step() {
+    // only a measurement's timed polls are marked
+    if crate::server::faults::merge_polls_timed() {
+        crate::server::faults::mark_merge_step();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether every merge step on this thread yields, due or not: for a test of what a stage's steps let in
+    /// between them (O214)
+    static ALWAYS_YIELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Have every merge step on this thread yield whether a preemption is due or not, or only when one is again (O214)
+///
+/// # Arguments
+///
+/// * `always` - Whether every step yields
+#[cfg(test)]
+pub fn always_yield(always: bool) {
+    // this thread's alone, so a test's executor sets it for its own tasks
+    ALWAYS_YIELD.with(|yields| yields.set(always));
 }
 
 /// The work done since a step last offered its core up

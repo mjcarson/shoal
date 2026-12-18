@@ -35,8 +35,11 @@ whose type it does not know, and it is what makes `decode_response`'s "shorter t
 id" check possible — and `Header::request_payload_len`'s "shorter than the trace context it claims"
 check beside it.
 
-`version` is `PROTOCOL_VERSION`, ~~currently 1~~ ~~currently 3~~ **currently 4**. A frame naming
-any other version is refused. It went to 2 when a get's answer started carrying the index of the
+`version` is `PROTOCOL_VERSION`, ~~currently 1~~ ~~currently 3~~ ~~**currently 4**~~ **28 since
+[O214](../appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll)**. ~~A frame naming
+any other version is refused.~~ Since [F48](../features/rolling-compatibility.md) a frame is read at any version from
+`MIN_PEER_VERSION` (4) up to it, the one a peer link negotiated, and a client's frames name `CLIENT_WIRE_VERSION`
+(6); a version moves with a node's own formats as well as its frames, and 28 moved none of the frames here. It went to 2 when a get's answer started carrying the index of the
 partitions its rows came from ([F27](../features/grouped-responses.md)), to 3 when a request
 frame started being able to carry a trace context ([F35](../features/wire-trace-context.md)),
 and to 4 when a tablet group's log gained the scrub entry and the replication lane the digest

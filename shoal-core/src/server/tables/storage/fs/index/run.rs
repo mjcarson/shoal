@@ -2,13 +2,29 @@
 //!
 //! A run is written once, by a flush of the delta or a merge of two runs, and never changed. What
 //! a run keeps in memory is its directory - the first key of every page - its filter and its
-//! archive table, which its footer holds; its pages are read when a lookup needs them
+//! archive table, which its footer names; its pages are read when a lookup needs them
 //! ([F76](../../../../../../../docs/src/features/paged-archive-map.md)).
 //!
+//! A run is written in one of two formats, told apart by the magic its trailer ends with. Its
+//! footer is either whole, the directory, the filter and the archives in one rkyv footer, as every
+//! run was before O214 and as a cluster writes until wire 28 is activated; or paged, the directory
+//! and the filter sections of their own, written and read a 64 KiB block a step, each block's
+//! checksum in a small footer that names the archives
+//! ([O214](../../../../../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll)).
+//!
 //! ```text
-//! [page 0][page 1]...[page n-1][footer, padded to a page, its last 32 bytes the trailer]
-//! trailer [footer offset u64][footer length u64][footer checksum u64][magic u64]
+//! whole   [page 0][page 1]...[page n-1][footer, padded to a page, its last 32 bytes the trailer]
+//! paged   [page 0][page 1]...[page n-1][keys][filter][footer, padded to a page, its last 32 bytes the trailer]
+//! keys    each page's first key, u64 LE, padded to a page
+//! filter  the filter's words, u64 LE, padded to a page
+//! footer  whole: rkyv WholeFooter { first_keys, last_key, archives, filter, entries, removed }
+//!         paged: rkyv PagedFooter { last_key, archives, probes, keys, filter, entries, removed },
+//!         keys and filter each { offset, words, sums }, a gxhash of each 64 KiB block of the padded section
+//! trailer [footer offset u64][footer length u64][footer checksum u64][b"SHOALRUN" whole, b"SHOALRN2" paged]
 //! ```
+//!
+//! A commit builds its run from what its writer holds and reads nothing of it back, so a footer the
+//! device stored wrongly is found at the run's next open, a table's start, rather than at its commit.
 
 use futures::AsyncWriteExt;
 use glommio::io::{DmaFile, DmaStreamWriter, DmaStreamWriterBuilder, OpenOptions};
@@ -20,10 +36,11 @@ use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
-use tracing::{event, Level};
+use tracing::{event, instrument, Level};
 use uuid::Uuid;
 
 use crate::server::errors::ShoalError;
+use crate::server::steps::{merge_step, STEP};
 use crate::server::ServerError;
 use crate::shared::placement::tablet_range;
 
@@ -31,8 +48,12 @@ use super::bloom::Bloom;
 use super::cache::PageCache;
 use super::page::{ArchiveTable, Change, Page, PageBuilder, PageView, PAGE_SIZE};
 
-/// The magic a run's trailer ends with
+/// The magic the trailer of a run whose footer is whole ends with
 const RUN_MAGIC: u64 = u64::from_le_bytes(*b"SHOALRUN");
+
+/// The magic the trailer of a run whose directory and filter are sections of their own ends with
+/// ([O214](../../../../../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll))
+const PAGED_MAGIC: u64 = u64::from_le_bytes(*b"SHOALRN2");
 
 /// The length of a run's trailer
 const TRAILER_LEN: usize = 32;
@@ -43,9 +64,26 @@ const SCAN_PAGES: u32 = 16;
 /// The buffer a run is written through
 const WRITE_BUFFER: usize = 128 << 10;
 
-/// What a run's footer holds: everything about the run that is kept in memory
+/// The format a run's footer is written in
+/// ([O214](../../../../../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll))
+///
+/// Every build reads both; a build before wire 28 reads only `Whole`, so a cluster writes `Paged` only once 28 is
+/// activated (`ArchiveMap::pages_footers`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunFooter {
+    /// The directory, the filter and the archives in one rkyv footer, serialized and written in one poll, as every
+    /// run was before O214
+    Whole,
+    /// The directory and the filter as sections of their own, written and read a 64 KiB block a step, and a small
+    /// rkyv footer naming them and the archives
+    Paged,
+}
+
+/// What a whole footer holds: everything about the run that is kept in memory
+///
+/// The bytes every run was written with before O214, field for field: never change its fields.
 #[derive(Debug, Archive, Serialize, Deserialize)]
-struct RunFooter {
+struct WholeFooter {
     /// The first key of every page, in page order
     first_keys: Vec<u64>,
     /// The last key of the last page
@@ -58,6 +96,83 @@ struct RunFooter {
     entries: u64,
     /// How many of them are removals
     removed: u64,
+}
+
+/// A section of a paged run: where its words lie and the checksum of each of its blocks (O214)
+#[derive(Debug, Clone, PartialEq, Eq, Archive, Serialize, Deserialize)]
+struct RunSection {
+    /// Its offset in the file, a page's multiple
+    offset: u64,
+    /// How many words it holds, each a u64 little endian, before the padding that ends its last page
+    words: u64,
+    /// A gxhash of each `STEP` bytes of the padded section, its last block shorter
+    sums: Vec<u64>,
+}
+
+/// What a paged run's footer holds: the run's small figures and archives, and where its directory and filter lie
+/// (O214)
+#[derive(Debug, Archive, Serialize, Deserialize)]
+struct PagedFooter {
+    /// The last key of the last page
+    last_key: u64,
+    /// The archives the run's entries name, by the run's own numbers
+    archives: Vec<Uuid>,
+    /// How many bits each key sets in its filter's block
+    probes: u32,
+    /// The first key of every page, in page order
+    keys: RunSection,
+    /// The filter of every key the run holds, removals included
+    filter: RunSection,
+    /// How many entries the run holds, removals included
+    entries: u64,
+    /// How many of them are removals
+    removed: u64,
+}
+
+/// What a run keeps in memory, read from its footer or held by its writer
+#[derive(Debug)]
+struct RunParts {
+    /// The first key of every page
+    first_keys: Vec<u64>,
+    /// The last key the run holds
+    last_key: u64,
+    /// The archives its entries name
+    archives: Vec<Uuid>,
+    /// The filter of every key it holds
+    filter: Bloom,
+    /// How many entries it holds, removals included
+    entries: u64,
+    /// How many of them are removals
+    removed: u64,
+}
+
+impl From<WholeFooter> for RunParts {
+    /// A whole footer's parts, moved out of it
+    ///
+    /// # Arguments
+    ///
+    /// * `footer` - The footer
+    fn from(footer: WholeFooter) -> Self {
+        // field for field
+        RunParts {
+            first_keys: footer.first_keys,
+            last_key: footer.last_key,
+            archives: footer.archives,
+            filter: footer.filter,
+            entries: footer.entries,
+            removed: footer.removed,
+        }
+    }
+}
+
+/// The bytes a section of some words takes in a run's file, padded to whole pages, if it can be sized
+///
+/// # Arguments
+///
+/// * `words` - The words it holds
+fn section_bytes(words: u64) -> Option<u64> {
+    // eight bytes a word, padded to a page, none where either overflows
+    words.checked_mul(8)?.checked_next_multiple_of(PAGE_SIZE as u64)
 }
 
 /// The path of a run's file
@@ -126,7 +241,11 @@ pub struct Run {
 }
 
 impl Run {
-    /// Open a run that was written whole, reading its footer
+    /// Open a run, reading its footer: whole in one poll, or paged a block a step
+    /// ([O214](../../../../../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll))
+    ///
+    /// A run is read at a table's start; a commit builds the runs it writes from their writers. Its file is closed
+    /// on any refusal or failure.
     ///
     /// # Arguments
     ///
@@ -135,23 +254,65 @@ impl Run {
     pub async fn open(path: PathBuf, id: u64) -> Result<Self, ServerError> {
         // the file, read only: a run never changes once it is written
         let file = OpenOptions::new().read(true).dma_open(&path).await?;
+        // what it keeps in memory, read and checked, or the file closed and the refusal returned
+        match Self::read_parts(&file, &path).await {
+            Ok(parts) => Ok(Run::with_parts(id, path, file, parts)),
+            Err(error) => {
+                file.close().await?;
+                Err(error)
+            }
+        }
+    }
+
+    /// A run open for reads, from what it keeps in memory
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The run's id
+    /// * `path` - Its file
+    /// * `file` - The handle its pages are read through
+    /// * `parts` - Its directory, filter, archives and counts
+    fn with_parts(id: u64, path: PathBuf, file: DmaFile, parts: RunParts) -> Self {
+        // field for field, nothing read yet
+        Run {
+            id,
+            path,
+            file,
+            first_keys: parts.first_keys,
+            last_key: parts.last_key,
+            archives: parts.archives,
+            filter: parts.filter,
+            entries: parts.entries,
+            removed: parts.removed,
+            cursor_reads: Cell::new(0),
+        }
+    }
+
+    /// Read what a run keeps in memory from its file: its trailer, its footer and, for a paged run, its sections
+    ///
+    /// # Arguments
+    ///
+    /// * `file` - The run's file
+    /// * `path` - Its path, which a refusal names
+    async fn read_parts(file: &DmaFile, path: &Path) -> Result<RunParts, ServerError> {
         // a run is whole pages, its trailer in the last 32 bytes of the last
         let size = file.file_size().await?;
         let page = PAGE_SIZE as u64;
         if size < page || size % page != 0 {
-            file.close().await?;
-            return Err(Self::corrupt(&path, "it is not whole pages"));
+            return Err(Self::corrupt(path, "it is not whole pages"));
         }
         let last = file.read_at_aligned(size - page, PAGE_SIZE).await?;
-        let trailer = &last[PAGE_SIZE - TRAILER_LEN..];
+        let Some(trailer) = last.get(PAGE_SIZE - TRAILER_LEN..PAGE_SIZE) else {
+            return Err(Self::corrupt(path, "its last page read short"));
+        };
         let word = |at: usize| u64::from_le_bytes(trailer[at..at + 8].try_into().unwrap_or([0; 8]));
         let (offset, len, checksum, magic) = (word(0), word(8), word(16), word(24));
         // the footer within the file, summed without overflow: a trailer whose sum wrapped once read a
         // footer at an offset past the file, or one sized by the wrap, which no allocation holds
         // ([Resolved #433](../../../../../../../docs/src/appendix/resolved/run-trailer-overflow.md))
-        if magic != RUN_MAGIC || offset.checked_add(len).is_none_or(|end| end > size) {
-            file.close().await?;
-            return Err(Self::corrupt(&path, "its trailer is not a run's"));
+        let known = magic == RUN_MAGIC || magic == PAGED_MAGIC;
+        if !known || offset.checked_add(len).is_none_or(|end| end > size) {
+            return Err(Self::corrupt(path, "its trailer is not a run's"));
         }
         // the footer, checked against its checksum before it is read as one
         // truncation cannot happen: a footer is bounded far below usize by the file it is in
@@ -160,29 +321,118 @@ impl Run {
         let mut hasher = GxHasher::default();
         hasher.write(&read);
         if hasher.finish() != checksum {
-            file.close().await?;
-            return Err(Self::corrupt(
-                &path,
-                "its footer does not match its checksum",
-            ));
+            return Err(Self::corrupt(path, "its footer does not match its checksum"));
         }
         // copied to an aligned buffer, since rkyv reads it in place
         let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(read.len());
         aligned.extend_from_slice(&read);
-        let archived = rkyv::access::<ArchivedRunFooter, rkyv::rancor::Error>(&aligned)?;
-        let footer = rkyv::deserialize::<RunFooter, rkyv::rancor::Error>(archived)?;
-        Ok(Run {
-            id,
-            path,
-            file,
-            first_keys: footer.first_keys,
+        // a whole footer is everything at once, as every run before O214 was read
+        if magic == RUN_MAGIC {
+            let archived = rkyv::access::<ArchivedWholeFooter, rkyv::rancor::Error>(&aligned)?;
+            let footer = rkyv::deserialize::<WholeFooter, rkyv::rancor::Error>(archived)?;
+            return Ok(RunParts::from(footer));
+        }
+        // a paged one names its sections, read a block a step (O214)
+        let archived = rkyv::access::<ArchivedPagedFooter, rkyv::rancor::Error>(&aligned)?;
+        let footer = rkyv::deserialize::<PagedFooter, rkyv::rancor::Error>(archived)?;
+        Self::read_paged(file, path, offset, footer).await
+    }
+
+    /// Read a paged run's directory and filter from their sections, each block checked against its sum and decoded,
+    /// a step between blocks (O214)
+    ///
+    /// Each section has to begin where the one before it ends, the directory right after the pages it names, and the
+    /// footer right after the filter, every sum taken without overflow, before anything is sized by its words: so a
+    /// section lies within the file, and nothing is allocated past what the file holds.
+    ///
+    /// # Arguments
+    ///
+    /// * `file` - The run's file
+    /// * `path` - Its path, which a refusal names
+    /// * `footer_at` - Where its footer begins
+    /// * `footer` - Its footer, checked against its checksum
+    #[instrument(name = "Run::read_paged", skip_all, err(Debug))]
+    async fn read_paged(file: &DmaFile, path: &Path, footer_at: u64, footer: PagedFooter) -> Result<RunParts, ServerError> {
+        // the directory right after its pages, a first key a page, then the filter, then the footer
+        let keys_at = footer.keys.words.checked_mul(PAGE_SIZE as u64);
+        let keys_end = keys_at.and_then(|at| Self::section_end(&footer.keys, at));
+        let filter_end = keys_end.and_then(|at| Self::section_end(&footer.filter, at));
+        if footer.keys.words == 0 || filter_end != Some(footer_at) {
+            return Err(Self::corrupt(path, "its sections are not where its footer says"));
+        }
+        // each section's words, read and checked a block at a time
+        let first_keys = Self::read_section(file, path, &footer.keys).await?;
+        let words = Self::read_section(file, path, &footer.filter).await?;
+        let Some(filter) = Bloom::from_parts(words, footer.probes) else {
+            return Err(Self::corrupt(path, "its filter is not whole blocks"));
+        };
+        Ok(RunParts {
+            first_keys,
             last_key: footer.last_key,
             archives: footer.archives,
-            filter: footer.filter,
+            filter,
             entries: footer.entries,
             removed: footer.removed,
-            cursor_reads: Cell::new(0),
         })
+    }
+
+    /// Where a paged run's section ends, if it begins where it should and its sums count its blocks (O214)
+    ///
+    /// # Arguments
+    ///
+    /// * `section` - The section, as its footer names it
+    /// * `at` - Where it has to begin: where the one before it ends
+    fn section_end(section: &RunSection, at: u64) -> Option<u64> {
+        // its padded bytes, never past what a u64 counts
+        let bytes = section_bytes(section.words)?;
+        // where it should be, a sum for each block of it
+        let blocks = bytes.div_ceil(STEP as u64);
+        if section.offset != at || u64::try_from(section.sums.len()).ok()? != blocks {
+            return None;
+        }
+        section.offset.checked_add(bytes)
+    }
+
+    /// Read a paged run's section a block at a time, each block checked against its sum and its words decoded, a
+    /// step between blocks (O214)
+    ///
+    /// Its place was checked against the file first (`section_end`), so its words are no more than the file holds.
+    ///
+    /// # Arguments
+    ///
+    /// * `file` - The run's file
+    /// * `path` - Its path, which a refusal names
+    /// * `section` - The section
+    async fn read_section(file: &DmaFile, path: &Path, section: &RunSection) -> Result<Vec<u64>, ServerError> {
+        // its words and padded bytes, which the file's size bounds
+        let (Ok(words), Some(Ok(padded))) = (
+            usize::try_from(section.words),
+            section_bytes(section.words).map(usize::try_from),
+        ) else {
+            return Err(Self::corrupt(path, "a section is larger than this host addresses"));
+        };
+        let mut decoded = Vec::with_capacity(words);
+        for (block, sum) in section.sums.iter().enumerate() {
+            // the block's place in the section, the last one shorter
+            let at = block * STEP;
+            let len = STEP.min(padded.saturating_sub(at));
+            let read = file.read_at_aligned(section.offset + at as u64, len).await?;
+            // a block read short, or whose bytes do not match its sum, is the map's corruption
+            if read.len() != len {
+                return Err(Self::corrupt(path, "a block of its sections read short"));
+            }
+            let mut hasher = GxHasher::default();
+            hasher.write(&read);
+            if hasher.finish() != *sum {
+                return Err(Self::corrupt(path, "a block of its sections does not match its sum"));
+            }
+            // its words as far as the section's count, the rest its last page's padding
+            let wanted = (words - decoded.len()).min(len / 8);
+            decoded.extend(read[..wanted * 8].as_chunks::<8>().0.iter().map(|word| u64::from_le_bytes(*word)));
+            // a step a block, so a large run's open holds its shard for a block at most
+            merge_step().await;
+        }
+        Ok(decoded)
     }
 
     /// The error a run that cannot be read is reported as, logged with what was wrong
@@ -379,10 +629,20 @@ impl RunWriter {
         Ok(())
     }
 
-    /// Write the last page and the footer, make the file durable, and open it as a run
+    /// Write the last page and the footer, make the file durable, and open the run for reads, built from what this
+    /// writer holds
     ///
-    /// A run nothing was pushed to is no run: its file is removed and nothing is returned.
-    pub async fn finish(mut self) -> Result<Option<Run>, ServerError> {
+    /// A run nothing was pushed to is no run: its file is removed and nothing is returned. Since
+    /// [O214](../../../../../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll)
+    /// the run is built from this writer's own directory, filter and archives and nothing of it is read back, and a
+    /// paged footer's sections are written a block a step. A measurement that holds the map's commit to its form
+    /// before O214 (`faults::hold_map_commit_steps`) has every run written whole as it was and read back.
+    ///
+    /// # Arguments
+    ///
+    /// * `format` - The format its footer is written in
+    #[instrument(name = "RunWriter::finish", skip_all, err(Debug))]
+    pub async fn finish(mut self, format: RunFooter) -> Result<Option<Run>, ServerError> {
         // an empty run is not kept
         let Some(last_key) = self.last_key else {
             self.writer.close().await?;
@@ -390,16 +650,53 @@ impl RunWriter {
             return Ok(None);
         };
         self.write_page().await?;
-        // the footer after the last page, padded so the trailer ends the last page of the file
-        let offset = self.first_keys.len() as u64 * PAGE_SIZE as u64;
-        let footer = RunFooter {
+        // held, written whole as before O214 and read back as any open reads it, so one binary measures both
+        if crate::server::faults::map_commit_steps_held() {
+            self.write_whole_as_before(last_key).await?;
+            self.writer.sync().await?;
+            self.writer.close().await?;
+            return Ok(Some(Run::open(self.path, self.id).await?));
+        }
+        // the footer in the format asked for, and what the run keeps in memory moved back out of it
+        let parts = match format {
+            RunFooter::Whole => self.write_whole(last_key).await?,
+            RunFooter::Paged => self.write_paged(last_key).await?,
+        };
+        // durable before any manifest names it
+        self.writer.sync().await?;
+        self.writer.close().await?;
+        // opened for reads, what it keeps in memory the parts this writer built, read back never (O214)
+        let file = OpenOptions::new().read(true).dma_open(&self.path).await?;
+        Ok(Some(Run::with_parts(self.id, self.path, file, parts)))
+    }
+
+    /// The whole footer of what was pushed, its parts taken from this writer
+    ///
+    /// # Arguments
+    ///
+    /// * `last_key` - The last key pushed
+    fn whole_footer(&mut self, last_key: u64) -> WholeFooter {
+        // moved, never copied: the run built after it takes them back
+        WholeFooter {
             first_keys: std::mem::take(&mut self.first_keys),
             last_key,
             archives: std::mem::take(&mut self.archives.ids),
             filter: std::mem::take(&mut self.filter),
             entries: self.entries,
             removed: self.removed,
-        };
+        }
+    }
+
+    /// Write a whole footer as every run was written before O214: serialized by `rkyv::to_bytes`, copied into a
+    /// zeroed tail, and written, in one poll
+    ///
+    /// # Arguments
+    ///
+    /// * `last_key` - The last key pushed
+    async fn write_whole_as_before(&mut self, last_key: u64) -> Result<(), ServerError> {
+        // the footer after the last page, padded so the trailer ends the last page of the file
+        let offset = self.first_keys.len() as u64 * PAGE_SIZE as u64;
+        let footer = self.whole_footer(last_key);
         let archived = rkyv::to_bytes::<rkyv::rancor::Error>(&footer)?;
         let mut hasher = GxHasher::default();
         hasher.write(&archived);
@@ -412,12 +709,147 @@ impl RunWriter {
         trailer[16..24].copy_from_slice(&hasher.finish().to_le_bytes());
         trailer[24..32].copy_from_slice(&RUN_MAGIC.to_le_bytes());
         self.writer.write_all(&tail).await?;
-        // durable before any manifest names it
-        self.writer.sync().await?;
-        self.writer.close().await?;
-        // and opened for reads, its footer read back as any open reads it
-        Ok(Some(Run::open(self.path, self.id).await?))
+        Ok(())
     }
+
+    /// Write a whole footer, the bytes every run before O214 was written with, serialized into a buffer reserved at
+    /// its size and padded in place, with no second copy; returns what the run keeps in memory
+    ///
+    /// Still one poll: a footer a build before wire 28 reads is one rkyv archive (O214).
+    ///
+    /// # Arguments
+    ///
+    /// * `last_key` - The last key pushed
+    async fn write_whole(&mut self, last_key: u64) -> Result<RunParts, ServerError> {
+        // the footer after the last page, padded so the trailer ends the last page of the file
+        let offset = self.first_keys.len() as u64 * PAGE_SIZE as u64;
+        let footer = self.whole_footer(last_key);
+        // its size nearly, what each part is laid out as with room for their headers and its root, and its tail
+        let estimate = (footer.first_keys.len() + footer.filter.words().len()) * 8
+            + footer.archives.len() * std::mem::size_of::<Uuid>()
+            + 256;
+        let room = (estimate + TRAILER_LEN).next_multiple_of(PAGE_SIZE);
+        let buffer = rkyv::util::AlignedVec::<16>::with_capacity(room);
+        let mut tail = rkyv::api::high::to_bytes_in::<_, rkyv::rancor::Error>(&footer, buffer)?;
+        // hashed as serialized, then padded and given its trailer in place
+        let len = tail.len();
+        let mut hasher = GxHasher::default();
+        hasher.write(&tail);
+        let checksum = hasher.finish();
+        close_tail(&mut tail, offset, len, checksum, RUN_MAGIC);
+        self.writer.write_all(&tail).await?;
+        Ok(RunParts::from(footer))
+    }
+
+    /// Write a paged footer: the directory and the filter as sections of their own, a 64 KiB block a step, then a
+    /// small footer naming them and the archives; returns what the run keeps in memory (O214)
+    ///
+    /// # Arguments
+    ///
+    /// * `last_key` - The last key pushed
+    async fn write_paged(&mut self, last_key: u64) -> Result<RunParts, ServerError> {
+        // the directory right after the pages, then the filter, through one buffer of a block
+        let keys_at = self.first_keys.len() as u64 * PAGE_SIZE as u64;
+        let mut block = Vec::with_capacity(STEP);
+        let keys = write_section(&mut self.writer, &self.first_keys, keys_at, &mut block).await?;
+        let filter_at = keys_at + section_bytes(keys.words).unwrap_or(0);
+        let filter = write_section(&mut self.writer, self.filter.words(), filter_at, &mut block).await?;
+        let footer_at = filter_at + section_bytes(filter.words).unwrap_or(0);
+        // the small footer, the archives moved into it and back out after
+        let footer = PagedFooter {
+            last_key,
+            archives: std::mem::take(&mut self.archives.ids),
+            probes: self.filter.probes(),
+            keys,
+            filter,
+            entries: self.entries,
+            removed: self.removed,
+        };
+        let mut tail = rkyv::to_bytes::<rkyv::rancor::Error>(&footer)?;
+        let len = tail.len();
+        let mut hasher = GxHasher::default();
+        hasher.write(&tail);
+        let checksum = hasher.finish();
+        close_tail(&mut tail, footer_at, len, checksum, PAGED_MAGIC);
+        self.writer.write_all(&tail).await?;
+        // what the run keeps in memory, this writer's own
+        Ok(RunParts {
+            first_keys: std::mem::take(&mut self.first_keys),
+            last_key,
+            archives: footer.archives,
+            filter: std::mem::take(&mut self.filter),
+            entries: self.entries,
+            removed: self.removed,
+        })
+    }
+}
+
+/// Pad a serialized footer with zeros to whole pages in place, its trailer in the last 32 bytes
+///
+/// # Arguments
+///
+/// * `tail` - The footer, serialized
+/// * `offset` - Where it begins in the file
+/// * `len` - Its serialized length
+/// * `checksum` - The hash of its serialized bytes
+/// * `magic` - Its format's magic
+fn close_tail(tail: &mut rkyv::util::AlignedVec<16>, offset: u64, len: usize, checksum: u64, magic: u64) {
+    // whole pages, the trailer ending the last
+    let region = (len + TRAILER_LEN).next_multiple_of(PAGE_SIZE);
+    tail.resize(region, 0);
+    let trailer = &mut tail[region - TRAILER_LEN..];
+    trailer[0..8].copy_from_slice(&offset.to_le_bytes());
+    trailer[8..16].copy_from_slice(&(len as u64).to_le_bytes());
+    trailer[16..24].copy_from_slice(&checksum.to_le_bytes());
+    trailer[24..32].copy_from_slice(&magic.to_le_bytes());
+}
+
+/// Write a paged run's section a block at a time, each block's words encoded into one reused buffer, hashed and
+/// written, a step between blocks
+/// ([O214](../../../../../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll))
+///
+/// Returns the section as the footer names it.
+///
+/// # Arguments
+///
+/// * `writer` - The run's stream
+/// * `words` - The section's words
+/// * `offset` - Where it begins in the file, a page's multiple
+/// * `block` - The buffer each block is encoded into
+async fn write_section(
+    writer: &mut DmaStreamWriter,
+    words: &[u64],
+    offset: u64,
+    block: &mut Vec<u8>,
+) -> Result<RunSection, ServerError> {
+    // the section padded to whole pages, in blocks of a step's bytes, the last shorter
+    let padded = (words.len() * 8).next_multiple_of(PAGE_SIZE);
+    let mut sums = Vec::with_capacity(padded.div_ceil(STEP));
+    let mut at = 0;
+    while at < padded {
+        let len = STEP.min(padded - at);
+        // the block's words little endian, and its last page's padding zeroed after them
+        block.clear();
+        let first = (at / 8).min(words.len());
+        let last = ((at + len) / 8).min(words.len());
+        for word in &words[first..last] {
+            block.extend_from_slice(&word.to_le_bytes());
+        }
+        block.resize(len, 0);
+        // hashed and written
+        let mut hasher = GxHasher::default();
+        hasher.write(block);
+        sums.push(hasher.finish());
+        writer.write_all(block).await?;
+        at += len;
+        // a step a block, so a large run's footer holds its shard for a block at most
+        merge_step().await;
+    }
+    Ok(RunSection {
+        offset,
+        words: words.len() as u64,
+        sums,
+    })
 }
 
 /// What a read of a run's pages from the device waits for and holds before it is made, and lets go
@@ -821,5 +1253,252 @@ impl RunCursor {
             // the pages read past the range are its walk's, kept in the cache
             self.next_page = (self.next_page + count).min(self.end_page);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use glommio::LocalExecutor;
+    use std::path::{Path, PathBuf};
+    use tempfile::TempDir;
+    use uuid::Uuid;
+
+    use super::super::page::{Change, PAGE_SIZE};
+    use super::{
+        close_tail, run_path, PagedFooter, Run, RunFooter, RunWriter, WholeFooter, PAGED_MAGIC, RUN_MAGIC, STEP,
+        TRAILER_LEN,
+    };
+    use crate::server::errors::ShoalError;
+    use crate::server::tables::storage::fs::map::{ArchiveEntry, ChainEntry};
+    use crate::server::ServerError;
+
+    /// Create a temp dir on a filesystem that supports direct IO, never `/tmp`'s tmpfs
+    fn test_dir() -> TempDir {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/shoal-test-tmp");
+        std::fs::create_dir_all(&base).expect("Failed to create test tmp dir");
+        TempDir::new_in(&base).expect("Failed to create temp dir")
+    }
+
+    /// A chain of a base and some fragments over it, their archives taken in turn from a few
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition's key
+    /// * `fragments` - How many fragments lie over its base
+    /// * `archives` - The archives its records are in
+    fn chain(key: u64, fragments: usize, archives: &[Uuid]) -> ChainEntry {
+        // each record at an offset of its own, in the next archive
+        let entry = |at: usize| ArchiveEntry {
+            key,
+            archive: archives[at % archives.len()],
+            offset: at as u64 * 128,
+            size: 100,
+        };
+        let mut chain = ChainEntry::single(entry(0));
+        chain.fragments = (1..=fragments).map(entry).collect();
+        chain
+    }
+
+    /// Write a run of some entries, every fiftieth a removal, its filter sized for some keys
+    ///
+    /// # Arguments
+    ///
+    /// * `dir` - The directory it is written in
+    /// * `id` - Its id
+    /// * `entries` - How many entries it holds
+    /// * `fragments` - How many fragments each chain has, 250 for a page each
+    /// * `filter_keys` - The keys its filter is sized for, which sizes its section
+    /// * `footer` - Its footer's format
+    async fn written(dir: &Path, id: u64, entries: u64, fragments: usize, filter_keys: usize, footer: RunFooter) -> Run {
+        // a few archives, and keys in ascending order
+        let archives: Vec<Uuid> = (0..4).map(|_| Uuid::new_v4()).collect();
+        let mut writer = RunWriter::create(run_path(dir, "Shard-0", id), id, filter_keys, 10)
+            .await
+            .expect("a writer");
+        for at in 0..entries {
+            let key = at * 7 + 1;
+            let change = if at % 50 == 49 {
+                Change::Removed
+            } else {
+                Change::Set(chain(key, fragments, &archives))
+            };
+            writer.push(key, change).await.expect("a push");
+        }
+        writer.finish(footer).await.expect("a finish").expect("a run")
+    }
+
+    /// Hold a run opened from its file to the one its writer built, field for field
+    ///
+    /// # Arguments
+    ///
+    /// * `opened` - The run as an open read it
+    /// * `built` - The run its writer built
+    fn assert_same(opened: &Run, built: &Run) {
+        // everything it keeps in memory
+        assert_eq!(opened.id, built.id);
+        assert_eq!(opened.first_keys, built.first_keys, "the directories differ");
+        assert_eq!(opened.last_key, built.last_key);
+        assert_eq!(opened.archives, built.archives);
+        assert_eq!(opened.filter, built.filter, "the filters differ");
+        assert_eq!(opened.entries, built.entries);
+        assert_eq!(opened.removed, built.removed);
+    }
+
+    /// The trailer of a run's file: its footer's offset, length and checksum, and its magic
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The file
+    fn trailer(bytes: &[u8]) -> (u64, u64, u64, u64) {
+        // the last 32 bytes, four words
+        let trailer = &bytes[bytes.len() - TRAILER_LEN..];
+        let word = |at: usize| u64::from_le_bytes(trailer[at..at + 8].try_into().expect("a word"));
+        (word(0), word(8), word(16), word(24))
+    }
+
+    /// Hold an open to a refusal as the map's corruption
+    ///
+    /// # Arguments
+    ///
+    /// * `opened` - What the open returned
+    /// * `what` - What was wrong with the run
+    fn refused(opened: Result<Run, ServerError>, what: &str) {
+        // corruption, never a panic nor a run
+        match opened {
+            Err(ServerError::Shoal(ShoalError::MapCorruption { .. })) => (),
+            other => panic!("{what} opened as {other:?}"),
+        }
+    }
+
+    /// A paged run whose directory and filter are each several blocks opens to the run its writer built, field for
+    /// field, though the commit that wrote it read nothing back
+    /// ([O214](../../../../../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll))
+    #[test]
+    fn a_paged_run_opens_to_the_run_its_writer_built() {
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            // a page an entry, past a block of first keys, and a filter of four blocks
+            let built = written(temp_dir.path(), 1, 8_600, 250, 200_000, RunFooter::Paged).await;
+            assert!(built.first_keys.len() > STEP / 8, "{} pages is one block of keys", built.first_keys.len());
+            assert!(built.filter.words().len() * 8 > 2 * STEP, "the filter is under three blocks");
+            // its file ends in the paged magic
+            let bytes = std::fs::read(&built.path).expect("the run");
+            assert_eq!(trailer(&bytes).3, PAGED_MAGIC);
+            // opened, it is what its writer built
+            let opened = Run::open(built.path.clone(), 1).await.expect("an open");
+            assert_same(&opened, &built);
+            // and every page reads as the writer laid it
+            for page in [0, opened.pages() / 2, opened.pages() - 1] {
+                opened.read_page(page).await.expect("a page");
+            }
+            opened.close().await.expect("a close");
+            built.close().await.expect("a close");
+        });
+    }
+
+    /// A whole run is the bytes every run was before O214: its footer is `rkyv::to_bytes` of the footer, padded with
+    /// zeros, its trailer naming it, and it opens to the run its writer built (O214)
+    #[test]
+    fn a_whole_run_is_the_bytes_it_always_was() {
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let built = written(temp_dir.path(), 1, 3_000, 2, 3_000, RunFooter::Whole).await;
+            let bytes = std::fs::read(&built.path).expect("the run");
+            let (offset, len, checksum, magic) = trailer(&bytes);
+            assert_eq!(magic, RUN_MAGIC);
+            assert_eq!(offset, u64::from(built.pages()) * PAGE_SIZE as u64);
+            // the footer as rkyv serializes what the run keeps
+            let footer = WholeFooter {
+                first_keys: built.first_keys.clone(),
+                last_key: built.last_key,
+                archives: built.archives.clone(),
+                filter: built.filter.clone(),
+                entries: built.entries,
+                removed: built.removed,
+            };
+            let expected = rkyv::to_bytes::<rkyv::rancor::Error>(&footer).expect("a footer");
+            let start = usize::try_from(offset).expect("an offset");
+            let end = start + usize::try_from(len).expect("a length");
+            assert_eq!(&bytes[start..end], &expected[..], "the footer's bytes moved");
+            // its checksum, then zeros to the trailer, which ends the file's last page
+            let mut hasher = gxhash::GxHasher::default();
+            std::hash::Hasher::write(&mut hasher, &expected);
+            assert_eq!(checksum, std::hash::Hasher::finish(&hasher));
+            assert!(bytes[end..bytes.len() - TRAILER_LEN].iter().all(|byte| *byte == 0));
+            assert_eq!(bytes.len(), (end + TRAILER_LEN).next_multiple_of(PAGE_SIZE));
+            // and it opens to what its writer built
+            let opened = Run::open(built.path.clone(), 1).await.expect("an open");
+            assert_same(&opened, &built);
+            opened.close().await.expect("a close");
+            built.close().await.expect("a close");
+        });
+    }
+
+    /// A paged run with a byte flipped in either section, or in its footer, is refused as the map's corruption at
+    /// its open (O214)
+    #[test]
+    fn a_paged_runs_flipped_block_is_refused() {
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let built = written(temp_dir.path(), 1, 3_000, 2, 100_000, RunFooter::Paged).await;
+            let path = built.path.clone();
+            let keys_at = usize::try_from(built.pages()).expect("pages") * PAGE_SIZE;
+            let filter_at = keys_at + (built.first_keys.len() * 8).next_multiple_of(PAGE_SIZE);
+            built.close().await.expect("a close");
+            let whole = std::fs::read(&path).expect("the run");
+            let footer_at = usize::try_from(trailer(&whole).0).expect("an offset");
+            // a byte of the directory, of the filter's second block, and of the footer, each flipped alone
+            for (at, what) in [
+                (keys_at + 3, "a flipped first key"),
+                (filter_at + STEP + 5, "a flipped word of the filter's second block"),
+                (footer_at + 1, "a flipped byte of the footer"),
+            ] {
+                let mut bytes = whole.clone();
+                bytes[at] ^= 0x10;
+                std::fs::write(&path, &bytes).expect("the run");
+                refused(Run::open(path.clone(), 1).await, what);
+            }
+        });
+    }
+
+    /// A paged footer whose sections lie past it, overflow, or miscount their blocks, its checksum right, is refused
+    /// as the map's corruption, never a panic nor an allocation its words would size (O214, Resolved #433)
+    #[test]
+    fn a_paged_section_past_its_footer_is_refused() {
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let built = written(temp_dir.path(), 1, 500, 2, 500, RunFooter::Paged).await;
+            let path = built.path.clone();
+            built.close().await.expect("a close");
+            let whole = std::fs::read(&path).expect("the run");
+            let (offset, len, _, _) = trailer(&whole);
+            let start = usize::try_from(offset).expect("an offset");
+            let end = start + usize::try_from(len).expect("a length");
+            let mut aligned = rkyv::util::AlignedVec::<16>::new();
+            aligned.extend_from_slice(&whole[start..end]);
+            // each doctored footer written over the real one, with a checksum that matches it
+            let doctored: [(&str, fn(&mut PagedFooter)); 6] = [
+                ("first keys past the file", |footer| footer.keys.words = 1 << 40),
+                ("a directory whose bytes overflow", |footer| footer.keys.words = u64::MAX / 4),
+                ("a filter past its footer", |footer| footer.filter.words += 1 << 20),
+                ("a filter whose bytes overflow", |footer| footer.filter.words = u64::MAX - 3),
+                ("a filter moved off its place", |footer| footer.filter.offset += PAGE_SIZE as u64),
+                ("a directory short a block's sum", |footer| footer.keys.sums.clear()),
+            ];
+            for (what, doctor) in doctored {
+                let mut footer =
+                    rkyv::from_bytes::<PagedFooter, rkyv::rancor::Error>(&aligned).expect("the real footer");
+                doctor(&mut footer);
+                let mut tail = rkyv::to_bytes::<rkyv::rancor::Error>(&footer).expect("a footer");
+                let tail_len = tail.len();
+                let mut hasher = gxhash::GxHasher::default();
+                std::hash::Hasher::write(&mut hasher, &tail);
+                close_tail(&mut tail, offset, tail_len, std::hash::Hasher::finish(&hasher), PAGED_MAGIC);
+                let mut bytes = whole[..start].to_vec();
+                bytes.extend_from_slice(&tail);
+                std::fs::write(&path, &bytes).expect("the run");
+                refused(Run::open(path.clone(), 1).await, what);
+            }
+        });
     }
 }

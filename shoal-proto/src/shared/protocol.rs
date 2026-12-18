@@ -253,7 +253,13 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// No frame moved: what moved is each node's own archive maps, their intent logs and their pages, which a build
 /// before it cannot read, so no node of a cluster counts a chain's rows until [`ROW_COUNTS_WIRE_VERSION`] is
 /// activated.
-pub const PROTOCOL_VERSION: u8 = 27;
+///
+/// Went to 28 when an archive map's run came to keep its directory and filter as sections of their own, written and
+/// read a 64 KiB block a step, behind a small footer and a trailer of a magic of their own
+/// ([O214](../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll)).
+/// No frame moved: what moved is each node's own archive maps' runs, which a build before it refuses at its next
+/// start, so no node of a cluster writes a paged run until [`PAGED_FOOTER_WIRE_VERSION`] is activated.
+pub const PROTOCOL_VERSION: u8 = 28;
 
 /// The wire version a cluster has to have activated before it accepts a conditional write
 ///
@@ -375,6 +381,14 @@ pub const KEY_NAMED_WIRE_VERSION: u8 = 26;
 /// ([O203](../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)).
 /// A standalone node counts every chain it writes from its start.
 pub const ROW_COUNTS_WIRE_VERSION: u8 = 27;
+
+/// The wire version a cluster's nodes write their archive maps' runs paged at: below it every run is written with
+/// its footer whole, the directory, the filter and the archives in one rkyv archive serialized and read back in one
+/// poll, since a build before it reads a paged run's trailer as no run's and refuses the map at its next start; past
+/// it each run's directory and filter are sections of their own, written and read a 64 KiB block a step
+/// ([O214](../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll)).
+/// A standalone node pages every run it writes from its start.
+pub const PAGED_FOOTER_WIRE_VERSION: u8 = 28;
 
 /// The oldest wire version a peer of this build is spoken to
 ///

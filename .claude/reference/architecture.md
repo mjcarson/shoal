@@ -802,6 +802,18 @@ go through `shoal`.**
   table's map never changes, and **a page naming a format past this build's is `MapCorruption`**. A count's archived
   chain its slot counts is never cut nor read (`entry_counted` before reads.rs's cut checks, `page_fit`'s
   `entry_counted`). No frame moved. Wire 27
+- Since [O214](docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll) an
+  archive map's run is written whole (`SHOALRUN`, one rkyv `WholeFooter`, the bytes every run had before) or paged
+  (`SHOALRN2`: the directory and the filter as sections after the pages, written and read a 64 KiB block a step, each
+  block's gxhash in a small `PagedFooter`). **A cluster writes paged runs only once wire 28 is activated**
+  (`PAGED_FOOTER_WIRE_VERSION`, `ArchiveMap::pages_footers`), a standalone node always, a rehome and an ungated map
+  never, since a build before it refuses a `SHOALRN2` trailer and with it the map. **A paged open holds each section to
+  its place before anything is sized by it**: the directory right after its pages, the filter after the directory,
+  the footer after the filter, every sum checked (Resolved #433's rule). **A commit builds its run from its writer and
+  reads nothing back**, so a run stored wrong is found at its next open. **A stage installs its run first, then takes
+  what it wrote out of the delta 64 entries a step**, each only while the delta still holds that change: a reader sees
+  a change in the delta, the run or both, never in neither, and a lookup or scan takes the delta and the run set
+  together before it awaits. `faults::hold_map_commit_steps` runs the commit as before. No frame moved. Wire 28
 - Since [F97](docs/src/features/disk-reads-by-queue.md) a read from a pool of copies on disks
   (`PoolSpec::is_rotational`) asks the current holder with the fewest reads queued first
   (`ObjectStore::queue_of`: a local slice's foreground in flight and never fewer than the reads this

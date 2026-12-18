@@ -67,6 +67,9 @@ refused as corrupt, named in its log as every other corruption of a run is, and 
   read, an allocation or a loop is sized by it.
 - **A run that cannot be read is refused `MapCorruption`**, never panicked on and never reported as an I/O error of
   the device.
+- Since [O214](../optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll) a paged run's
+  sections are held to both: each begins where the one before it ends and the footer where the filter ends, every
+  sum checked, before its words size anything (`a_paged_section_past_its_footer_is_refused`).
 
 ## Still open
 

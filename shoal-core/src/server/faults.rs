@@ -2796,6 +2796,85 @@ pub fn merge_yields_held() -> bool {
     MERGE_YIELDS_HELD.load(Ordering::Acquire)
 }
 
+/// Whether a test or a measurement holds every archive map's commit to its form before O214
+static MAP_COMMIT_STEPS_HELD: AtomicBool = AtomicBool::new(false);
+
+/// Hold every archive map's commit to its form before O214, or let it take its steps again
+/// ([O214](../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll))
+///
+/// Held, a stage takes its run's entries out of the delta in one loop, and every run is written with its footer
+/// whole, serialized by `rkyv::to_bytes` into a zeroed tail, and read back by `Run::open`, as before O214. A merge's
+/// other steps still yield, so one binary measures the map's commit alone. Read at each stage and as each run
+/// ends. Process wide: a test that sets it runs in a binary of its own or takes a turn.
+///
+/// # Arguments
+///
+/// * `held` - Whether every map's commit is held to its form before O214
+pub fn hold_map_commit_steps(held: bool) {
+    MAP_COMMIT_STEPS_HELD.store(held, Ordering::Release);
+}
+
+/// Whether a test or a measurement holds every archive map's commit to its form before O214
+#[must_use]
+pub fn map_commit_steps_held() -> bool {
+    // one load
+    MAP_COMMIT_STEPS_HELD.load(Ordering::Acquire)
+}
+
+thread_local! {
+    /// The timed poll this thread is in, if it is in one: when its current item began, at the poll's start or its
+    /// last step, and its longest item so far, in nanoseconds
+    /// ([O214](../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll))
+    ///
+    /// A thread's own, since a shard polls one job at a time.
+    static POLL_MARKS: std::cell::Cell<Option<(std::time::Instant, u64)>> = const { std::cell::Cell::new(None) };
+}
+
+/// The nanoseconds from one instant to a later one, zero if it is not later
+///
+/// # Arguments
+///
+/// * `from` - The earlier instant
+/// * `to` - The later one
+fn nanos_from(from: std::time::Instant, to: std::time::Instant) -> u64 {
+    // a span past u64's nanoseconds cannot be, but say the most rather than wrap
+    u64::try_from(to.saturating_duration_since(from).as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Begin marking a timed poll's items, as the poll begins (O214)
+pub fn begin_poll_marks() {
+    // the first item begins with the poll
+    let now = std::time::Instant::now();
+    let _ = POLL_MARKS.try_with(|marks| marks.set(Some((now, 0))));
+}
+
+/// Mark a step of a merge inside a timed poll: the item before it ends and the next begins (O214)
+///
+/// A read of the clock through the vDSO and no kernel entry, which would move how late a poll sees its goal's
+/// timer ([O215](../../../docs/src/appendix/optimizations.md#o215-a-merges-step-sees-its-goals-timer-up-to-a-millisecond-late-on-a-saturated-shard)).
+/// Outside a timed poll it marks nothing.
+pub fn mark_merge_step() {
+    // a thread being torn down, or in no timed poll, marks nothing
+    let _ = POLL_MARKS.try_with(|marks| {
+        if let Some((began, longest)) = marks.get() {
+            // the item that ends here against the longest so far, and the next begins now
+            let now = std::time::Instant::now();
+            marks.set(Some((now, longest.max(nanos_from(began, now)))));
+        }
+    });
+}
+
+/// End marking a timed poll's items: its longest item, the stretch from its last step to its end among them, in
+/// nanoseconds (O214)
+#[must_use]
+pub fn end_poll_marks() -> u64 {
+    // the last item ends with the poll, and the marks with it
+    let now = std::time::Instant::now();
+    POLL_MARKS
+        .try_with(|marks| marks.take().map_or(0, |(began, longest)| longest.max(nanos_from(began, now))))
+        .unwrap_or(0)
+}
+
 /// Whether a test or a measurement holds every order index to tiering alone, as its merges ran before O193
 static LAZY_MERGES_HELD: AtomicBool = AtomicBool::new(false);
 
@@ -2898,6 +2977,16 @@ static MERGE_PHASE_PAST_1MS_ALONE: [AtomicU64; MERGE_PHASES] = [NO_POLLS; MERGE_
 /// The longest poll's own cpu that ran in each phase, in nanoseconds
 static MERGE_PHASE_LONGEST: [AtomicU64; MERGE_PHASES] = [NO_POLLS; MERGE_PHASES];
 
+/// Every job's polls past 1 ms of their own cpu that ran in each phase whose longest item, the wall between two of
+/// a merge's steps, passed the merge queue's goal: a poll one unstepped item held, never one whose goal's timer was
+/// seen late
+/// ([O214](../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll))
+static MERGE_PHASE_PAST_1MS_LONG_ITEM: [AtomicU64; MERGE_PHASES] = [NO_POLLS; MERGE_PHASES];
+
+/// The longest item of the polls past 100 µs of their own cpu that ran in each phase, by its wall, in nanoseconds
+/// (O214)
+static MERGE_PHASE_LONGEST_ITEM: [AtomicU64; MERGE_PHASES] = [NO_POLLS; MERGE_PHASES];
+
 /// The merge jobs run, their walls summed and the longest, the partitions they wrote, and the walls of their
 /// read, load, apply, write, sync and map fold phases summed, in nanoseconds
 static MERGE_JOBS: [AtomicU64; 10] = [NO_POLLS; 10];
@@ -2999,8 +3088,9 @@ fn raise_to(max: &AtomicU64, value: u64) {
 ///
 /// * `phases` - The set of phases it ran in, each a phase's bit
 /// * `time` - Its wall and its own cpu
+/// * `longest_item_ns` - Its longest item, the wall between two of its steps, in nanoseconds (O214)
 /// * `merge` - Whether it was a merge's, a segment's or an intent log's, which alone the job counts take
-pub fn count_merge_poll(phases: u16, time: crate::server::step_clock::PollTime, merge: bool) {
+pub fn count_merge_poll(phases: u16, time: crate::server::step_clock::PollTime, longest_item_ns: u64, merge: bool) {
     let cpu = time.cpu_ns;
     // a merge's polls counted whole, past each bound and at their longest
     if merge {
@@ -3019,6 +3109,9 @@ pub fn count_merge_poll(phases: u16, time: crate::server::step_clock::PollTime, 
         return;
     }
     let alone = phases.count_ones() == 1;
+    // an item past the merge queue's goal, the one a measurement names where it names one, held the poll (O214)
+    let goal = merge_goal().unwrap_or(crate::server::steps::MERGE_GOAL);
+    let long_item = longest_item_ns > u64::try_from(goal.as_nanos()).unwrap_or(u64::MAX);
     for phase in MergePhase::ALL {
         if phases & phase.bit() == 0 {
             continue;
@@ -3030,8 +3123,12 @@ pub fn count_merge_poll(phases: u16, time: crate::server::step_clock::PollTime, 
             if alone {
                 MERGE_PHASE_PAST_1MS_ALONE[at].fetch_add(1, Ordering::Relaxed);
             }
+            if long_item {
+                MERGE_PHASE_PAST_1MS_LONG_ITEM[at].fetch_add(1, Ordering::Relaxed);
+            }
         }
         raise_to(&MERGE_PHASE_LONGEST[at], cpu);
+        raise_to(&MERGE_PHASE_LONGEST_ITEM[at], longest_item_ns);
     }
 }
 
@@ -3091,6 +3188,11 @@ pub struct PhasePolls {
     pub past_1ms_alone: u64,
     /// The longest poll's own cpu that ran in it, in nanoseconds
     pub longest_ns: u64,
+    /// Polls past 1 ms that ran in it whose longest item, the wall between two steps, passed the merge queue's goal:
+    /// those one unstepped item held, never a late timer's (O214)
+    pub past_1ms_long_item: u64,
+    /// The longest item of its polls past 100 µs, by its wall, in nanoseconds (O214)
+    pub longest_item_ns: u64,
     /// The user time of its polls past 1 ms, in microseconds
     pub long_user_us: u64,
     /// Their system time, in microseconds
@@ -3154,6 +3256,8 @@ pub fn merge_polls() -> MergePolls {
                     past_1ms: load(&MERGE_PHASE_PAST_1MS[at]),
                     past_1ms_alone: load(&MERGE_PHASE_PAST_1MS_ALONE[at]),
                     longest_ns: load(&MERGE_PHASE_LONGEST[at]),
+                    past_1ms_long_item: load(&MERGE_PHASE_PAST_1MS_LONG_ITEM[at]),
+                    longest_item_ns: load(&MERGE_PHASE_LONGEST_ITEM[at]),
                     long_user_us: load(&MERGE_PHASE_LONG_USER_US[at]),
                     long_system_us: load(&MERGE_PHASE_LONG_SYSTEM_US[at]),
                 }
@@ -3192,6 +3296,8 @@ pub fn reset_merge_polls() {
         .chain(MERGE_PHASE_PAST_1MS.iter())
         .chain(MERGE_PHASE_PAST_1MS_ALONE.iter())
         .chain(MERGE_PHASE_LONGEST.iter())
+        .chain(MERGE_PHASE_PAST_1MS_LONG_ITEM.iter())
+        .chain(MERGE_PHASE_LONGEST_ITEM.iter())
         .chain(MERGE_JOBS.iter())
         .chain(MERGE_PHASE_LONG_USER_US.iter())
         .chain(MERGE_PHASE_LONG_SYSTEM_US.iter())

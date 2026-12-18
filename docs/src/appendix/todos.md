@@ -1184,13 +1184,17 @@ list rather than from the diff:
   `SHOAL_PREVIOUS_TEST_BINARY` names a build and skips by name otherwise; it was run once,
   against the binary of the commit before F48, and passed. A CI job that builds the previous
   tag's fixture binary and sets the variable is the piece that would make it a standing test.
-  Before it is one, the row has to learn the previous build's newest version: it expects an
+  ~~Before it is one, the row has to learn the previous build's newest version: it expects an
   upgraded node to speak `MIN_PEER_VERSION` to a node still on the previous build, which held only
   while the previous build's newest was the floor, as F48's 4 was. A link speaks the lower of the
   two builds' newest (`PeerHello::negotiate`), so against a build of 16 the row would read 16 where
-  it expects 4. Found by reading while wire 17 came in with [Resolved #336](resolved/restore-drives-fenced.md),
+  it expects 4.~~ Found by reading while wire 17 came in with [Resolved #336](resolved/restore-drives-fenced.md),
   which ran the in-tree pinned rows instead (`rolling_upgrade_survives_operations_and_failure`,
-  `mixed_versions_exchange_real_cluster_operations`).
+  `mixed_versions_exchange_real_cluster_operations`). The row learns it since
+  [O214](optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll): it asks a node still on
+  the previous build its `newest` (`WIRE`) and expects the lower of the two on each link, the floor where a build too
+  old reports none. Against the commit before O214 (wire 27) it read 27 where it had expected 4, and failed so; it
+  then passed, the cluster rolled to 28 and activated it. Only the CI job is left.
 
 **What F47 left undone, deliberately.** Recorded here so the next milestone starts from the
 list rather than from the diff:

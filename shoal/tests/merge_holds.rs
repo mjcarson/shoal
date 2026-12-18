@@ -15,8 +15,8 @@
 //! Its runs are named by the environment: `MERGE_HOLD_SHARDS` (`4`), `MERGE_HOLD_EXCLUDE_CORES` (the physical
 //! cores no shard takes, `12,13,14,15`), `MERGE_HOLD_CLIENT_CPUS` (the cpus the client's threads run on,
 //! `12,13,14,15`), `MERGE_HOLD_DEPTHS` (`32,256`), `MERGE_HOLD_ROUNDS` (`8`), `MERGE_HOLD_SIDES` (the sides each
-//! round runs, `on`, the tree as it is, `held`, its merges' steps held as before O192, and `on100`, its merge queue at
-//! the scan queue's 100 µs goal), `MERGE_HOLD_WARMUP` and `MERGE_HOLD_SECS` (`10` and `30`), `MERGE_HOLD_MEMORY` (`6GiB`),
+//! round runs, `on`, the tree as it is, `held`, its merges' steps held as before O192, `on100`, its merge queue at
+//! the scan queue's 100 µs goal, and `mapheld`, its map's commit as before O214), `MERGE_HOLD_WARMUP` and `MERGE_HOLD_SECS` (`10` and `30`), `MERGE_HOLD_MEMORY` (`6GiB`),
 //! `MERGE_HOLD_SEGMENT` (the WAL segment in bytes, the product's unless set), `MERGE_HOLD_ROW` (a row's body in
 //! bytes, `1000`) and `MERGE_HOLD_LABEL` (the host, `europa`). A round runs its sides in turn, the first side
 //! moving on by one a round.
@@ -28,6 +28,15 @@
 //! names every `MIMALLOC_*` setting it was started with. `MERGE_HOLD_NODE_MEMORY` (unset, none) is a node memory
 //! its resident set is judged against (`faults::override_node_memory`), which a cluster of one in a test has none of.
 //! O195 runs it one run a process, each with the allocator's settings of a side.
+//!
+//! Since [O214](../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll)
+//! every step of a merge marks the clock while its polls are timed, so each phase's figures carry its polls past 1 ms
+//! whose longest item, the wall between two steps, passed the merge queue's goal (`past_1ms_long_item`), a poll one
+//! unstepped item held rather than one whose goal's timer was seen late
+//! ([O215](../../docs/src/appendix/optimizations.md#o215-a-merges-step-sees-its-goals-timer-up-to-a-millisecond-late-on-a-saturated-shard)),
+//! and its longest item (`longest_item_ns`). A fourth side, `mapheld`, holds the archive map's commit to its form
+//! before O214 (`faults::hold_map_commit_steps`): a flush's entries taken out of the delta in one loop, and every
+//! run's footer written whole and read back.
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
@@ -327,7 +336,8 @@ fn pin(cpus: &[usize]) {
     let _ = unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set) };
 }
 
-/// What a run's sides are: the tree as it is, or its merges' steps held, as every merge ran before O192
+/// What a run's sides are: the tree as it is, its merges' steps held as every merge ran before O192, its merge queue at
+/// another goal, or its map's commit as it was before O214
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Side {
     /// The tree as it is: merges in their queue at its goal, a step an item
@@ -337,6 +347,9 @@ enum Side {
     /// Merges in their queue at the scan queue's goal of 100 µs, the goal first chosen, a step an item
     /// (`faults::set_merge_goal`)
     On100,
+    /// The tree as it is but for its archive map's commit, held as it was before O214: a flush's entries taken out
+    /// of the delta in one loop, every run's footer whole and read back (`faults::hold_map_commit_steps`)
+    MapHeld,
 }
 
 impl Side {
@@ -351,6 +364,7 @@ impl Side {
             "on" => Some(Side::On),
             "held" => Some(Side::Held),
             "on100" => Some(Side::On100),
+            "mapheld" => Some(Side::MapHeld),
             _ => None,
         }
     }
@@ -362,15 +376,18 @@ impl Side {
             Side::On => "on",
             Side::Held => "held",
             Side::On100 => "on100",
+            Side::MapHeld => "mapheld",
         }
     }
 
     /// Set the process's switches for the side, before its node starts, since a compactor reads them as it is
     /// spawned
     fn set(self) {
-        // held, or let go, and the merge queue's goal its own or the scan queue's
+        // held, or let go, the merge queue's goal its own or the scan queue's, and the map's commit as before O214 or
+        // as it is
         faults::hold_merge_yields(self == Side::Held);
         faults::set_merge_goal((self == Side::On100).then(|| Duration::from_micros(100)));
+        faults::hold_map_commit_steps(self == Side::MapHeld);
     }
 }
 
@@ -417,6 +434,8 @@ fn poll_fields(polls: &MergePolls, line: &mut serde_json::Map<String, Value>) {
                 "past_1ms": phase.past_1ms,
                 "past_1ms_alone": phase.past_1ms_alone,
                 "longest_ns": phase.longest_ns,
+                "past_1ms_long_item": phase.past_1ms_long_item,
+                "longest_item_ns": phase.longest_item_ns,
                 "long_user_us": phase.long_user_us,
                 "long_system_us": phase.long_system_us,
             });
@@ -791,6 +810,7 @@ async fn merged_polls(side: Side, rows: u64) -> Result<MergePolls, TestError> {
     stop(Arc::new(client), pool).await?;
     faults::hold_merge_yields(false);
     faults::set_merge_goal(None);
+    faults::hold_map_commit_steps(false);
     Ok(polls)
 }
 

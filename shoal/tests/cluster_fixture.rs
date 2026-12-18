@@ -20933,6 +20933,13 @@ async fn rolling_upgrade_from_previous_binary() -> Result<(), FixtureError> {
     let addrs: Vec<String> = (0..3)
         .map(|node| cluster.node(node).endpoints.client.to_string())
         .collect();
+    // the previous build's newest version, asked of a node still on it: a link speaks the lower of
+    // its two builds' newest, and a build too old to report it spoke only the floor
+    let (_, previous_wire) = wire_of(&mut cluster, 0)?;
+    let previous_newest = previous_wire["newest"]
+        .as_u64()
+        .and_then(|newest| u8::try_from(newest).ok())
+        .map_or(MIN_PEER_VERSION, |newest| newest.min(PROTOCOL_VERSION));
     // rows written on the previous build
     let mut keys: Vec<u64> = (9900..9910).collect();
     for key in &keys {
@@ -20949,8 +20956,8 @@ async fn rolling_upgrade_from_previous_binary() -> Result<(), FixtureError> {
                 .await?;
             keys.push(key);
         }
-        // the upgraded node speaks the floor to whoever is left on the previous build, and
-        // the newest to whoever is upgraded
+        // the upgraded node speaks the previous build's newest to whoever is left on it, and
+        // this build's newest to whoever is upgraded
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         loop {
             let (links, _) = wire_of(&mut cluster, node)?;
@@ -20960,7 +20967,7 @@ async fn rolling_upgrade_from_previous_binary() -> Result<(), FixtureError> {
                         == if *peer <= node {
                             PROTOCOL_VERSION
                         } else {
-                            MIN_PEER_VERSION
+                            previous_newest
                         }
                 });
             if right {
