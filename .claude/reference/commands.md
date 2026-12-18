@@ -2757,6 +2757,31 @@ QUICK=1 sh shoal-spike-scan/results/o219/inproc.sh
 sh shoal-spike-scan/results/o219/inproc.sh                       # d100,b50,b25, four rounds at 256
 MERGE_HOLD_NODE_MEMORY=4GiB NAME=pressed SIDES=d100,b50 sh shoal-spike-scan/results/o219/inproc.sh
 python3 -I shoal-spike-scan/results/o219/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o219/inproc/runs
+# and on the lab (2026-12-18, the user's choice): O194's cell alone at 6 GiB and at 1350 MiB a node, one build both sides
+# at the predictions' commit, side A today's unit and side B the budget through the drop-in (AB_B_ENV), every node
+# traced (ALLOCTRACE=1, o195-bursts.bt), `fetch` copying each host's trace gzipped beside its round. $L holds the
+# glommio, openraft, base2histogram and libmimalloc-sys links; LAB and BUILD absolute (`build` cds into BUILD). A quick
+# pass first, its captures moved aside after its fetch, so the 6 GiB leg starts on loaded drives; the pressed leg right
+# after, in a LAB of its own with its own snapshot. The predictions are shoal-spike-scan/results/o219/lab-predictions.md
+L=$PWD/target/lab/o219
+git worktree add --detach $L/wt HEAD
+for d in glommio openraft base2histogram libmimalloc-sys; do ln -s "$(realpath ../$d)" $L/$d; done
+LAB=$L BUILD=$L/wt sh shoal-spike-scan/results/m23-lab.sh build      # and snapshot, check
+QUICK=1 LAB=$L BUILD=$L/wt CELL_ONLY=1 CELL_ARMS=rw50,insert100 ALLOCTRACE=1 AB_A=$L/wt AB_B=$L/wt \
+    AB_B_ENV="MIMALLOC_PURGE_BUDGET=50" OUT=../shoal-benchmarks/shoal-spike-scan/results/o219/lab-quick \
+    sh shoal-spike-scan/results/m23-lab.sh start                     # then fetch, and mv $L/captures $L/captures-quick
+LAB=$L BUILD=$L/wt CELL_ONLY=1 CELL_ARMS=rw50,insert100 ALLOCTRACE=1 AB_A=$L/wt AB_B=$L/wt \
+    AB_B_ENV="MIMALLOC_PURGE_BUDGET=50" OUT=../shoal-benchmarks/shoal-spike-scan/results/o219/lab \
+    sh shoal-spike-scan/results/m23-lab.sh start
+LAB=$PWD/target/lab/o219-pressed NODE_MEMORY=1350MiB BUILD=$L/wt CELL_ONLY=1 CELL_ARMS=rw50,insert100 ALLOCTRACE=1 \
+    AB_A=$L/wt AB_B=$L/wt AB_B_ENV="MIMALLOC_PURGE_BUDGET=50" \
+    OUT=../shoal-benchmarks/shoal-spike-scan/results/o219/lab-pressed sh shoal-spike-scan/results/m23-lab.sh start
+python3 -I shoal-spike-scan/results/cell-ab-report.py ../shoal-benchmarks/shoal-spike-scan/results/o219/lab/cell \
+    > shoal-spike-scan/results/o219/lab-report.md                    # and lab-pressed into lab-pressed-report.md
+python3 -I shoal-spike-scan/results/o194/overhead-report.py ../shoal-benchmarks/shoal-spike-scan/results/o219/lab/cell \
+    > shoal-spike-scan/results/o219/lab-overhead-report.md
+python3 -I shoal-spike-scan/results/o219/lab-alloc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o219/lab/cell \
+    > shoal-spike-scan/results/o219/lab-alloc-report.md
 ```
 
 ## 13. Other stores' S3 endpoints and the store comparison

@@ -370,8 +370,8 @@ CELL_RESTART=${CELL_RESTART:-}
 # O195 (2026-12-10): ALLOCTRACE set, a cell side-round traces every host's node through its cell capture with
 # o195-bursts.bt, pinned to SAMPLER_CPU, into the round's mem directory (bursts-<host>.trace): each burst of the node's
 # returns to the kernel (MADV_DONTNEED, MADV_FREE and munmap back to back, each begun within 20 us of the last one's
-# end) past 50 us, and a line a second of its bursts, returns, TLB shootdowns and faults. o195/lab-alloc-report.py
-# reads them by host and side
+# end) past 50 us, and a line a second of its bursts, returns, TLB shootdowns and faults. `fetch` copies them gzipped
+# beside the round's memory figures, and o219/lab-alloc-report.py reads them by host and side over each arm's window
 ALLOCTRACE=${ALLOCTRACE:-}
 ALLOCTRACE_BT=$(dirname "$0")/o195-bursts.bt
 ALLOCTRACERS=""
@@ -2315,6 +2315,10 @@ cmd_fetch() {
                 cp "$dir/side.txt" "$dir/env.txt" "$dir/rss.txt" "$dir/restart.txt" "$dir/devices.txt" "$OUT/cell/$name/" 2>/dev/null
                 # and every host's samples where a WAL mode's A/B took them (F138)
                 cp "$dir"/samples-*.log.gz "$OUT/cell/$name/" 2>/dev/null
+                # and every host's allocator trace where ALLOCTRACE took one (O195, O219)
+                for fe_trace in "$dir"/bursts-*.trace; do
+                    if [ -f "$fe_trace" ]; then gzip -c "$fe_trace" > "$OUT/cell/$name/$(basename "$fe_trace").gz"; fi
+                done
                 gzip -c "$dir/stats.json" > "$OUT/cell/$name/stats.json.gz" ;;
             *-cell | *-restart)
                 mkdir -p "$OUT/cell"
