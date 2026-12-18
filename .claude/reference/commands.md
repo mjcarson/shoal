@@ -2744,6 +2744,19 @@ python3 -I shoal-spike-scan/results/m27-exit-report.py ../shoal-benchmarks/shoal
     --before ../shoal-benchmarks/shoal-spike-scan/results/m27-exit/captures > shoal-spike-scan/results/m27-exit-again/side-report.md
 python3 -I shoal-spike-scan/results/m24-ab-report.py ../shoal-benchmarks/shoal-spike-scan/results/m27-exit-again/ab/runs \
     > shoal-spike-scan/results/m27-exit-again/ab/report.md
+# O219, a thread's purge spent from a budget (2026-12-18): the fork ../libmimalloc-sys (0.1.44 as published, then Shoal's
+# commits), entered through [patch.crates-io]; MIMALLOC_PURGE_BUDGET (µs, unset or 0 mimalloc's own purge) and
+# MIMALLOC_PURGE_BUDGET_SHARE (percent, 25 unless set). Its own tests, in release and under mimalloc's checks; its build
+# script reruns on any change under c_src/ (cc alone watches only its environment). A lab worktree under target/lab/<x>/
+# needs a libmimalloc-sys link beside it, as it has glommio's, openraft's and base2histogram's
+(cd ../libmimalloc-sys && cargo test --release --features extended --test purge_budget)
+(cd ../libmimalloc-sys && cargo test --features extended,debug --test purge_budget)
+# and in process against 100 ms, O195's harness with the budget's sides (d100, b<N>, b<N>s<P>, off): it holds shoal-tmdb,
+# the timers and the governor and puts them back, and never touches reef. The record is shoal-spike-scan/results/o219/README.md
+QUICK=1 sh shoal-spike-scan/results/o219/inproc.sh
+sh shoal-spike-scan/results/o219/inproc.sh                       # d100,b50,b25, four rounds at 256
+MERGE_HOLD_NODE_MEMORY=4GiB NAME=pressed SIDES=d100,b50 sh shoal-spike-scan/results/o219/inproc.sh
+python3 -I shoal-spike-scan/results/o219/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o219/inproc/runs
 ```
 
 ## 13. Other stores' S3 endpoints and the store comparison

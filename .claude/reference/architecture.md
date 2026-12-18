@@ -1147,6 +1147,8 @@ let mut results = client.send(queries).await?;
 - `gxhash` - Fast hashing for partition keys
 - `kanal` - Lock-free channels
 - `bb8` - Connection pooling
-- `openraft` and `base2histogram` - forks beside the repository (`../openraft`, `../base2histogram`), each the
-  published crate in its first commit and Shoal's patches after it, entered through the workspace's
-  `[patch.crates-io]` as glommio's fork is (O158). Commit a change there on its current branch; never push
+- `openraft`, `base2histogram` and `libmimalloc-sys` - forks beside the repository (`../openraft`, `../base2histogram`,
+  `../libmimalloc-sys`), each the published crate in its first commit and Shoal's patches after it, entered through the
+  workspace's `[patch.crates-io]` as glommio's fork is (O158). Commit a change there on its current branch; never push.
+  `libmimalloc-sys` (O219) adds a thread's purge budget to mimalloc v2, `MIMALLOC_PURGE_BUDGET` in µs: unset, as every
+  node's unit leaves it, every purge is mimalloc 2.2.4's own

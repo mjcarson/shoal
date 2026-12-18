@@ -2559,15 +2559,61 @@ nodes:
       - feature: "The long polls are attributed: `/proc/vmstat`'s compaction and THP fault counters around each run and a long poll's kernel stack, in the same harness at 100 ms with and without huge pages"
   - id: "O219"
     title: "O219 A thread's purge spends from a budget"
+    status: "in-progress"
     optional: true
     docs: ["../../../appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget"]
     description:
       why: "mimalloc v2 returns every expired range of a due segment at once inside whatever allocation or free touches it, so a shard's polls carry bursts of returns of 1 to 2.5 ms, and no setting of mimalloc's bounds them (O195)."
       what: "Each thread's purge spends from a budget renewed with time, what is due beyond it left for a later free or allocation, so no poll carries a burst past its budget while a node past its memory still sees its eviction return what it freed."
-      details: "Filed by O195 (2026-12-10), closed as measured and not taken, as what is left of it. A fork of `libmimalloc-sys` cloned beside the repo through `[patch.crates-io]`, as the glommio, openraft and base2histogram forks are. A cap on one segment's purge would not bound a poll, which purges every due segment it touches; the budget has to return memory as fast as eviction frees it, or a node past its memory evicts again before its last eviction shows, as the purge off did. O214's last settle polls are among those it would lower: a merge's cursors and a retired run let go held 1.2 to 1.6 ms of system time with few faults, and none was left with the purge off (2026-12-18)."
+      details: "Filed by O195 (2026-12-10), closed as measured and not taken, as what is left of it; its record is shoal-spike-scan/results/o219/README.md. A fork of `libmimalloc-sys` beside the repo (`../libmimalloc-sys`, 0.1.44 as published, then `a3dc725` and `996af4d`) through `[patch.crates-io]`, as the glommio, openraft and base2histogram forks are. A cap on one segment's purge would not bound a poll, which purges every due segment it touches; the budget has to return memory as fast as eviction frees it, or a node past its memory evicts again before its last eviction shows, as the purge off did. O214's criterion waits on it, kept open with the user (2026-12-18) and measured again once it lands. As built (2026-12-18): the budget is a thread's time, `MIMALLOC_PURGE_BUDGET` µs (unset or 0, mimalloc's own purge unchanged), renewed at `MIMALLOC_PURGE_BUDGET_SHARE` percent of the thread's time (25 unless set); a thread returns in episodes, each starting only once its budget is whole and spending it in one go; a due segment is returned in pieces of at most 2 MiB, none crossing a huge page's boundary, each sized to what is left of the budget; what is left stays due on its segment, which goes on the thread's list, paid by its later page frees and allocations as the budget renews; an arena's purge pass runs as mimalloc makes it, its time spent from the budget. Measured in process (2026-12-18): a 50 µs budget meets the burst gate by a wide margin; at a node memory of 4 GiB, over ten rounds a side, it evicted 1.058 times 100 ms's median with the ranges wholly overlapping, no check past the floor on either side. Nothing is deployed: whether it goes on to the lab's cell and into every node's unit is the user's to choose."
     acceptance:
-      - performance: "In process on europa at 256 in flight (O195's `inproc.sh`), every shard's bursts of returns stay under 500 µs in every round and those past 100 µs a run are at most a quarter of 100 ms's at the medians"
+      - kind: "unit"
+        text: "With no budget set the fork returns a segment's due ranges as mimalloc 2.2.4 does, all at once with nothing left due (the fork's `tests/purge_budget.rs`)"
+        status: "met"
+        test: "../libmimalloc-sys/tests/purge_budget.rs::an_unset_budget_purges_as_mimalloc_does"
+      - kind: "unit"
+        text: "A thread whose budget is spent returns no piece past 2 MiB, leaves the rest of a segment's purge due, and its later frees and allocations return all of it; a freed segment and an exiting thread's leave its list, also under mimalloc's own checks (`--features debug`)"
+        status: "met"
+        test: "../libmimalloc-sys/tests/purge_budget.rs::a_spent_budget_leaves_the_rest_owed_and_paying_returns_it"
+      - kind: "performance"
+        text: "In process on europa at 256 in flight (O195's `inproc.sh`), bursts of returns past 100 µs a run are at most a quarter of 100 ms's at the medians (235, so at most 58)"
+        metric: "purge-bursts-past-100us"
+        at-most: 58
+      - kind: "performance"
+        text: "In process at 256 in flight, every shard's bursts of returns stay under 500 µs in every round"
+        metric: "purge-longest-burst-us"
+        at-most: 500
       - performance: "In process at a node memory under the run's peak, the partitions evicted for memory are at most 5% above 100 ms's and no check finds the node past its floor that 100 ms's did not"
+    performance:
+      labels: ["100 ms", "a 50 µs budget"]
+      note: "In process on europa (what_a_merge_holds through shoal-spike-scan/results/o219/inproc.sh, four shards, 1 KiB partitions at 256 in flight, a 30 s window), 2026-12-18 at 1fdb7797 with the fork at 996af4d, the performance governor. Medians with each side's range. At a node's 6 GiB, four rounds a side; at 4 GiB, pressed and pressed2 pooled, ten rounds a side. The longest burst is the longest in any round."
+      metrics:
+        - name: "bursts of returns past 100 µs a run, 6 GiB"
+          key: "purge-bursts-past-100us"
+          before: [235, 228, 240]
+          after: [2.5, 1, 6]
+        - name: "longest burst of returns in any round, µs, 6 GiB"
+          key: "purge-longest-burst-us"
+          unit: "µs"
+          before: 1574
+          after: 245
+        - name: "bursts of returns past 100 µs a run, 4 GiB"
+          key: "purge-bursts-past-100us-pressed"
+          before: [347, 292, 400]
+          after: [3, 0, 7]
+        - name: "partitions evicted for memory a run, 4 GiB"
+          key: "evicted-for-memory-pressed"
+          before: [2632089, 2138579, 3396479]
+          after: [2785157, 2451282, 3263576]
+        - name: "inserts a second, 256 in flight, a node's 6 GiB"
+          key: "merge-holds-inserts-256"
+          better: "higher"
+          before: [113536, 109565, 123207]
+          after: [115635, 107049, 121248]
+        - name: "TLB shootdowns sent a second, 4 GiB"
+          key: "tlb-shootdowns-sent-pressed"
+          before: [458.1, 366.8, 508.3]
+          after: [608.4, 549.1, 682.4]
   - id: "O222"
     title: "O222 One step of each hand-off holds a Zen1 shard's loop past a quarter of a millisecond"
     optional: true

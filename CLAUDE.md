@@ -112,8 +112,9 @@ SHOAL_CHILD_LOG=$PWD/target/child-logs cargo test -p shoal --test cluster_fixtur
   `target/lab/<x>/znver1`), never native: native dies of SIGILL on the Zen1 hosts.
 - **Run two builds one after the other, never at once.** glommio's build script runs liburing's `configure` in the
   shared checkout, and two at once corrupt its `compat.h`.
-- **A worktree sits beside the repo**, for the sibling path dependencies: glommio's fork, and the `openraft` and
-  `base2histogram` forks through `[patch.crates-io]`. Commit in a fork on its current branch; never push.
+- **A worktree sits beside the repo**, for the sibling path dependencies: glommio's fork, and the `openraft`,
+  `base2histogram` and `libmimalloc-sys` forks through `[patch.crates-io]`. Commit in a fork on its current branch;
+  never push.
 - **The lab's inventories name `server: target/deploy/release/tmdb-dataset-node`**, installed as it is. Rebuild it at
   the commit from the bench's worktree (`cd <worktree> && CARGO_TARGET_DIR=<repo>/target/deploy RUSTFLAGS="-C
   target-cpu=znver1" cargo build --release -p tmdb-dataset`), and check the capture's `program_sha256` against it
@@ -617,7 +618,8 @@ let mut results = client.send(queries).await?;
   - Never lower the floor: `shoal-proto`'s `traits::tests` fail on 0.8.12.
 - **`glommio`** is the thread-per-core runtime with DMA files.
 - **`gxhash`** hashes partition keys; **`kanal`** is the channels; **`bb8`** is the connection pool.
-- **`openraft` and `base2histogram`** are forks beside the repository (`../openraft`, `../base2histogram`), entered
-  through `[patch.crates-io]` as glommio's fork is (O158).
+- **`openraft`, `base2histogram` and `libmimalloc-sys`** are forks beside the repository (`../openraft`,
+  `../base2histogram`, `../libmimalloc-sys`), entered through `[patch.crates-io]` as glommio's fork is (O158).
+  - `libmimalloc-sys` is O219's purge budget (`MIMALLOC_PURGE_BUDGET`), which every node leaves unset.
   - Each holds the published crate in its first commit, and Shoal's patches after it.
   - Commit a change there on its current branch; never push.
