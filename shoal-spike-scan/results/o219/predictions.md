@@ -38,3 +38,16 @@ next to bound.
   the next check. O195's two runs of `d100` spanned 2.29 to 3.53 million, so four rounds may not tell 5% apart;
   the record says so if they cannot.
 - **Checks past the floor:** none on either side, as O195's `d100` had none.
+
+## Changed after the quick pass, before any round
+
+The quick pass (`QUICK=1`, one 8 s window a side, at `939b670a` with the fork at `a3dc725`) found the budget
+trickling. Once its budget was spent, a thread returned one 64 KiB unit each time a little of it came back, a few
+µs apart, and the tracer, which joins returns less than 20 µs apart, read those runs as single bursts. At 25 µs, 8
+bursts passed 100 µs, the longest 269 µs, though their thread spent only 54 µs of it returning memory. At 50 µs only
+1 burst passed 100 µs (102 µs).
+
+The fork's `996af4d` makes a budget's returns come in episodes. One starts only once the budget has renewed
+whole, and spends it in one go. A 25 µs budget renewed at 25% then returns about 25 µs, then nothing for 100 µs. The
+rounds run at that commit. The predictions above stand as written, since the burst gate's figures are what an episode
+is meant to meet.
