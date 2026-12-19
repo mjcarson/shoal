@@ -380,8 +380,8 @@ pub fn enter_poll_part(part: PollPart) {
     });
 }
 
-/// The monotonic clock, in nanoseconds, which a test's clients read too
-fn monotonic_ns() -> u64 {
+/// The monotonic clock, in nanoseconds, which a test's clients read too, and a bpftrace's `nsecs` (O215)
+pub(crate) fn monotonic_ns() -> u64 {
     let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: the clock is one every Linux has, and the pointer is to a timespec that lives across the
     // call; the call writes nothing else

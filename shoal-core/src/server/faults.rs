@@ -2435,6 +2435,54 @@ mod tests {
         tempfile::tempdir().expect("a temp dir")
     }
 
+    /// A window's long polls are kept whole up to their bound, those past it counted, and let go with the window,
+    /// each naming its phases and steps as a measurement prints them (O215)
+    #[test]
+    fn a_windows_long_polls_are_kept_to_their_bound() {
+        // a step's call site, as `merge_step` hands one in
+        #[track_caller]
+        fn here() -> &'static std::panic::Location<'static> {
+            std::panic::Location::caller()
+        }
+        let step = here();
+        // a poll ending at a given time, its longest item from a step to its end
+        let poll = |ended_mono_ns| LongMergePoll {
+            ended_mono_ns,
+            tid: 7,
+            phases: MergePhase::Read.bit() | MergePhase::Settle.bit(),
+            merge: true,
+            time: crate::server::step_clock::PollTime {
+                wall_ns: 1_500_000,
+                cpu_ns: 1_200_000,
+            },
+            longest: LongestItem {
+                ns: 1_100_000,
+                from: Some(step),
+                to: None,
+            },
+            used: [900, 300, 12, 0, 0, 1],
+        };
+        let mut polls = KeptMergePolls::new();
+        for ended in 0..5 {
+            polls.keep(poll(ended), 3);
+        }
+        // the first three kept in the order they ended, the other two counted
+        let ended: Vec<u64> = polls.kept.iter().map(|kept| kept.ended_mono_ns).collect();
+        assert_eq!(ended, vec![0, 1, 2]);
+        assert_eq!(polls.dropped, 2);
+        // its phases and steps named as a line carries them
+        assert_eq!(phase_names(polls.kept[0].phases), vec!["read", "settle"]);
+        assert_eq!(
+            step_text(polls.kept[0].longest.from, "poll start"),
+            format!("{}:{}", step.file(), step.line())
+        );
+        assert_eq!(step_text(polls.kept[0].longest.to, "poll end"), "poll end");
+        // and none kept or counted once the window is let go
+        polls.clear();
+        assert!(polls.kept.is_empty());
+        assert_eq!(polls.dropped, 0);
+    }
+
     /// A timed poll's longest item is the longest wall between two of its marks, named by the steps it ran between,
     /// the poll's own start and end among them (O214)
     #[test]
@@ -2954,8 +3002,9 @@ pub fn begin_poll_marks() {
 
 /// Mark a step of a merge inside a timed poll: the item before it ends and the next begins (O214)
 ///
-/// A read of the clock through the vDSO and no kernel entry, which would move how late a poll sees its goal's
-/// timer ([O215](../../../docs/src/appendix/optimizations.md#o215-a-merges-step-sees-its-goals-timer-up-to-a-millisecond-late-on-a-saturated-shard)).
+/// A read of the clock through the vDSO and no kernel entry, so marking adds no system call to the poll it marks,
+/// which a trace of the thread's time in the kernel would count as the kernel's
+/// ([O215](../../../docs/src/appendix/optimizations.md#o215-a-merges-step-sees-its-goals-timer-up-to-a-millisecond-late-on-a-saturated-shard)).
 /// Outside a timed poll it marks nothing.
 ///
 /// # Arguments
@@ -3166,15 +3215,26 @@ pub fn thread_usage() -> Option<[u64; 6]> {
     ])
 }
 
-/// Count what the kernel says a poll past 1 ms of its own cpu used, its user time against its system time
+/// Count what the kernel says a poll past 1 ms of its own cpu used, its user time against its system time, and keep
+/// the poll whole, so a trace of its thread can be joined to it
+/// ([O215](../../../docs/src/appendix/optimizations.md#o215-a-merges-step-sees-its-goals-timer-up-to-a-millisecond-late-on-a-saturated-shard))
 ///
 /// # Arguments
 ///
 /// * `phases` - The set of phases it ran in
+/// * `time` - Its wall and its own cpu
 /// * `used` - What its thread used across it, as `thread_usage` says, each its difference
 /// * `merge` - Whether it was a merge's
-/// * `held` - The item that held it, where `count_merge_poll` found one past the goal (O214)
-pub fn count_long_merge_poll(phases: u16, used: [u64; 6], merge: bool, held: Option<LongestItem>) {
+/// * `longest_item` - Its longest item and the steps it ran between (O214)
+/// * `held` - Whether that item held it, as `count_merge_poll` found: past the goal on its cpu (O214)
+pub fn count_long_merge_poll(
+    phases: u16,
+    time: crate::server::step_clock::PollTime,
+    used: [u64; 6],
+    merge: bool,
+    longest_item: LongestItem,
+    held: bool,
+) {
     // a merge's long polls whole
     if merge {
         for (counter, figure) in MERGE_LONG_KERNEL.iter().zip(used) {
@@ -3183,6 +3243,7 @@ pub fn count_long_merge_poll(phases: u16, used: [u64; 6], merge: bool, held: Opt
     }
     // and under each phase they ran in, and under the steps of the item that held it, so a stretch the kernel
     // held is told from one its own loop did
+    let held = held.then_some(longest_item);
     let mut items = held.and_then(|_| LONG_ITEMS.lock().ok());
     for phase in MergePhase::ALL {
         if phases & phase.bit() != 0 {
@@ -3198,6 +3259,24 @@ pub fn count_long_merge_poll(phases: u16, used: [u64; 6], merge: bool, held: Opt
                 tally.minor_faults += used[2];
             }
         }
+    }
+    // the tally let go before the poll is kept, so no two locks are held at once
+    drop(items);
+    // and the poll whole, its end on the monotonic clock a bpftrace's `nsecs` reads and its thread's id, read after
+    // its timed interval closed, so a trace of the thread is joined to it (O215)
+    // SAFETY: gettid takes nothing and cannot fail
+    let tid = unsafe { libc::gettid() };
+    let poll = LongMergePoll {
+        ended_mono_ns: crate::server::step_clock::monotonic_ns(),
+        tid,
+        phases,
+        merge,
+        time,
+        longest: longest_item,
+        used,
+    };
+    if let Ok(mut kept) = MERGE_LONG_POLLS.lock() {
+        kept.keep(poll, MERGE_LONG_POLLS_KEPT);
     }
 }
 
@@ -3484,6 +3563,10 @@ pub fn reset_merge_polls() {
     if let Ok(mut items) = LONG_ITEMS.lock() {
         items.clear();
     }
+    // and the polls kept whole (O215)
+    if let Ok(mut kept) = MERGE_LONG_POLLS.lock() {
+        kept.clear();
+    }
 }
 
 /// Where the long-item polls of one phase were held: the steps their longest item ran between (O214)
@@ -3534,4 +3617,112 @@ pub fn merge_long_items() -> Vec<LongItemAt> {
     // the most held first
     found.sort_by(|a, b| b.polls.cmp(&a.polls).then(b.longest_ns.cmp(&a.longest_ns)));
     found
+}
+
+/// One poll past 1 ms of its own cpu of a compaction job, kept whole so a trace of its thread's cpu can be joined to it
+/// by its thread and its end
+/// ([O215](../../../docs/src/appendix/optimizations.md#o215-a-merges-step-sees-its-goals-timer-up-to-a-millisecond-late-on-a-saturated-shard))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LongMergePoll {
+    /// Its end on the monotonic clock, in nanoseconds, read a few microseconds after its timed interval closed
+    pub ended_mono_ns: u64,
+    /// Its thread's id, as the kernel names it
+    pub tid: i32,
+    /// The phases it ran in, each a phase's bit
+    pub phases: u16,
+    /// Whether it was a merge's
+    pub merge: bool,
+    /// Its wall and its own cpu
+    pub time: crate::server::step_clock::PollTime,
+    /// Its longest item and the steps it ran between
+    pub longest: LongestItem,
+    /// What its thread used across it, as `thread_usage` says, each its difference
+    pub used: [u64; 6],
+}
+
+/// A window's long merge polls, kept up to a bound and counted past it (O215)
+#[derive(Debug)]
+struct KeptMergePolls {
+    /// The polls kept, in the order they ended
+    kept: Vec<LongMergePoll>,
+    /// The polls past the bound, counted and not kept
+    dropped: u64,
+}
+
+impl KeptMergePolls {
+    /// No polls kept
+    const fn new() -> Self {
+        KeptMergePolls {
+            kept: Vec::new(),
+            dropped: 0,
+        }
+    }
+
+    /// Keep a poll, or count it if the bound is reached
+    ///
+    /// # Arguments
+    ///
+    /// * `poll` - The poll
+    /// * `bound` - The most kept
+    fn keep(&mut self, poll: LongMergePoll, bound: usize) {
+        // kept while there is room, counted after
+        if self.kept.len() < bound {
+            self.kept.push(poll);
+        } else {
+            self.dropped += 1;
+        }
+    }
+
+    /// Let every poll go, and the count past the bound with them
+    fn clear(&mut self) {
+        // a window begins with none
+        self.kept.clear();
+        self.dropped = 0;
+    }
+}
+
+/// The most long polls a window keeps whole; a window of O214's made some hundreds at most, its first run 1,103
+const MERGE_LONG_POLLS_KEPT: usize = 4096;
+
+/// Every long poll of a compaction job since the counts were last reset, while polls are timed (O215)
+///
+/// Touched only by a poll past 1 ms of its own cpu, so a lock is no cost to the rest.
+static MERGE_LONG_POLLS: std::sync::Mutex<KeptMergePolls> = std::sync::Mutex::new(KeptMergePolls::new());
+
+/// Every compaction job's polls past 1 ms of their own cpu since the counts were last reset, each whole, in the order
+/// they ended, and how many were past the bound and not kept (O215)
+#[must_use]
+pub fn merge_long_polls() -> (Vec<LongMergePoll>, u64) {
+    // a copy, so the lock is held for the copy alone
+    MERGE_LONG_POLLS
+        .lock()
+        .map(|kept| (kept.kept.clone(), kept.dropped))
+        .unwrap_or_default()
+}
+
+/// A step's call site as the text a reader finds it by, `file:line`, or a name for a poll's own start or end (O215)
+///
+/// # Arguments
+///
+/// * `at` - The step, none for a poll's own start or end
+/// * `none` - The name for none
+#[must_use]
+pub fn step_text(at: StepAt, none: &str) -> String {
+    // its file and line, as `merge_long_items` names them
+    step_key(at).map_or_else(|| none.to_owned(), |(file, line)| format!("{file}:{line}"))
+}
+
+/// The names of the phases a set of them holds, in `MergePhase::ALL`'s order (O215)
+///
+/// # Arguments
+///
+/// * `phases` - The set, each a phase's bit
+#[must_use]
+pub fn phase_names(phases: u16) -> Vec<&'static str> {
+    // each phase whose bit is in the set
+    MergePhase::ALL
+        .iter()
+        .filter(|phase| phases & phase.bit() != 0)
+        .map(|phase| phase.name())
+        .collect()
 }

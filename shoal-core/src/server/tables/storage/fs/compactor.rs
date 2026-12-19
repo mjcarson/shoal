@@ -1261,8 +1261,9 @@ impl<F: std::future::Future + Unpin> std::future::Future for TimedPolls<F> {
             for (at, figure) in used.iter_mut().enumerate() {
                 *figure = after[at].saturating_sub(before[at]);
             }
-            // and under the steps of the item that held it, where one did (O214)
-            crate::server::faults::count_long_merge_poll(phases, used, this.merge, held.then_some(longest_item));
+            // and under the steps of the item that held it, where one did (O214), the poll kept whole (O215)
+            let time = crate::server::step_clock::PollTime { wall_ns, cpu_ns };
+            crate::server::faults::count_long_merge_poll(phases, time, used, this.merge, longest_item, held);
         }
         polled
     }

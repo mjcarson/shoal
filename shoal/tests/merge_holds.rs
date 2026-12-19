@@ -52,6 +52,13 @@
 //! their minor faults (`long_minor_faults`). Every await of a map's commit is marked too, so a settle poll names the
 //! stretch between two of them; O214's last settle polls were so found to be the allocator's, its purge's returns
 //! (O195) and its first touches of fresh pages, wherever an allocation or a free landed, the commit's own work stepped.
+//!
+//! Since [O215](../../docs/src/appendix/optimizations.md#o215-a-merges-step-sees-its-goals-timer-up-to-a-millisecond-late-on-a-saturated-shard)
+//! each line also carries every poll past 1 ms of its own cpu whole (`long_polls_each`, at most 4,096 a window, the
+//! rest counted in `long_polls_dropped`): its end on the monotonic clock, read a few microseconds after its timed
+//! interval closed, its thread's id, its phases, its cpu, wall and longest item with the steps that item ran between,
+//! and what the kernel says its thread used across it. A trace of the shards' cpus (`o215-polls.bt`) is joined to
+//! each by its thread and its end.
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
@@ -669,6 +676,7 @@ async fn one_run(run: &Run, side: Side, depth: usize, round: u64, label: &str) -
     let evictions_end = eviction_figures(&pool);
     let polls = faults::merge_polls();
     let long_items = faults::merge_long_items();
+    let (long_polls, long_polls_dropped) = faults::merge_long_polls();
     stop_inserts.store(true, Ordering::Relaxed);
     let mut took = Vec::new();
     for task in tasks {
@@ -720,6 +728,21 @@ async fn one_run(run: &Run, side: Side, depth: usize, round: u64, label: &str) -
         })
         .collect();
     line.insert("long_items".into(), Value::Array(long_items));
+    // and each long poll whole, its end on the monotonic clock and its thread, so a trace of its thread's cpu is
+    // joined to it (O215)
+    let each: Vec<Value> = long_polls
+        .iter()
+        .map(|poll| {
+            json!({"ended_mono_ns": poll.ended_mono_ns, "tid": poll.tid, "phases": faults::phase_names(poll.phases),
+                "merge": poll.merge, "cpu_ns": poll.time.cpu_ns, "wall_ns": poll.time.wall_ns,
+                "item_ns": poll.longest.ns, "from": faults::step_text(poll.longest.from, "poll start"),
+                "to": faults::step_text(poll.longest.to, "poll end"), "user_us": poll.used[0],
+                "system_us": poll.used[1], "minor_faults": poll.used[2], "major_faults": poll.used[3],
+                "voluntary": poll.used[4], "involuntary": poll.used[5]})
+        })
+        .collect();
+    line.insert("long_polls_each".into(), Value::Array(each));
+    line.insert("long_polls_dropped".into(), json!(long_polls_dropped));
     println!("MERGE_HOLD {}", Value::Object(line));
     stop(client, pool).await?;
     drop(temp_dir);
