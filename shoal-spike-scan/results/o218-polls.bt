@@ -1,0 +1,342 @@
+// O218: what the kernel did inside each of a merge's long polls, and the kernel's stacks sampled in them
+// (docs/src/appendix/optimizations.md, O218). O215's o215-polls.bt, whose P lines it prints the same with each poll's
+// start after them, and a sample of the stack on a shard's thread every 200 µs of a poll open past 1 ms.
+//
+// $1 the process's pid, $2 a mask of the shards' cpus, $3 the seconds to run, $4 the program's path, whose
+// mimalloc heap collection (mi_heap_collect_ex) is probed.
+//
+// what_a_merge_holds (shoal/tests/merge_holds.rs) times every poll of every compaction job through TimedPolls
+// (shoal-core/src/server/tables/storage/fs/compactor.rs): getrusage(RUSAGE_THREAD), then
+// clock_gettime(CLOCK_THREAD_CPUTIME_ID), the poll, the clock again, and getrusage again. So on a shard's thread a
+// read of the thread's clock begun within 50 µs of a getrusage's return opens a poll, and the thread's next read of
+// that clock closes it. Nothing else of that harness reads both on a shard's thread: no scan runs, so no step clock.
+// The bound is wide since the probes on the two calls' exit and entry take some microseconds themselves: at 2 µs one
+// long poll in ten was never opened (a quick pass, 2026-12-19).
+//
+// Inside each open poll the trace sums, on its thread's cpu (a shard is pinned to one), every time in µs:
+//
+//   - its interrupts' time, device handlers' and the cpu's vectors' (the timer, function-call IPIs, reschedules,
+//     irq work), and how many;
+//   - its softirqs' time, and the vector that took the most of it with its time;
+//   - the thread's faults and their time (handle_mm_fault to its return), and of them its huge-page faults
+//     (do_huge_pmd_anonymous_page) and their time;
+//   - the thread's direct compaction (try_to_compact_pages) and direct reclaim (vmscan) time, which nest inside a
+//     fault or an allocation;
+//   - the thread's madvise and munmap calls and their time, which are how mimalloc returns memory, and its other
+//     system calls' time with the longest one's number;
+//   - mimalloc's heap collections (mi_heap_collect_ex) and their time, which hold whatever ran inside them;
+//   - the time the thread was off its cpu.
+//
+// europa's kernel (7.0.0-48) has no CONFIG_IRQ_TIME_ACCOUNTING, so a poll's own cpu holds its interrupts' and
+// softirqs' time. A fault's, a system call's and a collection's time is the thread's own cpu on any kernel. What is
+// left of a poll's cpu is its work in user space.
+//
+// A line for each poll past 1 ms by the wall, its end in µs of the monotonic clock, which merge_holds.rs's
+// long_polls_each are joined to by thread and end:
+//
+//   P <end µs> <tid> <cpu> <wall> <off cpu> <hardirq> <irqs> <softirq> <top vector> <its µs> <faults> <fault µs>
+//     <thp faults> <thp µs> <compact µs> <reclaim µs> <madvises> <madvise µs> <syscall µs> <top syscall> <its µs>
+//     <collects> <collect µs> <began µs>
+//
+// The poll's start, in µs of the same clock, names it: each K entry printed at the end is a kernel stack (empty for a
+// sample taken in user space) and how often it was seen on that thread in the poll that began then, past its first
+// millisecond, at 4,999 samples a second:
+//
+//   @stacks[<tid>, <began µs>, <the stack, a frame a line>]: <samples>
+//
+// And a line a second, the monotonic ms it was printed at, then that second's polls opened and those past 1 ms,
+// and the process's huge-page faults, direct compactions, direct reclaims and collections on any of its threads:
+//
+//   S <ms> <polls> <past 1 ms> <thp faults> <compactions> <reclaims> <collects>
+//
+// The figures are kept in plain maps a CPU may race another on. A lost count is noise here.
+
+BEGIN
+{
+    @secs = 0;
+}
+
+// --- the cpu's interrupts, each one's time summed on its cpu ---------------------------------------
+
+tracepoint:irq:irq_handler_entry
+/(1 << cpu) & $2/
+{
+    @hard_at[cpu] = nsecs;
+    @irqs[cpu] += 1;
+}
+
+tracepoint:irq:irq_handler_exit
+/((1 << cpu) & $2) && @hard_at[cpu]/
+{
+    @hard[cpu] += nsecs - @hard_at[cpu];
+    @hard_at[cpu] = 0;
+}
+
+tracepoint:irq_vectors:local_timer_entry,
+tracepoint:irq_vectors:call_function_entry,
+tracepoint:irq_vectors:call_function_single_entry,
+tracepoint:irq_vectors:reschedule_entry,
+tracepoint:irq_vectors:irq_work_entry
+/(1 << cpu) & $2/
+{
+    @vec_at[cpu] = nsecs;
+    @irqs[cpu] += 1;
+}
+
+tracepoint:irq_vectors:local_timer_exit,
+tracepoint:irq_vectors:call_function_exit,
+tracepoint:irq_vectors:call_function_single_exit,
+tracepoint:irq_vectors:reschedule_exit,
+tracepoint:irq_vectors:irq_work_exit
+/((1 << cpu) & $2) && @vec_at[cpu]/
+{
+    @hard[cpu] += nsecs - @vec_at[cpu];
+    @vec_at[cpu] = 0;
+}
+
+tracepoint:irq:softirq_entry
+/(1 << cpu) & $2/
+{
+    @soft_at[cpu] = nsecs;
+}
+
+tracepoint:irq:softirq_exit
+/((1 << cpu) & $2) && @soft_at[cpu]/
+{
+    $ns = nsecs - @soft_at[cpu];
+    @soft[cpu] += $ns;
+    @soft_vec[cpu, (uint64)args.vec] += $ns;
+    @soft_at[cpu] = 0;
+}
+
+// --- the thread's faults, its huge-page faults, compaction and reclaim -------------------------------
+
+kprobe:handle_mm_fault
+/pid == $1 && @open[tid]/
+{
+    @fault_at[tid] = nsecs;
+}
+
+kretprobe:handle_mm_fault
+/@fault_at[tid]/
+{
+    @fault_ns[tid] += nsecs - @fault_at[tid];
+    @faults[tid] += 1;
+    delete(@fault_at, tid);
+}
+
+kprobe:do_huge_pmd_anonymous_page
+/pid == $1/
+{
+    @sec_thp += 1;
+    if (@open[tid]) {
+        @thp_at[tid] = nsecs;
+    }
+}
+
+kretprobe:do_huge_pmd_anonymous_page
+/@thp_at[tid]/
+{
+    @thp_ns[tid] += nsecs - @thp_at[tid];
+    @thps[tid] += 1;
+    delete(@thp_at, tid);
+}
+
+kprobe:try_to_compact_pages
+/pid == $1/
+{
+    @sec_compact += 1;
+    if (@open[tid]) {
+        @compact_at[tid] = nsecs;
+    }
+}
+
+kretprobe:try_to_compact_pages
+/@compact_at[tid]/
+{
+    @compact_ns[tid] += nsecs - @compact_at[tid];
+    delete(@compact_at, tid);
+}
+
+tracepoint:vmscan:mm_vmscan_direct_reclaim_begin
+/pid == $1/
+{
+    @sec_reclaim += 1;
+    if (@open[tid]) {
+        @reclaim_at[tid] = nsecs;
+    }
+}
+
+tracepoint:vmscan:mm_vmscan_direct_reclaim_end
+/@reclaim_at[tid]/
+{
+    @reclaim_ns[tid] += nsecs - @reclaim_at[tid];
+    delete(@reclaim_at, tid);
+}
+
+// --- mimalloc's heap collection, on any of the process's threads ------------------------------------
+
+uprobe:$4:mi_heap_collect_ex
+/pid == $1/
+{
+    @sec_collect += 1;
+    if (@open[tid]) {
+        @collect_at[tid] = nsecs;
+    }
+}
+
+uretprobe:$4:mi_heap_collect_ex
+/@collect_at[tid]/
+{
+    @collect_ns[tid] += nsecs - @collect_at[tid];
+    @collects[tid] += 1;
+    delete(@collect_at, tid);
+}
+
+// --- the thread's system calls and time off its cpu --------------------------------------------------
+
+// every system call of a shard's thread inside a poll but the clock's and the usage's own reads: madvise (28) and
+// munmap (11) apart, the rest summed with the longest one's number
+tracepoint:raw_syscalls:sys_enter
+/pid == $1 && @open[tid] && args.id != 228 && args.id != 98/
+{
+    @sys_at[tid] = nsecs;
+    @sys_id[tid] = args.id;
+}
+
+tracepoint:raw_syscalls:sys_exit
+/@sys_at[tid]/
+{
+    $ns = nsecs - @sys_at[tid];
+    if (@sys_id[tid] == 28 || @sys_id[tid] == 11) {
+        @madv_ns[tid] += $ns;
+        @madvs[tid] += 1;
+    } else {
+        @sys_ns[tid] += $ns;
+        if ($ns > @sys_top_ns[tid]) {
+            @sys_top_ns[tid] = $ns;
+            @sys_top[tid] = @sys_id[tid];
+        }
+    }
+    delete(@sys_at, tid);
+    delete(@sys_id, tid);
+}
+
+// the thread off its cpu inside a poll, and back on
+tracepoint:sched:sched_switch
+/args.prev_pid != 0 && @open[args.prev_pid]/
+{
+    @off_at[args.prev_pid] = nsecs;
+}
+
+tracepoint:sched:sched_switch
+/@off_at[args.next_pid]/
+{
+    @off_ns[args.next_pid] += nsecs - @off_at[args.next_pid];
+    delete(@off_at, args.next_pid);
+}
+
+// --- the polls ---------------------------------------------------------------------------------------
+
+// a getrusage(RUSAGE_THREAD) of a shard's thread returned: a timed poll about to start, or one just ended
+tracepoint:syscalls:sys_enter_getrusage
+/pid == $1 && ((1 << cpu) & $2) && args.who == 1/
+{
+    @rusage_in[tid] = 1;
+}
+
+tracepoint:syscalls:sys_exit_getrusage
+/@rusage_in[tid]/
+{
+    @rusage_at[tid] = nsecs;
+    delete(@rusage_in, tid);
+}
+
+// a read of the thread's own cpu clock: a poll opened, if a getrusage returned just before, or closed
+tracepoint:syscalls:sys_enter_clock_gettime
+/pid == $1 && ((1 << cpu) & $2) && args.which_clock == 3/
+{
+    if (!@open[tid]) {
+        if (nsecs - @rusage_at[tid] < 50000) {
+            // opened: every figure of the thread from nothing, and the cpu's interrupts as they stand
+            @open[tid] = 1;
+            @began[tid] = nsecs;
+            @hard0[tid] = @hard[cpu];
+            @irqs0[tid] = @irqs[cpu];
+            @soft0[tid] = @soft[cpu];
+            $v = 0;
+            unroll(10) {
+                @sv0[tid, (uint64)$v] = @soft_vec[cpu, (uint64)$v];
+                $v += 1;
+            }
+            @fault_ns[tid] = 0; @faults[tid] = 0; @thp_ns[tid] = 0; @thps[tid] = 0;
+            @compact_ns[tid] = 0; @reclaim_ns[tid] = 0; @madv_ns[tid] = 0; @madvs[tid] = 0;
+            @sys_ns[tid] = 0; @sys_top_ns[tid] = 0; @sys_top[tid] = 0;
+            @collect_ns[tid] = 0; @collects[tid] = 0; @off_ns[tid] = 0;
+            @sec_polls += 1;
+        }
+    } else {
+        // closed: what it held, and what the kernel did inside it
+        $wall = (nsecs - @began[tid]) / 1000;
+        if ($wall > 1000) {
+            @sec_long += 1;
+            // the softirq vector that took the most of it: HI 0, TIMER 1, NET_TX 2, NET_RX 3, BLOCK 4,
+            // IRQ_POLL 5, TASKLET 6, SCHED 7, HRTIMER 8, RCU 9
+            $v = 0;
+            $top = 0;
+            $top_ns = 0;
+            unroll(10) {
+                $d = @soft_vec[cpu, (uint64)$v] - @sv0[tid, (uint64)$v];
+                if ($d > $top_ns) {
+                    $top = $v;
+                    $top_ns = $d;
+                }
+                $v += 1;
+            }
+            printf("P %llu %d %d %llu %llu %llu %llu %llu %d %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu\n",
+                nsecs / 1000, tid, cpu, $wall, @off_ns[tid] / 1000, (@hard[cpu] - @hard0[tid]) / 1000,
+                @irqs[cpu] - @irqs0[tid], (@soft[cpu] - @soft0[tid]) / 1000, $top, $top_ns / 1000,
+                @faults[tid], @fault_ns[tid] / 1000, @thps[tid], @thp_ns[tid] / 1000, @compact_ns[tid] / 1000,
+                @reclaim_ns[tid] / 1000, @madvs[tid], @madv_ns[tid] / 1000, @sys_ns[tid] / 1000, @sys_top[tid],
+                @sys_top_ns[tid] / 1000, @collects[tid], @collect_ns[tid] / 1000, @began[tid] / 1000);
+        }
+        @open[tid] = 0;
+    }
+}
+
+// --- the kernel's stack in a long poll ---------------------------------------------------------------
+
+// every 200 µs, the stack of a shard's thread whose poll has been open past 1 ms, counted by the poll's thread and
+// start: the kernel's frames, or none where the sample landed in user space
+profile:hz:4999
+/pid == $1 && @open[tid] && nsecs - @began[tid] > 1000000/
+{
+    @stacks[tid, @began[tid] / 1000, kstack] = count();
+}
+
+// a line a second, its figures started again after it
+interval:s:1
+{
+    printf("S %llu %d %d %d %d %d %d\n", nsecs / 1000000, @sec_polls, @sec_long, @sec_thp, @sec_compact,
+        @sec_reclaim, @sec_collect);
+    @sec_polls = 0; @sec_long = 0; @sec_thp = 0; @sec_compact = 0; @sec_reclaim = 0; @sec_collect = 0;
+    @secs += 1;
+    if (@secs >= $3) {
+        exit();
+    }
+}
+
+END
+{
+    // the long polls' stacks, then nothing printed but the lines above
+    print(@stacks);
+    clear(@stacks);
+    clear(@secs); clear(@hard_at); clear(@hard); clear(@irqs); clear(@vec_at); clear(@soft_at); clear(@soft);
+    clear(@soft_vec); clear(@fault_at); clear(@fault_ns); clear(@faults); clear(@thp_at); clear(@thp_ns);
+    clear(@thps); clear(@compact_at); clear(@compact_ns); clear(@reclaim_at); clear(@reclaim_ns);
+    clear(@collect_at); clear(@collect_ns); clear(@collects); clear(@sys_at); clear(@sys_id); clear(@madv_ns);
+    clear(@madvs); clear(@sys_ns); clear(@sys_top_ns); clear(@sys_top); clear(@off_at); clear(@off_ns);
+    clear(@rusage_in); clear(@rusage_at); clear(@open); clear(@began); clear(@hard0); clear(@irqs0); clear(@soft0);
+    clear(@sv0); clear(@sec_polls); clear(@sec_long); clear(@sec_thp); clear(@sec_compact); clear(@sec_reclaim);
+    clear(@sec_collect);
+}

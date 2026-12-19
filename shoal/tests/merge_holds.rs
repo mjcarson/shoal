@@ -59,6 +59,16 @@
 //! interval closed, its thread's id, its phases, its cpu, wall and longest item with the steps that item ran between,
 //! and what the kernel says its thread used across it. A trace of the shards' cpus (`o215-polls.bt`) is joined to
 //! each by its thread and its end.
+//!
+//! Since [O218](../../docs/src/appendix/optimizations.md#o218-a-shards-poll-faults-in-huge-pages-for-tens-of-milliseconds)
+//! each line also carries what the host's memory did around it: `/proc/vmstat`'s compaction, huge-page fault, direct
+//! reclaim and swap counters, moved across the run's start and warmup (`vmstat_warmup`) and across its window
+//! (`vmstat_window`); the host's free blocks of 2 MiB, those a huge page's fault takes without compacting, at the
+//! run's start, its window's start and its end (`free_2mib_blocks`, `/proc/buddyinfo`'s every zone); the
+//! process's anonymous memory in huge pages at its window's start and end (`anon_huge_mib_start`,
+//! `anon_huge_mib_end`); and the host's THP settings (`thp_enabled`, `thp_defrag`). The counters are the host's
+//! whole, so they hold whatever else it runs. O218 runs it a process a side, with and without huge pages and with
+//! `defrag` at `defer`.
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
@@ -514,6 +524,91 @@ fn resident_bytes() -> Option<u64> {
     Some(pages * u64::try_from(page).ok()?)
 }
 
+/// The host's counters a huge page's fault moves, by `/proc/vmstat`'s names: its compaction, its huge pages'
+/// faults, allocations and splits, its direct reclaim and its swap, none where the file cannot be read (O218)
+fn vmstat_counters() -> serde_json::Map<String, Value> {
+    // the counters kept, each as the kernel names it
+    let names = [
+        "compact_stall",
+        "compact_fail",
+        "compact_success",
+        "compact_migrate_scanned",
+        "compact_free_scanned",
+        "compact_isolated",
+        "compact_daemon_wake",
+        "thp_fault_alloc",
+        "thp_fault_fallback",
+        "thp_collapse_alloc",
+        "thp_split_pmd",
+        "allocstall_normal",
+        "allocstall_movable",
+        "pgscan_direct",
+        "pswpin",
+        "pswpout",
+    ];
+    // each kept counter's value from its line, a name and a number
+    let vmstat = std::fs::read_to_string("/proc/vmstat").unwrap_or_default();
+    vmstat
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let (name, value) = (fields.next()?, fields.next()?);
+            names.contains(&name).then(|| (name.to_owned(), json!(value.parse::<u64>().unwrap_or(0))))
+        })
+        .collect()
+}
+
+/// The host's free blocks of 2 MiB, what a huge page's fault takes without compacting: `/proc/buddyinfo`'s free
+/// blocks of order 9 and over in every zone, each counted as the 2 MiB blocks it holds, none where it cannot be
+/// read (O218)
+fn free_2mib_blocks() -> u64 {
+    // a line a zone: "Node 0, zone Normal", then its free blocks of each order from 0
+    let buddyinfo = std::fs::read_to_string("/proc/buddyinfo").unwrap_or_default();
+    buddyinfo
+        .lines()
+        .map(|line| {
+            // the counts after the zone's name, the fourth field
+            line.split_whitespace()
+                .skip(4)
+                .enumerate()
+                .filter(|(order, _)| *order >= 9)
+                .map(|(order, count)| count.parse::<u64>().unwrap_or(0) << (order - 9))
+                .sum::<u64>()
+        })
+        .sum()
+}
+
+/// The process's anonymous memory in huge pages, `/proc/self/smaps_rollup`'s `AnonHugePages`, in mebibytes, none
+/// where it cannot be read (O218)
+fn anon_huge_mib() -> f64 {
+    // the line that names it, in kibibytes
+    let rollup = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap_or_default();
+    let kib: u64 = rollup
+        .lines()
+        .find_map(|line| line.strip_prefix("AnonHugePages:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    mib(kib * 1024)
+}
+
+/// One of the host's transparent huge page settings, the word its file brackets, empty where it cannot be read
+/// (O218)
+///
+/// # Arguments
+///
+/// * `name` - The setting's file under `/sys/kernel/mm/transparent_hugepage`, `enabled` or `defrag`
+fn thp_setting(name: &str) -> String {
+    // the file lists every choice and brackets the one taken
+    let path = format!("/sys/kernel/mm/transparent_hugepage/{name}");
+    let choices = std::fs::read_to_string(path).unwrap_or_default();
+    choices
+        .split_whitespace()
+        .find_map(|choice| choice.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')))
+        .unwrap_or_default()
+        .to_owned()
+}
+
 /// The eviction figures every shard of a node reports, summed over its shards, by name (O195)
 ///
 /// # Arguments
@@ -548,13 +643,14 @@ fn eviction_figures(pool: &ShoalPool<MergeDb>) -> serde_json::Map<String, Value>
         .collect()
 }
 
-/// What a node's eviction figures moved by across a window, by name (O195)
+/// What a set of counters moved by across a window, by name: a node's eviction figures (O195) or the host's
+/// `/proc/vmstat` (O218)
 ///
 /// # Arguments
 ///
 /// * `before` - The figures as the window began
 /// * `after` - The figures as it ended
-fn evictions_across(before: &serde_json::Map<String, Value>, after: &serde_json::Map<String, Value>) -> Value {
+fn counters_across(before: &serde_json::Map<String, Value>, after: &serde_json::Map<String, Value>) -> Value {
     // each figure's change, never below none
     let moved: serde_json::Map<String, Value> = after
         .iter()
@@ -619,6 +715,8 @@ async fn one_run(run: &Run, side: Side, depth: usize, round: u64, label: &str) -
     // the cores the run names, kept as they are, and said where its shards ran (item 472)
     let mut conf = conf(&temp_dir, run.shards, &run.exclude_cores, run.memory, run.segment);
     utils::place_timing(&mut conf);
+    // the host's memory counters and free huge-page blocks before the node starts (O218)
+    let (vmstat_begin, blocks_begin) = (vmstat_counters(), free_2mib_blocks());
     let (client, pool) = start(conf).await?;
     utils::report_placement(pool.shard_cpus());
     let client = Arc::new(client);
@@ -660,6 +758,8 @@ async fn one_run(run: &Run, side: Side, depth: usize, round: u64, label: &str) -
     let (cpu_start, faults_start) = process_usage();
     let resident_start = resident_bytes().unwrap_or(0);
     let mut resident_peak = resident_start;
+    // the host's memory and the process's huge pages as the window begins (O218)
+    let (vmstat_start, blocks_start, anon_huge_start) = (vmstat_counters(), free_2mib_blocks(), anon_huge_mib());
     // the node's eviction figures as the window begins
     let evictions_start = eviction_figures(&pool);
     // the window a second at a time, the resident set read after each
@@ -673,6 +773,7 @@ async fn one_run(run: &Run, side: Side, depth: usize, round: u64, label: &str) -
     let window_end = mono_ns();
     let (cpu_end, faults_end) = process_usage();
     let resident_end = resident_bytes().unwrap_or(0);
+    let (vmstat_end, blocks_end, anon_huge_end) = (vmstat_counters(), free_2mib_blocks(), anon_huge_mib());
     let evictions_end = eviction_figures(&pool);
     let polls = faults::merge_polls();
     let long_items = faults::merge_long_items();
@@ -717,7 +818,16 @@ async fn one_run(run: &Run, side: Side, depth: usize, round: u64, label: &str) -
     let cpu_per_insert = cpu_end.saturating_sub(cpu_start) as f64 / (took.len().max(1) as f64);
     line.insert("cpu_us_per_insert".into(), json!(cpu_per_insert));
     // what the node evicted across the window, by what began it
-    line.insert("evictions".into(), evictions_across(&evictions_start, &evictions_end));
+    line.insert("evictions".into(), counters_across(&evictions_start, &evictions_end));
+    // what the host's memory did across the run's start and warmup and across its window, its free huge-page blocks
+    // at each mark, the process's huge pages and the host's THP settings (O218)
+    line.insert("vmstat_warmup".into(), counters_across(&vmstat_begin, &vmstat_start));
+    line.insert("vmstat_window".into(), counters_across(&vmstat_start, &vmstat_end));
+    line.insert("free_2mib_blocks".into(), json!([blocks_begin, blocks_start, blocks_end]));
+    line.insert("anon_huge_mib_start".into(), json!(anon_huge_start));
+    line.insert("anon_huge_mib_end".into(), json!(anon_huge_end));
+    line.insert("thp_enabled".into(), json!(thp_setting("enabled")));
+    line.insert("thp_defrag".into(), json!(thp_setting("defrag")));
     poll_fields(&polls, &mut line);
     // where each phase's long-item polls were held, by the steps their longest item ran between (O214)
     let long_items: Vec<Value> = long_items
