@@ -926,8 +926,142 @@ thread's own frees pay what it owes within microseconds of its falling due, so a
 idle just after. The fourth cell's form of the row met it at a single check. At 1% the budget pays one piece every few
 milliseconds, and every run met it. It is on [the flaky tests' page](../../../docs/src/appendix/flaky-tests.md#single-failures).
 
-**The in-process check and the lab's fifth cell are the measure.** Its predictions are
+**In process**, a short pressed check on europa at `dbdf32d3`: `d100` and `b50`, two rounds each at a 4 GiB node,
+then one round of `b50s1` (the budget renewed at 1%), all through `inproc.sh` (`steps-check/`).
+
+- **At the default 25% no check met anything owed**, in either `b50` round, as the row found: the thread's own frees
+  pay its debt before a check comes. The budget alone made bursts past 100 µs 39.5 a run against `d100`'s 358, none
+  past 500 µs against 57.5, and the longest 304.5 µs against 2,268.
+- **At 1% the payment ran under load.** 6 of the round's 9 checks began a payment and put their eviction off; 689 pieces
+  paid 250.4 MiB, about 372 KiB a piece. No burst passed 500 µs, the longest was 271 µs (one return), and 18 passed
+  100 µs.
+- europa never showed the eviction gap, and one round at a share no node runs at measures nothing. This shows only that
+  a payment in steps holds no poll past one piece's return.
+
+**The lab's fifth cell** is the measure. Its predictions are
 [lab-predictions.md's last section](lab-predictions.md#the-fifth-cell-paid-in-steps), committed before any round.
+
+## On the lab's fifth cell (2026-12-19, paid in steps)
+
+The fourth cell again, with the fork at `178cf74` and the node's payment in steps. One build served both sides, at
+`dbdf32d3` (node `d5cf87ef…`). Side A was today's unit, and side B `MIMALLOC_PURGE_BUDGET=50`.
+
+- **The runs:** a quick pass came first (16:00 UTC; side B alone took the budget). Then eight side-rounds A B B A A B B A
+  at 6 GiB (16:05 to 17:23), then eight at 1350 MiB (17:24 to 18:42).
+- **The hosts** were held and put back, and were identical to their snapshots after each leg. `reef.service` was
+  untouched.
+
+The raw runs are in `../shoal-benchmarks/shoal-spike-scan/results/o219/`: `lab5-quick/`, `lab5/` and `lab5-pressed/`,
+and the in-process check's in `steps-check/`. The reports are:
+
+- the cell, [6 GiB](lab5-report.md) and [1350 MiB](lab5-pressed-report.md);
+- beyond the rows, [6 GiB](lab5-overhead-report.md) and [1350 MiB](lab5-pressed-overhead-report.md);
+- the returns, [6 GiB](lab5-alloc-report.md) and [1350 MiB](lab5-pressed-alloc-report.md);
+- the payments, [6 GiB](lab5-owed-report.md) and [1350 MiB](lab5-pressed-owed-report.md).
+
+### Paid in steps: every pressed node, in pieces of 200 to 385 KiB
+
+| Over both arms at 1350 MiB, a side-round, side B | europa | hyperion | titan |
+| --- | ---: | ---: | ---: |
+| checks that began a payment | 82 [69, 91] | 22 [18, 30] | 54 [27, 74] |
+| pieces | 2,595 [2,089, 3,122] | 1,299 [1,241, 1,646] | 1,754 [1,287, 2,773] |
+| MiB they returned | 976 [839, 1,226] | 255 [237, 280] | 386 [248, 654] |
+| evictions put off | 78 [64, 87] | 22 [18, 30] | 48 [26, 69] |
+| MiB a payment, KiB a piece | 11.9, 385 | 11.6, 201 | 7.1, 225 |
+| the fourth cell's checks and MiB, paid whole | 74, 1,021 | 32, 271 | 28, 311 |
+
+Side A paid nothing, as it owes nothing. At 6 GiB no node was past its memory, so neither side paid or put anything off.
+
+### The bursts under pressure: none past 500 µs
+
+| At 1350 MiB | europa | hyperion | titan |
+| --- | ---: | ---: | ---: |
+| bursts past 500 µs a side-round, A and B | 45 and 0 | 58.5 and 0 [0, 1] | 56.5 and 0 |
+| the fourth cell's B | 16.5 | 15 | 12.5 |
+| longest burst, µs, A and B | 1,780.5 and 144.5 | 2,350 and 406 | 3,123.5 and 416 |
+| the fourth cell's B | 1,818 | 3,184.5 | 3,762.5 |
+| side B's longest single return, µs | 129 | 397 | 408 |
+| bursts past 100 µs, B over A | 0.094 | 0.565 | 0.602 |
+| the fourth cell's | 0.302 | 0.569 | 0.628 |
+
+Every figure but the bursts past 100 µs is disjoint from side A's.
+
+- **The whole payments' long polls are gone.** Side B's longest burst is now its longest single return, under 0.42 ms
+  on every host, against side A's 1.8 to 3.1 ms and the fourth cell's 1.8 to 3.8.
+- **Bursts past 100 µs did not rise** as predicted. On europa they fell to 0.094 of side A's, and on the Zen1 hosts they
+  stayed at the fourth cell's: most pieces return in under 100 µs, and those that do not are the Zen1 single returns
+  every budgeted cell has shown.
+
+### Memory under pressure: side B evicted as in the fourth cell
+
+| At 1350 MiB | europa | hyperion | titan |
+| --- | ---: | ---: | ---: |
+| partitions evicted over both arms, B over A | 1.025 | 1.064 | 1.098, disjoint |
+| the fourth cell's | 1.043 | 1.046 | 1.071, disjoint |
+| side B's medians, the fifth cell and the fourth | 974,806 and 980,537 | 948,812 and 922,198 | 799,984 and 796,852 |
+| side A's | 951,328 and 940,524 | 891,379 and 881,672 | 728,756 and 744,128 |
+| floor checks in insert100, A / B | 5,259.5 / 5,194.5 | 0 / 0 | 0.5 [0, 20] / 368 [0, 470] |
+| resident loaded, B over A | 0.936 | 1.020 | 1.097, disjoint |
+
+- **Putting an eviction off cost nothing seen.** Each host's side-B median lies within the fourth cell's side-B range.
+  The ratios moved with side A's rounds, titan's evicting 2% fewer than in the fourth cell.
+- **Titan's floor checks change sides from cell to cell.** A titan insert100 round either reaches its floor or does
+  not, and the side does not decide it:
+
+  | Cell | Side A's rounds | Side B's rounds |
+  | --- | --- | --- |
+  | third | 0, 1,083, 2,017, 1 | 364, 1,512, 327, 60 |
+  | fourth | 313, 280, 1,299, 335 | 0, 460, 0, 0 |
+  | fifth | 0, 0, 1, 20 | 298, 2, 439, 471 |
+
+  Titan's resident follows: side B's rounds at the floor held 1.097 of side A's this time, against 0.945 in the
+  fourth cell, when side A's were at the floor.
+
+### At 6 GiB: the fourth cell's side B
+
+- **Nothing was paid, put off or evicted** on either side.
+- **Resident:** loaded 1.021, 1.055 and 1.053 of side A's, at rest 1.007, 1.056 and 1.055, disjoint on the Zen1 hosts.
+  The same code read 1.049, 1.023 and 1.038 in the fourth cell, and 1.059 on titan in the third. Criterion 6's 5% sits
+  inside the spread between runs.
+- **Bursts, as the fourth cell's:**
+  - past 500 µs, none on side B, against side A's 9, 53.5 and 51.5;
+  - past 100 µs, 0.104 of side A's on europa and 1.143 and 1.208 on the Zen1 hosts (the fourth cell's 0.143, 1.364 and
+    1.390);
+  - the longest, 0.118, 0.070 and 0.075 of side A's.
+
+### Clients
+
+| Leg | inserts a second, B over A, rw50 and insert100 | insert p99 | get p99 |
+| --- | --- | --- | --- |
+| 6 GiB | 1.011 and 1.007 | 0.997 and 0.983 | 0.957 |
+| 1350 MiB | 0.991 and 1.012 | 1.010 and 0.998 | 0.988 |
+
+### Against the fifth cell's predictions
+
+| Prediction | Held | Reading |
+| --- | --- | --- |
+| 1. `env.txt` shows the budget on side B alone | yes | 1 of the quick pass's 2 side-rounds; every report names it on side B alone |
+| 2. Side A is the fourth cell's, within its ranges on each host | no, as written | Three quarters of side A's medians fall within the fourth cell's ranges, the rest mostly by a few percent. The largest is hyperion's longest burst at 6 GiB, 5,687 µs against 2,826 to 5,080 |
+| 3. At 6 GiB side B is the fourth cell's B | yes | No payment or deferral; resident 1.021 to 1.055; on the Zen1 hosts more bursts past 100 µs than side A's (1.143 and 1.208), none past 500 µs |
+| 4. Pieces at least four times the payments, deferrals above 0 and at most the payments | yes | Pieces 32, 59 and 32 times the payments; deferrals 78 of 82, 22 of 22 and 48 of 54; side A none |
+| 5. Evictions within 5% on europa and hyperion, 1.00 to 1.08 on titan | no | europa 1.025, held; hyperion 1.064 and titan 1.098 (disjoint), missed. Side B's own evictions are within the fourth cell's ranges |
+| 6. Floor checks in insert100 on titan and hyperion within side A's range | no | hyperion 0 and 0, held; titan 368 against side A's 0 to 20, as above |
+| 7. Bursts past 500 µs at most a third of side A's, the longest at most 0.4 of it | yes | None past 500 µs but one round's one on hyperion; the longest 0.081, 0.173 and 0.133. Past 100 µs fewer than predicted: 0.094 on europa, 0.565 and 0.602 on the Zen1 hosts |
+| 8. Clients do not move | yes | As above |
+
+By the predictions' own test, paying in steps is enough. Prediction 7 held, and prediction 5 missed by less than the
+fourth cell's ranges: side B evicted what it did there.
+
+### O219's lab criteria, on the fifth cell
+
+| Criterion | Met | Reading |
+| --- | --- | --- |
+| 6. Resident at 6 GiB within 5% of side A's, every host | no, this run | Loaded 1.021, 1.055 and 1.053; at rest 1.007, 1.056 and 1.055 |
+| 7. No node evicts for its memory at 6 GiB on side B | yes | None on either side |
+| 8. Clients within the bound, both legs | yes | As above |
+| 9. Evictions at 1350 MiB within 5%, no floor check side A's rounds did not make | no | europa 1.025, met; hyperion 1.064; titan 1.098, disjoint, with its floor checks |
+| 10. Bursts past 100 µs at most a quarter of side A's, both legs | no | 6 GiB: europa 0.104, the Zen1 hosts 1.143 and 1.208; 1350 MiB: 0.094, 0.565 and 0.602 |
+| 16. At 1350 MiB bursts past 500 µs at most a third of side A's, the longest under side A's | yes | None past 500 µs but one; the longest 0.081 to 0.173 of side A's |
 
 ## What it leaves
 
@@ -965,4 +1099,10 @@ milliseconds, and every run met it. It is on [the flaky tests' page](../../../do
   and 1.39 times side A's bursts past 100 µs. ~~What comes next is the user's to choose.~~ **The user chose to pay it in
   steps** (2026-12-19): [the fork's `178cf74` and the node's payment](#paid-in-steps-the-forks-178cf74-the-users-choice),
   a piece a poll with the eviction put off a check, measured on the lab's fifth cell.
+  [The fifth cell](#on-the-labs-fifth-cell-2026-12-19-paid-in-steps) took back what the fourth traded away: at
+  1350 MiB no burst passed 500 µs on any host but one, and side B's longest was a single return of 0.14 to 0.42 ms
+  against side A's 1.8 to 3.1. Side B evicted what it did in the fourth cell, though against this cell's side A that
+  read 1.025, 1.064 and 1.098 (titan disjoint). What is left is what the budget does in every cell: on the Zen1 hosts
+  single returns past 100 µs (1.14 and 1.21 of side A's bursts past 100 µs at 6 GiB), titan's evictions past 5%, and a
+  resident at 6 GiB at the edge of 5% (1.055 and 1.053 this run). What comes next is the user's to choose.
 - **O214's criterion still waits on it.**
