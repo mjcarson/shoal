@@ -632,7 +632,15 @@ Since O192:
   ([O195](../appendix/optimizations.md#o195-a-shard-returns-what-it-freed-to-the-kernel-in-bursts-of-milliseconds))
   and first touches
   ([O218](../appendix/optimizations.md#o218-a-shards-poll-faults-in-huge-pages-for-tens-of-milliseconds)), wherever
-  they landed, and none was left of the commit's own work.
+  they landed, and none was left of the commit's own work. At the node's setting what a merge leaves past 1 ms is
+  each one item made long by what ran inside it
+  ([O215](../appendix/optimizations.md#o215-a-merges-step-sees-its-goals-timer-up-to-a-millisecond-late-on-a-saturated-shard)):
+  a huge-page fault's direct compaction while the host compacts
+  ([O218](../appendix/optimizations.md#o218-a-shards-poll-faults-in-huge-pages-for-tens-of-milliseconds)), up to
+  137 ms; mimalloc's collection at its ceiling, about a millisecond; and the compactor's map of a job's partitions
+  doubling as a job outgrows it, once a shard after a start
+  ([O238](../appendix/optimizations.md#o238-a-merges-map-of-a-jobs-partitions-grows-by-doubling-inside-one-item)). No step
+  between items splits any of them.
 
 What it costs is a merge's wall: it now takes its share of a busy shard in steps, where it once
 held the shard until it suspended. `faults::hold_merge_yields` runs a node as before O192, in

@@ -64,7 +64,7 @@ pub fn merge_step() -> impl std::future::Future<Output = ()> {
 /// ([O214](../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll))
 ///
 /// A load when nothing measures, and a read of the clock through the vDSO when something does: no kernel entry,
-/// which would move how late a poll sees its goal's timer
+/// which a trace of the thread's time in the kernel, as O215's, would count as the kernel's
 /// ([O215](../../../docs/src/appendix/optimizations.md#o215-a-merges-step-sees-its-goals-timer-up-to-a-millisecond-late-on-a-saturated-shard)).
 /// For a merge's step that yields some other way, as a declared order's follow does, and after each await of a map's
 /// commit, so a long settle poll names the stretch between two of its awaits.

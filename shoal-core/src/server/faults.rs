@@ -3164,7 +3164,9 @@ static MERGE_PHASE_LONGEST: [AtomicU64; MERGE_PHASES] = [NO_POLLS; MERGE_PHASES]
 /// ([O214](../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll)).
 /// The thread's clock counts what the kernel charges it, and a kernel without `CONFIG_IRQ_TIME_ACCOUNTING` charges it
 /// the interrupts and softirqs that ran while it was on its cpu, so a stall of the core inside an item counts too:
-/// O214's runs found every poll past 1 ms of every phase so (O215).
+/// O214's runs found every poll past 1 ms of every phase so, and O215's trace what ran inside them at a node's
+/// allocator setting: a huge-page fault's compaction, mimalloc's collection or a map's doubling, interrupts 1 to 2% of
+/// their cpu.
 static MERGE_PHASE_PAST_1MS_LONG_ITEM: [AtomicU64; MERGE_PHASES] = [NO_POLLS; MERGE_PHASES];
 
 /// The longest item of the polls past 100 µs of their own cpu that ran in each phase, by its wall, in nanoseconds

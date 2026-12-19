@@ -1,0 +1,14 @@
+// O215: every hashbrown table growth in one binary, past 200 µs, by its thread and end.
+//
+// Run as root beside the binary, which a uprobe on its path reaches in any process running it:
+//   bpftrace -o rehash.out o215-rehash.bt <binary>
+// (the run of 2026-12-19 named the harness's binary in place of $1). Each line is
+//   R <end µs on the monotonic clock, cut to 32 bits> <tid> <µs> <probe>
+// %d prints the end's low 32 bits of µs, so rehash-report.py joins it to a poll's end modulo 2^32. A rehash is
+// hashbrown's reserve_rehash, which a table runs when an insert finds it full: it allocates the next size and moves
+// every entry. The linker folds the rehashes of tables whose entries share a size and a hasher, so a symbol may name
+// another table of the same layout.
+uprobe:$1:*reserve_rehash* { @s[tid] = nsecs; }
+uretprobe:$1:*reserve_rehash* /@s[tid]/ { $d = (nsecs - @s[tid]) / 1000; if ($d > 200) { printf("R %d %d %d %s\n", nsecs / 1000, tid, $d, probe); } delete(@s[tid]); }
+interval:s:170 { exit(); }
+END { clear(@s); }

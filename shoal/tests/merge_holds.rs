@@ -39,10 +39,10 @@
 //! every step of a merge marks the clock while its polls are timed, so each phase's figures carry its polls past 1 ms
 //! whose longest item, the wall between two steps less the poll's time off its cpu, passed the merge queue's goal
 //! (`past_1ms_long_item`), a poll one item held on its thread's own clock rather than one whose items were each
-//! short, and its longest item (`longest_item_ns`). O214's runs found every poll past 1 ms of every phase so, the
-//! late timer
+//! short, and its longest item (`longest_item_ns`). O214's runs found every poll past 1 ms of every phase so, none a
+//! step run on past a late timer as
 //! [O215](../../docs/src/appendix/optimizations.md#o215-a-merges-step-sees-its-goals-timer-up-to-a-millisecond-late-on-a-saturated-shard)
-//! reads them as among them, and most of them O194's collection: at the node's ceiling a phase's polls past 1 ms
+//! first read them, and most of them O194's collection: at the node's ceiling a phase's polls past 1 ms
 //! fell by nine in ten and more. Each long poll names the two steps its longest item ran between (`long_items`). A fourth side, `mapheld`, holds the archive map's commit to its form
 //! before O214 (`faults::hold_map_commit_steps`): a flush's entries taken out of the delta in one loop, and every
 //! run's footer written whole and read back. Each line's `long_items` names, by phase, the two steps each long-item

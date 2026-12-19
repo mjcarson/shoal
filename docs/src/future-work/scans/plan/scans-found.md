@@ -2548,12 +2548,92 @@ nodes:
           after: [0.5, 0, 2]
   - id: "O215"
     title: "O215 A merge's step sees its goal's timer up to a millisecond late on a saturated shard"
+    status: "done"
     optional: true
     helps: ["O192"]
     docs: ["../../../appendix/optimizations.md#o215-a-merges-step-sees-its-goals-timer-up-to-a-millisecond-late-on-a-saturated-shard"]
     description:
       why: "With a step after every item, a merge's polls still ran 1.0 to 1.5 ms of their own cpu at 256 in flight in every phase, each one item past the goal on the thread's clock; most were mimalloc's heap collection at its default (O194), which the harness ran and no node does."
-      what: "A merge's polls past 1 ms at a node's allocator setting are measured against O192's and what is left of them attributed, and they end within the goal and an item on a saturated shard, or the reason they cannot is recorded."
+      what: "Measured at a node's allocator setting: a merge's polls past 1 ms are 34 a run at 256 in flight against held's 647.5, and each left is one item made long by what ran inside it, a huge-page fault's compaction, mimalloc's collection or a map's doubling, which no step can split."
+      details: "Found by O192's in-process A/B on europa (2026-12-07), whose harness set MIMALLOC_PURGE_DELAY but not MIMALLOC_GENERIC_COLLECT. O214's runs (2026-12-18) named each long poll's longest item by its steps: one item past the goal on the thread's own clock, never a step run on past a late timer. Measured on 2026-12-19 at d244f07a (shoal-spike-scan/results/o215/README.md), O192's sides in one binary at a node's allocator setting with O219's budget, eight rounds at 32 and 256: a merge's polls past 1 ms were 34 [18, 436] a run at 256 against held's 647.5 [582, 724], and 1.5 [0, 138] at 32 against 232 [222, 249]. Attributed by eight rounds at 256, each poll past 1 ms kept whole (faults::merge_long_polls) and joined by its thread and monotonic end to o215-polls.bt's trace of the shards' cpus, all 278 joined: round 1's 163 were 155 huge-page faults, 79% of their cpu direct compaction (O218); of rounds 2 to 8's 115, 58 were huge-page faults while the host compacted (none from round 6), 30 mimalloc's collection at its ceiling (0.9 to 1.4 ms each, O194) and 27 the merge's own work; interrupts and softirqs were 1 to 2% of their cpu. The own work is one apply item a shard a run, the compactor's map of a job's partitions doubling, named by a uprobe on reserve_rehash and perf's samples by thread and interval, filed as O238; the same probe found a shard's eviction list and a tablet's map doubling in one foreground poll of up to 136 and 62 ms, filed as O239. Decided with the user (2026-12-19): a stretch of the merge's own work is filed as a node, not stepped here."
+    acceptance:
+      - kind: "performance"
+        text: "In process on europa (what_a_merge_holds, 256 in flight), a merge's polls past 1 ms of their own cpu under a tenth of O192's (merge-polls-past-1ms)"
+        metric: "merge-polls-past-1ms"
+        at-most: 67.9
+    performance:
+      labels: ["held, the merges' steps held", "on"]
+      note: "In process on europa, what_a_merge_holds through o215/inproc.sh at d244f07a (2026-12-19): four shards, new 1 KiB partitions, a 10 s warmup and a 30 s window, held (faults::hold_merge_yields, the tree before O192) and on alternating in one binary, eight rounds at each depth, a node's allocator setting (MIMALLOC_GENERIC_COLLECT=1000000, MIMALLOC_PURGE_DELAY=100, MIMALLOC_PURGE_BUDGET=50); medians and ranges a run. merge-polls-past-1ms is at 256 in flight, its target a tenth of O192's on, 679."
+      metrics:
+        - name: "merge polls past 1 ms a run, 256 in flight, a node's allocator setting"
+          key: "merge-polls-past-1ms"
+          before: [647.5, 582, 724]
+          after: [34, 18, 436]
+        - name: "merge polls past 1 ms a run at 32 in flight"
+          key: "merge-polls-past-1ms-32"
+          before: [232, 222, 249]
+          after: [1.5, 0, 138]
+        - name: "longest merge poll at 256 in flight, µs of its own cpu"
+          key: "merge-poll-longest-us-256"
+          before: [95287, 23125, 149029]
+          after: [52456, 44847, 94601]
+        - name: "longest merge poll at 32 in flight, µs of its own cpu"
+          key: "merge-poll-longest-us-32"
+          before: [19179, 16602, 37459]
+          after: [2434, 622, 41052]
+        - name: "inserts a second at 256 in flight"
+          key: "inserts-per-sec-256"
+          better: "higher"
+          before: [111129, 104456, 118450]
+          after: [115704, 101038, 118334]
+        - name: "inserts a second at 32 in flight"
+          key: "inserts-per-sec-32"
+          better: "higher"
+          before: [51360, 50058, 52876]
+          after: [53235, 51072, 54109]
+        - name: "insert p99.9 at 256 in flight, ms"
+          key: "insert-p999-ms-256"
+          unit: "ms"
+          before: [40.62, 37.98, 45.08]
+          after: [12.22, 11.69, 40.83]
+        - name: "insert p99.9 at 32 in flight, ms"
+          key: "insert-p999-ms-32"
+          unit: "ms"
+          before: [12.27, 11.59, 18.56]
+          after: [5.921, 5.635, 6.799]
+        - name: "a merge job at 256 in flight, ms"
+          key: "merge-job-ms-256"
+          unit: "ms"
+          before: [199.2, 192.2, 206.4]
+          after: [293.9, 283.4, 334.9]
+        - name: "a merge job at 32 in flight, ms"
+          key: "merge-job-ms-32"
+          unit: "ms"
+          before: [132.7, 129.6, 137.7]
+          after: [164.9, 162.4, 182.7]
+  - id: "O238"
+    title: "O238 A merge's map of a job's partitions grows by doubling inside one item"
+    optional: true
+    helps: ["O192"]
+    docs: ["../../../appendix/optimizations.md#o238-a-merges-map-of-a-jobs-partitions-grows-by-doubling-inside-one-item"]
+    description:
+      why: "At a node's allocator setting every merge poll past 1 ms in the apply phase, one a shard a run at 256 in flight, is the compactor's map of a job's partitions rehashing all it holds as a job outgrows it, 1.2 to 5.2 ms in one item."
+      what: "A job's map of partitions has room for the job before its apply inserts into it, so no apply item rehashes it and apply keeps no poll past 1 ms."
+      details: "Found by O215's attribution (2026-12-19, shoal-spike-scan/results/o215/README.md): in each of 16 runs at 256 the apply phase's polls past 1 ms were four, one a shard, each one item between two of apply's steps (compactor.rs:1905), mostly user time. A uprobe on hashbrown's reserve_rehash (o215-rehash.bt) found a rehash in each, returning 9 or 10 µs before the poll ended on its thread, and perf's samples inside each named HashMap<u64, UnsortedPartition<_>>::insert and its rehash. The map, the compactor's loaded, is made with room for 1,000 partitions (fs.rs:404) and keeps what it grows to, so its largest doubling lands once a table a shard after a start; the linker folds its rehash with a HashMap<u64, HashSet<_>>'s, which both tools name."
+    acceptance:
+      - performance: { text: "In process on europa (what_a_merge_holds, 256 in flight, o215/inproc.sh at a node's allocator setting), the apply phase's polls past 1 ms of their own cpu 0 a run at the median, where O215 found 4, one a shard (merge-apply-polls-past-1ms)" }
+      - performance: { text: "A merge job's wall at 256 in flight within 5% of before's (merge-job-ms-256)" }
+  - id: "O239"
+    title: "O239 A shard's eviction list and resident maps grow by doubling in one poll"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o239-a-shards-eviction-list-and-resident-maps-grow-by-doubling-in-one-poll"]
+    description:
+      why: "On a shard's thread its eviction list rehashed 27.8 to 135.7 ms in one call at a doubling near a million partitions, and a tablet's resident map 13.7 to 61.6 ms, each in one poll of whatever inserted, beside an insert's longest of 146.8 ms."
+      what: "A shard's eviction list and its tablets' maps grow without holding a poll past 1 ms, so no write waits behind a doubling."
+      details: "Found by O215's probe of hashbrown's growth (2026-12-19, one round of what_a_merge_holds at 256 in flight with o215-rehash.bt, shoal-spike-scan/results/o215/README.md): the eviction list is memory::EvictionList's LruCache keyed by table and partition, a tablet's map its MaybeLoaded partitions by key, 19 and 10 rehashes past 1 ms in the run. In O215's A/B the inserts' longest at 256 was 59.9 to 148.4 ms on on, which these likely are, joined in the one run only. O109 priced a tablet's map doubling against a load's rate."
+    acceptance:
+      - performance: { text: "In process on europa (what_a_merge_holds, 256 in flight, o215-rehash.bt on its binary), no rehash of a shard's eviction list or a tablet's map past 1 ms in one call (shard-map-rehashes-past-1ms)" }
+      - performance: { text: "The inserts' longest at 256 in flight below before's, the ranges apart (insert-max-ms-256)" }
   - id: "O218"
     title: "O218 A shard's poll faults in huge pages for tens of milliseconds"
     optional: true
@@ -2561,8 +2641,8 @@ nodes:
     docs: ["../../../appendix/optimizations.md#o218-a-shards-poll-faults-in-huge-pages-for-tens-of-milliseconds"]
     description:
       why: "In process on europa a merge poll held its shard 45 to 151 ms, nearly all the kernel's with hundreds to thousands of faults inside, in 16 of 20 runs on mimalloc's huge-page arenas, and none past 3.8 ms without them."
-      what: "What holds those polls is attributed (THP compaction in a fault is the suspect, not established) and either a lever bounds them beside the cell's tails or O157's choice to keep huge pages is confirmed."
-      details: "Found by O195's sweep (2026-12-10, `shoal-spike-scan/results/o195/README.md`), each run a process of its own, so its heap started cold. In the same run as a 70 ms merge poll an arena's reservation, `madvise(MADV_HUGEPAGE)` of 1 GiB, took 66.9 ms on a shard's cpu, likely waiting for the mmap lock behind the same fault. europa runs THP `madvise` with `defrag` at `madvise`. Bears on O157 (huge pages measured and kept, 2026-11-06, since without them the foreground's tails lost on the lab). O214's last settle polls are among those it raises: with mimalloc's purge off, one 64 KiB step of a merge's filter zeroed held 7.0 ms of mostly system time with 64 faults (2026-12-18)."
+      what: "What holds those polls is attributed (THP compaction in a fault, established by O215's trace) and either a lever bounds them beside the cell's tails or O157's choice to keep huge pages is confirmed."
+      details: "Found by O195's sweep (2026-12-10, `shoal-spike-scan/results/o195/README.md`), each run a process of its own, so its heap started cold. In the same run as a 70 ms merge poll an arena's reservation, `madvise(MADV_HUGEPAGE)` of 1 GiB, took 66.9 ms on a shard's cpu, likely waiting for the mmap lock behind the same fault. europa runs THP `madvise` with `defrag` at `madvise`. Bears on O157 (huge pages measured and kept, 2026-11-06, since without them the foreground's tails lost on the lab). O214's last settle polls are among those it raises: with mimalloc's purge off, one 64 KiB step of a merge's filter zeroed held 7.0 ms of mostly system time with 64 faults (2026-12-18). Attributed by O215's trace (2026-12-19, shoal-spike-scan/results/o215/README.md) at a node's allocator setting: in a session's first run 155 of 163 merge polls past 1 ms at 256 in flight were huge-page faults, 79% of their cpu direct compaction (try_to_compact_pages) and 19% direct reclaim; in the seven runs after, 58 of 115, while the host compacted, the longest a settle poll of 137 ms with one fault. The kernel stack and the side without huge pages its criterion names were not taken."
     acceptance:
       - feature: "The long polls are attributed: `/proc/vmstat`'s compaction and THP fault counters around each run and a long poll's kernel stack, in the same harness at 100 ms with and without huge pages"
   - id: "O219"
