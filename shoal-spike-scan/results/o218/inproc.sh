@@ -30,6 +30,15 @@
 #   QUICK=1 TRACE=1 ORDER="huge small defer" NAME_SUFFIX=-traced sh inproc.sh
 #   NAME=ab sh inproc.sh                                           # the A/B: four processes a side, three runs each
 #   TRACE=1 ORDER="huge small defer" NAME=traced sh inproc.sh      # the attribution
+#   FILL_BLOCKS=800 NAME=abfill sh inproc.sh                       # the A/B, each process begun on a host made full
+#
+# A side's stall needs the host's free 2 MiB blocks used up: a fault that finds one takes it without compacting. So
+# with FILL_BLOCKS set, before each process the host's page cache is filled from files of FILL_DIRS (the Optane's
+# build trees, never a store's data), each read once, until its free 2 MiB blocks (buddyinfo's order 9 and twice its
+# order 10) are no more than FILL_BLOCKS, as europa holds them when its cache is full. It only reads, so what it
+# fills is the host's to reclaim. A process's exit gives its memory back and a `defer` process's fallbacks wake
+# kswapd and kcompactd, which leave the next process a host of free huge pages unless it is filled again (O218's
+# first A/B, 2026-12-19). The runs stop if the host's swap in use passes FILL_SWAP_MIB.
 set -u
 export PATH=/home/mcarson/.cargo/bin:/home/mcarson/.local/bin:$PATH
 REPO=/home/mcarson/projects/claude/shoal
@@ -44,6 +53,9 @@ SECS=${SECS:-30}
 REST=${REST:-20}
 NAME=${NAME:-runs}
 TRACE=${TRACE:-0}
+FILL_BLOCKS=${FILL_BLOCKS:-}
+FILL_DIRS=${FILL_DIRS:-/optane/shoal-target /optane/shoal-target-fp /optane/shoal-target-o164 /optane/shoal-target-o200a}
+FILL_SWAP_MIB=${FILL_SWAP_MIB:-7680}
 if [ "${QUICK:-0}" = 1 ]; then
     ROUNDS_EACH=1 WARMUP=3 SECS=8 REST=2 NAME=quick${NAME_SUFFIX:-}
 fi
@@ -80,6 +92,33 @@ defrag_now() {
 free_blocks() {
     awk '{ n += $14 + 2 * $15 } END { print n }' /proc/buddyinfo
 }
+# the host's memory as a note reads it: free, cached and swap in use, in MiB
+memory_now() {
+    awk '/^MemFree:/ { f = $2 } /^Cached:/ { c = $2 } /^SwapTotal:/ { t = $2 } /^SwapFree:/ { s = $2 }
+        END { printf "free %d MiB, cached %d MiB, swap used %d MiB", f / 1024, c / 1024, (t - s) / 1024 }' /proc/meminfo
+}
+# the host's swap in use, in MiB
+swap_used() {
+    awk '/^SwapTotal:/ { t = $2 } /^SwapFree:/ { s = $2 } END { print int((t - s) / 1024) }' /proc/meminfo
+}
+# the host's page cache filled from the next files of the list, each read once, until its free 2 MiB blocks are no
+# more than FILL_BLOCKS or every file has been read once; where the list stopped is kept for the next fill
+fill() {
+    [ -n "$FILL_BLOCKS" ] || return 0
+    list=$OUT/fill-files.txt
+    [ -s "$list" ] || find $FILL_DIRS -type f -size +8M 2> /dev/null > "$list"
+    total=$(wc -l < "$list")
+    next=$(cat "$OUT/fill-next.txt" 2> /dev/null || echo 1)
+    before=$(free_blocks)
+    files=0
+    while [ "$(free_blocks)" -gt "$FILL_BLOCKS" ] && [ "$files" -lt "$total" ]; do
+        cat "$(sed -n "${next}p" "$list")" > /dev/null 2>&1
+        next=$((next % total + 1))
+        files=$((files + 1))
+    done
+    echo "$next" > "$OUT/fill-next.txt"
+    note "filled: $files files read, free 2 MiB blocks $before to $(free_blocks), $(memory_now)"
+}
 for side in $ORDER; do side_env "$side" > /dev/null || exit 1; done
 was=$(cat /sys/devices/system/cpu/cpu1/cpufreq/scaling_governor)
 was_defrag=$(defrag_now)
@@ -102,7 +141,7 @@ restore() {
     note "restored: defrag $(defrag_now), governor $(cat /sys/devices/system/cpu/cpu1/cpufreq/scaling_governor), shoal-tmdb $(systemctl is-active shoal-tmdb), reef $(systemctl is-active reef)"
 }
 cd "$REPO"
-note "$NAME at $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- shoal shoal-core shoal-proto shoal-derive || echo " with changes, diff sha256 $(git diff HEAD -- shoal shoal-core shoal-proto shoal-derive | sha256sum | cut -c1-16)"): order $ORDER, depth $DEPTH, $ROUNDS_EACH runs a process, ${WARMUP}s + ${SECS}s, rest ${REST}s, trace $TRACE, mimalloc's collection every ${MIMALLOC_GENERIC_COLLECT:-1000000} slow allocations and its purge ${MIMALLOC_PURGE_DELAY:-100} ms after a free from a budget of ${MIMALLOC_PURGE_BUDGET:-50} µs, defrag $was_defrag, free 2 MiB blocks $(free_blocks), swap used $(free -m | awk '/^Swap/ { print $3 }') MiB, reef $(systemctl is-active reef)"
+note "$NAME at $(git rev-parse --short HEAD)$(git diff --quiet HEAD -- shoal shoal-core shoal-proto shoal-derive || echo " with changes, diff sha256 $(git diff HEAD -- shoal shoal-core shoal-proto shoal-derive | sha256sum | cut -c1-16)"): order $ORDER, depth $DEPTH, fill to ${FILL_BLOCKS:-none} free 2 MiB blocks, $ROUNDS_EACH runs a process, ${WARMUP}s + ${SECS}s, rest ${REST}s, trace $TRACE, mimalloc's collection every ${MIMALLOC_GENERIC_COLLECT:-1000000} slow allocations and its purge ${MIMALLOC_PURGE_DELAY:-100} ms after a free from a budget of ${MIMALLOC_PURGE_BUDGET:-50} µs, defrag $was_defrag, free 2 MiB blocks $(free_blocks), swap used $(free -m | awk '/^Swap/ { print $3 }') MiB, reef $(systemctl is-active reef)"
 # the binary, built before anything is held, and copied aside
 CARGO_TARGET_DIR=$TARGET cargo test --release -p shoal --test merge_holds --no-run > "$OUT/build-$NAME.log" 2>&1 || { echo "the build failed"; exit 1; }
 BIN=$(sed -n 's/.*Executable tests\/merge_holds.rs (\(.*\))/\1/p' "$OUT/build-$NAME.log" | tail -1)
@@ -128,10 +167,14 @@ for side in $ORDER; do
     at=$((at + 1))
     run=$RUNS/$at-$side
     rm -rf "$DATA"; mkdir -p "$DATA"
+    # never on a host whose swap is near full
+    [ "$(swap_used)" -le "$FILL_SWAP_MIB" ] || { note "$at $side: swap used $(swap_used) MiB, past $FILL_SWAP_MIB: stopped"; exit 1; }
+    # the host's cache filled, so its free huge-page blocks are as a full cache leaves them
+    fill
     # the host's defrag for the side, read back
     echo "$(side_defrag "$side")" | sudo -n tee "$DEFRAG" > /dev/null
     [ "$(defrag_now)" = "$(side_defrag "$side")" ] || { note "$at $side: defrag reads $(defrag_now)"; exit 1; }
-    note "$at $side: defrag $(defrag_now), free 2 MiB blocks $(free_blocks)"
+    note "$at $side: defrag $(defrag_now), free 2 MiB blocks $(free_blocks), $(memory_now)"
     # the process, started stopped where it is traced, so its pid is known and traced before it runs a line of its own
     # shellcheck disable=SC2046,SC2016
     sh -c 'if [ "$0" = 1 ]; then kill -STOP $$; fi; shift; exec "$@"' "$TRACE" _ env $(side_env "$side") \

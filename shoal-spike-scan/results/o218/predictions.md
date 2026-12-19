@@ -40,3 +40,17 @@ poll open past 1 ms):
    huge-page faults hold is the 2 MiB page's zeroing (`clear_page_erms` or `kernel_init_pages`), under 1 ms each.
 9. **`small`'s long polls are O215's rest.** None is named for huge-page faults: mimalloc's collection and the apply
    stretch's rehash (O238), as O215 found.
+
+## Added before the filled rounds (2026-12-19)
+
+The first A/B (`NAME=ab`) let the host's state drift: its first three processes began with 1,072 to 1,357 free 2 MiB
+blocks and its last nine with about 4,000, after the first `defer` process's fallbacks had woken kswapd and
+kcompactd. Only process 1, a `huge` one, compacted. So the A/B and the trace run again with `FILL_BLOCKS=800`: before
+each process the host's page cache is filled from the Optane's build trees until its free 2 MiB blocks are no more than
+800, as europa held them at this session's start. A quick pass so filled gave `huge` 335 merge polls past 1 ms with
+1,398 compaction stalls and 86% of its long polls' stack samples in compaction, and `defer` and `small` none.
+Predictions 1 to 9 are graded on the filled runs (`abfill`, `tracedfill`), and the unfilled ones are reported beside
+them. One more:
+
+10. **Filled, every `huge` process's first run stalls.** Each of the four has merge polls past 10 ms and compaction
+    stalls in its window, and no `defer` or `small` run has either.
