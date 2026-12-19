@@ -366,16 +366,143 @@ which no budget can split, `d100`'s longest single return that evening being 340
 | At 4 GiB, evictions within 5% | Held: 0.984 |
 | At 4 GiB, no check past the floor | Held |
 
+## On the lab's second cell (2026-12-19, the fork priced per call and per unit)
+
+The same cell, legs and tracing as the first, to measure the fork's `51a7662` on the hosts whose call is the cost.
+[Its predictions](lab-predictions.md#the-second-cell-a-return-priced-per-call-and-per-unit) were committed before any
+round (`63329833`).
+
+- **One build for both sides,** at `63329833` (node `8930c0b0…`), the fork at `51a7662`. Side A is today's unit,
+  side B takes `MIMALLOC_PURGE_BUDGET=50` through the drop-in. `env.txt` showed the budget on every node of side B's
+  rounds and on none of side A's, in both legs.
+- **When:** a quick pass from 23:54 UTC on 2026-12-18, the 6 GiB leg from 23:59 to 01:17, and the leg at 1350 MiB a
+  node from 01:17 to 02:36.
+- **The hosts** were held and put back, and were identical to their snapshots after each leg. `reef.service` was
+  untouched.
+
+The raw runs are in `../shoal-benchmarks/shoal-spike-scan/results/o219/`: `lab2-quick/`, `lab2/` and
+`lab2-pressed/`. The reports at 6 GiB are [the cell](lab2-report.md), [beyond the rows](lab2-overhead-report.md)
+and [the returns](lab2-alloc-report.md). At 1350 MiB they are [the cell](lab2-pressed-report.md),
+[beyond the rows](lab2-pressed-overhead-report.md) and [the returns](lab2-pressed-alloc-report.md). Medians over the
+four side-rounds a side, the range beside each.
+
+### The bursts: cut on every host, but by less than the first cell's on the Zen1 hosts
+
+Bursts of returns past 100 µs over a side-round's two measured arms (240 s):
+
+| Host | 6 GiB, 100 ms | 6 GiB, b50 | B / A | 1350 MiB, 100 ms | 1350 MiB, b50 | B / A |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| europa | 48 [45, 51] | 3 [1, 6] | 0.062 | 109 [103, 123] | 9.5 [9, 10] | 0.087 |
+| hyperion | 250 [220, 262] | 79 [72, 96] | 0.316 | 193.5 [182, 200] | 60 [50, 70] | 0.310 |
+| titan | 245.5 [233, 263] | 74 [68, 87] | 0.301 | 162.5 [147, 175] | 62.5 [58, 83] | 0.385 |
+
+| Longest burst a side-round, µs | europa | hyperion | titan |
+| --- | ---: | ---: | ---: |
+| 6 GiB, 100 ms | 1,214 | 4,568 | 4,658 |
+| 6 GiB, b50 | 116 | 300 | 372 |
+| 1350 MiB, 100 ms | 1,344 | 3,283 | 3,032 |
+| 1350 MiB, b50 | 136 | 502 | 440 |
+
+- **The long runs are gone again.** Side A's Zen1 shards made 176 runs of more than one return past 100 µs a
+  side-round at 6 GiB, and about 54 bursts past 500 µs. Side B made 1.5 to 3 at the medians.
+- **Every burst of side B's past 500 µs was a single return:** 6 at 6 GiB, all on titan and hyperion, and 7 at
+  1350 MiB, one of them europa's, each of 64 KiB to 1,984 KiB.
+- **But on titan and hyperion side B kept 0.30 to 0.39 of side A's bursts past 100 µs,** where the first cell's kept
+  0.13 to 0.24. What is left past 100 µs is single returns, and the new price's are longer: 29 µs at the mean on a Zen1
+  host, against the first cell's 18 µs. So more of them cross 100 µs.
+
+### Memory: as in the first cell
+
+| Figure, B / A (ranges disjoint?) | europa | hyperion | titan |
+| --- | ---: | ---: | ---: |
+| 6 GiB, resident loaded | 1.026 (yes) | 1.137 (yes) | 1.132 (yes) |
+| 6 GiB, resident at rest | 1.025 (yes) | 1.137 (yes) | 1.130 (yes) |
+| 6 GiB, beyond rows and indexes, insert100 | 1.044 (yes) | 1.282 (yes) | 1.271 (yes) |
+| 6 GiB, MiB returned a second, rw50 / insert100 | 0.984 / 0.912 | 0.688 / 0.559 | 0.656 / 0.605 |
+| 1350 MiB, partitions evicted over both arms | 1.048 (no) | 1.149 (no) | 1.227 (yes) |
+| 1350 MiB, evicted a thousand rows acked, insert100 | 0.931 (yes) | 1.256 (yes) | 1.228 (yes) |
+| 1350 MiB, floor checks in insert100, A / B | 5,246 / 5,247.5 | 0 / 1,442 | 84.5 / 1,553.5 |
+
+- **At 6 GiB titan and hyperion held about 210 MiB more** with the budget: 1,583 against 1,800 MiB loaded on
+  hyperion, and 1,583 against 1,792 on titan. That is 13 to 14%, the ranges disjoint, where the first cell read 11 to
+  12%. europa held 2.6% more, disjoint but within the gate. No node evicted on either side.
+- **Under pressure the Zen1 hosts evicted 15 to 23% more** over both arms, and 23 to 26% more a thousand rows acked in
+  insert100, disjoint. hyperion checked its floor in insert100 on side B alone, as in the first cell, and titan's side B
+  checked past side A's range.
+- **What a client sees did not move.**
+  - Inserts a second read 0.997 to 1.019.
+  - The insert p99 read 0.959 to 0.993.
+  - The get p99 read 1.029 at 6 GiB and 0.962 under pressure, and the get p99.9 0.971 and 0.950.
+
+### Why: a Zen1 host's pieces are still small
+
+| Per return, every traced second | europa, 100 ms | europa, b50 | Zen1, 100 ms | Zen1, b50 | Zen1, b50, first cell |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 6 GiB, mean size | 822 KiB | 601 KiB | 451 KiB | 246 KiB | 104 KiB |
+| 6 GiB, mean time | 15.4 µs | 13.5 µs | 30.8 µs | 29.2 µs | 18 µs |
+| 1350 MiB, mean size | 559 KiB | 428 KiB | 325 KiB | 182 KiB | |
+
+- **The new price made a Zen1 return 2.4 times the first cell's, and still about half of side A's.** Over the arms'
+  windows it was 131 to 138 KiB in insert100 and 357 to 421 KiB in rw50. The prediction asked for at least 400 KiB, and
+  the price meant one return of about 30 units, near 2 MiB.
+- **Side B's slow returns are mostly one unit.** Of side B's single returns past 50 µs on titan and hyperion at 6 GiB,
+  11,781 of 19,408 were one 64 KiB unit. Side A made 3,685 such returns, so side B made 3.2 times as many, with 1.17
+  times side A's returns.
+- **The likely cause is the price itself, not yet read off a node.**
+  - A Zen1 call alone often takes 50 µs or more, one unit included: 53 to 56% of side A's single returns past 50 µs
+    were one unit.
+  - Each such return teaches the price a call near the budget. A return is taken at up to twice its price, so a run of
+    slow ones raises the price at every step.
+  - Once a call's part reaches the budget less a unit, a whole budget buys one unit and no more.
+  - Returns all of one unit no longer spread their units, so the fit keeps its split and only scales it. The price can
+    stay there.
+- **So side B returned less, and the rest stayed.** On titan and hyperion side B returned 0.56 to 0.69 of side A's MiB
+  a second at 6 GiB. What it did not return was used again before it was returned (faults 0.65 to 0.79 of side A's) or
+  held, which a node at its memory judges as resident.
+- **What would settle it** is a node built to print each shard's `mi_thread_purge_figures` (`call_ns`, `unit_ns`,
+  what is owed and how often an episode was cut short), as the predictions said.
+
+### O219's lab criteria, on the second cell
+
+| Criterion | Reading | Met |
+| --- | --- | --- |
+| 6. At 6 GiB, each host's resident set, loaded and at rest, at most 5% above side A's | europa 1.026 and 1.025; hyperion 1.137 and 1.137 and titan 1.132 and 1.130, disjoint | no |
+| 7. At 6 GiB, no node evicts for its memory on side B | none on either side | yes |
+| 8. Both legs: inserts a second within 5%, insert and get p99 within `max(1.10 ×, + 0.1 ms)` | rates 0.997 to 1.019; insert p99 0.959 to 0.993; get p99 1.029 and 0.962 | yes |
+| 9. At 1350 MiB, each host's evictions over both arms at most 5% above side A's, and no floor check where side A's rounds made none | 1.048, 1.149 and 1.227; hyperion checked its floor in insert100 on side B alone | no |
+| 10. Both legs: each host's bursts past 100 µs at most a quarter of side A's | 0.062, 0.316 and 0.301 at 6 GiB; 0.087, 0.310 and 0.385 under pressure | no |
+
+### Against the second cell's predictions
+
+| Prediction | Found |
+| --- | --- |
+| 1. `env.txt` shows each side's setting | Held |
+| 2. Side A as the first cell's | Held: Zen1 bursts past 100 µs 250 and 245.5 a side-round at 6 GiB, the longest 4.6 ms |
+| 3. The burst criterion met on every host, both legs, the Zen1 ratios at most the first cell's; every burst of B's past 500 µs a single return | **Missed** on the Zen1 hosts: 0.30 to 0.39. Held on europa (0.062 and 0.087), and every burst past 500 µs was a single return |
+| 4. Returns 0.8 to 1.3 times side A's; TLB sent at most 1.2 times; a Zen1 return's mean size at least 400 KiB; MiB returned 0.75 to 1.1 times | Returns held at 6 GiB in insert100 (1.11 to 1.16) and on europa. **Missed** elsewhere on the Zen1 hosts: 1.45 to 1.70 in rw50 at 6 GiB, and 1.48 to 2.10 under pressure. TLB sent held but for titan's insert100 under pressure, 1.206, the ranges overlapping. **Missed**: the mean size, 131 to 421 KiB over the windows, and MiB returned on the Zen1 hosts, 0.56 to 0.69 at 6 GiB |
+| 5. At 6 GiB, resident within 3%, beyond the rows within 5% | **Missed** on the Zen1 hosts: 13 to 14%, and 1.27 to 1.28 beyond the rows. Held on europa: 2.6% and 1.044 |
+| 6. No eviction at 6 GiB | Held |
+| 7. Inserts within 2%, the p99s within criterion 8's bound | Held |
+| 8. Under pressure, evictions within 5% | **Missed**: 1.048, 1.149 and 1.227 over both arms, titan's disjoint |
+| 9. Under pressure, resident within 2% | **Missed**: 0.958, 1.022 (disjoint) and 1.086 |
+| 10. europa checks its floor on both sides; titan's and hyperion's side B within side A's range | Held for europa (5,246 and 5,247.5). **Missed** for the Zen1 hosts: hyperion 0 against 1,442, titan 84.5 against 1,553.5, past side A's most |
+
+The predictions named this case: the mean size missed on the Zen1 hosts, so the price did not split there, and its
+`call_ns` and `unit_ns` are the next thing to read.
+
 ## What it leaves
 
-- **The cell does not agree, so no unit sets the budget.** Every node and test still runs mimalloc's own purge 100 ms
-  after a free. The cut in bursts is real on every host. What it costs on the Zen1 hosts is past the gate's 5%: about
-  12% more resident at 6 GiB, and 12 to 25% more evictions under pressure.
-- **The flaw is the piece's price, not the budget.** The user chose to fix it. The fork's `51a7662` learns a cost per
-  call and a cost per unit apart, and sizes a piece as what is left of the budget past one call's cost, divided by a
-  unit's. In process it kept the bursts where the old price had them, with 0.74 of its returns and TLB shootdowns
-  and 0.94 of its resident set. Under pressure it evicted 0.984 of `d100`'s.
-- **The lab's second cell is the measure** of what it does on a Zen1 host, whose call is the cost
-  ([its predictions](lab-predictions.md#the-second-cell-a-return-priced-per-call-and-per-unit)). No unit sets the budget
-  unless that cell agrees.
+- **Neither cell agrees, so no unit sets the budget.** Every node and test still runs mimalloc's own purge 100 ms
+  after a free. The cut in bursts is real on every host, and every burst left past 500 µs is a single return but one in the
+  first cell. What it
+  costs on the Zen1 hosts is past the gate's 5% in both cells: 11 to 14% more resident at 6 GiB, and 12 to 25% more
+  evictions under pressure.
+- **The price per call did not fix it on a Zen1 host.** The fork's `51a7662` made a Zen1 return 2.4 times the first
+  cell's, still about half of side A's, and side B still returned 0.56 to 0.69 of side A's MiB a second. Its bursts
+  past 100 µs rose to 0.30 to 0.39 of side A's, past criterion 10's quarter, as its longer single returns cross
+  100 µs more often.
+- **The likely cause is a price that reaches the budget.** A Zen1 call alone often costs 50 µs, so the fit learns a
+  call near the budget, a whole budget then buys one unit, and returns of one unit cannot split the cost again. It is
+  read from the traces' sizes, not yet from a node's figures.
+- **What comes next is the user's to choose.**
 - **O214's criterion still waits on it.**
