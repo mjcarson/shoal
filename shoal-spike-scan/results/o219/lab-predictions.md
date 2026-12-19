@@ -138,3 +138,50 @@ drop-in. A quick pass first, so the 6 GiB leg starts on loaded drives, then the 
   and the budget stays out of the units.
 - **If 4's mean size misses on Zen1**, the price did not split there, and the fit's `call_ns` and `unit_ns` are the
   next thing to read, from a node built to print them.
+
+## Reading the price: side B alone, traced (2026-12-19)
+
+Written 2026-12-19 at 03:20 UTC, before any round, after [the second cell](README.md#on-the-labs-second-cell-2026-12-19-the-fork-priced-per-call-and-per-unit)
+did not agree, at the user's choice to read the price before choosing a fix.
+
+**What is run.** The second cell's node, unchanged (`63329833`, node `8930c0b0…`, the fork at `51a7662`). It calls the
+fork's exported `mi_purge_piece_units` out of line, so a uprobe reads the price at every piece with no rebuild.
+[`o219-price.bt`](../o219-price.bt) runs beside O195's tracer on every node (`PRICETRACE=1`):
+
+- the price each piece was sized by;
+- what the piece bought, against what its run's rest could have given it;
+- each episode;
+- each return's time by its length.
+
+Side B alone (`AB_ORDER="B B"`): a quick pass, two side-rounds at 6 GiB, then two at 1350 MiB.
+[`lab-price-report.py`](lab-price-report.py) reads it.
+
+**Checked in process first** (europa, one `b50` run of 30 s, `../shoal-benchmarks/.../o219/price-check/`):
+
+- The call's part read 15 to 25 µs, and no piece was trapped.
+- 6% of the pieces were cut short of their run.
+- Half of the runs' rests were one unit, so europa's pieces end where their runs end.
+
+### Predictions
+
+1. **On titan and hyperion the price is trapped.**
+   - Each thread's call part, read every 10 s, is at or past 45 µs in at least a quarter of the readings, with the p50
+     past 35 µs.
+   - At least a quarter of the pieces priced from a whole budget pay for no unit past the call.
+   - At least a quarter of the pieces are cut short of their run, and a piece's mean units are at most two thirds of
+     its run's rest.
+2. **On europa it is not:** the call part's p50 is 15 to 25 µs, under 5% of whole budgets are trapped, and under 10%
+   of the pieces are cut.
+3. **A Zen1 return of one unit takes 25 µs or more at the mean**, and one of 32 units no more than twice that, so the
+   call is most of a return's cost there.
+4. **Side B's own figures are the second cell's**, within its ranges: the bursts past 100 µs over both arms, the
+   returns a second and a return's mean size on each host. The tracer adds a few microseconds to each return and
+   moves nothing else.
+
+### What each reading would mean
+
+- **Prediction 1 holds:** the price is what keeps a Zen1 host's pieces small. A whole budget that always returns one
+  whole piece, up to 2 MiB or its run's end, would remove it. That is the fix the user was offered first.
+- **Prediction 1 misses, with a piece's units near its run's rest:** the price is not the cause. A Zen1 host's runs
+  are short when the budget reaches them, and the budget returns the due mask before its ranges join, or splits them
+  at its episodes. No price fixes that, and the levers are the episode's timing or the budget's size.

@@ -504,5 +504,7 @@ The predictions named this case: the mean size missed on the Zen1 hosts, so the 
 - **The likely cause is a price that reaches the budget.** A Zen1 call alone often costs 50 µs, so the fit learns a
   call near the budget, a whole budget then buys one unit, and returns of one unit cannot split the cost again. It is
   read from the traces' sizes, not yet from a node's figures.
-- **What comes next is the user's to choose.**
+- ~~What comes next is the user's to choose.~~ **The user chose to read the price first** (2026-12-19): the second
+  cell's node traced on the lab by [`o219-price.bt`](../o219-price.bt), side B alone, before any fix is chosen
+  ([its predictions](lab-predictions.md#reading-the-price-side-b-alone-traced-2026-12-19)).
 - **O214's criterion still waits on it.**

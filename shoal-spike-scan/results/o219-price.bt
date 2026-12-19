@@ -1,0 +1,175 @@
+// O219: the price each budgeted piece of a node's purge was sized by, read from the libmimalloc-sys fork's own calls
+// (docs/src/appendix/optimizations.md, O219; shoal-spike-scan/results/o219/README.md). The lab's second cell found a
+// Zen1 host's budgeted returns about half the size of mimalloc's own, and the fork's price per call and per unit
+// (`51a7662`) the likely cause: a call there costs about the whole budget alone, so the price may learn a call near
+// it and buy one 64 KiB unit an episode. This reads the price rather than infer it.
+//
+// The fork's exported mi_purge_piece_units(tokens_ns, budget_ns, call_ns, unit_ns, most) is called out of line for
+// every piece a budgeted purge sizes (the second cell's node, 8930c0b0..., calls it from
+// mi_segment_purge_from_budget), so its arguments are the thread's price at each piece and its return the units the
+// price bought. mi_segment_purge_from_budget(segment, budget_ns, starting) is each episode, begun on a segment come
+// due or paying the thread's owed list, and its return whether the segment was left with nothing due. _mi_os_purge
+// is every return a segment makes, budgeted or not, timed here by its length.
+//
+// $1 the node's pid, $2 and $4 unused (the cpu mask and gap o195-bursts.bt takes, so one call starts either), $3 the
+// seconds to run, $5 the node's program. Every time is in microseconds unless named, and every `at` in
+// milliseconds of the monotonic clock. A uretprobe costs each return a few microseconds of its own, which the fork's
+// price then reads as part of the return.
+//
+// A line a second, the wall's unix second and the monotonic `at` read together, then
+//
+//   P <asked> <spent> <pieces> <units> <most> <cut> <whole> <trap> <call µs summed> <unit ns summed>
+//   E <episodes begun> <episodes paying owed> <segments left with nothing due>
+//   R <returns> <bytes> <their µs>
+//
+// asked: pieces priced; spent: priced at none, the budget spent; pieces: priced at one or more, their units, and the
+// units each could have covered (`most`: its run's rest up to the next huge page's boundary); cut: pieces the price
+// made shorter than that; whole: pieces priced from a whole budget; trap: those whose tokens paid for no unit past
+// the call, so priced at one unit only because the budget was whole. The call's and the unit's parts are summed over
+// every piece asked, for their means.
+//
+// Every 10 s, each thread's price as it last read: `@call_ns[tid]: <ns>` and `@unit_ns[tid]: <ns>`. At its end,
+// histograms over the run: the call's part in µs, the unit's in ns, a piece's units and its run's rest, and each
+// return's count and mean µs by its length in units (33 for past 32).
+
+BEGIN
+{
+    @secs = 0;
+}
+
+// a piece about to be priced: the thread's tokens, its budget, its price and the run's rest, kept for the return
+uprobe:$5:mi_purge_piece_units
+/pid == $1/
+{
+    @tok[tid] = (int64)arg0;
+    @bud[tid] = (int64)arg1;
+    @cal[tid] = (int64)arg2;
+    @uni[tid] = (int64)arg3;
+    @mos[tid] = (int64)arg4;
+    @armed[tid] = 1;
+}
+
+// the piece priced: what it bought against what it could have covered
+uretprobe:$5:mi_purge_piece_units
+/pid == $1 && @armed[tid]/
+{
+    $units = (int64)retval;
+    $tok = @tok[tid];
+    $bud = @bud[tid];
+    $call = @cal[tid];
+    $unit = @uni[tid];
+    $most = @mos[tid];
+    @asked += 1;
+    @callsum += (uint64)$call / 1000;
+    @unitsum += $unit;
+    @call_us = lhist((uint64)$call / 1000, 0, 200, 5);
+    @unit_hist = lhist($unit, 0, 10000, 250);
+    // priced from a whole budget, and whether the tokens paid for no unit past the call
+    if ($tok >= $bud) {
+        @whole += 1;
+        if ($tok - $call < $unit) {
+            @trap += 1;
+        }
+    }
+    if ($units == 0) {
+        @spent += 1;
+    } else {
+        @pieces += 1;
+        @units += $units;
+        @most += $most;
+        if ($units < $most) {
+            @cut += 1;
+        }
+        @piece_units = lhist($units, 0, 34, 1);
+        @piece_most = lhist($most, 0, 34, 1);
+    }
+    // the thread's price as it last read
+    @call_ns[tid] = $call;
+    @unit_ns[tid] = $unit;
+    delete(@tok, tid);
+    delete(@bud, tid);
+    delete(@cal, tid);
+    delete(@uni, tid);
+    delete(@mos, tid);
+    delete(@armed, tid);
+}
+
+// an episode begun on a segment come due, or paying the thread's owed list
+uprobe:$5:mi_segment_purge_from_budget
+/pid == $1/
+{
+    if ((arg2 & 0xff) != 0) {
+        @begun += 1;
+    } else {
+        @paying += 1;
+    }
+}
+
+// and whether it left the segment with nothing due
+uretprobe:$5:mi_segment_purge_from_budget
+/pid == $1/
+{
+    if ((retval & 0xff) != 0) {
+        @cleared += 1;
+    }
+}
+
+// a return of a segment's, begun: its length kept for its end
+uprobe:$5:_mi_os_purge
+/pid == $1/
+{
+    @ost[tid] = nsecs;
+    @oss[tid] = arg1;
+}
+
+// the return ended: counted, and timed by its length in units
+uretprobe:$5:_mi_os_purge
+/pid == $1 && @ost[tid]/
+{
+    $us = (nsecs - @ost[tid]) / 1000;
+    $u = @oss[tid] / 65536;
+    if ($u > 33) {
+        $u = 33;
+    }
+    @rn += 1;
+    @rbytes += @oss[tid];
+    @rsum += $us;
+    @ret_us[$u] = avg($us);
+    @ret_n[$u] = count();
+    delete(@ost, tid);
+    delete(@oss, tid);
+}
+
+// a line a second, every count started again after it, and each thread's price every 10 s
+interval:s:1
+{
+    time("%s");
+    printf(" %llu P %d %d %d %d %d %d %d %d %lld %lld E %d %d %d R %d %llu %llu\n", nsecs / 1000000,
+        @asked, @spent, @pieces, @units, @most, @cut, @whole, @trap, @callsum, @unitsum,
+        @begun, @paying, @cleared, @rn, @rbytes, @rsum);
+    @asked = 0; @spent = 0; @pieces = 0; @units = 0; @most = 0; @cut = 0; @whole = 0; @trap = 0;
+    @callsum = 0; @unitsum = 0;
+    @begun = 0; @paying = 0; @cleared = 0;
+    @rn = 0; @rbytes = 0; @rsum = 0;
+    @secs += 1;
+    if (@secs % 10 == 0) {
+        print(@call_ns);
+        print(@unit_ns);
+    }
+    if (@secs >= $3) {
+        exit();
+    }
+}
+
+END
+{
+    // the histograms printed at the end; the counts and each thread's scratch cleared
+    clear(@tok); clear(@bud); clear(@cal); clear(@uni); clear(@mos); clear(@armed); clear(@ost); clear(@oss);
+    clear(@asked); clear(@spent); clear(@pieces); clear(@units); clear(@most); clear(@cut); clear(@whole);
+    clear(@trap); clear(@callsum); clear(@unitsum); clear(@begun); clear(@paying); clear(@cleared);
+    clear(@rn); clear(@rbytes); clear(@rsum); clear(@secs);
+    print(@call_ns);
+    print(@unit_ns);
+    clear(@call_ns);
+    clear(@unit_ns);
+}

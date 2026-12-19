@@ -375,6 +375,12 @@ CELL_RESTART=${CELL_RESTART:-}
 ALLOCTRACE=${ALLOCTRACE:-}
 ALLOCTRACE_BT=$(dirname "$0")/o195-bursts.bt
 ALLOCTRACERS=""
+# O219 (2026-12-19): PRICETRACE set beside ALLOCTRACE, every host's node is traced by o219-price.bt too, into the
+# round's mem directory (price-<host>.trace): the price each budgeted piece of the libmimalloc-sys fork's purge was
+# sized by, read from the fork's exported mi_purge_piece_units, each episode and each return by its length.
+# `fetch` copies them gzipped beside the bursts, and o219/lab-price-report.py reads them
+PRICETRACE=${PRICETRACE:-}
+PRICETRACE_BT=$(dirname "$0")/o219-price.bt
 RESTART_SECS=${RESTART_SECS:-240}
 RESTART_AT=${RESTART_AT:-40}
 # the cell's first rows alone, and a few seconds of reads once they are in
@@ -1093,6 +1099,20 @@ alloctrace_start() {
                 $at_pid 4294967295 3600 20" > "$at_dir/bursts-$at_host.trace" 2>&1 &
         fi
         ALLOCTRACERS="$ALLOCTRACERS $!"
+        # and O219's price tracer beside it, its probes on the node's own program as the host's kernel names it
+        if [ -n "$PRICETRACE" ]; then
+            at_exe=$(on "$at_host" "sudo -n readlink /proc/$at_pid/exe")
+            [ -n "$at_exe" ] || die "no program for the node on $at_host for the price's trace"
+            if [ "$at_host" = europa ]; then
+                sudo -n taskset -c "$SAMPLER_CPU" bpftrace -q --no-warnings "$PRICETRACE_BT" "$at_pid" 4294967295 3600 20 \
+                    "$at_exe" > "$at_dir/price-$at_host.trace" 2>&1 &
+            else
+                scp -q "$PRICETRACE_BT" "$at_host:/tmp/o219-price.bt" || die "the price's trace did not copy to $at_host"
+                ssh -o BatchMode=yes "$at_host" "sudo -n taskset -c $SAMPLER_CPU bpftrace -q --no-warnings /tmp/o219-price.bt \
+                    $at_pid 4294967295 3600 20 $at_exe" > "$at_dir/price-$at_host.trace" 2>&1 &
+            fi
+            ALLOCTRACERS="$ALLOCTRACERS $!"
+        fi
     done
     # every tracer's probes attached before the capture starts
     sleep 10
@@ -1102,7 +1122,7 @@ alloctrace_start() {
 alloctrace_stop() {
     [ -n "$ALLOCTRACE" ] || return 0
     for as_host in $HOSTS; do
-        on "$as_host" 'sudo -n pkill -INT -x bpftrace; rm -f /tmp/o195-bursts.bt' || echo "the allocator's trace on $as_host did not stop" >&2
+        on "$as_host" 'sudo -n pkill -INT -x bpftrace; rm -f /tmp/o195-bursts.bt /tmp/o219-price.bt' || echo "the allocator's trace on $as_host did not stop" >&2
     done
     for as_pid in $ALLOCTRACERS; do wait "$as_pid" 2>/dev/null; done
     ALLOCTRACERS=""
@@ -2230,6 +2250,11 @@ cmd_start() {
         [ -s "$ALLOCTRACE_BT" ] || die "no allocator's trace at $ALLOCTRACE_BT"
         cp "$ALLOCTRACE_BT" "$LAB/run/o195-bursts.bt"
     fi
+    if [ -n "$PRICETRACE" ]; then
+        [ -n "$ALLOCTRACE" ] || die "PRICETRACE traces beside ALLOCTRACE: set both"
+        [ -s "$PRICETRACE_BT" ] || die "no price's trace at $PRICETRACE_BT"
+        cp "$PRICETRACE_BT" "$LAB/run/o219-price.bt"
+    fi
     # refusing a manual stop or restart, as the stores legs' units do (Resolved #306), with a user
     # unit's open files raised past its soft 1024
     sudo systemd-run --unit=m23-lab --collect -p User="$(id -un)" -p Group="$(id -gn)" \
@@ -2249,7 +2274,7 @@ cmd_start() {
         --setenv=AB_A_SEGMENT="$AB_A_SEGMENT" --setenv=AB_B_SEGMENT="$AB_B_SEGMENT" --setenv=SEGMENT="$SEGMENT" \
         --setenv=CELL_RESTART="$CELL_RESTART" --setenv=RESTART_SECS="$RESTART_SECS" --setenv=RESTART_AT="$RESTART_AT" \
         --setenv=CELL_ARMS="$CELL_ARMS" --setenv=CELL_SECS="$CELL_SECS" --setenv=CELL_REST="$CELL_REST" \
-        --setenv=ALLOCTRACE="$ALLOCTRACE" \
+        --setenv=ALLOCTRACE="$ALLOCTRACE" --setenv=PRICETRACE="$PRICETRACE" \
         --setenv=LOAD_ONLY="${LOAD_ONLY:-}" --setenv=LOAD_ROUNDS="$LOAD_ROUNDS" \
         --setenv=KEYWORD_ONLY="${KEYWORD_ONLY:-}" --setenv=KEYWORD_ROUNDS="$KEYWORD_ROUNDS" \
         --setenv=BIG_ONLY="${BIG_ONLY:-}" --setenv=BIG_ROUNDS="$BIG_ROUNDS" \
@@ -2316,7 +2341,7 @@ cmd_fetch() {
                 # and every host's samples where a WAL mode's A/B took them (F138)
                 cp "$dir"/samples-*.log.gz "$OUT/cell/$name/" 2>/dev/null
                 # and every host's allocator trace where ALLOCTRACE took one (O195, O219)
-                for fe_trace in "$dir"/bursts-*.trace; do
+                for fe_trace in "$dir"/bursts-*.trace "$dir"/price-*.trace; do
                     if [ -f "$fe_trace" ]; then gzip -c "$fe_trace" > "$OUT/cell/$name/$(basename "$fe_trace").gz"; fi
                 done
                 gzip -c "$dir/stats.json" > "$OUT/cell/$name/stats.json.gz" ;;

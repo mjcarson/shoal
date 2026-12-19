@@ -2790,6 +2790,20 @@ ALT_BIN=../shoal-benchmarks/shoal-spike-scan/results/o219/inproc-priced/bin/merg
     OUT=../shoal-benchmarks/shoal-spike-scan/results/o219/inproc-priced SIDES=d100,b50,xb50 sh shoal-spike-scan/results/o219/inproc.sh
 # then the cell as above in a worktree of its own at the second predictions' commit, L=$PWD/target/lab/o219b, its OUTs
 # o219/lab2-quick, lab2 and lab2-pressed, the pressed leg's LAB $PWD/target/lab/o219b-pressed, its reports lab2-*.md
+# O219's price read (2026-12-19): the second cell's node, side B alone, every node traced by o219-price.bt beside
+# O195's (PRICETRACE=1): a quick pass, two side-rounds at 6 GiB, two at 1350 MiB; its predictions are the last section
+# of o219/lab-predictions.md. The tracer checked in process first, through inproc.sh's TRACE:
+TRACE=shoal-spike-scan/results/o219-price.bt SIDES=b50 ROUNDS=1 WARMUP=10 SECS=30 REST=2 NAME=check \
+    OUT=../shoal-benchmarks/shoal-spike-scan/results/o219/price-check sh shoal-spike-scan/results/o219/inproc.sh
+python3 -I shoal-spike-scan/results/o219/lab-price-report.py \
+    ../shoal-benchmarks/shoal-spike-scan/results/o219/price-check/check/b50-r1.trace
+# the lab: the second cell's build, a LAB of its own snapshotted first (o219c, the pressed leg's o219c-pressed)
+L=$PWD/target/lab/o219b
+LAB=$PWD/target/lab/o219c BUILD=$L/wt CELL_ONLY=1 CELL_ARMS=rw50,insert100 ALLOCTRACE=1 PRICETRACE=1 AB_ORDER="B B" \
+    AB_A=$L/wt AB_B=$L/wt AB_B_ENV="MIMALLOC_PURGE_BUDGET=50" OUT=../shoal-benchmarks/shoal-spike-scan/results/o219/price \
+    sh shoal-spike-scan/results/m23-lab.sh start   # QUICK=1 first (OUT .../price-quick); pressed: NODE_MEMORY=1350MiB, .../price-pressed
+python3 -I shoal-spike-scan/results/o219/lab-price-report.py ../shoal-benchmarks/shoal-spike-scan/results/o219/price/cell \
+    > shoal-spike-scan/results/o219/price-report.md   # and price-pressed into price-pressed-report.md
 ```
 
 ## 13. Other stores' S3 endpoints and the store comparison
