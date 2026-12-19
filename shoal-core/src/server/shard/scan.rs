@@ -3365,7 +3365,10 @@ where
     /// Hold a scan page that found its class full waiting on this shard for a place, its first draw given
     /// back, or judge it at the queue's door if the queue is full: it displaces the page the door ranks
     /// last where it ranks ahead of it, which is shed by name, and is shed itself otherwise
-    /// ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
+    /// ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard)).
+    /// The queue is full at its bound, as many pages as it drains in a client's least shed wait, never under
+    /// four a place nor over 32
+    /// ([O220](../../../../docs/src/appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait))
     ///
     /// # Arguments
     ///
@@ -3422,6 +3425,9 @@ where
             queued: now,
             since,
         });
+        // the most the queue held at once, which passes four a place only while it drains fast (O220)
+        let held = u64::try_from(self.walks.place_queue.len()).unwrap_or(u64::MAX);
+        self.walks.client.queue_peak = self.walks.client.queue_peak.max(held);
         Ok(())
     }
 
@@ -3439,12 +3445,17 @@ where
             let Some(page) = self.walks.place_queue.remove(at) else {
                 return;
             };
+            // one clock read a page placed, which its wait and the queue's drain both take: the time since
+            // the last placement counted only if that one left pages waiting ([O220](../../../../docs/src/appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait))
+            let now = Instant::now();
+            let more = !self.walks.place_queue.is_empty();
+            self.walks.drain.placed(now, more);
             // its place held for it, by its principal and its scan, until it is posted back
             self.walks.shares.take(&page.call.principal, page.call.scan);
             self.walks.placing += 1;
             let figures = &mut self.walks.client;
             figures.placed_ahead += u64::from(passed);
-            let waited = u64::try_from(page.queued.elapsed().as_micros()).unwrap_or(u64::MAX);
+            let waited = u64::try_from(now.saturating_duration_since(page.queued).as_micros()).unwrap_or(u64::MAX);
             figures.queued_us = figures.queued_us.saturating_add(waited);
             let budget = self.scans.budget.clone();
             let loop_tx = self.shard_local_tx.clone();

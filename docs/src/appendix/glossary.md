@@ -657,7 +657,8 @@ hand-off to its compactors. A driver's walk page runs
 in the medium queue as before. See also [F116](../features/scan-admission.md)'s admission class, a
 scan's own count of pages.
 
-**Place queue** — A table shard's clients' scan pages that found its scan class full, four a place, each
+**Place queue** — A table shard's clients' scan pages that found its scan class full, ~~four a place~~ as many as
+it drains in a client's least shed wait, four to 32 a place ([O220](optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait)), each
 waiting with its first draw given back; a freed place goes to the queued page whose principal, then
 scan, holds the fewest places, the one waiting longest first, and a page finding the queue full is
 judged at its door

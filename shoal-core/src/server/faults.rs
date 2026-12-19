@@ -671,6 +671,33 @@ pub fn walk_reads_waiting() -> u64 {
     WALK_READS_WAITING.load(Ordering::Acquire)
 }
 
+/// The time between pages placed from a shard's place queue that a test has every shard take in place of
+/// what it measured, in nanoseconds, zero for none
+static QUEUE_DRAIN_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// Have every shard's place queue take this as the time between pages placed from it, or measure its own again
+///
+/// A queue holds as many pages as it drains in a client's least shed wait, which a test whose pages are held
+/// cannot time, so a test sets it here
+/// ([O220](../../../docs/src/appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait)).
+///
+/// # Arguments
+///
+/// * `every` - The time between placements, or none to measure it again
+pub fn set_queue_drain(every: Option<std::time::Duration>) {
+    // zero is none, so a zero interval is held as a nanosecond
+    let nanos = every.map_or(0, |every| u64::try_from(every.as_nanos()).unwrap_or(u64::MAX).max(1));
+    QUEUE_DRAIN_NANOS.store(nanos, Ordering::Release);
+}
+
+/// The time between pages placed from a shard's place queue that a test set, if one (O220)
+#[must_use]
+pub fn queue_drain() -> Option<std::time::Duration> {
+    // nothing set: one load
+    let nanos = QUEUE_DRAIN_NANOS.load(Ordering::Acquire);
+    (nanos > 0).then(|| std::time::Duration::from_nanos(nanos))
+}
+
 /// Whether a page of fields alone captures a resident row whole, as every page did before F158
 static RESIDENT_WHOLE: AtomicBool = AtomicBool::new(false);
 

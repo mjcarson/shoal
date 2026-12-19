@@ -39,6 +39,7 @@
 //! ([O176](../../../../../docs/src/appendix/optimizations.md#o176-a-scans-spec-is-copied-for-every-page-and-read-again-for-every-tablet)).
 
 use std::ops::Range;
+use std::time::Duration;
 
 use bytes::Bytes;
 use uuid::Uuid;
@@ -146,6 +147,14 @@ pub const SCAN_DATA_FRAME_BYTES: usize = 256 * 1024;
 /// ([item 386](../../../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md)). Both
 /// peers read it here, so they never disagree.
 pub const SCAN_PAGES_A_CONNECTION: usize = 8;
+
+/// The least a client waits before it asks a shed scan page again, which bounds a shard's place queue too
+///
+/// A shard queues as many pages as its queue drains in this wait, so a page past the queue is shed only
+/// where waiting in the queue would cost it more than its client's wait does
+/// ([O220](../../../../../docs/src/appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait)).
+/// Both peers read it here, so they never disagree.
+pub const SCAN_SHED_WAIT_LEAST: Duration = Duration::from_millis(2);
 
 /// The most bytes of any page's body, which a client holds an answer to before it allocates for
 /// one and before it knows which page the answer is: a page's answer bytes at their most, and the

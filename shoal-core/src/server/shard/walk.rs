@@ -68,7 +68,7 @@ use crate::server::conf::Scans;
 use crate::server::faults;
 use crate::server::scan_shares::{FairShare, PrincipalHolds, ScanPrincipal};
 use crate::server::scans::{OwedPage, PagePace, PageWatch};
-use crate::shared::protocol::scan::{ScanEnded, SCAN_PAGES_A_CONNECTION};
+use crate::shared::protocol::scan::{ScanEnded, SCAN_PAGES_A_CONNECTION, SCAN_SHED_WAIT_LEAST};
 use crate::server::step_clock::{PolledCpu, StepClock};
 use crate::server::steps::{Steps, STEP};
 use crate::shared::protocol::admin::{
@@ -1289,6 +1289,9 @@ pub(super) struct Walks {
     /// How many places of the scan class are held for pages taken from the queue, from their place until
     /// their task is spawned or they give it back, which count against the class (O198)
     pub(super) placing: usize,
+    /// How fast the place queue drains, which bounds it
+    /// ([O220](../../../../docs/src/appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait))
+    pub(super) drain: QueueDrain,
     /// The planned keys of the tablet a capture step encodes, kept between steps so the step asks the
     /// allocator for none
     /// ([O205](../../../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
@@ -1299,8 +1302,85 @@ pub(super) struct Walks {
 
 /// How many scan pages a shard holds waiting for a place in its scan class for each of its places
 /// ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard)),
-/// as many as it holds waiting on floors and barriers
+/// as many as it holds waiting on floors and barriers: ~~at most~~ at least, and all it holds until it has
+/// measured how fast its queue drains
+/// ([O220](../../../../docs/src/appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait))
 const QUEUED_PER_PLACE: usize = 4;
+
+/// The most scan pages a shard holds waiting for a place for each of its places, however fast its queue drains,
+/// so a queue of short pages never grows without bound: a queue of 64 at two places drains in a client's least
+/// shed wait on pages down to about 60 µs (O220)
+const QUEUED_MOST_PER_PLACE: usize = 32;
+
+/// How much of the way each new interval moves a place queue's mean time between placements: an eighth (O220)
+const DRAIN_EVERY_STEP: u32 = 8;
+
+/// How fast a shard's place queue drains: the mean time between pages placed from it while it held more,
+/// which bounds it to as many pages as it drains in a client's least shed wait, so a page is shed only where
+/// waiting in the queue would cost it more than its client's wait does
+/// ([O220](../../../../docs/src/appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait))
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct QueueDrain {
+    /// The mean time between placements while the queue held more, none until one interval is measured
+    every: Option<Duration>,
+    /// When the last page was placed, if it left the queue holding more, which the next interval is
+    /// measured from
+    last: Option<Instant>,
+}
+
+impl QueueDrain {
+    /// Count a page placed from the queue: the time since the last placement moves the mean an eighth of the
+    /// way, if that placement left the queue holding more, so a queue that emptied between them counts none
+    /// of its idle time
+    ///
+    /// # Arguments
+    ///
+    /// * `now` - When it was placed
+    /// * `more` - Whether the queue still holds pages after it
+    pub(super) fn placed(&mut self, now: Instant, more: bool) {
+        // an interval only from a placement that left pages waiting, the first one the mean itself
+        if let Some(last) = self.last {
+            let interval = now.saturating_duration_since(last);
+            self.every = Some(match self.every {
+                None => interval,
+                // an eighth of the way toward it, up or down
+                Some(every) if interval >= every => every + (interval - every) / DRAIN_EVERY_STEP,
+                Some(every) => every - (every - interval) / DRAIN_EVERY_STEP,
+            });
+        }
+        // the next interval is measured from here only while pages wait
+        self.last = more.then_some(now);
+    }
+
+    /// The mean time between placements while the queue held more, none until one is measured
+    #[must_use]
+    pub(super) fn every(&self) -> Option<Duration> {
+        self.every
+    }
+
+    /// How many pages a queue holds at most: as many as it drains in a client's least shed wait at this mean
+    /// time between placements, never under four a place, all it holds before anything is measured, nor over 32
+    ///
+    /// # Arguments
+    ///
+    /// * `places` - The places of the scan class, none counted as one
+    /// * `every` - The mean time between placements, none if not measured
+    #[must_use]
+    pub(super) fn bound_for(places: usize, every: Option<Duration>) -> usize {
+        let places = places.max(1);
+        let (least, most) = (QUEUED_PER_PLACE * places, QUEUED_MOST_PER_PLACE * places);
+        // nothing measured: the least
+        let Some(every) = every else {
+            return least;
+        };
+        // as many as drain in the least shed wait, any number at an interval of none
+        let drained = SCAN_SHED_WAIT_LEAST
+            .as_nanos()
+            .checked_div(every.as_nanos())
+            .map_or(most, |drained| usize::try_from(drained).unwrap_or(most));
+        drained.clamp(least, most)
+    }
+}
 
 /// A scan page waiting on its shard for a place in the scan class
 /// ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
@@ -1374,19 +1454,27 @@ impl Walks {
             next_page: 0,
             // room for a full run of each page the scan class reads at once (O174)
             ahead: std::collections::VecDeque::with_capacity(AHEAD_TABLETS * scans.pages_in_flight.max(1)),
-            // room for every page it may queue, so queuing one asks the allocator for none (O198)
-            place_queue: std::collections::VecDeque::with_capacity(QUEUED_PER_PLACE * scans.pages_in_flight.max(1)),
+            // room for every page it may queue at its largest bound, so queuing one asks the allocator for none
+            // (O198, O220)
+            place_queue: std::collections::VecDeque::with_capacity(QUEUED_MOST_PER_PLACE * scans.pages_in_flight.max(1)),
             placing: 0,
+            // nothing measured: four a place until pages are placed from the queue (O220)
+            drain: QueueDrain::default(),
             // room for the most keys a capture step encodes of one tablet (O205)
             encode_keys: Vec::with_capacity(ENCODE_KEYS),
             encode_answers: Vec::with_capacity(ENCODE_KEYS),
         }
     }
 
-    /// How many scan pages this shard holds waiting for a place at most: four a place
+    /// How many scan pages this shard holds waiting for a place at most: ~~four a place~~
     /// ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
+    /// as many as its queue drains in a client's least shed wait, never under four a place nor over 32, a test's
+    /// drain taken in place of the one measured
+    /// ([O220](../../../../docs/src/appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait))
     pub(super) fn queue_bound(&self) -> usize {
-        QUEUED_PER_PLACE * self.scans.pages_in_flight.max(1)
+        // a test's drain first, then the queue's own
+        let every = faults::queue_drain().or(self.drain.every());
+        QueueDrain::bound_for(self.scans.pages_in_flight, every)
     }
 
     /// Let go of every page waiting for a place that is gone, its waiter having given it up or its client
@@ -3846,8 +3934,8 @@ pub(super) fn not_a_voter(
 mod tests {
     use super::{
         ahead_holds, answered_while_moving, asked_past_sheds, most_partitions, named_refusal, page_bytes, refusal_level,
-        EncodeCosts, NamedKeys, WalkAsk, WalkCopy, WalkRefusal, AGGREGATE_WALK_LIMIT, ENCODE_ROWS_FIRST, LOOP_GONE,
-        NAMED_KEYS_MAX, SHED_WAIT,
+        EncodeCosts, NamedKeys, QueueDrain, WalkAsk, WalkCopy, WalkRefusal, AGGREGATE_WALK_LIMIT, ENCODE_ROWS_FIRST,
+        LOOP_GONE, NAMED_KEYS_MAX, SHED_WAIT,
     };
     use crate::shared::identity::GroupId;
     use tracing::Level;
@@ -3860,6 +3948,52 @@ mod tests {
     use shoal_channel::KeptReceiver;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    /// A shard's place queue holds four pages a place until it has measured how fast it drains, then as many
+    /// as it drains in a client's least shed wait of 2 ms, never under four a place nor over 32
+    /// ([O220](../../../../docs/src/appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait))
+    #[test]
+    fn a_place_queue_holds_what_it_drains_in_a_shed_wait() {
+        // nothing measured: four a place, all O198's queue held
+        assert_eq!(QueueDrain::default().every(), None);
+        assert_eq!(QueueDrain::bound_for(2, None), 8);
+        // a page placed every 100 µs: twenty drain in the least shed wait
+        assert_eq!(QueueDrain::bound_for(2, Some(Duration::from_micros(100))), 20);
+        // a queue slower than a shed wait's worth of its places keeps four a place
+        assert_eq!(QueueDrain::bound_for(2, Some(Duration::from_millis(1))), 8);
+        assert_eq!(QueueDrain::bound_for(2, Some(Duration::from_secs(1))), 8);
+        // a fast one holds at most 32 a place, one of no interval too
+        assert_eq!(QueueDrain::bound_for(2, Some(Duration::from_micros(10))), 64);
+        assert_eq!(QueueDrain::bound_for(2, Some(Duration::ZERO)), 64);
+        // a class of no places counts as one
+        assert_eq!(QueueDrain::bound_for(0, None), 4);
+        assert_eq!(QueueDrain::bound_for(0, Some(Duration::from_micros(250))), 8);
+    }
+
+    /// A place queue's drain is measured only between placements that left pages waiting, each interval
+    /// moving its mean an eighth of the way, so a queue that emptied counts none of its idle time (O220)
+    #[test]
+    fn a_place_queues_drain_moves_an_eighth_and_counts_no_idle_time() {
+        let start = Instant::now();
+        let at = |micros: u64| start + Duration::from_micros(micros);
+        let mut drain = QueueDrain::default();
+        // a placement that emptied the queue measures nothing to the next
+        drain.placed(at(0), false);
+        drain.placed(at(1_000_000), true);
+        assert_eq!(drain.every(), None);
+        // the first interval from a placement that left pages waiting is the mean
+        drain.placed(at(1_000_100), true);
+        assert_eq!(drain.every(), Some(Duration::from_micros(100)));
+        // one of 900 µs moves it an eighth of the way up, to 200 µs
+        drain.placed(at(1_001_000), true);
+        assert_eq!(drain.every(), Some(Duration::from_micros(200)));
+        // and one of 40 µs an eighth of the way down, to 180 µs, emptying the queue
+        drain.placed(at(1_001_040), false);
+        assert_eq!(drain.every(), Some(Duration::from_micros(180)));
+        // an hour idle after the queue emptied is never counted
+        drain.placed(at(3_600_000_000), true);
+        assert_eq!(drain.every(), Some(Duration::from_micros(180)));
+    }
 
     /// A table's encode steps take the rows its own steps have shown a step's time holds: 32 before
     /// any step says, then as many as 50 µs holds at what a row cost, a step of too few rows

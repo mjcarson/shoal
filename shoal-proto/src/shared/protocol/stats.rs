@@ -2293,6 +2293,11 @@ pub struct ScanPageFigures {
     /// Microseconds the pages placed from a shard's queue waited in it (O198)
     #[serde(default)]
     pub queued_us: u64,
+    /// The most pages one shard's queue held at once since it started, the largest of the node's shards: past
+    /// four a place only while the queue drains faster than a client's least shed wait
+    /// ([O220](../../../../docs/src/appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait))
+    #[serde(default)]
+    pub queue_peak: u64,
     /// The read barriers a cluster's pages took, one a group a page named no floor for at `Quorum`
     /// ([F152](../../../../docs/src/features/cluster-scan-pages.md))
     pub barriers: u64,
@@ -2359,6 +2364,8 @@ impl ScanPageFigures {
         self.placed_ahead += other.placed_ahead;
         self.queue_displaced += other.queue_displaced;
         self.queued_us += other.queued_us;
+        // the most one shard's queue held, never a sum of shards' (O220)
+        self.queue_peak = self.queue_peak.max(other.queue_peak);
         self.barriers += other.barriers;
         self.barrier_hops += other.barrier_hops;
         self.barriers_failed += other.barriers_failed;

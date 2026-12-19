@@ -848,7 +848,9 @@ go through `shoal`.**
   (`Resources::check_floor`, before the object executors start)
 - Since [O198](docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard) **a
   client's scan page that finds its shard's scan class full waits in the shard's place queue** (`Walks::place_queue`,
-  four a place), its first draw given back, and a freed place goes to the page `FairShare::next` ranks first: the
+  ~~four a place~~ since [O220](docs/src/appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait) as many as it drains in the client's least shed wait,
+  `SCAN_SHED_WAIT_LEAST`, the mean time between placements measured only while pages waited, four to 32 a place), its
+  first draw given back, and a freed place goes to the page `FairShare::next` ranks first: the
   principal holding the fewest places, then its scan holding the fewest, the one waiting longest. **A place is never
   held free while a page waits in the queue**: a page takes a place only where one is free and nothing is queued, or
   as the queue's pick, which holds its place (`placing`, counted in the class) while a task draws its first draw again
@@ -1102,7 +1104,7 @@ tracing:
   level: Info                  # Trace/Debug/Info/Warn/Error/Off
 scans:                         # F116: a scan's walk pages, admitted apart from the drivers'
   enabled: true
-  pages_in_flight: 2           # O198: four a place more wait in the shard's place queue
+  pages_in_flight: 2           # O198: four to 32 a place more wait in the shard's place queue, by its drain (O220)
   ceiling: 100MiB              # F119: a second, every shard's scans of one device together; unset, 256MiB SSD, 100MiB disk (O208)
   trickle: 2MiB                # F119: a second, while a foreground read is in flight on the device
   device_time: 75ms            # F128: a device's busy time a second its scans take, at what their reads show a byte costs

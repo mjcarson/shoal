@@ -2609,6 +2609,17 @@ SHOAL_ORDERED_DIR=/optane/o198 SHOAL_ORDERED_EXCLUDE_CORES=0,1,2,3,4,5,6,7 tasks
     --test ordered_pages -- --ignored --nocapture what_scans_past_a_shards_places_read
 SIDES="before=<binary> after=<binary>" RUNS=2 ROUNDS=2 NAME=ab sh shoal-spike-scan/results/o198/inproc.sh
 python3 -I shoal-spike-scan/results/o198/report.py ../shoal-benchmarks/shoal-spike-scan/results/o198/inproc/ab
+# and the place queue bound by how fast it drains (O220): as many pages as it drains in the client's least shed wait
+# (`SCAN_SHED_WAIT_LEAST`), four to 32 a place, the drain the mean time between placements while pages waited
+# (`QueueDrain`); its model, a queue taken to drain fast holding six past one place (`faults::set_queue_drain`), and
+# O198's row of a sixth shed at four a place with nothing measured
+cargo test -p shoal-core --lib place_queue
+cargo test -p shoal --test scans -- a_page_past_four_a_place_waits_while_the_queue_drains_fast \
+    a_page_past_the_queue_is_shed_by_name
+# and its measurement, O198's with an arm at 32 and the queue's figures beside each arm (Queued, Displaced, Queue µs);
+# each side's release ordered_pages binary, A B B A, four rounds a side
+SIDES="before=<binary> after=<binary>" RUNS=2 NAME=ab sh shoal-spike-scan/results/o220/inproc.sh
+python3 -I shoal-spike-scan/results/o220/report.py ../shoal-benchmarks/shoal-spike-scan/results/o220/inproc/ab
 # and what a device's scans teach it (Resolved #449): every scan read charged to its pace and taught by the whole blocks
 # it touches, each the larger of its map's alignment and 4 KiB (`DEVICE_BLOCK`), a wave's second of pace counted in
 # them, and an ordered page's index reads holding places among its device's scan reads (`RangeRead::read_through`).

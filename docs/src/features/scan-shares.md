@@ -36,7 +36,7 @@ hold is counted by connection.
   for a page it asks in process. Every shard knows every connection's principal from its start, so a page's
   host reads it there; the page carries it to its host in its call (`ScanCall::principal`).
 - **A shard's scan class is shared fairly when principals contend** (`FairShare`, kept by each shard's `Walks`).
-  Since [O198](../appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard) a page that finds the class full waits in the shard's queue for a place, four a place, and a freed place
+  Since [O198](../appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard) a page that finds the class full waits in the shard's queue for a place, ~~four a place~~ as many as the queue drains in a client's least shed wait, four to 32 a place ([O220](../appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait)), and a freed place
   goes to the queued page whose principal holds the fewest places, the one waiting longest first (`FairShare::next`).
   A page that finds a place free with nothing queued takes it. A principal's place is given back as its page ends,
   where the class's is. ~~A page that finds the class full is shed as before, and its principal is counted as waiting
@@ -165,6 +165,11 @@ hold is counted by connection.
   scans that waits and that asked again since it was first shed (Resolved #463).~~ **Every shed for a full queue, and
   every page displaced from it, goes through `FairShare::shed`**, so the scan's next page is ranked by when it first
   waited.
+- **The place queue is bounded by the client's least shed wait, one constant both peers read**
+  ([O220](../appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait)): a shard holds as many pages as its queue drains in `SCAN_SHED_WAIT_LEAST`, four to 32 a
+  place, and the client asks a shed page again no sooner. Lengthen one and the other moves with it; a client asking
+  sooner than it only asks again sooner. The drain is measured only between placements that left pages waiting, and
+  only where a page is placed from the queue, so a page that never queues does no new work.
 - **What an answer holds is counted against its principal by a guard its body holds** (`HeldBytes` in
   `AnswerHolds`), never by a pair of calls, so an answer dropped unwritten gives its bytes back too.
 - **The held share is judged before a page draws**, at its coordinator, ~~by what answers hold~~ by what answers and
@@ -179,7 +184,7 @@ the other one, each hand out every row, ~~the first's pages shed for its share 2
 pages each~~ since [O198](../appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard) the second's pages placed ahead of the first's queued ones, which
 `two_principals_share_a_shards_scan_class` counts (`placed_ahead`); what it costs a scan's rate beside another
 tenant's is the share it gives up, by design. What the queue gives one principal's scans past a shard's places is
-measured on O198's entry.
+measured on O198's entry, and what its bound by drain gives past four a place on [O220](../appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait)'s.
 
 ## Tests
 
@@ -192,6 +197,9 @@ measured on O198's entry.
 | `three_principals_on_a_class_of_two_take_turns` (`server::scan_shares`) | A third principal on a class of two starves, in the queue's model since O198 |
 | `the_door_takes_back_a_principals_share_and_a_scans_turn` (`server::scan_shares`) | A principal holding nothing is shed at a queue another fills (since O198, in place of `a_principal_that_stops_asking_waits_no_more`) |
 | `a_principals_held_bytes_are_counted_until_its_answers_go` (`server::scan_shares`) | A principal's count drifts from what its answers hold, or a principal nothing holds is never forgotten |
+| `a_page_past_four_a_place_waits_while_the_queue_drains_fast` (`shoal/tests/scans.rs`) | A queue that drains faster than a client's least shed wait still sheds its fifth page a place (O220) |
+| `a_place_queue_holds_what_it_drains_in_a_shed_wait` (`shoal-core`'s `server::shard::walk`) | The queue's bound leaves four a place before anything is measured, or passes 32 a place, or holds other than a shed wait's drain (O220) |
+| `a_place_queues_drain_moves_an_eighth_and_counts_no_idle_time` (`server::shard::walk`) | The drain counts an emptied queue's idle time, or moves other than an eighth an interval (O220) |
 
 Since [Resolved #446](../appendix/resolved/scans-served-in-turn.md) the rows above name a scan, one a principal, and the scans' turns are that page's rows.
 Since [O198](../appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard) the model rows judge the queue's `next` and `door` in place of `admit`, which is gone.

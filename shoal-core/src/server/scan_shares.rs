@@ -1,7 +1,9 @@
 //! A scan's share a principal ([F148](../../../docs/src/features/scan-shares.md))
 //!
-//! A shard reads a few pages of its clients' scans at once, its scan class, queues a few more and sheds the rest; a
-//! node's scan budget holds every page's buffers, and every answer's until it is written. Without a
+//! A shard reads a few pages of its clients' scans at once, its scan class, queues ~~a few more~~ as many more as
+//! its queue drains in a client's least shed wait, never under four a place nor over 32
+//! ([O220](../../../docs/src/appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait)),
+//! and sheds the rest; a node's scan budget holds every page's buffers, and every answer's until it is written. Without a
 //! count a principal, one tenant's scans can take every place in every shard's class, and one
 //! tenant's connections that read nothing can hold the budget every other tenant's pages need. This
 //! is where both are shared out:

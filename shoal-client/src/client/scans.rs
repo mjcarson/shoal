@@ -66,7 +66,7 @@ use shoal_proto::shared::ordered::OrderedSpec;
 use shoal_proto::shared::protocol::scan::{
     ListingPage, PageExpect, PageKeys, PartitionPage, RowsPage, ScanAnswer, ScanBody, ScanCursor, ScanFloor, ScanIdentity,
     ScanPage, ScanTarget, ScanToken, TabletSet, TokenError, CLIENT_CAP_SCANS, CLIENT_CAP_SCAN_AGGREGATES,
-    SCAN_MAX_CURSORS, SCAN_PAGES_A_CONNECTION,
+    SCAN_MAX_CURSORS, SCAN_PAGES_A_CONNECTION, SCAN_SHED_WAIT_LEAST,
 };
 use shoal_proto::shared::protocol::ProtocolError;
 use shoal_proto::shared::identity::{BucketId, NodeId, TableId};
@@ -83,8 +83,10 @@ pub const DEFAULT_STREAMS_PER_SHARD: usize = 1;
 /// The most pages a scan has in flight at once on one node
 const MAX_PAGES_IN_FLIGHT: usize = 64;
 
-/// The shortest a stream waits before it asks a page that was shed again
-const SHED_WAIT_MIN: Duration = Duration::from_millis(2);
+/// The shortest a stream waits before it asks a page that was shed again: the one both peers read, since a
+/// shard's place queue holds as many pages as it drains in it
+/// ([O220](../../../../docs/src/appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait))
+const SHED_WAIT_MIN: Duration = SCAN_SHED_WAIT_LEAST;
 
 /// The longest it waits, each shed in a row doubling it
 const SHED_WAIT_MAX: Duration = Duration::from_millis(250);

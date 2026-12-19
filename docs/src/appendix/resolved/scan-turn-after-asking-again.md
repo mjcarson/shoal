@@ -107,7 +107,8 @@ then on, as under #446. A scan shed once and gone holds nothing.
   counted any other way never sees the scan's ask again, and a scan the driver reads would hold no turn: #446 again.
 - **A scan's `since` is its first shed, never its ask again.** An ask again moves only its `last`.
 - **`SHED_WAIT_MIN` stays short beside a page.** A scan's turn begins at its first ask again, so a shed scan's first
-  retry at 2 ms is what keeps #446's turns as they were.
+  retry at 2 ms is what keeps #446's turns as they were. Since [O220](../optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait) it is `SCAN_SHED_WAIT_LEAST`, which
+  bounds a shard's place queue too: the queue holds as many pages as it drains in it.
 - **`FAIR_SHARE_WAIT` stays past the client's longest shed wait**, a quarter second, and a round trip, as #446 has it.
 
 ## Still open

@@ -6929,7 +6929,7 @@ reads its step's small records in a few runs, short of the mebibyte a cost is le
 | **Benchmark** | More scans than a shard's places, at short pages and at paced ones: `scans_past_a_shards_places_are_served_in_turn` (`shoal/tests/ordered_pages.rs`) timed, and the bench's scans at `--scan-streams` past a shard's `scans.pages_in_flight`. As run: `what_scans_past_a_shards_places_read` (`shoal/tests/ordered_pages.rs`, ignored), one shard of two places, 1 to 16 fresh ordered scans at once, entries and whole rows, resident and after a restart, by `shoal-spike-scan/results/o198/inproc.sh` and `report.py` |
 
 **As built** (2026-12-10). A page that finds its shard's scan class full, or a place free with pages already
-queued, waits in the shard's place queue (`Walks::place_queue`, four a place, `QUEUED_PER_PLACE`), its first draw
+queued, waits in the shard's place queue (`Walks::place_queue`, ~~four a place, `QUEUED_PER_PLACE`~~ since [O220](#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait) as many as it drains in a client's least shed wait, four to 32 a place), its first draw
 given back and its waiter's patience renewed (`Shard::queue_scan`, `shard/scan.rs`). Every freed place, whatever
 freed it, goes before the loop waits again to the queued page `FairShare::next` ranks first: the principal holding
 the fewest places, then within it the scan holding the fewest, ties to the page waiting longest. That page's place is
@@ -7430,13 +7430,26 @@ fresh too. Either may still leave memory empty between a paced scan's pages; nei
 
 | | |
 | --- | --- |
-| **Rank** | **optional**, not scheduled. Found by [O198](#o198-a-page-past-a-shards-scan-places-waits-on-the-shard)'s measurement (2026-12-10), the criterion of its own it missed |
+| **Rank** | ~~**optional**, not scheduled~~ **Applied** (2026-12-19), as planned with the user: the queue bound by how fast it drains, measured in process on europa only, as O198 was. Found by [O198](#o198-a-page-past-a-shards-scan-places-waits-on-the-shard)'s measurement (2026-12-10), the criterion of its own it missed |
 | **Impact** | **Measured in process** on europa, one shard of two places, sixteen fresh ordered scans of one principal at once, four rounds: since O198 they read 1.34 times the resident covering pages a second of two at once, but the six past the two places and the eight queued are shed at the queue's door and ask again after the client's shed wait, which doubles from 2 to 250 ms. About 8,900 door sheds a 10 s arm. The page p99 was 3.26 ms against a 360 µs p50, 44 times the p50 at two at once where O198 asked at most 16 times; 19 times for whole rows (4.74 ms). Where a device's share binds, as for archived whole rows, every page waits on the device alike and the p99 was 7.8 times |
-| **Difficulty** | S to M, one of: a longer queue, bound by more than four a place (`QUEUED_PER_PLACE`), since a queued page holds no draw; or the client's wait after a shed that names a full queue kept at its least, since the queue frees a place every page's time; or the door answering with how long the queue takes to drain, for the client to wait that long |
+| **Difficulty** | **S, as built below**: a longer queue, bounded by how fast it drains rather than by a count, so a page past it is shed only where its client's least wait is the shorter. As filed: ~~S to M, one of: a longer queue, bound by more than four a place (`QUEUED_PER_PLACE`), since a queued page holds no draw; or the client's wait after a shed that names a full queue kept at its least, since the queue frees a place every page's time; or the door answering with how long the queue takes to drain, for the client to wait that long~~. Neither of the others could reach a short page's tail: tokio's timer waits in whole milliseconds, 27 pages' time at 74 µs, and the door saying how long would have needed a wire and met the same timer |
 | **Depends on** | Nothing |
 | **Blocks** | Nothing |
-| **Tradeoff** | A longer queue holds more pages a shard, each with no draw but its connection's place, and lengthens the wait of the page queued last; a shorter client wait asks more often while the queue is full |
-| **Benchmark** | `what_scans_past_a_shards_places_read` (`shoal/tests/ordered_pages.rs`, ignored) at 16 and past, by `shoal-spike-scan/results/o198/inproc.sh`: the page p99 against two at once's p50, and the door's sheds |
+| **Tradeoff** | A longer queue holds more pages a shard, each with no draw but its connection's place, and lengthens the wait of the page queued last; a shorter client wait asks more often while the queue is full. As built, the page queued last waits no longer than a client's least shed wait, by the drain measured, and a shard holds at most 32 pages a place, 64 at the default two. A burst that finds a queue measured fast before a slow spell queues at the old figure until its first placements move the mean |
+| **Benchmark** | `what_scans_past_a_shards_places_read` (`shoal/tests/ordered_pages.rs`, ignored) at 16 and past, by `shoal-spike-scan/results/o198/inproc.sh`: the page p99 against two at once's p50, and the door's sheds. As run: 1 to 32 at once, the queue's figures beside each arm, by `shoal-spike-scan/results/o220/inproc.sh` and `report.py` |
+
+**As built** (2026-12-19). A shard's place queue holds as many pages as it drains in a client's least shed wait,
+`SCAN_SHED_WAIT_LEAST` (2 ms, in `shoal-proto`, which the client's `SHED_WAIT_MIN` now is), never under four a place
+(`QUEUED_PER_PLACE`), all it holds before it has measured anything, nor over 32 a place (`QUEUED_MOST_PER_PLACE`)
+(`Walks::queue_bound`, `QueueDrain::bound_for`, `shard/walk.rs`). How fast it drains is the mean time between pages
+placed from it while it held more (`QueueDrain::placed`), each interval moving the mean an eighth; a placement that
+emptied the queue starts no interval, so its idle time is never counted. `place_next` reads the clock once for each
+page it places, for that page's wait and for the drain, so a page that never queues does no new work. At two places,
+a queue of 74 µs pages places one every 37 µs and holds 54; one of pages of 500 µs or more keeps eight. A page past
+the bound is judged at the door as before (`FairShare::door`), and `wait_for_copies` sheds a cluster's page before
+its wait by the same bound. `ScanPageFigures` gains `queue_peak`, the most pages one shard's queue held at once, the
+largest of a node's shards. The queue is made with room for its largest bound, so it never asks the allocator on the
+loop. A test sets the drain with `faults::set_queue_drain`, since a test whose pages are held cannot time one.
 
 ### O221. A failing member's append reads its batch of entries at every retry
 

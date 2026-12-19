@@ -1212,7 +1212,9 @@ async fn a_queued_page_cancelled_holds_no_slot() -> Result<(), TestError> {
 ///
 /// One place held and four pages queued: a sixth page, of a scan that asks for the first time, is ranked
 /// behind every queued one at the queue's door and shed. Once the hold is let go the held page and the
-/// four queued are answered.
+/// four queued are answered. Nothing was placed from the queue before the sixth asked, so the queue had
+/// measured no drain and held four a place
+/// ([O220](../../docs/src/appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_page_past_the_queue_is_shed_by_name() -> Result<(), TestError> {
     use shoal::shared::protocol::admin::WalkClass;
@@ -1243,6 +1245,72 @@ async fn a_page_past_the_queue_is_shed_by_name() -> Result<(), TestError> {
     let after = node_scan_figures(&pool);
     assert_eq!((after.client.queued, after.client.answered, after.client.shed), (4, 5, 1), "{after:?}");
     assert_eq!(after.scan.shed_full, 1, "{after:?}");
+    // four a place with no drain measured, and no more (O220)
+    assert_eq!(after.client.queue_peak, 4, "{after:?}");
+    drop(pool);
+    Ok(())
+}
+
+/// A shard's place queue drain set for every shard of this binary, put back to each shard's own measure when
+/// dropped, however the test that set it ends
+/// ([O220](../../docs/src/appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait))
+struct DrainSet;
+
+impl DrainSet {
+    /// Have every shard's place queue take this as the time between pages placed from it
+    ///
+    /// # Arguments
+    ///
+    /// * `every` - The time between placements
+    fn new(every: Duration) -> Self {
+        faults::set_queue_drain(Some(every));
+        DrainSet
+    }
+}
+
+impl Drop for DrainSet {
+    /// Let every shard measure its own place queue's drain again
+    fn drop(&mut self) {
+        faults::set_queue_drain(None);
+    }
+}
+
+/// While a shard's place queue drains faster than a client's least shed wait, a page past four a place is
+/// queued, not shed, and answered once a place frees
+/// ([O220](../../docs/src/appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait))
+///
+/// One place held, and the queue taken to drain a page every 100 µs, so it holds twenty: six pages past the
+/// place, of scans of their own, are all queued and none shed, the queue holding all six at once. Once the hold
+/// is let go the held page and the six queued are answered. Before O220 the queue held four, and the fifth and
+/// sixth were shed by name, as `a_page_past_the_queue_is_shed_by_name`'s sixth still is with no drain measured.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_page_past_four_a_place_waits_while_the_queue_drains_fast() -> Result<(), TestError> {
+    use shoal::shared::protocol::admin::WalkClass;
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (pool, client, _addr, holder) = one_place_held(&temp_dir).await?;
+    // the queue taken to drain a page every 100 µs, put back however the test ends
+    let _drain = DrainSet::new(Duration::from_micros(100));
+    let queued: Vec<JoinHandle<Result<(), Errors>>> = (0..6)
+        .map(|_| {
+            let client = client.clone();
+            tokio::spawn(async move { client.ask_scan_page(&film_page()).await.map(|_| ()) })
+        })
+        .collect();
+    until_queued(&pool, 6).await;
+    let waiting = node_scan_figures(&pool);
+    // none shed, every one waiting in the queue at once, and none reaching its reads
+    assert_eq!((waiting.client.shed, waiting.scan.shed_full), (0, 0), "{waiting:?}");
+    assert_eq!(waiting.client.queue_peak, 6, "{waiting:?}");
+    assert_eq!(faults::walk_reads_waiting(), 1, "a queued page reached its reads");
+    // once the hold is let go the held page and the six queued are answered
+    faults::hold_walk_reads(TableId::of("Film").0, WalkClass::Scan, false);
+    holder.await.expect("the held page's task")?;
+    for page in queued {
+        page.await.expect("a queued page's task")?;
+    }
+    let after = node_scan_figures(&pool);
+    assert_eq!((after.client.queued, after.client.answered, after.client.shed), (6, 7, 0), "{after:?}");
     drop(pool);
     Ok(())
 }
