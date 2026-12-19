@@ -185,3 +185,60 @@ Side B alone (`AB_ORDER="B B"`): a quick pass, two side-rounds at 6 GiB, then tw
 - **Prediction 1 misses, with a piece's units near its run's rest:** the price is not the cause. A Zen1 host's runs
   are short when the budget reaches them, and the budget returns the due mask before its ranges join, or splits them
   at its episodes. No price fixes that, and the levers are the episode's timing or the budget's size.
+
+## The third cell: a whole run a whole budget
+
+Written 2026-12-19 at 04:20 UTC, before any round of the third cell, after the fork's `5a8e0a6` and its check in process
+([the record](README.md#a-whole-run-a-whole-budget-the-forks-5a8e0a6-the-users-choice)).
+
+**What is run.** The second cell again: the same cell, legs, rounds and tracing (`ALLOCTRACE=1`, no price tracer). One
+build both sides, at the commit that holds these predictions, with the fork at `5a8e0a6`. Side A is today's unit, and
+side B takes `MIMALLOC_PURGE_BUDGET=50` through the drop-in. A quick pass comes first, so the 6 GiB leg starts on
+loaded drives, then the leg at 1350 MiB right after.
+
+**What differs from the second cell.** Only the piece:
+
+- A piece is its run's whole rest up to the next huge page, never cut short. A whole budget always pays for one; past it
+  the price decides only whether what is left pays for the next whole one.
+- On titan and hyperion an episode is then one return of its run's whole rest. Without the probes, a Zen1 return took
+  29 µs at the mean, so what is left of 50 µs seldom pays for a second.
+- [The price read](README.md#reading-the-price-2026-12-19-the-users-choice) saw runs' rests of 7.7 to 8.2 units at the
+  mean on the Zen1 hosts, where a piece got 1.6. In process, on europa, every piece now ends where its run ends.
+- In process, returns of 10 to 24 units took 30 to 63 µs on europa, more than one unit's 15 µs or a whole huge page's
+  11 µs. A run that splits a huge page costs something, so some single Zen1 returns may be longer.
+
+### Predictions, side B against side A
+
+1. **`env.txt`** shows the budget on every node of side B and on none of side A.
+2. **Side A is the second cell's**, within its ranges on each host. Unset, the fork's purge is mimalloc's own, which this
+   change does not touch.
+3. **Side B's returns are larger and fewer.** On titan and hyperion at 6 GiB:
+   - a return's mean size is at least 350 KiB, where the second cell's B made 246 KiB;
+   - returns a second are 0.6 to 1.2 times side A's, where the second cell's B read 1.12 to 1.70;
+   - MiB returned a second is 0.85 to 1.1 times side A's, where the second cell's B made 0.56 to 0.69.
+4. **At 6 GiB, resident is within 5% of side A's on every host**, loaded and at rest, so criterion 6 is met. europa is
+   within 3%. What each Zen1 node holds beyond its rows and indexes in insert100 is within 10%, where the second cell
+   read 1.27 to 1.28.
+5. **No node evicts for its memory at 6 GiB**, on either side.
+6. **At 1350 MiB, each host's evictions over both arms are within 5% of side A's**, so criterion 9's evictions are met.
+   The second cell read 1.05 to 1.23.
+7. **Floor checks in insert100 at 1350 MiB:** on titan and hyperion, side B's are within side A's range. The second
+   cell's B made about 1,500 where side A made 0 to 85.
+8. **Bursts.**
+   - On europa, side B's bursts past 100 µs are at most a quarter of side A's on both legs, as in both cells.
+   - On titan and hyperion they are 0.15 to 0.45 of side A's, about the second cell's 0.30 to 0.39. Fewer returns meet
+     fewer slow ones, and longer returns pass 100 µs more often, so the quarter of criterion 10 may miss there.
+   - No burst of side B's past 500 µs is more than one return, and side B's longest burst is under 1 ms at the median on
+     every host.
+9. **What a client sees does not move:** inserts a second within 2%, and the insert and get p99 within criterion 8's
+   bound on both legs.
+
+### What would say a whole run is not enough
+
+- **If prediction 4 or 6 misses on titan or hyperion while prediction 3 holds:** what side B holds is no longer the
+  piece. It is the episodes' pace, or owed purges left on a thread that stops freeing. The record then says so, the
+  budget stays out of the units, and the next lever is a shard paying what it owes between its own work.
+- **If prediction 3's MiB a second misses on Zen1 while its mean size holds,** the episodes are too few: an episode
+  starts only on a whole budget, and the lever is the budget's size or its share.
+- **If prediction 8's bursts pass half of side A's on Zen1,** a whole run costs too much there. The record then says
+  which lengths, from `o195-bursts.bt`'s single returns.

@@ -572,6 +572,51 @@ where the run's rest could give 6.3 to 6.4. europa trapped none, and its pieces 
 | 3. A Zen1 return of one unit 25 µs or more, one of 32 units no more than twice that | Held: 43 to 44 µs, and 24 to 28 µs for 32 units |
 | 4. Side B's own figures within the second cell's ranges | **Missed**: the probes' time, read by the price, trapped it more, as above |
 
+## A whole run a whole budget (the fork's `5a8e0a6`, the user's choice)
+
+After the price read, the user chose a whole run per whole budget (2026-12-19). The fork's `5a8e0a6` makes each piece its
+run's whole rest up to the next huge page, never cut short:
+
+- **A whole budget pays for one whole piece**, whatever the price reads.
+- **Past it, the price decides only whether what is left pays for the next whole piece**: a call's part, and a unit's
+  part for each of the piece's units. Otherwise the episode is spent.
+- **Why never part of a run:** the first rule alone, a whole piece and then a priced part, began the next huge page with
+  a priced piece of 3 to 4 units. That split the page and started the next episode off its boundary, so no piece was
+  ever a whole 2 MiB. The fork's new test found it in its first run.
+
+**Tests** (the fork's `tests/purge_budget.rs`, 13 passing, twice with and twice without mimalloc's `debug` checks):
+
+| Test | What breaks if the change is reverted |
+| --- | --- |
+| `a_thread_priced_past_its_budget_returns_whole_runs` | A call priced at 77 µs against a 50 µs budget, as the traced Zen1 threads read theirs, must still return a whole 2 MiB. At `51a7662` the largest piece was 917,504 bytes, and 65 returns took 31 MiB back |
+| `a_whole_budget_returns_its_run_and_the_rest_is_priced` | A whole budget's piece is `most` whatever the price; at `51a7662` a whole 50 µs at a 20 µs call bought 30 of 32 units |
+| `a_spent_budget_leaves_the_rest_owed_and_paying_returns_it` | Now says a budget too small for any price returns one whole piece a whole budget, where it said one unit |
+| `a_spent_budget_rests_until_it_is_whole_again` | Now says a spent episode's tokens pay for no whole piece more, where it said no unit past a call |
+
+The crate's own unit tests do not build under `--features extended` alone (`mi_malloc` not in scope in
+`src/extended.rs`'s test). That predates this change: it fails the same way at `51a7662`.
+
+**In process**, one traced `b50` run of 30 s on europa (`whole-check/`, by `inproc.sh`'s `TRACE`, the hosts held and put
+back, `reef.service` untouched):
+
+| | the price read's check, `51a7662` | `5a8e0a6` |
+| --- | ---: | ---: |
+| pieces cut short of their run | 5.9% | 0 |
+| units a piece, against its run's rest | 3.22 of 3.67 | 3.475 of 3.475 |
+| whole budgets trapped | 0 | 0 |
+| returns a second | 227.7 | 197.6 |
+| KiB a return | 206 | 222 |
+| µs a return | 16.1 | 16.9 |
+
+By length, with the probes on: one unit 15 µs, two 13, eight 22, ten to 24 units 30 to 63 µs, and a whole huge page
+11 µs. A run that splits a huge page costs more than its call on europa, so some single Zen1 returns may be longer.
+europa was not trapped before, so this run shows only that the pieces now end where their runs end, and that nothing
+else moved.
+
+**The lab's third cell** is the measure: the second cell again with the fork at `5a8e0a6`. Its predictions are
+[lab-predictions.md's last section](lab-predictions.md#the-third-cell-a-whole-run-a-whole-budget), committed before any
+round.
+
 ## What it leaves
 
 - **Neither cell agrees, so no unit sets the budget.** Every node and test still runs mimalloc's own purge 100 ms
@@ -590,5 +635,7 @@ where the run's rest could give 6.3 to 6.4. europa trapped none, and its pieces 
   [the read](#reading-the-price-2026-12-19-the-users-choice) found the trap: on every host a return's length costs
   nothing, so the fit's unit part sits at its floor and its call part is the whole price, and on a Zen1 host that
   call is about the budget, so a whole budget buys one 64 KiB unit of a run that could give about 500 KiB. The
-  tracer's own time made it worse while it read. Which fix, if any, is the user's to choose.
+  tracer's own time made it worse while it read. ~~Which fix, if any, is the user's to choose.~~ **The user chose a
+  whole run a whole budget** (2026-12-19): [the fork's `5a8e0a6`](#a-whole-run-a-whole-budget-the-forks-5a8e0a6-the-users-choice),
+  measured on the lab's third cell.
 - **O214's criterion still waits on it.**

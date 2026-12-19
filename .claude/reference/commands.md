@@ -2804,6 +2804,11 @@ LAB=$PWD/target/lab/o219c BUILD=$L/wt CELL_ONLY=1 CELL_ARMS=rw50,insert100 ALLOC
     sh shoal-spike-scan/results/m23-lab.sh start   # QUICK=1 first (OUT .../price-quick); pressed: NODE_MEMORY=1350MiB, .../price-pressed
 python3 -I shoal-spike-scan/results/o219/lab-price-report.py ../shoal-benchmarks/shoal-spike-scan/results/o219/price/cell \
     > shoal-spike-scan/results/o219/price-report.md   # and price-pressed into price-pressed-report.md
+# the third cell (2026-12-19, the user's "whole run a budget"): the fork at 5a8e0a6, a piece its run's whole rest. The
+# fork's tests first (cd ../libmimalloc-sys && cargo test --features extended --test purge_budget, and with debug), then
+# the in-process check as above with OUT .../o219/whole-check, then the second cell's chain at the third predictions'
+# commit: L=$PWD/target/lab/o219d, the pressed leg's LAB $PWD/target/lab/o219d-pressed, OUTs o219/lab3-quick, lab3 and
+# lab3-pressed, its reports lab3-*.md by cell-ab-report.py, o194/overhead-report.py and o219/lab-alloc-report.py
 ```
 
 ## 13. Other stores' S3 endpoints and the store comparison
