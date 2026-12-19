@@ -2818,6 +2818,12 @@ MERGE_HOLD_NODE_MEMORY=4GiB NAME=pressed SIDES=d100,b50 ROUNDS=2 \
 # then the third cell's chain at the fourth predictions' commit: L=$PWD/target/lab/o219e, the pressed leg's LAB
 # $PWD/target/lab/o219e-pressed, OUTs o219/lab4-quick, lab4 and lab4-pressed, its reports lab4-*.md as the third's;
 # each member's owed_returns and owed_bytes are in its captures' memory samples
+# the fifth cell (2026-12-19, the user's "pay it in steps"): the fork at 178cf74, a shard past its node's memory
+# paying what its thread owes a piece a poll (memory::pay_owed), that check's eviction put off a check. Its tests: the
+# fork's as above, owed_purges and an_owed_return as the fourth's, and reef test -p shoal-core --lib server::memory::tests;
+# then the in-process check as the fourth's with OUT .../o219/steps-check, then the fourth cell's chain at the fifth
+# predictions' commit: L=$PWD/target/lab/o219f, the pressed leg's LAB $PWD/target/lab/o219f-pressed, OUTs o219/lab5-quick,
+# lab5 and lab5-pressed, its reports lab5-*.md as the fourth's; lab-owed-report.py adds owed_pieces and owed_deferrals
 ```
 
 ## 13. Other stores' S3 endpoints and the store comparison

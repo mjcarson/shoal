@@ -353,13 +353,19 @@ pub struct MemberMemory {
     /// since the node started ([item 338](../../docs/src/appendix/resolved/resident-floor-reserve.md))
     #[serde(default, skip_serializing_if = "is_zero")]
     pub floor_checks: u64,
-    /// Checks that found the node past its memory and first returned what its shards' purge budgets left
+    /// Checks that found the node past its memory and began paying what its shards' purge budgets left
     /// owed, since the node started ([O219](../../docs/src/appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget))
     #[serde(default, skip_serializing_if = "is_zero")]
     pub owed_returns: u64,
-    /// The bytes those checks returned
+    /// The bytes those payments returned
     #[serde(default, skip_serializing_if = "is_zero")]
     pub owed_bytes: u64,
+    /// The pieces those payments returned, a poll each
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub owed_pieces: u64,
+    /// Checks that put their eviction off to the next for a payment they began
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub owed_deferrals: u64,
 }
 
 impl MemberMemory {

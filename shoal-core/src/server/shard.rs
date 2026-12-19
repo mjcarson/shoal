@@ -3595,8 +3595,9 @@ pub(super) struct Shard<D: ShoalDatabase> {
     last_flush: std::time::Instant,
     /// The latency sensitive task queue
     high_priority: TaskQueueHandle,
-    /// The medium priority task queue
-    _medium_priority: TaskQueueHandle,
+    /// The medium priority task queue, where a payment of what a purge budget left owed on this shard's thread
+    /// runs too ([O219](../../../docs/src/appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget))
+    medium_priority: TaskQueueHandle,
     /// The scan queue, below the other two: a scan's reads, in steps that yield
     /// ([F117](../../../docs/src/features/scan-class.md))
     scan_priority: TaskQueueHandle,
@@ -3622,6 +3623,13 @@ pub(super) struct Shard<D: ShoalDatabase> {
     /// The rows this shard evicted since it started, by what began each pass
     /// ([F104](../../../docs/src/features/memory-in-a-capture.md))
     evictions: crate::shared::protocol::stats::EvictionFigures,
+    /// What a purge budget left owed on this shard's thread, paid a piece a poll by a task of its own once a
+    /// check finds the node past its memory
+    /// ([O219](../../../docs/src/appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget))
+    owed: Rc<crate::server::memory::OwedPayment>,
+    /// Whether the last check that found the node past its memory put its eviction off for a payment, so
+    /// the next one never does
+    owed_deferred: bool,
     /// The most recently used tables/partitions on this shard
     lru: Arc<RefCell<crate::server::memory::EvictionList<(D::TableNames, u64)>>>,
     /// The address our client listener bound, once it has
@@ -3948,7 +3956,7 @@ where
             flush_interval: conf.storage.flush_interval.duration(),
             last_flush: std::time::Instant::now(),
             high_priority,
-            _medium_priority: medium_priority,
+            medium_priority,
             scan_priority,
             idle: idle::IdleSteps::default(),
             scans,
@@ -3959,6 +3967,8 @@ where
             memory_checked: None,
             node_rows,
             evictions: crate::shared::protocol::stats::EvictionFigures::default(),
+            owed: Rc::new(crate::server::memory::OwedPayment::default()),
+            owed_deferred: false,
             lru,
             bound: None,
             peer_setup,
@@ -4582,7 +4592,7 @@ where
         // spawn our shutdown watcher
         let handle = glommio::spawn_local_into(
             shutdown_watcher(should_shutdown, self.shard_local_tx.clone()),
-            self._medium_priority,
+            self.medium_priority,
         )?;
         // add this task to our task list
         self.tasks.push(handle);
@@ -7657,7 +7667,7 @@ where
                 }
                 Ok(())
             },
-            self._medium_priority,
+            self.medium_priority,
         )?;
         self.tasks.push(sweeper);
         Ok(())
@@ -7706,12 +7716,17 @@ where
     /// memory by more than eviction could free of every shard's rows is past its floor, which no
     /// eviction can bring it under: the check is counted and warned of, and the shard evicts only
     /// while its evictable rows are above their reserve ([item 338](../../../docs/src/appendix/resolved/resident-floor-reserve.md)).
-    /// Since O219 a check that finds the process past the node's memory first returns, whole, what a
-    /// purge budget left owed on the shard's own thread, and goes on to the caches and the rows only if
-    /// the process is still past it ([`memory::return_owed`]).
+    /// Since O219 a check that finds the process past the node's memory first begins paying what a purge
+    /// budget left owed on the shard's own thread, a piece a poll ([`Shard::begin_owed_payment`]), and puts
+    /// the eviction it would have made off to the next check, which goes on to the caches and the rows if
+    /// the process is still past it. No check puts one off twice running.
     fn over_memory(&mut self) -> Option<crate::shared::protocol::stats::MemoryPressure> {
         use crate::server::memory::{self, Judgement};
         use crate::shared::protocol::stats::MemoryPressure;
+        // what a payment begun at an earlier check paid since, counted with the shard's figures (O219)
+        let (pieces, bytes) = self.owed.take();
+        self.evictions.owed_pieces += pieces;
+        self.evictions.owed_bytes += bytes;
         // the shard's own rows past its own budget
         if *self.memory_usage.borrow() > self.memory_budget {
             return Some(MemoryPressure::Budget);
@@ -7731,23 +7746,23 @@ where
         // what eviction could free of this shard's rows, published at every check so every shard
         // judges the node's by them
         let evictable = self.publish_rows();
-        let mut resident = process_resident_bytes()?;
+        let resident = process_resident_bytes()?;
         if resident <= node_memory {
+            // under it, so the next check past it may put its eviction off for a payment again
+            self.owed_deferred = false;
             return None;
         }
-        // what a purge budget left owed on this shard's thread goes back first, whole, as mimalloc's own
-        // purge would have returned it: memory the allocator holds only because its returns were paced
-        // is the first thing a node past its memory gives up, before any cache or row (O219)
-        let returned = memory::return_owed();
-        if returned > 0 {
-            self.evictions.owed_returns += 1;
-            self.evictions.owed_bytes += returned as u64;
-            // the process read again, since what went back may have brought it under
-            resident = process_resident_bytes()?;
-            if resident <= node_memory {
-                return None;
-            }
+        // what a purge budget left owed on this shard's thread goes back first, a piece a poll: memory the
+        // allocator holds only because its returns were paced is the first thing a node past its memory
+        // gives up, before any cache or row (O219). The check that begins a payment puts its eviction off to
+        // the next, by when the payment has given back what it could, unless the check before put one off,
+        // so a node that stays past its memory still evicts at every other check
+        if self.begin_owed_payment() && !self.owed_deferred {
+            self.owed_deferred = true;
+            self.evictions.owed_deferrals += 1;
+            return None;
         }
+        self.owed_deferred = false;
         // the node's caches of read units give units back next, and rows are evicted only once
         // they hold none: what a cache holds is the first thing a node past its memory gives up
         // ([F107](../../../docs/src/features/cache-default-share.md))
@@ -7773,6 +7788,45 @@ where
                 evict.then_some(MemoryPressure::Floor)
             }
         }
+    }
+
+    /// Begin paying what a purge budget left owed on this shard's thread, once a check finds the node past
+    /// its memory, and say whether a payment began
+    /// ([O219](../../../docs/src/appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget))
+    ///
+    /// The check pays the first piece itself, which says whether anything is owed, and a task of its own in
+    /// the medium queue pays the rest, a piece a poll ([`crate::server::memory::pay_owed`]): paid whole at
+    /// the check, on the lab's fourth cell, a payment held its poll for 1.8 to 3.8 ms. A payment already
+    /// running pays on, and none begins beside it.
+    fn begin_owed_payment(&mut self) -> bool {
+        use crate::server::memory;
+        // a payment already running pays on, and the check judges as it would have
+        if self.owed.paying() {
+            return false;
+        }
+        // the first piece, timed, which says whether anything is owed at all
+        let started = std::time::Instant::now();
+        let first = memory::return_owed_piece();
+        if first == 0 {
+            return false;
+        }
+        let took = started.elapsed();
+        self.evictions.owed_returns += 1;
+        self.evictions.owed_pieces += 1;
+        self.evictions.owed_bytes += first as u64;
+        // the rest on a task of its own, a piece a poll, its first pause giving back the share of this one
+        self.owed.begin();
+        match glommio::spawn_local_into(memory::pay_owed(self.owed.clone(), took), self.medium_priority) {
+            Ok(task) => {
+                task.detach();
+            }
+            Err(error) => {
+                // what is left stays owed, and the shard's budget pays it as it renews
+                self.owed.end();
+                event!(Level::WARN, msg = "a payment of what this shard's thread owes could not be spawned", shard = self.shard_id, ?error);
+            }
+        }
+        true
     }
 
     /// Find partitions to evict, and count the pass under what began it (F104)

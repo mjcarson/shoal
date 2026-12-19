@@ -741,7 +741,7 @@ halves:
 - **The fork's `0d219d5`:** `mi_thread_purge_owed_whole()` returns everything the calling thread owes at once, each
   owed segment's due ranges as mimalloc's own purge returns them, whatever is left of its budget, and says the bytes. Its
   time is not spent from the budget.
-- **The node:** a shard whose check finds the process past `node_memory` calls it first, through [`memory::return_owed`](code:shoal-core/src/server/memory.rs::return_owed)
+- **The node:** a shard whose check finds the process past `node_memory` calls it first, through `memory::return_owed` (since replaced by [the payment in steps](#paid-in-steps-the-forks-178cf74-the-users-choice))
   in `Shard::over_memory`, and counts it ([`EvictionFigures::owed_returns`](code:shoal-proto/src/shared/protocol/stats.rs::EvictionFigures::owed_returns) and `owed_bytes`). It reads the process
   again, and goes on to the caches and the rows only if still over. The figures reach a capture's `MemberMemory` and
   `merge_holds`' lines.
@@ -885,6 +885,50 @@ anything first.
 So returning first closes most of the gap, all of hyperion's, and half of titan's. What titan still holds on side B is
 not what its shards owe at a check.
 
+## Paid in steps (the fork's `178cf74`, the user's choice)
+
+After the fourth cell, the user chose to pay what a budget leaves owed in steps (2026-12-19). The fourth cell closed most
+of the eviction gap under pressure, but each whole payment held its poll for 1.8 to 3.8 ms, longer than side A's purge.
+There are two halves:
+
+- **The fork's `178cf74`:** `mi_thread_purge_owed_piece()` returns one piece of what the calling thread owes: the first
+  due run on its oldest owed segment, up to the next huge page's boundary, as a budgeted piece is cut. It is one return,
+  outside the budget, and says the bytes; it returns zero once nothing is owed.
+- **The node:** a check that finds the process past `node_memory` pays the first piece itself, which says whether
+  anything is owed (`Shard::begin_owed_payment` in `shoal-core/src/server/shard.rs`). A
+  task in the shard's medium queue pays the rest ([`memory::pay_owed`](code:shoal-core/src/server/memory.rs::pay_owed)).
+  After each piece it sleeps for the rest of the budget's share of the piece's time
+  ([`memory::owed_pause`](code:shoal-core/src/server/memory.rs::owed_pause)), three times it at the default 25% and never
+  under 10 µs. So a payment spends no more of its thread than the budget would, and whatever waits runs between two
+  pieces. A payment still running when the next check comes is left to finish.
+- **The eviction waits a check.** The check that begins a payment puts the eviction it would have made off to the next
+  check, unless the check before it put one off, so a node that stays past its memory still evicts at every other check.
+- **The counts** are `owed_returns` (now the payments begun), `owed_pieces`, `owed_bytes` and `owed_deferrals`
+  ([`EvictionFigures::owed_pieces`](code:shoal-proto/src/shared/protocol/stats.rs::EvictionFigures::owed_pieces)), in
+  `merge_holds`' lines and a capture's [`MemberMemory`](code:shoal-loadgen/src/results.rs::MemberMemory). [`lab-owed-report.py`](lab-owed-report.py) prints all four.
+
+**What it costs.** An eviction waits one check, 250 ms, when that check begins a payment. A payment of the fourth cell's
+8 to 14 MiB at a check takes a few milliseconds to a few tens of them, so it is paid long before the next check.
+
+**Tests:**
+
+| Test | What breaks if the change is reverted |
+| --- | --- |
+| the fork's `paying_a_piece_returns_one_run_to_its_boundary_a_call` | A 1 µs budget leaves a segment owed. Paid a piece a call, each call is one return of whole units, never past 2 MiB, its bytes the ones said, until nothing is owed and a call returns nothing. Every owed byte is paid, and no budgeted piece is made. 15 of 15 pass with `extended`, and twice with `extended,debug` |
+| `shoal/tests/owed_purges.rs` [`a_node_past_its_memory_pays_what_it_owes_in_pieces_first`](code:shoal/tests/owed_purges.rs::a_node_past_its_memory_pays_what_it_owes_in_pieces_first) | At a 1 µs budget renewed at 1%, a node past its memory begins paying what its shard owes, pays it in pieces, puts an eviction off for it and still evicts. Against the fourth cell's code (with the row then at a 25% share) it failed: "no payment paid a piece: Pressed { returns: 1, pieces: 0, bytes: 19857408, deferrals: 0, passes: 2 }". Seven runs since, in either order, paid 30 to 67 pieces, 7 to 48 MB, in 1 to 3 payments, each putting an eviction off |
+| `shoal/tests/owed_purges.rs` [`a_node_with_no_budget_returns_nothing_owed`](code:shoal/tests/owed_purges.rs::a_node_with_no_budget_returns_nothing_owed) | Without a budget nothing is paid nor put off, and the node still evicts |
+| `memory.rs`'s `a_payments_pause_gives_its_thread_back_the_rest_of_its_share`, `a_payments_counts_are_taken_once` and `a_payment_owing_nothing_ends_after_its_first_pause` | The pause at the budget's share, clamped as mimalloc clamps it, never under its floor; a payment's counts taken once; a payment owing nothing ends |
+| `shoal-proto`'s `an_owed_return_is_counted_apart_from_evictions` | Pieces and deferrals are summed over shards, and read as none from the fourth cell's build |
+
+**At a 25% share the row met nothing owed, by luck.** The budgeted row passed alone, but met nothing owed in each of three
+runs after the row with no budget (`returns: 0`, `passes: 4`). At 1 µs renewed at a quarter of the thread's time, the
+thread's own frees pay what it owes within microseconds of its falling due, so a check meets it only when the thread went
+idle just after. The fourth cell's form of the row met it at a single check. At 1% the budget pays one piece every few
+milliseconds, and every run met it. It is on [the flaky tests' page](../../../docs/src/appendix/flaky-tests.md#single-failures).
+
+**The in-process check and the lab's fifth cell are the measure.** Its predictions are
+[lab-predictions.md's last section](lab-predictions.md#the-fifth-cell-paid-in-steps), committed before any round.
+
 ## What it leaves
 
 - **Neither cell agrees, so no unit sets the budget.** Every node and test still runs mimalloc's own purge 100 ms
@@ -918,5 +962,7 @@ not what its shards owe at a check.
   back what the choice traded away: at 1350 MiB side B's longest bursts were longer than side A's on every host (1.8 to
   3.8 ms against 1.5 to 2.7), each a whole payment of 8 to 14 MiB in one poll, though it had a quarter to two fifths of
   side A's bursts past 500 µs. At 6 GiB nothing differed, and the Zen1 hosts' single returns past 100 µs still made 1.36
-  and 1.39 times side A's bursts past 100 µs. What comes next is the user's to choose.
+  and 1.39 times side A's bursts past 100 µs. ~~What comes next is the user's to choose.~~ **The user chose to pay it in
+  steps** (2026-12-19): [the fork's `178cf74` and the node's payment](#paid-in-steps-the-forks-178cf74-the-users-choice),
+  a piece a poll with the eviction put off a check, measured on the lab's fifth cell.
 - **O214's criterion still waits on it.**

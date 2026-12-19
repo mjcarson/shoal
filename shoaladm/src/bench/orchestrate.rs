@@ -1859,6 +1859,8 @@ fn server_sample(model: &crate::cluster::stats::StatsModel, at_ms: u64) -> (Serv
                 // and what its shards returned of what their purge budgets left owed first (O219)
                 owed_returns: stats.evictions.owed_returns,
                 owed_bytes: stats.evictions.owed_bytes,
+                owed_pieces: stats.evictions.owed_pieces,
+                owed_deferrals: stats.evictions.owed_deferrals,
             },
         );
     }

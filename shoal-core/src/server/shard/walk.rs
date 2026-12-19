@@ -3145,8 +3145,8 @@ where
         let (queue, steps): (TaskQueueHandle, Steps) = match ask.class {
             // a planned driver's page yields in steps as a scan's does, in the queue drivers read in
             // (M23); one captured whole runs as every page did before
-            WalkClass::Driver if plans => (self._medium_priority, Steps::yielding()),
-            WalkClass::Driver => (self._medium_priority, Steps::unyielding()),
+            WalkClass::Driver if plans => (self.medium_priority, Steps::yielding()),
+            WalkClass::Driver => (self.medium_priority, Steps::unyielding()),
             WalkClass::Scan => (self.scan_priority, Steps::yielding()),
         };
         // the page's watch, which a test's hold of its reads lets it go by too (item 355)

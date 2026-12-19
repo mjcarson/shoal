@@ -17,8 +17,11 @@
 //! evictable, so it is judged as part of the floor: judged as a row, a shard whose unarchived rows
 //! alone passed its reserve evicted every row the foreground read back at every check.
 
+use std::cell::Cell;
 use std::hash::{BuildHasherDefault, Hash};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use gxhash::GxHasher;
 use lru::LruCache;
@@ -117,21 +120,137 @@ impl<K: Hash + Eq> EvictionList<K> {
     }
 }
 
-/// Return whole what a purge budget left owed on the calling thread, and say the bytes returned
+/// Return one piece of what a purge budget left owed on the calling thread, and say the bytes returned
 ///
 /// With `MIMALLOC_PURGE_BUDGET` set, mimalloc's purges on a thread are paced, and the due ranges an episode
 /// could not pay stay owed on the thread that freed them until its budget renews
 /// ([O219](../../../docs/src/appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget)). A node
-/// judges that memory as held, and on the lab's third cell a 50 µs budget held 4 to 6% more resident on a
-/// Zen1 host and evicted 7 to 19% more partitions under pressure. So a shard that finds its node past its
-/// memory returns its own thread's owed ranges first, whole, as mimalloc's own purge would have, before any
-/// cache gives units back or any row is evicted. Nothing is owed on a thread without a budget, nor in a
-/// program whose allocator is not mimalloc's, and then this is one load of a thread local and returns zero.
+/// judges that memory as held: on the lab's third cell a 50 µs budget held 4 to 6% more resident on a Zen1
+/// host and evicted 7 to 19% more partitions under pressure. Returned whole at the check that found the node
+/// past its memory, on the fourth cell, it closed most of that gap, but each payment held its poll for 1.8 to
+/// 3.8 ms, longer than mimalloc's own purge. So a piece is one return: the first due run on the thread's oldest
+/// owed segment, up to the next huge page's boundary, as a budgeted piece is cut, and a shard pays the rest a
+/// piece a poll ([`pay_owed`]). Nothing is owed on a thread without a budget, nor on one whose allocations
+/// are not mimalloc's, and then this is one load of a thread local and returns zero.
 #[must_use]
-pub fn return_owed() -> usize {
+pub fn return_owed_piece() -> usize {
     // SAFETY: the fork's call takes no argument and walks only the calling thread's own list of owed
     // segments, each of them the thread's own
-    unsafe { libmimalloc_sys::mi_thread_purge_owed_whole() }
+    unsafe { libmimalloc_sys::mi_thread_purge_owed_piece() }
+}
+
+/// The least pause between two pieces of a payment: long enough that the timer it waits on is never due as it
+/// is set, so a payment always gives its core up between two pieces
+pub const OWED_PAUSE_FLOOR: Duration = Duration::from_micros(10);
+
+/// The percent of a thread's time its purge budget renews at, as mimalloc reads its option (25 unless set)
+#[must_use]
+pub fn owed_share() -> i64 {
+    // SAFETY: mimalloc's options are plain integers it reads at each use
+    i64::from(unsafe { libmimalloc_sys::mi_option_get(libmimalloc_sys::mi_option_purge_budget_share) })
+}
+
+/// The pause after a piece of a payment that took `took`: the rest of the thread's time for each part of it the
+/// piece took, at the share a purge budget renews at, so a payment spends no more of its thread than the budget
+/// would and whatever waits runs between two pieces
+/// ([O219](../../../docs/src/appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget))
+///
+/// # Arguments
+///
+/// * `took` - How long the piece took
+/// * `share` - The percent of a thread's time its purge budget renews at, clamped to 1 to 100 as mimalloc
+///   clamps it
+#[must_use]
+pub fn owed_pause(took: Duration, share: i64) -> Duration {
+    // the share as mimalloc clamps it
+    let share = u32::try_from(share.clamp(1, 100)).unwrap_or(25);
+    // the rest of the thread's time for each part of it the piece took
+    let pause = took.saturating_mul(100 - share) / share;
+    // never a timer already due
+    pause.max(OWED_PAUSE_FLOOR)
+}
+
+/// A shard's payment of what a purge budget left owed on its thread, shared with the task that pays it
+/// ([O219](../../../docs/src/appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget))
+///
+/// A check that finds the node past its memory pays the first piece itself and hands the rest to a task of its
+/// own ([`pay_owed`]), which counts here what it pays. The shard takes the counts into its eviction figures,
+/// and begins no second payment while one runs.
+#[derive(Debug, Default)]
+pub struct OwedPayment {
+    /// Whether a task is paying now
+    paying: Cell<bool>,
+    /// The pieces the task paid since the shard last took its counts
+    pieces: Cell<u64>,
+    /// The bytes those pieces returned
+    bytes: Cell<u64>,
+}
+
+impl OwedPayment {
+    /// Whether a task is paying now
+    #[must_use]
+    pub fn paying(&self) -> bool {
+        self.paying.get()
+    }
+
+    /// Mark a payment begun, before its task is spawned
+    pub fn begin(&self) {
+        self.paying.set(true);
+    }
+
+    /// Mark the payment ended, by its task once nothing is owed or by a spawn that failed
+    pub fn end(&self) {
+        self.paying.set(false);
+    }
+
+    /// Take the pieces the task paid and the bytes they returned since the last take
+    pub fn take(&self) -> (u64, u64) {
+        // each count read and started again
+        (self.pieces.take(), self.bytes.take())
+    }
+
+    /// Count a piece the task paid
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The bytes the piece returned
+    fn paid(&self, bytes: usize) {
+        self.pieces.set(self.pieces.get() + 1);
+        self.bytes.set(self.bytes.get() + bytes as u64);
+    }
+}
+
+/// Pay the rest of what the calling thread owes, a piece a poll, giving the core up after each piece for the
+/// rest of the thread's share of what it took ([`owed_pause`]), until nothing is owed
+/// ([O219](../../../docs/src/appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget))
+///
+/// A whole payment at a check held its poll for 1.8 to 3.8 ms on the lab's fourth cell, longer than mimalloc's
+/// own purge; a piece is one return of at most a huge page. It runs on its shard's executor, whose thread owns
+/// the owed segments: no other thread could return them.
+///
+/// # Arguments
+///
+/// * `payment` - The shard's payment, which counts each piece and is marked ended once nothing is owed
+/// * `first` - How long the check's own first piece took, which the first pause gives back its share of
+pub async fn pay_owed(payment: Rc<OwedPayment>, first: Duration) {
+    // the share the purge budget renews at, read once for the payment
+    let share = owed_share();
+    // what the piece before took, the check's own first
+    let mut took = first;
+    loop {
+        // the core given up for the rest of the thread's share of what the last piece took
+        glommio::timer::sleep(owed_pause(took, share)).await;
+        // one piece, timed
+        let started = Instant::now();
+        let returned = return_owed_piece();
+        // nothing owed any more: the payment ends
+        if returned == 0 {
+            break;
+        }
+        took = started.elapsed();
+        payment.paid(returned);
+    }
+    payment.end();
 }
 
 /// The share of its row budget a shard keeps past its node's floor: an eighth
@@ -383,5 +502,57 @@ mod tests {
         assert_eq!(list.pop_lru(), Some(((0, 1), 70)));
         assert!(list.is_empty());
         assert_eq!(list.bytes(), 0);
+    }
+
+    /// A payment's pause gives its thread back the rest of the budget's share of each piece's time, and is
+    /// never a timer already due (O219)
+    #[test]
+    fn a_payments_pause_gives_its_thread_back_the_rest_of_its_share() {
+        // at a quarter, three times what the piece took
+        assert_eq!(owed_pause(Duration::from_micros(100), 25), Duration::from_micros(300));
+        // at half, as long as it took
+        assert_eq!(owed_pause(Duration::from_micros(400), 50), Duration::from_micros(400));
+        // at the whole of the thread's time, or after a piece that took nothing, the floor
+        assert_eq!(owed_pause(Duration::from_micros(400), 100), OWED_PAUSE_FLOOR);
+        assert_eq!(owed_pause(Duration::ZERO, 25), OWED_PAUSE_FLOOR);
+        // a share past either end clamped as mimalloc clamps it
+        assert_eq!(owed_pause(Duration::from_micros(10), 0), Duration::from_micros(990));
+        assert_eq!(owed_pause(Duration::from_micros(400), 400), OWED_PAUSE_FLOOR);
+    }
+
+    /// A payment's counts are taken once, and its mark says whether a task pays (O219)
+    #[test]
+    fn a_payments_counts_are_taken_once() {
+        let payment = OwedPayment::default();
+        assert!(!payment.paying());
+        // begun, and two pieces paid
+        payment.begin();
+        payment.paid(2 << 20);
+        payment.paid(64 << 10);
+        assert!(payment.paying());
+        // taken once, then nothing
+        assert_eq!(payment.take(), (2, (2 << 20) + (64 << 10)));
+        assert_eq!(payment.take(), (0, 0));
+        // and ended
+        payment.end();
+        assert!(!payment.paying());
+    }
+
+    /// A payment on a thread that owes nothing pays no piece and marks itself ended after its first pause
+    /// (O219)
+    #[test]
+    fn a_payment_owing_nothing_ends_after_its_first_pause() {
+        glommio::LocalExecutorBuilder::default()
+            .spawn(|| async move {
+                let payment = Rc::new(OwedPayment::default());
+                payment.begin();
+                // nothing is owed on a thread without a purge budget
+                pay_owed(payment.clone(), Duration::ZERO).await;
+                assert!(!payment.paying(), "a payment owing nothing never ended");
+                assert_eq!(payment.take(), (0, 0));
+            })
+            .expect("the executor started")
+            .join()
+            .expect("the executor ran");
     }
 }

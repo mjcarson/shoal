@@ -246,7 +246,7 @@ loaded drives, then the leg at 1350 MiB right after.
 ## The fourth cell: returned before evicting
 
 Written 2026-12-19 at 07:45 UTC, before any round of the fourth cell, after the fork's `0d219d5` and the node's
-[`memory::return_owed`](code:shoal-core/src/server/memory.rs::return_owed) ([the record](README.md#returned-before-evicting-the-forks-0d219d5-the-users-choice)).
+`memory::return_owed`, since replaced by the payment in steps ([the record](README.md#returned-before-evicting-the-forks-0d219d5-the-users-choice)).
 
 **What is run.** The third cell again: one build both sides, at the commit that holds these predictions, with the fork at
 `0d219d5`. Side A is today's unit, and side B takes `MIMALLOC_PURGE_BUDGET=50`. The captures now keep each member's
@@ -280,3 +280,45 @@ Written 2026-12-19 at 07:45 UTC, before any round of the fourth cell, after the 
   record then says how much was returned against how much more side B evicted, and the budget stays out of the units.
 - **If prediction 4 misses on titan and hyperion,** their shards owe nothing at a check, and the memory side B holds is
   elsewhere: ranges a thread uses again before their return, which no payment reaches.
+
+## The fifth cell: paid in steps
+
+Written 2026-12-19 at 15:45 UTC, before any round of the fifth cell, after the fork's `178cf74` and the node's
+payment ([the record](README.md#paid-in-steps-the-forks-178cf74-the-users-choice)).
+
+**What is run.** The fourth cell again: one build both sides, at the commit that holds these predictions, with the fork at
+`178cf74`. Side A is today's unit, and side B takes `MIMALLOC_PURGE_BUDGET=50`. The captures now keep each member's
+`owed_pieces` and `owed_deferrals` beside `owed_returns` and `owed_bytes`.
+
+**What differs from the fourth cell.** Only a node past its memory. Its shards pay what they owe a piece a poll, a piece
+one return of at most 2 MiB with a pause of three times its time after it, where the fourth cell paid it whole in one
+poll. The check that begins a payment puts its eviction off to the next check, never two running. At 6 GiB no node is
+past its memory, so nothing differs there.
+
+### Predictions, side B against side A
+
+1. **`env.txt`** shows the budget on side B alone.
+2. **Side A is the fourth cell's**, within its ranges on each host.
+3. **At 6 GiB, side B is the fourth cell's B**: no payment and no deferral on any node, resident 1.02 to 1.06 of side
+   A's, and the same bursts (on the Zen1 hosts more past 100 µs than side A's, none past 500 µs).
+4. **At 1350 MiB, side B's nodes pay what they owe** at some checks on every host, each payment in pieces: `owed_pieces`
+   at least four times `owed_returns` at the medians, and `owed_deferrals` above 0 and at most `owed_returns`. Side A's
+   never pay.
+5. **At 1350 MiB, evictions over both arms are no more than the fourth cell's**: within 5% of side A's on europa and
+   hyperion, and 1.00 to 1.08 on titan. A deferred check meets a node its payment brought under, or evicts 250 ms late.
+6. **Floor checks in insert100 at 1350 MiB:** on titan and hyperion side B's are within side A's range at the medians.
+7. **Bursts at 1350 MiB.** Side B's bursts past 500 µs a side-round are at most a third of side A's on every host, and
+   its longest burst is under side A's on every host, at most 0.4 of it at the medians: a piece is one return, as the
+   third cell's pieces were (164 to 494.5 µs at its longest). Bursts past 100 µs: 0.1 to 0.4 of side A's on europa and
+   0.6 to 1.1 on the Zen1 hosts, more than the fourth cell's since each piece is a burst of its own.
+8. **What a client sees does not move:** inserts a second within 2%, and the insert and get p99 within criterion 8's
+   bound on both legs.
+
+### What would say paying in steps is not enough
+
+- **If prediction 7 misses** (side B's longest burst at or past side A's, or more than a third of its bursts past
+  500 µs), a piece or the pause is not what bounds a poll: the record then reads the pieces' sizes against the bursts.
+- **If prediction 5 misses by more than the fourth cell's ranges,** putting the eviction off a check costs more than the
+  whole payment saved, and the record weighs the two cells' evictions.
+- **If both hold,** O219 has met every criterion but titan's evictions and the bursts past 100 µs on the Zen1 hosts,
+  and what to take is the user's to choose.
