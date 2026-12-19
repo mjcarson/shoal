@@ -197,9 +197,35 @@ longest poll, the system time and the minor faults of the stretch's polls):
 - **So the criterion stays unmet, and no stretch of the commit's own work holds a poll.** What does is the
   allocator's returns and first touches, O195's and O218's;
   [O219](../../../docs/src/appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget), a purge spent from a
-  budget, is the lever for the first. **O214 is kept open, blocked on O219** (decided with the user, 2026-12-18):
+  budget, is the lever for the first. ~~**O214 is kept open, blocked on O219**~~ (decided with the user, 2026-12-18):
   once O219 lands, `on` runs again here at the node's setting, eight rounds at 256, and the criterion is judged on
-  that run.
+  that run. **It landed on 2026-12-19, and the criterion is met** [with its budget](#with-o219s-purge-budget-2026-12-19).
+
+## With O219's purge budget (2026-12-19)
+
+[O219](../../../docs/src/appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget) was deployed on
+2026-12-19: every unit `shoaladm` renders spends its allocator's purges from a budget of 50 µs. The criterion was
+judged on this run, as decided with the user on 2026-12-18. It was eight rounds at 256 at the node's setting, the
+budget included, at `916ea7e0` ([report](budget-report.md)).
+
+| Figure | `mapheld` | `on` | Ratio, ranges apart |
+| --- | ---: | ---: | --- |
+| settle polls past 1 ms | 90.5 [58, 107] | **0 [0, 10]** | 0.000, yes |
+| merge polls past 1 ms | 129.5 [95, 194] | 28 [21, 1,103] | 0.216, no |
+| longest settle poll, µs | 1,492 [1,140, 3,410] | 542.6 [520.9, 10,629] | 0.364, no |
+| inserts a second | 119,484 [110,921, 123,351] | 119,908 [114,725, 124,838] | 1.004, no |
+| insert p99.9, ms | 12.03 [11.64, 13.33] | 12.3 [11.36, 33.37] | 1.023, no |
+| a merge job, ms | 289.8 [273.6, 303.6] | 290.3 [277, 319.7] | 1.002, no |
+
+- **Rounds 2 to 8 of `on` left no settle poll past 1 ms**, their longest settle poll 521 to 954 µs. Before the
+  budget, the ceiling's four rounds left 0, 1, 1 and 2.
+- **Round 1, the session's first run, left 10.** They were mostly system time: the 7 attributed ones took 16.8 ms of
+  system time against 1.9 ms of user time, with 414 faults. The longest was 10.6 ms. That run's read phase made 912
+  polls past 1 ms, where the other rounds made 12 to 40, and its load phase 143, where the others made 1 to 6.
+  `mapheld`'s round 1, the second run, made 113 in read. So the host was slow under every phase at the session's
+  start, as the ceiling's first run was (485 and 86), and its settle polls were no stretch of the commit's own.
+- **The criterion is met at the median**: 0 a run, the metric's `at-most: 0`. Its first round is recorded here, not
+  hidden.
 
 ## The predictions
 

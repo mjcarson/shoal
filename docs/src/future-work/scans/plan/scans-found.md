@@ -2494,15 +2494,15 @@ nodes:
       - perf: "On o190-lab.sh's harness a listing of recently read rows with O190 lists at least as many entries a second beside the cell as with the row shared whole, the ranges overlapping or better (listing-entries-a-second-recently-read), its merges' polls past 100 µs no more than O190's 188 an arm"
   - id: "O214"
     title: "O214 A map commit writes and opens a large run's footer in one poll"
-    status: "blocked"
+    status: "done"
     optional: true
     needs: ["O219"]
     helps: ["O192"]
     docs: ["../../../appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll"]
     description:
       why: "After O192 every loop of a merge's map commit steps, yet its settle phase still held a shard past 1 ms of its own cpu 20 to 91 times a 30 s window, the longest 2.7 ms: a flush took its 16,384 entries out of the delta in one loop, and a run's footer was serialized and read back whole, each in one poll."
-      what: "A flush takes its entries out of the delta 64 a step; a run's directory and filter are written and read, and a merge's filter zeroed, a 64 KiB block a step (SHOALRN2, wire 28), the run built from its writer; at a node's allocator setting settle's polls past 1 ms fell from 83 a run to 0.5."
-      details: "Decided with the user on 2026-12-18: a paged run format whose filter and page keys are sections of their own, written only once wire 28 (PAGED_FOOTER_WIRE_VERSION) is activated, and a run built from its writer, so a footer stored wrongly is found at the next open. Built at cff99370; since 2e7a704d a long poll names its longest item by its steps. Its A/B (shoal-spike-scan/results/o214/README.md) first ran at mimalloc's default heap collection, as O192's harness did and no deployed node does (O194), whose collections held most of every phase's long polls; at the node's ceiling three settle polls were left in four runs, each a poll with no step in it, 1.1 to 1.3 ms. Chased at the user's call the same day, every await of the commit marked and each long poll's user and system time and minor faults kept: 6 of 17 settle polls past 1 ms in eight runs were a merge's writer zeroing its filter whole, which is zeroed 64 KiB a step since; the rest, and all 18 of eight runs with the filter in steps, landed wherever the allocator returned memory (O195's purge; with it off, a diagnostic's setting, 5 were left) or first touched it (O218), none of them the commit's own work. O219 is the lever for the purge. The criterion is unmet, and the user kept O214 open, blocked on O219 (2026-12-18): once O219 lands, o214/inproc.sh runs on again at the node's setting, eight rounds at 256, and the criterion is judged on that run."
+      what: "A flush takes its entries out of the delta 64 a step; a run's directory and filter are written and read, and a merge's filter zeroed, a 64 KiB block a step (SHOALRN2, wire 28), the run built from its writer; at a node's allocator setting settle's polls past 1 ms fell from 83 a run to 0.5, and with O219's budget to 0."
+      details: "Decided with the user on 2026-12-18: a paged run format whose filter and page keys are sections of their own, written only once wire 28 (PAGED_FOOTER_WIRE_VERSION) is activated, and a run built from its writer, so a footer stored wrongly is found at the next open. Built at cff99370; since 2e7a704d a long poll names its longest item by its steps. Its A/B (shoal-spike-scan/results/o214/README.md) first ran at mimalloc's default heap collection, as O192's harness did and no deployed node does (O194), whose collections held most of every phase's long polls; at the node's ceiling three settle polls were left in four runs, each a poll with no step in it, 1.1 to 1.3 ms. Chased at the user's call the same day, every await of the commit marked and each long poll's user and system time and minor faults kept: 6 of 17 settle polls past 1 ms in eight runs were a merge's writer zeroing its filter whole, which is zeroed 64 KiB a step since; the rest, and all 18 of eight runs with the filter in steps, landed wherever the allocator returned memory (O195's purge; with it off, a diagnostic's setting, 5 were left) or first touched it (O218), none of them the commit's own work. O219 is the lever for the purge. ~~The criterion is unmet, and the user kept O214 open, blocked on O219~~ The user kept O214 open on O219 (2026-12-18): once O219 lands, o214/inproc.sh runs on again at the node's setting, eight rounds at 256, and the criterion is judged on that run. O219 landed on 2026-12-19, every unit's purge spent from a 50 µs budget, and on that run (916ea7e0) settle polls past 1 ms were 0 [0, 10] a run on on against mapheld's 90.5 [58, 107]: none in rounds 2 to 8, and 10 in round 1, the session's first run, slow in every phase (912 read polls past 1 ms against 12 to 40 in the others), mostly system time."
     acceptance:
       - kind: "performance"
         text: "In process on europa (what_a_merge_holds, 256 in flight, o214/inproc.sh at a node's allocator setting), no settle-phase poll past 1 ms of its own cpu that one item held (settle-polls-past-1ms)"
@@ -2510,12 +2510,20 @@ nodes:
         at-most: 0
     performance:
       labels: ["mapheld, the commit as before", "on"]
-      note: "In process on europa, what_a_merge_holds through o214/inproc.sh: four shards, new 1 KiB partitions, a 30 s window, both sides one binary; medians and ranges a run. At a node's allocator setting (MIMALLOC_GENERIC_COLLECT=1000000, O194): four rounds at 256 at 2e7a704d. At mimalloc's default collection, as O192's harness ran: eight rounds of both depths at dcaaff56."
+      note: "In process on europa, what_a_merge_holds through o214/inproc.sh: four shards, new 1 KiB partitions, a 30 s window, both sides one binary; medians and ranges a run. At a node's allocator setting (MIMALLOC_GENERIC_COLLECT=1000000, O194): four rounds at 256 at 2e7a704d. At mimalloc's default collection, as O192's harness ran: eight rounds of both depths at dcaaff56. With O219's budget (MIMALLOC_PURGE_BUDGET=50, every unit's since 2026-12-19): eight rounds at 256 at 916ea7e0, the figures settle-polls-past-1ms and merge-polls-past-1ms-256-budget, round 1 the session's first run and slow in every phase; settle-polls-past-1ms-ceiling is the four rounds at 2e7a704d before it."
       metrics:
-        - name: "settle polls past 1 ms a run, 256 in flight, a node's allocator setting"
+        - name: "settle polls past 1 ms a run, 256 in flight, a node's allocator setting with O219's budget"
           key: "settle-polls-past-1ms"
+          before: [90.5, 58, 107]
+          after: [0, 0, 10]
+        - name: "settle polls past 1 ms a run, 256 in flight, the collection's ceiling before O219"
+          key: "settle-polls-past-1ms-ceiling"
           before: [83, 63, 101]
           after: [0.5, 0, 2]
+        - name: "merge polls past 1 ms a run, 256 in flight, a node's allocator setting with O219's budget"
+          key: "merge-polls-past-1ms-256-budget"
+          before: [129.5, 95, 194]
+          after: [28, 21, 1103]
         - name: "merge polls past 1 ms a run, 256 in flight, a node's allocator setting"
           key: "merge-polls-past-1ms-256"
           before: [96.5, 74, 109]
