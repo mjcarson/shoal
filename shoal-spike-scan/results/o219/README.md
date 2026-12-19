@@ -617,6 +617,122 @@ else moved.
 [lab-predictions.md's last section](lab-predictions.md#the-third-cell-a-whole-run-a-whole-budget), committed before any
 round.
 
+## On the lab's third cell (2026-12-19, a whole run a whole budget)
+
+The second cell again, with the fork at `5a8e0a6`: one build both sides at `9abdad55` (node `4e7181b2…`), side A today's
+unit and side B `MIMALLOC_PURGE_BUDGET=50`. A quick pass came first (04:24 UTC; side B alone took the budget), then eight
+side-rounds A B B A A B B A at 6 GiB (04:28 to 05:47), then eight at 1350 MiB (05:47 to 07:06). The hosts were held and
+put back, and were identical to their snapshots after each leg. `reef.service` was untouched.
+
+The raw runs are in `../shoal-benchmarks/shoal-spike-scan/results/o219/`: `lab3-quick/`, `lab3/` and `lab3-pressed/`.
+The reports are:
+
+- the cell, [6 GiB](lab3-report.md) and [1350 MiB](lab3-pressed-report.md);
+- beyond the rows, [6 GiB](lab3-overhead-report.md) and [1350 MiB](lab3-pressed-overhead-report.md);
+- the returns, [6 GiB](lab3-alloc-report.md) and [1350 MiB](lab3-pressed-alloc-report.md).
+
+Each figure is B over A at the medians. A result is marked disjoint when the sides' ranges do not overlap.
+
+### The bursts: the long ones cut on every host, but more past 100 µs on titan and hyperion
+
+| Over both arms, a side-round | europa | hyperion | titan |
+| --- | ---: | ---: | ---: |
+| bursts past 100 µs, 6 GiB, A → B | 47.5 → 5.5 (0.116) | 231 → 297 (1.286) | 239.5 → 284.5 (1.188) |
+| the same at 1350 MiB | 119.5 → 11 (0.092) | 171 → 157 (0.918) | 171 → 146 (0.854) |
+| bursts past 500 µs, 6 GiB | 8 → 0 | 54 → 0 | 48 → 0.5 |
+| the same at 1350 MiB | 44.5 → 0 | 55 → 0.5 | 53.5 → 0 |
+| longest burst, 6 GiB, µs | 1,011 → 134 | 4,800 → 454 | 5,474 → 492 |
+| the same at 1350 MiB | 1,435 → 164 | 2,597 → 495 | 2,637 → 423 |
+
+- **Every side-B burst past 500 µs was a single return:** 4 at 6 GiB and 7 at 1350 MiB, the longest 661 and 683 µs.
+- **Side B's bursts past 100 µs on titan and hyperion are single returns, almost all:** 3,188 of 3,198 over every
+  traced second at 6 GiB. Side A's are runs of calls: 2,073 of its 3,512 are four calls or more.
+
+### Why: on a Zen1 host a whole run passes 100 µs more often
+
+| Zen1 returns, every traced second at 6 GiB | side A | second cell's B | third cell's B |
+| --- | ---: | ---: | ---: |
+| returns | 66,197 | 78,504 | 56,827 |
+| KiB a return | 436 | 246 | 394 |
+| µs a return, its madvise's own | 29.9 | 29.2 | 36.1 |
+| single returns past 100 µs | 664 (1.0%) | 1,301 (1.7%) | 3,188 (5.6%) |
+
+By length, side B's single returns past 100 µs:
+
+| length | 1 unit | 2 to 8 | 9 to 16 | 17 to 31 | 32, a huge page |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| count | 179 | 1,552 | 1,019 | 355 | 83 |
+| mean | 131 µs | 130 µs | 143 µs | 171 µs | 153 µs |
+
+At 1350 MiB the Zen1 hosts' side B made 303 KiB a return at 35.5 µs, 4.0% of them past 100 µs.
+
+- **A return that splits a huge page costs more** on a Zen1 host. Runs of 2 to 31 units make most of side B's slow
+  single returns, and in process on europa returns of 10 to 24 units took 30 to 63 µs against a huge page's 11 µs.
+- **Side A pays its slow returns inside its bursts,** many calls back to back, so they count once, as one long burst.
+  Side B pays each alone, inside an allocation or free, so each counts.
+
+### Memory: closer to side A, but not within 5% on titan, and more evictions under pressure
+
+| At 6 GiB | europa | hyperion | titan |
+| --- | ---: | ---: | ---: |
+| resident (VmRSS) loaded | 1.042 | 1.044, disjoint | 1.059, disjoint |
+| resident at rest | 1.042 | 1.044, disjoint | 1.059, disjoint |
+| beyond rows and indexes, insert100 | 1.065 | 1.090, disjoint | 1.120, disjoint |
+| beyond rows and indexes, rw50 | 0.990 | 1.041 | 1.020 |
+| MiB returned a second, insert100 / rw50 | 0.804 / 0.978 | 0.832, disjoint / 0.855 | 0.769, disjoint / 0.827 |
+| faults a second, insert100 | 0.908 | 0.736, disjoint | 0.690 |
+
+The second cell read resident at 1.026, 1.137 and 1.132. No node evicted for its memory at 6 GiB on either side.
+
+| At 1350 MiB | europa | hyperion | titan |
+| --- | ---: | ---: | ---: |
+| partitions evicted over both arms | 1.074 | 1.187, disjoint | 1.177, disjoint |
+| floor checks in insert100, A / B | 5,253 / 5,253.5 | 0 / 256.5, disjoint | 531.5 / 345.5 |
+| resident loaded | 1.011 | 1.110 | 0.947 |
+
+The second cell read evictions at 1.048, 1.149 and 1.227, and hyperion's floor checks at 0 / 1,442.
+
+- **What side B holds is no longer its pieces,** which are whole runs of 394 KiB at the mean on Zen1.
+- **It returns less than side A and faults less:** 0.77 to 0.86 of side A's MiB a second on the Zen1 hosts, and 0.69
+  to 0.74 of its faults in insert100.
+- **The likeliest reason is reuse before return.** A range a thread uses again before its budget reaches it is no longer
+  due. So it is never returned, and it stays resident. Under pressure the node judges its budget on that resident
+  memory, so it evicts partitions in its place.
+
+**Clients** did not move on either leg: inserts a second 1.004 to 1.007 at 6 GiB and 0.991 at 1350 MiB; the insert p99
+0.989 to 1.011; the get p99 0.972 and 1.059, its p99.9 0.989 and 1.041.
+
+### O219's lab criteria, on the third cell
+
+| Criterion | Met | Reading |
+| --- | --- | --- |
+| 6. Resident at 6 GiB within 5% of side A's, every host | no | europa 1.042 and hyperion 1.044, met; titan 1.059 |
+| 7. No node evicts for its memory at 6 GiB on side B | yes | none on either side |
+| 8. Clients within the bound, both legs | yes | as above |
+| 9. Evictions at 1350 MiB within 5%, no floor check side A's rounds did not make | no | 1.074, 1.187 and 1.177; hyperion checked its floor on side B alone again |
+| 10. Bursts past 100 µs at most a quarter of side A's, both legs | no | europa 0.116 and 0.092; titan and hyperion 0.85 to 1.29 |
+
+### Against the third cell's predictions
+
+| Prediction | Found |
+| --- | --- |
+| 1. `env.txt` shows the budget on side B alone | Held |
+| 2. Side A is the second cell's | Held: its bursts past 100 µs were 47.5, 231 and 239.5, within the second cell's ranges |
+| 3. On Zen1, a return of at least 350 KiB; returns a second 0.6 to 1.2 of side A's; MiB a second 0.85 to 1.1 | Size and count held: 394 KiB, and 0.80 to 1.15. **MiB a second missed** on three of four, 0.769 to 0.832; rw50 on hyperion 0.855 |
+| 4. Resident within 5% every host, europa within 3%; beyond the rows on Zen1 within 10% | **Missed**: titan 1.059, europa 1.042; beyond the rows hyperion 1.090, titan 1.120 |
+| 5. No node evicts at 6 GiB | Held |
+| 6. Evictions at 1350 MiB within 5% | **Missed**: 1.074 to 1.187 |
+| 7. Floor checks on Zen1 within side A's range | Titan held; **hyperion missed**, 256.5 where side A made none |
+| 8. europa's bursts at most a quarter; Zen1's 0.15 to 0.45; no side-B burst past 500 µs of more than one return; the longest under 1 ms | europa, single returns and the longest held. **Zen1's missed**: 0.85 to 1.29 |
+| 9. Clients do not move | Held |
+
+Two of [its readings](lab-predictions.md#what-would-say-a-whole-run-is-not-enough) apply:
+
+- **Prediction 3's size held while 4 and 6 missed on Zen1,** so what side B holds is not its pieces. It is memory it uses
+  again before returning it.
+- **Bursts past half of side A's on Zen1,** so a whole run costs too much there. Its slow returns are runs of 2 to 31
+  units, which split a huge page, at 130 to 171 µs.
+
 ## What it leaves
 
 - **Neither cell agrees, so no unit sets the budget.** Every node and test still runs mimalloc's own purge 100 ms
@@ -637,5 +753,10 @@ round.
   call is about the budget, so a whole budget buys one 64 KiB unit of a run that could give about 500 KiB. The
   tracer's own time made it worse while it read. ~~Which fix, if any, is the user's to choose.~~ **The user chose a
   whole run a whole budget** (2026-12-19): [the fork's `5a8e0a6`](#a-whole-run-a-whole-budget-the-forks-5a8e0a6-the-users-choice),
-  measured on the lab's third cell.
+  measured on the lab's third cell. [The third cell](#on-the-labs-third-cell-2026-12-19-a-whole-run-a-whole-budget)
+  did not agree either: resident within 5% on europa and hyperion but 5.9% on titan, 7 to 19% more evictions under
+  pressure, and on the Zen1 hosts more bursts past 100 µs than side A at 6 GiB (0.85 to 0.92 of them at 1350 MiB),
+  each a single return of 100 to 700 µs, though none past 500 µs of more than one call and the longest under 0.7 ms
+  against side A's 5 ms. What comes next is the
+  user's to choose.
 - **O214's criterion still waits on it.**
