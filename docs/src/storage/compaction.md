@@ -635,9 +635,9 @@ Since O192:
   they landed, and none was left of the commit's own work. At the node's setting what a merge leaves past 1 ms is
   each one item made long by what ran inside it
   ([O215](../appendix/optimizations.md#o215-a-merges-step-sees-its-goals-timer-up-to-a-millisecond-late-on-a-saturated-shard)):
-  a huge-page fault's direct compaction while the host compacts
+  a huge-page fault's direct compaction on a host whose page cache has taken its free huge pages
   ([O218](../appendix/optimizations.md#o218-a-shards-poll-faults-in-huge-pages-for-tens-of-milliseconds)), up to
-  137 ms; mimalloc's collection at its ceiling, about a millisecond; and the compactor's map of a job's partitions
+  137 ms, which the host's THP `defrag` at `defer` ends in process; mimalloc's collection at its ceiling, about a millisecond; and the compactor's map of a job's partitions
   doubling as a job outgrows it, once a shard after a start
   ([O238](../appendix/optimizations.md#o238-a-merges-map-of-a-jobs-partitions-grows-by-doubling-inside-one-item)). No step
   between items splits any of them.

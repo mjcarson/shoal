@@ -4104,7 +4104,12 @@ operator may want that trade. It is an inventory key, false unless named, that r
 `Environment=MIMALLOC_ALLOW_LARGE_OS_PAGES=0` in the unit beside item 353's `MIMALLOC_PURGE_DELAY`
 (`shoaladm/src/deploy/unit.rs`), with the wizard keeping it. Left out because O157's 1 GiB arm ran two
 side-rounds a side; the trade is worth more rounds at the memories a small node runs at before an
-operator is offered it.
+operator is offered it. [O218](optimizations.md#o218-a-shards-poll-faults-in-huge-pages-for-tens-of-milliseconds)
+(2026-12-19) found what huge pages cost a node's polls on a host whose page cache is full: a fault that finds no free
+2 MiB block compacts inside the poll under the hosts' THP `defrag` at `madvise`, and the host's `defrag` at `defer`
+ends it while keeping the huge pages, measured in process. Its measure on the lab is
+[O240](optimizations.md#o240-the-hosts-thp-defrag-at-defer-beside-the-cells-tails), which, if taken, leaves this
+choice the memory alone to trade.
 
 ## A client's own asked pace for its scans
 

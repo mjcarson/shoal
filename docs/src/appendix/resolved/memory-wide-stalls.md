@@ -136,7 +136,11 @@ the trace, pin and probe legs in `x21-host.sh`, with the report that reads them.
 
 - **What in X21's load triggers the stalls on europa.** No load tried at idle reproduced them. BIOS settings, amdgpu
   unbound, compaction and huge page defrag off, or the node's memory faulted in at its start are untried. Each is a
-  reboot, a driver unbind or a run of its own.
+  reboot, a driver unbind or a run of its own. [O218](../optimizations.md#o218-a-shards-poll-faults-in-huge-pages-for-tens-of-milliseconds)
+  (2026-12-19) ran a harness of the same shape (four shards, 1 KiB partitions, inserts 256 in flight) with the host's
+  THP `defrag` at `defer`, its page cache filled first (`shoal-spike-scan/results/o218/inproc.sh`), but measured a
+  huge-page fault's compaction inside a merge's polls, tens of milliseconds in one thread, not these stalls of every
+  core, and did not look for them: huge page defrag off is still untried against them.
 - **Whether a deployed node on such a host meets them.** The lab's nodes run on titan and hyperion, Zen1 desktop
   parts, and europa runs the tmdb node. Nothing here measured a node beside its foreground on an APU.
 - **M27's exit needs the memory control in whatever harness it runs.** It lives on the lab branch alone today.
