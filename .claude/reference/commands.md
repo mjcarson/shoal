@@ -2809,6 +2809,15 @@ python3 -I shoal-spike-scan/results/o219/lab-price-report.py ../shoal-benchmarks
 # the in-process check as above with OUT .../o219/whole-check, then the second cell's chain at the third predictions'
 # commit: L=$PWD/target/lab/o219d, the pressed leg's LAB $PWD/target/lab/o219d-pressed, OUTs o219/lab3-quick, lab3 and
 # lab3-pressed, its reports lab3-*.md by cell-ab-report.py, o194/overhead-report.py and o219/lab-alloc-report.py
+# the fourth cell (2026-12-19, the user's "return before evicting"): the fork at 0d219d5, a shard past its node's memory
+# returning what its thread owes first (memory::return_owed). Its tests: the fork's as above, then
+reef test -p shoal --test owed_purges
+reef test -p shoal-proto --lib an_owed_return
+MERGE_HOLD_NODE_MEMORY=4GiB NAME=pressed SIDES=d100,b50 ROUNDS=2 \
+    OUT=../shoal-benchmarks/shoal-spike-scan/results/o219/owed-check sh shoal-spike-scan/results/o219/inproc.sh
+# then the third cell's chain at the fourth predictions' commit: L=$PWD/target/lab/o219e, the pressed leg's LAB
+# $PWD/target/lab/o219e-pressed, OUTs o219/lab4-quick, lab4 and lab4-pressed, its reports lab4-*.md as the third's;
+# each member's owed_returns and owed_bytes are in its captures' memory samples
 ```
 
 ## 13. Other stores' S3 endpoints and the store comparison

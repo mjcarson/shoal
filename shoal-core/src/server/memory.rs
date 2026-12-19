@@ -117,6 +117,23 @@ impl<K: Hash + Eq> EvictionList<K> {
     }
 }
 
+/// Return whole what a purge budget left owed on the calling thread, and say the bytes returned
+///
+/// With `MIMALLOC_PURGE_BUDGET` set, mimalloc's purges on a thread are paced, and the due ranges an episode
+/// could not pay stay owed on the thread that freed them until its budget renews
+/// ([O219](../../../docs/src/appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget)). A node
+/// judges that memory as held, and on the lab's third cell a 50 µs budget held 4 to 6% more resident on a
+/// Zen1 host and evicted 7 to 19% more partitions under pressure. So a shard that finds its node past its
+/// memory returns its own thread's owed ranges first, whole, as mimalloc's own purge would have, before any
+/// cache gives units back or any row is evicted. Nothing is owed on a thread without a budget, nor in a
+/// program whose allocator is not mimalloc's, and then this is one load of a thread local and returns zero.
+#[must_use]
+pub fn return_owed() -> usize {
+    // SAFETY: the fork's call takes no argument and walks only the calling thread's own list of owed
+    // segments, each of them the thread's own
+    unsafe { libmimalloc_sys::mi_thread_purge_owed_whole() }
+}
+
 /// The share of its row budget a shard keeps past its node's floor: an eighth
 ///
 /// A node past its floor cannot get under its memory by evicting rows, so whatever it keeps is

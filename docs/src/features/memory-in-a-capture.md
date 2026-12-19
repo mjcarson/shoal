@@ -39,7 +39,10 @@ shows what that memory costs the table rows (2026-10-22). Three things stood in 
     shard evicting rows (`cache_yields`);
   - since [item 338](../appendix/resolved/resident-floor-reserve.md), the checks that found the
     node past its floor (`floor_checks`) and the partitions evicted there above a shard's reserve
-    (`evicted_at_floor`), a third cause (`MemoryPressure::Floor`).
+    (`evicted_at_floor`), a third cause (`MemoryPressure::Floor`);
+  - since [O219](../appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget), the checks
+    that first returned what a purge budget left owed on a shard's thread (`owed_returns`) and the
+    bytes they returned (`owed_bytes`).
 - **In `cluster stats`**: the partitions evicted by each cause, and the cache's held bytes and hits.
   The budget's help text says what the budget is since F85: the node's memory less what its object
   work, its cache and its rings take.

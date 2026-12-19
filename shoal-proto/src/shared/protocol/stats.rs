@@ -1063,6 +1063,12 @@ pub struct EvictionFigures {
     pub floor_partitions: u64,
     /// The bytes of rows those passes evicted, as the shards count rows
     pub floor_bytes: u64,
+    /// Checks that found the process past the node's memory and first returned, whole, what a purge
+    /// budget left owed on the shard's thread, as mimalloc's own purge would have
+    /// ([O219](../../../../docs/src/appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget))
+    pub owed_returns: u64,
+    /// The bytes those checks returned
+    pub owed_bytes: u64,
 }
 
 impl EvictionFigures {
@@ -1114,6 +1120,8 @@ impl EvictionFigures {
         self.floor_passes += other.floor_passes;
         self.floor_partitions += other.floor_partitions;
         self.floor_bytes += other.floor_bytes;
+        self.owed_returns += other.owed_returns;
+        self.owed_bytes += other.owed_bytes;
     }
 
     /// Whether no pass evicted anything
@@ -4073,5 +4081,25 @@ mod tests {
         // and a build that never counted one reads as having none
         let before: EvictionFigures = serde_json::from_str(r#"{"resident_passes":1,"cache_yields":2}"#).expect("read without it");
         assert_eq!((before.resident_passes, before.floor_checks, before.floor_passes), (1, 0, 0));
+    }
+
+    /// A check that returned what a purge budget left owed is counted with its bytes apart from every
+    /// pass, shards' counts add up, and figures from a build before it read as none (O219)
+    #[test]
+    fn an_owed_return_is_counted_apart_from_evictions() {
+        // one check that returned 3 MiB owed
+        let mut shard = EvictionFigures::default();
+        shard.owed_returns += 1;
+        shard.owed_bytes += 3 << 20;
+        assert!(!shard.is_zero(), "a return alone reads as nothing done");
+        assert_eq!((shard.resident_passes, shard.cache_yields, shard.floor_checks), (0, 0, 0));
+        // a node's figures are its shards' summed
+        let mut node = EvictionFigures::default();
+        node.absorb(&shard);
+        node.absorb(&shard);
+        assert_eq!((node.owed_returns, node.owed_bytes), (2, 6 << 20));
+        // and a build that never counted one reads as having none
+        let before: EvictionFigures = serde_json::from_str(r#"{"resident_passes":1,"floor_checks":2}"#).expect("read without it");
+        assert_eq!((before.resident_passes, before.owed_returns, before.owed_bytes), (1, 0, 0));
     }
 }

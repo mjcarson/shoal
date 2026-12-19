@@ -242,3 +242,41 @@ loaded drives, then the leg at 1350 MiB right after.
   starts only on a whole budget, and the lever is the budget's size or its share.
 - **If prediction 8's bursts pass half of side A's on Zen1,** a whole run costs too much there. The record then says
   which lengths, from `o195-bursts.bt`'s single returns.
+
+## The fourth cell: returned before evicting
+
+Written 2026-12-19 at 07:45 UTC, before any round of the fourth cell, after the fork's `0d219d5` and the node's
+[`memory::return_owed`](code:shoal-core/src/server/memory.rs::return_owed) ([the record](README.md#returned-before-evicting-the-forks-0d219d5-the-users-choice)).
+
+**What is run.** The third cell again: one build both sides, at the commit that holds these predictions, with the fork at
+`0d219d5`. Side A is today's unit, and side B takes `MIMALLOC_PURGE_BUDGET=50`. The captures now keep each member's
+`owed_returns` and `owed_bytes`.
+
+**What differs from the third cell.** Only a node past its memory: its shards return what they owe before they evict. At
+6 GiB no node is past its memory, so nothing differs there.
+
+### Predictions, side B against side A
+
+1. **`env.txt`** shows the budget on side B alone.
+2. **Side A is the third cell's**, within its ranges on each host.
+3. **At 6 GiB, side B is the third cell's B**, within its ranges: resident 1.04 to 1.06 of side A's, the same bursts, and
+   no owed return on any node, since none is past its memory.
+4. **At 1350 MiB, side B's nodes return what they owe** at some checks on every host (`owed_returns` above 0), and side
+   A's never do.
+5. **At 1350 MiB, each host's evictions over both arms are within 5% of side A's**, so criterion 9's evictions are met.
+   The third cell read 1.074, 1.187 and 1.177. In process, little was owed at a check (3.4 MB at 2 of 14), so this is the
+   prediction most likely to miss.
+6. **Floor checks in insert100 at 1350 MiB:** on titan and hyperion side B's are within side A's range. The third cell's
+   hyperion made 256.5 where side A made none.
+7. **Bursts at 1350 MiB.** A whole payment is a run of returns, as side A's purge is, so side B may now make a few bursts
+   past 500 µs of more than one call, never more than side A's. Side B's longest burst stays under side A's on every
+   host.
+8. **What a client sees does not move:** inserts a second within 2%, and the insert and get p99 within criterion 8's
+   bound on both legs.
+
+### What would say returning first is not enough
+
+- **If prediction 4 holds and 5 misses,** what side B holds under pressure is not what its shards owe at a check. The
+  record then says how much was returned against how much more side B evicted, and the budget stays out of the units.
+- **If prediction 4 misses on titan and hyperion,** their shards owe nothing at a check, and the memory side B holds is
+  elsewhere: ranges a thread uses again before their return, which no payment reaches.

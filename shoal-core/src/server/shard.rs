@@ -7706,6 +7706,9 @@ where
     /// memory by more than eviction could free of every shard's rows is past its floor, which no
     /// eviction can bring it under: the check is counted and warned of, and the shard evicts only
     /// while its evictable rows are above their reserve ([item 338](../../../docs/src/appendix/resolved/resident-floor-reserve.md)).
+    /// Since O219 a check that finds the process past the node's memory first returns, whole, what a
+    /// purge budget left owed on the shard's own thread, and goes on to the caches and the rows only if
+    /// the process is still past it ([`memory::return_owed`]).
     fn over_memory(&mut self) -> Option<crate::shared::protocol::stats::MemoryPressure> {
         use crate::server::memory::{self, Judgement};
         use crate::shared::protocol::stats::MemoryPressure;
@@ -7728,11 +7731,24 @@ where
         // what eviction could free of this shard's rows, published at every check so every shard
         // judges the node's by them
         let evictable = self.publish_rows();
-        let resident = process_resident_bytes()?;
+        let mut resident = process_resident_bytes()?;
         if resident <= node_memory {
             return None;
         }
-        // the node's caches of read units give units back first, and rows are evicted only once
+        // what a purge budget left owed on this shard's thread goes back first, whole, as mimalloc's own
+        // purge would have returned it: memory the allocator holds only because its returns were paced
+        // is the first thing a node past its memory gives up, before any cache or row (O219)
+        let returned = memory::return_owed();
+        if returned > 0 {
+            self.evictions.owed_returns += 1;
+            self.evictions.owed_bytes += returned as u64;
+            // the process read again, since what went back may have brought it under
+            resident = process_resident_bytes()?;
+            if resident <= node_memory {
+                return None;
+            }
+        }
+        // the node's caches of read units give units back next, and rows are evicted only once
         // they hold none: what a cache holds is the first thing a node past its memory gives up
         // ([F107](../../../docs/src/features/cache-default-share.md))
         if let Some(store) = self.object_store.get() {

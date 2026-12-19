@@ -55,6 +55,10 @@ byte-unit = { version = "5.1", features = ["serde"] }
 deepsize2 = { workspace = true }
 lru = "0.16"
 hotpath = { workspace = true }
+# the fork's extended bindings (O219): a shard past its node's memory returns what its thread's purge
+# budget left owed, whole, before it evicts anything. Nothing is owed without a budget, nor in a program
+# whose allocator is not mimalloc's, so a call is then one load of a thread local
+libmimalloc-sys = { workspace = true }
 # the erasure code (F90, M18): Reed-Solomon on ISA-L's Cauchy matrix, and XOR at one parity chunk,
 # chosen by X4 and added once the `unsafe` in its kernels was read. Its output is on a pool's devices
 # for as long as the pool lives, so it is pinned exactly as gxhash is, and all three crates: the

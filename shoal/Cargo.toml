@@ -78,6 +78,8 @@ futures = "0.3"
 # shoal.yml. the dataset's deployable half is its own crate, `examples/tmdb_dataset` (F54)
 tempfile = "3"
 criterion = { workspace = true }
+# `owed_purges` sets the purge budget's options at run time, on the mimalloc its binary runs on (O219)
+libmimalloc-sys = { workspace = true }
 # the wire bench allocates a request body both of the ways the relay can, so it needs the same
 # buffer type the relay uses rather than a stand-in for it
 bytes = "1.5"

@@ -733,6 +733,41 @@ Two of [its readings](lab-predictions.md#what-would-say-a-whole-run-is-not-enoug
 - **Bursts past half of side A's on Zen1,** so a whole run costs too much there. Its slow returns are runs of 2 to 31
   units, which split a huge page, at 130 to 171 µs.
 
+## Returned before evicting (the fork's `0d219d5`, the user's choice)
+
+After the third cell, the user chose to return what a budget leaves owed before evicting (2026-12-19). There are two
+halves:
+
+- **The fork's `0d219d5`:** `mi_thread_purge_owed_whole()` returns everything the calling thread owes at once, each
+  owed segment's due ranges as mimalloc's own purge returns them, whatever is left of its budget, and says the bytes. Its
+  time is not spent from the budget.
+- **The node:** a shard whose check finds the process past `node_memory` calls it first, through [`memory::return_owed`](code:shoal-core/src/server/memory.rs::return_owed)
+  in `Shard::over_memory`, and counts it ([`EvictionFigures::owed_returns`](code:shoal-proto/src/shared/protocol/stats.rs::EvictionFigures::owed_returns) and `owed_bytes`). It reads the process
+  again, and goes on to the caches and the rows only if still over. The figures reach a capture's `MemberMemory` and
+  `merge_holds`' lines.
+
+A shard pays only its own thread's list, since a thread owns its segments. Without a budget nothing is owed, and a call
+is one load of a thread local.
+
+**Tests:**
+
+| Test | What breaks if the change is reverted |
+| --- | --- |
+| the fork's `paying_whole_returns_everything_owed_at_once` | A 1 µs budget leaves a segment owed. Paid whole, nothing is owed after, every owed byte is returned and said, and no budgeted piece is made. Without the export it does not link |
+| `shoal/tests/owed_purges.rs` `a_node_past_its_memory_returns_what_it_owes_first` | At a 1 µs budget a node past its memory returns what its shard owes. On the unfixed tree: "no check returned what the shard owed (4 passes evicted)" |
+| `shoal/tests/owed_purges.rs` `a_node_with_no_budget_returns_nothing_owed` | Without a budget, nothing is returned first, and the node still evicts |
+| `shoal-proto`'s `an_owed_return_is_counted_apart_from_evictions` | The figures are counted apart from every pass, summed over shards, and read as none from an older build |
+
+**In process**, a short pressed check on europa: `d100` and `b50`, two rounds each at a 4 GiB node (`owed-check/`,
+through `inproc.sh`). One `b50` round returned what its shards owed at 2 of its 14 checks, 3.4 MB together; the
+other, and both `d100` rounds, returned none. europa never showed the eviction gap, and two rounds a side measure
+nothing, so this shows only that the return happens under load. **It also shows little owed at a check**, so this may
+close little of the gap on the Zen1 hosts.
+
+**The lab's fourth cell** is the measure. Its predictions are
+[lab-predictions.md's last section](lab-predictions.md#the-fourth-cell-returned-before-evicting), committed before any
+round.
+
 ## What it leaves
 
 - **Neither cell agrees, so no unit sets the budget.** Every node and test still runs mimalloc's own purge 100 ms
@@ -757,6 +792,8 @@ Two of [its readings](lab-predictions.md#what-would-say-a-whole-run-is-not-enoug
   did not agree either: resident within 5% on europa and hyperion but 5.9% on titan, 7 to 19% more evictions under
   pressure, and on the Zen1 hosts more bursts past 100 µs than side A at 6 GiB (0.85 to 0.92 of them at 1350 MiB),
   each a single return of 100 to 700 µs, though none past 500 µs of more than one call and the longest under 0.7 ms
-  against side A's 5 ms. What comes next is the
-  user's to choose.
+  against side A's 5 ms. ~~What comes next is the
+  user's to choose.~~ **The user chose to return before evicting** (2026-12-19):
+  [the fork's `0d219d5` and the node's `memory::return_owed`](#returned-before-evicting-the-forks-0d219d5-the-users-choice),
+  measured on the lab's fourth cell.
 - **O214's criterion still waits on it.**

@@ -1856,6 +1856,9 @@ fn server_sample(model: &crate::cluster::stats::StatsModel, at_ms: u64) -> (Serv
                 cache_misses: stats.object_cache.misses,
                 cache_yields: stats.evictions.cache_yields,
                 floor_checks: stats.evictions.floor_checks,
+                // and what its shards returned of what their purge budgets left owed first (O219)
+                owed_returns: stats.evictions.owed_returns,
+                owed_bytes: stats.evictions.owed_bytes,
             },
         );
     }

@@ -66,6 +66,9 @@ kanal = "0.1.0-pre8"
 # schema crate and the crate holding the bound have to agree on it or the impls stop unifying
 deepsize2 = "0.1"
 mimalloc = { version = "0.1.0"}
+# the fork's extended bindings beside mimalloc's (O219): a shard past its node's memory returns what its
+# thread's purge budget left owed before it evicts anything. The fork is entered by [patch.crates-io]
+libmimalloc-sys = { version = "0.1", features = ["extended"] }
 hotpath = "0.9"
 criterion = { version = "0.7", features = ["html_reports"] }
 

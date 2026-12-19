@@ -524,6 +524,9 @@ fn eviction_figures(pool: &ShoalPool<MergeDb>) -> serde_json::Map<String, Value>
         "floor_checks",
         "floor_passes",
         "floor_partitions",
+        // and what a check returned first of what a purge budget left owed (O219)
+        "owed_returns",
+        "owed_bytes",
     ];
     // each shard's answer, summed by name; a shard that does not answer counts nothing
     let answers = pool.read_verb(None, ReadVerb::Evictions).unwrap_or_default();

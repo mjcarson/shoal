@@ -29,8 +29,11 @@ The user chose an eighth, the caches giving units back before rows are evicted (
   check and the object plan all read it once it is settled, so the cache is carved out of the
   node's memory beside `object_memory` as one named is.
 - **Named stays named.** A size is that size, and `0` is none.
-- **Given back first.** A shard that finds the process past `node_memory` asks the node's caches to
-  give units back before it evicts (`ObjectStore::yield_caches`):
+- **Given back ~~first~~ second.** A shard that finds the process past `node_memory` asks the node's caches to
+  give units back before it evicts (`ObjectStore::yield_caches`). Since
+  [O219](../appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget) it first returns, whole,
+  what a purge budget (`MIMALLOC_PURGE_BUDGET`) left owed on its own thread (`memory::return_owed`), and asks
+  the caches only if the process is still past `node_memory`; without a budget nothing is owed. Then:
   - each cache's bound falls below what it holds by its share of the excess and an eighth of what
     it holds besides;
   - its executor gives the units past the bound back, those read least recently first
