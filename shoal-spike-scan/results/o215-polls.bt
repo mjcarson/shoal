@@ -6,8 +6,10 @@
 // what_a_merge_holds (shoal/tests/merge_holds.rs) times every poll of every compaction job through TimedPolls
 // (shoal-core/src/server/tables/storage/fs/compactor.rs): getrusage(RUSAGE_THREAD), then
 // clock_gettime(CLOCK_THREAD_CPUTIME_ID), the poll, the clock again, and getrusage again. So on a shard's thread a
-// read of the thread's clock begun within 2 µs of a getrusage's return opens a poll, and the thread's next read of
+// read of the thread's clock begun within 50 µs of a getrusage's return opens a poll, and the thread's next read of
 // that clock closes it. Nothing else of that harness reads both on a shard's thread: no scan runs, so no step clock.
+// The bound is wide since the probes on the two calls' exit and entry take some microseconds themselves: at 2 µs one
+// long poll in ten was never opened (a quick pass, 2026-12-19).
 //
 // Inside each open poll the trace sums, on its thread's cpu (a shard is pinned to one), every time in µs:
 //
@@ -247,7 +249,7 @@ tracepoint:syscalls:sys_enter_clock_gettime
 /pid == $1 && ((1 << cpu) & $2) && args.which_clock == 3/
 {
     if (!@open[tid]) {
-        if (nsecs - @rusage_at[tid] < 2000) {
+        if (nsecs - @rusage_at[tid] < 50000) {
             // opened: every figure of the thread from nothing, and the cpu's interrupts as they stand
             @open[tid] = 1;
             @began[tid] = nsecs;
