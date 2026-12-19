@@ -1563,13 +1563,22 @@ nodes:
           after: [35345.1, 35163.1, 35482.7]
   - id: "O220"
     title: "O220 A page shed past a shard's place queue waits out its client's shed wait"
+    status: in-progress
     optional: true
     needs: ["O198"]
     docs: ["../../../appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait"]
     description:
       why: "Since O198 a shard queues four pages a place; sixteen scans on two places leave six shed at the queue's door, each asking again after a 2 to 250 ms client wait: page p99 3.26 ms, 44 times two's p50."
-      what: "A page past the place queue waits no longer than the queue takes to drain, by a longer queue, a client wait kept short after a full queue's shed, or the door saying how long to wait."
-      details: "Found by O198's in-process measurement on europa (2026-12-10), the criterion it missed: one shard of two places, sixteen fresh ordered scans of one principal at once, about 8,900 door sheds a 10 s arm; whole rows' p99 was 19 times, and where a device's share binds 7.8 times."
+      what: "A shard's place queue holds as many pages as it drains in the client's least shed wait, never under four a place nor over 32, so a page is shed only where waiting in the queue would cost it more."
+      details: "Found by O198's in-process measurement on europa (2026-12-10), the criterion it missed: one shard of two places, sixteen fresh ordered scans of one principal at once, about 8,900 door sheds a 10 s arm; whole rows' p99 was 19 times, and where a device's share binds 7.8 times. Planned with the user on 2026-12-19: the queue bound by how fast it drains (the mean time between pages placed from it while it holds more, against the client's least shed wait of 2 ms, `SCAN_SHED_WAIT_LEAST`), measured in process on europa only, as O198 was. A client wait kept short cannot serve, since tokio's timer waits in whole milliseconds, 27 pages' time at 74 µs; the door saying how long would need a wire and meet the same timer."
+    acceptance:
+      - perf: { text: "In process on europa, on one shard of two places, 16 ordered scans of one principal at once, resident covering pages, the page p99 is at most 16 times the page p50 at 2 at once, at the medians of four rounds (o198-resident-p99-over-turn)" }
+      - perf: { text: "The same arm reads at least 1.3 times the pages a second of 2 at once, so the queue's bound costs no rate (o198-resident-16-over-2)" }
+      - perf: { text: "At 16 at once, resident whole rows, the page p99 is at most 16 times the page p50 at 2 at once (o220-resident-rows-p99-over-turn)" }
+      - perf: { text: "At 32 at once, resident covering pages, the page p99 is at most 32 times the page p50 at 2 at once, twice a fair turn (o220-resident-32-p99-over-turn)" }
+      - unit: { text: "The queue's drain: four a place with nothing measured, as many pages as it drains in the least shed wait when it drains fast, never under four a place nor over 32, each interval moving the mean an eighth, and an interval across an empty queue never counted" }
+      - integration: { text: "While the queue drains faster than a shed waits, a page past four a place is queued, not shed, and answered once a place frees" }
+      - integration: { text: "With no drain measured, a page past four a place is still shed by name, the class's pages and the queue's named in its refusal" }
   - id: "O221"
     title: "O221 A failing member's append reads its batch of entries at every retry"
     optional: true

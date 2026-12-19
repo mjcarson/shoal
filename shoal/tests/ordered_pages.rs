@@ -1273,6 +1273,9 @@ async fn places_arm(
 /// shard's sheds, printed rather than judged, for O198's before and after: a scan past the places is shed, and
 /// a place freed while one waits is held for it until it asks again
 /// ([O198](../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard)).
+/// Since O220 it prints the place queue's figures too, the pages queued, those displaced at its door and their
+/// microseconds waiting, for O220's before and after: a page past the queue waits out its client's shed wait
+/// ([O220](../../docs/src/appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait)).
 /// Its storage is under `SHOAL_ORDERED_DIR`, and its shard is placed by the physical cores
 /// `SHOAL_ORDERED_EXCLUDE_CORES` keeps it off, which a taskset does not do:
 /// `SHOAL_ORDERED_DIR=/optane/o198 SHOAL_ORDERED_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p
@@ -1325,9 +1328,9 @@ async fn what_scans_past_a_shards_places_read() -> Result<(), TestError> {
         }
     }
     println!(
-        "| State | Way | In flight | Round | Seconds | Pages | Pages a second | Page p50 µs | Page p99 µs | Failed | Shed | Shed full | Shed turn | Shed share |"
+        "| State | Way | In flight | Round | Seconds | Pages | Pages a second | Page p50 µs | Page p99 µs | Failed | Shed | Shed full | Shed turn | Shed share | Queued | Displaced | Queue µs |"
     );
-    println!("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+    println!("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
     let (mut client, mut pool) = (client, pool);
     for state in ["resident", "archived"] {
         if state == "archived" {
@@ -1350,13 +1353,17 @@ async fn what_scans_past_a_shards_places_read() -> Result<(), TestError> {
                     #[allow(clippy::cast_precision_loss)]
                     let rate = pages as f64 / elapsed;
                     println!(
-                        "| {state} | {way} | {width} | {round} | {elapsed:.3} | {pages} | {rate:.1} | {} | {} | {failed} | {} | {} | {} | {} |",
+                        "| {state} | {way} | {width} | {round} | {elapsed:.3} | {pages} | {rate:.1} | {} | {} | {failed} | {} | {} | {} | {} | {} | {} | {} |",
                         percentile(&times, 0.5),
                         percentile(&times, 0.99),
                         after.client.shed - before.client.shed,
                         after.scan.shed_full - before.scan.shed_full,
                         after.client.shed_turn - before.client.shed_turn,
                         after.client.shed_share - before.client.shed_share,
+                        // the place queue's: pages queued, displaced at its door, and their time waiting (O220)
+                        after.client.queued - before.client.queued,
+                        after.client.queue_displaced - before.client.queue_displaced,
+                        after.client.queued_us - before.client.queued_us,
                     );
                     // a rest, so one arm's sheds never run into the next
                     tokio::time::sleep(Duration::from_secs(1)).await;
