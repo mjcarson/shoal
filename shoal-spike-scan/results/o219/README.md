@@ -768,6 +768,123 @@ close little of the gap on the Zen1 hosts.
 [lab-predictions.md's last section](lab-predictions.md#the-fourth-cell-returned-before-evicting), committed before any
 round.
 
+## On the lab's fourth cell (2026-12-19, returned before evicting)
+
+The third cell again, with the fork at `0d219d5` and the node's `memory::return_owed`. One build served both sides, at
+`0b79ade5` (node `0d150129…`). Side A was today's unit, and side B `MIMALLOC_PURGE_BUDGET=50`.
+
+- **The runs:** a quick pass came first (07:50 UTC; side B alone took the budget). Then eight side-rounds A B B A A B B A
+  at 6 GiB (07:55 to 09:13), then eight at 1350 MiB (09:14 to 10:32).
+- **The hosts** were held and put back, and were identical to their snapshots after each leg. `reef.service` was
+  untouched.
+
+The raw runs are in `../shoal-benchmarks/shoal-spike-scan/results/o219/`: `lab4-quick/`, `lab4/` and `lab4-pressed/`.
+The reports are:
+
+- the cell, [6 GiB](lab4-report.md) and [1350 MiB](lab4-pressed-report.md);
+- beyond the rows, [6 GiB](lab4-overhead-report.md) and [1350 MiB](lab4-pressed-overhead-report.md);
+- the returns, [6 GiB](lab4-alloc-report.md) and [1350 MiB](lab4-pressed-alloc-report.md);
+- what was owed and returned first, [6 GiB](lab4-owed-report.md) and [1350 MiB](lab4-pressed-owed-report.md), by the new
+  [`lab-owed-report.py`](lab-owed-report.py).
+
+Each figure is B over A at the medians. A result is marked disjoint when the sides' ranges do not overlap.
+
+### Returned first: every pressed node, hundreds of MiB a round
+
+| Over both arms at 1350 MiB, a side-round, side B | europa | hyperion | titan |
+| --- | ---: | ---: | ---: |
+| checks that returned what a shard owed | 74 [51, 82] | 32 [25, 35] | 28 [22, 43] |
+| MiB they returned | 1,021 [696, 1,119] | 271 [190, 372] | 311 [198, 465] |
+| MiB a check | 13.8 | 8.5 | 11.1 |
+
+Side A returned nothing first, as it owes nothing. At 6 GiB no node was past its memory, so neither side returned
+anything first.
+
+### Memory under pressure: hyperion within 5%, titan not
+
+| At 1350 MiB | europa | hyperion | titan |
+| --- | ---: | ---: | ---: |
+| partitions evicted over both arms | 1.043 | 1.046 | 1.071, disjoint |
+| the third cell's | 1.074 | 1.187, disjoint | 1.177, disjoint |
+| floor checks in insert100, A / B | 5,259.5 / 5,259 | 0 [0, 5] / 0 [0, 69] | 314.5 / 0 |
+| resident loaded | 0.975 | 1.026 | 0.945 |
+
+- **On hyperion the gap closed:** 1.187 to 1.046, and its floor checks fell from the third cell's 256.5 a side-round to
+  none at the median. One side-B round made 69, where side A's most was 5.
+- **On titan it closed by half:** 1.177 to 1.071, still disjoint and past the gate's 5%.
+- **In insert100, side B still holds fewer rows on the Zen1 hosts** (0.74 and 0.82 of side A's rows' MiB) and evicts
+  more a thousand rows acked (1.19 and 1.11). It still faults less (0.79 and 0.89), the sign of ranges used again before
+  their return, which no payment reaches.
+
+### The bursts under pressure: longer than side A's
+
+| Over both arms, a side-round | europa | hyperion | titan |
+| --- | ---: | ---: | ---: |
+| bursts past 100 µs, 1350 MiB, A → B | 111 → 33.5 (0.302) | 185.5 → 105.5 (0.569) | 150.5 → 94.5 (0.628) |
+| the third cell's | 0.092 | 0.918 | 0.854 |
+| bursts past 500 µs, 1350 MiB | 40 → 16.5 | 61 → 15 | 51 → 12.5 |
+| the third cell's | 44.5 → 0 | 55 → 0.5 | 53.5 → 0 |
+| longest burst, 1350 MiB, µs | 1,530.5 → 1,818 | 2,415.5 → 3,184.5 | 2,691.5 → 3,762.5 |
+| runs of returns past 100 µs, side B, fourth / third cell | 31 / 3.5 | 17 / 1 | 16 / 0 |
+
+- **A whole payment is a run of returns.** What a shard owes at a check is 8 to 14 MiB, paid back to back in one poll.
+  That this takes milliseconds says much of it is in short ranges, since whole huge pages would take about 0.1 ms on a
+  Zen1 host. Side B's runs past 100 µs came back at 16 to 31 a side-round, and its bursts past 500 µs at 12.5 to 16.5.
+- **Its longest bursts are longer than side A's** on every host (1.19, 1.32 and 1.40 times, the ranges overlapping).
+  Side A returns a segment's due ranges when a free or allocation touches it. A payment returns every segment the
+  thread owes at once, so it can run longer.
+- **It has fewer bursts past 500 µs than side A,** a quarter to two fifths as many.
+
+### At 6 GiB: the third cell's behaviour, nothing returned first
+
+| At 6 GiB | europa | hyperion | titan |
+| --- | ---: | ---: | ---: |
+| resident (VmRSS) loaded | 1.049 | 1.023, disjoint | 1.038, disjoint |
+| resident at rest | 1.046 | 1.022, disjoint | 1.037, disjoint |
+| the third cell's, loaded | 1.042 | 1.044, disjoint | 1.059, disjoint |
+| bursts past 100 µs, A → B | 49 → 7 (0.143) | 236 → 322 (1.364) | 250 → 347.5 (1.390) |
+| bursts past 500 µs | 8.5 → 0 | 56 → 0 | 52 → 0 |
+| longest burst, µs | 1,120 → 137 | 3,907.5 → 344.5 | 3,820 → 329 |
+
+- **No node was past its memory, so the code ran as the third cell's.** Titan's side B held 1,644 MiB loaded, under the
+  third cell's range (1,668 to 1,707), and side A was within its own.
+- **So resident within 5% here is that run, not the change.** The gate sits between the two cells' 3.8% and 5.9% on
+  titan, and europa read 4.9% here.
+
+**Clients** did not move on either leg.
+
+| Leg | inserts a second | insert p99 | get p99 |
+| --- | --- | --- | --- |
+| 6 GiB | 1.000 to 1.001 | 0.999 and 1.014 | 1.015 |
+| 1350 MiB | 0.996 and 1.008 | 0.979 and 1.005 | 1.019, its p99.9 1.053 |
+
+### O219's lab criteria, on the fourth cell
+
+| Criterion | Met | Reading |
+| --- | --- | --- |
+| 6. Resident at 6 GiB within 5% of side A's, every host | yes, this run | 1.049, 1.023 and 1.038; the same code read 1.059 on titan in the third cell |
+| 7. No node evicts for its memory at 6 GiB on side B | yes | none on either side |
+| 8. Clients within the bound, both legs | yes | as above |
+| 9. Evictions at 1350 MiB within 5%, no floor check side A's rounds did not make | no | europa 1.043 and hyperion 1.046, met; titan 1.071, disjoint |
+| 10. Bursts past 100 µs at most a quarter of side A's, both legs | no | 6 GiB: europa 0.143, the Zen1 hosts 1.36 and 1.39; 1350 MiB: 0.30 to 0.63 |
+
+### Against the fourth cell's predictions
+
+| Prediction | Found |
+| --- | --- |
+| 1. `env.txt` shows the budget on side B alone | Held |
+| 2. Side A is the third cell's | Held, near enough. Its bursts past 100 µs at 6 GiB were 49, 236 and 250 (the third cell's ranges 42 to 61, 206 to 244 and 218 to 246). Its resident was within the third cell's ranges |
+| 3. At 6 GiB, side B is the third cell's B, and no node returns anything first | No return first, held. The rest held in part. Resident read 1.049, 1.023 and 1.038, under the predicted 1.04 to 1.06 on hyperion and titan. Titan's bursts past 100 µs, 347.5, were past the third cell's range (236 to 334) |
+| 4. At 1350 MiB, side B's nodes return what they owe at some checks on every host, and side A's never | Held: 28 to 74 checks a side-round, 271 to 1,021 MiB |
+| 5. Each host's evictions over both arms within 5% of side A's | Missed on titan (1.071, disjoint). Held on europa (1.043) and hyperion (1.046) |
+| 6. Floor checks in insert100 on titan and hyperion within side A's range | Held at the medians: hyperion 0 and 0, titan 314.5 and 0. One side-B round on hyperion made 69, past side A's most of 5 |
+| 7. Side B's bursts past 500 µs never more than side A's, and its longest burst under side A's on every host | The first half held: 12.5 to 16.5 against 40 to 61. The second missed: side B's longest was longer on every host, 1.19 to 1.40 times |
+| 8. What a client sees does not move | Held |
+
+**Against "What would say returning first is not enough":** prediction 4 held and prediction 5 missed on titan alone.
+So returning first closes most of the gap, all of hyperion's, and half of titan's. What titan still holds on side B is
+not what its shards owe at a check.
+
 ## What it leaves
 
 - **Neither cell agrees, so no unit sets the budget.** Every node and test still runs mimalloc's own purge 100 ms
@@ -796,4 +913,10 @@ round.
   user's to choose.~~ **The user chose to return before evicting** (2026-12-19):
   [the fork's `0d219d5` and the node's `memory::return_owed`](#returned-before-evicting-the-forks-0d219d5-the-users-choice),
   measured on the lab's fourth cell.
+  [The fourth cell](#on-the-labs-fourth-cell-2026-12-19-returned-before-evicting) closed most of the eviction gap
+  under pressure: 1.043 and 1.046 on europa and hyperion, but 1.071 on titan, past the gate and disjoint. It brought
+  back what the choice traded away: at 1350 MiB side B's longest bursts were longer than side A's on every host (1.8 to
+  3.8 ms against 1.5 to 2.7), each a whole payment of 8 to 14 MiB in one poll, though it had a quarter to two fifths of
+  side A's bursts past 500 µs. At 6 GiB nothing differed, and the Zen1 hosts' single returns past 100 µs still made 1.36
+  and 1.39 times side A's bursts past 100 µs. What comes next is the user's to choose.
 - **O214's criterion still waits on it.**
