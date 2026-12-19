@@ -490,6 +490,88 @@ Bursts of returns past 100 µs over a side-round's two measured arms (240 s):
 The predictions named this case: the mean size missed on the Zen1 hosts, so the price did not split there, and its
 `call_ns` and `unit_ns` are the next thing to read.
 
+## Reading the price (2026-12-19, the user's choice)
+
+The user chose to read the price before choosing a fix. The second cell's node, unchanged (`63329833`, node
+`8930c0b0…`, the fork at `51a7662`), calls the fork's exported `mi_purge_piece_units` out of line, so a uprobe reads
+the price at every piece with no rebuild. [`o219-price.bt`](../o219-price.bt) ran on every node beside O195's tracer
+(`m23-lab.sh`'s new `PRICETRACE=1`). It read:
+
+- the price each piece was sized by;
+- what the piece bought, against what its run's rest up to the next huge page could have given it;
+- each episode;
+- each return's time by its length.
+
+[Its predictions](lab-predictions.md#reading-the-price-side-b-alone-traced-2026-12-19) were committed before any round
+(`10c8755b`).
+
+- **Side B alone**, the cell's two arms: a quick pass at 03:17 UTC, two side-rounds at 6 GiB from 03:19 to 03:40, and two
+  at 1350 MiB from 03:40 to 04:00. `env.txt` showed the budget on every node.
+- **The hosts** were held and put back, and were identical to their snapshots after each leg. `reef.service` was
+  untouched.
+- **Checked in process first,** one `b50` run of 30 s through `inproc.sh`'s `TRACE` (`price-check/`).
+
+The raw runs are in `../shoal-benchmarks/shoal-spike-scan/results/o219/`: `price-check/`, `price-quick/`, `price/` and
+`price-pressed/`. The reports are [6 GiB](price-report.md) and [1350 MiB](price-pressed-report.md), by
+[`lab-price-report.py`](lab-price-report.py). Medians over the two side-rounds, the range beside each.
+
+### On titan and hyperion the price is trapped
+
+| Side B, both arms at 6 GiB | europa | hyperion | titan |
+| --- | ---: | ---: | ---: |
+| call's part, each thread read every 10 s: p10 / p50 / p90, µs | 13.2 / 36.4 / 43.4 | 44.5 / 77.0 / 94.2 | 26.6 / 76.6 / 90.4 |
+| readings at or past 45 µs | 5% | 90% | 82% |
+| unit's part, p50, ns | 1 | 1 | 1 |
+| whole budgets that paid for no unit past the call | 0 | 0.862 [0.831, 0.893] | 0.840 [0.837, 0.843] |
+| pieces cut short of their run | 0.094 [0.075, 0.113] | 0.695 [0.671, 0.720] | 0.706 [0.696, 0.716] |
+| units a piece | 8.8 [8.1, 9.5] | 1.56 [1.51, 1.62] | 1.60 [1.55, 1.66] |
+| units its run's rest could have given | 9.4 [8.9, 10.0] | 7.7 [7.5, 7.9] | 8.2 [8.0, 8.3] |
+| pieces priced at none, the budget spent | 0.423 | 0.491 | 0.492 |
+
+At 1350 MiB the same, more so: 0.884 and 0.928 of whole budgets trapped on titan and hyperion, and 1.2 units a piece
+where the run's rest could give 6.3 to 6.4. europa trapped none, and its pieces were 4.4 of a rest of 4.8.
+
+| A return, by its length, as the fork's `_mi_os_purge` took it at 6 GiB | europa | hyperion | titan |
+| --- | ---: | ---: | ---: |
+| one 64 KiB unit | 23 µs (3,055) | 44 µs (22,792) | 43 µs (24,118) |
+| 2 to 8 units | 22 to 27 µs | 31 to 41 µs | 31 to 39 µs |
+| 32 units, a whole 2 MiB | 12 µs (977) | 28 µs (124) | 24 µs (138) |
+
+- **Length costs nothing.** On every host a 2 MiB return cost no more than a 64 KiB one, and less on a huge page.
+- **So the fit puts all of a return's cost in its call.** Every host's unit part sits at its 1 ns floor.
+- **On a Zen1 host the call's part reaches the budget,** and a whole budget then buys one unit: one call for 64 KiB,
+  where the run could give about 500 KiB.
+- **Pieces of one length cannot split the cost again,** since their units do not spread, so the price stays there.
+- **europa's call is under the budget,** so its pieces end where their runs end.
+
+### The tracer moved what it read
+
+| Side B on titan and hyperion | second cell, untraced | traced |
+| --- | ---: | ---: |
+| a return's mean size, every traced second, 6 GiB | 246 KiB | 102 KiB |
+| the madvise's own mean time, the same | 29.2 µs | 23.2 µs |
+| MiB returned a second, insert100 / rw50, 6 GiB | 3.3 to 3.6 / 4.5 to 5.1 | 2.6 to 2.7 / 1.9 to 2.5 |
+| bursts past 100 µs over both arms, 6 GiB | 74 to 79 | 21.5 to 23.5 |
+
+- **Each uprobe adds its own time to the return the fork times.** The fork's `_mi_os_purge` took 43 to 44 µs on a Zen1
+  host where its madvise took 23 µs, so the probes add about 20 µs a return. The probes on `mi_purge_piece_units` add
+  to the piece's time too. The price reads all of it, and its call part rose past the budget at nearly every piece.
+- **So this read overstates how often the second cell's nodes were trapped.** Untraced, a Zen1 madvise took 29 µs at the
+  mean, and the 2× clamp lets the slow ones push the price up. Its call part would sit near the 50 µs budget, trapped
+  part of the time. That fits the second cell's returns of 246 KiB, between the 64 KiB a trapped piece returns and
+  the 500 KiB a run's rest would.
+- **What it does not change** is the mechanism. Length costs nothing on any host, so a price per unit can only cut a
+  piece short of its run, never buy it more, and on a Zen1 host the call alone is about the budget.
+
+### Against the predictions
+
+| Prediction | Found |
+| --- | --- |
+| 1. On titan and hyperion the price is trapped: a quarter of readings at or past 45 µs and the p50 past 35 µs; a quarter of whole budgets trapped; a quarter of pieces cut, their units at most two thirds of their run's rest | Held, by far: 82 and 90% of readings, p50 77 µs; 0.84 to 0.93 trapped; 0.61 to 0.71 cut, their units 0.19 to 0.21 of their run's rest |
+| 2. On europa: the call's p50 15 to 25 µs, under 5% trapped, under 10% cut | Trapped and cut held: none, and 0.056 to 0.094. **Missed**: the call's p50 was 36.4 µs over the 6 GiB leg's readings, under the budget |
+| 3. A Zen1 return of one unit 25 µs or more, one of 32 units no more than twice that | Held: 43 to 44 µs, and 24 to 28 µs for 32 units |
+| 4. Side B's own figures within the second cell's ranges | **Missed**: the probes' time, read by the price, trapped it more, as above |
+
 ## What it leaves
 
 - **Neither cell agrees, so no unit sets the budget.** Every node and test still runs mimalloc's own purge 100 ms
@@ -504,7 +586,9 @@ The predictions named this case: the mean size missed on the Zen1 hosts, so the 
 - **The likely cause is a price that reaches the budget.** A Zen1 call alone often costs 50 µs, so the fit learns a
   call near the budget, a whole budget then buys one unit, and returns of one unit cannot split the cost again. It is
   read from the traces' sizes, not yet from a node's figures.
-- ~~What comes next is the user's to choose.~~ **The user chose to read the price first** (2026-12-19): the second
-  cell's node traced on the lab by [`o219-price.bt`](../o219-price.bt), side B alone, before any fix is chosen
-  ([its predictions](lab-predictions.md#reading-the-price-side-b-alone-traced-2026-12-19)).
+- ~~What comes next is the user's to choose.~~ **The user chose to read the price first** (2026-12-19), and
+  [the read](#reading-the-price-2026-12-19-the-users-choice) found the trap: on every host a return's length costs
+  nothing, so the fit's unit part sits at its floor and its call part is the whole price, and on a Zen1 host that
+  call is about the budget, so a whole budget buys one 64 KiB unit of a run that could give about 500 KiB. The
+  tracer's own time made it worse while it read. Which fix, if any, is the user's to choose.
 - **O214's criterion still waits on it.**
