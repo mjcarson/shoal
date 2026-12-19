@@ -1150,5 +1150,7 @@ let mut results = client.send(queries).await?;
 - `openraft`, `base2histogram` and `libmimalloc-sys` - forks beside the repository (`../openraft`, `../base2histogram`,
   `../libmimalloc-sys`), each the published crate in its first commit and Shoal's patches after it, entered through the
   workspace's `[patch.crates-io]` as glommio's fork is (O158). Commit a change there on its current branch; never push.
-  `libmimalloc-sys` (O219) adds a thread's purge budget to mimalloc v2, `MIMALLOC_PURGE_BUDGET` in µs: unset, as every
-  node's unit leaves it, every purge is mimalloc 2.2.4's own
+  `libmimalloc-sys` (O219) adds a thread's purge budget to mimalloc v2, `MIMALLOC_PURGE_BUDGET` in µs: unset or 0,
+  ~~as every node's unit leaves it,~~ every purge is mimalloc 2.2.4's own. Since 2026-12-19 every unit `shoaladm`
+  renders sets it to 50 (`ALLOCATOR_PURGE_BUDGET_US`, `shoaladm/src/deploy/unit.rs`), and a shard past its node's
+  memory pays what its thread owes a piece a poll before it evicts (`memory::pay_owed`)

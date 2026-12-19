@@ -128,9 +128,16 @@ once every that many of its slow allocations rather than every 10,000, and each 
 whichever of a shard's polls allocated, about 600 µs some thirty times a second on a loaded shard
 ([O194](../appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations)).
 Beside the lab's cell a node at the ceiling held no more memory beyond what its engine counts, and
-evicted no more under pressure. ~~A node run by hand keeps mimalloc's own 10 ms unless its
-environment names another.~~ A node run by hand keeps mimalloc's own 10 ms and 10,000 unless its
-environment names others.
+evicted no more under pressure. Since 2026-12-19 it also runs `MIMALLOC_PURGE_BUDGET=50`
+([O219](../appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget)), a budget Shoal's fork of
+mimalloc adds: a thread hands a due segment back a piece of at most 2 MiB at a time, from 50 µs of its
+time renewed at a quarter of it, rather than whole inside one step, and a shard that finds its node
+past its memory pays what is still owed a piece a poll before it evicts. On the lab's cell no shard's
+run of returns passed 500 µs where 9 to 58 a side-round had, at up to 5.5% more resident on the Zen1
+hosts and 2.5 to 10% more evictions under pressure. ~~A node run by hand keeps mimalloc's own 10 ms unless its
+environment names another.~~ ~~A node run by hand keeps mimalloc's own 10 ms and 10,000 unless its
+environment names others.~~ A node run by hand keeps mimalloc's own 10 ms and 10,000, and returns a due
+segment whole, unless its environment names others.
 
 ## Three configurations
 

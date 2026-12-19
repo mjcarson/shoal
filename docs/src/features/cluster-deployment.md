@@ -266,7 +266,11 @@ target/deploy/release/shoal-benchctl bootstrap -i shoaladm/inventories/lab.yml
   (`ALLOCATOR_GENERIC_COLLECT`), mimalloc's ceiling: its periodic walk of a thread's whole heap, every
   10,000 slow allocations by default, held a loaded shard's polls about 600 µs some thirty times a
   second ([O194](../appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations)),
-  and beside the lab's cell a node at the ceiling held no more memory and evicted no more.
+  and beside the lab's cell a node at the ceiling held no more memory and evicted no more. Since
+  2026-12-19 `Environment=MIMALLOC_PURGE_BUDGET=50` too (`ALLOCATOR_PURGE_BUDGET_US`), the purge budget of
+  Shoal's fork of mimalloc: a thread returns a due segment a piece at a time from 50 µs of its time,
+  where mimalloc returned it whole inside a shard's step, 1.2 to 5.7 ms at the longest on the lab's cell
+  ([O219](../appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget)).
 - **A system user of the node's own.** io_uring charges the memory a ring locks to the user
   that created it and checks it against the caller's `RLIMIT_MEMLOCK`. The unit's
   `LimitMEMLOCK=infinity` lets the node lock what it needs, and that total is then charged to

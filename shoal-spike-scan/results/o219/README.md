@@ -1065,7 +1065,7 @@ fourth cell's ranges: side B evicted what it did there.
 
 ## What it leaves
 
-- **Neither cell agrees, so no unit sets the budget.** Every node and test still runs mimalloc's own purge 100 ms
+- ~~**Neither cell agrees, so no unit sets the budget.**~~ **Every unit `shoaladm` renders sets it to 50 µs since 2026-12-19**, the user's choice after the fifth cell; until then every node and test ran mimalloc's own purge 100 ms
   after a free. The cut in bursts is real on every host, and every burst left past 500 µs is a single return but one in the
   first cell. What it
   costs on the Zen1 hosts is past the gate's 5% in both cells: 11 to 14% more resident at 6 GiB, and 12 to 25% more
@@ -1104,5 +1104,11 @@ fourth cell's ranges: side B evicted what it did there.
   against side A's 1.8 to 3.1. Side B evicted what it did in the fourth cell, though against this cell's side A that
   read 1.025, 1.064 and 1.098 (titan disjoint). What is left is what the budget does in every cell: on the Zen1 hosts
   single returns past 100 µs (1.14 and 1.21 of side A's bursts past 100 µs at 6 GiB), titan's evictions past 5%, and a
-  resident at 6 GiB at the edge of 5% (1.055 and 1.053 this run). What comes next is the user's to choose.
+  resident at 6 GiB at the edge of 5% (1.055 and 1.053 this run). ~~What comes next is the user's to choose.~~ **The user
+  chose to deploy it at 50 µs** (2026-12-19): every unit `shoaladm` renders sets `MIMALLOC_PURGE_BUDGET=50`
+  ([`ALLOCATOR_PURGE_BUDGET_US`](code:shoaladm/src/deploy/unit.rs::ALLOCATOR_PURGE_BUDGET_US)), and criteria 6, 9 and 10 are
+  restated to what the cells measured: resident at 6 GiB at most 6% above side A's, evictions at 1350 MiB at most 10%
+  above, and no burst past 500 µs on side B, with bursts past 100 µs at most a quarter of side A's on europa and 1.25
+  and 0.65 of them on the Zen1 hosts at 6 GiB and 1350 MiB. A lab A/B against no budget now names it on side A:
+  `AB_A_ENV="MIMALLOC_PURGE_BUDGET=0"`.
 - **O214's criterion still waits on it.**

@@ -620,6 +620,8 @@ let mut results = client.send(queries).await?;
 - **`gxhash`** hashes partition keys; **`kanal`** is the channels; **`bb8`** is the connection pool.
 - **`openraft`, `base2histogram` and `libmimalloc-sys`** are forks beside the repository (`../openraft`,
   `../base2histogram`, `../libmimalloc-sys`), entered through `[patch.crates-io]` as glommio's fork is (O158).
-  - `libmimalloc-sys` is O219's purge budget (`MIMALLOC_PURGE_BUDGET`), which every node leaves unset.
+  - `libmimalloc-sys` is O219's purge budget (`MIMALLOC_PURGE_BUDGET`), ~~which every node leaves unset~~ set to 50 µs in
+    every unit `shoaladm` renders since 2026-12-19 (`ALLOCATOR_PURGE_BUDGET_US`). A lab A/B against none names
+    `MIMALLOC_PURGE_BUDGET=0` on that side.
   - Each holds the published crate in its first commit, and Shoal's patches after it.
   - Commit a change there on its current branch; never push.

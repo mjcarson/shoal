@@ -34,6 +34,21 @@ pub const ALLOCATOR_PURGE_DELAY_MS: u32 = 100;
 /// the lab's cell before every node took it.
 pub const ALLOCATOR_GENERIC_COLLECT: u32 = 1_000_000;
 
+/// How much of a thread's time its allocator may spend handing freed pages back to the kernel in one
+/// go, in microseconds: the purge budget of Shoal's fork of mimalloc, `MIMALLOC_PURGE_BUDGET`, read
+/// from the node's environment as it starts
+/// ([O219](../../../docs/src/appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget))
+///
+/// mimalloc returns every expired range of a due segment at once, inside whichever of a shard's
+/// steps frees or allocates next: on the lab's cell 9 to 58 runs of returns past 500 µs a shard's
+/// side-round, the longest 1.2 to 5.7 ms. Spent from a budget renewed at a quarter of the thread's
+/// time, a return is one piece of at most 2 MiB and what the budget could not pay stays owed, paid a
+/// piece a poll by a shard that finds its node past its memory before it evicts
+/// (`memory::pay_owed`). The lab's fifth cell (2026-12-19) left no burst past 500 µs, the longest a
+/// single return of 0.14 to 0.42 ms, at up to 5.5% more resident at 6 GiB and 2.5 to 10% more
+/// evictions under pressure on the Zen1 hosts, the clients unmoved.
+pub const ALLOCATOR_PURGE_BUDGET_US: u32 = 50;
+
 /// Render a node's unit file
 ///
 /// # Arguments
@@ -71,10 +86,13 @@ pub fn render(inventory: &Inventory, node: &Node, server: &str, user: &str) -> S
         _ => String::new(),
     };
     // its allocator purges freed memory rarely enough to stay off a shard's steps, often enough for
-    // its memory checks (item 353), and walks a thread's whole heap at mimalloc's rarest (O194)
+    // its memory checks (item 353), a piece at a time from a budget of its thread's time (O219), and
+    // walks a thread's whole heap at mimalloc's rarest (O194)
     let allocator = format!(
         "# the allocator hands freed pages back {ALLOCATOR_PURGE_DELAY_MS} ms after they empty, not mimalloc's 10, off a shard's steps (item 353)\n\
          Environment=MIMALLOC_PURGE_DELAY={ALLOCATOR_PURGE_DELAY_MS}\n\
+         # a piece at a time, from {ALLOCATOR_PURGE_BUDGET_US} microseconds of a thread's time renewed at a quarter of it, not a due segment whole (O219)\n\
+         Environment=MIMALLOC_PURGE_BUDGET={ALLOCATOR_PURGE_BUDGET_US}\n\
          # and collects a thread's whole heap every {ALLOCATOR_GENERIC_COLLECT} slow allocations, not mimalloc's 10,000, off a shard's polls (O194)\n\
          Environment=MIMALLOC_GENERIC_COLLECT={ALLOCATOR_GENERIC_COLLECT}\n"
     );
@@ -248,6 +266,21 @@ mod tests {
         for unit in units_alone_plaintext_and_colocated() {
             // once, in the service the node runs as, before it starts
             assert_set_once_before_start(&unit, "MIMALLOC_GENERIC_COLLECT", "1000000");
+        }
+    }
+
+    /// Every node's allocator spends its purges from a budget of 50 µs of a thread's time, renewed at
+    /// a quarter of it, rather than returning a due segment whole in one step, whatever else its
+    /// deployment names, colocated or alone
+    /// ([O219](../../../docs/src/appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget))
+    #[test]
+    fn every_unit_spends_its_allocators_purges_from_a_budget() {
+        // a node alone, plaintext, and one sharing its machine
+        for unit in units_alone_plaintext_and_colocated() {
+            // once, in the service the node runs as, before it starts
+            assert_set_once_before_start(&unit, "MIMALLOC_PURGE_BUDGET", "50");
+            // and at mimalloc's own share, which no unit names
+            assert!(!unit.contains("MIMALLOC_PURGE_BUDGET_SHARE"), "{unit}");
         }
     }
 

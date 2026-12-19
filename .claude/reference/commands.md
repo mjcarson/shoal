@@ -2824,6 +2824,9 @@ MERGE_HOLD_NODE_MEMORY=4GiB NAME=pressed SIDES=d100,b50 ROUNDS=2 \
 # then the in-process check as the fourth's with OUT .../o219/steps-check, then the fourth cell's chain at the fifth
 # predictions' commit: L=$PWD/target/lab/o219f, the pressed leg's LAB $PWD/target/lab/o219f-pressed, OUTs o219/lab5-quick,
 # lab5 and lab5-pressed, its reports lab5-*.md as the fourth's; lab-owed-report.py adds owed_pieces and owed_deferrals
+# since 2026-12-19 every unit shoaladm renders sets MIMALLOC_PURGE_BUDGET=50 (the user's "deploy at 50 µs"), so side A's
+# "today's unit" carries the budget: an A/B against none names AB_A_ENV="MIMALLOC_PURGE_BUDGET=0" (0 is mimalloc's own purge)
+reef test -p shoaladm --lib deploy::unit   # every_unit_spends_its_allocators_purges_from_a_budget
 ```
 
 ## 13. Other stores' S3 endpoints and the store comparison
