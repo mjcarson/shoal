@@ -11,7 +11,7 @@ read a page p99 of 3.26 ms, 44 times the p50 at two at once.
 Planned with the user on 2026-12-19:
 
 - **The bound by drain.** The queue holds as many pages as it drains in the client's least shed wait
-  (`SCAN_SHED_WAIT_LEAST`, 2 ms), never under four a place nor over 32. Its drain is the mean time between pages placed
+  ([`SCAN_SHED_WAIT_LEAST`](code:shoal-proto/src/shared/protocol/scan/frames.rs::SCAN_SHED_WAIT_LEAST), 2 ms), never under four a place nor over 32. Its drain is the mean time between pages placed
   from it while it held more. A client wait kept short could not serve, since tokio's timer waits in whole
   milliseconds. The door saying how long would have needed a wire, and met the same timer.
 - **The before and after** in process on europa only, as O198's was, with an arm at 32 at once past O198's sixteen.
