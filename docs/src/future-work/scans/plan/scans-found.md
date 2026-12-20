@@ -1897,13 +1897,23 @@ nodes:
         - { name: "cost a key of an index step on its own cpu, the first resident read at 268 to 274 open maps, europa, ns", key: "i486-ns-a-key-many-maps-europa", better: lower, before: [9648, 9476, 9720], after: [127, 124, 131] }
   - id: "I487"
     title: "Item 487: an ordered read's index steps on a Zen1 host still pass 100 µs on their own cpu a few times in a hundred thousand"
-    docs: ["../../../appendix/known-issues.md#487-an-ordered-reads-index-steps-on-a-zen1-host-still-pass-100-µs-on-their-own-cpu-a-few-times-in-a-hundred-thousand"]
+    docs: ["../../../appendix/resolved/ordered-index-steps-held-to-their-time.md"]
     description:
       why: "On M27's exit side cluster at I468's fix, 1 to 18 index steps a capture of a read of entries on titan and hyperion still passed 100 µs on their own cpu, the longest 160 keys in 242 µs, five times the mean a key a step is sized by."
       what: "What such a step spends its time on is known, and no index step of an ordered read on a Zen1 host passes 100 µs on its own cpu on M27's exit side cluster."
       details: "Filed 2026-12-11 by I468. Its side cluster at `43f82639`, four rounds: 162 of 2,354,694 index steps on the Zen1 hosts past 100 µs on their own cpu, where 16,995 of 2,259,855 had before I468. Alone 1 or 2 a capture (some counting no key, 78 to 492 µs: a range's first hold, a chunk's placement or a hand-out after the pace's wait), after a restart 2 to 16 (35 to 200 keys, 132 to 170 µs), beside the cell 10 to 18 (40 to 82 keys, 94 to 242 µs). The longest, after a restart on titan, looked at 160 keys in 242 µs with no fault and no switch. Not the delta's copy (item 486): the declared table took no write while it was read. Fix direction: attribute first, with a lab branch printing each index hold past 100 µs with its parts on the thread's cpu clock (as `i468-lab`'s `I468HOLD` did in process) in the side cluster's `m27-node`, one quick round; if the merge, `finish_range` reads its clock every 16 entries and stops at the step's time. In process too (I486's A/B, 2026-12-20, `what_an_index_step_costs`, four rounds): with the delta's copy held to what a range answers, titan still held one step past 100 µs on its own cpu in 5 of 8 later resident reads at 16 KiB logs (217 to 236 open maps), each a whole step of 90 to 160 keys at 400 to 620 ns a key on average, and in two first resident reads at 256 KiB logs one that counted no key (113 and 123 µs), as some reads after a restart, which find no delta, did on both sides. Europa's held none. So `what_an_index_step_costs` reproduces both kinds in process, a cheaper first place to attribute them than the side cluster."
     acceptance:
       - perf: "On M27's exit side cluster, four rounds, no index step of an ordered read past 100 µs on its own cpu on titan or hyperion in any round (index-steps-past-100us-cpu)"
+    status: "in-progress"
+  - id: "I498"
+    title: "Item 498: softirqs on a Zen1 shard's cpu hold an ordered read's index step past 100 µs on its own cpu"
+    docs: ["../../../appendix/known-issues.md#498-softirqs-on-a-zen1-shards-cpu-hold-an-ordered-reads-index-step-past-100-µs-on-its-own-cpu"]
+    description:
+      why: "On M27's side cluster a net-rx, net-tx or timer softirq of 20 to 150 µs inside an index step of 50 to 80 µs on titan or hyperion passed W12's 100 µs on its own cpu, since the lab kernels count interrupt time as the thread's."
+      what: "Decided with the user whether the hosts steer their network's interrupts off the shard cpus or W12 judges a step by its time less its interrupts, and measured again."
+      details: "Filed 2026-12-20 by I487. In M27's side cluster's quick attribution round (`i487-lab` at `4ecc9346`), 28 of the 73 index holds on titan and hyperion past 100 µs on their own cpu had a softirq of 20 to 150 µs inside them without which each was under it, and 4 more a `clock_gettime` of the step clock's own lengthened to 44 to 85 µs by one. titan and hyperion take their interrupts on every cpu (`default_smp_affinity` ff, irqbalance inactive). A timer softirq runs the TCP timers of the sockets last processed on its cpu, the shard's own among them. A host's change, the user's call."
+    acceptance:
+      - feature: "Decided with the user: titan's and hyperion's NIC interrupts and RPS steered to the cpus no shard holds and M27's side cluster measured again, or W12 judged by a step's time less its interrupts"
   - id: "I488"
     title: "Item 488: an ordered read of whole rows beside the cell keeps the cost a byte a read of entries taught its devices, and reads a quarter of its rows"
     docs: ["../../../appendix/known-issues.md#488-an-ordered-read-of-whole-rows-beside-the-cell-keeps-the-cost-a-byte-a-read-of-entries-taught-its-devices-and-reads-a-quarter-of-its-rows"]

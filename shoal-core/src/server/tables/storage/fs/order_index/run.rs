@@ -193,18 +193,19 @@ impl OrderRun {
         file.read_at_aligned(u64::from(first) * PAGE as u64, count as usize * PAGE).await
     }
 
-    /// One data page, read from the device and checked, copied out of the device's buffer
+    /// One data page, read from the device and checked, in the device's buffer, which its caller copies out of on its
+    /// executor ([item 487](../../../../../../../docs/src/appendix/resolved/ordered-index-steps-held-to-their-time.md))
     ///
     /// # Arguments
     ///
     /// * `page` - The page, below the run's pages
-    pub async fn read_page(&self, page: u32) -> Result<Rc<[u8]>, ServerError> {
+    pub async fn read_page(&self, page: u32) -> Result<ReadResult, ServerError> {
         // a whole page at its offset, checked before anything is read of it
         let read = self.file.read_at_aligned(u64::from(page) * PAGE as u64, PAGE).await?;
         if let Err(why) = PageView::check(&read, KIND_DATA) {
             return Err(corrupt(&self.path, why));
         }
-        Ok(Rc::from(&read[..]))
+        Ok(read)
     }
 
     /// Open a run that was written whole, reading its trailer, directory and filter back, every count

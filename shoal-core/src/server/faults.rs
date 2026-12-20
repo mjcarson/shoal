@@ -1374,6 +1374,58 @@ pub fn index_key_cost() -> Option<u64> {
     (nanos > 0).then_some(nanos)
 }
 
+/// How long a test says an ordered page's range may hold its thread, in nanoseconds; zero for the engine's own
+/// `INDEX_STEP_TIME`
+static INDEX_RANGE_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// Say how long an ordered page's range may hold its thread before it stops past its fewest keys, or go back to the
+/// engine's own step time, so a test that says what a key costs can have a step take every key it asks for whatever a
+/// debug build's keys cost ([item 487](../../../docs/src/appendix/resolved/ordered-index-steps-held-to-their-time.md)). Process wide, so a test
+/// that says it takes its turn with every other row of its binary.
+///
+/// # Arguments
+///
+/// * `time` - How long a range may hold its thread, none for the engine's own
+pub fn hold_index_ranges_to(time: Option<std::time::Duration>) {
+    // a time said is at least a nanosecond, so none stays zero
+    let nanos = time.map_or(0, |time| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX).max(1));
+    INDEX_RANGE_NANOS.store(nanos, Ordering::Release);
+}
+
+/// How long a test says an ordered page's range may hold its thread, if it says
+#[must_use]
+pub fn index_range_time() -> Option<std::time::Duration> {
+    // nothing said: one load
+    let nanos = INDEX_RANGE_NANOS.load(Ordering::Acquire);
+    (nanos > 0).then(|| std::time::Duration::from_nanos(nanos))
+}
+
+/// How long a test holds each key an order index's range takes on its thread's own cpu, in nanoseconds, none at zero
+static INDEX_KEY_STRETCH_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// Hold each key every order index's range takes on its thread's own cpu for a time, or stop, so a test sees a range
+/// whose keys cost far more than its step was sized for stop at its time
+/// ([item 487](../../../docs/src/appendix/resolved/ordered-index-steps-held-to-their-time.md)). Process wide, so a test that stretches keys
+/// takes its turn with every other row of its binary.
+///
+/// # Arguments
+///
+/// * `stretch` - How long each key is held, none to stop
+pub fn stretch_index_keys(stretch: Option<std::time::Duration>) {
+    // a stretch said is at least a nanosecond, so none stays zero
+    let nanos = stretch.map_or(0, |time| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX).max(1));
+    INDEX_KEY_STRETCH_NANOS.store(nanos, Ordering::Release);
+}
+
+/// Hold a key a range takes on its thread's cpu as a test asked: nothing, at one load, unless one did
+pub fn stretch_index_key() {
+    // nothing stretched: one load
+    let nanos = INDEX_KEY_STRETCH_NANOS.load(Ordering::Relaxed);
+    if nanos > 0 {
+        spin_on_cpu(nanos);
+    }
+}
+
 /// How long a test says an encode step's copy may hold its loop, in nanoseconds; zero for the
 /// engine's own `ENCODE_COPY_TIME`
 static ENCODE_COPY_NANOS: AtomicU64 = AtomicU64::new(0);

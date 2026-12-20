@@ -1708,6 +1708,13 @@ impl<D: ShoalDatabase> PageTask<D> {
         // ([item 462](../../../../docs/src/appendix/resolved/ordered-range-copy-held-to-its-answer.md))
         let mut scratch = OrderedScratch::take();
         let OrderedScratch { range, chunks, .. } = &mut scratch;
+        // every range the page reads stops once it has held the core its step's time past its fewest keys, so a range
+        // whose keys cost more than its step was sized for ends its step there
+        // ([item 487](../../../../docs/src/appendix/resolved/ordered-index-steps-held-to-their-time.md))
+        range.hold_to(
+            faults::index_range_time().unwrap_or(INDEX_STEP_TIME),
+            usize::try_from(INDEX_STEP_LEAST).unwrap_or(usize::MAX),
+        );
         if let Some(pace) = pace.as_ref() {
             range.read_through(pace.device().clone(), watch.clone());
         }

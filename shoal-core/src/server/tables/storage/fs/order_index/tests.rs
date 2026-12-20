@@ -13,7 +13,7 @@ use tempfile::TempDir;
 
 use super::manifest::MOST_RUNS;
 use super::merge::{StepCosts, Unit, CHECK_ENTRIES};
-use super::{OrderIndex, OrderRefusal, Probe, RangeRead, Through, MAX_COVER, MAX_KEY, STEP};
+use super::{OrderIndex, OrderRefusal, Probe, RangeRead, Through, CACHE_PAGES, MAX_COVER, MAX_KEY, STEP};
 use crate::server::step_clock::{thread_cpu_ns, CountedCpu, PollTime};
 
 /// A temp dir on a filesystem that reads directly, which `/tmp` usually does not
@@ -407,6 +407,104 @@ fn a_range_stops_at_its_share_and_resumes() {
         assert!(read.resume().is_some());
         let ids: Vec<u64> = whole(&index, &key(6, 0), &key(7, 0), 3_000).await.into_iter().map(|(_, id, _)| id).collect();
         assert_eq!(ids, vec![2; 5_000]);
+        index.close().await.expect("a close");
+    });
+}
+
+/// A range held to a time stops once it has taken its fewest keys and its time is up, saying where to ask again as a full
+/// answer does, and asked again from there answers the rest, every live entry once and in order; held to a second it
+/// answers its limit, and a snapshot taken into the same buffers reads its range whole
+/// ([item 487](../../../../../../../docs/src/appendix/resolved/ordered-index-steps-held-to-their-time.md))
+#[test]
+fn a_range_held_to_its_time_stops_past_its_fewest_keys_and_resumes() {
+    let dir = test_dir();
+    let maps = dir.path().to_path_buf();
+    LocalExecutor::default().run(async move {
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index");
+        // a run's live days, a map's removals of every third of them, and a newer map's days above them
+        let mut model = Model::new();
+        for day in 0..2_000u32 {
+            index.put(&key(4, day), u64::from(day), &[1; 4], 1).expect("a put");
+            model.insert(key(4, day), Some((u64::from(day), vec![1; 4])));
+        }
+        index.commit(Through::All).await.expect("a commit");
+        for day in (0..2_000u32).step_by(3) {
+            index.remove(&key(4, day), 2).expect("a removal");
+            model.insert(key(4, day), None);
+        }
+        for day in 2_000..2_500u32 {
+            index.put(&key(4, day), u64::from(day), &[2; 4], 3).expect("a put");
+            model.insert(key(4, day), Some((u64::from(day), vec![2; 4])));
+        }
+        let one: Model = model.range(key(4, 0)..key(5, 0)).map(|(key, held)| (key.clone(), held.clone())).collect();
+        // held to no time at all, each range stops at its sixteenth key, asked again from just above it
+        let mut read = RangeRead::default();
+        read.hold_to(Duration::ZERO, 16);
+        let (mut from, mut answered, mut ranges) = (key(4, 0), Vec::new(), 0u64);
+        loop {
+            index.range(&from, &key(5, 0), 1_000, &mut read).await.expect("a range");
+            ranges += 1;
+            for at in 0..read.len() {
+                answered.push((read.key(at).to_vec(), read.id(at), read.cover(at).to_vec()));
+            }
+            let looked = read.len() as u64 + read.removed;
+            match read.resume() {
+                Some(resume) => {
+                    assert!(read.timed_out, "a range of {looked} keys stopped short of its limit, not for its time");
+                    assert_eq!(looked, 16, "a range held to no time looks at its fewest keys");
+                    from = resume.to_vec();
+                }
+                None => {
+                    assert!(!read.timed_out && looked <= 16, "the last range of {looked} keys ran to its end");
+                    break;
+                }
+            }
+        }
+        assert_eq!(answered, live(&one), "every live entry once, in order");
+        assert!(ranges >= 2_500 / 16, "{ranges} ranges for 2,500 keys at 16 each");
+        // held to a second, a range answers its limit
+        read.hold_to(Duration::from_secs(1), 16);
+        index.range(&key(4, 0), &key(5, 0), 1_000, &mut read).await.expect("a range");
+        assert_eq!(read.len(), 1_000);
+        assert!(!read.timed_out);
+        // a snapshot into buffers held to no time reads its range whole
+        read.hold_to(Duration::ZERO, 16);
+        let pinned = index.snapshot(&key(4, 0), &key(5, 0), &mut read).expect("a range to read");
+        index.read_snapshot(pinned, &key(4, 0), &key(5, 0), &mut read).await.expect("a snapshot");
+        assert_eq!(read.len(), live(&one).len());
+        assert!(read.resume().is_none() && !read.timed_out);
+        index.close().await.expect("a close");
+    });
+}
+
+/// A read of a run's page into a full cache copies the page into the buffer of the page the cache lets go of, so a range
+/// over a run of more pages than the cache keeps makes no buffer once the cache is full: none of a page's size is asked
+/// of the allocator, nor given back to it, the calls a Zen1 host's allocator returned its memory to the kernel inside
+/// ([item 487](../../../../../../../docs/src/appendix/resolved/ordered-index-steps-held-to-their-time.md))
+#[test]
+fn a_page_read_into_a_full_cache_makes_no_buffer() {
+    let dir = test_dir();
+    let maps = dir.path().to_path_buf();
+    LocalExecutor::default().run(async move {
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index");
+        // one run of more pages than the cache keeps: a sensor's days, each with a cover of 64 bytes
+        let days = 32_000u32;
+        for day in 0..days {
+            index.put(&key(3, day), u64::from(day), &[9; 64], 1).expect("a put");
+        }
+        index.commit(Through::All).await.expect("a commit");
+        // read whole once, which fills the cache, a buffer made for each page until it is full
+        let all = whole(&index, &key(3, 0), &key(4, 0), 4_096).await;
+        assert_eq!(all.len(), days as usize);
+        let first = index.figures().page_reads;
+        assert!(first > CACHE_PAGES as u64 + 64, "{first} pages read, past the {CACHE_PAGES} the cache keeps");
+        // read whole again: every page read off the run again into a full cache, and no buffer made for any
+        let made = super::page_buffers();
+        assert_eq!(whole(&index, &key(3, 0), &key(4, 0), 4_096).await, all);
+        let reads = index.figures().page_reads - first;
+        assert_eq!(reads, first, "a pass over more pages than the cache keeps reads each again");
+        let buffers = super::page_buffers() - made;
+        assert_eq!(buffers, 0, "{buffers} buffers made for {reads} pages read into a full cache");
         index.close().await.expect("a close");
     });
 }

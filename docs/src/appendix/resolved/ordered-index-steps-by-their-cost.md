@@ -197,7 +197,8 @@ governor held. Each arm's last server sample less its first, from
   looked at 160 keys in 242 µs on its own cpu, 1.5 µs a key, five times the mean a step is sized by, with no fault and
   no switch. What else such a step does is not in the
   captures: filed as
-  [item 487](../known-issues.md#487-an-ordered-reads-index-steps-on-a-zen1-host-still-pass-100-µs-on-their-own-cpu-a-few-times-in-a-hundred-thousand).
+  [item 487](ordered-index-steps-held-to-their-time.md), since attributed and resolved: a range's merge past its step's time, a page read's
+  allocation, a chunk's serialize, and softirqs on the shard's cpu, the last [item 498](../known-issues.md#498-softirqs-on-a-zen1-shards-cpu-hold-an-ordered-reads-index-step-past-100-µs-on-its-own-cpu).
 - **Beside the cell the member that read the ordered read's tablets differed by round**: both Zen1 hosts in round 4,
   titan alone in rounds 1 and 2 and hyperion alone in round 3, where the first run had both in every round.
 - **Beside the read of entries the cell did a little better**, every round's range apart from the first run's: its
@@ -242,8 +243,8 @@ governor held. Each arm's last server sample less its first, from
 
 - **On M27's exit side cluster, 1 to 18 index steps a capture of a read of entries still pass 100 µs on their own cpu
   on the Zen1 hosts**, the longest at five times what a key costs on average, so I468's criterion, none in any round,
-  is not met. Not attributed
-  ([item 487](../known-issues.md#487-an-ordered-reads-index-steps-on-a-zen1-host-still-pass-100-µs-on-their-own-cpu-a-few-times-in-a-hundred-thousand)).
+  is not met. ~~Not attributed~~ Attributed and resolved by
+  [Resolved #487](ordered-index-steps-held-to-their-time.md), but for the softirqs on the shard's cpu, [item 498](../known-issues.md#498-softirqs-on-a-zen1-shards-cpu-hold-an-ordered-reads-index-step-past-100-µs-on-its-own-cpu).
 - ~~**Beside the cell's read, the Zen1 hosts' long steps had about 30 keys each**, 110 to 128 µs: not full steps.~~
   Beside the cell 10 to 18 a capture remain, 40 to 82 keys each at 94 to 242 µs, where 135 to 729 had: item 487 with
   the rest. The side cluster's declared table had no write while it read, so they are not the delta's copy, and a
@@ -284,6 +285,6 @@ governor held. Each arm's last server sample less its first, from
 - [F162](../../features/order-index-storage.md), the index and its range read, and
   [F166](../../features/ordered-pages.md), the ordered page.
 - [Item 486](ordered-range-merged-over-its-maps.md) (resolved),
-  [item 487](../known-issues.md#487-an-ordered-reads-index-steps-on-a-zen1-host-still-pass-100-µs-on-their-own-cpu-a-few-times-in-a-hundred-thousand)
+  [item 487](ordered-index-steps-held-to-their-time.md)
   and [item 488](../known-issues.md#488-an-ordered-read-of-whole-rows-beside-the-cell-keeps-the-cost-a-byte-a-read-of-entries-taught-its-devices-and-reads-a-quarter-of-its-rows),
   filed by it, and [Resolved #467](scan-cost-taught-by-device-wakes.md), the wake rule item 488 may be.

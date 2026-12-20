@@ -437,7 +437,7 @@ capture's and encode's on its own cpu.
 | Item | What | Where it stands |
 | --- | --- | --- |
 | [467](../../appendix/resolved/scan-cost-taught-by-device-wakes.md) | A covering page on titan's day-major mixed layout reads 624 entries a second, a fifteenth of the SSD layout's, its SSD busy 8 to 14 ms a second | ~~Open, Low: its cause not traced~~ Resolved (2026-12-11): the 970 EVO's wakes taught its pace, and no longer do |
-| [468](../../appendix/resolved/ordered-index-steps-by-their-cost.md) | An ordered page's index step holds a Zen1 host's core past 100 µs on its own cpu, 0.35% to 1.9% of its steps | ~~Open, Low: which part of a step is not known~~ Resolved (2026-12-11): a range's merge searched every run's page for every entry it took, and a step now takes what 50 µs holds at what a key has cost. This side cluster at the fix, four rounds: 162 of 2,354,694 index steps on the Zen1 hosts past 100 µs on their own cpu where 16,995 of 2,259,855 had, 1 to 18 a capture of a read of entries left ([item 487](../../appendix/known-issues.md#487-an-ordered-reads-index-steps-on-a-zen1-host-still-pass-100-µs-on-their-own-cpu-a-few-times-in-a-hundred-thousand)) |
+| [468](../../appendix/resolved/ordered-index-steps-by-their-cost.md) | An ordered page's index step holds a Zen1 host's core past 100 µs on its own cpu, 0.35% to 1.9% of its steps | ~~Open, Low: which part of a step is not known~~ Resolved (2026-12-11): a range's merge searched every run's page for every entry it took, and a step now takes what 50 µs holds at what a key has cost. This side cluster at the fix, four rounds: 162 of 2,354,694 index steps on the Zen1 hosts past 100 µs on their own cpu where 16,995 of 2,259,855 had, 1 to 18 a capture of a read of entries left ([item 487](../../appendix/resolved/ordered-index-steps-held-to-their-time.md)) |
 
 The lab branch's phases of the index's long polls are not measured as the first run's were, since each timed future
 now keeps its own ([above](#the-step-clause)).
@@ -462,7 +462,7 @@ Three costs are left, and each is the product's pace or the lab's slower hosts:
   [Resolved #468](../../appendix/resolved/ordered-index-steps-by-their-cost.md), its steps held to 50 µs at what a key
   has cost. On this side cluster its steps past 100 µs on their own cpu went from 135 to 1,357 a capture of a read of
   entries to 1 to 18, which are not attributed
-  ([item 487](../../appendix/known-issues.md#487-an-ordered-reads-index-steps-on-a-zen1-host-still-pass-100-µs-on-their-own-cpu-a-few-times-in-a-hundred-thousand)).
+  ([item 487](../../appendix/resolved/ordered-index-steps-held-to-their-time.md)).
   The same run read whole rows beside the cell at 250 rows a second where this run read 891, its devices' cost a byte
   never taught down from the read of entries before it
   ([item 488](../../appendix/known-issues.md#488-an-ordered-read-of-whole-rows-beside-the-cell-keeps-the-cost-a-byte-a-read-of-entries-taught-its-devices-and-reads-a-quarter-of-its-rows)).

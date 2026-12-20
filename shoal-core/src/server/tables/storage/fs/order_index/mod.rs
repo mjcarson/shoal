@@ -77,6 +77,11 @@ const CACHE_PAGES: usize = 512;
 /// The removals a range passes over before it stops and says where to resume
 const REMOVALS_A_RANGE: usize = 1024;
 
+/// The keys a range held to a time takes between its reads of the clock: sixteen of a Zen1 host's keys are about
+/// 4 µs, and a read of the clock about 25 ns
+/// ([item 487](../../../../../../../docs/src/appendix/resolved/ordered-index-steps-held-to-their-time.md))
+const TIMED_EVERY: usize = 16;
+
 #[cfg(test)]
 thread_local! {
     /// How many times this thread's ranges searched a run's page for their lower bound, for the test that holds a
@@ -89,6 +94,20 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn lower_bounds() -> u64 {
     LOWER_BOUNDS.with(Cell::get)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many buffers this thread's reads of a run's page made for the page they read, for the test that holds a
+    /// read into a full cache to none
+    /// ([item 487](../../../../../../../docs/src/appendix/resolved/ordered-index-steps-held-to-their-time.md))
+    static PAGE_BUFFERS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many buffers this thread's reads of a run's page have made for the page they read
+#[cfg(test)]
+pub(crate) fn page_buffers() -> u64 {
+    PAGE_BUFFERS.with(Cell::get)
 }
 
 /// The generations a delta holds open past which it warns that its compactions are behind (F164)
@@ -325,6 +344,34 @@ pub struct RangeRead {
     /// reads, set by a scan's page and kept from range to range; none for a range nothing paces
     /// ([item 449](../../../../../../../docs/src/appendix/resolved/scan-cost-taught-by-device-bytes.md))
     places: Option<(Arc<TablePace>, Option<Arc<PageWatch>>)>,
+    /// How long a range may hold its thread, and the fewest keys it takes before it stops for it, set by a scan's page
+    /// and kept from range to range; none for a range read to its limit however long it takes
+    /// ([item 487](../../../../../../../docs/src/appendix/resolved/ordered-index-steps-held-to-their-time.md))
+    held_to: Option<(Duration, usize)>,
+    /// When the range being read stops for its time, if it is held to one
+    until: Option<RangeUntil>,
+    /// Whether the last range stopped for its time, short of its limit, its share of removals and its end
+    pub timed_out: bool,
+}
+
+/// When a range held to a time stops: once its time is up, counted from its start or from its last read of a page off
+/// a device, which gave its thread up, and once it has taken its fewest keys
+/// ([item 487](../../../../../../../docs/src/appendix/resolved/ordered-index-steps-held-to-their-time.md))
+#[derive(Debug, Clone, Copy)]
+struct RangeUntil {
+    /// When its time is up
+    at: Instant,
+    /// How long it may hold its thread
+    time: Duration,
+    /// The fewest keys it takes however long they take
+    least: usize,
+}
+
+impl RangeUntil {
+    /// Its time counted again from now, after a read that gave its thread up
+    fn restart(&mut self) {
+        self.at = Instant::now() + self.time;
+    }
 }
 
 /// What a key an ordered page's index step looks at has cost its shard, learned from the steps' own cpu, so a step
@@ -484,6 +531,22 @@ impl RangeRead {
         self.places = Some((device, watch));
     }
 
+    /// Have every range this caller reads stop once it has held its thread for a time and taken its fewest keys,
+    /// saying where to ask again as a full answer does, so a range whose keys cost more than its step was sized for
+    /// holds its shard no longer than that time and sixteen keys
+    /// ([item 487](../../../../../../../docs/src/appendix/resolved/ordered-index-steps-held-to-their-time.md))
+    ///
+    /// Its time counts from the range's start, and again from each read of a page off a device, which gives its
+    /// thread up. A snapshot's read ([`OrderIndex::read_snapshot`]) is never held to it.
+    ///
+    /// # Arguments
+    ///
+    /// * `time` - How long a range may hold its thread
+    /// * `least` - The fewest keys it takes however long they take
+    pub fn hold_to(&mut self, time: Duration, least: usize) {
+        self.held_to = Some((time, least));
+    }
+
     /// How many of the delta's entries the last range copied, every map's together, for the tests that hold a
     /// range's copy to what it can answer
     /// ([item 462](../../../../../../../docs/src/appendix/resolved/ordered-range-copy-held-to-its-answer.md))
@@ -518,6 +581,8 @@ impl RangeRead {
         self.horizon.clear();
         self.horizon_set = false;
         self.taken.clear();
+        self.until = None;
+        self.timed_out = false;
     }
 
     /// Empty it of everything a page left in it, the device its reads took their places on among it, so it can be
@@ -528,6 +593,7 @@ impl RangeRead {
         self.clear();
         self.cursors.clear();
         self.places = None;
+        self.held_to = None;
     }
 
     /// The bytes its buffers hold room for, which a thread keeping it between pages bounds
@@ -629,6 +695,26 @@ impl RangeRead {
         self.resume.push(0);
         self.resumes = true;
     }
+}
+
+/// A page's bytes written over the buffer of a page the cache let go of, if nothing else holds that buffer and it is a
+/// page's size; none if it is held or there is none, the buffer then let go of by its last holder
+/// ([item 487](../../../../../../../docs/src/appendix/resolved/ordered-index-steps-held-to-their-time.md))
+///
+/// # Arguments
+///
+/// * `let_go` - The page the cache let go of, if it let one go
+/// * `read` - The page read
+fn written_over(let_go: Option<Rc<[u8]>>, read: &[u8]) -> Option<Rc<[u8]>> {
+    // the buffer, if this is its only holder and it is the read's size
+    let mut kept = let_go?;
+    let buffer = Rc::get_mut(&mut kept)?;
+    if buffer.len() != read.len() {
+        return None;
+    }
+    // the page's bytes over it
+    buffer.copy_from_slice(read);
+    Some(kept)
 }
 
 /// A run being read by a range: the page it is at, through the index's cache
@@ -1474,13 +1560,29 @@ impl OrderIndex {
             },
             None => None,
         };
-        let bytes = run.read_page(page).await;
+        let read = run.read_page(page).await;
         drop(place);
-        let bytes = bytes?;
+        let read = read?;
         // counted on the range and on the index alike (item 484)
         out.page_reads += 1;
         self.figures.borrow_mut().page_reads += 1;
-        self.cache.borrow_mut().put((run.id, page), bytes.clone());
+        // copied into the buffer of the page a full cache lets go of, when nothing else holds it, so a read into a full
+        // cache asks the allocator for nothing and gives it nothing back: a Zen1 host's allocator returned memory to
+        // its kernel inside those calls, 140 to 220 µs on the shard's own cpu (item 487)
+        let mut cache = self.cache.borrow_mut();
+        let let_go = match cache.len() >= cache.cap().get() {
+            true => cache.pop_lru().map(|(_, bytes)| bytes),
+            false => None,
+        };
+        let bytes = match written_over(let_go, &read) {
+            Some(bytes) => bytes,
+            None => {
+                #[cfg(test)]
+                PAGE_BUFFERS.with(|count| count.set(count.get() + 1));
+                Rc::from(&read[..])
+            }
+        };
+        cache.put((run.id, page), bytes.clone());
         Ok(bytes)
     }
 
@@ -1546,10 +1648,13 @@ impl OrderIndex {
     ///
     /// A run's page that cannot be read, or whose checks fail, refuses the range.
     pub async fn range(&self, lower: &[u8], upper: &[u8], limit: usize, out: &mut RangeRead) -> Result<(), ServerError> {
-        // the delta copied and the runs pinned in one step, then the runs read
+        // the time it may hold its thread counts from now, its copy of the delta's maps within it (item 487)
+        let until = out.held_to.map(|(time, least)| RangeUntil { at: Instant::now() + time, time, least });
+        // the delta copied and the runs pinned in one step, then the runs read, stopping for its time if it has one
         let Some(pinned) = self.begin_range(lower, upper, limit, REMOVALS_A_RANGE, out) else {
             return Ok(());
         };
+        out.until = until;
         self.finish_range(pinned, lower, upper, limit, REMOVALS_A_RANGE as u64, out).await
     }
 
@@ -1732,6 +1837,8 @@ impl OrderIndex {
     ) -> Result<(), ServerError> {
         let PinnedRuns(runs) = pinned;
         let horizon = out.horizon_set;
+        // when it stops for its time, if it is held to one: never for a snapshot, whose first step left none (item 487)
+        let mut until = out.until;
         // every run from its first entry at or above the lower bound, into the cursors the caller's buffers keep
         // (item 462)
         let mut cursors = std::mem::take(&mut out.cursors);
@@ -1743,10 +1850,19 @@ impl OrderIndex {
             bytes: None,
             done: run.pages == 0,
         }));
+        let reads = out.page_reads;
         for cursor in &mut cursors {
             self.fill(cursor, lower, out).await?;
         }
+        // a read of a page off a device gave the thread up, so the range's time counts from its return (item 487)
+        if out.page_reads > reads {
+            if let Some(until) = until.as_mut() {
+                until.restart();
+            }
+        }
         let mut next_copied = 0usize;
+        // the keys it has taken, past its fewest of which it reads the clock every sixteenth (item 487)
+        let mut looked = 0usize;
         // the encoding being taken, copied so the cursors can move past it, its buffer the caller's
         let mut taken = std::mem::take(&mut out.taken);
         let answered = loop {
@@ -1777,6 +1893,8 @@ impl OrderIndex {
             };
             taken.clear();
             taken.extend_from_slice(least);
+            // a test's stretch of each key the range takes, on its thread's cpu
+            crate::server::faults::stretch_index_key();
             // the delta's copy is newer than every run, then the runs newest first
             let mut winner: Option<(u64, bool)> = None;
             if let Some(entry) = out.copied.get(next_copied).copied() {
@@ -1812,9 +1930,16 @@ impl OrderIndex {
                 // a cursor that stepped past its page reads its next
                 if moved {
                     cursor.at += 1;
+                    let reads = out.page_reads;
                     filled = self.fill(cursor, lower, out).await;
                     if filled.is_err() {
                         break;
+                    }
+                    // a read of a page off a device gave the thread up, so its time counts from its return (item 487)
+                    if out.page_reads > reads {
+                        if let Some(until) = until.as_mut() {
+                until.restart();
+            }
                     }
                 }
             }
@@ -1828,6 +1953,16 @@ impl OrderIndex {
             if out.len() >= limit || out.removed >= max_removed {
                 out.stop_at(&taken);
                 break Ok(());
+            }
+            // past its time, once it has taken its fewest keys and at every sixteenth, it stops here as a full answer
+            // does, to be asked again from just above: its keys cost more than its step was sized for (item 487)
+            looked += 1;
+            if let Some(until) = until {
+                if looked >= until.least && looked % TIMED_EVERY == 0 && Instant::now() >= until.at {
+                    out.timed_out = true;
+                    out.stop_at(&taken);
+                    break Ok(());
+                }
             }
         };
         // the buffers kept for the next range, the cursors emptied so no run nor page is held past it

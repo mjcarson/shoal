@@ -2,7 +2,8 @@
 //! ([F166](../../../../../docs/src/features/ordered-pages.md))
 //!
 //! An ordered page answered in entries reads its tablet's order index and hands each live entry out as an
-//! [`OrderedEntry`], gathered into chunks of [`CHUNK_BYTES`], half a step's bytes, ~~as a page in rows
+//! [`OrderedEntry`], gathered into chunks of [`CHUNK_BYTES`], ~~half a step's bytes~~ a quarter of a step's since
+//! [item 487](../../../../../docs/src/appendix/resolved/ordered-index-steps-held-to-their-time.md), ~~as a page in rows
 //! gathers its rows~~ ([`super::rows`] gathers a step's), each a [`GetRows`] of entries with a group an entry
 //! naming its partition, behind a chunk head of [`ChunkKind::OrderedEntries`]. ~~An entry is gathered as an owned
 //! [`OrderedEntry`]~~: since [item 461](../../../../../docs/src/appendix/resolved/ordered-entries-handed-out-in-place.md)
@@ -54,13 +55,16 @@ use crate::shared::ordered::{ArchivedOrderedEntry, OrderedEntry};
 use crate::shared::protocol::scan::ChunkKind;
 use crate::shared::responses::{ArchivedGetRows, ArchivedRowGroup, RowGroup};
 
-/// The bytes of entries a chunk gathers before it is placed: half a step's
-/// ([item 455](../../../../../docs/src/appendix/resolved/ordered-chunks-placed-apart.md))
+/// The bytes of entries a chunk gathers before it is placed: ~~half a step's~~ a quarter of a step's
+/// ([item 455](../../../../../docs/src/appendix/resolved/ordered-chunks-placed-apart.md),
+/// [item 487](../../../../../docs/src/appendix/resolved/ordered-index-steps-held-to-their-time.md))
 ///
 /// A chunk is placed in a step of its own, and placing one serializes its entries into a root and faults that
 /// root's fresh pages in. At a step's bytes, about 1,425 entries of 46 bytes and an 86 KiB root of 22 pages, a
-/// placement alone passed 100 µs on its own cpu; at half, each is half of that.
-pub const CHUNK_BYTES: u64 = (STEP / 2) as u64;
+/// placement alone passed 100 µs on its own cpu; at half, each is half of that. At half, M27's side cluster still
+/// serialized a 43 KiB root in 57 to 125 µs on a Zen1 host with no fault, and 94 to 145 µs with its pages faulted in
+/// after a restart (item 487); at a quarter, a root is about 22 KiB and half of that.
+pub const CHUNK_BYTES: u64 = (STEP / 4) as u64;
 
 /// The bytes each entry's archived shape holds in a chunk's root beside its encoding and its cover
 const ENTRY_SHAPE: u64 = size_of::<ArchivedOrderedEntry>() as u64;
@@ -570,6 +574,25 @@ mod tests {
         }
     }
 
+    /// A full chunk of entries as M27's are, an encoding of 16 bytes and a cover of 8, serializes into a root of no more
+    /// than 24 KiB: a half step's 43 KiB root took a Zen1 host 57 to 125 µs to serialize, past half of W12's 100 µs on
+    /// its own
+    /// ([item 487](../../../../../docs/src/appendix/resolved/ordered-index-steps-held-to-their-time.md))
+    #[test]
+    fn a_full_chunks_root_is_a_quarter_of_a_steps() {
+        // entries pushed until the chunk is due to be placed
+        let mut chunks = OrderedChunks::default();
+        let (encoding, cover) = (vec![7u8; 16], vec![1u8; 8]);
+        let mut id = 0u64;
+        while !chunks.push(&encoding, id, &cover) {
+            id += 1;
+        }
+        // its root, as it will serialize
+        let root = chunks.root_bytes();
+        assert!(root <= 24 << 10, "a full chunk of {} entries serializes into {root} bytes", chunks.len());
+        assert!(chunks.len() > 256, "a full chunk holds more than a step's {} entries", chunks.len());
+    }
+
     /// A chunk serialized from buffers that held a chunk as large before asks the allocator for nothing but its root
     /// ([item 461](../../../../../docs/src/appendix/resolved/ordered-entries-handed-out-in-place.md))
     #[test]
@@ -590,7 +613,8 @@ mod tests {
         let ((), gathered) = crate::server::alloc_count::allocations_of(|| fill(&mut chunks));
         assert_eq!(gathered, 0, "a warmed chunk's entries allocated {gathered} times");
         let (root, made) = crate::server::alloc_count::allocations_of(|| chunks.serialize().expect("a chunk serializes"));
-        assert!(root.1 > 600, "{} entries a chunk", root.1);
+        // a quarter of a step's bytes since item 487, about 357 entries of these
+        assert!(root.1 > 300, "{} entries a chunk", root.1);
         assert_eq!(made, 1, "a warmed chunk's serialization allocated {made} times, its root once");
     }
 

@@ -1,0 +1,157 @@
+// I487: what the kernel did on a cpu while an ordered page's index step held it (docs/src/appendix/known-issues.md,
+// item 487). The lab branch `i487-lab` prints each index hold past 100 µs on its own cpu as an `I487HOLD` line with its
+// thread, its cpu and its start on the monotonic clock; `holds.py` joins each to the lines below inside its interval.
+// The lab kernels count an interrupt's time as the thread's own cpu, so a hold a hardirq, a softirq or an IPI held is
+// told from one its own work or its system calls held.
+//
+// $1 a mask of the cpus traced, $2 the seconds to run, $3 the least length a line is printed for, in ns, and $4 1 to
+// leave out the calls a thread blocks in (io_uring_enter, futex, the polls, waits and sleeps), which a hold never
+// spans: a thread blocked in one is switched out, which its hold counts.
+// Every time is in nanoseconds of the monotonic clock (bpftrace's `nsecs`, the clock `I487HOLD`'s began_ns reads).
+//
+//   s <start> <length> <cpu> <tid> <nr> <comm>   a system call of any thread on a traced cpu, by its number
+//   h <start> <length> <cpu> <irq>               a hardirq handler
+//   q <start> <length> <cpu> <vector>            a softirq (0 hi, 1 timer, 2 net tx, 3 net rx, 4 block, 6 tasklet,
+//                                                7 sched, 8 hrtimer, 9 rcu)
+//   v <start> <length> <cpu> <kind>              an interrupt vector: c call function, f call function single,
+//                                                t local timer, r reschedule, i irq work
+//   S <monotonic ns>                              every second, so a trace's span is known
+
+BEGIN
+{
+    @secs = 0;
+}
+
+tracepoint:raw_syscalls:sys_enter
+/((1 << cpu) & $1) && comm != "bpftrace"/
+{
+    @sys_at[tid] = nsecs;
+    @sys_nr[tid] = args.id;
+}
+
+tracepoint:raw_syscalls:sys_exit
+/@sys_at[tid]/
+{
+    $length = nsecs - @sys_at[tid];
+    $nr = @sys_nr[tid];
+    $waits = $nr == 426 || $nr == 202 || $nr == 232 || $nr == 281 || $nr == 7 || $nr == 23 || $nr == 35 || $nr == 230 || $nr == 270 || $nr == 271 || $nr == 61 || $nr == 247;
+    if ($length >= $3 && ($4 == 0 || !$waits)) {
+        printf("s %lu %lu %d %d %ld %s\n", @sys_at[tid], $length, cpu, tid, @sys_nr[tid], comm);
+    }
+    delete(@sys_at[tid]);
+    delete(@sys_nr[tid]);
+}
+
+tracepoint:irq:irq_handler_entry
+/((1 << cpu) & $1)/
+{
+    @irq_at[cpu] = nsecs;
+    @irq_nr[cpu] = args.irq;
+}
+
+tracepoint:irq:irq_handler_exit
+/@irq_at[cpu]/
+{
+    $length = nsecs - @irq_at[cpu];
+    if ($length >= $3) {
+        printf("h %lu %lu %d %d\n", @irq_at[cpu], $length, cpu, @irq_nr[cpu]);
+    }
+    delete(@irq_at[cpu]);
+}
+
+tracepoint:irq:softirq_entry
+/((1 << cpu) & $1)/
+{
+    @soft_at[cpu] = nsecs;
+    @soft_vec[cpu] = args.vec;
+}
+
+tracepoint:irq:softirq_exit
+/@soft_at[cpu]/
+{
+    $length = nsecs - @soft_at[cpu];
+    if ($length >= $3) {
+        printf("q %lu %lu %d %d\n", @soft_at[cpu], $length, cpu, @soft_vec[cpu]);
+    }
+    delete(@soft_at[cpu]);
+}
+
+tracepoint:irq_vectors:call_function_entry,
+tracepoint:irq_vectors:call_function_single_entry,
+tracepoint:irq_vectors:local_timer_entry,
+tracepoint:irq_vectors:reschedule_entry,
+tracepoint:irq_vectors:irq_work_entry
+/((1 << cpu) & $1)/
+{
+    @vec_at[cpu] = nsecs;
+}
+
+tracepoint:irq_vectors:call_function_exit
+/@vec_at[cpu]/
+{
+    $length = nsecs - @vec_at[cpu];
+    if ($length >= $3) {
+        printf("v %lu %lu %d c\n", @vec_at[cpu], $length, cpu);
+    }
+    delete(@vec_at[cpu]);
+}
+
+tracepoint:irq_vectors:call_function_single_exit
+/@vec_at[cpu]/
+{
+    $length = nsecs - @vec_at[cpu];
+    if ($length >= $3) {
+        printf("v %lu %lu %d f\n", @vec_at[cpu], $length, cpu);
+    }
+    delete(@vec_at[cpu]);
+}
+
+tracepoint:irq_vectors:local_timer_exit
+/@vec_at[cpu]/
+{
+    $length = nsecs - @vec_at[cpu];
+    if ($length >= $3) {
+        printf("v %lu %lu %d t\n", @vec_at[cpu], $length, cpu);
+    }
+    delete(@vec_at[cpu]);
+}
+
+tracepoint:irq_vectors:reschedule_exit
+/@vec_at[cpu]/
+{
+    $length = nsecs - @vec_at[cpu];
+    if ($length >= $3) {
+        printf("v %lu %lu %d r\n", @vec_at[cpu], $length, cpu);
+    }
+    delete(@vec_at[cpu]);
+}
+
+tracepoint:irq_vectors:irq_work_exit
+/@vec_at[cpu]/
+{
+    $length = nsecs - @vec_at[cpu];
+    if ($length >= $3) {
+        printf("v %lu %lu %d i\n", @vec_at[cpu], $length, cpu);
+    }
+    delete(@vec_at[cpu]);
+}
+
+interval:s:1
+{
+    printf("S %lu\n", nsecs);
+    @secs = @secs + 1;
+    if (@secs >= $2) {
+        exit();
+    }
+}
+
+END
+{
+    clear(@sys_at);
+    clear(@sys_nr);
+    clear(@irq_at);
+    clear(@irq_nr);
+    clear(@soft_at);
+    clear(@soft_vec);
+    clear(@vec_at);
+}

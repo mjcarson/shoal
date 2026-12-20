@@ -77,6 +77,8 @@ fn turn() -> MutexGuard<'static, ()> {
     faults::stretch_steps(StepKind::Index, None);
     faults::stretch_chunk_places(None);
     faults::fix_index_key_cost(None);
+    faults::stretch_index_keys(None);
+    faults::hold_index_ranges_to(None);
     turn
 }
 
@@ -305,6 +307,7 @@ impl Drop for Unstretch {
     fn drop(&mut self) {
         faults::stretch_steps(StepKind::Index, None);
         faults::stretch_chunk_places(None);
+        faults::stretch_index_keys(None);
     }
 }
 
@@ -515,13 +518,53 @@ async fn an_index_steps_entries_follow_what_a_key_has_cost() -> Result<(), TestE
     let fewest = after.all.steps - before.all.steps;
     assert!(fewest >= u64::from(LONG_DAYS) / 16, "{fewest} index steps for {LONG_DAYS} entries at 16 a step");
     assert!(fewest <= u64::from(LONG_DAYS) / 16 * 2, "{fewest} index steps: a step took fewer than 16");
-    // a key said to cost a nanosecond: a step takes as many as a step ever does, 256
+    // a key said to cost a nanosecond: a step takes as many as a step ever does, 256, its range held to a second so a
+    // debug build's keys never stop it for its time (item 487)
     faults::fix_index_key_cost(Some(Duration::from_nanos(1)));
+    faults::hold_index_ranges_to(Some(Duration::from_secs(1)));
     let (before, after, entries, _) = read_stretched(&client, &pool, LONG_SENSOR, 4_096).await?;
+    faults::hold_index_ranges_to(None);
     assert_eq!(entries, u64::from(LONG_DAYS), "every day handed out once at the most a step");
     let cheap = after.all.steps - before.all.steps;
     assert!(cheap < u64::from(LONG_DAYS) / 25, "{cheap} index steps for {LONG_DAYS} entries at 256 a step");
     faults::fix_index_key_cost(None);
+    pool.exit()?;
+    Ok(())
+}
+
+/// How long each key a stretched range takes is held on its cpu: a step of its most, 256 keys, holds its core 5 ms at it,
+/// and a range that stops at its time holds it that time and sixteen keys more, under a millisecond with a debug
+/// build's own work
+const KEY_STRETCH: Duration = Duration::from_micros(20);
+
+/// An index step whose keys cost far more than its step was sized for stops at its time: with each key held 20 µs on
+/// its cpu and a key said to cost a nanosecond, so each step asks for its most, every range stops past its fewest keys,
+/// no step that read a range holds more than twice them, and the read still hands out every entry once, in order
+/// ([item 487](../../docs/src/appendix/resolved/ordered-index-steps-held-to-their-time.md))
+#[tokio::test]
+async fn an_index_steps_range_stops_at_its_time() -> Result<(), TestError> {
+    let _turn = turn();
+    let _unstretch = Unstretch;
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start_with_conf::<StepDb>(utils::build_config(&temp_dir)).await?;
+    write_long(&client).await?;
+    // a key said to cost a nanosecond, so each step asks for its most, and each key held 20 µs on its cpu
+    faults::fix_index_key_cost(Some(Duration::from_nanos(1)));
+    faults::stretch_index_keys(Some(KEY_STRETCH));
+    let before = figures(&pool).scan.indexes;
+    let (entries, answers) = read(&client, &bounds(LONG_SENSOR, false), LONG_DAYS).await?;
+    let after = figures(&pool).scan.indexes;
+    faults::stretch_index_keys(None);
+    faults::fix_index_key_cost(None);
+    // every day handed out once, each page's in order past the last
+    assert_eq!(entries, u64::from(LONG_DAYS), "over {} pages", answers.len());
+    // every day's key held its 20 µs
+    let (steps, keys) = (after.all.steps - before.all.steps, after.all.keys - before.all.keys);
+    assert!(keys >= u64::from(LONG_DAYS), "{keys} keys looked at for {LONG_DAYS} days");
+    // each range stopped at its time, past its sixteen keys and well short of the 256 it asked for: the read took a
+    // step for every 32 of its keys at least, and its longest step that looked at keys looked at no more than 32
+    assert!(steps >= keys / 32, "{steps} steps for {keys} keys");
+    assert!(after.longest.keys <= 32, "the longest step looked at {} keys: {:?}", after.longest.keys, after.longest);
     pool.exit()?;
     Ok(())
 }

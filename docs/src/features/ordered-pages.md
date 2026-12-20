@@ -48,12 +48,14 @@ encoding handed out, entries in chunks of kind 5, and capability bit 7 behind wi
   during it, a step read across the mark let go (since [Resolved #438](../appendix/resolved/ordered-page-steps-held-to-their-work.md)).
   The index is read ~~256 entries a step (32 for whole rows)~~ at most 256 entries a step (32 for whole rows) since
   [Resolved #468](../appendix/resolved/ordered-index-steps-by-their-cost.md), as many as 50 µs holds at what a key has
-  cost the index's steps (`KeyCost`, at least 16), each step's index pages read off the device
+  cost the index's steps (`KeyCost`, at least 16), each step's range stopped once it has held its core 50 µs past
+  its fewest keys since [Resolved #487](../appendix/resolved/ordered-index-steps-held-to-their-time.md) (`RangeRead::hold_to`), each step's index pages read off the device
   counted as the page's work and paced by the device after the step (`OrderIndex::pace`, ~~its archive map's~~ the
   device its maps lie on since [Resolved #443](../appendix/resolved/ordered-index-paced-by-its-own-device.md): the
   archives' device paced it, a disk's share for an SSD's reads), each
   removal it passed over 64 bytes of work, and every step offering its core up (Resolved #438). Entries are
-  gathered into chunks of ~~a step's bytes~~ half a step's bytes since
+  gathered into chunks of ~~a step's bytes~~ ~~half a step's bytes~~ a quarter of a step's since
+  [Resolved #487](../appendix/resolved/ordered-index-steps-held-to-their-time.md), half since
   [Resolved #455](../appendix/resolved/ordered-chunks-placed-apart.md) (`CHUNK_BYTES`), each drawn from the scan
   budget once before it is made (`tables/walk/ordered.rs`), placed in a step of its own after the core is offered up,
   and its root serialized into a buffer reserved at its size. ~~Each entry is gathered as an `OrderedEntry` of two owned
@@ -169,7 +171,10 @@ hosts a step of 256 passes 100 µs~~ Since [Resolved #468](../appendix/resolved/
 range's merge searches each run's page once as it takes it, where it searched every run's page for every entry it took,
 about 40 ns a key a run on europa and 130 to 160 on titan, and a step takes the entries 50 µs holds at what a key has cost:
 its figures are on that page. On M27's exit side cluster 1 to 18 steps a capture of a read of entries still pass 100 µs
-on their own cpu on the Zen1 hosts, where 135 to 1,357 did ([item 487](../appendix/known-issues.md#487-an-ordered-reads-index-steps-on-a-zen1-host-still-pass-100-µs-on-their-own-cpu-a-few-times-in-a-hundred-thousand)).
+on their own cpu on the Zen1 hosts, where 135 to 1,357 did ([item 487](../appendix/resolved/ordered-index-steps-held-to-their-time.md)):
+since #487 a range stops at its step's time, a page read into a full cache asks the allocator for nothing, and a chunk
+is a quarter of a step, which leaves the softirqs the hosts take on a shard's cpu
+([item 498](../appendix/known-issues.md#498-softirqs-on-a-zen1-shards-cpu-hold-an-ordered-reads-index-step-past-100-µs-on-its-own-cpu)).
 ~~A step over an index of many open generations copies every map's share~~ Since
 [Resolved #486](../appendix/resolved/ordered-range-merged-over-its-maps.md) a step's copy of the delta merges its maps and holds about what it
 answers, where it copied each map's share and sorted them: right after a load nine open maps made a range's first step

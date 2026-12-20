@@ -211,12 +211,12 @@ No archived byte, frame or figure moved.
 - **The item's criterion is not met** (*Evidence*): titan's later resident reads at 217 to 236 open maps hold one step
   past 100 µs on their own cpu in 5 reads of 8, whole steps of 90 to 160 keys, and a first read after a load of 4 or 5
   maps sometimes one that counted no key. Neither is the delta's copy, and reads with no delta hold them too: they are
-  [item 487](../known-issues.md#487-an-ordered-reads-index-steps-on-a-zen1-host-still-pass-100-µs-on-their-own-cpu-a-few-times-in-a-hundred-thousand)'s,
-  whose evidence now says so.
+  [item 487](ordered-index-steps-held-to-their-time.md)'s,
+  whose evidence now says so, resolved since but for the softirqs on the shard's cpu, [item 498](../known-issues.md#498-softirqs-on-a-zen1-shards-cpu-hold-an-ordered-reads-index-step-past-100-µs-on-its-own-cpu).
 - **How many open generations a node's index holds under a real write load** is still not established.
 - **An ordered read's index steps on the Zen1 hosts that pass 100 µs on their own cpu on M27's exit side cluster**,
   whose declared table took no write while it was read, are not this item's
-  ([item 487](../known-issues.md#487-an-ordered-reads-index-steps-on-a-zen1-host-still-pass-100-µs-on-their-own-cpu-a-few-times-in-a-hundred-thousand)).
+  ([item 487](ordered-index-steps-held-to-their-time.md)).
 
 ## Tests
 
@@ -236,7 +236,7 @@ No archived byte, frame or figure moved.
 - [Resolved #468](ordered-index-steps-by-their-cost.md), whose attribution found it and whose learned step size it
   leaves as it was, and [Resolved #462](ordered-range-copy-held-to-its-answer.md), which held each map's copy to what
   the range could answer of it and set aside a merge in place of the sort.
-- [Item 487](../known-issues.md#487-an-ordered-reads-index-steps-on-a-zen1-host-still-pass-100-µs-on-their-own-cpu-a-few-times-in-a-hundred-thousand),
+- [Item 487](ordered-index-steps-held-to-their-time.md),
   the steps past 100 µs on the side cluster, filed beside it.
 - [F162](../../features/order-index-storage.md), the index, its delta and its range read, and
   [F166](../../features/ordered-pages.md), the ordered page.
