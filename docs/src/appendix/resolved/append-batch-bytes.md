@@ -18,7 +18,9 @@ exactly the width that triggers it ([S1](../../object-storage/prerequisites.md#r
 `group_config` (`shoal-core/src/server/shard/groups.rs`) sets no `max_payload_entries`, so
 openraft's default of 300 stands (`openraft-0.10.0-alpha.34/src/config/config.rs:67`). That is
 a count. openraft's replication stream asks the log for `[start, min(end, start + 300))`
-(`src/replication/stream_state.rs:253-257`), and `GroupPeer::send_append`
+(`src/replication/stream_state.rs:253-257` as it was, `StreamState::read_log_entries` in the fork, where since
+[O221](../optimizations.md#o221-a-failing-members-append-reads-its-batch-of-entries-at-every-retry) a retry
+while its backoff holds asks for none), and `GroupPeer::send_append`
 (`shoal-core/src/server/replication/network.rs`) encodes the whole request. `rpc_watched` frames
 it against the link's `max_frame_bytes`, and a request past that is reported unreachable:
 

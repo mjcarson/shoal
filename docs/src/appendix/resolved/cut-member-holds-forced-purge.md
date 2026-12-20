@@ -29,8 +29,10 @@ flight through openraft's retry backoff.** A leader group's first forced purge a
   only when some member's progress is reported, or when a snapshot is built or another purge triggered. A follower
   purges at once.
 - **A cut member's range stays in flight until a failure of it is reported.** The engine counts the range in flight
-  from when it sends the member's replication task a command. The task builds its next request, reading the batch of
-  entries, then sleeps openraft's backoff (`backoff_if_enabled`, `src/replication/stream_state.rs`), then sends. The
+  from when it sends the member's replication task a command. The task ~~builds its next request, reading the batch
+  of entries, then sleeps openraft's backoff (`backoff_if_enabled`, `src/replication/stream_state.rs`), then sends~~
+  sleeps openraft's backoff (`backoff_if_enabled`, `src/replication/stream_state.rs`) and then sends, since
+  [O221](../optimizations.md#o221-a-failing-members-append-reads-its-batch-of-entries-at-every-retry) (2026-12-20) an append with no entries while the backoff holds. The
   backoff is the groups' `Config::backoff`, `"200ms"`, which doubles to a 1 s cap after the member's first failure.
   So each round to a cut member holds its range in flight for up to a second, before the link fails the send.
 - **A third of the failures were never reported.** After a failed stream the task takes its next event: a command, or a
@@ -129,11 +131,14 @@ with 36 purges forced in each.
 
 - **Every retry of a failing member's appends at the heartbeat's pace.** Eight runs of eight passed on the Optane,
   peaking at 6,430,398 to 7,360,166 bytes, no lower than the fix's, though its worst case is shorter: a pin of a
-  heartbeat or two rather than up to the second a cut member's task had begun to sleep. But openraft reads a retry's batch of
+  heartbeat or two rather than up to the second a cut member's task had begun to sleep. ~~But openraft reads a retry's batch of
   entries, up to `append_batch_bytes` (8 MiB), before it sleeps. A cut member is fed from the log until the leader
   purges past it, which at the default `retained_entries` of 100,000 can be a long time. So a dead member's retries
   would have read ten times what they read at openraft's pace: up to 80 MB a second a group, against 8. The cost of
-  the read is filed as [O221](../optimizations.md#o221-a-failing-members-append-reads-its-batch-of-entries-at-every-retry).
+  the read is filed as [O221](../optimizations.md#o221-a-failing-members-append-reads-its-batch-of-entries-at-every-retry).~~
+  [O221](../optimizations.md#o221-a-failing-members-append-reads-its-batch-of-entries-at-every-retry) (2026-12-20) took that read away: a retry
+  while the backoff holds sends an append with no entries and reads nothing. It stays rejected, as decided with the
+  user, for the failure each retry reports to its group's engine, ten times as often, and a peak no lower.
 - **The fork's patch alone.** With openraft's backoff a pin is still up to two of its 1 s waits, about 6 MB at the
   Optane's rate on top of the budget and a force's second of writes. That is past the row's bound.
 - **A shorter backoff alone.** Commit syncs taken at random leave a pin of a random number of rounds.
@@ -173,5 +178,6 @@ with 36 purges forced in each.
 - [F43](../../features/node-recovery.md#retention-in-bytes), the retention budget this bounds.
 - [Resolved #185](snapshot-outrun-by-purge.md), whose holds rely on the same in-flight rule from the other side.
 - [Resolved #192](forced-build-deferred.md), the force's one second in flight.
-- [O221](../optimizations.md#o221-a-failing-members-append-reads-its-batch-of-entries-at-every-retry), the read
-  each retry makes.
+- [O221](../optimizations.md#o221-a-failing-members-append-reads-its-batch-of-entries-at-every-retry), ~~the read
+  each retry makes~~ applied 2026-12-20: a retry while the backoff holds sends the member's matching point alone and
+  reads nothing.

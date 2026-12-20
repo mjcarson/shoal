@@ -838,6 +838,17 @@ cargo test -p shoal-core wal
 # whole encoding's, and a compacted segment's partitions are marked evictable 256 a step from the second inbox (O159)
 cargo test -p shoal-core --lib -- the_sidecar_encoded_in_steps one_walk_takes_what_two_walks_took
 cargo test -p shoal --test resident_floor a_compacted_segment_past_a_step_is_marked_whole
+# a cut member held its leader's forced purge through openraft's backoff (item 464): the row, the network's pace (a
+# heartbeat while its group is forced, openraft's otherwise) and the fork's pick of a command before a commit sync
+cargo test -p shoal --test cluster_fixture -- retention_and_recovery_memory_are_bounded
+cargo test -p shoal-core --lib a_failing_members_appends_are_tried_every_heartbeat_while_forced
+(cd ../openraft && cargo test --lib a_pending_command_goes_before_a_commit)
+# and a retry to a member that does not answer reads nothing (O221): while a backoff holds the fork's stream sends the
+# member's matching point alone, and reads its batch once an answer clears it. The row counts the appends nodes zero and
+# one send a cut node two from their `GROUPS` answers' per-shard `appends`, and prints them as `o221:` with --nocapture.
+# A run in the fork dirties its tracked target/: `git checkout -- target/ && git clean -fdq -- target/debug/incremental/`
+cargo test -p shoal --test cluster_fixture -- a_cut_member_is_sent_no_entries_until_it_answers --nocapture
+(cd ../openraft && cargo test --lib a_retry_backing_off_reads_no_entries_until_answered)
 
 # the control plane's two conformance suites and its crash test (F37): the glommio runtime under
 # openraft's own suite, the control store under openraft's storage suite, and a torn append

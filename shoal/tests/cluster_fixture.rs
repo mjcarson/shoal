@@ -11439,6 +11439,184 @@ async fn retention_and_recovery_memory_are_bounded() -> Result<(), FixtureError>
     Ok(())
 }
 
+/// What the appends to one member came to, summed over the nodes and groups that sent them
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AppendSums {
+    /// Appends sent, whatever came of them
+    sent: u64,
+    /// Appends that carried entries, each read from its sender's log before it was sent
+    data: u64,
+    /// The entries those appends carried together
+    entries: u64,
+    /// Appends that brought back nothing usable
+    failed: u64,
+}
+
+/// What the appends some nodes sent one member node came to, summed over their shards and groups
+///
+/// Read from each node's `GROUPS` answer, whose shards carry what their appends to each member
+/// came to ([O221](../../docs/src/appendix/optimizations.md#o221-a-failing-members-append-reads-its-batch-of-entries-at-every-retry)).
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `from` - The nodes whose appends are summed
+/// * `to` - The member node they were sent to
+fn appends_to_node(cluster: &mut Cluster, from: &[usize], to: usize) -> Result<AppendSums, FixtureError> {
+    // the member's node id, as the reports name it
+    let member = cluster
+        .node_ids()
+        .get(to)
+        .cloned()
+        .ok_or_else(|| FixtureError::NotReady(format!("the cluster names no node {to}")))?;
+    let mut sums = AppendSums::default();
+    for node in from {
+        let view = groups_of(cluster, *node)?;
+        // every shard's appends to any of the member's shards
+        for shard in view["shards"].as_array().into_iter().flatten() {
+            for appends in shard["appends"].as_array().into_iter().flatten() {
+                if appends["member"]["node"].as_str() != Some(member.as_str()) {
+                    continue;
+                }
+                sums.sent += appends["sent"].as_u64().unwrap_or_default();
+                sums.data += appends["data"].as_u64().unwrap_or_default();
+                sums.entries += appends["entries"].as_u64().unwrap_or_default();
+                sums.failed += appends["failed"].as_u64().unwrap_or_default();
+            }
+        }
+    }
+    Ok(sums)
+}
+
+/// Whether every group of a table is led from one of some nodes, as node zero sees it
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `table` - The table's name
+/// * `leaders` - The nodes every group's leader must be one of
+fn table_led_from(cluster: &mut Cluster, table: &str, leaders: &[usize]) -> Result<bool, FixtureError> {
+    let ids = cluster.node_ids();
+    let view = groups_of(cluster, 0)?;
+    let mut groups = 0;
+    for shard in view["shards"].as_array().into_iter().flatten() {
+        for group in shard["groups"].as_array().into_iter().flatten() {
+            if group["table_name"] != table {
+                continue;
+            }
+            groups += 1;
+            // its leader, by index, if node zero knows one
+            let leader = group["leader"]["node"]
+                .as_str()
+                .and_then(|leader| ids.iter().position(|id| id == leader));
+            if !leader.is_some_and(|leader| leaders.contains(&leader)) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(groups > 0)
+}
+
+/// A cut member is sent no entries past its first failure, and its batch once it answers (O221)
+///
+/// openraft read an append's batch of entries, up to `append_batch_bytes`, before it slept its
+/// backoff, so a member that could not be reached was read a batch for at every retry until its
+/// leader purged past it. Since O221 the fork's replication stream, while it backs off, sends an
+/// append with no entries at the member's matching point, and reads the batch only once an
+/// answer clears the backoff. Node two's data lanes are cut both ways under writes through node
+/// zero: once every group of the table is led from nodes zero and one, the appends they send
+/// node two go on failing and none carries an entry. Healed, node two answers, is sent its batch
+/// and converges ([O221](../../docs/src/appendix/optimizations.md#o221-a-failing-members-append-reads-its-batch-of-entries-at-every-retry)).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cut_member_is_sent_no_entries_until_it_answers() -> Result<(), FixtureError> {
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .lane_links(true)
+        .write_timeout(Duration::from_secs(3))
+        .query_deadline(Duration::from_secs(3))
+        .start()
+        .await?;
+    let ok = |error: shoal::client::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let addr0 = cluster.node(0).endpoints.client.to_string();
+    let client = pinned(&addr0).await.map_err(ok)?;
+    // rows across the tablets, held on all three copies
+    for key in 25_000..25_064u64 {
+        client
+            .send_one(Note {
+                key,
+                text: format!("base-{key}"),
+            })
+            .await
+            .map_err(ok)?;
+    }
+    wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
+    // node two's data lanes cut both ways, its control lanes left up as item 464's row leaves them
+    for (from, to) in [(0, 2), (1, 2), (2, 0), (2, 1)] {
+        cluster.data_link(from, to).cut();
+    }
+    // writes through node zero until every group of the table is led from nodes zero and one, and
+    // two seconds past it, so every replication task to node two has failed and backs off
+    let mut key = 25_100u64;
+    let settling = std::time::Instant::now();
+    let mut led_since: Option<std::time::Instant> = None;
+    while led_since.is_none_or(|since| since.elapsed() < Duration::from_secs(2)) {
+        write_note_eventually(&addr0, key, &format!("cut-{key}"), Duration::from_secs(15)).await?;
+        key += 1;
+        if led_since.is_none() && table_led_from(&mut cluster, "Note", &[0, 1])? {
+            led_since = Some(std::time::Instant::now());
+        }
+        assert!(
+            settling.elapsed() < Duration::from_secs(60),
+            "the table's groups were not all led from nodes zero and one within 60 s of the cut"
+        );
+    }
+    // what nodes zero and one sent node two up to now, then ten seconds more of writes
+    let before = appends_to_node(&mut cluster, &[0, 1], 2)?;
+    let window = std::time::Instant::now();
+    let first_key = key;
+    while window.elapsed() < Duration::from_secs(10) {
+        write_note_eventually(&addr0, key, &format!("cut-{key}"), Duration::from_secs(15)).await?;
+        key += 1;
+    }
+    let after = appends_to_node(&mut cluster, &[0, 1], 2)?;
+    // the figures O221's measurement quotes
+    eprintln!(
+        "o221: {} writes over {:.1}s with node two cut: {} appends sent it, {} failed, {} carrying \
+         entries, {} entries",
+        key - first_key,
+        window.elapsed().as_secs_f64(),
+        after.sent - before.sent,
+        after.failed - before.failed,
+        after.data - before.data,
+        after.entries - before.entries
+    );
+    // its retries went on, and none carried an entry, so none read the log
+    assert!(
+        after.failed > before.failed,
+        "no append to the cut member failed in the window: {before:?} then {after:?}"
+    );
+    assert_eq!(
+        after.data, before.data,
+        "appends carrying entries were sent to the cut member past its first failure, each a \
+         batch read from the log: {before:?} then {after:?}"
+    );
+    // healed, node two answers its next retry, is sent its batch and converges
+    for (from, to) in [(0, 2), (1, 2), (2, 0), (2, 1)] {
+        cluster.data_link(from, to).heal();
+    }
+    wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(60))?;
+    let healed = appends_to_node(&mut cluster, &[0, 1], 2)?;
+    assert!(
+        healed.data > after.data,
+        "node two converged with no append carrying entries sent it: {after:?} then {healed:?}"
+    );
+    for id in 0..3 {
+        assert_eq!(cluster.node(id).failure(), None, "node {id} died");
+    }
+    Ok(())
+}
+
 /// A member called `Down` within the grace keeps its placement, and comes back into it (C3/C7 M7)
 ///
 /// Node one, which leads a third of the groups, is killed and called `Down`: the groups it led

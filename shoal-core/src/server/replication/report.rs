@@ -14,6 +14,25 @@ use serde::{Deserialize, Serialize};
 use crate::shared::identity::{GroupId, ShardAddr, TableId};
 use crate::shared::protocol::stats::{QUERY_OPS, WriteCounters};
 
+/// What the appends one shard sent one member came to, over every group it sent them for
+///
+/// Each append that carried entries read them from the log first, so `data` and `entries`
+/// say what a member's replication read: a cut member's retries carry none past its first
+/// failure ([O221](../../../../docs/src/appendix/optimizations.md#o221-a-failing-members-append-reads-its-batch-of-entries-at-every-retry)).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MemberAppends {
+    /// The member
+    pub member: ShardAddr,
+    /// Appends sent, whatever came of them
+    pub sent: u64,
+    /// Appends that carried entries, rather than a heartbeat's or a probe's none
+    pub data: u64,
+    /// The entries those appends carried together
+    pub entries: u64,
+    /// Appends that brought back nothing openraft could use
+    pub failed: u64,
+}
+
 /// One group as its hosting shard sees it
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupReport {
@@ -428,6 +447,11 @@ pub struct ShardReplication {
     /// ([F84](../../../../docs/src/features/replication-lane-handoff.md))
     #[serde(default)]
     pub lanes: crate::shared::protocol::stats::ReplicationLanes,
+    /// What the appends this shard's groups sent each member came to, summed over the groups,
+    /// which only a report that was asked for carries
+    /// ([O221](../../../../docs/src/appendix/optimizations.md#o221-a-failing-members-append-reads-its-batch-of-entries-at-every-retry))
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub appends: Vec<MemberAppends>,
     /// What the shard's clients cancelled, and the work and bytes that saved
     /// ([F75](../../../../docs/src/features/client-cancel.md))
     #[serde(default)]

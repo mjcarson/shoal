@@ -43,7 +43,7 @@ use uuid::Uuid;
 
 use super::machine::SnapshotData;
 use crate::server::devices::Ceiling;
-use super::report::{ApplyWaitEnd, ApplyWaits, RoundStats, SnapshotStats};
+use super::report::{ApplyWaitEnd, ApplyWaits, MemberAppends, RoundStats, SnapshotStats};
 use super::snapshot::{BuiltSnapshot, BulkRoute, SnapshotAnswer, SnapshotManifest, SnapshotRpc};
 use super::types::DataConfig;
 use crate::server::conf::cluster::{DialOverride, Replication, Transport};
@@ -965,6 +965,30 @@ impl ShardNetwork {
             .unwrap_or_default()
     }
 
+    /// What the appends to each member came to, summed over every group this shard sent them for
+    ///
+    /// Carried by a replication report that was asked for, never a tick's, so the fixture can
+    /// tell a cut member's retries carrying entries from those carrying none
+    /// ([O221](../../../../docs/src/appendix/optimizations.md#o221-a-failing-members-append-reads-its-batch-of-entries-at-every-retry)).
+    #[must_use]
+    pub fn appends_by_member(&self) -> Vec<MemberAppends> {
+        // summed by member, in member order, so a report reads the same every time
+        let mut members: BTreeMap<ShardAddr, MemberAppends> = BTreeMap::new();
+        for ((_, member), stats) in self.shared.appends.borrow().iter() {
+            // a member's first group starts its sums
+            let sums = members.entry(*member).or_insert_with(|| MemberAppends {
+                member: *member,
+                ..MemberAppends::default()
+            });
+            // and every group adds what its appends came to
+            sums.sent += stats.sent;
+            sums.data += stats.data;
+            sums.entries += stats.entries;
+            sums.failed += stats.failed;
+        }
+        members.into_values().collect()
+    }
+
     /// Record one append to a member of a group, and what came of it
     ///
     /// # Arguments
@@ -991,6 +1015,7 @@ impl ShardNetwork {
         stats.max_entries = stats.max_entries.max(entries);
         if entries > 0 {
             stats.data += 1;
+            stats.entries += entries;
             stats.last_prev = prev;
         }
         // and what came of it
@@ -1944,6 +1969,8 @@ pub struct AppendStats {
     pub max_entries: u64,
     /// Appends that carried entries, rather than a heartbeat's none
     pub data: u64,
+    /// The entries those appends carried together, each read from the log before it was sent
+    pub entries: u64,
     /// The index the last append carrying entries was sent after
     pub last_prev: Option<u64>,
     /// The last index of the last append carrying entries the member accepted
@@ -1986,10 +2013,14 @@ impl RaftNetworkV2<DataConfig> for GroupPeer {
     /// holds back every purge into that range until the append fails. So at openraft's pace a cut
     /// member held a leader's forced purge, and its sealed WAL past `retained_bytes`, for seconds
     /// ([item 464](../../../../docs/src/appendix/resolved/cut-member-holds-forced-purge.md)).
-    /// Each retry reads its batch of entries before it sleeps, up to `append_batch_bytes`, so
-    /// the heartbeat's pace is kept to the moments a forced purge waits on it. The member's link
-    /// already redials at its floor for the heartbeats, so those retries add no dial. An answer
-    /// from the member clears the backoff.
+    /// A retry sleeps first and, while the backoff holds, sends the member's matching point
+    /// alone, an append with no entries that reads nothing from the log; an answer from the
+    /// member clears the backoff, and the batch is read and sent after it
+    /// ([O221](../../../../docs/src/appendix/optimizations.md#o221-a-failing-members-append-reads-its-batch-of-entries-at-every-retry)).
+    /// The heartbeat's pace is still kept to the moments a forced purge waits on it, since each
+    /// retry that fails is reported to the group's engine, which sends its task the range again.
+    /// The member's link already redials at its floor for the heartbeats, so those retries add no
+    /// dial.
     ///
     /// A snapshot peer keeps openraft's backoff. Each retry of a failed transfer asks the shard
     /// loop for a cut and asks the receiver to begin, and a busy receiver is asked again only

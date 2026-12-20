@@ -1156,3 +1156,8 @@ let mut results = client.send(queries).await?;
   ~~as every node's unit leaves it,~~ every purge is mimalloc 2.2.4's own. Since 2026-12-19 every unit `shoaladm`
   renders sets it to 50 (`ALLOCATOR_PURGE_BUDGET_US`, `shoaladm/src/deploy/unit.rs`), and a shard past its node's
   memory pays what its thread owes a piece a poll before it evicts (`memory::pay_owed`)
+  `openraft`'s replication task takes a pending command before a commit sync (item 464, `dbb48d2`), and while a backoff
+  holds it sleeps first and sends the member's matching point alone, reading the batch once an answer clears the backoff
+  (O221, `0cd023b`, `StreamState::next_request`). **Both of Shoal's networks rely on openraft's
+  `stream_append_sequential`**, which sends one append and reads its answer before it asks for the next: a
+  `stream_append` override that pipelined would ask before the answer, and sleep and send another empty append

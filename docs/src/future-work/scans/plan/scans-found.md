@@ -1620,12 +1620,31 @@ nodes:
           after: [0, 0, 0]
   - id: "O221"
     title: "O221 A failing member's append reads its batch of entries at every retry"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o221-a-failing-members-append-reads-its-batch-of-entries-at-every-retry"]
     description:
       why: "openraft reads an append's batch of entries, up to 8 MiB, before it sleeps its backoff, so a cut member still fed from the log is read a batch for at every retry: once a second a group, ten while a forced purge waits."
-      what: "A retry to a member that does not answer reads no batch of entries until it is about to send to a member that answers."
-      details: "Found by item 464's fix (2026-12-10), which keeps a heartbeat's pace of retries to the moments a forced purge waits on them because of this cost. Argued, not measured."
+      what: "A retry to a member that does not answer reads no batch of entries until it is about to send to a member that answers. Applied on 2026-12-20 in the openraft fork, measured by a fixture row."
+      details: "Found by item 464's fix (2026-12-10), which keeps a heartbeat's pace of retries to the moments a forced purge waits on them because of this cost. Planned with the user on 2026-12-20: in the openraft fork a replication task that is backing off sleeps first and sends an append with no entries at the member's matching point, reading the batch only once an answer clears the backoff (shoal's networks send one append at a time, so the answer is seen before the next is built); `GroupPeer::backoff` keeps its pace; shown by a fixture row that counts the appends carrying entries to a cut member, run before and after. Built as the fork's `0cd023b` (`StreamState::next_request`), with a shard's asked-for replication report carrying what its appends to each member came to (`MemberAppends`). Before and after on europa, three runs a side: 35 appends carrying entries to the cut member in each 10 s window before, 1,498 to 1,551 entries, and none after."
+    acceptance:
+      - unit: { text: "A replication stream backing off sends an append with no entries at the member's matching point and reads nothing from the log; once an answer clears the backoff its next append carries the batch, read once, with no sleep; an empty commit sync is still sent once and cleared", test: "../openraft/src/replication/stream_state.rs::tests::a_retry_backing_off_reads_no_entries_until_answered", status: met }
+      - integration: { text: "With a member's data lanes cut under writes, no append carrying entries is sent to it past its first failure while its retries go on, and healed it converges, fed its batch at its first answered retry", test: "shoal/tests/cluster_fixture.rs::a_cut_member_is_sent_no_entries_until_it_answers", status: met }
+      - perf: { text: "The appends carrying entries sent to a cut member over the fixture row's window, past its first failure, counted before (the fork at dbb48d2) and after on europa, are none after (o221-cut-member-data-appends)", metric: o221-cut-member-data-appends, at-most: 0 }
+    performance:
+      labels: ["fork dbb48d2", "fork 0cd023b"]
+      note: "`a_cut_member_is_sent_no_entries_until_it_answers` (`shoal/tests/cluster_fixture.rs`) on europa, the fixture in the repository's `target/` on btrfs, the tmdb node running: three nodes of one shard each, factor three, node two's data lanes cut both ways, about 50 writes a second through node zero; counted from nodes zero and one's `GROUPS` answers over the 10 s after every group of the table was led from them and two seconds more. Three runs a side, the unfixed stream first, each figure [median, lo, hi]. Every append to the cut member failed on both sides: 822 to 837 in each window."
+      metrics:
+        - name: Appends carrying entries to a cut member past its first failure, over the row's 10 s window
+          key: o221-cut-member-data-appends
+          better: lower
+          before: [35, 35, 35]
+          after: [0, 0, 0]
+        - name: Entries those appends carried, each read from the log, over the row's 10 s window
+          key: o221-cut-member-entries
+          better: lower
+          before: [1547, 1498, 1551]
+          after: [0, 0, 0]
   - id: "O199"
     title: "O199 A shard's tick builds its whole replication report"
     status: done
@@ -1796,7 +1815,7 @@ nodes:
     description:
       why: "`retention_and_recovery_memory_are_bounded` cuts a follower and writes 16 MB through its leader under a 4 MiB `retained_bytes`; with the fixture on the Optane's XFS the sealed WAL reached 15 to 16 MB though 18 purges were forced, failing alone 2 of 3 runs and 2 of 4 at the commit before, passing on btrfs."
       what: "Why a forced purge leaves the oldest segments held on the faster device is known from a failing run's child logs, and the bound F43 promises holds there, or the row judges what it is meant to."
-      details: "Cause, read from a failing run's child logs (2026-12-10): openraft holds a leader's purge back while a member's log range is in flight, and a cut member's range stayed in flight through openraft's retry backoff (200 ms doubling to 1 s, slept after the range is marked) and through commit syncs, taken at random, whose failures it never reports, so a leader group's first forced purge after the cut waited up to 3.3 s, about 10 MB at the Optane's 3 MB a second. Fixed in two places, as decided with the user: in the openraft fork a replication task takes a pending command before a commit sync, and `GroupPeer::backoff` retries a failing member's appends every heartbeat interval while a forced purge of their group is in flight, keeping openraft's pace otherwise since a retry reads its batch of entries first (O221). Eight runs of eight passed alone on the Optane, peaking at 6.31 to 7.36 MB against the bound of 12.58."
+      details: "Cause, read from a failing run's child logs (2026-12-10): openraft holds a leader's purge back while a member's log range is in flight, and a cut member's range stayed in flight through openraft's retry backoff (200 ms doubling to 1 s, slept after the range is marked) and through commit syncs, taken at random, whose failures it never reports, so a leader group's first forced purge after the cut waited up to 3.3 s, about 10 MB at the Optane's 3 MB a second. Fixed in two places, as decided with the user: in the openraft fork a replication task takes a pending command before a commit sync, and `GroupPeer::backoff` retries a failing member's appends every heartbeat interval while a forced purge of their group is in flight, keeping openraft's pace otherwise ~~since a retry reads its batch of entries first (O221)~~, since O221 (2026-12-20) for the failure each retry reports to its group's engine alone, a retry while the backoff holds reading nothing. Eight runs of eight passed alone on the Optane, peaking at 6.31 to 7.36 MB against the bound of 12.58."
     acceptance:
       - integration: { text: "`retention_and_recovery_memory_are_bounded` passes alone on the Optane's XFS as on btrfs, its leader's sealed WAL under three times its budget", test: "shoal/tests/cluster_fixture.rs::retention_and_recovery_memory_are_bounded", status: met }
   - id: "I465"

@@ -4139,10 +4139,17 @@ where
         }
     }
 
-    /// What this shard's groups look like, for readiness and the fixture
+    /// What this shard's groups look like, for readiness and the fixture, with what the appends
+    /// to each member came to, which no tick's report carries
+    /// ([O221](../../../../docs/src/appendix/optimizations.md#o221-a-failing-members-append-reads-its-batch-of-entries-at-every-retry))
     pub(super) fn replication_report(&self) -> ShardReplication {
         // asked for, so timed by no part
-        self.build_replication_report(&mut ReportParts::default())
+        let mut report = self.build_replication_report(&mut ReportParts::default());
+        // and the appends each member was sent, summed over the groups, on a cluster node alone
+        if let Some(replication) = self.replication.as_ref() {
+            report.appends = replication.network.appends_by_member();
+        }
+        report
     }
 
     /// What this shard's groups look like, each part of the build marked on `parts`
@@ -4487,6 +4494,8 @@ where
             cancels: self.meter.cancels(),
             // where its replication lanes were read (F84)
             lanes: self.replication_lanes.view(),
+            // the appends each member was sent, which only an asked-for report sums (O221)
+            appends: Vec::new(),
             snapshots: {
                 // what the loop counted, what the partials counted, what the sender counted
                 let mut stats = replication.snapshots;
