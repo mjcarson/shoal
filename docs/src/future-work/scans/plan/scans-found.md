@@ -1563,22 +1563,61 @@ nodes:
           after: [35345.1, 35163.1, 35482.7]
   - id: "O220"
     title: "O220 A page shed past a shard's place queue waits out its client's shed wait"
-    status: in-progress
+    status: done
     optional: true
     needs: ["O198"]
     docs: ["../../../appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait"]
     description:
       why: "Since O198 a shard queues four pages a place; sixteen scans on two places leave six shed at the queue's door, each asking again after a 2 to 250 ms client wait: page p99 3.26 ms, 44 times two's p50."
-      what: "A shard's place queue holds as many pages as it drains in the client's least shed wait, never under four a place nor over 32, so a page is shed only where waiting in the queue would cost it more."
-      details: "Found by O198's in-process measurement on europa (2026-12-10), the criterion it missed: one shard of two places, sixteen fresh ordered scans of one principal at once, about 8,900 door sheds a 10 s arm; whole rows' p99 was 19 times, and where a device's share binds 7.8 times. Planned with the user on 2026-12-19: the queue bound by how fast it drains (the mean time between pages placed from it while it holds more, against the client's least shed wait of 2 ms, `SCAN_SHED_WAIT_LEAST`), measured in process on europa only, as O198 was. A client wait kept short cannot serve, since tokio's timer waits in whole milliseconds, 27 pages' time at 74 µs; the door saying how long would need a wire and meet the same timer."
+      what: "A shard's place queue holds as many pages as it drains in the client's least shed wait, never under four a place nor over 32, so a page is shed only where waiting in the queue would cost it more. Applied on 2026-12-19, measured in process."
+      details: "Found by O198's in-process measurement on europa (2026-12-10), the criterion it missed: one shard of two places, sixteen fresh ordered scans of one principal at once, about 8,900 door sheds a 10 s arm; whole rows' p99 was 19 times, and where a device's share binds 7.8 times. Planned with the user on 2026-12-19: the queue bound by how fast it drains (the mean time between pages placed from it while it holds more, against the client's least shed wait of 2 ms, `SCAN_SHED_WAIT_LEAST`), measured in process on europa only, as O198 was. A client wait kept short cannot serve, since tokio's timer waits in whole milliseconds, 27 pages' time at 74 µs; the door saying how long would need a wire and meet the same timer. Built as `QueueDrain` in `shard/walk.rs`; before and after at sixteen at once no page is shed and the p99 is 9.0 times two's p50 against 46.0. Whole rows at 32 still shed where their queue drains about seventeen in 2 ms, as the bound means. The record is `shoal-spike-scan/results/o220/README.md`."
     acceptance:
-      - perf: { text: "In process on europa, on one shard of two places, 16 ordered scans of one principal at once, resident covering pages, the page p99 is at most 16 times the page p50 at 2 at once, at the medians of four rounds (o198-resident-p99-over-turn)" }
-      - perf: { text: "The same arm reads at least 1.3 times the pages a second of 2 at once, so the queue's bound costs no rate (o198-resident-16-over-2)" }
-      - perf: { text: "At 16 at once, resident whole rows, the page p99 is at most 16 times the page p50 at 2 at once (o220-resident-rows-p99-over-turn)" }
-      - perf: { text: "At 32 at once, resident covering pages, the page p99 is at most 32 times the page p50 at 2 at once, twice a fair turn (o220-resident-32-p99-over-turn)" }
-      - unit: { text: "The queue's drain: four a place with nothing measured, as many pages as it drains in the least shed wait when it drains fast, never under four a place nor over 32, each interval moving the mean an eighth, and an interval across an empty queue never counted" }
-      - integration: { text: "While the queue drains faster than a shed waits, a page past four a place is queued, not shed, and answered once a place frees" }
-      - integration: { text: "With no drain measured, a page past four a place is still shed by name, the class's pages and the queue's named in its refusal" }
+      - perf: { text: "In process on europa, on one shard of two places, 16 ordered scans of one principal at once, resident covering pages, the page p99 is at most 16 times the page p50 at 2 at once, at the medians of four rounds (o198-resident-p99-over-turn)", metric: o198-resident-p99-over-turn, at-most: 16 }
+      - perf: { text: "The same arm reads at least 1.3 times the pages a second of 2 at once, so the queue's bound costs no rate (o198-resident-16-over-2)", metric: o198-resident-16-over-2, at-least: 1.3 }
+      - perf: { text: "At 16 at once, resident whole rows, the page p99 is at most 16 times the page p50 at 2 at once (o220-resident-rows-p99-over-turn)", metric: o220-resident-rows-p99-over-turn, at-most: 16 }
+      - perf: { text: "At 32 at once, resident covering pages, the page p99 is at most 32 times the page p50 at 2 at once, twice a fair turn (o220-resident-32-p99-over-turn)", metric: o220-resident-32-p99-over-turn, at-most: 32 }
+      - unit: { text: "The queue's drain: four a place with nothing measured, as many pages as it drains in the least shed wait when it drains fast, never under four a place nor over 32, each interval moving the mean an eighth, and an interval across an empty queue never counted", test: "shoal-core/src/server/shard/walk.rs::a_place_queue_holds_what_it_drains_in_a_shed_wait", status: met }
+      - integration: { text: "While the queue drains faster than a shed waits, a page past four a place is queued, not shed, and answered once a place frees", test: "shoal/tests/scans.rs::a_page_past_four_a_place_waits_while_the_queue_drains_fast", status: met }
+      - integration: { text: "With no drain measured, a page past four a place is still shed by name, the class's pages and the queue's named in its refusal", test: "shoal/tests/scans.rs::a_page_past_the_queue_is_shed_by_name", status: met }
+    performance:
+      labels: ["4179fa32", "O220"]
+      note: "In process on europa, `what_scans_past_a_shards_places_read` (ignored, `shoal/tests/ordered_pages.rs`) in each side's release build, as O198 ran it: one standalone shard at its default two scan places on cpu 8, the client on cpus 12 to 14, 64 sensors of 100 days on the Optane, each unit a fresh ordered scan of one sensor's days, 1 to 32 at once, 10 s arms, the governor powersave, the tmdb node running. Sides A B B A on 2026-12-19, each run a process of two rounds, four rounds a side; each ratio taken within a round, its median and range, every range here apart from the other side's. Archived whole rows, which a device's share binds, moved nothing. Record: `shoal-spike-scan/results/o220/README.md`."
+      metrics:
+        - name: Resident covering pages, 16 at once, page p99 over 2's p50
+          key: o198-resident-p99-over-turn
+          better: lower
+          before: [46.0, 45.6, 47.3]
+          after: [9.0, 8.5, 9.3]
+        - name: Resident covering pages, 16 at once over 2
+          key: o198-resident-16-over-2
+          better: higher
+          before: [1.3735, 1.3499, 1.395]
+          after: [1.4594, 1.4216, 1.5256]
+        - name: Resident whole rows, 16 at once, page p99 over 2's p50
+          key: o220-resident-rows-p99-over-turn
+          better: lower
+          before: [20.4, 20.2, 20.4]
+          after: [12.0, 11.4, 12.0]
+        - name: Resident covering pages, 32 at once, page p99 over 2's p50
+          key: o220-resident-32-p99-over-turn
+          better: lower
+          before: [50.7, 50.6, 52.1]
+          after: [19.4, 19.2, 19.7]
+        - name: Resident covering pages, 32 at once over 2
+          key: o220-resident-32-over-2
+          better: higher
+          before: [1.3015, 1.2688, 1.3186]
+          after: [1.4238, 1.3855, 1.4491]
+        - name: Resident whole rows, 32 at once, page p99 over 2's p50
+          key: o220-resident-rows-32-p99-over-turn
+          better: lower
+          before: [43.3, 42.5, 43.5]
+          after: [29.1, 28.5, 29.5]
+        - name: Door sheds a 10 s arm, resident covering pages, 16 at once
+          key: o220-resident-16-door-sheds
+          better: lower
+          before: [8886.5, 8701, 9035]
+          after: [0, 0, 0]
   - id: "O221"
     title: "O221 A failing member's append reads its batch of entries at every retry"
     optional: true
