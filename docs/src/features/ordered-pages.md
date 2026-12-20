@@ -170,6 +170,10 @@ range's merge searches each run's page once as it takes it, where it searched ev
 about 40 ns a key a run on europa and 130 to 160 on titan, and a step takes the entries 50 µs holds at what a key has cost:
 its figures are on that page. On M27's exit side cluster 1 to 18 steps a capture of a read of entries still pass 100 µs
 on their own cpu on the Zen1 hosts, where 135 to 1,357 did ([item 487](../appendix/known-issues.md#487-an-ordered-reads-index-steps-on-a-zen1-host-still-pass-100-µs-on-their-own-cpu-a-few-times-in-a-hundred-thousand)).
+~~A step over an index of many open generations copies every map's share~~ Since
+[Resolved #486](../appendix/resolved/ordered-range-merged-over-its-maps.md) a step's copy of the delta merges its maps and holds about what it
+answers, where it copied each map's share and sorted them: right after a load nine open maps made a range's first step
+325 µs on titan, and hundreds of maps milliseconds.
 
 ## Tests
 

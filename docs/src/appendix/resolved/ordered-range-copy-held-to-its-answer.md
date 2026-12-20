@@ -139,14 +139,19 @@ No archived byte, frame or figure moved.
   item is about would have been left as it was, and every range would still copy 1,280 entries of a map.
 - **A merge of the maps' copies in place of their sort.** Each map's copy is in key order already, so a merge of them
   would save the sort. With each copy held to 256 entries the sort of one map's copy is short, and of several is a few
-  runs; it is not where a step's time goes now.
+  runs; ~~it is not where a step's time goes now~~. **Taken since by [Resolved #486](ordered-range-merged-over-its-maps.md)**: right after a load,
+  six to nine open maps made the sort most of a range's first step on titan, 324.6 µs for nine maps' 2,304 entries
+  against 12.7 µs for one map's 256, and hundreds of maps made it milliseconds.
 - **A share of removals counted on the merged answer, copying a map lazily as the merge reaches its end.** It would
   copy no more than the merge takes, but a copy made after an await sees an apply or a commit under it, which is what
   the copy before any await exists to prevent.
 
 ## Invariants to uphold
 
-- **A map's copy is never more than the range can use, and a map stopped short bounds the range.** A range answers at
+- **A map's copy is never more than the range can use, and a map stopped short bounds the range.** Since
+  [Resolved #486](ordered-range-merged-over-its-maps.md) both are of the maps' merged copy: it stops at the range's `limit` live entries or
+  `max_removed` removals counted over every map, and stopped with more of the range in a map, it bounds the range at
+  its last encoding. A range answers at
   most `limit` live entries and passes over at most `max_removed` removals, so a map's `limit` live entries or
   `max_removed` removals are all of it the range can take; a map with more of the range past its copy sets the horizon,
   and the range stops there and says where to resume. Dropping the horizon for a map that stopped at its live entries
@@ -168,7 +173,7 @@ No archived byte, frame or figure moved.
   [M27's exit again](../../future-work/scans/m27-exit.md#before-m27-is-delivered) reads the index steps on the lab.~~
   **Read on the lab** by [M27's exit again](../../future-work/scans/m27-exit-again.md#the-scan-steps) (2026-11-28): on titan and hyperion 0.35% to 1.9% of
   an ordered read's index steps passed 100 µs on their own cpu, on europa under 0.015%
-  ([item 468](../resolved/ordered-index-steps-by-their-cost.md)), ~~whose part of a step is not known~~ **resolved** by [#468](ordered-index-steps-by-their-cost.md): the range's merge searched every run's page for every entry it took, and a step now takes what 50 µs holds at what a key has cost. A resident index of hundreds of open generations still copies every map's share ([item 486](../known-issues.md#486-a-range-over-an-index-of-many-open-generations-copies-every-maps-share-past-100-µs-a-step-from-a-few-maps-on-a-zen1-core)).
+  ([item 468](../resolved/ordered-index-steps-by-their-cost.md)), ~~whose part of a step is not known~~ **resolved** by [#468](ordered-index-steps-by-their-cost.md): the range's merge searched every run's page for every entry it took, and a step now takes what 50 µs holds at what a key has cost. ~~A resident index of hundreds of open generations still copies every map's share ([item 486](../known-issues.md#486-a-range-over-an-index-of-many-open-generations-copies-every-maps-share-past-100-µs-a-step-from-a-few-maps-on-a-zen1-core)).~~ Since [Resolved #486](ordered-range-merged-over-its-maps.md) a range copies its maps merged, about what it can answer whatever its maps.
 - **A shard's first ordered page still grows its buffers**, once a shard's life, and a page beside another on the same
   shard grows its own.
 

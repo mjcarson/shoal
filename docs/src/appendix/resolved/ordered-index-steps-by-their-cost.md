@@ -80,7 +80,7 @@ Each read's ranges of 256 that were read whole in one hold, their means over a r
   generations, were ranges' first holds that copied 1,644 entries on average in 223 µs, then waited for a run's page
   off the device; with 16 KiB logs and 223 to 276 open generations a range copied 16,000 to 23,500 entries, 1.1 to
   1.3 ms on europa and 2.9 to 3.9 ms on titan. Filed as
-  [item 486](../known-issues.md#486-a-range-over-an-index-of-many-open-generations-copies-every-maps-share-past-100-µs-a-step-from-a-few-maps-on-a-zen1-core).
+  ~~[item 486](../known-issues.md#486-a-range-over-an-index-of-many-open-generations-copies-every-maps-share-past-100-µs-a-step-from-a-few-maps-on-a-zen1-core)~~ item 486, [resolved](ordered-range-merged-over-its-maps.md) by merging a range's copy over its maps.
 
 **Reproduced first** by two tests run against the tree before the fix:
 
@@ -156,7 +156,7 @@ third. The records are in `../shoal-benchmarks/shoal-spike-scan/results/i468/ab2
   resident read on titan (the first A/B's records, `ab`, [ab-report.md](../../../../shoal-spike-scan/results/i468/ab-report.md)).
 
 **What it costs on an index of hundreds of open generations.** At 16 KiB logs, resident, the timing's index held 223
-to 276 open generations (item 486). Its steps learned their fewest entries, 16, and each still copied sixteen of every
+to 276 open generations ([item 486](ordered-range-merged-over-its-maps.md)). Its steps learned their fewest entries, 16, and each still copied sixteen of every
 map:
 
 - *Its holds shortened*: titan's mean step went from 2,292 µs to 347 in a later read and from 1,702 to 360 in a first.
@@ -164,8 +164,9 @@ map:
   europa about 2,100 of 3,200 against 192 of 350 to 550.
 - *And a read cost more*: about 1.4 times the cpu on titan and 2.1 on europa, from the medians of steps and their means.
 
-A step's copy there is its maps times its limit, so a smaller limit buys a shorter hold at more copies an entry. Item
-486's fix, one copy over the maps together, removes it.
+A step's copy there is its maps times its limit, so a smaller limit buys a shorter hold at more copies an entry. ~~Item
+486's fix, one copy over the maps together, removes it.~~ [Resolved #486](ordered-range-merged-over-its-maps.md) copies the maps merged, about what
+the range can answer whatever its maps.
 
 **On M27's exit side cluster** (2026-12-11, 19:47 to 22:38 UTC), the criterion's own measure: the side cluster `m27`
 built at `43f82639` by `m27-exit-lab.sh` on M27's exit's dataset, four rounds, each host's tmdb node, timers and
@@ -247,11 +248,12 @@ governor held. Each arm's last server sample less its first, from
   Beside the cell 10 to 18 a capture remain, 40 to 82 keys each at 94 to 242 µs, where 135 to 729 had: item 487 with
   the rest. The side cluster's declared table had no write while it read, so they are not the delta's copy, and a
   range's keys are counted in its last hold, so a hold that merged before waiting for a page counts none.
-- **A resident index of many open generations** copies every map's share a step, past 100 µs on titan from a few maps
-  in the first read after a load
-  ([item 486](../known-issues.md#486-a-range-over-an-index-of-many-open-generations-copies-every-maps-share-past-100-µs-a-step-from-a-few-maps-on-a-zen1-core)).
-- **On an index of hundreds of open generations a read costs more cpu**, 1.4 to 2.1 times, in more steps past 100 µs,
-  each shorter (*Evidence*), until item 486 is fixed.
+- ~~**A resident index of many open generations** copies every map's share a step, past 100 µs on titan from a few maps
+  in the first read after a load~~
+  ~~([item 486](../known-issues.md#486-a-range-over-an-index-of-many-open-generations-copies-every-maps-share-past-100-µs-a-step-from-a-few-maps-on-a-zen1-core)).~~ **Resolved** by [#486](ordered-range-merged-over-its-maps.md): a range's copy merges its maps, the newest
+  map's entry of each encoding, until it holds what the range can answer.
+- ~~**On an index of hundreds of open generations a read costs more cpu**, 1.4 to 2.1 times, in more steps past 100 µs,
+  each shorter (*Evidence*), until item 486 is fixed.~~ Item 486 is fixed ([Resolved #486](ordered-range-merged-over-its-maps.md)).
 - ~~**No side-cluster figure yet.**~~ Measured on M27's exit side cluster, four rounds (*Evidence*).
 - **Beside the cell, M27's ordered read of whole rows reads 250 rows a second where it read 891**, its devices'
   learned cost a byte never taught down from the read of entries before it
@@ -281,7 +283,7 @@ governor held. Each arm's last server sample less its first, from
   own commits and merges planned by their units' costs.
 - [F162](../../features/order-index-storage.md), the index and its range read, and
   [F166](../../features/ordered-pages.md), the ordered page.
-- [Item 486](../known-issues.md#486-a-range-over-an-index-of-many-open-generations-copies-every-maps-share-past-100-µs-a-step-from-a-few-maps-on-a-zen1-core),
+- [Item 486](ordered-range-merged-over-its-maps.md) (resolved),
   [item 487](../known-issues.md#487-an-ordered-reads-index-steps-on-a-zen1-host-still-pass-100-µs-on-their-own-cpu-a-few-times-in-a-hundred-thousand)
   and [item 488](../known-issues.md#488-an-ordered-read-of-whole-rows-beside-the-cell-keeps-the-cost-a-byte-a-read-of-entries-taught-its-devices-and-reads-a-quarter-of-its-rows),
   filed by it, and [Resolved #467](scan-cost-taught-by-device-wakes.md), the wake rule item 488 may be.

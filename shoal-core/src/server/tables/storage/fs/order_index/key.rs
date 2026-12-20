@@ -118,6 +118,19 @@ impl OrderKey {
         }
     }
 
+    /// A key holding an encoding in place, if it is short enough to need no allocation, for what keeps a copy of a
+    /// map's least and greatest encodings beside the map
+    /// ([item 486](../../../../../../../docs/src/appendix/resolved/ordered-range-merged-over-its-maps.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The encoding, already held to [`MAX_KEY`]
+    #[must_use]
+    pub fn inline(key: &[u8]) -> Option<Self> {
+        // only what fits in place
+        (key.len() <= KEY_INLINE).then(|| OrderKey::new(key))
+    }
+
     /// The encoding's bytes
     #[must_use]
     pub fn as_bytes(&self) -> &[u8] {

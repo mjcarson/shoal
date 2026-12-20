@@ -44,7 +44,13 @@ product's code and judge it through a lab branch.
   (`resume`). ~~Each delta map is copied up to its limit and its share of removals together~~ Since
   [Resolved #462](../appendix/resolved/ordered-range-copy-held-to-its-answer.md) each delta map is copied until it has
   given as many live entries as the range hands back or as many removals as it passes over, whichever comes first, and
-  its run cursors are kept in the buffers too, so a warmed range read allocates nothing.
+  its run cursors are kept in the buffers too, so a warmed range read allocates nothing. ~~Each map is copied in turn
+  and the copies sorted~~ Since [Resolved #486](../appendix/resolved/ordered-range-merged-over-its-maps.md) the maps are merged as they are copied, a
+  heap of their cursors, the newest map's entry of each encoding taken, until the merged copy holds as many live entries
+  as the range hands back or as many removals as it passes over: a range copies about what it answers however many
+  open generations the delta holds, in key order, with nothing to sort. Each map's tree keeps a copy of its least and
+  greatest encodings (`first_key`, `last_key`), so a range rules a map in or out and starts a map wholly above its
+  lower bound with no search and no read of its leaves.
 - **`commit(Through)`** writes every map at or below a generation, or all of them, into a run. It returns only once
   the run and a manifest naming it are durable.
 - **`merge_due()`** runs one merge the rule asks for, if any, of a stretch no merge under way holds. Since
@@ -439,7 +445,10 @@ Every pair of ranges but the most runs on `grow` and the writes a second is disj
 | `a_range_stops_at_its_share_and_resumes` | A range passes over removals without bound, or a run's entries shadowed by the delta are answered |
 | `a_ranges_copy_of_its_delta_is_held_to_what_it_can_answer` (Resolved #462) | A range of 256 copies more of a map than it can answer, its removals' share beside its live entries (1,280 before the fix) |
 | `a_range_over_a_newer_maps_removals_answers_the_whole_range` (Resolved #462) | A map's copy stopped at its live entries loses an entry a newer map's removals shadow, or a range stops without moving on |
-| `a_warmed_range_read_allocates_nothing` (Resolved #462) | A range over a map and a run into warmed buffers allocates: its run cursors made anew each range |
+| `a_warmed_range_read_allocates_nothing` (Resolved #462, #486) | A range over two maps and a run into warmed buffers allocates: its run cursors or its maps' heap made anew each range |
+| `a_ranges_copy_over_many_maps_is_held_to_what_it_can_answer` ([Resolved #486](../appendix/resolved/ordered-range-merged-over-its-maps.md)) | A range of 256 or 16 over 270 maps of a load's days, or 64 of interleaved days, copies more than its limit (27,000 over the 270 before the fix) |
+| `a_range_over_many_maps_answers_the_newest_of_each_key` (Resolved #486) | A range over 90 open maps and three runs answers other than the model at any limit, or a snapshot does |
+| `a_maps_bounds_are_its_least_and_greatest_held_in_place_or_not` (`delta.rs`, Resolved #486) | A map's kept least or greatest, or the one read from its leaves for a key too long to keep, is not the model's after an insert, or a drained or pooled map holds one |
 | `an_indexs_range_reads_are_counted_in_its_figures` ([Resolved #484](../appendix/resolved/order-index-page-reads-counted.md)) | A range's page reads and hits are counted on its `RangeRead` alone, the index's figures left at zero |
 | `a_commit_and_a_merge_give_the_shard_up_a_page_at_a_time` | A commit or a merge writes more than a page between polls at a step of zero |
 | `a_unit_its_step_has_no_room_for_waits_for_the_next` (O196) | A unit begins where its cost leaves its step no room: with every unit costing a whole millisecond's step, 19 polls held a commit's 361 units with the old check |

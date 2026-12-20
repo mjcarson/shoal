@@ -183,6 +183,13 @@ pub struct DeltaTree {
     first: u32,
     /// How many entries it holds
     len: usize,
+    /// A copy of its least encoding, kept in the tree so a range rules the map in or out by reading the delta's
+    /// maps alone, never their leaves; none while it is empty, or when the encoding needs an allocation and is read
+    /// from its leaf instead
+    /// ([item 486](../../../../../../../docs/src/appendix/resolved/ordered-range-merged-over-its-maps.md))
+    least: Option<OrderKey>,
+    /// A copy of its greatest encoding, the same way
+    greatest: Option<OrderKey>,
 }
 
 impl DeltaTree {
@@ -252,6 +259,9 @@ impl DeltaTree {
             self.first = 0;
             self.height = 0;
             self.len = 1;
+            // the one entry is its least and its greatest
+            self.least = OrderKey::inline(key);
+            self.greatest = self.least.clone();
             return None;
         }
         // down from the root, the internal nodes passed and the child taken at each kept for a split
@@ -271,6 +281,15 @@ impl DeltaTree {
         };
         leaf.insert(at, (OrderKey::new(key), value));
         self.len += 1;
+        // a new first entry of the first leaf is the least, and a new last entry of the last leaf the greatest (item 486)
+        let (leaf_len, last_leaf) = (leaf.len(), self.leaves[node as usize].next == NONE);
+        if node == self.first && at == 0 {
+            self.least = OrderKey::inline(key);
+        }
+        if last_leaf && at + 1 == leaf_len {
+            self.greatest = OrderKey::inline(key);
+        }
+        let leaf = &mut self.leaves[node as usize].entries;
         if leaf.len() < LEAF {
             return None;
         }
@@ -333,6 +352,40 @@ impl DeltaTree {
         let id = self.internals.len() as u32;
         self.internals.push(node);
         id
+    }
+
+    /// Its least entry's encoding, if it holds any: the copy the tree keeps, or its first leaf's first, read with no
+    /// search
+    /// ([item 486](../../../../../../../docs/src/appendix/resolved/ordered-range-merged-over-its-maps.md))
+    #[must_use]
+    pub fn first_key(&self) -> Option<&OrderKey> {
+        // an empty map holds none, then the copy, then the first leaf's first entry, a leaf never being empty
+        if self.len == 0 {
+            return None;
+        }
+        if let Some(least) = &self.least {
+            return Some(least);
+        }
+        self.leaves.get(self.first as usize).and_then(|leaf| leaf.entries.first()).map(|(key, _)| key)
+    }
+
+    /// Its greatest entry's encoding, if it holds any: the copy the tree keeps, or down every level's last child to
+    /// its last leaf, read with no search (item 486)
+    #[must_use]
+    pub fn last_key(&self) -> Option<&OrderKey> {
+        // an empty map holds none, then the copy
+        if self.len == 0 || self.leaves.is_empty() {
+            return None;
+        }
+        if let Some(greatest) = &self.greatest {
+            return Some(greatest);
+        }
+        // the root's last child at every level, then that leaf's last entry
+        let mut node = self.root;
+        for _ in 0..self.height {
+            node = *self.internals.get(node as usize)?.children.last()?;
+        }
+        self.leaves.get(node as usize).and_then(|leaf| leaf.entries.last()).map(|(key, _)| key)
     }
 
     /// Where a walk from a lower bound begins: the first entry at or past it
@@ -421,6 +474,9 @@ impl DeltaTree {
     /// * `pool` - Where they go
     /// * `leaves` - How many leaves at most
     pub fn drain_into(&mut self, pool: &mut LeafPool, leaves: usize) -> bool {
+        // a tree being drained holds no bounds any longer (item 486)
+        self.least = None;
+        self.greatest = None;
         // from the end of the arena, so nothing is moved; past the pool's bound, let go
         for _ in 0..leaves {
             let Some(mut leaf) = self.leaves.pop() else {
@@ -469,7 +525,7 @@ impl DeltaTree {
 #[cfg(test)]
 mod tests {
     use super::{DeltaTree, LeafPool, LEAF};
-    use crate::server::tables::storage::fs::order_index::key::{Cover, OrderValue};
+    use crate::server::tables::storage::fs::order_index::key::{Cover, OrderKey, OrderValue};
     use std::collections::BTreeMap;
     use std::ops::Bound;
 
@@ -519,14 +575,57 @@ mod tests {
                 .collect();
             assert_eq!(walked, want);
         }
+        // its least and greatest encodings, read with no search, are the model's (item 486)
+        assert_eq!(tree.first_key().map(|key| key.as_bytes().to_vec()), model.keys().next().cloned());
+        assert_eq!(tree.last_key().map(|key| key.as_bytes().to_vec()), model.keys().next_back().cloned());
         // every leaf given back, the pool holding each one for the next map
         let leaves = tree.leaves.len();
         assert!(leaves > model.len() / LEAF, "{leaves} leaves for {} entries", model.len());
         while tree.drain_into(&mut pool, 7) {}
         assert!(tree.len() == 0 && tree.at(tree.start()).is_none());
+        assert!(tree.first_key().is_none() && tree.last_key().is_none());
         assert_eq!(pool.len(), leaves);
         tree.retire(&mut pool);
         assert_eq!(pool.trees.len(), 1);
+    }
+
+    /// A map's least and greatest encodings are the model's after every insert, the copies it keeps of them or, for an
+    /// encoding too long to keep in place, its leaves read, and an emptied map holds none
+    /// ([item 486](../../../../../../../docs/src/appendix/resolved/ordered-range-merged-over-its-maps.md))
+    #[test]
+    fn a_maps_bounds_are_its_least_and_greatest_held_in_place_or_not() {
+        // an empty map holds no bounds
+        let (mut tree, mut model, mut pool) = (DeltaTree::default(), BTreeMap::new(), LeafPool::new());
+        assert!(tree.first_key().is_none() && tree.last_key().is_none());
+        let mut state = 0x0bad_cafe_1234_5677u64;
+        for step in 0..20_000u64 {
+            // a xorshift's next state
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            // keys of one to sixty bytes, past the thirty held in place now and then
+            let len = 1 + (state % 60) as usize;
+            let key: Vec<u8> = state.to_be_bytes().iter().cycle().take(len).copied().collect();
+            // the map and the model given the same key
+            tree.insert(&key, live(step), &mut pool);
+            model.insert(key, step);
+            // its bounds read back and held to the model's
+            let first = tree.first_key().map(|key| key.as_bytes().to_vec());
+            let last = tree.last_key().map(|key| key.as_bytes().to_vec());
+            assert_eq!(first.as_ref(), model.keys().next(), "the least after {step} inserts");
+            assert_eq!(last.as_ref(), model.keys().next_back(), "the greatest after {step} inserts");
+        }
+        // the inserts grew the tree past one level of internal nodes
+        assert!(tree.height >= 2, "the tree grew {} levels", tree.height);
+        // an emptied map holds none, and one taken again from the pool holds its own
+        while tree.drain_into(&mut pool, 7) {}
+        assert!(tree.first_key().is_none() && tree.last_key().is_none());
+        tree.retire(&mut pool);
+        let mut again = pool.take_tree();
+        assert!(again.first_key().is_none() && again.last_key().is_none());
+        again.insert(&[5, 5], live(1), &mut pool);
+        assert_eq!(again.first_key().map(OrderKey::as_bytes), Some(&[5u8, 5][..]));
+        assert_eq!(again.last_key().map(OrderKey::as_bytes), Some(&[5u8, 5][..]));
     }
 
     /// A map from a pool a map of its size filled and gave back allocates nothing

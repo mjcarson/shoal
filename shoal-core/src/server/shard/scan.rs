@@ -1069,8 +1069,8 @@ const ORDERED_ROWS_STEP: u64 = 32;
 /// ([item 468](../../../../docs/src/appendix/resolved/ordered-index-steps-by-their-cost.md))
 pub const INDEX_STEP_TIME: std::time::Duration = std::time::Duration::from_micros(50);
 
-/// The fewest entries an ordered page's index step takes however dear its keys: a step seeks each run and copies
-/// each map once, so fewer would spend more of a page on those (item 468)
+/// The fewest entries an ordered page's index step takes however dear its keys: a step seeks each run and each map
+/// of the delta once (item 486), so fewer would spend more of a page on those (item 468)
 const INDEX_STEP_LEAST: u64 = 16;
 
 /// The work an ordered page counts for each removal its index's range passed over: a short entry's bytes,

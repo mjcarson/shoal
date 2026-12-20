@@ -729,39 +729,6 @@ the stripe groups the map places, and `served` would hold only when every group 
 Alternatively, answer a scrub's end only from the control leader, forwarding the read to it. Item 475's resolved page
 has the reproduction row's text.
 
-### 486. A range over an index of many open generations copies every map's share, past 100 µs a step from a few maps on a Zen1 core
-
-`shoal-core/src/server/tables/storage/fs/order_index/mod.rs` (`begin_range`)
-
-**Low: an ordered page's first steps over a resident index whose compactions trail its writes hold a Zen1 core for
-hundreds of microseconds.** A range copies each delta map's share before it awaits anything, as many live entries as
-it answers or as many removals as it passes over
-([Resolved #462](resolved/ordered-range-copy-held-to-its-answer.md)), then sorts the copies, so a step's copy is its
-maps times its limit. Item 468's timing (`what_an_index_step_costs`) found it twice, each time right after its load:
-
-- **A few maps on titan.** At 256 KiB intent logs the index held 6 to 9 open generations as its first read began, and
-  170 holds of that read passed 100 µs on their own cpu with no key counted: each a range's first hold, which copied
-  1,644 entries of 6.4 maps on average (2,304 of 9 at most) in 223 µs (306 to 416 µs at 9), then waited for a run's
-  page off the device. Europa's same read had none past 100 µs.
-- **Hundreds of maps on both hosts.** At 16 KiB logs the index held 223 to 276 open generations, and a range of 256
-  copied 16,000 to 23,500 entries, 1.1 to 1.3 ms on europa and 2.9 to 3.9 ms on titan.
-
-**What Resolved #468 does for it.** A step takes the entries its time holds at what a key has cost
-([Resolved #468](resolved/ordered-index-steps-by-their-cost.md)), and the copy is in what a key costs, learned
-over all of a step's holds: the first read after the load at 256 KiB logs passed 100 µs on titan once at most, where
-140 a read had. But an index of hundreds of maps copies sixteen of each even at a step's fewest, about 4,300 entries at
-270: there #468 made each hold shorter (titan's mean step 2,292 µs to 347) but more of them pass 100 µs (2,842 a read
-against about 200) and a read costs 1.4 times the cpu on titan and 2.1 on europa.
-
-**Established by running it**, in process on europa and titan (2026-12-11, the lab branch `i468-lab`, a print of each
-hold past 100 µs with its range's copy). Not established: how many open generations a node's index holds under a real
-write load. X21's titan pages leg peaked at 18; the side cluster `m27` wrote nothing to its declared table while it
-read it, so it never met this.
-
-**Fix direction:** copy the range's least entries over every map together, a merge of the maps' cursors on the loop
-before any await, so a copy is about what the range can answer whatever its maps, in key order and needing no sort; or
-stop each map's copy at the least encoding another stopped short at, since the range answers nothing past it.
-
 ### 487. An ordered read's index steps on a Zen1 host still pass 100 µs on their own cpu a few times in a hundred thousand
 
 `shoal-core/src/server/shard/scan.rs` (`read_ordered`, `count_index_step`, `KeyCost`);
@@ -782,9 +749,9 @@ own cpu with no fault and no switch (`indexes.longest`): 1.5 µs a key, five tim
 in the mean. The captures keep only the longest step whole; the rest are a capture's sums.
 
 **Not established: what such a step spends its time on.** The captures count a step's keys, rows and cpu, not its
-parts. It is not the delta's copy (item 486): the side cluster's declared table took no write while it was read. A
+parts. It is not the delta's copy ([Resolved #486](resolved/ordered-range-merged-over-its-maps.md)): the side cluster's declared table took no write while it was read. A
 step that counts no key is a hold that finished no range: a range's first hold before it waits for a page (as item
-486's were in process), a chunk's placement, which is timed as an index step too, or a hand-out after the pace's wait.
+486's were in process, before [#486](resolved/ordered-range-merged-over-its-maps.md) merged a range's copy over its maps), a chunk's placement, which is timed as an index step too, or a hand-out after the pace's wait.
 Which, and what it did for 78 to 492 µs, is not known either.
 
 **Fix direction:** attribute first, with a lab branch that prints each index hold past 100 µs with its parts on the

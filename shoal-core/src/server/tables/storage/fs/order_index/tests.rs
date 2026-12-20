@@ -495,6 +495,113 @@ fn a_range_over_a_newer_maps_removals_answers_the_whole_range() {
     });
 }
 
+/// A range's copy of the delta is held to what it can answer however many maps hold the range: over 270 open
+/// generations of a sensor's days, each the next hundred as a load leaves them, and over 64 whose days interleave, a
+/// range of 256 or of 16 copies no more entries than its limit, where it copied every map's share
+/// ([item 486](../../../../../../../docs/src/appendix/resolved/ordered-range-merged-over-its-maps.md))
+#[test]
+fn a_ranges_copy_over_many_maps_is_held_to_what_it_can_answer() {
+    let dir = test_dir();
+    let maps = dir.path().to_path_buf();
+    LocalExecutor::default().run(async move {
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index");
+        // a sensor's 27,000 days, the next hundred in each of 270 generations, as a load leaves them
+        for generation in 0..270u32 {
+            for day in generation * 100..(generation + 1) * 100 {
+                index.put(&key(5, day), u64::from(day), &[9; 8], u64::from(generation) + 1).expect("a put");
+            }
+        }
+        // another sensor's 6,400 days over 64 generations, each every 64th day from its own offset
+        for generation in 0..64u32 {
+            for day in (generation..6_400u32).step_by(64) {
+                index.put(&key(7, day), u64::from(day), &[9; 8], u64::from(generation) + 271).expect("a put");
+            }
+        }
+        assert_eq!(index.figures().open_generations, 334, "every generation's map open");
+        // a range of 256 and one of 16 over each sensor, from its first day
+        let mut read = RangeRead::default();
+        for (sensor, maps_held) in [(5u64, 270usize), (7, 64)] {
+            for limit in [256usize, 16] {
+                index.range(&key(sensor, 0), &key(sensor + 1, 0), limit, &mut read).await.expect("a range");
+                let days: Vec<u64> = (0..read.len()).map(|at| read.id(at)).collect();
+                assert_eq!(days, (0..limit as u64).collect::<Vec<_>>(), "a range of {limit} over {maps_held} maps");
+                assert!(read.resume().is_some());
+                let copied = read.copied_len();
+                assert!(copied <= limit, "a range of {limit} over {maps_held} maps copied {copied} of their entries");
+            }
+        }
+        // and every day of each, in order, asked again from where each range stopped
+        for (sensor, days) in [(5u64, 27_000u64), (7, 6_400)] {
+            let all: Vec<u64> = whole(&index, &key(sensor, 0), &key(sensor + 1, 0), 256)
+                .await
+                .into_iter()
+                .map(|(_, id, _)| id)
+                .collect();
+            assert_eq!(all, (0..days).collect::<Vec<_>>(), "sensor {sensor}'s days");
+        }
+        index.close().await.expect("a close");
+    });
+}
+
+/// A range over many open maps answers the newest map's entry of each key, a newer map's removal shadowing an older
+/// map's entry or a run's, at any limit and in a snapshot: 120 generations of random puts and removals and of a few
+/// days overwritten in every one, the oldest committed to runs now and then, held to the model (item 486)
+#[test]
+fn a_range_over_many_maps_answers_the_newest_of_each_key() {
+    let dir = test_dir();
+    let maps = dir.path().to_path_buf();
+    LocalExecutor::default().run(async move {
+        let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index");
+        let mut model = Model::new();
+        let mut stream = Stream(0x2545_f491_4f6c_dd1d);
+        for generation in 1..=120u64 {
+            // a hundred puts or removals of three values' three hundred days
+            for op in 0..100u64 {
+                let (value, day) = (3 + stream.next() % 3, (stream.next() % 300) as u32);
+                let encoding = key(value, day);
+                if stream.next() % 10 < 7 {
+                    let id = value << 32 | u64::from(day);
+                    let cover = (generation * 1_000 + op).to_be_bytes().to_vec();
+                    index.put(&encoding, id, &cover, generation).expect("a put");
+                    model.insert(encoding, Some((id, cover)));
+                } else {
+                    index.remove(&encoding, generation).expect("a removal");
+                    model.insert(encoding, None);
+                }
+            }
+            // eight days overwritten in every generation, so every map holds them
+            for day in 0..8u32 {
+                let (encoding, id) = (key(4, day), 4u64 << 32 | u64::from(day));
+                let cover = generation.to_be_bytes().to_vec();
+                index.put(&encoding, id, &cover, generation).expect("an overwrite");
+                model.insert(encoding, Some((id, cover)));
+            }
+            // the oldest generations committed now and then, so runs lie under the open maps
+            if generation % 40 == 0 {
+                index.commit(Through::Generation(generation / 4)).await.expect("a commit");
+            }
+        }
+        assert_eq!(index.figures().open_generations, 90, "generations 31 to 120 open");
+        // the whole index at every limit, each range asked again from where the last stopped
+        let expected = live(&model);
+        for limit in [1usize, 10, 256, 4_096] {
+            assert_eq!(whole(&index, &[], &[0xff; 16], limit).await, expected, "a range of {limit}");
+        }
+        // one value's days alone, as a declared order's range asks
+        let one: Model = model.range(key(4, 0)..key(5, 0)).map(|(key, held)| (key.clone(), held.clone())).collect();
+        assert_eq!(whole(&index, &key(4, 0), &key(5, 0), 10).await, live(&one), "one value's days");
+        // a snapshot reads every live entry at once
+        let mut read = RangeRead::default();
+        let pinned = index.snapshot(&[], &[0xff; 16], &mut read).expect("a snapshot");
+        index.read_snapshot(pinned, &[], &[0xff; 16], &mut read).await.expect("its read");
+        let snapped: Vec<(Vec<u8>, u64, Vec<u8>)> =
+            (0..read.len()).map(|at| (read.key(at).to_vec(), read.id(at), read.cover(at).to_vec())).collect();
+        assert_eq!(snapped, expected, "a snapshot");
+        assert!(read.resume().is_none());
+        index.close().await.expect("a close");
+    });
+}
+
 /// A range read into buffers a range of as many entries filled before asks the allocator for nothing, over the
 /// delta's maps and a run's pages alike (item 462)
 #[test]
@@ -503,13 +610,17 @@ fn a_warmed_range_read_allocates_nothing() {
     let maps = dir.path().to_path_buf();
     LocalExecutor::default().run(async move {
         let index = OrderIndex::open(&maps, "Shard-0").await.expect("an index");
-        // a sensor's 2,000 days in a run, and every other one of them overwritten in the delta
+        // a sensor's 2,000 days in a run, every other one of them overwritten in one map of the delta and every third in
+        // the next, so a range merges two maps (item 486)
         for day in 0..2_000u32 {
             index.put(&key(5, day), u64::from(day), &[1; 8], 1).expect("a put");
         }
         index.commit(Through::All).await.expect("a commit");
         for day in (0..2_000u32).step_by(2) {
             index.put(&key(5, day), u64::from(day) + 1, &[2; 8], 2).expect("an overwrite");
+        }
+        for day in (0..2_000u32).step_by(3) {
+            index.put(&key(5, day), u64::from(day) + 2, &[3; 8], 3).expect("an overwrite");
         }
         // a first range fills the buffers and caches the run's pages it reads
         let (lower, upper) = (key(5, 0), key(6, 0));

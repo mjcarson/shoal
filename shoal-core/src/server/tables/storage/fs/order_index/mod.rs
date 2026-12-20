@@ -46,6 +46,7 @@ pub use merge::{FAN_IN, STEP};
 use glommio::sync::Semaphore;
 use lru::LruCache;
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 use std::ops::{Bound, Deref};
@@ -305,11 +306,15 @@ pub struct RangeRead {
     copied_keys: Vec<u8>,
     /// Their covers
     copied_covers: Vec<u8>,
-    /// Each copied entry
+    /// Each copied entry, in key order, the newest map's of each key alone
     copied: Vec<Copied>,
-    /// The highest encoding every map was copied to
+    /// The maps' cursors the copy merges, a heap least first, kept for the next range so a copy over many maps
+    /// allocates none
+    /// ([item 486](../../../../../../../docs/src/appendix/resolved/ordered-range-merged-over-its-maps.md))
+    heads: Vec<MapHead>,
+    /// The last encoding copied, when the copy stopped with more of the range in a map
     horizon: Vec<u8>,
-    /// Whether a map's share stopped short of the range, so the horizon bounds what is answered
+    /// Whether the copy stopped short of the range, so the horizon bounds what is answered
     horizon_set: bool,
     /// The encoding being taken, copied so the run cursors can move past it
     taken: Vec<u8>,
@@ -402,10 +407,22 @@ struct Copied {
     cover: (u32, u32),
     /// Its partition's identity, if it is live
     id: u64,
-    /// Its map's precedence, 0 the newest
-    rank: u32,
     /// Whether it is a removal
     removed: bool,
+}
+
+/// Where a range's copy is in one of the delta's maps: the map, and its cursor at the least of its entries not yet
+/// taken, which lies within the range
+/// ([item 486](../../../../../../../docs/src/appendix/resolved/ordered-range-merged-over-its-maps.md))
+#[derive(Debug, Clone, Copy)]
+struct MapHead {
+    /// The map, by its place among the delta's maps: a later place is a newer map
+    map: u32,
+    /// The entry of the map it is at
+    cursor: Cursor,
+    /// Whether it is still at the map's first entry, whose encoding the map keeps a copy of, so ordering it reads
+    /// none of the map's leaves
+    first: bool,
 }
 
 impl RangeRead {
@@ -497,6 +514,7 @@ impl RangeRead {
         self.copied_keys.clear();
         self.copied_covers.clear();
         self.copied.clear();
+        self.heads.clear();
         self.horizon.clear();
         self.horizon_set = false;
         self.taken.clear();
@@ -525,6 +543,7 @@ impl RangeRead {
             + self.copied_keys.capacity()
             + self.copied_covers.capacity()
             + self.copied.capacity() * size_of::<Copied>()
+            + self.heads.capacity() * size_of::<MapHead>()
             + self.horizon.capacity()
             + self.taken.capacity()
             + self.cursors.capacity() * size_of::<RangeCursor>()
@@ -1507,12 +1526,14 @@ impl OrderIndex {
     /// removal passed over
     ///
     /// The delta is copied and the runs taken before anything is awaited, so an apply, a commit or a
-    /// merge under the range changes nothing it reads. Each map is copied until it has given as many live
-    /// entries as the range answers or as many removals as it passes over, never more
-    /// ([item 462](../../../../../../../docs/src/appendix/resolved/ordered-range-copy-held-to-its-answer.md)),
-    /// and the range stops at the least encoding a map was copied to that has more past it, saying where to
-    /// ask again (`RangeRead::resume`): past it a run's entry could be shadowed by a delta's entry the
-    /// range never copied. It stops too once it has passed over its share of removals.
+    /// merge under the range changes nothing it reads. The copy is held to what the range can answer
+    /// ([item 462](../../../../../../../docs/src/appendix/resolved/ordered-range-copy-held-to-its-answer.md)):
+    /// the maps are copied merged, the newest map's entry of each encoding, until the copy holds as many live
+    /// entries as the range answers or as many removals as it passes over, however many maps hold the range
+    /// ([item 486](../../../../../../../docs/src/appendix/resolved/ordered-range-merged-over-its-maps.md)),
+    /// and a copy that stopped with more of the range in a map stops the range at the last encoding it copied,
+    /// saying where to ask again (`RangeRead::resume`): past it a run's entry could be shadowed by a delta's
+    /// entry the range never copied. It stops too once it has passed over its share of removals.
     ///
     /// # Arguments
     ///
@@ -1567,12 +1588,17 @@ impl OrderIndex {
         self.finish_range(pinned, lower, upper, usize::MAX / 2, u64::MAX, out).await
     }
 
-    /// A range's first step: every map's share of it copied and the runs pinned, with nothing awaited
+    /// A range's first step: the delta's maps' share of it copied, merged, and the runs pinned, with nothing awaited
     ///
-    /// A map's share is as many live entries as the range hands back and as many removals as it passes over,
-    /// whichever it reaches first: the range can answer no more of it, and a map stopped short bounds what the
-    /// range answers, so a share smaller than the range could use only ends the range sooner
-    /// ([item 462](../../../../../../../docs/src/appendix/resolved/ordered-range-copy-held-to-its-answer.md)).
+    /// The maps are merged by their cursors, the least encoding at their heads taken in turn and the newest map's entry
+    /// of it copied, every older map's passed over, until the copy holds as many live entries as the range hands back or
+    /// as many removals as it passes over: the range answers or counts every one of them, so it can take no more of the
+    /// delta whatever its maps, and the copy comes out in key order, one entry a key, with nothing to sort
+    /// ([item 486](../../../../../../../docs/src/appendix/resolved/ordered-range-merged-over-its-maps.md)). A copy that
+    /// stopped with more of the range at a head bounds what the range answers to the last encoding it copied. The copies
+    /// each map keeps of its least and greatest encodings rule it in or out, start a map wholly at or above the lower
+    /// bound at its first entry and order its head there, so only a map the lower bound falls inside is searched and
+    /// only a map the copy takes from has its leaves read.
     ///
     /// Returns none for a range that holds nothing to read.
     ///
@@ -1595,48 +1621,73 @@ impl OrderIndex {
         if lower >= upper || limit == 0 {
             return None;
         }
-        // the runs as they stand, and every map's share of the range copied, in one step
+        // a range passes over one removal at least, so a copy that stops has always copied the encoding it bounds by
+        let max_removed = max_removed.max(1);
+        // the runs as they stand, and the maps' merged share of the range copied, in one step
         let runs = self.runs.borrow().clone();
-        let mut horizon = false;
-        {
-            let deltas = self.deltas.borrow();
-            for (rank, map) in deltas.maps.iter().rev().enumerate() {
-                // its entries from the lower bound, up to the upper one, or until it has given as many live entries
-                // as the range hands back or as many removals as it passes over (item 462)
-                let mut cursor = map.entries.seek(Bound::Included(lower));
-                let (mut live, mut removed) = (0usize, 0usize);
-                let mut last: Option<&[u8]> = None;
-                while let Some((key, value)) = map.entries.at(cursor) {
-                    if key.as_bytes() >= upper || live == limit || removed == max_removed {
-                        break;
-                    }
-                    copy_entry(out, key.as_bytes(), value, rank);
-                    match value {
-                        OrderValue::Live { .. } => live += 1,
-                        OrderValue::Removed => removed += 1,
-                    }
-                    last = Some(key.as_bytes());
-                    cursor = map.entries.next(cursor);
-                }
-                // more of the range past where it stopped, which only a share reached leaves
-                let more = map.entries.at(cursor).is_some_and(|(key, _)| key.as_bytes() < upper);
-                // a map with more past its share bounds what the range may answer
-                if let (true, Some(last)) = (more, last) {
-                    if !horizon || last < out.horizon.as_slice() {
-                        out.horizon.clear();
-                        out.horizon.extend_from_slice(last);
-                        horizon = true;
-                    }
+        let deltas = self.deltas.borrow();
+        let maps = deltas.maps.as_slice();
+        // each map's first entry at or above the lower bound that lies below the upper one, a heap of them least first,
+        // in the buffer the caller keeps
+        let mut heads = std::mem::take(&mut out.heads);
+        heads.clear();
+        for (place, map) in maps.iter().enumerate() {
+            // a map wholly above the range or wholly below its lower bound holds none of it, and one wholly at or above
+            // the lower bound begins at its first entry: only a map the lower bound falls inside is searched (item 486)
+            let Some(least) = map.entries.first_key().map(OrderKey::as_bytes) else {
+                continue;
+            };
+            if least >= upper {
+                continue;
+            }
+            // truncation cannot happen: an index holds far fewer maps than a u32 counts
+            #[allow(clippy::cast_possible_truncation)]
+            let place = place as u32;
+            if least >= lower {
+                // its first entry, which lies below the upper bound
+                heads.push(MapHead { map: place, cursor: map.entries.start(), first: true });
+            } else if map.entries.last_key().is_some_and(|last| last.as_bytes() >= lower) {
+                // the lower bound falls inside it: its first entry at or above the bound, if that is below the upper
+                let cursor = map.entries.seek(Bound::Included(lower));
+                if map.entries.at(cursor).is_some_and(|(key, _)| key.as_bytes() < upper) {
+                    heads.push(MapHead { map: place, cursor, first: false });
                 }
             }
         }
-        // the copies in key order, the newest map's of each key alone
-        {
-            let RangeRead { copied, copied_keys, .. } = &mut *out;
-            let key = |entry: &Copied| &copied_keys[entry.key.0 as usize..entry.key.1 as usize];
-            copied.sort_unstable_by(|a, b| key(a).cmp(key(b)).then(a.rank.cmp(&b.rank)));
-            copied.dedup_by(|later, kept| key(later) == key(kept));
+        for at in (0..heads.len() / 2).rev() {
+            sift_down(maps, &mut heads, at);
         }
+        // the least encoding at the heads in turn, until the copy holds what the range can use (item 486)
+        let (mut live, mut removed, mut horizon) = (0usize, 0usize, false);
+        while let Some(first) = heads.first().copied() {
+            // stopped with more of the range at a head, past which the range answers nothing
+            if live == limit || removed == max_removed {
+                let RangeRead { copied, copied_keys, horizon: bound, .. } = &mut *out;
+                if let Some(last) = copied.last() {
+                    bound.clear();
+                    bound.extend_from_slice(&copied_keys[last.key.0 as usize..last.key.1 as usize]);
+                    horizon = true;
+                }
+                break;
+            }
+            // the newest map's entry of the least encoding, copied
+            let Some((key, value)) = maps[first.map as usize].entries.at(first.cursor) else {
+                break;
+            };
+            let key = key.as_bytes();
+            copy_entry(out, key, value);
+            match value {
+                OrderValue::Live { .. } => live += 1,
+                OrderValue::Removed => removed += 1,
+            }
+            // and every head at it moved past it, the older maps' entries of it shadowed by the one copied
+            while heads.first().is_some_and(|head| head_key(maps, head) == key) {
+                advance_first(maps, &mut heads, upper);
+            }
+        }
+        // the heap's buffer kept for the next range
+        heads.clear();
+        out.heads = heads;
         out.horizon_set = horizon;
         Some(PinnedRuns(runs))
     }
@@ -2482,8 +2533,7 @@ impl OrderIndex {
 /// * `out` - The range
 /// * `key` - Its encoding
 /// * `value` - What it says
-/// * `rank` - Its map's precedence, 0 the newest
-fn copy_entry(out: &mut RangeRead, key: &[u8], value: &OrderValue, rank: usize) {
+fn copy_entry(out: &mut RangeRead, key: &[u8], value: &OrderValue) {
     // its encoding and cover after the last copy's
     let key_start = out.copied_keys.len();
     out.copied_keys.extend_from_slice(key);
@@ -2495,15 +2545,94 @@ fn copy_entry(out: &mut RangeRead, key: &[u8], value: &OrderValue, rank: usize) 
         }
         OrderValue::Removed => (0, true),
     };
-    // truncation cannot happen: a range copies a bounded share of bounded entries from a few maps
+    // truncation cannot happen: a range copies what it can answer of bounded entries
     #[allow(clippy::cast_possible_truncation)]
     out.copied.push(Copied {
         key: (key_start as u32, out.copied_keys.len() as u32),
         cover: (cover_start as u32, out.copied_covers.len() as u32),
         id,
-        rank: rank as u32,
         removed,
     });
+}
+
+/// The encoding a range's head in a map is at: a head stays in its heap only while its map has an entry there
+///
+/// # Arguments
+///
+/// * `maps` - The delta's maps
+/// * `head` - The head
+fn head_key<'a>(maps: &'a [DeltaMap], head: &MapHead) -> &'a [u8] {
+    // the copy the map keeps of its least while the head is at its first entry, or its entry at the cursor
+    let entries = &maps[head.map as usize].entries;
+    let key = if head.first { entries.first_key() } else { entries.at(head.cursor).map(|(key, _)| key) };
+    key.map_or(&[], OrderKey::as_bytes)
+}
+
+/// Whether one head comes before another in a range's merge: the lesser encoding, or of one encoding the newer map's
+///
+/// # Arguments
+///
+/// * `maps` - The delta's maps
+/// * `a` - The one head
+/// * `b` - The other
+fn head_before(maps: &[DeltaMap], a: &MapHead, b: &MapHead) -> bool {
+    // by encoding, then the later place first
+    match head_key(maps, a).cmp(head_key(maps, b)) {
+        Ordering::Less => true,
+        Ordering::Greater => false,
+        Ordering::Equal => a.map > b.map,
+    }
+}
+
+/// Move a head down a heap of a range's heads until neither of its children comes before it
+/// ([item 486](../../../../../../../docs/src/appendix/resolved/ordered-range-merged-over-its-maps.md))
+///
+/// # Arguments
+///
+/// * `maps` - The delta's maps
+/// * `heads` - The heap
+/// * `at` - The head's place in it
+fn sift_down(maps: &[DeltaMap], heads: &mut [MapHead], mut at: usize) {
+    loop {
+        // the child that comes first, if either does before the head
+        let left = 2 * at + 1;
+        if left >= heads.len() {
+            return;
+        }
+        let right = left + 1;
+        let child = if right < heads.len() && head_before(maps, &heads[right], &heads[left]) {
+            right
+        } else {
+            left
+        };
+        if !head_before(maps, &heads[child], &heads[at]) {
+            return;
+        }
+        heads.swap(at, child);
+        at = child;
+    }
+}
+
+/// Move a range's first head past its entry: on to its map's next entry if that lies below the upper bound, or out of
+/// the heap; while one map keeps holding the least encoding this costs two comparisons an entry
+///
+/// # Arguments
+///
+/// * `maps` - The delta's maps
+/// * `heads` - The heap, not empty
+/// * `upper` - The range's upper bound, exclusive
+fn advance_first(maps: &[DeltaMap], heads: &mut Vec<MapHead>, upper: &[u8]) {
+    // its map's next entry within the range, or the heap's last head in its place
+    let entries = &maps[heads[0].map as usize].entries;
+    let next = entries.next(heads[0].cursor);
+    if entries.at(next).is_some_and(|(key, _)| key.as_bytes() < upper) {
+        heads[0].cursor = next;
+        heads[0].first = false;
+    } else {
+        heads.swap_remove(0);
+    }
+    // and the heap made whole again from its top
+    sift_down(maps, heads, 0);
 }
 
 /// Give a map's leaves back to its index's pool a few at a time, giving the shard up within the budget

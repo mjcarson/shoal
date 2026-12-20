@@ -1872,7 +1872,7 @@ nodes:
       - integration: "`a_cluster_answers_no_listing_before_its_activation` has its listing below the version refused within a few seconds, and passes every workspace run at six threads in `/optane/shoal-target`"
   - id: "I486"
     title: "Item 486: a range over an index of many open generations copies every map's share, past 100 µs a step from a few maps on a Zen1 core"
-    docs: ["../../../appendix/known-issues.md#486-a-range-over-an-index-of-many-open-generations-copies-every-maps-share-past-100-µs-a-step-from-a-few-maps-on-a-zen1-core"]
+    docs: ["../../../appendix/resolved/ordered-range-merged-over-its-maps.md"]
     description:
       why: "A range copies each delta map's share before it awaits anything and sorts the copies, so a step's copy is its maps times its limit: right after a load, 6 to 9 open generations made a range's first hold copy 1,644 to 2,304 entries in 223 to 416 µs on titan, and 223 to 276 made 16,000 to 23,500, 1.1 to 1.3 ms on europa and 2.9 to 3.9 ms on titan."
       what: "An ordered page's step copies about what its range can answer however many open generations its index holds, so no step's copy holds a Zen1 core past 100 µs."
