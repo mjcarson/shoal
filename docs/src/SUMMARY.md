@@ -813,6 +813,8 @@
   - [482. Standalone updates judged in turn](appendix/resolved/updates-judged-in-turn.md)
   - [483. An upgrade judged against the others](appendix/resolved/upgrade-judged-against-the-others.md)
   - [484. An order index's page reads counted](appendix/resolved/order-index-page-reads-counted.md)
+  - [485. A merge's quarantine waited for by its count](appendix/resolved/merge-quarantine-waited-by-its-count.md)
+  - [496. An unreadable copy installed whatever its digest](appendix/resolved/unreadable-copy-installed-whatever-its-digest.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)
 - [Review, August 2026](appendix/review-2026-08.md)
 - [Glossary](appendix/glossary.md)

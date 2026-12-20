@@ -335,18 +335,34 @@ pub struct Verdict {
 /// too few verified copies - the outcome is unresolved: nothing more is quarantined, nothing is
 /// installed, and the digests are the evidence ([F44](../../../../docs/src/features/repair.md)).
 ///
+/// A copy that stalled on a partition it could not read, or that is held quarantined as
+/// unreadable, is a target without a judgement: its report is neither trusted nor tallied, since
+/// a digest of its resident rows may never have read the record that failed, and it is
+/// installed from the trusted copies
+/// ([Resolved #496](../../../../docs/src/appendix/resolved/unreadable-copy-installed-whatever-its-digest.md)).
+///
 /// # Arguments
 ///
 /// * `members` - Every member of the group
 /// * `scrub` - What the scrub came to
 /// * `source` - The node the operator named as trusted, if one
+/// * `unreadable` - The members whose copy is held quarantined as unreadable
 #[must_use]
-pub fn judge(members: &[ShardAddr], scrub: &ScrubOutcome, source: Option<NodeId>) -> Verdict {
+pub fn judge(
+    members: &[ShardAddr],
+    scrub: &ScrubOutcome,
+    source: Option<NodeId>,
+    unreadable: &[ShardAddr],
+) -> Verdict {
     let mut quarantine: Vec<(ShardAddr, QuarantineReason)> = Vec::new();
     let mut invalid: Vec<ShardAddr> = Vec::new();
     let mut verified: BTreeMap<ShardAddr, DigestReport> = BTreeMap::new();
-    // the invalid copies are quarantined on the evidence of their own checksums
+    // the invalid copies are quarantined on the evidence of their own checksums; an unreadable
+    // copy's report is not judged at all, since it says nothing of the record that failed
     for (member, report) in &scrub.reports {
+        if unreadable.contains(member) {
+            continue;
+        }
         match report {
             Ok(report) if report.integrity == DigestIntegrity::Verified => {
                 verified.insert(*member, *report);
@@ -358,10 +374,13 @@ pub fn judge(members: &[ShardAddr], scrub: &ScrubOutcome, source: Option<NodeId>
             Err(_) => {}
         }
     }
-    // a copy that stalled on an unreadable partition said so itself, and is repaired as soon
-    // as a trusted digest is there to repair it from
-    for member in &scrub.stalled {
-        quarantine.push((*member, QuarantineReason::Unreadable));
+    // a copy that stalled on an unreadable partition said so itself, and one a merge could not
+    // read a record of was quarantined for it; either is repaired as soon as a trusted digest is
+    // there to repair it from, and named once if it is both
+    for member in scrub.stalled.iter().chain(unreadable) {
+        if !quarantine.iter().any(|(quarantined, _)| quarantined == member) {
+            quarantine.push((*member, QuarantineReason::Unreadable));
+        }
     }
     let summaries: Vec<(ShardAddr, DigestSummary)> = verified
         .iter()
@@ -494,7 +513,7 @@ mod tests {
             stalled: Vec::new(),
         };
         // clean
-        let verdict = judge(&members, &scrub([(7, 0), (7, 0), (7, 0)]), None);
+        let verdict = judge(&members, &scrub([(7, 0), (7, 0), (7, 0)]), None, &[]);
         assert_eq!(
             verdict.outcome,
             RepairOutcome::Clean {
@@ -504,7 +523,7 @@ mod tests {
         assert!(verdict.quarantine.is_empty());
         assert_eq!(verdict.trusted, Some(7));
         // one divergent
-        let verdict = judge(&members, &scrub([(7, 0), (7, 0), (9, 0)]), None);
+        let verdict = judge(&members, &scrub([(7, 0), (7, 0), (9, 0)]), None, &[]);
         assert_eq!(
             verdict.quarantine,
             vec![(members[2], QuarantineReason::Divergent)]
@@ -512,14 +531,14 @@ mod tests {
         assert!(matches!(verdict.outcome, RepairOutcome::Divergent { .. }));
         assert_eq!(verdict.trusted_members, vec![members[0], members[1]]);
         // one invalid, the rest agreeing
-        let verdict = judge(&members, &scrub([(7, 0), (0, 2), (7, 0)]), None);
+        let verdict = judge(&members, &scrub([(7, 0), (0, 2), (7, 0)]), None, &[]);
         assert_eq!(
             verdict.quarantine,
             vec![(members[1], QuarantineReason::Checksum)]
         );
         assert_eq!(verdict.trusted, Some(7));
         // a three way split: unresolved, nothing quarantined, the digests kept
-        let verdict = judge(&members, &scrub([(1, 0), (2, 0), (3, 0)]), None);
+        let verdict = judge(&members, &scrub([(1, 0), (2, 0), (3, 0)]), None, &[]);
         assert!(verdict.quarantine.is_empty());
         assert_eq!(verdict.trusted, None);
         match &verdict.outcome {
@@ -530,14 +549,14 @@ mod tests {
             other => panic!("a split was judged {other:?}"),
         }
         // one invalid and two disagreeing: unresolved, the invalid one still quarantined
-        let verdict = judge(&members, &scrub([(1, 0), (2, 0), (0, 1)]), None);
+        let verdict = judge(&members, &scrub([(1, 0), (2, 0), (0, 1)]), None, &[]);
         assert_eq!(
             verdict.quarantine,
             vec![(members[2], QuarantineReason::Checksum)]
         );
         assert!(matches!(verdict.outcome, RepairOutcome::Unresolved { .. }));
         // the operator's source decides a split
-        let verdict = judge(&members, &scrub([(1, 0), (2, 0), (3, 0)]), Some(nodes[0]));
+        let verdict = judge(&members, &scrub([(1, 0), (2, 0), (3, 0)]), Some(nodes[0]), &[]);
         assert_eq!(verdict.trusted, Some(1));
         assert_eq!(
             verdict.quarantine,
@@ -547,7 +566,7 @@ mod tests {
             ]
         );
         // a source whose own copy is invalid establishes nothing
-        let verdict = judge(&members, &scrub([(0, 1), (2, 0), (3, 0)]), Some(nodes[0]));
+        let verdict = judge(&members, &scrub([(0, 1), (2, 0), (3, 0)]), Some(nodes[0]), &[]);
         assert_eq!(verdict.trusted, None);
         assert!(matches!(verdict.outcome, RepairOutcome::Unresolved { .. }));
         // a member that never reported is neither trusted nor quarantined, and two of three
@@ -556,14 +575,14 @@ mod tests {
         partial
             .reports
             .insert(members[2], Err("no report".to_string()));
-        let verdict = judge(&members, &partial, None);
+        let verdict = judge(&members, &partial, None, &[]);
         assert_eq!(verdict.trusted, Some(7));
         assert!(verdict.quarantine.is_empty());
         // a member whose copy stalled on an unreadable partition is a target without a
         // judgement, repaired from the two that agree (item 160)
         let mut stalled = partial.clone();
         stalled.stalled.push(members[2]);
-        let stalled_verdict = judge(&members, &stalled, None);
+        let stalled_verdict = judge(&members, &stalled, None, &[]);
         assert_eq!(stalled_verdict.trusted, Some(7));
         assert_eq!(
             stalled_verdict.quarantine,
@@ -584,6 +603,62 @@ mod tests {
             },
             "a missing report is named, not judged"
         );
+    }
+
+    /// A copy held quarantined as unreadable is installed whatever its digest says (item 496)
+    ///
+    /// A merge that could not read a record quarantines its copy as unreadable, while the copy's
+    /// resident rows may still give the trusted digest. Judged by that digest the copy was clean,
+    /// its quarantine was lifted with nothing installed, and the merge met the record again at
+    /// every retry. Now the copy is a target without a judgement: neither trusted nor tallied,
+    /// quarantined as unreadable and installed from the copies that agree; a verify after the
+    /// install, given no unreadable copy, judges it by its digest again.
+    #[test]
+    fn a_copy_held_unreadable_is_installed_whatever_its_digest() {
+        // the members in node order, since the verdict lists them so
+        let mut nodes: Vec<NodeId> = (0..3).map(|_| NodeId(Uuid::new_v4())).collect();
+        nodes.sort();
+        let members: Vec<ShardAddr> = nodes.iter().map(|node| ShardAddr::new(*node, 0)).collect();
+        // every copy reports the same verified digest, the unreadable one too
+        let scrub = ScrubOutcome {
+            op: Uuid::new_v4(),
+            boundary: 10,
+            log_id: {
+                use openraft::vote::RaftLeaderId as _;
+                openraft::LogId::new(crate::server::wal::LeaderId::new(1, members[0]), 10)
+            },
+            reports: members
+                .iter()
+                .map(|member| (*member, Ok(report(7, 0))))
+                .collect::<BTreeMap<_, _>>(),
+            stalled: Vec::new(),
+        };
+        // judged with the unreadable copy named: a target, not trusted, and the group divergent
+        let verdict = judge(&members, &scrub, None, &[members[2]]);
+        assert_eq!(verdict.trusted, Some(7));
+        assert_eq!(
+            verdict.quarantine,
+            vec![(members[2], QuarantineReason::Unreadable)]
+        );
+        assert_eq!(verdict.trusted_members, vec![members[0], members[1]]);
+        assert!(matches!(verdict.outcome, RepairOutcome::Divergent { .. }));
+        // one both stalled and held unreadable is named once
+        let mut stalled = scrub.clone();
+        stalled.stalled.push(members[2]);
+        let verdict = judge(&members, &stalled, None, &[members[2]]);
+        assert_eq!(
+            verdict.quarantine,
+            vec![(members[2], QuarantineReason::Unreadable)]
+        );
+        // the verify after the install names none, and the copy is clean by its digest
+        let verdict = judge(&members, &scrub, None, &[]);
+        assert_eq!(
+            verdict.outcome,
+            RepairOutcome::Clean {
+                unreported: Vec::new()
+            }
+        );
+        assert_eq!(verdict.trusted_members, members);
     }
 }
 
@@ -629,6 +704,10 @@ pub struct DriverContext<D: ShoalDatabase> {
     pub volatile: bool,
     /// How long one snapshot transfer may take
     pub snapshot_timeout: Duration,
+    /// The members whose copy of the group the map holds quarantined as unreadable, which the
+    /// first judgement installs whatever their digests say
+    /// ([Resolved #496](../../../../docs/src/appendix/resolved/unreadable-copy-installed-whatever-its-digest.md))
+    pub unreadable: Vec<ShardAddr>,
 }
 
 /// How many times a cut is taken again for a receiver whose checkpoint is past it
@@ -927,7 +1006,7 @@ async fn drive_group_inner<D: ShoalDatabase>(
     )
     .await?;
     // the judgement, and the quarantines it names
-    let verdict = judge(&context.members, &scrub, context.source);
+    let verdict = judge(&context.members, &scrub, context.source, &context.unreadable);
     for (member, reason) in &verdict.quarantine {
         event!(Level::WARN, msg = "quarantining a copy", op = %context.op, group = %context.group, member = %member, reason = reason.as_str());
         context
@@ -1062,7 +1141,9 @@ async fn drive_group_inner<D: ShoalDatabase>(
         context.timeout,
     )
     .await?;
-    let after = judge(&context.members, &second, context.source);
+    // the install replaced the archives that held what could not be read, so every copy is
+    // judged by its digest now
+    let after = judge(&context.members, &second, context.source, &[]);
     // a copy that now holds the trusted digest, verified, is no longer divergent
     let mut lifted = Vec::new();
     if after.trusted.is_some() {
@@ -1371,6 +1452,22 @@ where
                 }
                 replication.driving.insert((record.op, *group));
                 event!(Level::INFO, msg = "driving a group's repair", op = %record.op, group = %group, mode = record.mode.as_str(), release = record.release);
+                // the members whose copy of the group is committed unreadable: a merge or an
+                // apply could not read one of its records, which its digest of resident rows
+                // may never have read (item 496)
+                let unreadable: Vec<ShardAddr> = slot
+                    .spec
+                    .members
+                    .iter()
+                    .filter(|member| {
+                        map.members.get(&member.node).is_some_and(|record| {
+                            record.quarantined.iter().any(|copy| {
+                                copy.group == *group && copy.reason == QuarantineReason::Unreadable
+                            })
+                        })
+                    })
+                    .copied()
+                    .collect();
                 let context = DriverContext {
                     raft,
                     network: replication.network.clone(),
@@ -1389,6 +1486,7 @@ where
                     loop_tx: loop_tx.clone(),
                     volatile: slot.store.is_volatile(),
                     snapshot_timeout,
+                    unreadable,
                 };
                 glommio::spawn_local(drive_group(context)).detach();
             }

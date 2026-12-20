@@ -26152,6 +26152,28 @@ async fn a_plain_insert_over_a_corrupt_record_merges_without_reading_it() -> Res
     Ok(())
 }
 
+/// What one look at a node's `GROUPS` view saw of its quarantines and what follows them (item 485)
+///
+/// The view's `quarantined` counts the copies quarantined now, which a repair lifts again. Its
+/// integrity counts every copy quarantined and every record that failed its checksum since the
+/// node started, and its snapshots every install, so a run of looks says whether a quarantine
+/// came and went between two of them or never came.
+///
+/// # Arguments
+///
+/// * `view` - The node's `GROUPS` view
+/// * `since` - When the looks began
+fn quarantine_look(view: &serde_json::Value, since: std::time::Instant) -> serde_json::Value {
+    // the time since the looks began, then the counts now and since the start
+    serde_json::json!({
+        "ms": u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "quarantined": view["quarantined"],
+        "ever_quarantined": view["integrity"]["quarantined"],
+        "checksum_failures": view["integrity"]["checksum_failures"],
+        "installed": view["snapshots"]["installed"],
+    })
+}
+
 /// A segment compaction that has to merge onto a corrupt record has its copy repaired (item 166)
 ///
 /// A merge loads the archived copy of a partition whose fold needs it, as an update's does.
@@ -26166,6 +26188,15 @@ async fn a_plain_insert_over_a_corrupt_record_merges_without_reading_it() -> Res
 /// it has applied the update, so the copy is shown unquarantined before the merge runs. Before
 /// [O150](../../docs/src/appendix/optimizations.md#o150-a-merge-reads-the-archived-record-of-every-partition-an-insert-replaces-whole)
 /// the row reached the merge's read with an insert, which a merge no longer reads under.
+///
+/// The quarantine is waited on by the follower's count of copies ever quarantined: a look at
+/// the copies quarantined now, taken every 500 ms and three commands, missed one the leader
+/// lifted within a second under a workspace's load
+/// ([Resolved #485](../../docs/src/appendix/resolved/merge-quarantine-waited-by-its-count.md)).
+/// It was lifted that soon because the leader's repair judged the copy clean by the digest of
+/// its resident rows and installed nothing, so the merge retried on the corrupt record for good;
+/// the row now asks for the install and for the follower's checkpoint past every later write
+/// ([Resolved #496](../../docs/src/appendix/resolved/unreadable-copy-installed-whatever-its-digest.md)).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_segment_merge_onto_a_corrupt_record_has_its_copy_repaired() -> Result<(), FixtureError> {
     let mut cluster = Cluster::builder()
@@ -26237,13 +26268,27 @@ async fn a_segment_merge_onto_a_corrupt_record_has_its_copy_repaired() -> Result
         0,
         "the update's apply read the record the fault kept resident"
     );
+    // how many copies the follower has ever quarantined, and how many snapshots it has
+    // installed, before the merges go: counts that only rise
+    let before = groups_of(&mut cluster, follower)?;
+    let quarantined_before = before["integrity"]["quarantined"].as_u64().unwrap_or(0);
+    let installed_before = before["snapshots"]["installed"].as_u64().unwrap_or(0);
     // let the merges go: the update's merge reads the corrupt record and quarantines the copy
     cluster.node_mut(follower).command("RELEASE_COMPACTION")?;
+    let released = std::time::Instant::now();
+    // every look the wait takes, so a failure says what the follower held at each (item 485)
+    let mut looks = Vec::new();
+    // waited on by the copies ever quarantined, never by the copies quarantined now: a repair
+    // lifts the quarantine again, 0.5 to 1.1 s after it was set where it installed nothing
+    // (item 496), and a loaded host's looks, 500 ms and three commands apart, can fall either
+    // side of that (item 485)
     let quarantined = {
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         loop {
             compact_now(&mut cluster, follower, "Note")?;
-            if groups_of(&mut cluster, follower)?["quarantined"] == 1 {
+            let view = groups_of(&mut cluster, follower)?;
+            looks.push(quarantine_look(&view, released));
+            if view["integrity"]["quarantined"].as_u64().unwrap_or(0) > quarantined_before {
                 break true;
             }
             if std::time::Instant::now() > deadline {
@@ -26253,7 +26298,8 @@ async fn a_segment_merge_onto_a_corrupt_record_has_its_copy_repaired() -> Result
     };
     assert!(
         quarantined,
-        "the merge's corrupt record never quarantined its copy"
+        "the merge's corrupt record never quarantined its copy: {looks:#?}\n{}",
+        groups_of(&mut cluster, follower)?
     );
     assert_eq!(
         cluster.node(follower).failure(),
@@ -26262,6 +26308,28 @@ async fn a_segment_merge_onto_a_corrupt_record_has_its_copy_repaired() -> Result
     );
     // repaired with nobody asking, after which the follower compacts again
     wait_member_quarantined(&mut cluster, follower, false, Duration::from_secs(120))?;
+    // by an install from the leader: only an unreadable copy is repaired without an operator, so
+    // the quarantine counted was the merge's own report, not an archive pass's checksum failure
+    let repaired = {
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        loop {
+            let view = groups_of(&mut cluster, follower)?;
+            if view["quarantined"] == 0
+                && view["snapshots"]["installed"].as_u64().unwrap_or(0) > installed_before
+            {
+                break true;
+            }
+            if std::time::Instant::now() > deadline {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    assert!(
+        repaired,
+        "the follower's quarantined copy was never repaired by an install: {looks:#?}\n{}",
+        groups_of(&mut cluster, follower)?
+    );
     let addr_f = cluster.node(follower).endpoints.client.to_string();
     wait_note_routed(&addr_f, corrupted, "updated-over", Duration::from_secs(20)).await?;
     for key in 35_060..35_090u64 {
@@ -26273,7 +26341,11 @@ async fn a_segment_merge_onto_a_corrupt_record_has_its_copy_repaired() -> Result
         )
         .await?;
     }
-    wait_checkpointed(&mut cluster, follower, "Note", Duration::from_secs(60))?;
+    // and the follower's merges went on past them all: the merge that met the corrupt record
+    // finished once the install replaced it, rather than holding every later merge of the
+    // table on its shard behind its retries for good (item 496)
+    let written = applied(&mut cluster, leader)?;
+    wait_checkpoint_past(&mut cluster, &[follower], &group, written, Duration::from_secs(60))?;
     wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
     for id in 0..3 {
         assert_eq!(cluster.node(id).failure(), None, "node {id} died");

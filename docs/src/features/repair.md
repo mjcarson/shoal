@@ -148,6 +148,12 @@ copy **stalls**:
   again once its map has moved past it ([Resolved #469](../appendix/resolved/stalled-copies-asked-in-turn.md)). The
   judge makes every stalled member a target without comparing it, and it is installed from the
   leader like any target, restarted with no handle to stop if its start stalled.
+- ~~Only a stalled member is made a target unjudged.~~ Every member the map holds quarantined
+  `Unreadable` is made a target unjudged, stalled or not: the driver reads them as it starts
+  (`DriverContext::unreadable`), and the judge neither trusts nor tallies their reports. A segment
+  merge's report quarantines a copy without stalling it, and its digest may fold resident rows that
+  agree; judged by it, the copy was clean, lifted with nothing installed, and the merge retried
+  for good ([Resolved #496](../appendix/resolved/unreadable-copy-installed-whatever-its-digest.md)).
 - `cluster.repair.unreadable: false` leaves the copy stalled and quarantined for an operator's
   `Repair`.
 
@@ -205,7 +211,10 @@ covered by what the shard itself committed last.
    source - a three way split, or too few verified copies - the outcome is
    `Unresolved { digests, invalid }`: **nothing more is quarantined and nothing is installed**,
    and the digests are the evidence. A member that never reported is named in
-   `Clean { unreported }` rather than judged.
+   `Clean { unreported }` rather than judged. A member stalled, or held quarantined `Unreadable`, is
+   quarantined `Unreadable` as a target and its report left out of the tally, at the first
+   judgement only: the verify after an install judges every copy by its digest
+   ([Resolved #496](../appendix/resolved/unreadable-copy-installed-whatever-its-digest.md)).
 3. **Verify mode stops here**, `Done` with `Clean`, `Divergent { quarantined }` or `Unresolved`.
    Repair mode lifts the quarantine of any copy holding the trusted digest, verified - one a
    crashed install left quarantined by its marker - and goes on.
@@ -260,7 +269,7 @@ marker still quarantining the copy, `scan_pending` redoes the install at open wh
 is past the checkpoint, the restart hands every sealed segment above the checkpoint to the
 compactor again as [item 104](../appendix/resolved/segments-recompacted-after-restart.md)'s
 rule already does, and the next repair finds the copy either installed and agreeing - lifted at
-the judgement - or still corrupt and installs it again
+the judgement, unless it is held `Unreadable`, which is installed again - or still corrupt and installs it again
 (`repair_install_is_atomic_at_every_crash_point`).
 
 ### The scheduled scrub
@@ -460,6 +469,9 @@ it installs, which one field on the begin carries.
 - **The judge trusts a strict majority of the replica set or the operator's source, and
   nothing else.** An unresolved split quarantines nothing but what the checksums said and
   installs nothing.
+- **A copy held quarantined `Unreadable` is installed whatever its digest says**, and lifted only
+  by the verify after the install, which judges by digest alone
+  ([Resolved #496](../appendix/resolved/unreadable-copy-installed-whatever-its-digest.md)).
 - **Progress is committed before the step it names is taken, and `Done` stays done.** A late
   driver cannot move a done group; a phase the shard committed outranks a map that is behind.
 - **A repair stream is judged against the target's checkpoint, and the checkpoint is held
@@ -516,6 +528,7 @@ records the cost a scrub pays that an incremental digest kept in the map would n
 | `checkpoint_and_retries_are_checksummed` | `shoal-core/src/server/wal/tests.rs` | Either file loses its checksum, a torn one is read, or one from before stops reading |
 | `canonical_fold_is_layout_and_order_independent` | `shoal-core/src/server/replication/digest.rs` | The fold depends on insertion order, two rows run together, a tombstone counts, or the schema or the tablets stop being folded in |
 | `the_judge_needs_a_majority_or_an_operator` | `shoal-core/src/server/shard/repair.rs` | The judge trusts less than a majority, ignores a source, resolves a split, does not quarantine an invalid copy, or does not make a stalled one a target |
+| `a_copy_held_unreadable_is_installed_whatever_its_digest` | `shoal-core/src/server/shard/repair.rs` | A copy the map holds `Unreadable` whose digest agrees is trusted and the group judged `Clean`, so it is lifted with nothing installed, or the verify after the install judges it unreadable still ([Resolved #496](../appendix/resolved/unreadable-copy-installed-whatever-its-digest.md)) |
 | `an_unreadable_partition_stalls_one_copy_and_repairs_it` | `shoal/tests/cluster_fixture.rs` | An unreadable partition stops the node, a write through the stalled copy waits on it, or its leader does not repair it ([#160](../appendix/resolved/unreadable-partition-stalls-one-copy.md)) |
 | `a_stalled_copy_survives_a_restart_and_an_operator_repairs_it` | `shoal/tests/cluster_fixture.rs` | A start whose replay meets the record stops the node, or a copy with no handle cannot be repaired |
 | `a_follower_that_lost_an_archive_is_repaired_from_its_peers` | `shoal/tests/cluster_fixture.rs` | A read that meets a lost archive stops quarantining its copy, or the copy's scrub stops reporting it `Invalid` ([#363](../appendix/resolved/lost-archive-repaired.md)) |

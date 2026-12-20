@@ -56,8 +56,12 @@ half taken out. It covers the path, not the defect.
 
 - **A failed load reports the partition** (`report_corrupt(partition, unreadable: true)`), once. The
   shard quarantines the copy as `Unreadable`, and its leader repairs it without an operator
-  ([#160](unreadable-partition-stalls-one-copy.md)). The job stays a retry and succeeds once the
-  install has replaced the record.
+  ([#160](unreadable-partition-stalls-one-copy.md)). ~~The job stays a retry and succeeds once the
+  install has replaced the record.~~ The job stays a retry and succeeds once the install has replaced
+  the record, which came only where the copy's digest disagreed: a copy whose resident rows were right
+  was judged clean and lifted with nothing installed, until
+  [#496](unreadable-copy-installed-whatever-its-digest.md) made such a copy a target whatever its
+  digest.
 - **A segment job's frames carry their group and index** (`CompactionJob::Segment::frames` is
   `Vec<FrameRef>`). The compactor keeps the boundary of the last snapshot it installed for each group
   (`installed`), and `compact_segment` skips any frame at or below it. A job built before the install
@@ -79,8 +83,9 @@ half taken out. It covers the path, not the defect.
 - **No compaction merges a frame at or below the boundary of an install it came after.** `installed`
   is set when an install lands and never lowered. It is in memory, which is enough: after a restart
   every job is built from a checkpoint the install already moved.
-- **A corrupt record met by a merge quarantines its copy `Unreadable`.** One met by an archive pass or
-  a read quarantines it for its checksum.
+- **A corrupt record met by a merge quarantines its copy `Unreadable`,** and the repair installs a copy
+  so held whatever its digest ([#496](unreadable-copy-installed-whatever-its-digest.md)). One met by an
+  archive pass or a read quarantines it for its checksum.
 - **A merge reads the archived copy of every partition whose fold needs it**, and only those: a
   kind's `IntentReadSupport::replaces_whole` names the intents whose fold leaves nothing of the copy,
   an unsorted insert and delete and nothing of a sorted table's, never a conditional write
@@ -89,13 +94,19 @@ half taken out. It covers the path, not the defect.
 
 ## Still open
 
-Nothing of this item.
+~~Nothing of this item.~~ Nothing of this item now. Its repair did not hold where the copy kept the
+partition resident: the leader judged the copy clean by the digest of its resident rows, lifted the
+quarantine with nothing installed, and the merge retried for good again. The row passed, since it
+asked only for a checkpoint other than 0, and its wait for the quarantine missed it under load
+([Resolved #485](merge-quarantine-waited-by-its-count.md)). [Resolved #496](unreadable-copy-installed-whatever-its-digest.md)
+installs a copy held unreadable whatever its digest, and the row asks for the install and for the
+follower's checkpoint past every later write.
 
 ## Tests
 
 | Test | What breaks if this is reverted |
 | --- | --- |
-| `a_segment_merge_onto_a_corrupt_record_has_its_copy_repaired` (`shoal/tests/cluster_fixture.rs`) | A merge onto a corrupt record fails forever without quarantining its copy. The skip of replaced frames is not caught, as above |
+| `a_segment_merge_onto_a_corrupt_record_has_its_copy_repaired` (`shoal/tests/cluster_fixture.rs`) | A merge onto a corrupt record fails forever without quarantining its copy; since #496 the row asks for the install and the merges after it too. The skip of replaced frames is not caught, as above |
 | `a_plain_insert_over_a_corrupt_record_merges_without_reading_it` (`shoal/tests/cluster_fixture.rs`) | O150's half: with every partition's copy read again, the insert's merge meets the corrupt record and quarantines a copy nothing needed |
 
 ## Related
@@ -103,3 +114,5 @@ Nothing of this item.
 - [Resolved #165](corrupt-record-compaction-loop.md), the archive pass's loop.
 - [Resolved #160](unreadable-partition-stalls-one-copy.md), the unreadable quarantine and its repair.
 - [Resolved #104](segments-recompacted-after-restart.md), the frames a job is built from.
+- [Resolved #485](merge-quarantine-waited-by-its-count.md) and [#496](unreadable-copy-installed-whatever-its-digest.md),
+  the row's wait and the repair that installed nothing.
