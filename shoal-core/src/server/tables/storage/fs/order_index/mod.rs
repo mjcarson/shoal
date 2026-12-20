@@ -1662,11 +1662,30 @@ impl OrderIndex {
         while let Some(first) = heads.first().copied() {
             // stopped with more of the range at a head, past which the range answers nothing
             if live == limit || removed == max_removed {
-                let RangeRead { copied, copied_keys, horizon: bound, .. } = &mut *out;
-                if let Some(last) = copied.last() {
-                    bound.clear();
-                    bound.extend_from_slice(&copied_keys[last.key.0 as usize..last.key.1 as usize]);
-                    horizon = true;
+                horizon = horizon_at_last(out);
+                break;
+            }
+            // one map left: its entries in order to the range's end, with no other head to order them against
+            if heads.len() == 1 {
+                let entries = &maps[first.map as usize].entries;
+                let mut cursor = first.cursor;
+                while let Some((key, value)) = entries.at(cursor) {
+                    // the range's end, or what the range can use copied with more of it left
+                    let key = key.as_bytes();
+                    if key >= upper {
+                        break;
+                    }
+                    if live == limit || removed == max_removed {
+                        horizon = horizon_at_last(out);
+                        break;
+                    }
+                    // copied and counted, then the map's next entry
+                    copy_entry(out, key, value);
+                    match value {
+                        OrderValue::Live { .. } => live += 1,
+                        OrderValue::Removed => removed += 1,
+                    }
+                    cursor = entries.next(cursor);
                 }
                 break;
             }
@@ -2553,6 +2572,25 @@ fn copy_entry(out: &mut RangeRead, key: &[u8], value: &OrderValue) {
         id,
         removed,
     });
+}
+
+/// Bound what a range answers to the last encoding its copy holds, as a copy stopped with more of the range left does
+/// ([item 486](../../../../../../../docs/src/appendix/resolved/ordered-range-merged-over-its-maps.md))
+///
+/// # Arguments
+///
+/// * `out` - The range's buffers, its copy as it stopped
+///
+/// Returns whether it holds an encoding to bound by: a copy that took nothing bounds nothing.
+fn horizon_at_last(out: &mut RangeRead) -> bool {
+    // the last copied entry's encoding, kept as the horizon
+    let RangeRead { copied, copied_keys, horizon, .. } = out;
+    let Some(last) = copied.last() else {
+        return false;
+    };
+    horizon.clear();
+    horizon.extend_from_slice(&copied_keys[last.key.0 as usize..last.key.1 as usize]);
+    true
 }
 
 /// The encoding a range's head in a map is at: a head stays in its heap only while its map has an entry there

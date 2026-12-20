@@ -95,9 +95,33 @@ At 256 KiB logs, 3 to 7 open maps, the first resident read had 0 steps past 100 
 the bounds read from the leaves, and 0 and 0 with them kept. A search of every map cost about 190 ns a map a step, and
 reading its bounds from its leaves about 50; with them kept a key costs what it costs with no delta.
 
+**Measured before and after** (2026-12-20): `what_an_index_step_costs` at `a69ca656` against the fix, each built in a
+worktree beside the repo for znver1 with one codegen unit, four rounds ABBA through `host.sh`, each host's tmdb node,
+timers and governor held. The reports are `shoal-spike-scan/results/i486/ab-report.md` and `ab2-report.md`, the
+records `../shoal-benchmarks/shoal-spike-scan/results/i486/ab*`. The first A/B (`ab`, titan, the fix as first
+committed, `975a0d90`) found a key at one map, the default logs, 6 to 7% dearer (159 to 171 ns, the sides' ranges
+apart): the heap's step after every entry, which the lone map's path took out. The fix with it (`ab2`), median over
+the rounds with their range:
+
+| Host, logs, open maps | Read | Cost a key on its own cpu, ns: before | after | Steps a read: before | after | Steps past 100 µs on their own cpu: before | after |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| titan, 16 KiB, 217 to 236 | resident, first | 25,181 [24,678, 26,136] | 562 [551, 622] | 3,449 | 828 | 2,844 [2,830, 2,856] | 0 |
+| titan, 16 KiB, 217 to 236 | resident, later | 22,567 [20,571, 24,005] | 472 [389, 565] | 3,314 | 580 | 2,834 [2,821, 2,851] | 1 [0, 1] |
+| titan, 256 KiB, 3 to 8 | resident, first | 777 [593, 954] | 388 [345, 408] | 1,402 | 972 | 1 | 0.5 [0, 1] |
+| titan, default, 1 | resident, first | 161 [160, 165] | 151 [147, 155] | 336 | 332 | 0 | 0 |
+| europa, 16 KiB, 268 to 274 | resident, first | 9,648 [9,476, 9,720] | 127 [124, 131] | 3,251 | 444 | 2,190 [2,145, 2,197] | 0 |
+| europa, 16 KiB, 268 to 274 | resident, later | 8,548 [7,984, 9,198] | 120 [118, 124] | 3,214 | 339 | 2,120 [2,077, 2,176] | 0 |
+| europa, default, 1 | resident, first | 74.0 [73.0, 84.0] | 71.5 [69.0, 74.0] | 331 | 332 | 0 | 0 |
+
+The reads after a restart, which find no delta's share, moved with how many runs each side's load left, not with the
+change. **The item's criterion is not met**: on titan, 5 of the 8 later resident reads at 217 to 236 maps held one step
+past 100 µs on its own cpu, each a whole step of 90 to 160 keys, and two first resident reads at 256 KiB logs (4 and 5
+maps) held one that counted no key, 113 and 123 µs. Reads with no delta hold both kinds too (the default logs' reads
+after a restart, 0 to 4 a read on both sides): item 487's, not the copy's.
+
 ## The fix
 
-**The maps are merged as they are copied** (`begin_range`, `MapHead`, `sift_down`, `advance_first`,
+**The maps are merged as they are copied** (`begin_range`, `MapHead`, `sift_down`, `advance_first`, `horizon_at_last`,
 `shoal-core/src/server/tables/storage/fs/order_index/mod.rs`).
 
 - Each map whose share of the range is not empty has a head in a heap least first: by encoding, and of one encoding the
@@ -113,6 +137,10 @@ reading its bounds from its leaves about 50; with them kept a key costs what it 
   stopped short did: every map's entries at or below it were taken or passed over.
 - The copies come out in key order, one a key, so nothing is sorted or deduplicated, and a copied entry no longer
   carries its map's rank.
+- **Once one head is left its map's entries are copied straight on**, from its cursor to the range's end or what the
+  range can use, with no step of the heap: a range over one map, or the tail of one over many once the other maps
+  end, costs a key what one map's copy did before. With the heap's step after every entry a key at one map cost titan
+  6 to 7% more than before; with the lone map's path 6% less (*Evidence*).
 - The heap's buffer is the range's (`RangeRead::heads`), emptied as the copy ends and kept from range to range, so a
   warmed range read still asks the allocator for nothing.
 - A snapshot, which bounds neither, copies its whole range the same way.
@@ -159,6 +187,9 @@ No archived byte, frame or figure moved.
 - **The copy stops at what the range can use, counted on its merged entries**, `limit` live or `max_removed`
   removals: no more, or the copy grows with the maps again (`a_ranges_copy_over_many_maps_is_held_to_what_it_can_answer`);
   never fewer than the range answers, or it stops early for nothing.
+- **A lone head copies to the stops the heap does**: the range's end, `limit` live entries or `max_removed`
+  removals, bounding the range at its last encoding when it stops with more of the range left. Every range over one
+  map takes it, so the one-map tests below fail if it does not.
 - **A copy that stops with more of the range in a map bounds the range at its last encoding.** Past it a run's entry
   could be one an uncopied map entry shadows; `a_range_stops_at_its_share_and_resumes` and
   `a_range_over_a_newer_maps_removals_answers_the_whole_range` fail without it.
@@ -177,6 +208,11 @@ No archived byte, frame or figure moved.
 
 - **A step reads every open map's kept bounds**, a few bytes a map in the delta's own vector, and searches the one or
   few the lower bound falls inside.
+- **The item's criterion is not met** (*Evidence*): titan's later resident reads at 217 to 236 open maps hold one step
+  past 100 µs on their own cpu in 5 reads of 8, whole steps of 90 to 160 keys, and a first read after a load of 4 or 5
+  maps sometimes one that counted no key. Neither is the delta's copy, and reads with no delta hold them too: they are
+  [item 487](../known-issues.md#487-an-ordered-reads-index-steps-on-a-zen1-host-still-pass-100-µs-on-their-own-cpu-a-few-times-in-a-hundred-thousand)'s,
+  whose evidence now says so.
 - **How many open generations a node's index holds under a real write load** is still not established.
 - **An ordered read's index steps on the Zen1 hosts that pass 100 µs on their own cpu on M27's exit side cluster**,
   whose declared table took no write while it was read, are not this item's
@@ -191,7 +227,7 @@ No archived byte, frame or figure moved.
 | `a_warmed_range_read_allocates_nothing` (`order_index/tests.rs`) | A warmed range over a run and two maps allocates: the heap's buffer made anew |
 | `a_maps_bounds_are_its_least_and_greatest_held_in_place_or_not` (`order_index/delta.rs`) | A map's least or greatest after an insert, kept in place or read from its leaves for a key of up to sixty bytes, is not the model's, or a drained or pooled map holds one |
 | `a_map_agrees_with_a_btree_by_lookup_and_walk` (`order_index/delta.rs`) | A map of three levels holds another least or greatest than the model's |
-| `a_ranges_copy_of_its_delta_is_held_to_what_it_can_answer`, `a_range_over_a_newer_maps_removals_answers_the_whole_range`, `a_range_stops_at_its_share_and_resumes`, `a_range_is_its_live_entries_in_order_wherever_they_lie`, `a_snapshot_reads_its_entries_as_they_stood` (`order_index/tests.rs`) | A range or a snapshot over the merged copy answers other entries than the model's, or stops without moving on |
+| `a_ranges_copy_of_its_delta_is_held_to_what_it_can_answer`, `a_range_over_a_newer_maps_removals_answers_the_whole_range`, `a_range_stops_at_its_share_and_resumes`, `a_range_is_its_live_entries_in_order_wherever_they_lie`, `a_snapshot_reads_its_entries_as_they_stood` (`order_index/tests.rs`) | A range or a snapshot over the merged copy answers other entries than the model's, or stops without moving on; those over one map, by the lone map's path, copying past what the range can use or bounding it elsewhere than its last copied encoding |
 | `ordered_pages.rs`, `ordered_page_sheds.rs`, `ordered_scans.rs`, `ordered_steps.rs`, `ordered_index.rs` (`shoal/tests/`) | An ordered page's entries out of order or other than its rows' |
 | `what_an_index_step_costs` (`ordered_steps.rs`, ignored) | A timing: an index step's holds over an index of as many runs and open maps as `SHOAL_ORDERED_LOG` makes |
 

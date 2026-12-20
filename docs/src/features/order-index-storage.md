@@ -50,7 +50,8 @@ product's code and judge it through a lab branch.
   as the range hands back or as many removals as it passes over: a range copies about what it answers however many
   open generations the delta holds, in key order, with nothing to sort. Each map's tree keeps a copy of its least and
   greatest encodings (`first_key`, `last_key`), so a range rules a map in or out and starts a map wholly above its
-  lower bound with no search and no read of its leaves.
+  lower bound with no search and no read of its leaves, and once one map is left its entries are copied straight on
+  with no step of the heap.
 - **`commit(Through)`** writes every map at or below a generation, or all of them, into a run. It returns only once
   the run and a manifest naming it are durable.
 - **`merge_due()`** runs one merge the rule asks for, if any, of a stretch no merge under way holds. Since

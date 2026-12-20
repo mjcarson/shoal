@@ -173,7 +173,9 @@ on their own cpu on the Zen1 hosts, where 135 to 1,357 did ([item 487](../append
 ~~A step over an index of many open generations copies every map's share~~ Since
 [Resolved #486](../appendix/resolved/ordered-range-merged-over-its-maps.md) a step's copy of the delta merges its maps and holds about what it
 answers, where it copied each map's share and sorted them: right after a load nine open maps made a range's first step
-325 µs on titan, and hundreds of maps milliseconds.
+325 µs on titan, and hundreds of maps milliseconds. In process at hundreds of open maps a key now costs 562 ns on
+titan where it cost 25,181 and 127 on europa where 9,648, and no first read after a load holds a step past 100 µs on
+its own cpu where 2,830 to 2,856 did on titan; titan's later reads hold one at most, item 487's.
 
 ## Tests
 
