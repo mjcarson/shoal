@@ -461,8 +461,13 @@ Three costs are left, and each is the product's pace or the lab's slower hosts:
   that searched every run's page for every entry it took, cheaper since
   [Resolved #468](../../appendix/resolved/ordered-index-steps-by-their-cost.md), its steps held to 50 µs at what a key
   has cost. On this side cluster its steps past 100 µs on their own cpu went from 135 to 1,357 a capture of a read of
-  entries to 1 to 18, which are not attributed
-  ([item 487](../../appendix/resolved/ordered-index-steps-held-to-their-time.md)).
+  entries to 1 to 18, ~~which are not attributed~~ attributed since
+  [Resolved #487](../../appendix/resolved/ordered-index-steps-held-to-their-time.md), which held a range to its step's
+  time and took a page read's allocation out of a full cache. At its fix this side cluster still counted 170 of
+  2,984,621 past it, 0 to 34 a capture, about half softirqs on the shard's cpu
+  ([item 498](../../appendix/known-issues.md#498-softirqs-on-a-zen1-shards-cpu-hold-an-ordered-reads-index-step-past-100-µs-on-its-own-cpu))
+  and the rest the hold's own work
+  ([item 499](../../appendix/known-issues.md#499-an-ordered-reads-index-holds-on-a-zen1-host-still-spend-100-µs-of-their-own-on-m27s-side-cluster)).
   The same run read whole rows beside the cell at 250 rows a second where this run read 891, its devices' cost a byte
   never taught down from the read of entries before it
   ([item 488](../../appendix/known-issues.md#488-an-ordered-read-of-whole-rows-beside-the-cell-keeps-the-cost-a-byte-a-read-of-entries-taught-its-devices-and-reads-a-quarter-of-its-rows)).

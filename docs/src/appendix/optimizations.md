@@ -7703,3 +7703,15 @@ each of which failed against the old order.
 | **Blocks** | Nothing |
 | **Tradeoff** | The host's for every process it runs. Under `defer` a fault that finds no free huge page takes small ones, so a node's memory after its start may sit in small pages until khugepaged collapses it, fewer huge pages for its foreground's TLB for a while, though in process `defer` kept more than `madvise` did |
 | **Benchmark** | The lab's reference cell (`m23-lab.sh`, `CELL_ONLY=1`, `rw50,insert100` and `read100`), eight side-rounds A B B A A B B A at 6 GiB and at 1350 MiB a node, side B with every cell host's `defrag` at `defer`, each host's page cache filled before each round as O218's `FILL_BLOCKS` does; each member's compaction stalls, fallbacks and huge pages beside the get and insert p99 and p99.9 |
+
+### O241. A read of entries takes two fifths more index steps since its chunks are a quarter of a step
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, not scheduled. Found by [Resolved #487](resolved/ordered-index-steps-held-to-their-time.md)'s measurement (2026-12-21, [the record](../../../shoal-spike-scan/results/i487/README.md)), whose chunk of a quarter of a step bought it. Nothing is built for it, and nothing waits on it |
+| **Impact** | **Measured in process** (`what_an_index_step_costs`, four rounds ABBA, `4ecc9346` against `8919b4d0`): a read of 50,000 entries at one map takes 477 or 478 steps where it took 331 or 332, on titan and on europa, and 5 to 10% more of its own cpu in all: on europa a key costs 75.5 ns [74.0, 77.0] where it cost 70.0 [70.0, 73.0] in a first resident read and 97 [96, 99] where 94 [94, 95] after a restart, and on titan 194 [192, 208] where 183 [178, 188] after a restart, each pair's ranges apart; elsewhere the sides' ranges overlap. Each step pays the step clock's reads of its thread's cpu and its rusage and a chunk's place whatever it holds. **Not measured** on a cluster: M27's side cluster's ordered reads beside the cell, whose throughput #487's side run did not compare |
+| **Difficulty** | M. A chunk ends its step since [item 455](resolved/ordered-chunks-placed-apart.md) placed each chunk in a step of its own, so a smaller chunk is more steps. A step could take a second chunk when the first is placed with time left, or a chunk's root could be serialized into room the shard keeps, so a half-step chunk faults in nothing ([item 499](known-issues.md#499-an-ordered-reads-index-holds-on-a-zen1-host-still-spend-100-µs-of-their-own-on-m27s-side-cluster)) |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | A larger chunk serializes a larger root in one poll: a half step's 43 KiB root held a Zen1 shard 57 to 145 µs after a restart, which #487 quartered for |
+| **Benchmark** | #487's: `what_an_index_step_costs` through `host.sh`, four rounds ABBA on titan and europa, the cost a key and the steps a read at one map (`ab.py`) |

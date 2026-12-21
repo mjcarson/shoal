@@ -173,8 +173,13 @@ about 40 ns a key a run on europa and 130 to 160 on titan, and a step takes the 
 its figures are on that page. On M27's exit side cluster 1 to 18 steps a capture of a read of entries still pass 100 µs
 on their own cpu on the Zen1 hosts, where 135 to 1,357 did ([item 487](../appendix/resolved/ordered-index-steps-held-to-their-time.md)):
 since #487 a range stops at its step's time, a page read into a full cache asks the allocator for nothing, and a chunk
-is a quarter of a step, which leaves the softirqs the hosts take on a shard's cpu
-([item 498](../appendix/known-issues.md#498-softirqs-on-a-zen1-shards-cpu-hold-an-ordered-reads-index-step-past-100-µs-on-its-own-cpu)).
+is a quarter of a step. Still 170 of 2,984,621 steps passed it there at #487's fix, about half held by the softirqs the
+hosts take on a shard's cpu
+([item 498](../appendix/known-issues.md#498-softirqs-on-a-zen1-shards-cpu-hold-an-ordered-reads-index-step-past-100-µs-on-its-own-cpu))
+and the rest by the hold's own work
+([item 499](../appendix/known-issues.md#499-an-ordered-reads-index-holds-on-a-zen1-host-still-spend-100-µs-of-their-own-on-m27s-side-cluster)),
+and a read at one map takes two fifths more steps for its smaller chunks
+([O241](../appendix/optimizations.md#o241-a-read-of-entries-takes-two-fifths-more-index-steps-since-its-chunks-are-a-quarter-of-a-step)).
 ~~A step over an index of many open generations copies every map's share~~ Since
 [Resolved #486](../appendix/resolved/ordered-range-merged-over-its-maps.md) a step's copy of the delta merges its maps and holds about what it
 answers, where it copied each map's share and sorted them: right after a load nine open maps made a range's first step

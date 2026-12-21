@@ -87,6 +87,39 @@ process and 20 µs on the side cluster, which `holds.py` joined to each hold by 
 3. **A chunk is a quarter of a step's bytes** (`CHUNK_BYTES`), its root about 22 KiB, half what it serialized and
    faulted in.
 
+**Measured before and after** in process (2026-12-20 and 21): `what_an_index_step_costs` at `4ecc9346` against the fix
+(`8919b4d0`), each built in a worktree beside the repo for znver1 with one codegen unit, four rounds ABBA through
+`host.sh` with glibc's allocator at the node's own intent log, 256 KiB and 16 KiB, each host's tmdb node, timers and
+governor held. The reports are `shoal-spike-scan/results/i487/ab-titan.md` and `ab-europa.md`, the records
+`../shoal-benchmarks/shoal-spike-scan/results/i487/ab/`:
+
+| Host | Steps past 100 µs on their own cpu: before | after | Of them, counting no key: before | after | Cost a key at one map, first resident read, ns: before | after | Steps a read at one map: before | after |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| titan | 19 of 39,042 | 8 of 51,061 | 14 | 7 | 148 [148, 167] | 163 [154, 166] | 332 | 478 |
+| europa | 2 of 30,857 | 2 of 42,602 | 0 | 2 | 70.0 [70.0, 73.0] | 75.5 [74.0, 77.0] | 331 | 477 |
+
+On titan the whole steps of 104 to 206 keys in later resident reads at 16 KiB logs, 4 before, are gone. What is left
+counted no key, 6 of the 8 in reads after a restart at the node's own log (106 to 173 µs), as 11 of the 19 before did.
+A read at one map takes about two fifths more steps, since a chunk of a quarter of a step ends its step sooner, and so
+5 to 10% more of its own cpu: a key costs 3 to 8% more on europa and in titan's first reads after a restart, the sides'
+ranges apart, and within each other's ranges elsewhere ([O241](../optimizations.md#o241-a-read-of-entries-takes-two-fifths-more-index-steps-since-its-chunks-are-a-quarter-of-a-step)).
+
+**The item's criterion is not met.** M27's exit side cluster at the fix (`m27-exit-lab.sh`, four rounds, 2026-12-21
+00:11 to 03:05 UTC, every host identical to its snapshot after; `side4` in the records) counted 170 of 2,984,621 index
+steps on titan and hyperion past 100 µs on their own cpu, 64 on titan and 106 on hyperion, where 162 of 2,354,694 were
+at `43f82639`: a fifth fewer a step, as many in all. Alone 0 to 3 a capture (7 in all), after a restart 2 to 18 (46),
+beside the cell 0 to 34 (115), of whole rows 2. Europa counted 7 of 692,816.
+
+**Attributed again at the fix**, with the lab branch rebased onto it (`i487-lab-fix`, never merged) in one quick round
+with the same trace (2026-12-21, 03:10 to 03:39 UTC; `side-fix-quick`): 41 holds past 100 µs on their own cpu on titan,
+170 on hyperion and 2 on europa. Softirqs held 93 (12 on titan, 81 on hyperion) and 8 more through the step clock's own
+`clock_gettime`, about half, [item 498](../known-issues.md#498-softirqs-on-a-zen1-shards-cpu-hold-an-ordered-reads-index-step-past-100-µs-on-its-own-cpu)'s. The rest was the engine's own, [item 499](../known-issues.md#499-an-ordered-reads-index-holds-on-a-zen1-host-still-spend-100-µs-of-their-own-on-m27s-side-cluster): a page read into a cache not
+yet full after a restart, with its new 4,112-byte page and 1 to 5 faults, 25 (19 own fills of 110 to 214 µs, 6 on
+titan held by a `madvise` inside); a merge at 0.45 to 10 µs a key, 38, 14 of them resumed after a page read; a fill
+that read no page, 19 (74 to 114 µs); a chunk's serialize of its 21,664-byte root, 10; the pace 10, the hand-out 4, the
+step's rest 4, the begin and a `read` one each. The trace records no softirq under 20 µs, so a merge or fill held by
+several shorter ones counts as its own.
+
 ## Alternatives rejected
 
 - **A shorter step time, or a lower step limit.** #468's cost a key sizes a step by the mean; the long steps are the
@@ -114,7 +147,12 @@ process and 20 µs on the side cluster, which `holds.py` joined to each hold by 
 ## Still open
 
 - [Item 498](../known-issues.md#498-softirqs-on-a-zen1-shards-cpu-hold-an-ordered-reads-index-step-past-100-µs-on-its-own-cpu):
-  softirqs on a Zen1 shard's cpu still hold a step past 100 µs on its own cpu.
+  softirqs on a Zen1 shard's cpu still hold a step past 100 µs on its own cpu, about half of what M27's side cluster
+  still holds past it at the fix.
+- [Item 499](../known-issues.md#499-an-ordered-reads-index-holds-on-a-zen1-host-still-spend-100-µs-of-their-own-on-m27s-side-cluster): the rest of what it still holds is the engine's own: a page read into a cache not yet full, merges
+  and fills at many times a key's mean cost, a chunk's serialize, the pace. **The item's criterion is not met.**
+- [O241](../optimizations.md#o241-a-read-of-entries-takes-two-fifths-more-index-steps-since-its-chunks-are-a-quarter-of-a-step): a read of entries at one map takes about two fifths more steps since its chunks are a quarter of a
+  step, 5 to 10% more of its own cpu.
 - A glommio read's own allocations (its source, about 520 bytes, and 64 more) are still asked for and freed inside a
   page read's hold.
 

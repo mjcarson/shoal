@@ -24,3 +24,13 @@ nodes:
 # Optional, any time
 
 Optional work that feeds nothing, any time.
+  - id: "O241"
+    title: "O241 A read of entries takes two fifths more index steps since its chunks are a quarter of a step"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o241-a-read-of-entries-takes-two-fifths-more-index-steps-since-its-chunks-are-a-quarter-of-a-step"]
+    description:
+      why: "Since I487 a chunk is a quarter of a step and ends its step, so a read of 50,000 entries at one map takes 477 steps where it took 331, and 5 to 10% more of its own cpu."
+      what: "A read of entries takes about as many steps as before I487's quartered chunks, with no chunk's serialize past 100 µs."
+      details: "Filed 2026-12-21 by I487's in-process A/B (four rounds ABBA, `4ecc9346` against `8919b4d0`): a key at one map costs 3 to 8% more on europa and in titan's first reads after a restart, the sides' ranges apart. Each step pays the step clock's reads and a chunk's place whatever it holds."
+    acceptance:
+      - perf: "In process, a read of entries at one map takes no more index steps and no more of its own cpu than at `4ecc9346`, on titan and europa, four rounds ABBA (i487-ns-a-key-one-map-titan)"
