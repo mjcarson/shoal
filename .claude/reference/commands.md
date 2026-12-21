@@ -1406,6 +1406,21 @@ L=$PWD/target/lab/o199
 LAB=$L BUILD=$L/wt-a CELL_ONLY=1 AB_A=$L/wt-a AB_B=$L/wt-b AB_ORDER="A B B A A B B A" \
     OUT=../shoal-benchmarks/shoal-spike-scan/results/o199/lab sh shoal-spike-scan/results/m23-lab.sh start
 python3 -I shoal-spike-scan/results/o199-report.py target/lab/o199/captures
+# O222 (2026-12-21): a hand-off's steps counted in that build by what they did (`handoff:finish`, `handoff:faulted`,
+# `handoff:clean`), their faults and the 2 MiB regions of a list their pushes reached first, each step past 128 µs logged
+# whole (`O222STEP` at WARN); and a hand-off's frame lists taken from room its shard's thread keeps (`wal::kept`)
+cargo test -p shoal-core --lib -- wal::kept shard::handoff
+# its attribution, side A alone traced on every host by o222-faults.bt (FAULTTRACE=1: the node's huge-page faults with
+# their allocation, its direct compactions and reclaims, each host's free 2 MiB blocks around each round, and its
+# O222STEP lines from its journal), then its A/B, the attribution's captures moved aside first; FEATURES reaches the
+# script's cargo build
+L=$PWD/target/lab/o222
+LAB=$L BUILD=$L/wt-a FEATURES=loop-profile sh shoal-spike-scan/results/m23-lab.sh build    # and wt-b, after it
+LAB=$L BUILD=$L/wt-a CELL_ONLY=1 AB_A=$L/wt-a AB_B=$L/wt-a AB_ORDER="A A" FAULTTRACE=1 \
+    OUT=../shoal-benchmarks/shoal-spike-scan/results/o222/attribution sh shoal-spike-scan/results/m23-lab.sh start
+LAB=$L BUILD=$L/wt-b CELL_ONLY=1 AB_A=$L/wt-a AB_B=$L/wt-b AB_ORDER="A B B A A B B A" FAULTTRACE=1 \
+    OUT=../shoal-benchmarks/shoal-spike-scan/results/o222/lab sh shoal-spike-scan/results/m23-lab.sh start
+python3 -I shoal-spike-scan/results/o222/report.py target/lab/o222/captures   # captures-attribution for the first
 # O156 (2026-11-05): a sorted table's reads keyed by a padded string and by an integer, twelve arms
 # `macro/sort_key/{padded,u64}/{get,range,walk}/{resident,evicted}`, run on a Zen1 host as "Before and after on the lab"
 # has it by o156-host.sh copied there beside the znver1 shoal-workload and its scratch conf, read by o156-report.py

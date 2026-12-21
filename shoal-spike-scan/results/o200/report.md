@@ -54,6 +54,9 @@ python3 -I shoal-spike-scan/results/cell-ab-report.py ../shoal-benchmarks/shoal-
   [O218](../../../docs/src/appendix/optimizations.md#o218-a-shards-poll-faults-in-huge-pages-for-tens-of-milliseconds).
   It is filed as
   [O222](../../../docs/src/appendix/optimizations.md#o222-one-step-of-each-hand-off-holds-a-zen1-shards-loop-past-a-quarter-of-a-millisecond).
+  *Since* (2026-12-21): [O222's attribution](../o222/report.md) established it, a zeroed 2 MiB page faulted in for
+  the fresh list inside the step, and a list kept by the shard's thread took every step under 128 µs in the cell's
+  measured windows.
 - **`sweep:frames` past a quarter of a millisecond is at the hosts' floor.** It counts every sweep's hand-off part,
   about 190,000 a round, almost all of them nothing to do. One of hyperion's was in the 512 µs bucket and none of
   titan's past 256 µs; the sweep's judgment of its segments (`sweep:judge`), as many holds and under 5 µs at the

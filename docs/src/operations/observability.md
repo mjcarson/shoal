@@ -574,7 +574,15 @@ cargo build --release -p shoal-spike-scan --features loop-profile   # the m23 si
   segments handed (`count:sealed-segments`, `count:sweep-segments`, every sweep) and their frames
   (`count:sealed-frames`, `count:sweep-frames`, only when one was handed) beside them. A hand-off past
   its first step goes on from the loop's second inbox, each step's whole hold counted as `step:handoff`
-  and the frames of a segment a step finished as `count:handoff-frames`. Every build, not only this one,
+  and the frames of a segment a step finished as `count:handoff-frames`. Since
+  [O222](../appendix/optimizations.md#o222-one-step-of-each-hand-off-holds-a-zen1-shards-loop-past-a-quarter-of-a-millisecond)
+  each such step is counted again by what it did: `handoff:finish` (it sent a hand-off), `handoff:faulted`
+  (it took a page fault and sent none) or `handoff:clean` (neither), with its faults
+  (`count:handoff-faults`) and the 2 MiB regions of a frame list its pushes reached first
+  (`count:handoff-regions`, an address count, not a fault count), each only when it had any. A
+  hand-off step past 128 µs, a sweep's or the inbox's, is logged at WARN as an `O222STEP` line with its
+  thread, its start on the monotonic clock, its own cpu, its faults and switches and what it walked,
+  which `shoal-spike-scan/results/o222/report.py` joins to a kernel trace of the thread. Every build, not only this one,
   counts the hand-offs in each shard's replication report (`handoffs`: the segments and frames handed,
   the holds that walked or sent one, and the longest of them in microseconds). Since
   [O199](../appendix/optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop)

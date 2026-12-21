@@ -1703,8 +1703,8 @@ nodes:
     docs: ["../../../appendix/optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step"]
     description:
       why: "Handing a 40 MiB segment's 35,000 frames to the compactors walks every group's index and sorts the list in one step, holding a Zen1 shard's loop 1 to 4 ms, up to 8."
-      what: "A hand-off walks only its segment's entries, in group order with no sort, 1,024 entries a step from the loop's second inbox, so it holds a Zen1 shard's loop about 50 µs a step where it held it about 2 ms in one; about one step of each hand-off still passes a quarter of a millisecond on Zen1 (O222)."
-      details: "Found by O160's measurement (2026-11-28): 96% of a sealed segment's hold, and europa's every hand-off, which runs between messages. Built as a hand-off taken in steps (`shard/handoff.rs`), each group walked to its last entry in the segment and in id order so nothing is sorted, the first step in the sweep that judged the segment and the rest from the loop's second inbox; its finish judges the segment, the checkpoints and the groups again, so it hands what a whole hand-off would at that moment. The lab A/B is the `loop-profile` builds alone, as for O199, decided with the user (2026-12-12). Its first run at 4,096 entries a step (`51713db3`) held a Zen1 shard 175 µs a step at the mean, 30 of 320 steps past 256 µs, so the step went to 1,024 (`3bd312e7`); the steps past their usual hold came about once a hand-off at both sizes, a cost a hand-off pays once, filed as O222."
+      what: "A hand-off walks only its segment's entries, in group order with no sort, 1,024 entries a step from the loop's second inbox, so it holds a Zen1 shard's loop about 50 µs a step where it held it about 2 ms in one; about one step of each hand-off still passed a quarter of a millisecond on Zen1, a huge page faulted in for its fresh list, until O222 kept the list."
+      details: "Found by O160's measurement (2026-11-28): 96% of a sealed segment's hold, and europa's every hand-off, which runs between messages. Built as a hand-off taken in steps (`shard/handoff.rs`), each group walked to its last entry in the segment and in id order so nothing is sorted, the first step in the sweep that judged the segment and the rest from the loop's second inbox; its finish judges the segment, the checkpoints and the groups again, so it hands what a whole hand-off would at that moment. The lab A/B is the `loop-profile` builds alone, as for O199, decided with the user (2026-12-12). Its first run at 4,096 entries a step (`51713db3`) held a Zen1 shard 175 µs a step at the mean, 30 of 320 steps past 256 µs, so the step went to 1,024 (`3bd312e7`); the steps past their usual hold came about once a hand-off at both sizes, a cost a hand-off pays once, filed as O222. Since O222 (2026-12-21) that cost is attributed, a zeroed 2 MiB page faulted in for each table's fresh frame list, and removed by a list its shard's thread keeps: no step of a hand-off passed 128 µs on titan and hyperion in its A/B's measured windows, so this node's target is met on the Zen1 hosts too; its own figures below are as O200 measured them."
     acceptance:
       - unit: { text: "A segment's frames found a step at a time are those found whole, each group's walk ending at its last entry in the segment (`wal::tests`)", test: "shoal-core/src/server/wal/tests.rs::a_segments_frames_found_in_steps_are_those_found_whole", status: met }
       - unit: { text: "A hand-off in steps hands each table its frames in group and index order with no sort; a group forgotten, gone or checkpointed further between steps hands only what is left, a finish waits while a group applies short of the segment, and a group hosted since begins it again (`shard::handoff::tests`)", test: "shoal-core/src/server/shard/handoff.rs::tests", status: met }
@@ -3009,16 +3009,57 @@ nodes:
         - { name: "lab cell 5, 1350 MiB, rw50 get p99, ms", key: "o219-lab5-get-p99-pressed", unit: "ms", before: [4.531, 3.725, 5.047], after: [4.475, 4.239, 4.903] }
   - id: "O222"
     title: "O222 One step of each hand-off holds a Zen1 shard's loop past a quarter of a millisecond"
+    status: done
     optional: true
     helps: ["O200"]
     docs: ["../../../appendix/optimizations.md#o222-one-step-of-each-hand-off-holds-a-zen1-shards-loop-past-a-quarter-of-a-millisecond"]
     description:
       why: "Since O200 a hand-off holds a Zen1 shard's loop in steps of about 50 µs, but about one step of each hand-off takes far longer, 7 of 1,280 past 256 µs, whatever the step's size, so O200's target is unmet on Zen1."
-      what: "What that step pays once a hand-off is attributed, and if it is the fresh frame list faulting in a huge page, a lever keeps every step of a hand-off under a quarter of a millisecond on Zen1."
-      details: "Found by O200's lab A/B (2026-12-12, `shoal-spike-scan/results/o200/report.md`): 30 steps past 256 µs over the Zen1 hosts' 40 hand-offs at 4,096 entries a step, 33 past 128 µs over 40 at 1,024. The likeliest cause, not established, is each table's frame list, about 1 MiB a segment sized fresh each hand-off on arenas mimalloc madvises for huge pages (O157, O218). Levers: a list the shard keeps, given back emptied by the compactor; the list's memory madvised `MADV_NOHUGEPAGE`; or O218's host and allocator levers."
+      what: "Each table's frame list comes from room its shard's thread keeps between hand-offs, so no step faults a huge page in for it, and no step of a hand-off holds a Zen1 shard's loop past 128 µs in the cell's measured windows."
+      details: "Found by O200's lab A/B (2026-12-12, `shoal-spike-scan/results/o200/report.md`): 30 steps past 256 µs over the Zen1 hosts' 40 hand-offs at 4,096 entries a step, 33 past 128 µs over 40 at 1,024. Attributed on the lab (2026-12-21, two side-rounds of the cell alone traced by `o222-faults.bt`): every hand-off step past 256 µs on titan and hyperion, 29 of 29, held one 2 MiB page's fault, 28 of them where the step first pushed into a region of the table's fresh frame list; the page's allocation, zeroed by `init_on_alloc`, took 170 to 331 µs, with no compaction or reclaim. Built, the user's choice of lever, as `wal::kept::FrameList`: a list taken from room its shard's thread keeps, at most four lists and 4 MiB, given back emptied when its compactor lets it go on the same thread, and held shared by its compaction job (`HandedFrames`). A shard's first hand-off after its start still faults its lists in; touching them at the start was not taken. Record: `shoal-spike-scan/results/o222/report.md`."
     acceptance:
-      - feature: "A step's minor faults and huge-page faults are counted beside its hold on the lab, and the slow step of each hand-off is attributed or another cause named"
-      - perf: "No step of a hand-off holds a Zen1 shard's loop past a quarter of a millisecond: `step:handoff`'s steps past 256 µs are none on titan and hyperion over four rounds of the cell's `loop-profile` A/B (handoff-hold-top-us)"
+      - feature: { text: "A step's minor faults and huge-page faults are counted beside its hold on the lab, and the slow step of each hand-off is attributed or another cause named", test: "shoal-spike-scan/results/o222/report.py", status: met }
+      - perf: { text: "No step of a hand-off holds a Zen1 shard's loop past a quarter of a millisecond: `step:handoff`'s steps past 256 µs are none on titan and hyperion over four rounds of the cell's `loop-profile` A/B (handoff-hold-top-us)", metric: handoff-hold-top-us, at-most: 256 }
+    performance:
+      labels: ["A fresh list each hand-off", "A list its shard keeps"]
+      note: "The cell alone on the `m23` side cluster (2026-12-21), eight side-rounds A B B A A B B A of `loop-profile` builds with `FAULTTRACE=1`, A at `f3eb9350` (the tree since O200 with O222's instrument) and B at `6bc2a096`; titan and hyperion (Zen1, 7.0.0-48) and europa at `performance`. Each mean is over `rw50`'s and `read100`'s measured windows, the median of a side's four rounds with their range, every shard of a member summed; titan's and europa's ranges are disjoint, hyperion's overlap. The top bucket is the longest `step:handoff` hold of any round on titan and hyperion, 640 steps a host a side. A shard's first hand-off after its start, before the measured windows, still faults its lists in (28 of B's steps over four rounds). The cell's reads and inserts do not separate. Record: `shoal-spike-scan/results/o222/report.md`."
+      metrics:
+        - name: The longest hand-off step on a Zen1 shard, its top bucket (µs)
+          key: handoff-hold-top-us
+          unit: µs
+          better: lower
+          before: 512
+          after: 128
+        - name: Hand-off steps past 256 µs, titan and hyperion over four rounds
+          key: handoff-steps-past-256
+          unit: steps
+          better: lower
+          before: 15
+          after: 0
+        - name: Hand-off steps that faulted, titan and hyperion over four rounds
+          key: handoff-faulted-steps
+          unit: steps
+          better: lower
+          before: 348
+          after: 2
+        - name: The hand-off's step on a Zen1 shard, titan (µs)
+          key: handoff-hold-us
+          unit: µs
+          better: lower
+          before: [45.3, 44.0, 51.5]
+          after: [35.1, 34.9, 40.9]
+        - name: The hand-off's step on a Zen1 shard, hyperion (µs)
+          key: handoff-hold-us-hyperion
+          unit: µs
+          better: lower
+          before: [45.4, 36.5, 52.8]
+          after: [36.0, 33.6, 38.2]
+        - name: The hand-off's step, europa (µs)
+          key: handoff-hold-us-europa
+          unit: µs
+          better: lower
+          before: [28.8, 27.3, 29.9]
+          after: [23.1, 22.7, 23.3]
   - id: "O223"
     title: "O223 A client page's cut and its look, and a chunk's rows and its serialize, share one poll"
     optional: true
