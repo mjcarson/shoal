@@ -242,7 +242,9 @@ reference cell was offered one load on every side, beside whole scans of a table
   120 µs while kept busy, about 0.4 ms after 120 ms idle, and about 14 ms after 300 ms or more, a disk seek's time
   ([Resolved #467](../appendix/resolved/scan-cost-taught-by-device-wakes.md)).
   - *What Shoal does about it.* A scan read placed on a solid state device its scans left idle 50 ms or more, with no
-    foreground read in flight, may be waking it, and teaches the device's pace nothing. A rotational disk's reads always
+    foreground read in flight, may be waking it, and teaches the device's pace nothing ~~.~~ unless it answered as an
+    awake drive does, within twice what its bytes were learned to cost
+    ([Resolved #488](../appendix/resolved/scan-cost-unlearned-past-a-wake.md)). A rotational disk's reads always
     teach.
   - *What it still costs.* A get of an archived row on a drive left idle pays the wake itself, and so does a scan's
     sparse read. Where those latencies matter more than the drive's idle power, turn the states off for the drive

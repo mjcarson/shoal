@@ -4298,7 +4298,9 @@ whose index and maps lie on an SSD and its archives on a disk, that is the disk'
 found learned forty times too high, was in no record. It took a lab branch counting every device's pace to see it.
 
 - **What it would be.** Each device's pace in a node's figures, by its number or root: its learned cost, its scans'
-  busy time, its reads and takes that waited, and the reads taken for wakes (`TablePace::wake_reads`).
+  busy time, its reads and takes that waited, and the reads taken for wakes (`TablePace::wake_reads`). Since
+  [Resolved #488](resolved/scan-cost-unlearned-past-a-wake.md) a node's figures carry the reads taken for wakes and
+  those of them that taught, every device's summed (`ScanFigures::wake_reads`, `wake_reads_taught`).
 - **Why not yet.** `ScanFigures` is one flat record every shard reports alike, merged by sum and maximum, and a list of
   devices is a new shape for it, the stats TUI and the bench's reports. Nothing judged by a node's own figures waits
   on it.

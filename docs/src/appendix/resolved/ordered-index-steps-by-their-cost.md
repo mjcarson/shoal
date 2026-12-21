@@ -206,7 +206,8 @@ governor held. Each arm's last server sample less its first, from
   after 1.01 where 1.04, and 1,740 inserts and reads a second where 1,710 and 1,720.
 - **Beside the cell, the ordered read of whole rows was slower**: 250 rows a second [168, 410] where it read 891
   [733, 1,060], and so fewer steps of every kind in the capture. Its devices' cost a byte, carried over from the read of
-  entries before it, was never taught down (item 488). #468 changes neither the pace nor a step of whole rows, 21.3
+  entries before it, was never taught down (item 488, [since resolved](scan-cost-unlearned-past-a-wake.md): Resolved
+  #467's wake rule took every read its share spaced apart for a wake). #468 changes neither the pace nor a step of whole rows, 21.3
   keys a step there against 22.8; the first run is about forty commits before `43f82639`, Resolved #467's among them.
 - **Every other figure apart from the first run's** is an index step's own count, or a device's scan pace, most of them
   beside that rows read, or europa's leaders answering no page of the ordered kind alone where 17 to 195 a capture had (which member
@@ -258,7 +259,7 @@ governor held. Each arm's last server sample less its first, from
 - ~~**No side-cluster figure yet.**~~ Measured on M27's exit side cluster, four rounds (*Evidence*).
 - **Beside the cell, M27's ordered read of whole rows reads 250 rows a second where it read 891**, its devices'
   learned cost a byte never taught down from the read of entries before it
-  ([item 488](../known-issues.md#488-an-ordered-read-of-whole-rows-beside-the-cell-keeps-the-cost-a-byte-a-read-of-entries-taught-its-devices-and-reads-a-quarter-of-its-rows)).
+  (item 488, [since resolved](scan-cost-unlearned-past-a-wake.md)).
   Not this fix's, by what it changes; found by its side cluster.
 
 ## Tests
@@ -286,5 +287,5 @@ governor held. Each arm's last server sample less its first, from
   [F166](../../features/ordered-pages.md), the ordered page.
 - [Item 486](ordered-range-merged-over-its-maps.md) (resolved),
   [item 487](ordered-index-steps-held-to-their-time.md)
-  and [item 488](../known-issues.md#488-an-ordered-read-of-whole-rows-beside-the-cell-keeps-the-cost-a-byte-a-read-of-entries-taught-its-devices-and-reads-a-quarter-of-its-rows),
-  filed by it, and [Resolved #467](scan-cost-taught-by-device-wakes.md), the wake rule item 488 may be.
+  and [item 488](scan-cost-unlearned-past-a-wake.md) (resolved),
+  filed by it, and [Resolved #467](scan-cost-taught-by-device-wakes.md), the wake rule item 488 was.

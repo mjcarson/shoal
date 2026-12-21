@@ -470,7 +470,8 @@ Three costs are left, and each is the product's pace or the lab's slower hosts:
   ([item 499](../../appendix/known-issues.md#499-an-ordered-reads-index-holds-on-a-zen1-host-still-spend-100-µs-of-their-own-on-m27s-side-cluster)).
   The same run read whole rows beside the cell at 250 rows a second where this run read 891, its devices' cost a byte
   never taught down from the read of entries before it
-  ([item 488](../../appendix/known-issues.md#488-an-ordered-read-of-whole-rows-beside-the-cell-keeps-the-cost-a-byte-a-read-of-entries-taught-its-devices-and-reads-a-quarter-of-its-rows)).
+  (item 488, [since resolved](../../appendix/resolved/scan-cost-unlearned-past-a-wake.md): Resolved #467's wake rule
+  took every read the share spaced apart for a wake, and a wake is now judged by its time).
 - ~~**What titan's SSD is taught on a mixed layout** (item 467).~~ Its wakes, which teach it nothing since [Resolved #467](../../appendix/resolved/scan-cost-taught-by-device-wakes.md).
 
 ## Before M27 is delivered

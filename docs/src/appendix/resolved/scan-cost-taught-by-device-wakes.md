@@ -126,8 +126,10 @@ layouts, four rounds each, the `performance` governor, the tmdb node and mainten
 
 ## Invariants to uphold
 
-- **A read that may be waking a solid state device teaches it nothing**: not its time, not its bytes. It is still
-  charged, placed and counted busy.
+- ~~**A read that may be waking a solid state device teaches it nothing**~~ **A read of a wake a solid state device
+  answered slower than twice its learned cost teaches it nothing**, nor any read of a wake while no cost is learned
+  ([Resolved #488](scan-cost-unlearned-past-a-wake.md)): not its time, not its bytes. It is still charged, placed and
+  counted busy.
 - **A read placed beside a waking read waits for the same wake**, and is taken for waking until the first ends.
 - **A rotational disk's every scan read teaches**, after any idle.
 - **Idle is the scans' and the foreground's in flight**: a scan read's placement after the device's last scan read
@@ -138,7 +140,12 @@ layouts, four rounds each, the `performance` governor, the tmdb node and mainten
 ## Still open
 
 - **A wake is told by a gap, not seen.** A drive whose power states begin under 50 ms, or a sleep the node's other I/O
-  ended, is taught or not by this guess. The 970 EVO's states began between 50 and 120 ms.
+  ended, is taught or not by this guess. The 970 EVO's states began between 50 and 120 ms. ~~A read the gap took for a
+  wake taught nothing, however it answered.~~ Since [Resolved #488](scan-cost-unlearned-past-a-wake.md) a wake is judged
+  by the time its opening read took: one answered within twice its learned cost teaches. Before it, a share that binds
+  spaced its reads past the gap, so a cost learned too high from anything took every read that would have unlearned it
+  for a wake, this item's trap the other way round (M27's side cluster read whole rows beside the cell at a quarter of
+  its rate).
 - **A dense scan's first read after a long pause on a disk** still teaches its seek, as it should, and a cold disk's
   spin-up, which takes seconds, would teach it too. No lab disk spins down.
 - **Device figures a device at a time.** A node's figures still carry only its dearest device's cost (`cost_ps`), the

@@ -37,14 +37,20 @@ own figure. That figure is counted at most four times the cost it moves (`LEARN_
 raises the cost at most 1.75 times and can lower it a quarter of the way. Until the first window is
 read, the byte ceiling alone paces.
 
-**A read that may be waking its device teaches nothing** ([Resolved #467](../appendix/resolved/scan-cost-taught-by-device-wakes.md)).
+**A read that may be waking its device teaches nothing ~~ever~~ unless its wake answered awake** ([Resolved #467](../appendix/resolved/scan-cost-taught-by-device-wakes.md),
+[#488](../appendix/resolved/scan-cost-unlearned-past-a-wake.md)).
 ~~Every scan read taught its device what a byte costs.~~ A drive that sleeps when left idle takes a disk seek's time
 to answer its next read: titan's 970 EVO about 14 ms after 300 ms idle, against about 100 µs awake. So a scan read
 placed on a device that is no rotational disk (`TablePace::with_wakes`), after its scans left it idle `WAKE_GAP`
 (50 ms) or longer with no foreground read in flight on it, is taken for one that may be waking it, and so is every
-read placed before that one ends. Such a read is charged, placed and counted busy as any read is, but the window
-learns time only while a read not waking the device is in flight, and bytes only from such reads
-(`TablePace::place`, `end_place`). A rotational disk's every read teaches, after any idle.
+read placed before that one ends. Such a read is charged, placed and counted busy as any read is, but ~~the window
+learns time only while a read not waking the device is in flight, and bytes only from such reads~~ the window learns
+from it only once its wake is judged awake: the read that opened the wake took no more than `AWAKE_RISE` (twice) what
+its bytes were learned to cost. Then the wake's time and every one of its reads teach as awake reads do; otherwise, and
+always while no cost is learned, none of it does (`TablePace::place`, `end_place`). A share that binds spaces its
+reads past the gap, so before #488 a cost learned too high took every read that would have unlearned it for a wake. A
+rotational disk's every read teaches, after any idle. A node's figures count the reads taken for wakes and those that
+taught (`ScanFigures::wake_reads`, `wake_reads_taught`).
 
 **A bound on a device's scan reads in flight.** Every scan read holds a place among its device's
 (`scans.device_reads`, ~~four~~ sixteen unless set since [O146](../appendix/optimizations.md#o146-four-scan-reads-a-device-held-a-scan-alone-to-two-thirds-of-its-rate)) from before it is issued until its last byte is read
@@ -106,7 +112,9 @@ foreground read is in flight. A node's scan figures carry its scans' busy time o
 (2026-11-08) it says beside it what a byte costs its dearest device (`cost_ps`), and how many scan reads
 waited for a place among their device's reads in flight and how many pages' takes waited for it, each
 with how long (`read_waits`, `read_wait_us`, `take_waits`, `take_wait_us`), so a capture can read where a
-scan's pace held it. An inventory's `scans:` passes
+scan's pace held it. Since [Resolved #488](../appendix/resolved/scan-cost-unlearned-past-a-wake.md) it counts
+the reads its devices took for wakes and those of them whose wake answered awake and taught (`wake_reads`,
+`wake_reads_taught`), every device's summed. An inventory's `scans:` passes
 both new settings through to every node's file as written
 ([the shoaladm page](../operations/shoaladm.md#scan-settings)).
 
@@ -257,9 +265,11 @@ both new settings through to every node's file as written
 - **No take holds more than a bucket's burst**, so no single read passes a bucket's bound. A chunk
   and its time are sized from one reading of the cost, again at every ask.
 - **Only a window of a mebibyte or more moves the cost, and one window raises it at most 1.75 times.**
-- **No read that may be waking a solid state device teaches it**: not its time, not its bytes; it is still charged,
-  placed and counted busy. A rotational disk's every read teaches
-  ([Resolved #467](../appendix/resolved/scan-cost-taught-by-device-wakes.md)).
+- ~~**No read that may be waking a solid state device teaches it**~~ **No read of a wake a solid state device answered
+  slower than twice its learned cost teaches it**, nor any while no cost is learned: not its time, not its bytes; it is
+  still charged, placed and counted busy. A rotational disk's every read teaches
+  ([Resolved #467](../appendix/resolved/scan-cost-taught-by-device-wakes.md),
+  [#488](../appendix/resolved/scan-cost-unlearned-past-a-wake.md)).
 - **At most `scans.device_reads` scan reads are in flight on a device**, and the device is busy for
   the scans while any one is.
 - **A node's scans are never held to fewer than four reads in flight a device**

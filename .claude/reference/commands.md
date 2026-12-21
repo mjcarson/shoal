@@ -2727,6 +2727,14 @@ LAB=$PWD/target/lab/i468/side BUILD=$PWD/target/lab/i468/after DATASET=$PWD/targ
 python3 -I shoal-spike-scan/results/i468/steps.py ../shoal-benchmarks/shoal-spike-scan/results/i468/side/captures [--summary]
 python3 -I shoal-spike-scan/results/m27-exit-report.py ../shoal-benchmarks/shoal-spike-scan/results/i468/side/captures \
     --again --before ../shoal-benchmarks/shoal-spike-scan/results/m27-exit-again/captures   # side-report.md
+# I488 on M27's exit side cluster (2026-12-21): a QUICK=1 round at the wake-read figure alone (BUILD target/lab/i488/before,
+# OUT .../i488/quick), then four rounds at the fix (BUILD target/lab/i488/after, LAB .../side4, OUT .../i488/side4); costs.py
+# prints each device's learned cost a byte at twelve points through every round's rows capture, its busy time, and the
+# reads taken for wakes and those taught a second (ScanFigures::wake_reads, wake_reads_taught), any run's rounds beside
+LAB=$PWD/target/lab/i488/side4 BUILD=$PWD/target/lab/i488/after DATASET=$PWD/target/lab/m27-exit/side/dataset \
+    OUT=../shoal-benchmarks/shoal-spike-scan/results/i488/side4 sh shoal-spike-scan/results/m27-exit-lab.sh start
+python3 -I shoal-spike-scan/results/i488/costs.py ../shoal-benchmarks/shoal-spike-scan/results/m27-exit-again/captures \
+    ../shoal-benchmarks/shoal-spike-scan/results/i487/side4/captures ../shoal-benchmarks/shoal-spike-scan/results/i488/side4/captures
 # M27's exit on the lab (2026-11-22): X21's legs in process again on the product's index, its lab branch m27-exit-lab in
 # target/lab/m27-exit/wt (never merged: spike.rs's switches, controls and poll figures, the `off` side leaving the index
 # unopened, X21's driver on the product's ordered scan), made at the exit's commit by its apply script, sides placed, off
