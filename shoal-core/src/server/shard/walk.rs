@@ -1808,8 +1808,10 @@ impl Walks {
                 figures.read_wait_us += u64::try_from(read_waited.as_micros()).unwrap_or(u64::MAX);
                 figures.take_waits += take_waits;
                 figures.take_wait_us += u64::try_from(take_waited.as_micros()).unwrap_or(u64::MAX);
-                // and the reads it took for ones that may be waking the device (item 467)
+                // and the reads it took for ones that may be waking the device, and those of them
+                // whose wake answered awake (items 467 and 488)
                 figures.wake_reads += pace.wake_reads();
+                figures.wake_reads_taught += pace.wake_reads_taught();
             }
         }
         // and its links' paces: the largest rate of a link that paced a connection, the rest
