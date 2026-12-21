@@ -773,6 +773,12 @@ cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_burst_on_a_lead
 # and `LINKS` answers whether a node judges its links slow, which hands its leads on, and how often it has
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_source_resuming_a_move_hands_the_lead_on a_held_copy_stays_held
 cargo test -p shoal-core --lib a_group_held_from_standing_is_held_until_let_go
+# a row that acts on a move at a phase holds it there, never reads the phase once and acts after it (item 490):
+# `MOVE_HOLD_BEFORE <phase> [group hex] | none | status` holds a node's move drivers - of one group, or of any - before
+# they commit the phase, and answers `held` and how many wait (`waiting`), as `MOVE_CRASH_AT` dies just after one; the
+# learner rows hold the write's group before `reconfiguring` across their cut and judge that group alone
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 learner_never_counts_before_configuration_commit \
+    a_learners_copy_refuses_a_scan_page a_get_at_one_never_reads_a_learners_copy a_scan_never_reads_a_learner
 # and a hop written before its leader died is unknown by name, which the dead primary row allows alone (item 289)
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_hop_written_before_its_leader_died a_dead_primary_fails
 # an empty placement group moves off a failed device with no admission, and a put held across its move is made whole

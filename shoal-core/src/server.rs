@@ -825,6 +825,39 @@ where
             .map_err(|msg| ServerError::Shoal(ShoalError::InvalidConfig(msg)))
     }
 
+    /// Hold this process's move drivers before they commit a phase, for a test that needs a move
+    /// held still
+    ///
+    /// The counterpart of `move_crash_at` before a commit rather than after it: a driver about to
+    /// commit the phase waits until the hold is lifted with `none`, its shard's loop going on
+    /// ([item 490](../../../docs/src/appendix/resolved/move-held-at-its-third-phase.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `phase` - The phase's name, or `none` to lift the hold
+    /// * `group` - The group whose driver is held, or none for every group
+    ///
+    /// # Errors
+    ///
+    /// Refuses a name that is not a phase a driver commits.
+    pub fn move_hold_before(
+        &self,
+        phase: &str,
+        group: Option<crate::shared::identity::GroupId>,
+    ) -> Result<(), ServerError> {
+        shard::migrate::hold_point::arm(phase, group)
+            .map_err(|msg| ServerError::Shoal(ShoalError::InvalidConfig(msg)))
+    }
+
+    /// The phase this process's move drivers are held before, and how many wait there now
+    #[must_use]
+    pub fn move_hold(&self) -> (Option<&'static str>, u64) {
+        (
+            shard::migrate::hold_point::held(),
+            shard::migrate::hold_point::waiting(),
+        )
+    }
+
     /// Override the free bytes this node reports and checks, for a capacity test
     ///
     /// Process-wide: the report the leader plans from and the receiver's reserve check both

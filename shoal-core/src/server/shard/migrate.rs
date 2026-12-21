@@ -77,6 +77,34 @@ pub struct RetiredCopy {
     pub reclaiming: bool,
 }
 
+/// The phases a driver commits itself, in the order a move goes through them
+///
+/// `Planned` and `Published` are the control plane's, and `Queued` is a record's alone.
+fn driven_phases() -> [MovePhase; 7] {
+    [
+        MovePhase::Learner,
+        MovePhase::CatchingUp,
+        MovePhase::Reconfiguring,
+        MovePhase::Configured,
+        MovePhase::Activated,
+        MovePhase::Retiring,
+        MovePhase::Done,
+    ]
+}
+
+/// A phase a driver commits, by the name a record's timings spell it
+///
+/// # Arguments
+///
+/// * `name` - The phase's name
+fn phase_named(name: &str) -> Result<MovePhase, String> {
+    // only a phase a driver commits can be armed: no driver ever reaches another
+    driven_phases()
+        .into_iter()
+        .find(|phase| phase.name() == name)
+        .ok_or_else(|| format!("{name} is not a move phase a driver commits"))
+}
+
 /// The move phase this process dies right after committing, for the crash matrix
 pub mod crash_point {
     use super::MovePhase;
@@ -101,22 +129,10 @@ pub mod crash_point {
             ARMED.store(0, Ordering::Relaxed);
             return Ok(());
         }
-        let phases = [
-            MovePhase::Learner,
-            MovePhase::CatchingUp,
-            MovePhase::Reconfiguring,
-            MovePhase::Configured,
-            MovePhase::Activated,
-            MovePhase::Retiring,
-            MovePhase::Done,
-        ];
-        match phases.iter().find(|phase| phase.name() == name) {
-            Some(phase) => {
-                ARMED.store(phase.rank() + 1, Ordering::Relaxed);
-                Ok(())
-            }
-            None => Err(format!("{name} is not a move phase a driver commits")),
-        }
+        // the phase's rank, so a commit is matched by one load
+        let phase = super::phase_named(name)?;
+        ARMED.store(phase.rank() + 1, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Die here if this phase is armed for this group
@@ -133,6 +149,109 @@ pub mod crash_point {
             tracing::error!(msg = "dying at an armed move phase", phase = phase.name(), group = %group);
             std::process::exit(137);
         }
+    }
+}
+
+/// The move phase a driver waits before committing, for a row that needs a move held still
+///
+/// Where `crash_point` dies right after a phase's commit, a hold keeps a driver from committing
+/// the phase at all until it is lifted, so a row changes the cluster around a move standing at a
+/// phase it knows rather than at one it read a moment before: a move's group runs from
+/// `CatchingUp` through its configuration in about 150 ms
+/// ([item 490](../../../../docs/src/appendix/resolved/move-held-at-its-third-phase.md)).
+pub mod hold_point {
+    use super::MovePhase;
+    use crate::shared::identity::GroupId;
+    use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+    use std::time::Duration;
+    use tracing::{event, Level};
+
+    /// The held phase, as its rank plus one; zero for none
+    static HELD: AtomicU8 = AtomicU8::new(0);
+
+    /// The group the hold is for, or zero for any group
+    static GROUP: AtomicU64 = AtomicU64::new(0);
+
+    /// How many drivers wait at the hold now
+    static WAITING: AtomicU64 = AtomicU64::new(0);
+
+    /// How often a held driver looks whether its hold was lifted
+    const LOOK: Duration = Duration::from_millis(10);
+
+    /// Hold a phase by name, for one group or any, or lift the hold with `none`
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The phase's name, or `none`
+    /// * `group` - The group whose driver is held, or none for every group
+    ///
+    /// # Errors
+    ///
+    /// Refuses a name that is not a phase a driver commits.
+    pub fn arm(name: &str, group: Option<GroupId>) -> Result<(), String> {
+        // lifted, every held driver goes on at its next look
+        if name == "none" {
+            HELD.store(0, Ordering::Release);
+            GROUP.store(0, Ordering::Release);
+            return Ok(());
+        }
+        // the group before the phase, so a driver that sees the phase held sees whose hold it is
+        let phase = super::phase_named(name)?;
+        GROUP.store(group.map_or(0, |group| group.0), Ordering::Release);
+        HELD.store(phase.rank() + 1, Ordering::Release);
+        Ok(())
+    }
+
+    /// The phase held now, by name, if any
+    #[must_use]
+    pub fn held() -> Option<&'static str> {
+        // the rank back to the phase it was armed by
+        let held = HELD.load(Ordering::Acquire);
+        super::driven_phases()
+            .into_iter()
+            .find(|phase| phase.rank() + 1 == held)
+            .map(|phase| phase.name())
+    }
+
+    /// How many drivers wait at the hold now
+    #[must_use]
+    pub fn waiting() -> u64 {
+        WAITING.load(Ordering::Acquire)
+    }
+
+    /// Whether the hold covers a phase's commit for a group
+    ///
+    /// # Arguments
+    ///
+    /// * `phase` - The phase about to be committed
+    /// * `group` - The group it is committed for
+    fn covers(phase: &MovePhase, group: GroupId) -> bool {
+        let wanted = GROUP.load(Ordering::Acquire);
+        HELD.load(Ordering::Acquire) == phase.rank() + 1 && (wanted == 0 || wanted == group.0)
+    }
+
+    /// Wait here while the hold covers this phase's commit for this group
+    ///
+    /// The driver is its own task, so its shard's loop goes on while it waits.
+    ///
+    /// # Arguments
+    ///
+    /// * `phase` - The phase about to be committed
+    /// * `group` - The group it is committed for
+    pub async fn wait(phase: &MovePhase, group: GroupId) {
+        // nothing held for it: the loads every commit pays
+        if !covers(phase, group) {
+            return;
+        }
+        // counted while it waits, so a row knows the driver stands before the phase
+        WAITING.fetch_add(1, Ordering::AcqRel);
+        event!(Level::INFO, msg = "a move's driver is held before committing a phase", phase = phase.name(), group = %group);
+        while covers(phase, group) {
+            glommio::timer::sleep(LOOK).await;
+        }
+        // let go: no longer counted, and the commit goes on
+        WAITING.fetch_sub(1, Ordering::AcqRel);
+        event!(Level::INFO, msg = "a move's driver was let go of its hold", phase = phase.name(), group = %group);
     }
 }
 
@@ -187,12 +306,15 @@ pub struct MoveContext<D: ShoalDatabase> {
 }
 
 impl<D: ShoalDatabase> MoveContext<D> {
-    /// Commit where the group stands, and die here if the fixture armed this phase
+    /// Commit where the group stands, waiting first while the fixture holds this phase, and die
+    /// here if it armed this phase
     ///
     /// # Arguments
     ///
     /// * `progress` - Where it stands
     async fn commit(&self, progress: &GroupMove) -> Result<(), String> {
+        // a row's hold keeps the phase from being proposed until it is lifted (item 490)
+        hold_point::wait(&progress.phase, self.group).await;
         let started = Instant::now();
         let mut last = String::new();
         // a progress is idempotent, so a proposal that found no control leader - one being

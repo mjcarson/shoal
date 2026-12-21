@@ -3212,6 +3212,29 @@ where
             }
             None => Err("MOVE_CRASH_AT needs a phase name".to_string()),
         },
+        // hold this node's move drivers before they commit a phase - of one group, or of any - or
+        // lift the hold, and say how many wait at it (item 490): `MOVE_HOLD_BEFORE <phase>
+        // [group hex] | none | status`
+        "MOVE_HOLD_BEFORE" => match parts.next() {
+            Some(word) => {
+                // a status only reads; anything else arms or lifts the hold
+                let armed = if word == "status" {
+                    Ok(())
+                } else {
+                    let group = parts
+                        .next()
+                        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+                        .map(shoal::shared::identity::GroupId);
+                    pool.move_hold_before(word, group)
+                        .map_err(|error| format!("{error:?}"))
+                };
+                armed.map(|()| {
+                    let (held, waiting) = pool.move_hold();
+                    serde_json::json!({ "held": held, "waiting": waiting })
+                })
+            }
+            None => Err("MOVE_HOLD_BEFORE needs a phase name, none or status".to_string()),
+        },
         // the record of a move, by its operation
         "MOVE_STATUS" => match parts
             .next()
@@ -16463,6 +16486,112 @@ fn wait_move_phase(
     }
 }
 
+/// The phase rank one group of a move's record stands at, zero where the record does not name it
+///
+/// # Arguments
+///
+/// * `record` - The record
+/// * `group` - The group, in hex
+fn group_phase_rank(record: &serde_json::Value, group: &str) -> u8 {
+    // a record names its groups by their decimal ids
+    let decimal = u64::from_str_radix(group, 16)
+        .unwrap_or_default()
+        .to_string();
+    move_phase_rank(&record["groups"][&decimal]["phase"])
+}
+
+/// Hold one node's driver of a group before it commits `Reconfiguring`
+///
+/// A move started after it stops with the group at `CatchingUp`, its destination fed and caught
+/// up, and proposes no configuration until the hold is lifted: a row that changes the cluster
+/// there does so at the move's third phase, never after its configuration committed
+/// ([item 490](../../docs/src/appendix/resolved/move-held-at-its-third-phase.md)).
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `node` - The node that drives the group, its leader
+/// * `group` - The group, in hex
+fn hold_move_before_configuration(
+    cluster: &mut Cluster,
+    node: usize,
+    group: &str,
+) -> Result<(), FixtureError> {
+    let held = cluster
+        .node_mut(node)
+        .command(&format!("MOVE_HOLD_BEFORE reconfiguring {group}"))?;
+    // the answer names the phase held, or the hold was not armed
+    if held["ok"]["held"] != "reconfiguring" {
+        return Err(FixtureError::ChildFailed(format!(
+            "node {node} did not hold group {group}'s move: {held}"
+        )));
+    }
+    Ok(())
+}
+
+/// Wait until a group's move stands held at its third phase on one node, and answer its record
+///
+/// The driver has committed `CatchingUp`, found its destination caught up, and waits to commit
+/// `Reconfiguring`. A group whose record passes the third phase first was driven by a node not
+/// holding it, which fails here rather than racing the row's next step (item 490).
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `node` - The node holding the driver
+/// * `op` - The move's operation
+/// * `group` - The group, in hex
+/// * `within` - How long to wait
+fn wait_move_held(
+    cluster: &mut Cluster,
+    node: usize,
+    op: uuid::Uuid,
+    group: &str,
+    within: Duration,
+) -> Result<serde_json::Value, FixtureError> {
+    let started = Instant::now();
+    loop {
+        // the hold's count first, so a record read after it was committed before the hold
+        let status = cluster.node_mut(node).command("MOVE_HOLD_BEFORE status")?;
+        let waiting = status["ok"]["waiting"].as_u64().unwrap_or(0);
+        let record = move_record_via(cluster, node, op)?;
+        let rank = group_phase_rank(&record, group);
+        // held, and the record says where: catching up
+        if waiting > 0 && rank == 3 {
+            return Ok(record);
+        }
+        // past the third phase, held or not, is a move nothing holds
+        if rank > 3 {
+            return Err(FixtureError::ChildFailed(format!(
+                "group {group}'s move passed its third phase with node {node} holding it (waiting {waiting}): {record}"
+            )));
+        }
+        if started.elapsed() > within {
+            return Err(FixtureError::ChildFailed(format!(
+                "group {group}'s move never stood held at its third phase on node {node} (waiting {waiting}): {record}"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+/// Lift a node's hold of its move drivers, so a held driver goes on
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `node` - The node
+fn release_move_hold(cluster: &mut Cluster, node: usize) -> Result<(), FixtureError> {
+    let lifted = cluster.node_mut(node).command("MOVE_HOLD_BEFORE none")?;
+    // a lifted hold names no phase
+    if !lifted["ok"]["held"].is_null() {
+        return Err(FixtureError::ChildFailed(format!(
+            "node {node} did not lift its move hold: {lifted}"
+        )));
+    }
+    Ok(())
+}
+
 /// The committed voters of a group, as one node's handle has them, by node index
 ///
 /// # Arguments
@@ -16550,13 +16679,22 @@ fn wait_any_dead(cluster: &Cluster, within: Duration) -> Result<Vec<usize>, Fixt
 
 /// A caught-up learner never counts toward the old quorum before the configuration commits (C8 M9a)
 ///
-/// The set node zero leads is moved from node two to node three. Once the destination is
-/// being fed and has caught up, the old quorum is made short by one - node one paused and the
-/// data lanes between the leader and node two cut - so the leader has itself and a learner
-/// with every entry. A write through the leader is acknowledged unknown and never committed:
-/// it is not visible on the leader's own copy, and no group passes `Reconfiguring`. Healed,
-/// the write commits, the transition commits, and the move finishes with every key on the
-/// destination ([F45](../../docs/src/features/replica-migration.md)).
+/// The set node zero leads is moved from node two to node three, its driver held before it
+/// commits `Reconfiguring`: the destination is being fed and has caught up, and no configuration
+/// is proposed. The old quorum is then made short by one - node one paused and the data lanes
+/// between the leader and node two cut - so the leader has itself and a learner with every
+/// entry. A write through the leader is acknowledged unknown and never committed: it is not
+/// visible on the leader's own copy. The hold lifted with the quorum still short, the driver
+/// writes the joint configuration, which never commits: the write's group stays at
+/// `Reconfiguring` and its committed voters stay the old three. Healed, the write commits, the
+/// transition commits, and the move finishes with every key on the destination
+/// ([F45](../../docs/src/features/replica-migration.md)).
+///
+/// The row read the move's phase once and cut after it, and under the workspace's load the move
+/// ran past its third phase between the two: the write's group configured, so the write was rightly
+/// answered `Ok`, or another table's group of the set finished its move first and failed the
+/// row's check over every group
+/// ([item 490](../../docs/src/appendix/resolved/move-held-at-its-third-phase.md)).
 #[tokio::test(flavor = "multi_thread")]
 async fn learner_never_counts_before_configuration_commit() -> Result<(), FixtureError> {
     use shoal::shared::protocol::error::ErrorCode;
@@ -16579,9 +16717,10 @@ async fn learner_never_counts_before_configuration_commit() -> Result<(), Fixtur
         write_note(&addr0, *key, &format!("base-{key}")).await?;
     }
     wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
-    // the move, and the destination being fed
+    // the move, its driver held before it writes any configuration: the destination fed and caught up
+    hold_move_before_configuration(&mut cluster, 0, &group)?;
     let op = move_as_process(&mut cluster, 0, key, 2, 3)?;
-    wait_move_phase(&mut cluster, 0, op, 3, Duration::from_secs(60))?;
+    wait_move_held(&mut cluster, 0, op, &group, Duration::from_secs(60))?;
     // the old quorum short by one: node one paused, node two cut off from the leader
     cluster.node(1).pause()?;
     cluster.data_link(0, 2).cut();
@@ -16602,17 +16741,47 @@ async fn learner_never_counts_before_configuration_commit() -> Result<(), Fixtur
         ),
         "a write with the old quorum short by one was answered {held:?}"
     );
-    // not committed: the leader's own copy still reads the base, and nothing was configured
+    // not committed: the leader's own copy still reads the base
     let seen = read_note(&addr0, keys[0]).await;
     assert!(
         matches!(&seen, Ok(Some(text)) if *text == format!("base-{}", keys[0])) || seen.is_err(),
         "the leader served a write that never committed: {seen:?}"
     );
+    // still held at the third phase across the cut and the write
     let record = move_record_via(&mut cluster, 0, op)?;
-    let (highest, _) = move_progress(&record);
+    assert_eq!(
+        group_phase_rank(&record, &group),
+        3,
+        "the write's group left its third phase while held: {record}"
+    );
+    // the hold lifted with the quorum still short: the driver writes the joint configuration,
+    // which the old three cannot commit
+    release_move_hold(&mut cluster, 0)?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let record = move_record_via(&mut cluster, 0, op)?;
+        if group_phase_rank(&record, &group) >= 4 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the write's group never reached Reconfiguring once let go: {record}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // many times what the configuration took unheld (about 150 ms), and nothing configured: the
+    // record never passes `Reconfiguring`, and the group's committed voters are the old three
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let record = move_record_via(&mut cluster, 0, op)?;
     assert!(
-        highest < 5,
-        "a group was configured with the old quorum short by one: {record}"
+        group_phase_rank(&record, &group) < 5,
+        "the write's group was configured with the old quorum short by one: {record}"
+    );
+    let voters = voters_of(&mut cluster, 0, &group)?;
+    assert_eq!(
+        voters,
+        vec![0, 1, 2],
+        "the write's group committed a configuration with the old quorum short by one"
     );
     // healed: the write commits, the transition commits, and the move finishes
     cluster.node(1).resume()?;
@@ -33992,7 +34161,8 @@ async fn a_cluster_answers_no_scan_before_its_activation() -> Result<(), Fixture
 ///
 /// Three nodes placed and a spare, the scans' wire version activated, four notes in a set node zero
 /// leads, which moves from node two to node three. While the move's destination is held a learner
-/// (the old quorum short by one, as `learner_never_counts_before_configuration_commit` holds it), a
+/// (its driver held before it writes any configuration and the old quorum short by one, as
+/// `learner_never_counts_before_configuration_commit` holds it), a
 /// page asked of node three over every tablet refuses each of the moving set's tablets it hosts
 /// `Unavailable`, those holding nothing among them, reaches no key, and is counted as refusing a copy
 /// that is not a voter; a driver's walk of the same tablet on node three is still answered.
@@ -34021,9 +34191,12 @@ async fn a_learners_copy_refuses_a_scan_page() -> Result<(), FixtureError> {
         write_note(&addr0, *key, &format!("base-{key}")).await.map_err(ok)?;
     }
     wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
+    // the move's driver held before it writes any configuration, so the destination stays a learner
+    // at the move's third phase however long the row takes (item 490)
+    hold_move_before_configuration(&mut cluster, 0, &group)?;
     let op = move_as_process(&mut cluster, 0, key, 2, 3)?;
-    wait_move_phase(&mut cluster, 0, op, 3, Duration::from_secs(60))?;
-    // the destination held a learner: the old quorum short by one, so no configuration commits
+    wait_move_held(&mut cluster, 0, op, &group, Duration::from_secs(60))?;
+    // and the old quorum short by one, so no configuration could commit
     cluster.node(1).pause()?;
     cluster.data_link(0, 2).cut();
     cluster.data_link(2, 0).cut();
@@ -34055,10 +34228,11 @@ async fn a_learners_copy_refuses_a_scan_page() -> Result<(), FixtureError> {
     // while a driver's walk of the same tablet on node three is answered
     let walked = cluster.node_mut(3).command(&format!("WALK Note {tablet}"))?;
     assert!(walked.get("ok").is_some(), "a driver's walk of the learner's copy was refused: {walked}");
-    // healed, the move finishes
+    // healed and let go, the move finishes
     cluster.node(1).resume()?;
     cluster.data_link(0, 2).heal();
     cluster.data_link(2, 0).heal();
+    release_move_hold(&mut cluster, 0)?;
     let record = wait_move_done_via(&mut cluster, 0, op, Duration::from_secs(150))?;
     assert_eq!(record["outcome"], serde_json::json!("Moved"), "{record}");
     Ok(())
@@ -34070,8 +34244,9 @@ async fn a_learners_copy_refuses_a_scan_page() -> Result<(), FixtureError> {
 /// No route reaches a learner's shard: a node's read ring sends a learner's tablets to their source,
 /// and a client's route table names no learner. So node three, a move's destination, is made to read
 /// them on its own shard (`READ_LEARNERS on`), and a get at `One` sent to it while it is held a learner
-/// (the old quorum short by one, as `learner_never_counts_before_configuration_commit` holds it) is
-/// refused by name rather than answered from a copy still being brought current.
+/// (its driver held before it writes any configuration and the old quorum short by one, as
+/// `learner_never_counts_before_configuration_commit` holds it) is refused by name rather than
+/// answered from a copy still being brought current.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_get_at_one_never_reads_a_learners_copy() -> Result<(), FixtureError> {
     use shoal::shared::protocol::error::ErrorCode;
@@ -34096,9 +34271,11 @@ async fn a_get_at_one_never_reads_a_learners_copy() -> Result<(), FixtureError> 
         write_note(&addr0, *key, &format!("base-{key}")).await.map_err(ok)?;
     }
     wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
-    // the move, and the destination held a learner
+    // the move's driver held before it writes any configuration, so the destination stays a learner
+    // at the move's third phase however long the row takes (item 490)
+    hold_move_before_configuration(&mut cluster, 0, &group)?;
     let op = move_as_process(&mut cluster, 0, key, 2, 3)?;
-    wait_move_phase(&mut cluster, 0, op, 3, Duration::from_secs(60))?;
+    wait_move_held(&mut cluster, 0, op, &group, Duration::from_secs(60))?;
     cluster.node(1).pause()?;
     cluster.data_link(0, 2).cut();
     cluster.data_link(2, 0).cut();
@@ -34113,6 +34290,7 @@ async fn a_get_at_one_never_reads_a_learners_copy() -> Result<(), FixtureError> 
     cluster.node(1).resume()?;
     cluster.data_link(0, 2).heal();
     cluster.data_link(2, 0).heal();
+    release_move_hold(&mut cluster, 0)?;
     let record = wait_move_done_via(&mut cluster, 0, op, Duration::from_secs(150))?;
     assert_eq!(record["outcome"], serde_json::json!("Moved"), "{record}");
     wait_note(&addr3, keys[0], Some(&format!("base-{}", keys[0])), Duration::from_secs(30)).await?;
@@ -35373,9 +35551,9 @@ async fn a_scan_never_reads_below_its_groups_floor() -> Result<(), FixtureError>
 /// handed out once from the voters, held to the oracle ([F153](../../docs/src/features/cluster-scan-driver.md))
 ///
 /// Three nodes placed and a spare, the scans' wire version activated, notes in a set node zero leads,
-/// which moves from node two to node three; the destination held a learner (node one paused and node
-/// zero cut from node two, so no configuration commits), and the scan begun once node one is called
-/// down. It reads every note from nodes zero and two, and node three answers none of its pages.
+/// which moves from node two to node three; the destination held a learner (the move's driver held
+/// before it writes any configuration, node one paused and node zero cut from node two, so no
+/// configuration commits), and the scan begun once node one is called down. It reads every note from nodes zero and two, and node three answers none of its pages.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_scan_never_reads_a_learner() -> Result<(), FixtureError> {
     use shoal::shared::scan_lanes::Prefer;
@@ -35399,9 +35577,12 @@ async fn a_scan_never_reads_a_learner() -> Result<(), FixtureError> {
         writes.push(judged_write(&addr0, *key, Some(*key)).await?);
     }
     wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
+    // the move's driver held before it writes any configuration, so the destination stays a learner
+    // at the move's third phase however long the row takes (item 490)
+    hold_move_before_configuration(&mut cluster, 0, &group)?;
     let op = move_as_process(&mut cluster, 0, key, 2, 3)?;
-    wait_move_phase(&mut cluster, 0, op, 3, Duration::from_secs(60))?;
-    // the destination held a learner, and node one called down before the scan's client is made
+    wait_move_held(&mut cluster, 0, op, &group, Duration::from_secs(60))?;
+    // the old quorum short by one too, and node one called down before the scan's client is made
     cluster.node(1).pause()?;
     cluster.data_link(0, 2).cut();
     cluster.data_link(2, 0).cut();
@@ -35425,10 +35606,11 @@ async fn a_scan_never_reads_a_learner() -> Result<(), FixtureError> {
         "a page was answered by the move's learner"
     );
     assert_oracle(&scan_history(&writes, &pages, base), "scan-learner");
-    // healed, the move finishes
+    // healed and let go, the move finishes
     cluster.node(1).resume()?;
     cluster.data_link(0, 2).heal();
     cluster.data_link(2, 0).heal();
+    release_move_hold(&mut cluster, 0)?;
     let record = wait_move_done_via(&mut cluster, 0, op, Duration::from_secs(150))?;
     assert_eq!(record["outcome"], serde_json::json!("Moved"), "{record}");
     Ok(())
