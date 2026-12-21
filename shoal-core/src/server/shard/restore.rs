@@ -87,6 +87,7 @@ use crate::server::control::backup::{
 };
 use crate::server::control::plane::ControlRequest;
 use crate::server::control::repair::{Quarantine, QuarantineAction, QuarantineReason};
+use crate::server::control::{offer_proposal, NotTaken};
 use crate::server::control::types::{ControlCommand, ControlResponse, RefusalKind};
 use crate::server::replication::network::{RepairSend, RpcFailure};
 use crate::server::replication::snapshot::{
@@ -188,7 +189,6 @@ impl<D: ShoalDatabase> RestoreContext<D> {
         let started = Instant::now();
         let mut last = String::new();
         while started.elapsed() < PROGRESS_TIMEOUT {
-            let (reply, rx) = kanal::bounded(1);
             let command = ControlCommand::RestoreProgress {
                 op: self.op,
                 group: self.group,
@@ -196,9 +196,19 @@ impl<D: ShoalDatabase> RestoreContext<D> {
                 incarnation: self.incarnation,
                 progress: progress.clone(),
             };
-            self.control
-                .try_send(ControlRequest::Propose { command, reply })
-                .map_err(|_| format!("{UNCOMMITTED}the control thread is not taking proposals"))?;
+            // a full channel took nothing, so it is asked again after the pause, where it used to be
+            // taken as asked and its dropped reply heard as a dropped proposal (item 489)
+            let rx = match offer_proposal(&self.control, command) {
+                Ok(rx) => rx,
+                Err(NotTaken::Busy) => {
+                    last = NotTaken::Busy.to_string();
+                    glommio::timer::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
+                Err(NotTaken::Gone) => {
+                    return Err(format!("{UNCOMMITTED}the control thread is not taking proposals"))
+                }
+            };
             let remaining = PROGRESS_TIMEOUT.saturating_sub(started.elapsed());
             // the answer's receive is kept, never raced bare: a timer that wins after the answer
             // was handed over would drop it (Resolved #152)
@@ -1415,13 +1425,11 @@ async fn commit_archive<D: ShoalDatabase>(
     driver: &ArchiveDriver<D>,
     progress: crate::server::control::backup::ArchiveRestore,
 ) -> Result<(), String> {
-    use crate::server::control::plane::ControlRequest;
     use crate::server::control::types::{ControlCommand, ControlResponse};
     let started = std::time::Instant::now();
     let deadline = Duration::from_secs(30);
     let mut last = String::new();
     while started.elapsed() < deadline {
-        let (reply, rx) = kanal::bounded(1);
         let command = ControlCommand::ArchiveProgress {
             op: driver.op,
             archive: driver.name.clone(),
@@ -1429,10 +1437,19 @@ async fn commit_archive<D: ShoalDatabase>(
             incarnation: driver.incarnation,
             progress: progress.clone(),
         };
-        driver
-            .control
-            .try_send(ControlRequest::Propose { command, reply })
-            .map_err(|_| "the control thread is not taking proposals".to_string())?;
+        // a full channel took nothing, so it is asked again after the pause, where it used to be
+        // taken as asked and its dropped reply heard as a dropped proposal (item 489)
+        let rx = match offer_proposal(&driver.control, command) {
+            Ok(rx) => rx,
+            Err(NotTaken::Busy) => {
+                last = NotTaken::Busy.to_string();
+                glommio::timer::sleep(Duration::from_millis(500)).await;
+                continue;
+            }
+            Err(NotTaken::Gone) => {
+                return Err("the control thread is not taking proposals".to_string())
+            }
+        };
         // the answer's receive is kept, never raced bare (Resolved #152)
         let mut answer = shoal_channel::KeptReceiver::new(rx.to_async());
         let remaining = deadline.saturating_sub(started.elapsed());

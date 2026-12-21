@@ -23,6 +23,7 @@ use tracing::{event, Level};
 use uuid::Uuid;
 
 use crate::server::control::plane::ControlRequest;
+use crate::server::control::{offer_proposal, NotTaken, CONTROL_BUSY_RETRY};
 use crate::server::control::repair::{
     DigestSummary, GroupRepair, Quarantine, QuarantineAction, QuarantineReason, RepairMode,
     RepairOutcome, RepairPhase,
@@ -832,7 +833,6 @@ impl<D: ShoalDatabase> DriverContext<D> {
         // a progress is idempotent, so a proposal that found no control leader - one being
         // elected after a kill - is sent again until the deadline
         while started.elapsed() < PROGRESS_TIMEOUT {
-            let (reply, rx) = kanal::bounded(1);
             let command = ControlCommand::RepairProgress {
                 op: self.op,
                 group: self.group,
@@ -840,9 +840,19 @@ impl<D: ShoalDatabase> DriverContext<D> {
                 incarnation: self.incarnation,
                 progress: progress.clone(),
             };
-            self.control
-                .try_send(ControlRequest::Propose { command, reply })
-                .map_err(|_| "the control thread is not taking proposals".to_string())?;
+            // a full channel took nothing, so it is asked again after the pause, where it used to be
+            // taken as asked and its dropped reply heard as a dropped proposal (item 489)
+            let rx = match offer_proposal(&self.control, command) {
+                Ok(rx) => rx,
+                Err(NotTaken::Busy) => {
+                    last = NotTaken::Busy.to_string();
+                    glommio::timer::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
+                Err(NotTaken::Gone) => {
+                    return Err("the control thread is not taking proposals".to_string())
+                }
+            };
             let remaining = PROGRESS_TIMEOUT.saturating_sub(started.elapsed());
             // the answer's receive is kept, never raced bare: a timer that wins after the answer
             // was handed over would drop it (Resolved #152)
@@ -1571,7 +1581,6 @@ where
         };
         replication.next_stall_repair.insert(group, now + STALL_REPAIR_RETRY);
         let version = map.version;
-        let (reply, answer) = kanal::bounded(1);
         let command = ControlCommand::Repair {
             op: Uuid::new_v4(),
             principal: "stalled-copy".to_string(),
@@ -1583,11 +1592,21 @@ where
             release: false,
         };
         event!(Level::WARN, msg = "asking for the repair of a member that stalled on an unreadable partition", group = %group, table = %table, version);
-        if control.try_send(ControlRequest::Propose { command, reply }).is_err() {
+        let answer = match offer_proposal(&control, command) {
+            Ok(answer) => answer,
+            // a full channel took nothing: the group is asked for again after a short backoff
+            // rather than the retry, since the control thread is behind, not refusing (item 489)
+            Err(NotTaken::Busy) => {
+                event!(Level::WARN, msg = "an ask for a stalled member's repair was not proposed: the control thread is busy", group = %group);
+                replication.next_stall_repair.insert(group, now + CONTROL_BUSY_RETRY);
+                return;
+            }
             // nothing will answer, so nothing is waited on; the retry asks again
-            event!(Level::WARN, msg = "an ask for a stalled member's repair was not proposed", group = %group);
-            return;
-        }
+            Err(NotTaken::Gone) => {
+                event!(Level::WARN, msg = "an ask for a stalled member's repair was not proposed", group = %group);
+                return;
+            }
+        };
         replication.stall_repair_asking = Some(group);
         // the answer is read, where it used to be dropped unread and a stale refusal waited out
         // the retry, and handed back to the shard's loop
@@ -1709,7 +1728,6 @@ where
         }
         for (group, table, tablet) in due {
             replication.next_scrub.insert(group, now + interval);
-            let (reply, answer) = kanal::bounded(1);
             let command = ControlCommand::Repair {
                 op: Uuid::new_v4(),
                 principal: "scheduler".to_string(),
@@ -1723,9 +1741,19 @@ where
                 release: false,
             };
             event!(Level::INFO, msg = "proposing a scheduled scrub", group = %group, table = %table);
-            if control.try_send(ControlRequest::Propose { command, reply }).is_err() {
-                continue;
-            }
+            let answer = match offer_proposal(&control, command) {
+                Ok(answer) => answer,
+                // a full channel took nothing: the scrub is asked for again after a short backoff,
+                // where it used to be taken as asked and skipped for its whole interval unsaid
+                // (item 489)
+                Err(NotTaken::Busy) => {
+                    event!(Level::WARN, msg = "a scheduled scrub was not proposed: the control thread is busy; asking again shortly", group = %group);
+                    replication.next_scrub.insert(group, now + CONTROL_BUSY_RETRY);
+                    continue;
+                }
+                // a control thread gone takes nothing again, and its node is ending
+                Err(NotTaken::Gone) => continue,
+            };
             // a refusal is said, where it used to be dropped unread and a starved group was silent
             let answer = answer.to_async();
             glommio::spawn_local(async move {

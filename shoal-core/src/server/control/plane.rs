@@ -290,6 +290,96 @@ pub enum ControlRequest {
     Shutdown,
 }
 
+/// How long a shard's background ask waits after the control thread's channel was full
+///
+/// A backoff, never an immediate retry: a full channel is a control thread behind on what every
+/// shard asked, and asking again at once only adds to it
+/// ([Resolved #489](../../../../docs/src/appendix/resolved/full-control-channel-read-as-sent.md)).
+pub const CONTROL_BUSY_RETRY: Duration = Duration::from_secs(1);
+
+/// Why the control thread did not take a request offered to it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotTaken {
+    /// Its request channel was full, so the request was dropped untaken
+    ///
+    /// Asking again later may be taken: the control thread is behind, not gone.
+    Busy,
+    /// The control thread is gone, and nothing will take a request again
+    Gone,
+}
+
+impl NotTaken {
+    /// Whether asking again may be taken
+    #[must_use]
+    pub const fn is_retriable(self) -> bool {
+        matches!(self, NotTaken::Busy)
+    }
+}
+
+impl std::fmt::Display for NotTaken {
+    /// Say why the request was not taken
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - The formatter to write to
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NotTaken::Busy => f.write_str("the control thread is busy: its request channel is full"),
+            NotTaken::Gone => f.write_str("the control thread is not taking requests"),
+        }
+    }
+}
+
+/// Offer the control thread a request without waiting for room in its channel
+///
+/// The channel is bounded, and kanal's `try_send` answers a full one `Ok(false)` and drops the
+/// request, so only `Ok(true)` says it was taken. A shard that read `Ok` alone held a dropped
+/// replication report as sent, and heard a dropped proposal's reply as a control thread gone
+/// ([Resolved #489](../../../../docs/src/appendix/resolved/full-control-channel-read-as-sent.md)).
+///
+/// # Arguments
+///
+/// * `requests` - The control thread's request channel
+/// * `request` - What is asked
+///
+/// # Errors
+///
+/// [`NotTaken::Busy`] if the channel was full, and [`NotTaken::Gone`] if the control thread is
+/// gone.
+pub fn offer(
+    requests: &kanal::Sender<ControlRequest>,
+    request: ControlRequest,
+) -> Result<(), NotTaken> {
+    match requests.try_send(request) {
+        // taken: a receiver had it, or the channel had room
+        Ok(true) => Ok(()),
+        // full: kanal dropped it untaken, which asking again later may get taken
+        Ok(false) => Err(NotTaken::Busy),
+        // every receiver is gone
+        Err(_) => Err(NotTaken::Gone),
+    }
+}
+
+/// Propose a command through the control thread without waiting for room in its channel
+///
+/// # Arguments
+///
+/// * `requests` - The control thread's request channel
+/// * `command` - The command
+///
+/// # Errors
+///
+/// Why the control thread did not take it, as [`offer`] says.
+pub fn offer_proposal(
+    requests: &kanal::Sender<ControlRequest>,
+    command: ControlCommand,
+) -> Result<kanal::Receiver<Result<ControlResponse, String>>, NotTaken> {
+    // the outcome comes back on a channel of its own, which holds its one answer
+    let (reply, answer) = kanal::bounded(1);
+    offer(requests, ControlRequest::Propose { command, reply })?;
+    Ok(answer)
+}
+
 /// A cloneable way to make administrative requests as the process, from any thread
 ///
 /// The control thread's request channel and nothing else, so a thread that outlives no
@@ -6605,4 +6695,153 @@ fn pool_fits(
 #[must_use]
 pub fn state_of(machine: &ControlStateMachine) -> ControlState {
     machine.state()
+}
+
+#[cfg(test)]
+mod offer_tests {
+    use std::path::{Path, PathBuf};
+
+    use uuid::Uuid;
+
+    use super::{offer, offer_proposal, ControlRequest, NotTaken};
+    use crate::server::control::types::{ControlCommand, ControlResponse};
+    use crate::shared::identity::NodeId;
+
+    /// A proposal as a shard would send one, the smallest the command set has
+    fn command() -> ControlCommand {
+        ControlCommand::ReportShards {
+            node: NodeId(Uuid::nil()),
+            incarnation: 1,
+            failed: Vec::new(),
+        }
+    }
+
+    /// kanal answers a send to a full bounded channel `Ok(false)`, not an error, and drops it
+    ///
+    /// The library's fact a send to the control thread is judged by
+    /// ([Resolved #489](../../../../docs/src/appendix/resolved/full-control-channel-read-as-sent.md)).
+    #[test]
+    fn kanal_drops_a_send_to_a_full_channel() {
+        let (tx, rx) = kanal::bounded::<u32>(1);
+        // the first fills the channel
+        assert_eq!(tx.try_send(1), Ok(true));
+        // the second is answered `Ok(false)`, which `is_ok` reads as sent
+        assert_eq!(tx.try_send(2), Ok(false));
+        // and only the first is there to receive
+        assert_eq!(rx.try_recv(), Ok(Some(1)));
+        assert_eq!(rx.try_recv(), Ok(None));
+    }
+
+    /// A proposal the control thread's full channel refused is answered busy, and not gone
+    ///
+    /// Asking again may be taken, which a control thread gone never will; a proposal the full
+    /// channel dropped used to be taken as asked, and its waiter heard the dropped reply as the
+    /// control thread dropping it
+    /// ([Resolved #489](../../../../docs/src/appendix/resolved/full-control-channel-read-as-sent.md)).
+    #[test]
+    fn a_proposal_the_full_control_channel_refused_is_answered_busy() {
+        let (tx, rx) = kanal::bounded::<ControlRequest>(1);
+        // the channel full, as requests the control thread has not drained yet leave it
+        offer(&tx, ControlRequest::Shutdown).expect("an empty channel takes a request");
+        let refused = offer_proposal(&tx, command()).expect_err("a full channel takes no proposal");
+        assert_eq!(refused, NotTaken::Busy);
+        assert!(refused.is_retriable(), "a busy control thread may take it later");
+        assert!(
+            refused.to_string().contains("busy"),
+            "a busy refusal says so: {refused}"
+        );
+        // drained, the same proposal is taken, and its answer comes back on what was handed back
+        assert!(matches!(rx.try_recv(), Ok(Some(ControlRequest::Shutdown))));
+        let answer = offer_proposal(&tx, command()).expect("a drained channel takes the proposal");
+        let Ok(Some(ControlRequest::Propose { reply, .. })) = rx.try_recv() else {
+            panic!("the proposal was taken and is not in the channel");
+        };
+        reply
+            .send(Ok(ControlResponse::Applied { topology_version: 7 }))
+            .expect("its answer is waited for");
+        assert!(matches!(
+            answer.recv(),
+            Ok(Ok(ControlResponse::Applied { topology_version: 7 }))
+        ));
+        // gone: no receiver will ever take one, which asking again does not change
+        drop(rx);
+        let gone = offer_proposal(&tx, command()).expect_err("a closed channel takes nothing");
+        assert_eq!(gone, NotTaken::Gone);
+        assert!(!gone.is_retriable(), "a control thread gone takes nothing later");
+    }
+
+    /// Every Rust source file under a directory
+    ///
+    /// # Arguments
+    ///
+    /// * `dir` - The directory to walk
+    /// * `found` - Where to put the files
+    fn sources(dir: &Path, found: &mut Vec<PathBuf>) {
+        // an unreadable directory has nothing this test can judge
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                sources(&path, found);
+            } else if path.extension().is_some_and(|ext| ext == "rs") {
+                found.push(path);
+            }
+        }
+    }
+
+    /// No request goes to the control thread by a bare `try_send`, only through `offer`
+    ///
+    /// `offer` judges the send by `Ok(true)`; a bare `try_send` judged by `Ok` against `Err`
+    /// reads a full channel's refusal as sent
+    /// ([Resolved #489](../../../../docs/src/appendix/resolved/full-control-channel-read-as-sent.md)).
+    /// This reads every source file of the engine and fails on a `try_send` whose argument names
+    /// a control request.
+    #[test]
+    fn every_control_request_is_offered() {
+        let mut files = Vec::new();
+        sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut files);
+        // spelled in two halves, so this file's own text is not a call
+        let send = concat!(".try", "_send(");
+        let request = concat!("ControlRequest", "::");
+        let mut offences = Vec::new();
+        for path in files {
+            let text = std::fs::read_to_string(&path).expect("a source file reads");
+            // every line comment blanked, keeping the line, so prose is not judged as a call
+            let source = text
+                .lines()
+                .map(|line| line.find("//").map_or(line, |at| &line[..at]))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut from = 0;
+            while let Some(offset) = source[from..].find(send) {
+                // the call's own bracket, and the one that closes it
+                let open = from + offset + send.len() - 1;
+                from = open + 1;
+                let mut depth = 0usize;
+                let mut close = source.len();
+                for (at, byte) in source.bytes().enumerate().skip(open) {
+                    if byte == b'(' {
+                        depth += 1;
+                    } else if byte == b')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            close = at;
+                            break;
+                        }
+                    }
+                }
+                // an argument that names a control request is a bare send of one
+                if source[open..close].contains(request) {
+                    let line = source[..open].matches('\n').count() + 1;
+                    offences.push(format!("{}:{line}", path.display()));
+                }
+            }
+        }
+        assert!(
+            offences.is_empty(),
+            "a control request sent by a bare try_send rather than control::offer: {offences:#?}"
+        );
+    }
 }

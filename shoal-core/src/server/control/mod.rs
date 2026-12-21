@@ -49,6 +49,7 @@ pub mod types;
 pub use cores::ControlPlacement;
 pub use elections::{AnswerTimes, ControlMetricsView, ControlTransition};
 pub use plane::{
-    AdminCall, AdminSender, ControlEvent, ControlHandle, ControlPlane, ControlRequest,
-    DataReadiness, JoinStatus, MapSink, ReadinessView, ShardHealthEvent, TopologyView, VoteProbe,
+    offer, offer_proposal, AdminCall, AdminSender, ControlEvent, ControlHandle, ControlPlane,
+    ControlRequest, DataReadiness, JoinStatus, MapSink, NotTaken, ReadinessView, ShardHealthEvent,
+    TopologyView, VoteProbe, CONTROL_BUSY_RETRY,
 };

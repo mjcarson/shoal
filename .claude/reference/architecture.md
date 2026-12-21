@@ -501,7 +501,13 @@ go through `shoal`.**
   ended (`NoLeaderEnd`), and a control RPC's timeout its kind and budget. Keep it on the control thread
   and out of every per-append path but a comparison. The control listener answers a `Join`, a
   `StatusReport` or a forwarded `Propose` off its loop, so the appends and votes behind one on its
-  connection are never held
+  connection are never held. **A shard offers the control thread a request through `control::offer` (or
+  `offer_proposal`), never a bare `try_send`** ([Resolved #489](docs/src/appendix/resolved/full-control-channel-read-as-sent.md)):
+  its channel is a `kanal::bounded(64)`, and kanal answers a full one `Ok(false)` and drops the request, so only
+  `Ok(true)` is taken. A refusal is `NotTaken::Busy` (asked again after a pause, the loops' 500 ms or
+  `CONTROL_BUSY_RETRY`; an admin call answered `Shedding`) or `Gone`, and only a report the control thread took is
+  a shard's `last_report`. `offer_tests::every_control_request_is_offered` scans the engine for the bare form.
+  **Judge any other bounded kanal `try_send` by `Ok(true)` too**
 - Since [F46](docs/src/features/capacity-rebalancing.md) a member has a `phase` beside its
   `health` - `Member`, `Leaving`, `Removing`, `Removed` - and `is_placeable` is the one
   placement check; a `Down` verdict under `auto_remove_after` opens a grace the leader counts

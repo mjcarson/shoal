@@ -39,6 +39,7 @@ use crate::server::control::backup::{
     BackupManifest, BackupOutcome, BackupPhase, GroupBackup, BACKUP_MANIFEST_SUFFIX,
 };
 use crate::server::control::plane::ControlRequest;
+use crate::server::control::{offer_proposal, NotTaken};
 use crate::server::control::types::{ControlCommand, ControlResponse};
 use crate::server::replication::snapshot::{self, SnapshotManifest};
 use crate::server::replication::{
@@ -118,7 +119,6 @@ impl<D: ShoalDatabase> BackupContext<D> {
         let mut last = String::new();
         // a progress is idempotent, so a proposal that found no control leader is sent again
         while started.elapsed() < PROGRESS_TIMEOUT {
-            let (reply, rx) = kanal::bounded(1);
             let command = ControlCommand::BackupProgress {
                 op: self.op,
                 group: self.group,
@@ -126,10 +126,19 @@ impl<D: ShoalDatabase> BackupContext<D> {
                 incarnation: self.incarnation,
                 progress: progress.clone(),
             };
-            // a control thread too busy to take it is a refusal for now (item 322)
-            self.control
-                .try_send(ControlRequest::Propose { command, reply })
-                .map_err(|_| format!("{RETRIABLE}the control thread is not taking proposals"))?;
+            // a control thread gone is a refusal for now (item 322), which the group's attempt
+            // retries; one too busy to take it is asked again here, after the pause (item 489)
+            let rx = match offer_proposal(&self.control, command) {
+                Ok(rx) => rx,
+                Err(NotTaken::Busy) => {
+                    last = NotTaken::Busy.to_string();
+                    glommio::timer::sleep(Duration::from_millis(500)).await;
+                    continue;
+                }
+                Err(NotTaken::Gone) => {
+                    return Err(format!("{RETRIABLE}the control thread is not taking proposals"))
+                }
+            };
             let remaining = PROGRESS_TIMEOUT.saturating_sub(started.elapsed());
             // the answer's receive is kept, never raced bare: a timer that wins after the answer
             // was handed over would drop it (Resolved #152)

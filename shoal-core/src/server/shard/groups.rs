@@ -42,6 +42,7 @@ use uuid::Uuid;
 use super::snapshots::INSTALLING_ALREADY;
 use super::Shard;
 use crate::server::control::repair::{Quarantine, QuarantineAction, QuarantineReason};
+use crate::server::control::{offer, ControlRequest, NotTaken};
 use crate::server::database::ShoalDatabase;
 use crate::server::map::GroupSpec;
 use crate::server::messages::{QueryMetadata, ServerMsg};
@@ -259,6 +260,58 @@ impl ReportParts {
         #[cfg(not(feature = "loop-profile"))]
         let _ = part;
     }
+}
+
+/// What became of a shard's replication report at the end of a round
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReportSent {
+    /// Nothing in it moved since the last one the control thread took, so nothing was sent
+    Unchanged,
+    /// The control thread took it, and it is the last one sent
+    Sent,
+    /// The control thread did not take it, so the last one sent is still the one before it
+    NotTaken(NotTaken),
+}
+
+/// Send a shard's replication report when anything in it moved since the last one sent
+///
+/// The report is held against the last one the control thread took, and only one it took becomes
+/// that: a report its full channel refused leaves the one before it standing, so the next round
+/// finds this one moved and sends it again, where it used to be held as sent and not sent again
+/// until something in it moved
+/// ([Resolved #489](../../../../docs/src/appendix/resolved/full-control-channel-read-as-sent.md)).
+///
+/// # Arguments
+///
+/// * `control` - The control thread's request channel
+/// * `last` - The report the control thread last took
+/// * `report` - This round's report
+/// * `parts` - Where the compare and the send are timed
+fn send_report(
+    control: &kanal::Sender<ControlRequest>,
+    last: &mut Option<Arc<ShardReplication>>,
+    report: ShardReplication,
+    parts: &mut ReportParts,
+) -> ReportSent {
+    // held against the last one taken, never against one only offered
+    let unchanged = last.as_deref() == Some(&report);
+    parts.mark("report:compare");
+    let sent = if unchanged {
+        ReportSent::Unchanged
+    } else {
+        // shared with the control thread rather than copied for it
+        let report = Arc::new(report);
+        // only a report the control thread took becomes the last one sent
+        match offer(control, ControlRequest::Replication(Arc::clone(&report))) {
+            Ok(()) => {
+                *last = Some(report);
+                ReportSent::Sent
+            }
+            Err(why) => ReportSent::NotTaken(why),
+        }
+    };
+    parts.mark("report:send");
+    sent
 }
 
 /// Purge a copy's log through the boundary a repair or restore installed it at
@@ -4876,25 +4929,13 @@ where
         if build.built {
             // the shard's own figures over every group's report
             let report = self.finish_replication_report(std::mem::take(&mut build.groups), &mut parts);
-            if let Some(replication) = self.replication.as_mut() {
-                let unchanged = replication.last_report.as_deref() == Some(&report);
-                parts.mark("report:compare");
-                // sent only when something in it moved, shared with the control thread rather
-                // than copied for it
-                if !unchanged {
-                    if let Some(control) = &self.control {
-                        let report = Arc::new(report);
-                        if control
-                            .try_send(crate::server::control::ControlRequest::Replication(
-                                Arc::clone(&report),
-                            ))
-                            .is_ok()
-                        {
-                            replication.last_report = Some(report);
-                        }
-                    }
+            // sent only when something in it moved since the last one the control thread took
+            if let (Some(replication), Some(control)) = (self.replication.as_mut(), &self.control) {
+                let sent = send_report(control, &mut replication.last_report, report, &mut parts);
+                // one not taken is sent again by the next round, which finds it moved (item 489)
+                if let ReportSent::NotTaken(why) = sent {
+                    event!(Level::DEBUG, msg = "a replication report was not taken; the next round sends it again", shard = self.shard_id, %why);
                 }
-                parts.mark("report:send");
             }
         } else {
             // the next groups' reports, and the step after this one behind whatever waits
@@ -6682,9 +6723,49 @@ fn peer_client(id: u64) -> Uuid {
 
 #[cfg(test)]
 mod tests {
-    use super::{grants_above_floor, grants_to_empty_candidate, WalLogId};
+    use super::{grants_above_floor, grants_to_empty_candidate, send_report, ReportParts, ReportSent, WalLogId};
+    use crate::server::control::{offer, ControlRequest, NotTaken};
+    use crate::server::replication::ShardReplication;
     use crate::shared::identity::ShardAddr;
     use std::time::Duration;
+
+    /// A report the control thread's full channel refused is sent again on the next round
+    ///
+    /// It used to be held as the last one sent though the channel dropped it, so nothing sent it
+    /// again until something in it moved, which on an idle shard can be never
+    /// ([Resolved #489](../../../../docs/src/appendix/resolved/full-control-channel-read-as-sent.md)).
+    #[test]
+    fn a_report_the_full_control_channel_refused_is_sent_on_the_next_round() {
+        let (control, requests) = kanal::bounded::<ControlRequest>(1);
+        let mut last = None;
+        let first = ShardReplication {
+            shard: 3,
+            ..ShardReplication::default()
+        };
+        let second = ShardReplication {
+            shard: 3,
+            pending_bytes: 1,
+            ..ShardReplication::default()
+        };
+        // the first round's report is taken
+        let sent = send_report(&control, &mut last, first.clone(), &mut ReportParts::timed());
+        assert_eq!(sent, ReportSent::Sent);
+        assert!(matches!(requests.try_recv(), Ok(Some(ControlRequest::Replication(report))) if *report == first));
+        // the channel full when the next round's report moved
+        offer(&control, ControlRequest::Shutdown).expect("a drained channel takes a request");
+        let refused = send_report(&control, &mut last, second.clone(), &mut ReportParts::timed());
+        assert_eq!(refused, ReportSent::NotTaken(NotTaken::Busy));
+        assert_eq!(last.as_deref(), Some(&first), "a report not taken is not the last one sent");
+        // drained, the next round's report, the same as the one refused, is sent again
+        assert!(matches!(requests.try_recv(), Ok(Some(ControlRequest::Shutdown))));
+        let again = send_report(&control, &mut last, second.clone(), &mut ReportParts::timed());
+        assert_eq!(again, ReportSent::Sent);
+        assert!(matches!(requests.try_recv(), Ok(Some(ControlRequest::Replication(report))) if *report == second));
+        // and once it is taken, a round that finds nothing moved sends nothing
+        let after = send_report(&control, &mut last, second, &mut ReportParts::timed());
+        assert_eq!(after, ReportSent::Unchanged);
+        assert!(matches!(requests.try_recv(), Ok(None)));
+    }
 
     /// An empty volatile copy that lost its memory grants no vote at all for the grace
     ///

@@ -57,7 +57,7 @@ use uuid::Uuid;
 
 use super::authorize::{not_an_admin, Access, Authorizer, Positions};
 use super::cancel::CancelBoard;
-use super::control::{AdminCall, ControlRequest};
+use super::control::{offer, AdminCall, ControlRequest, NotTaken};
 use super::database::ShoalDatabase;
 use super::hosting::Hosting;
 use super::map::{MapCell, TabletMap};
@@ -4264,11 +4264,11 @@ where
             trusted: false,
             reply,
         };
-        if control.try_send(ControlRequest::Admin(call)).is_err() {
-            let answer = refuse(AdminError::new(
-                ErrorCode::Unavailable,
-                "the control thread is not taking requests",
-            ));
+        // a full channel is refused busy at once, which the client asks again after, where it used
+        // to be taken as asked and answered at once that the control thread missed its deadline
+        // (item 489)
+        if let Err(why) = offer(&control, ControlRequest::Admin(call)) {
+            let answer = control_not_taken(node, map.version, why);
             self.answer_admin(&tx, id, &answer);
             return;
         }
@@ -8914,9 +8914,56 @@ where
     Ok((shards, should_shutdown, event_rx, senders))
 }
 
+/// The answer to an admin call the control thread did not take
+///
+/// A full request channel is refused `Shedding`, a definite refusal the client asks again after,
+/// and a control thread gone `Unavailable`. A call the full channel dropped used to be taken as
+/// asked, and its waiter heard the dropped reply as a deadline missed
+/// ([Resolved #489](../../../docs/src/appendix/resolved/full-control-channel-read-as-sent.md)).
+///
+/// # Arguments
+///
+/// * `node` - This node
+/// * `version` - The topology version this node is at
+/// * `why` - Why the control thread did not take the call
+fn control_not_taken(node: NodeId, version: u64, why: NotTaken) -> AdminResponse {
+    // busy is over capacity now, and gone is no control thread to answer at all
+    let code = match why {
+        NotTaken::Busy => ErrorCode::Shedding,
+        NotTaken::Gone => ErrorCode::Unavailable,
+    };
+    AdminResponse {
+        node,
+        topology_version: version,
+        outcome: Err(AdminError::new(code, why.to_string())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An admin call the control thread's full channel refused is answered `Shedding` at once
+    ///
+    /// A refusal the client asks again after, and not that the control thread is gone, which a
+    /// closed channel is answered (`Unavailable`); a full channel used to be taken as asked, and
+    /// the call answered `Timeout` though no deadline had passed
+    /// ([Resolved #489](../../../docs/src/appendix/resolved/full-control-channel-read-as-sent.md)).
+    #[test]
+    fn a_busy_control_thread_answers_an_admin_call_shedding() {
+        let node = NodeId(Uuid::nil());
+        // busy: shedding, said so, at the node's version
+        let busy = control_not_taken(node, 4, NotTaken::Busy);
+        assert_eq!(busy.topology_version, 4);
+        let refused = busy.outcome.expect_err("a call not taken is refused");
+        assert_eq!(refused.code(), ErrorCode::Shedding);
+        assert!(refused.msg.contains("busy"), "a busy refusal says so: {}", refused.msg);
+        // gone: unavailable, as it was
+        let gone = control_not_taken(node, 4, NotTaken::Gone)
+            .outcome
+            .expect_err("a call not taken is refused");
+        assert_eq!(gone.code(), ErrorCode::Unavailable);
+    }
 
     /// The process's resident memory is read from `statm`, which is what a node's budget is judged by (item 149)
     ///

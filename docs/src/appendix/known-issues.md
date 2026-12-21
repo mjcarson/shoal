@@ -837,34 +837,6 @@ hosts beside `o190-lab.sh`'s side B for a quick round. If it is the purge, a fie
 room the shard keeps between steps (as [O202](optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps)
 did for an encode step's copies) would keep them out of the loop's steps.
 
-### 489. A shard reads kanal's `try_send` refusing a full channel as a message sent
-
-`shoal-core/src/server/shard/groups.rs` (`maybe_report_replication`), `shard/repair.rs`, `shard.rs` (`ControlRequest::Admin`),
-`shard/backup.rs`, `shard/migrate.rs`, `shard/restore.rs`, `shard/objects/moves.rs`
-
-**Low: a full control channel drops a shard's request in silence.** kanal 0.1.1's `try_send` answers `Ok(false)`, not an
-error, when a bounded channel is full, and drops the message it was given. A shard's requests to its node's control
-thread go on one `kanal::bounded(64)` shared by every shard and every admin call (`control/plane.rs`, `requests_tx`),
-and every site that judges the send reads only `Ok` against `Err`:
-
-- **A replication report** (`maybe_report_replication`, `.is_ok()`) is recorded as sent when it was dropped, so it is
-  not sent again until something in it moves. On an idle shard that can be never, and the control thread's view of its
-  groups, which readiness, the `Replication` admin read and the planner's capacity read, stays a report behind.
-- **A proposal** (`ControlRequest::Propose`: `repair.rs`'s two `.is_err()`, and the `map_err(..)?` of backup,
-  migrate, restore, a repair's and an object move's) is taken as asked; its reply's sender is dropped with it, so its
-  waiter is answered that the control thread is gone, not that it was busy.
-- **An admin call** (`shard.rs`, `ControlRequest::Admin`, `.is_err()`) the same.
-
-Other `try_send`s whose result is judged (a compactor's job sink, a snapshot build's, the sweeper's tick, a subscribed
-client's topology) are on unbounded channels or have not been checked; each wants reading.
-
-**Established by reading it** (2026-12-12, found planning [O199](optimizations.md#o199-a-shards-tick-builds-its-whole-replication-report-on-the-loop)):
-kanal 0.1.1's `Sender::try_send` returns `Result<bool, SendError>`, `false` for a full buffer (`kanal-0.1.1/src/lib.rs`).
-Not reproduced: no run is known to have filled the control channel, which a relay task drains into an unbounded one.
-
-**Fix direction:** judge every bounded `try_send` by `Ok(true)`. A report not sent keeps its `last_report` as it was, so
-the next tick sends it; a proposal or an admin call not sent is answered busy, retriable.
-
 ### 490. A write with a move's old quorum short by one is answered `Ok` under the workspace's load
 
 `shoal/tests/cluster_fixture.rs`, `learner_never_counts_before_configuration_commit` (its first assertion); a move's
@@ -934,6 +906,25 @@ compactions went on, would read the same.
 **Fix direction:** have the row wait, within its bound, for the old leader's own `quarantined` to read 0, and its
 `integrity.quarantined` to stop rising, before it asserts, as item 485's row learned to; if it fails so, log the copy
 still quarantined, its reason and the map version that set it.
+
+### 502. An object executor's full mailbox drops a map install in silence
+
+`shoal-core/src/server/objects/executor.rs` (`ObjectStore::install_map`)
+
+**Low: an object executor can keep an old map until the next install.** Each object executor's mailbox is a
+`kanal::bounded(4096)`, and `install_map` hands every executor the node's new map with
+`let _ = sender.try_send(Message::Map(..))`. kanal answers a full channel `Ok(false)` and drops the message
+([Resolved #489](resolved/full-control-channel-read-as-sent.md)), so an executor whose mailbox is full when a map is
+installed never hears of it, and its lanes dial members by the map before it until another map is installed, which on
+a quiet cluster can be a long while. `ShrinkCache` is sent the same way and is harmless: the limit it acts on is an
+atomic set beside it.
+
+**Established by reading it** (2026-12-21, found reading the unjudged `try_send`s while item 489 was fixed). Not
+reproduced: no run is known to have filled an object executor's mailbox.
+
+**Fix direction:** keep the newest map where every executor reads it (a cell beside its version) and send the message
+only as a wake, so a dropped one loses nothing; or judge the send by `Ok(true)` and send a map not taken again on the
+next install's tick.
 
 ### 432. A fixture cluster's initialization under load finds no control leader for fifteen seconds, both voters reachable
 

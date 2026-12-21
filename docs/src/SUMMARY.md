@@ -817,6 +817,7 @@
   - [486. An ordered range's copy merged over its maps](appendix/resolved/ordered-range-merged-over-its-maps.md)
   - [487. An ordered read's index steps held to their time](appendix/resolved/ordered-index-steps-held-to-their-time.md)
   - [488. A device's scan cost unlearned past a wake](appendix/resolved/scan-cost-unlearned-past-a-wake.md)
+  - [489. A full control channel's refusal read as sent](appendix/resolved/full-control-channel-read-as-sent.md)
   - [496. An unreadable copy installed whatever its digest](appendix/resolved/unreadable-copy-installed-whatever-its-digest.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)
 - [Review, August 2026](appendix/review-2026-08.md)

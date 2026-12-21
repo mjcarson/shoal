@@ -45,6 +45,7 @@ use super::place::Placement;
 use super::recover::{background, copy_whole, holder_serving};
 use super::{Meta, MetaClient};
 use crate::server::control::plane::ControlRequest;
+use crate::server::control::{offer, offer_proposal};
 use crate::server::control::types::{ControlCommand, ControlResponse};
 use crate::server::database::ShoalDatabase;
 use crate::server::map::{MapCell, TabletMap};
@@ -530,9 +531,9 @@ where
     /// Every move the control group holds a slot for, as this node's control thread has applied
     async fn slots(&self) -> Result<Vec<MoveSlot>, String> {
         let (reply, answer) = kanal::bounded(1);
-        self.control
-            .try_send(ControlRequest::MoveSlots(reply))
-            .map_err(|_| "the control thread is not taking requests".to_string())?;
+        // a full channel is said busy, where it used to be taken as asked and its dropped reply
+        // heard as a dropped request (item 489)
+        offer(&self.control, ControlRequest::MoveSlots(reply)).map_err(|why| why.to_string())?;
         let mut answer = shoal_channel::KeptReceiver::new(answer.to_async());
         match glommio::timer::timeout(Duration::from_secs(10), async { Ok(answer.next().await) }).await {
             Ok(Ok(slots)) => Ok(slots),
@@ -549,10 +550,9 @@ where
     async fn control(&self, command: ControlCommand) -> Result<ControlResponse, String> {
         let started = std::time::Instant::now();
         let kind = command.to_string();
-        let (reply, answer) = kanal::bounded(1);
-        self.control
-            .try_send(ControlRequest::Propose { command, reply })
-            .map_err(|_| "the control thread is not taking proposals".to_string())?;
+        // a full channel is said busy, where it used to be taken as asked and its dropped reply
+        // heard as a dropped proposal (item 489)
+        let answer = offer_proposal(&self.control, command).map_err(|why| why.to_string())?;
         let mut answer = shoal_channel::KeptReceiver::new(answer.to_async());
         let outcome = match glommio::timer::timeout(Duration::from_secs(10), async { Ok(answer.next().await) }).await {
             Ok(Ok(outcome)) => outcome,

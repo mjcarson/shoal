@@ -1971,14 +1971,24 @@ nodes:
       - integration: "`a_leader_that_lost_an_archive_hands_its_lead_on_and_is_repaired` passes in three workspace runs in a row, or its failure is shown to be the engine's and fixed with a row that reproduces it"
   - id: "I489"
     title: "Item 489: a shard reads kanal's try_send refusing a full channel as a message sent"
-    docs: ["../../../appendix/known-issues.md#489-a-shard-reads-kanals-try_send-refusing-a-full-channel-as-a-message-sent"]
+    status: done
+    docs: ["../../../appendix/resolved/full-control-channel-read-as-sent.md"]
     description:
       why: "kanal 0.1.1's `try_send` answers `Ok(false)` on a full bounded channel and drops the message, and every shard site sending to the control thread's channel of 64 reads only `Ok` against `Err`, so a report or a proposal can be lost in silence."
-      what: "Every bounded `try_send` a shard judges is judged by `Ok(true)`, so a report not sent is sent again next tick, and a proposal or an admin call not sent is answered busy."
-      details: "Filed 2026-12-12 by O199, which found it planning its report's send. The sites: `maybe_report_replication` (`.is_ok()`), `repair.rs`'s two proposals (`.is_err()`), `shard.rs`'s admin call, and the `map_err(..)?` of backup, migrate, restore, a repair's and an object move's proposals. Other judged `try_send`s (compactor sinks, the snapshot build's, the sweeper's tick, a subscribed client's topology) are on unbounded channels or not yet checked. Established by reading kanal's source; not reproduced."
+      what: "Every request a shard sends the control thread goes through `control::offer`, taken on `Ok(true)` alone, so a report not taken is sent again by the next round, and a proposal or an admin call not taken is answered busy and asked again after a pause."
+      details: "Resolved 2026-12-21. Filed 2026-12-12 by O199. On a full channel a report was held as sent and not sent again until something in it moved, a scheduled scrub was skipped for its whole interval unsaid, an admin call was answered `Timeout` though no deadline had passed, and every driver's progress heard its dropped reply as a dropped proposal (and asked again, under the wrong name). Reproduced by tests written against a refactor at the old judgment: a full channel's proposal was handed back a receiver, its report held `Sent`, and a source scan listed the twelve bare sends. The fix: `control::offer` and `offer_proposal` (`control/plane.rs`) refuse `NotTaken::Busy` on `Ok(false)` and `Gone` on an `Err`; a report is `last_report` only once taken (`groups.rs`, `send_report`); a driver's progress is asked again after its 500 ms pause; a scrub or a stalled copy's ask after `CONTROL_BUSY_RETRY` (1 s); an admin call is answered `Shedding` at once (`shard.rs`, `control_not_taken`); `every_control_request_is_offered` holds every control request to `offer`. Every other judged `try_send` is on an unbounded channel. Found on the way: item 502, an object executor's map install unjudged on its bounded mailbox."
     acceptance:
-      - unit: "A replication report the control channel refused for being full is sent again on the next tick"
-      - unit: "A proposal the control channel refused for being full is answered busy, retriable, not that the control thread is gone"
+      - unit: { text: "A replication report the control channel refused for being full is sent again on the next tick", test: "shoal-core/src/server/shard/groups.rs::tests::a_report_the_full_control_channel_refused_is_sent_on_the_next_round", status: met }
+      - unit: { text: "A proposal the control channel refused for being full is answered busy, retriable, not that the control thread is gone", test: "shoal-core/src/server/control/plane.rs::offer_tests::a_proposal_the_full_control_channel_refused_is_answered_busy", status: met }
+  - id: "I502"
+    title: "Item 502: an object executor's full mailbox drops a map install in silence"
+    docs: ["../../../appendix/known-issues.md#502-an-object-executors-full-mailbox-drops-a-map-install-in-silence"]
+    description:
+      why: "`ObjectStore::install_map` hands each object executor the node's new map with a `let _ = try_send` on its `kanal::bounded(4096)` mailbox, so a full mailbox drops the install and the executor's lanes dial members by the map before it until another is installed."
+      what: "An object executor comes to hold the newest map the node installed, whether or not its mailbox had room when it was installed."
+      details: "Filed 2026-12-21 by I489, reading the unjudged `try_send`s on bounded channels. Established by reading; not reproduced. `ShrinkCache` is sent the same way and is harmless, since the limit it acts on is an atomic set beside it. Fix direction: keep the newest map where every executor reads it and send the message only as a wake, or judge the send by `Ok(true)` and send a map not taken again."
+    acceptance:
+      - unit: "A map installed while an object executor's mailbox is full is the map that executor holds once its mailbox drains"
   - id: "I490"
     title: "Item 490: a write with a move's old quorum short by one is answered Ok under the workspace's load"
     docs: ["../../../appendix/known-issues.md#490-a-write-with-a-moves-old-quorum-short-by-one-is-answered-ok-under-the-workspaces-load"]
