@@ -78,7 +78,8 @@ CLIMB_SECS = 300
 
 def paced(run):
     """Each member's scan pace over a run from its own figures a second: its device's learned cost a byte at the end
-    in nanoseconds, its scan busy milliseconds a second, and its takes' waits in seconds"""
+    in nanoseconds, its scan busy milliseconds a second, its takes' waits in seconds, and since item 488 the reads its
+    devices took for wakes a second and those of them that taught, None from a build before"""
     series = [sample for sample in (run.get("server_series") or []) if "scans" in sample]
     if len(series) < 2:
         return {}
@@ -95,6 +96,11 @@ def paced(run):
             "cost": end.get("cost_ps", 0) / 1000.0,
             "busy": (end.get("busy_us", 0) - start.get("busy_us", 0)) / 1000.0 / secs,
             "waited": (end.get("take_wait_us", 0) - start.get("take_wait_us", 0)) / 1e6,
+            # the reads taken for wakes (item 467), counted in a node's figures since item 488, and those of them
+            # whose wake answered awake and so taught
+            "wakes": (end["wake_reads"] - start.get("wake_reads", 0)) / secs if "wake_reads" in end else None,
+            "taught": (end["wake_reads_taught"] - start.get("wake_reads_taught", 0)) / secs
+            if "wake_reads_taught" in end else None,
         }
     return out
 
@@ -326,6 +332,11 @@ def put_paced(rows, key, round_, run):
         M23.put(rows, key, f"{member}: cost a byte learned by the end, ns", round_, pace["cost"])
         M23.put(rows, key, f"{member}: device scan busy, ms a second (share {SHARE_MS:.0f})", round_, pace["busy"])
         M23.put(rows, key, f"{member}: pages' takes waited, s", round_, pace["waited"])
+        # a build before item 488 counts no wake in its figures, and leaves these out
+        if pace["wakes"] is not None:
+            M23.put(rows, key, f"{member}: reads taken for wakes, a second", round_, pace["wakes"])
+        if pace["taught"] is not None:
+            M23.put(rows, key, f"{member}: of them taught, a second", round_, pace["taught"])
 
 
 def judge(rows):

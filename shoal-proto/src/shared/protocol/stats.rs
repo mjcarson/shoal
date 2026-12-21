@@ -2205,6 +2205,10 @@ pub struct ScanFigures {
     pub take_waits: u64,
     /// How long they waited, in microseconds, every device's summed
     pub take_wait_us: u64,
+    /// The scan reads placed on a solid state device after its scans left it idle, taken for ones
+    /// that may be waking it, every device's
+    /// ([item 467](../../../../docs/src/appendix/resolved/scan-cost-taught-by-device-wakes.md))
+    pub wake_reads: u64,
     /// What clients' scan pages came to
     /// ([F144](../../../../docs/src/features/scan-pages-on-the-wire.md))
     pub client: ScanPageFigures,
@@ -2407,6 +2411,8 @@ impl ScanFigures {
         self.read_wait_us = self.read_wait_us.max(other.read_wait_us);
         self.take_waits = self.take_waits.max(other.take_waits);
         self.take_wait_us = self.take_wait_us.max(other.take_wait_us);
+        // and the reads its devices took for wakes, which every shard reads alike (item 467)
+        self.wake_reads = self.wake_reads.max(other.wake_reads);
         // and what each shard's connections' pages came to
         self.client.absorb(&other.client);
         // its links' paces, which every shard reads alike (F147)
@@ -3849,8 +3855,10 @@ mod tests {
         two.scan.pages = 2;
         two.budget_peak = 5 << 20;
         two.idle_bytes = 150;
-        // and its devices' cost a byte and waits, read later and so larger (O155)
+        // and its devices' cost a byte and waits, read later and so larger (O155), and the reads
+        // they took for wakes (item 467)
         (two.cost_ps, two.read_waits, two.read_wait_us, two.take_waits, two.take_wait_us) = (900, 4, 70, 3, 50);
+        two.wake_reads = 6;
         let mut node = one;
         node.absorb(&two);
         assert_eq!((node.scan.pages, node.driver.pages, node.scan.steps), (5, 1, 4));
@@ -3860,6 +3868,7 @@ mod tests {
             (node.cost_ps, node.read_waits, node.read_wait_us, node.take_waits, node.take_wait_us),
             (900, 4, 70, 3, 50)
         );
+        assert_eq!(node.wake_reads, 6);
         // a node's figures without them, as a build before M23 sends them, read as none
         let mut old = serde_json::to_value(NodeStats::empty(crate::shared::identity::NodeId(uuid::Uuid::nil())))
             .expect("figures as json");
