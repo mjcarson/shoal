@@ -223,7 +223,7 @@ impl StepClock {
 ///
 /// * `began` - The counters at the first read
 /// * `ended` - The counters at the second
-fn events_between(began: &KernelEvents, ended: &KernelEvents) -> KernelEvents {
+pub(crate) fn events_between(began: &KernelEvents, ended: &KernelEvents) -> KernelEvents {
     // each counter only grows, so the later less the earlier, never below zero
     KernelEvents {
         minor_faults: ended.minor_faults.saturating_sub(began.minor_faults),

@@ -1,0 +1,116 @@
+// O222: the huge pages a node's threads fault in, and what holds a fault of one (docs/src/appendix/optimizations.md,
+// O222). A sealed segment's hand-off sizes a fresh frame list each time, on arenas mimalloc madvises for huge pages,
+// so a step's first push into a 2 MiB region the kernel has not mapped may fault in the whole region inside the step:
+// zeroed always (by the page allocator itself on the lab's kernels, whose `init_on_alloc` is on), and compacted first
+// on a host with no free 2 MiB block. A `loop-profile` build logs each hand-off
+// step past 128 µs as an `O222STEP` line with its thread and its start on the monotonic clock; `report.py` joins each
+// to the lines below inside its interval on its thread.
+//
+// $1 the node's pid, $2 the seconds to run. Every time is in nanoseconds of the monotonic clock (bpftrace's `nsecs`,
+// the clock `O222STEP`'s began_ns reads).
+//
+//   H <start> <length> <cpu> <tid> <alloc> <result>     a huge page's anonymous fault by the node's thread
+//                                                       (do_huge_pmd_anonymous_page), the time its page's
+//                                                       allocation took inside it (vma_alloc_anon_folio_pmd: the
+//                                                       page found, compacted for if need be, and zeroed), and its
+//                                                       vm_fault_t: 2048 (VM_FAULT_FALLBACK) when no huge page
+//                                                       was taken and the fault fell back to small pages
+//   C <start> <length> <cpu> <tid> <result>             a direct compaction by the node's thread (try_to_compact_pages)
+//   R <start> <length> <cpu> <tid> <pages>              a direct reclaim by the node's thread (try_to_free_pages)
+//   S <monotonic ns> <huge faults> <compactions> <reclaims>   every second, the counts since the trace began
+
+BEGIN
+{
+    @secs = 0;
+    @huge = 0;
+    @compactions = 0;
+    @reclaims = 0;
+}
+
+// a huge page's fault begun by the node: its start kept, and its allocation's time summed from nothing
+kprobe:do_huge_pmd_anonymous_page
+/pid == $1/
+{
+    @huge_at[tid] = nsecs;
+    @alloc[tid] = 0;
+}
+
+// and ended: printed whole
+kretprobe:do_huge_pmd_anonymous_page
+/@huge_at[tid]/
+{
+    printf("H %lu %lu %d %d %lu %lu\n", @huge_at[tid], nsecs - @huge_at[tid], cpu, tid, @alloc[tid], retval);
+    @huge = @huge + 1;
+    delete(@huge_at[tid]);
+    delete(@alloc[tid]);
+}
+
+// a huge page allocated for one of the node's faults, zeroed as it is allocated: its time summed into the fault
+// it is inside
+kprobe:vma_alloc_anon_folio_pmd
+/pid == $1/
+{
+    @alloc_at[tid] = nsecs;
+}
+
+kretprobe:vma_alloc_anon_folio_pmd
+/@alloc_at[tid]/
+{
+    if (@huge_at[tid]) {
+        @alloc[tid] = @alloc[tid] + (nsecs - @alloc_at[tid]);
+    }
+    delete(@alloc_at[tid]);
+}
+
+// a direct compaction by the node's thread, begun and ended
+kprobe:try_to_compact_pages
+/pid == $1/
+{
+    @compact_at[tid] = nsecs;
+}
+
+kretprobe:try_to_compact_pages
+/@compact_at[tid]/
+{
+    printf("C %lu %lu %d %d %ld\n", @compact_at[tid], nsecs - @compact_at[tid], cpu, tid, retval);
+    @compactions = @compactions + 1;
+    delete(@compact_at[tid]);
+}
+
+// a direct reclaim by the node's thread, begun and ended
+kprobe:try_to_free_pages
+/pid == $1/
+{
+    @reclaim_at[tid] = nsecs;
+}
+
+kretprobe:try_to_free_pages
+/@reclaim_at[tid]/
+{
+    printf("R %lu %lu %d %d %lu\n", @reclaim_at[tid], nsecs - @reclaim_at[tid], cpu, tid, retval);
+    @reclaims = @reclaims + 1;
+    delete(@reclaim_at[tid]);
+}
+
+// every second the counts so far, so a trace's span is known, until the seconds asked are run
+interval:s:1
+{
+    printf("S %lu %lu %lu %lu\n", nsecs, @huge, @compactions, @reclaims);
+    @secs = @secs + 1;
+    if (@secs >= $2) {
+        exit();
+    }
+}
+
+END
+{
+    clear(@huge_at);
+    clear(@alloc);
+    clear(@alloc_at);
+    clear(@compact_at);
+    clear(@reclaim_at);
+    delete(@secs);
+    delete(@huge);
+    delete(@compactions);
+    delete(@reclaims);
+}

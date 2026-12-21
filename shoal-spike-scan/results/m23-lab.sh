@@ -381,6 +381,16 @@ ALLOCTRACERS=""
 # `fetch` copies them gzipped beside the bursts, and o219/lab-price-report.py reads them
 PRICETRACE=${PRICETRACE:-}
 PRICETRACE_BT=$(dirname "$0")/o219-price.bt
+# O222 (2026-12-21): FAULTTRACE set, a cell side-round traces every host's node through its cell capture with
+# o222/o222-faults.bt, pinned to SAMPLER_CPU, into the round's mem directory (faults-<host>.trace): each huge page the
+# node's threads fault in with its allocation's time, and each direct compaction and reclaim, on the monotonic clock.
+# Each host's free 2 MiB blocks and its THP and compaction counters are written as the trace starts and ends
+# (hosts-mm.txt), and each host's O222STEP lines, the hand-off steps a `loop-profile` build logged past 128 µs, are
+# taken from its journal (steps-<host>.txt) before the cluster goes. `fetch` copies them gzipped, and o222/report.py
+# joins each step to the faults inside it
+FAULTTRACE=${FAULTTRACE:-}
+FAULTTRACE_BT=$(dirname "$0")/o222/o222-faults.bt
+FAULTTRACERS=""
 RESTART_SECS=${RESTART_SECS:-240}
 RESTART_AT=${RESTART_AT:-40}
 # the cell's first rows alone, and a few seconds of reads once they are in
@@ -545,7 +555,7 @@ cmd_build() {
     [ -e "$LAB/glommio" ] || die "no glommio at $LAB/glommio: link it to the repository's sibling checkout"
     (cd "$BUILD" && CARGO_TARGET_DIR="$BUILD/target/deploy" RUSTFLAGS="-C target-cpu=znver1" \
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}" \
-        cargo build -q --release -p shoal-spike-scan) || die "the build failed"
+        cargo build -q --release -p shoal-spike-scan ${FEATURES:+--features "$FEATURES"}) || die "the build failed"
     sha256sum "$BUILD/target/deploy/release/x16-node" "$BUILD/target/deploy/release/x16"
 }
 
@@ -955,6 +965,8 @@ cell_round() {
     mkdir -p "$ce_dir"
     echo "side $ce_side: $(git -C "$BUILD" log --oneline -1); node $(sha256sum "$BUILD/target/deploy/release/x16-node" | cut -c1-16); env [$NODE_ENV]; wal [${WAL_MODE:-buffered}]; segment [${SEGMENT:-default}]; iowq [${IOWQ:-default}]; poll [${POLL:-none}]; waldev [${WALDEV:-with the archives}]; scans [${SCANS:-the product's defaults}]" > "$ce_dir/side.txt"
     node_env_set
+    # the round's start, from which its nodes' journals are read (O222)
+    ce_since=$(date -u '+%Y-%m-%d %H:%M:%S UTC')
     bootstrap
     dev_snap "$ce_dir/devices.txt" start
     node_env_read "$ce_dir/env.txt"
@@ -971,8 +983,9 @@ cell_round() {
         samplers_start "$ce_dir" $(($(date +%s) + 1800)) "$SAMPLER_CPU"
     fi
     dev_snap "$ce_dir/devices.txt" capture
-    # O195's trace of every node's returns to the kernel through the cell's arms
+    # O195's trace of every node's returns to the kernel through the cell's arms, and O222's of its huge pages
     [ -n "$ALLOCTRACE" ] && alloctrace_start "$ce_dir"
+    [ -n "$FAULTTRACE" ] && faulttrace_start "$ce_dir"
     capture "$ce_prefix-cell" "--preloaded --yes-events --workloads $CELL_ARMS --bundles 1 --tables Cell:1 --on-exhaust wrap --duration $ce_secs --warmup $ce_warm --runs 1 $(rates_for "$CELL_ARMS")" "$CELL_PRELOAD"
     # and hyperion restarted under the cell, timed to caught up (O149)
     if [ -n "$CELL_RESTART" ]; then
@@ -987,6 +1000,12 @@ cell_round() {
     fi
     kill_tree "$ce_stats"
     alloctrace_stop
+    faulttrace_stop
+    # every host's free huge pages again, and its slow hand-off steps from its journal, before the cluster goes (O222)
+    if [ -n "$FAULTTRACE" ]; then
+        host_mm "$ce_dir/hosts-mm.txt" end
+        steps_collect "$ce_dir" "$ce_since"
+    fi
     dev_snap "$ce_dir/devices.txt" end
     kernel_clean "$ce_prefix"
     if [ -n "$AB_A_WAL$AB_B_WAL" ] || hosts_moved; then
@@ -1116,6 +1135,60 @@ alloctrace_start() {
     done
     # every tracer's probes attached before the capture starts
     sleep 10
+}
+
+# O222's tracer started on every host's node, pinned to SAMPLER_CPU, into a directory, and every host's free huge pages
+# written there first; FAULTTRACERS keeps the local processes that carry the traces, which faulttrace_stop ends
+faulttrace_start() {
+    ft_dir=$1
+    mkdir -p "$ft_dir"
+    host_mm "$ft_dir/hosts-mm.txt" start
+    FAULTTRACERS=""
+    for ft_host in $HOSTS; do
+        # the node by its program serving, never a shell or a bench whose command line names it
+        ft_pid=$(on "$ft_host" 'pgrep -f "[x]16-node serve" | head -1')
+        [ -n "$ft_pid" ] || die "no node on $ft_host for the faults' trace"
+        if [ "$ft_host" = europa ]; then
+            sudo -n taskset -c "$SAMPLER_CPU" bpftrace -q --no-warnings "$FAULTTRACE_BT" "$ft_pid" 3600 \
+                > "$ft_dir/faults-$ft_host.trace" 2>&1 &
+        else
+            scp -q "$FAULTTRACE_BT" "$ft_host:/tmp/o222-faults.bt" || die "the faults' trace did not copy to $ft_host"
+            ssh -o BatchMode=yes "$ft_host" "sudo -n taskset -c $SAMPLER_CPU bpftrace -q --no-warnings /tmp/o222-faults.bt \
+                $ft_pid 3600" > "$ft_dir/faults-$ft_host.trace" 2>&1 &
+        fi
+        FAULTTRACERS="$FAULTTRACERS $!"
+    done
+    # every tracer's probes attached before the capture starts
+    sleep 10
+}
+
+# every host's tracer of O222 ended, its script removed from the host; loudly and never fatal, since a trap runs it.
+# It stops every bpftrace on a host, as alloctrace_stop does, so the two end together
+faulttrace_stop() {
+    [ -n "$FAULTTRACE" ] || return 0
+    [ -n "$FAULTTRACERS" ] || return 0
+    for fs_host in $HOSTS; do
+        on "$fs_host" 'sudo -n pkill -INT -x bpftrace; rm -f /tmp/o222-faults.bt' || echo "the faults' trace on $fs_host did not stop" >&2
+    done
+    for fs_pid in $FAULTTRACERS; do wait "$fs_pid" 2>/dev/null; done
+    FAULTTRACERS=""
+}
+
+# every host's free 2 MiB blocks (buddyinfo's Normal zone, orders 0 to 10) and its THP, compaction and reclaim
+# counters, appended to a file under a label (O222)
+host_mm() {
+    for hm_host in $HOSTS; do
+        echo "== $hm_host $2 $(date -u +%FT%TZ)"
+        on "$hm_host" "grep -E 'Normal' /proc/buddyinfo; grep -E '^(thp_fault_alloc|thp_fault_fallback|compact_stall|compact_fail|compact_success|allocstall_normal) ' /proc/vmstat"
+    done >> "$1"
+}
+
+# every host's O222STEP lines since a time, from its journal, into a directory; a host that logged none writes an
+# empty file (O222)
+steps_collect() {
+    for sc_host in $HOSTS; do
+        on "$sc_host" "sudo -n journalctl --since '$2' --no-pager -o cat | grep -F O222STEP" > "$1/steps-$sc_host.txt" || true
+    done
 }
 
 # every host's tracer of O195 ended, its script removed from the host; loudly and never fatal, since a trap runs it
@@ -2098,7 +2171,7 @@ cmd_run() {
     CURRENT=
     FALL_MADE=""
     SAMPLERS=""
-    trap 'samplers_stop; alloctrace_stop; fall_clean; teardown; waldev_clean; mixed_clean; node_env_gone; nic_restore; poll_restore; restore' EXIT
+    trap 'samplers_stop; alloctrace_stop; faulttrace_stop; fall_clean; teardown; waldev_clean; mixed_clean; node_env_gone; nic_restore; poll_restore; restore' EXIT
     trap 'exit 143' INT TERM
     # every drive a run moves put in the run's own state first (X44), the hosts held again as each boots
     poll_begin
@@ -2255,6 +2328,11 @@ cmd_start() {
         [ -s "$PRICETRACE_BT" ] || die "no price's trace at $PRICETRACE_BT"
         cp "$PRICETRACE_BT" "$LAB/run/o219-price.bt"
     fi
+    if [ -n "$FAULTTRACE" ]; then
+        [ -s "$FAULTTRACE_BT" ] || die "no faults' trace at $FAULTTRACE_BT"
+        mkdir -p "$LAB/run/o222"
+        cp "$FAULTTRACE_BT" "$LAB/run/o222/o222-faults.bt"
+    fi
     # refusing a manual stop or restart, as the stores legs' units do (Resolved #306), with a user
     # unit's open files raised past its soft 1024
     sudo systemd-run --unit=m23-lab --collect -p User="$(id -un)" -p Group="$(id -gn)" \
@@ -2274,7 +2352,7 @@ cmd_start() {
         --setenv=AB_A_SEGMENT="$AB_A_SEGMENT" --setenv=AB_B_SEGMENT="$AB_B_SEGMENT" --setenv=SEGMENT="$SEGMENT" \
         --setenv=CELL_RESTART="$CELL_RESTART" --setenv=RESTART_SECS="$RESTART_SECS" --setenv=RESTART_AT="$RESTART_AT" \
         --setenv=CELL_ARMS="$CELL_ARMS" --setenv=CELL_SECS="$CELL_SECS" --setenv=CELL_REST="$CELL_REST" \
-        --setenv=ALLOCTRACE="$ALLOCTRACE" --setenv=PRICETRACE="$PRICETRACE" \
+        --setenv=ALLOCTRACE="$ALLOCTRACE" --setenv=PRICETRACE="$PRICETRACE" --setenv=FAULTTRACE="$FAULTTRACE" \
         --setenv=LOAD_ONLY="${LOAD_ONLY:-}" --setenv=LOAD_ROUNDS="$LOAD_ROUNDS" \
         --setenv=KEYWORD_ONLY="${KEYWORD_ONLY:-}" --setenv=KEYWORD_ROUNDS="$KEYWORD_ROUNDS" \
         --setenv=BIG_ONLY="${BIG_ONLY:-}" --setenv=BIG_ROUNDS="$BIG_ROUNDS" \
@@ -2340,10 +2418,13 @@ cmd_fetch() {
                 cp "$dir/side.txt" "$dir/env.txt" "$dir/rss.txt" "$dir/restart.txt" "$dir/devices.txt" "$OUT/cell/$name/" 2>/dev/null
                 # and every host's samples where a WAL mode's A/B took them (F138)
                 cp "$dir"/samples-*.log.gz "$OUT/cell/$name/" 2>/dev/null
-                # and every host's allocator trace where ALLOCTRACE took one (O195, O219)
-                for fe_trace in "$dir"/bursts-*.trace "$dir"/price-*.trace; do
+                # and every host's allocator trace where ALLOCTRACE took one (O195, O219), and its faults' trace
+                # where FAULTTRACE took one (O222)
+                for fe_trace in "$dir"/bursts-*.trace "$dir"/price-*.trace "$dir"/faults-*.trace; do
                     if [ -f "$fe_trace" ]; then gzip -c "$fe_trace" > "$OUT/cell/$name/$(basename "$fe_trace").gz"; fi
                 done
+                # and its slow hand-off steps and the hosts' huge pages beside them (O222)
+                cp "$dir"/steps-*.txt "$dir/hosts-mm.txt" "$OUT/cell/$name/" 2>/dev/null
                 gzip -c "$dir/stats.json" > "$OUT/cell/$name/stats.json.gz" ;;
             *-cell | *-restart)
                 mkdir -p "$OUT/cell"

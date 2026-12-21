@@ -150,6 +150,16 @@ pub(super) struct HandedOff<T> {
     /// Each handed segment's tables with nothing for a compactor to merge there, done with it now
     /// (item 258)
     pub(super) merged_now: Vec<(u64, T)>,
+    /// What its walks did, in a `loop-profile` build alone (O222)
+    #[cfg(feature = "loop-profile")]
+    pub(super) tally: super::handoff::WalkTally,
+    /// How many index entries its walks visited, in a `loop-profile` build alone (O222)
+    #[cfg(feature = "loop-profile")]
+    pub(super) entries: usize,
+    /// Its thread's counters as its first walk or finish began, when its caller asked for them, in a
+    /// `loop-profile` build alone (O222)
+    #[cfg(feature = "loop-profile")]
+    pub(super) probe: Option<super::handoff::StepProbe>,
 }
 
 impl<T> Default for HandedOff<T> {
@@ -160,6 +170,12 @@ impl<T> Default for HandedOff<T> {
             frames: 0,
             sending: Duration::ZERO,
             merged_now: Vec::new(),
+            #[cfg(feature = "loop-profile")]
+            tally: super::handoff::WalkTally::default(),
+            #[cfg(feature = "loop-profile")]
+            entries: 0,
+            #[cfg(feature = "loop-profile")]
+            probe: None,
         }
     }
 }
@@ -3460,12 +3476,23 @@ where
         #[cfg(feature = "loop-profile")]
         self.loop_profile.mark(kinds.judge, &mut part);
         let handed = if begins {
-            self.hand_off_segments(budget)?
+            self.hand_off_segments(
+                budget,
+                #[cfg(feature = "loop-profile")]
+                true,
+            )?
         } else {
             HandedOff::default()
         };
         #[cfg(feature = "loop-profile")]
         {
+            // a step of a hand-off this sweep walked or finished, logged whole if it held the loop
+            // long (O222)
+            if let Some(probe) = handed.probe {
+                probe
+                    .end(handed.tally, handed.entries, handed.frames, handed.segments > 0)
+                    .log_if_slow("sweep");
+            }
             self.loop_profile
                 .count(kinds.frames, part.elapsed().saturating_sub(handed.sending));
             self.loop_profile.count(kinds.send, handed.sending);
@@ -3527,6 +3554,9 @@ where
     /// # Arguments
     ///
     /// * `budget` - How many index entries this call may visit
+    /// * `probe` - Whether to read its thread's counters as its first walk or finish begins, for a
+    ///   sweep's record of its step, in a `loop-profile` build alone
+    ///   ([O222](../../../../docs/src/appendix/optimizations.md#o222-one-step-of-each-hand-off-holds-a-zen1-shards-loop-past-a-quarter-of-a-millisecond))
     ///
     /// # Errors
     ///
@@ -3534,6 +3564,7 @@ where
     pub(super) fn hand_off_segments(
         &mut self,
         budget: usize,
+        #[cfg(feature = "loop-profile")] probe: bool,
     ) -> Result<HandedOff<D::TableNames>, ServerError> {
         let started = Instant::now();
         let mut handed = HandedOff::default();
@@ -3545,6 +3576,10 @@ where
         let Some(replication) = self.replication.as_mut() else {
             return Ok(handed);
         };
+        // the thread's counters as the first walk or finish begins, when the caller asked, in a
+        // `loop-profile` build (O222)
+        #[cfg(feature = "loop-profile")]
+        let mut probed: Option<super::handoff::StepProbe> = None;
         loop {
             // the hand-off in progress, or the oldest unhanded segment's, begun once it is
             // sealed, resolved and not held
@@ -3582,12 +3617,19 @@ where
             // its frames found, as far as the budget goes
             if !handoff.walked() {
                 worked = true;
+                #[cfg(feature = "loop-profile")]
+                if probe && probed.is_none() {
+                    probed = Some(super::handoff::StepProbe::begin());
+                }
                 let groups = &replication.groups;
                 let walked = handoff.walk(
                     &replication.wal,
                     &|group| hosted_group(groups, group),
                     &mut left,
                 );
+                // what the walk did, in an attribution build (O222)
+                #[cfg(feature = "loop-profile")]
+                handed.tally.absorb(&handoff.take_tally());
                 if !walked {
                     // the rest from the loop's second inbox, one step queued at a time
                     replication.handoff = Some(handoff);
@@ -3604,6 +3646,10 @@ where
                 break;
             }
             // judged again as it is sent, so it hands what a whole hand-off would now
+            #[cfg(feature = "loop-profile")]
+            if probe && probed.is_none() {
+                probed = Some(super::handoff::StepProbe::begin());
+            }
             let generation = handoff.generation();
             let groups = &replication.groups;
             let finish = handoff.finish(&replication.wal, &|group| hosted_group(groups, group));
@@ -3672,6 +3718,13 @@ where
             stats.frames += handed.frames as u64;
             stats.longest_us = stats.longest_us.max(held);
         }
+        // how far its walks went, and its thread's counters for the caller's record, in an
+        // attribution build (O222)
+        #[cfg(feature = "loop-profile")]
+        {
+            handed.entries = budget.saturating_sub(left);
+            handed.probe = probed;
+        }
         Ok(handed)
     }
 
@@ -3686,32 +3739,67 @@ where
     ///
     /// Fails if a compactor's channel is closed.
     pub(super) fn handoff_step(&mut self) -> Result<(), ServerError> {
-        // the step's whole hold, in a `loop-profile` build
+        // the step's whole hold, and its thread's counters as it began, in a `loop-profile` build
+        // (O222)
         #[cfg(feature = "loop-profile")]
-        let started = Instant::now();
+        let probe = super::handoff::StepProbe::begin();
         let Some(replication) = self.replication.as_mut() else {
             return Ok(());
         };
         // this step was the one queued, so the next may be queued behind it
         replication.handoff_queued = false;
         let budget = replication.handoff_step;
-        let handed = self.hand_off_segments(budget)?;
+        let handed = self.hand_off_segments(
+            budget,
+            #[cfg(feature = "loop-profile")]
+            false,
+        )?;
         // a table with nothing to merge in a finished segment is done with it (items 258 and 260)
         #[cfg(feature = "loop-profile")]
-        let (segments, frames) = (handed.segments, handed.frames);
+        let (segments, frames, entries, tally) = (handed.segments, handed.frames, handed.entries, handed.tally);
         for (generation, table) in handed.merged_now {
             self.advance_in_order(generation, table);
         }
-        // the step whole, and the frames of the segments it finished
+        // the step whole, the frames of the segments it finished, and what it did (O222)
         #[cfg(feature = "loop-profile")]
         {
-            self.loop_profile.count("step:handoff", started.elapsed());
+            let record = probe.end(tally, entries, frames, segments > 0);
+            self.loop_profile.count("step:handoff", record.held);
             if segments > 0 {
                 self.loop_profile
                     .count_value("count:handoff-frames", frames as u64);
             }
+            self.record_handoff_step(&record);
         }
         Ok(())
+    }
+
+    /// Count a step of the loop's second inbox's hand-off by what it did, and log it whole if it
+    /// held the loop long, in a `loop-profile` build alone
+    /// ([O222](../../../../docs/src/appendix/optimizations.md#o222-one-step-of-each-hand-off-holds-a-zen1-shards-loop-past-a-quarter-of-a-millisecond))
+    ///
+    /// Its hold is counted under `handoff:finish`, `handoff:faulted` or `handoff:clean`, its
+    /// faults under `count:handoff-faults` and the 2 MiB regions of a list its pushes reached first
+    /// under `count:handoff-regions`, each only when it took any.
+    ///
+    /// # Arguments
+    ///
+    /// * `record` - The step
+    #[cfg(feature = "loop-profile")]
+    fn record_handoff_step(&mut self, record: &super::handoff::StepRecord) {
+        // its hold by what it did
+        self.loop_profile.count(record.kind(), record.held);
+        // its faults, and the regions of a list its pushes reached first
+        let faults = record.events.faults();
+        if faults > 0 {
+            self.loop_profile.count_value("count:handoff-faults", faults);
+        }
+        if record.tally.regions > 0 {
+            self.loop_profile
+                .count_value("count:handoff-regions", u64::from(record.tally.regions));
+        }
+        // a slow one whole, for the join with a kernel trace of its thread
+        record.log_if_slow("step");
     }
 
     /// Force the groups pinning the oldest sealed segments past them once the budget is passed
@@ -5204,7 +5292,11 @@ where
                 }
                 // a hand-off still walking, and every resolved segment after it, handed whole, so
                 // the answer says what one sweep handing everything at once would (O200)
-                match self.hand_off_segments(usize::MAX) {
+                match self.hand_off_segments(
+                    usize::MAX,
+                    #[cfg(feature = "loop-profile")]
+                    false,
+                ) {
                     Ok(handed) => {
                         for (generation, table) in handed.merged_now {
                             self.advance_in_order(generation, table);

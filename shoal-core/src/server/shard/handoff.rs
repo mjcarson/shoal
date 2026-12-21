@@ -24,11 +24,247 @@
 //!
 //! **A group's walk ends at its last entry in the segment.** A sealed segment's last entry of a
 //! group is the greatest of the group's indexes in it, so no later segment's entries are walked.
+//!
+//! # Attribution
+//!
+//! A `loop-profile` build tallies what each step's walk did
+//! ([O222](../../../../docs/src/appendix/optimizations.md#o222-one-step-of-each-hand-off-holds-a-zen1-shards-loop-past-a-quarter-of-a-millisecond)):
+//! the lists it sized and how long that took, and the 2 MiB regions of a list its pushes reached
+//! first, each a region an arena madvised for huge pages may fault in whole. Each step of the
+//! loop's second inbox is counted by what it did ([`StepRecord::kind`]), and a step that held the
+//! loop past [`SLOW_STEP`] is logged whole as an `O222STEP` line, which a kernel trace of its
+//! thread is joined to.
 
 use std::collections::HashMap;
+#[cfg(feature = "loop-profile")]
+use std::time::{Duration, Instant};
 
+#[cfg(feature = "loop-profile")]
+use tracing::{event, Level};
+
+#[cfg(feature = "loop-profile")]
+use crate::server::step_clock;
 use crate::server::wal::{FrameRef, SegmentView, ShardWal, WalLogId};
 use crate::shared::identity::GroupId;
+#[cfg(feature = "loop-profile")]
+use crate::shared::protocol::stats::KernelEvents;
+
+/// The size of an x86-64 huge page, the region one fault of a huge page fills at once
+#[cfg(any(feature = "loop-profile", test))]
+const HUGE_PAGE: usize = 2 << 20;
+
+/// How many 2 MiB-aligned regions a list's pushes reached that none of its earlier pushes had
+/// ([O222](../../../../docs/src/appendix/optimizations.md#o222-one-step-of-each-hand-off-holds-a-zen1-shards-loop-past-a-quarter-of-a-millisecond))
+///
+/// A list pushed from `from` entries to `to` wrote the bytes from `base + from * size` up to
+/// `base + to * size`. A region none of its earlier pushes wrote may be one the kernel has not
+/// mapped, whose first write faults in a whole huge page on an arena madvised for them.
+///
+/// # Arguments
+///
+/// * `base` - The address of the list's first entry
+/// * `from` - How many entries it held before the pushes
+/// * `to` - How many it held after them
+/// * `size` - The size of an entry in bytes
+#[cfg(any(feature = "loop-profile", test))]
+#[must_use]
+pub fn regions_entered(base: usize, from: usize, to: usize, size: usize) -> u32 {
+    // nothing pushed reaches nothing
+    if to <= from || size == 0 {
+        return 0;
+    }
+    // the region of the last byte the pushes wrote
+    let last = base.saturating_add(to.saturating_mul(size)).saturating_sub(1) / HUGE_PAGE;
+    // the first region these pushes were the first of the list's to write: the one past the
+    // region of its last byte before them, or the region of its first byte if it held none
+    let first = if from == 0 {
+        base / HUGE_PAGE
+    } else {
+        base.saturating_add(from.saturating_mul(size)).saturating_sub(1) / HUGE_PAGE + 1
+    };
+    // every region from that first one through the last
+    u32::try_from((last + 1).saturating_sub(first)).unwrap_or(u32::MAX)
+}
+
+/// What a hand-off's walk did since its tally was last taken, in a `loop-profile` build alone
+/// ([O222](../../../../docs/src/appendix/optimizations.md#o222-one-step-of-each-hand-off-holds-a-zen1-shards-loop-past-a-quarter-of-a-millisecond))
+#[cfg(feature = "loop-profile")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WalkTally {
+    /// How many tables' lists it sized
+    pub sized: u32,
+    /// How long sizing them took, in nanoseconds
+    pub reserve_ns: u64,
+    /// How many 2 MiB regions of a list its pushes reached that none of the list's earlier pushes had
+    pub regions: u32,
+}
+
+#[cfg(feature = "loop-profile")]
+impl WalkTally {
+    /// Add another walk's tally to this one
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other walk's tally
+    pub fn absorb(&mut self, other: &WalkTally) {
+        // every count summed, saturating
+        self.sized = self.sized.saturating_add(other.sized);
+        self.reserve_ns = self.reserve_ns.saturating_add(other.reserve_ns);
+        self.regions = self.regions.saturating_add(other.regions);
+    }
+}
+
+/// A hand-off step that held its shard's loop this long or longer is logged whole, in a
+/// `loop-profile` build alone
+/// ([O222](../../../../docs/src/appendix/optimizations.md#o222-one-step-of-each-hand-off-holds-a-zen1-shards-loop-past-a-quarter-of-a-millisecond))
+#[cfg(feature = "loop-profile")]
+pub const SLOW_STEP: Duration = Duration::from_micros(128);
+
+/// A hand-off step's clocks and its thread's counters as it began, in a `loop-profile` build alone
+/// ([O222](../../../../docs/src/appendix/optimizations.md#o222-one-step-of-each-hand-off-holds-a-zen1-shards-loop-past-a-quarter-of-a-millisecond))
+#[cfg(feature = "loop-profile")]
+#[derive(Debug, Clone, Copy)]
+pub struct StepProbe {
+    /// When the step began
+    began: Instant,
+    /// When it began on the monotonic clock, in nanoseconds, the clock a kernel trace's times read
+    began_ns: u64,
+    /// The thread's own cpu time as it began, in nanoseconds
+    cpu_ns: Option<u64>,
+    /// The thread's faults and switches as it began
+    events: Option<KernelEvents>,
+}
+
+#[cfg(feature = "loop-profile")]
+impl StepProbe {
+    /// Read the thread's counters and the clocks as a step begins, its wall last, so no read is
+    /// inside the step
+    #[must_use]
+    pub fn begin() -> Self {
+        // the kernel's counters and the thread's cpu first, then the clocks the step is timed by
+        let events = step_clock::thread_kernel_events();
+        let cpu_ns = step_clock::thread_cpu_ns();
+        let began_ns = step_clock::monotonic_ns();
+        StepProbe {
+            began: Instant::now(),
+            began_ns,
+            cpu_ns,
+            events,
+        }
+    }
+
+    /// The step's record as it ends
+    ///
+    /// # Arguments
+    ///
+    /// * `tally` - What its walks did
+    /// * `entries` - How many index entries it visited
+    /// * `frames` - How many frames the hand-offs it finished held
+    /// * `finished` - Whether it sent a hand-off
+    #[must_use]
+    pub fn end(self, tally: WalkTally, entries: usize, frames: usize, finished: bool) -> StepRecord {
+        // the wall first, so the reads after it are outside the step
+        let held = self.began.elapsed();
+        let cpu = step_clock::thread_cpu_ns();
+        let events = step_clock::thread_kernel_events();
+        // the thread's own cpu inside the step, none if either read failed
+        let cpu_ns = match (self.cpu_ns, cpu) {
+            (Some(began), Some(ended)) => ended.saturating_sub(began),
+            _ => 0,
+        };
+        // what the kernel did to the thread inside the step, nothing if either read failed
+        let events = match (self.events, events) {
+            (Some(began), Some(ended)) => step_clock::events_between(&began, &ended),
+            _ => KernelEvents::default(),
+        };
+        StepRecord {
+            began_ns: self.began_ns,
+            held,
+            cpu_ns,
+            events,
+            tally,
+            entries,
+            frames,
+            finished,
+        }
+    }
+}
+
+/// One hand-off step as a `loop-profile` build records it
+/// ([O222](../../../../docs/src/appendix/optimizations.md#o222-one-step-of-each-hand-off-holds-a-zen1-shards-loop-past-a-quarter-of-a-millisecond))
+#[cfg(feature = "loop-profile")]
+#[derive(Debug, Clone, Copy)]
+pub struct StepRecord {
+    /// When it began on the monotonic clock, in nanoseconds
+    pub began_ns: u64,
+    /// How long it held the loop
+    pub held: Duration,
+    /// How much of that its thread spent on its own cpu, in nanoseconds
+    pub cpu_ns: u64,
+    /// The faults and switches its thread took inside it
+    pub events: KernelEvents,
+    /// What its walks did
+    pub tally: WalkTally,
+    /// How many index entries it visited
+    pub entries: usize,
+    /// How many frames the hand-offs it finished held
+    pub frames: usize,
+    /// Whether it sent a hand-off
+    pub finished: bool,
+}
+
+#[cfg(feature = "loop-profile")]
+impl StepRecord {
+    /// The kind its hold is counted under: a step that sent a hand-off, one that took a fault and
+    /// sent none, or one that did neither
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        // a finish first, since a step that sends may fault too
+        if self.finished {
+            "handoff:finish"
+        } else if self.events.faults() > 0 {
+            "handoff:faulted"
+        } else {
+            "handoff:clean"
+        }
+    }
+
+    /// Log the step whole if it held the loop past [`SLOW_STEP`], as the `O222STEP` line
+    /// `shoal-spike-scan/results/o222/report.py` joins to a kernel trace of its thread inside its
+    /// interval
+    ///
+    /// # Arguments
+    ///
+    /// * `origin` - Where the step ran: `sweep` for a sweep's, `step` for the second inbox's
+    pub fn log_if_slow(&self, origin: &str) {
+        // a quick step is counted, never logged
+        if self.held < SLOW_STEP {
+            return;
+        }
+        // the thread and its cpu, read after the step's interval closed
+        // SAFETY: gettid takes nothing and cannot fail
+        let tid = unsafe { libc::gettid() };
+        // SAFETY: sched_getcpu takes nothing and reads the calling thread's cpu
+        let cpu = unsafe { libc::sched_getcpu() };
+        let wall_ns = u64::try_from(self.held.as_nanos()).unwrap_or(u64::MAX);
+        event!(
+            Level::WARN,
+            "O222STEP origin {origin} tid {tid} cpu {cpu} began_ns {} wall_ns {wall_ns} cpu_ns {} minor {} major {} vol {} invol {} entries {} sized {} reserve_ns {} regions {} frames {} finished {}",
+            self.began_ns,
+            self.cpu_ns,
+            self.events.minor_faults,
+            self.events.major_faults,
+            self.events.voluntary_switches,
+            self.events.involuntary_switches,
+            self.entries,
+            self.tally.sized,
+            self.tally.reserve_ns,
+            self.tally.regions,
+            self.frames,
+            u8::from(self.finished)
+        );
+    }
+}
 
 /// Where a group this shard hosts stands, as a hand-off reads it
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,6 +352,9 @@ pub struct Handoff<T> {
     group: usize,
     /// The index the walk resumes after in that group, once its walk began
     after: Option<u64>,
+    /// What its walk did since the tally was last taken, in a `loop-profile` build alone (O222)
+    #[cfg(feature = "loop-profile")]
+    tally: WalkTally,
 }
 
 impl<T: Copy + PartialEq> Handoff<T> {
@@ -168,7 +407,16 @@ impl<T: Copy + PartialEq> Handoff<T> {
             table: 0,
             group: 0,
             after: None,
+            #[cfg(feature = "loop-profile")]
+            tally: WalkTally::default(),
         }
+    }
+
+    /// Take what its walk did since this was last asked, in a `loop-profile` build alone (O222)
+    #[cfg(feature = "loop-profile")]
+    pub fn take_tally(&mut self) -> WalkTally {
+        // the tally handed over, and a fresh one begun
+        std::mem::take(&mut self.tally)
     }
 
     /// The segment being handed
@@ -213,8 +461,17 @@ impl<T: Copy + PartialEq> Handoff<T> {
                         group.through.saturating_sub(since)
                     })
                     .sum();
+                // the sizing timed, in an attribution build (O222)
+                #[cfg(feature = "loop-profile")]
+                let sizing = Instant::now();
                 part.frames.reserve(usize::try_from(most).unwrap_or(0));
                 part.sized = true;
+                #[cfg(feature = "loop-profile")]
+                {
+                    self.tally.sized = self.tally.sized.saturating_add(1);
+                    let took = u64::try_from(sizing.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    self.tally.reserve_ns = self.tally.reserve_ns.saturating_add(took);
+                }
             }
             while let Some(group) = part.groups.get_mut(self.group) {
                 let after = match self.after {
@@ -233,14 +490,25 @@ impl<T: Copy + PartialEq> Handoff<T> {
                         since
                     }
                 };
-                match wal.frames_step(
+                // how many frames the list held before this walk's pushes, in an attribution build (O222)
+                #[cfg(feature = "loop-profile")]
+                let held = part.frames.len();
+                let resume = wal.frames_step(
                     self.generation,
                     group.group,
                     after,
                     group.through,
                     budget,
                     &mut part.frames,
-                ) {
+                );
+                // the 2 MiB regions of the list these pushes reached first (O222)
+                #[cfg(feature = "loop-profile")]
+                {
+                    let base = part.frames.as_ptr().addr();
+                    let entered = regions_entered(base, held, part.frames.len(), std::mem::size_of::<FrameRef>());
+                    self.tally.regions = self.tally.regions.saturating_add(entered);
+                }
+                match resume {
                     // the budget spent within the group: the next step resumes there
                     Some(resume) => {
                         self.after = Some(resume);
@@ -572,6 +840,29 @@ mod tests {
             assert_eq!(handed[&1].frames.len(), 18);
             assert_eq!(handed[&2].frames.len(), 6);
         });
+    }
+
+    /// A list's pushes reach a 2 MiB region first only where none of its earlier pushes wrote
+    ///
+    /// A step's pushes into a fresh region of an arena madvised for huge pages may fault in the whole
+    /// region at once, so an attribution build counts the regions each step reached first (O222).
+    #[test]
+    fn a_lists_pushes_reach_a_region_first_only_once() {
+        // 65,536 entries of 32 bytes fill one 2 MiB region exactly
+        let mib = 1 << 20;
+        let region = 65_536;
+        // a list at a region's start: its first push enters that region
+        assert_eq!(super::regions_entered(4 * mib, 0, 1, 32), 1);
+        // the rest of that region enters nothing new
+        assert_eq!(super::regions_entered(4 * mib, 1, region, 32), 0);
+        // the push that crosses into the next region enters it
+        assert_eq!(super::regions_entered(4 * mib, region, region + 1, 32), 1);
+        // a list beginning one entry before a region's end enters two regions with its first two pushes
+        assert_eq!(super::regions_entered(6 * mib - 32, 0, 2, 32), 2);
+        // a step's pushes across three regions' boundaries enter three
+        assert_eq!(super::regions_entered(4 * mib, 1, 3 * region + 1, 32), 3);
+        // nothing pushed enters nothing
+        assert_eq!(super::regions_entered(4 * mib, 5, 5, 32), 0);
     }
 
     /// A group the segment holds that is hosted here only after the hand-off began begins it again
