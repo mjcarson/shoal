@@ -6759,9 +6759,10 @@ mod offer_tests {
         reply
             .send(Ok(ControlResponse::Applied { topology_version: 7 }))
             .expect("its answer is waited for");
+        // sent before it is read, so taken without waiting (a bare receive is never kept, Resolved #152)
         assert!(matches!(
-            answer.recv(),
-            Ok(Ok(ControlResponse::Applied { topology_version: 7 }))
+            answer.try_recv(),
+            Ok(Some(Ok(ControlResponse::Applied { topology_version: 7 })))
         ));
         // gone: no receiver will ever take one, which asking again does not change
         drop(rx);
