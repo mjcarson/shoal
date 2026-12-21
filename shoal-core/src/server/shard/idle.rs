@@ -56,7 +56,10 @@ pub const REPORT_STEP: usize = 16;
 /// 43 ns an entry, and one in ten of them past a quarter of a millisecond, up to 1 ms
 /// ([O200](../../../../docs/src/appendix/optimizations.md#o200-a-segments-hand-off-finds-and-sorts-every-frame-on-the-loop-in-one-step)).
 /// 1,024 hold it about 50 µs at the mean, and 27 on europa. About one step of each hand-off
-/// still takes longer whatever the size, a cost a hand-off pays once, not one an entry pays
+/// still took longer whatever the size, a cost a hand-off paid once, not one an entry pays: the
+/// first push into a 2 MiB region of a list made fresh for the hand-off faulted in a huge page,
+/// 170 to 330 µs of it the page's allocation, so a table's list now comes from room its
+/// thread keeps between hand-offs
 /// ([O222](../../../../docs/src/appendix/optimizations.md#o222-one-step-of-each-hand-off-holds-a-zen1-shards-loop-past-a-quarter-of-a-millisecond)).
 pub const HANDOFF_STEP: usize = 1024;
 

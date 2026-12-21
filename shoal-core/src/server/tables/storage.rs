@@ -309,7 +309,10 @@ pub enum CompactionJob {
         ///
         /// The group and index let a job built before a repair install skip what the install
         /// replaced ([Resolved #166](../../../docs/src/appendix/resolved/segment-compaction-corrupt-loop.md)).
-        frames: Vec<crate::server::wal::FrameRef>,
+        /// The list is shared by the job and the clones its runs take, never copied, and goes
+        /// back to its shard's room for the next hand-off once the last of them lets it go
+        /// ([O222](../../../docs/src/appendix/optimizations.md#o222-one-step-of-each-hand-off-holds-a-zen1-shards-loop-past-a-quarter-of-a-millisecond)).
+        frames: crate::server::wal::kept::HandedFrames,
         /// The last entry of each group with frames in the job, which the compactor tracks
         /// so a snapshot it cuts afterwards knows its boundary
         /// ([F43](../../../docs/src/features/node-recovery.md))

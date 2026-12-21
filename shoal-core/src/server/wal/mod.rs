@@ -46,6 +46,7 @@
 pub mod direct;
 pub mod flush;
 pub mod frame;
+pub mod kept;
 pub mod memory;
 #[cfg(test)]
 pub(crate) mod tests;

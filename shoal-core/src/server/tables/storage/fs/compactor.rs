@@ -2392,14 +2392,15 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
     ///
     /// * `path` - The segment
     /// * `generation` - Its generation
-    /// * `frames` - This table's frames in it, as (offset, length)
+    /// * `frames` - This table's frames in it, as (offset, length), shared with the job's original,
+    ///   which a retry runs again, and let go here on the shard's thread (O222)
     /// * `positions` - The last entry of each group with frames in the job
     #[instrument(name = "FileSystemCompactor::compact_segment", skip_all, err(Debug))]
     async fn compact_segment(
         &mut self,
         path: PathBuf,
         generation: u64,
-        frames: Vec<crate::server::wal::FrameRef>,
+        frames: crate::server::wal::kept::HandedFrames,
         positions: Vec<(GroupId, WalLogId)>,
     ) -> Result<(), JobFailure>
     where
@@ -4717,7 +4718,7 @@ mod order_tests {
         let segment = |generation: u64| CompactionJob::Segment {
             path: PathBuf::new(),
             generation,
-            frames: Vec::new(),
+            frames: crate::server::wal::kept::HandedFrames::default(),
             positions: Vec::new(),
         };
         let drop = CompactionJob::Drop {

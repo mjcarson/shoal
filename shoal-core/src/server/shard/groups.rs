@@ -1692,7 +1692,8 @@ where
                 continue;
             }
             frames.sort_by_key(|frame| frame.index);
-            let refs = frames;
+            // a list no thread keeps: a re-hand after an install is rare, and its list is made here
+            let refs = std::sync::Arc::new(crate::server::wal::kept::FrameList::from(frames));
             // the segment is compacting again for this table, so it is not deleted meanwhile
             replication
                 .compacting
@@ -3681,7 +3682,9 @@ where
                             CompactionJob::Segment {
                                 path: replication.wal.segment_path(generation),
                                 generation,
-                                frames: table.frames,
+                                // shared by the job and the clone each run takes, so it comes
+                                // back to this thread's room whole once the merge lets it go (O222)
+                                frames: std::sync::Arc::new(table.frames),
                                 positions: table.positions,
                             },
                         )?;

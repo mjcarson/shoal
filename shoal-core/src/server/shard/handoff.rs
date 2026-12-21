@@ -25,6 +25,14 @@
 //! **A group's walk ends at its last entry in the segment.** A sealed segment's last entry of a
 //! group is the greatest of the group's indexes in it, so no later segment's entries are walked.
 //!
+//! **A table's list comes from the room its shard's thread keeps** ([`FrameList::with_room`]).
+//! A list made fresh each hand-off was memory mimalloc had purged since the last, and the first
+//! push into each 2 MiB region of it faulted in a huge page inside one step, 190 to 500 µs on a
+//! Zen1 host
+//! ([O222](../../../../docs/src/appendix/optimizations.md#o222-one-step-of-each-hand-off-holds-a-zen1-shards-loop-past-a-quarter-of-a-millisecond)).
+//! The list is handed to its compactor, which runs on the same thread and lets it go there once
+//! the segment is merged, so it comes back to the room for the next hand-off.
+//!
 //! # Attribution
 //!
 //! A `loop-profile` build tallies what each step's walk did
@@ -44,7 +52,10 @@ use tracing::{event, Level};
 
 #[cfg(feature = "loop-profile")]
 use crate::server::step_clock;
-use crate::server::wal::{FrameRef, SegmentView, ShardWal, WalLogId};
+use crate::server::wal::kept::FrameList;
+#[cfg(feature = "loop-profile")]
+use crate::server::wal::FrameRef;
+use crate::server::wal::{SegmentView, ShardWal, WalLogId};
 use crate::shared::identity::GroupId;
 #[cfg(feature = "loop-profile")]
 use crate::shared::protocol::stats::KernelEvents;
@@ -299,8 +310,8 @@ struct TablePart<T> {
     table: T,
     /// Its groups with frames in the segment, in id order
     groups: Vec<GroupPart>,
-    /// The frames found so far, in `(group, index)` order
-    frames: Vec<FrameRef>,
+    /// The frames found so far, in `(group, index)` order, in room its thread keeps once sized (O222)
+    frames: FrameList,
     /// Whether the list was sized for its frames, which its walk's first step does
     sized: bool,
 }
@@ -310,8 +321,9 @@ struct TablePart<T> {
 pub struct Handed<T> {
     /// The table
     pub table: T,
-    /// Its frames above each group's checkpoint, in log order per group
-    pub frames: Vec<FrameRef>,
+    /// Its frames above each group's checkpoint, in log order per group, in room the thread keeps
+    /// once its compactor lets them go (O222)
+    pub frames: FrameList,
     /// Where each of its groups stands once these frames are merged, for a snapshot cut after them
     /// ([F43](../../../../docs/src/features/node-recovery.md))
     pub positions: Vec<(GroupId, WalLogId)>,
@@ -382,7 +394,7 @@ impl<T: Copy + PartialEq> Handoff<T> {
                     tables.push(TablePart {
                         table: host.table,
                         groups: Vec::new(),
-                        frames: Vec::new(),
+                        frames: FrameList::default(),
                         sized: false,
                     });
                     tables.len() - 1
@@ -436,7 +448,8 @@ impl<T: Copy + PartialEq> Handoff<T> {
     /// Each index entry visited spends one of the budget, and so does each group's walk as it
     /// begins, so a step with any budget left makes progress. A table's list is sized once, as its
     /// walk begins, to the most frames its groups' entries could hold, so no step pays for the
-    /// list's growth. Returns whether every frame is found.
+    /// list's growth, and in room its thread kept from an earlier hand-off, so no step pays for
+    /// faulting it in (O222). Returns whether every frame is found.
     ///
     /// # Arguments
     ///
@@ -464,7 +477,8 @@ impl<T: Copy + PartialEq> Handoff<T> {
                 // the sizing timed, in an attribution build (O222)
                 #[cfg(feature = "loop-profile")]
                 let sizing = Instant::now();
-                part.frames.reserve(usize::try_from(most).unwrap_or(0));
+                // the room an earlier hand-off's list left on this thread, already faulted in (O222)
+                part.frames = FrameList::with_room(usize::try_from(most).unwrap_or(0));
                 part.sized = true;
                 #[cfg(feature = "loop-profile")]
                 {
@@ -594,11 +608,12 @@ impl<T: Copy + PartialEq> Handoff<T> {
                 kept.push(start..group.end);
                 positions.push((group.group, last));
             }
-            // the list whole when nothing was dropped, the common case, or its kept runs
+            // the list whole when nothing was dropped, the common case, or its kept runs in another
+            // list of the thread's room, the walk's going back to it
             let frames = if dropped {
-                kept.into_iter()
-                    .flat_map(|run| part.frames[run].iter().copied())
-                    .collect()
+                let mut frames = FrameList::with_room(kept.iter().map(ExactSizeIterator::len).sum());
+                frames.extend(kept.into_iter().flat_map(|run| part.frames[run].iter().copied()));
+                frames
             } else {
                 std::mem::take(&mut part.frames)
             };
@@ -621,6 +636,7 @@ mod tests {
 
     use super::{Finish, Handed, Handoff, HostedGroup};
     use crate::server::control::runtime::GlommioRuntime;
+    use crate::server::wal::kept::kept_room;
     use crate::server::wal::tests::{append_durably, normal};
     use crate::server::wal::{FrameRef, ShardWal};
     use crate::shared::identity::GroupId;
@@ -840,6 +856,50 @@ mod tests {
             assert_eq!(handed[&1].frames.len(), 18);
             assert_eq!(handed[&2].frames.len(), 6);
         });
+    }
+
+    /// A hand-off's lists come from the room its thread kept from the one before
+    ///
+    /// A list made fresh each hand-off faulted in a huge page inside a step on Zen1 (O222). Once a
+    /// hand-off's tables let their lists go, as their compactors do on the shard's thread once
+    /// the segment is merged, the next hand-off's tables are handed the same lists, at the same
+    /// addresses.
+    #[test]
+    fn a_hand_offs_list_comes_from_its_threads_room() {
+        // a thread of its own, whose room no earlier test filled
+        std::thread::spawn(|| {
+            let mut runtime = GlommioRuntime::new(1);
+            runtime.block_on(async {
+                let dir = tempfile::tempdir().expect("failed to build a temp dir");
+                let wal = wal_of_four_groups(&dir.path().join("wal")).await;
+                let hosts = four_hosts();
+                let hosted = |group: GroupId| hosts.borrow().get(&group).copied();
+                // the first hand-off's lists, by table, and where each lies
+                let mut first = Handoff::new(&first_segment(&wal), &hosted);
+                walk_whole(&mut first, &wal, &hosts, 5);
+                let handed = ready(first.finish(&wal, &hosted));
+                let addresses: HashMap<u8, usize> = handed
+                    .iter()
+                    .map(|(table, part)| (*table, part.frames.as_ptr().addr()))
+                    .collect();
+                // let go, as each table's compactor lets go once it merged them: the room keeps both
+                drop(handed);
+                drop(first);
+                assert_eq!(kept_room().0, 2, "the thread kept no list of the hand-off's");
+                // the next hand-off of the same segment is handed the same lists, out of the room
+                let mut second = Handoff::new(&first_segment(&wal), &hosted);
+                walk_whole(&mut second, &wal, &hosts, 5);
+                let handed = ready(second.finish(&wal, &hosted));
+                assert_eq!(kept_room(), (0, 0), "a list was made fresh beside the kept ones");
+                for (table, part) in &handed {
+                    assert_eq!(part.frames.as_ptr().addr(), addresses[table], "table {table}'s list was made fresh");
+                }
+                assert_eq!(named(&handed[&1].frames).len(), 18);
+                assert_eq!(named(&handed[&2].frames).len(), 6);
+            });
+        })
+        .join()
+        .expect("the test's thread failed");
     }
 
     /// A list's pushes reach a 2 MiB region first only where none of its earlier pushes wrote
