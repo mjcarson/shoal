@@ -5,6 +5,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Color;
 use shoalctl::guard::{Access, WRITES_ACCENT, WriteKind};
 use shoalctl::keymap::{Action, Context, Keymap, KeysConfig, Preset, Resolved};
+use shoalctl::log::LogLevel;
 use shoalctl::settings::{Settings, SettingsFile};
 use std::path::PathBuf;
 use tempfile::TempDir;
@@ -118,6 +119,7 @@ fn an_unknown_key_or_bad_value_is_refused_by_name() {
         ("{keys: {bindings: {grid: {quit: [retrun]}}}}", "retrun"),
         ("{read_only: maybe}", "read_only"),
         ("{accent: mauvish}", "mauvish"),
+        ("{log_level: loud}", "`loud` is not a level"),
         // a colour is checked where it would not be drawn too
         ("{read_only: true, accent: mauvish}", "mauvish"),
         (
@@ -191,4 +193,16 @@ fn a_cluster_is_read_only_by_the_setting_named() {
     // which the flag takes away again, and is what is named then
     let said = lab.read_only().access.check(WriteKind::Upload).expect_err("an upload was taken");
     assert!(said.to_string().contains("--read-only"), "{said}");
+}
+
+/// The log is kept at the level a cluster's entry gives, or the file's, or the default where neither says
+#[test]
+fn a_cluster_is_logged_at_its_own_level() {
+    let level = |name: &str| LogLevel::try_from(name.to_owned()).expect("a level was refused");
+    let file = read("shoalctl: {log_level: warn, inventories: {prod: {log_level: debug}, lab: {}}}\n");
+    assert_eq!(file.clone().for_cluster(Some("prod")).log_level, level("debug"));
+    assert_eq!(file.clone().for_cluster(Some("lab")).log_level, level("warn"));
+    assert_eq!(file.for_cluster(None).log_level, level("warn"));
+    // which is what an operator needs to see why a connection ended, with none of the client's own steps
+    assert_eq!(read("shoalctl: {}\n").for_cluster(None).log_level, level("info"));
 }

@@ -16,7 +16,7 @@ use shoal::shared::protocol::handshake::{self, HelloAck, RefusalReason};
 use shoal::traits::QuerySupport;
 use shoaladm::cluster::ClusterAction;
 use shoalctl::app::{App, Mode};
-use shoalctl::components::{Grid, Shape};
+use shoalctl::components::{Grid, Shape, TabKind};
 use shoalctl::keymap::{Action, Chord, Context, Keymap, KeymapError, KeysConfig, Preset, Resolved};
 use std::collections::HashSet;
 use std::path::Path;
@@ -360,6 +360,7 @@ fn every_key_handled_today_reaches_its_action() {
         (Char('q'), Action::FocusQuery),
         (Char('w'), Action::ClearQuery),
         (Char('c'), Action::OpenClusterTab),
+        (Char('l'), Action::OpenLogTab),
         (Char('p'), Action::CloseTab),
         (Esc, Action::CancelKeys),
     ];
@@ -787,6 +788,9 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                     "Clear the query box" => tab.query.is_empty(),
                     "Open a new tab" => app.tabs.tabs.len() == 2 && !app.query_focused,
                     "Open a cluster tab" => app.tabs.tabs.len() == 2 && app.query_focused,
+                    "Open the log" => {
+                        app.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Log) && !app.query_focused
+                    }
                     "Select the row, then the next" | "Widen the selection to whole rows" => {
                         selection.shape == Shape::Rows
                     }

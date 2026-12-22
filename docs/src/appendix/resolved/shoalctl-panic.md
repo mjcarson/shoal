@@ -124,8 +124,9 @@ notes that the published `rkyv` and `bytecheck` hold code a later compiler will 
 
 - A running query has no elapsed time and no key that cancels it. Running another, or closing its tab, stops it
   being waited for, though its round trip still ends by itself.
-- A panic in the client's own tasks is reported only when the UI exits, until shoalctl has a log
-  ([item 69](../known-issues.md#69-shoalctl-and-the-tests-still-install-no-tracing-subscriber)).
+- ~~A panic in the client's own tasks is reported only when the UI exits, until shoalctl has a log.~~ It is an `ERROR`
+  in the [log](../../operations/shoalctl.md#the-log) at once since 2026-12-22
+  ([item 69's second half](benchmark-tracing.md#the-second-half-shoalctl-logged-nothing)), and is still printed at the exit.
 
 ## Tests
 

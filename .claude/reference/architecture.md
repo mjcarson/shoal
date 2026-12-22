@@ -418,7 +418,9 @@ go through `shoal`.**
   sends goes through `guard::enter`** (`shoalctl/src/guard.rs`), which refuses it in a read-only session and else holds
   it as a preview until a second `Enter`; a new kind of write is a `WriteKind`. **What a tab runs is started by
   `tasks::spawn` and its handle kept in `ScanView::task`**, since `ScanView::stop` aborts it to have the client cancel what
-  it is owed; a write's handle is never kept, as a write is never cancelled
+  it is owed; a write's handle is never kept, as a write is never cancelled. **Nothing it runs may print while the UI is
+  up**: `shoalctl/src/log.rs` logs to a `CappedFile` under the state directory and never by `tracing-appender`'s rolling
+  file, which prints when it cannot rotate, and the `Log` is dropped only once the terminal is restored (item 69)
 
 ### Key Abstractions
 

@@ -15,6 +15,7 @@ use shoal::shared::protocol::handshake::{self, HelloAck, RefusalReason};
 use shoal::traits::QuerySupport;
 use shoalctl::AppEvent;
 use shoalctl::app::App;
+use shoalctl::log::{self, LogLevel};
 use shoalctl::tasks;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -107,12 +108,15 @@ async fn app() -> App<PanicDbClient> {
 }
 
 /// A panic in a query's task is shown as its tab's error by a loop that goes on taking keys, and the
-/// terminal is left as it is, the panic's report kept for when it is released
+/// terminal is left as it is, the panic's report logged, and kept for when it is released
 #[tokio::test(flavor = "multi_thread")]
 async fn a_panic_in_a_querys_task_is_its_tabs_error_and_leaves_the_terminal_be() {
     let _turn = HOOK.lock().await;
     let mut app = app().await;
     let events = app.events();
+    // the whole process is logged, since the task panics on a thread of the runtime's
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let log = log::start_in(dir.path(), LogLevel::default());
     // the hook is in place before there is a task to panic
     guard();
     app.tabs.tabs[0].start_query("Movie".to_owned(), async { panic!("the round trip broke") }, &events);
@@ -141,6 +145,12 @@ async fn a_panic_in_a_querys_task_is_its_tabs_error_and_leaves_the_terminal_be()
     assert!(screen.contains("shoalctl panicked: the round trip broke"), "{screen}");
     assert_eq!(kept.len(), 1, "{kept:?}");
     assert!(kept[0].contains("task_panic.rs"), "{kept:?}");
+    // and the log had it at once, as an error
+    let logged = log.lines().shown(None, 10).lines;
+    assert!(
+        logged.iter().any(|line| line.contains(" ERROR ") && line.contains("a task panicked")),
+        "{logged:?}"
+    );
 }
 
 /// A panic on the UI's own task restores the terminal, and so does any once it is released

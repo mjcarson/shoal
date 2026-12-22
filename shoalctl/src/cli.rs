@@ -33,6 +33,7 @@ use shoaladm::deploy::Deployment;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::log;
 use crate::settings::SettingsFile;
 
 /// The address the terminal UI connects to when nothing names a cluster
@@ -164,25 +165,29 @@ where
 {
     // a setting that means nothing is refused before anything is connected to
     let settings = SettingsFile::load()?;
-    // an address connects as nobody; anything else is a deployed cluster, connected to as its
-    // admin, or the default address when nothing names one
-    let (shoal, cluster): (Arc<Shoal<S>>, Option<String>) = match (&args.addr, inventory(project, args.inventory.as_deref())?) {
-        (Some(addr), _) => (connect::<S>(addr).await?, None),
-        (None, Some(path)) => {
-            // only its state is needed, not the program it was deployed with
-            let deployment = Deployment::attach(&path)?;
-            let record = deployment.state.record()?;
-            let shoal = deployment.any_member::<S>(&record).await?;
-            (shoal, Some(deployment.inventory.name))
-        }
-        (None, None) => (connect::<S>(DEFAULT_ADDR).await?, None),
+    // an address is no cluster; anything else is a deployed one, or the default address when nothing names one
+    let deployment = match (&args.addr, inventory(project, args.inventory.as_deref())?) {
+        // only its state is needed, not the program it was deployed with
+        (None, Some(path)) => Some(Deployment::attach(&path)?),
+        _ => None,
     };
     // the flag goes over whatever the cluster was given, and only takes writing away
-    let mut settings = settings.for_cluster(cluster.as_deref());
+    let cluster = deployment.as_ref().map(|deployment| deployment.inventory.name.as_str());
+    let mut settings = settings.for_cluster(cluster);
     if args.read_only {
         settings = settings.read_only();
     }
-    crate::run_with(shoal, settings).await
+    // log before anything is connected to, so why a connection failed is in it
+    let log = log::start(settings.log_level);
+    // a deployed cluster is connected to as its admin, and an address as nobody
+    let shoal = match &deployment {
+        Some(deployment) => {
+            let record = deployment.state.record()?;
+            deployment.any_member::<S>(&record).await?
+        }
+        None => connect::<S>(args.addr.as_deref().unwrap_or(DEFAULT_ADDR)).await?,
+    };
+    crate::run_with(shoal, settings, &log).await
 }
 
 /// Which inventory the UI opens: the flag, the project's file or the config's default, or none

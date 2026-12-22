@@ -59,6 +59,7 @@ pub mod cli;
 pub mod components;
 pub mod guard;
 pub mod keymap;
+pub mod log;
 pub mod settings;
 pub mod tasks;
 
@@ -77,13 +78,14 @@ use std::io::stdout;
 use uuid::Uuid;
 
 use app::{App, QueryResult};
+use log::{Log, LogLines};
 use settings::Settings;
 
 /// Events that can be received by the main event loop
 pub enum AppEvent<S: QuerySupport> {
     /// A terminal event (keyboard, mouse, resize, etc.)
     Terminal(Event),
-    /// Time to draw again how long what is running has run, sent only while something is
+    /// Time to draw again how long what is running has run, or the log, sent only while one is shown
     Tick,
     /// A query result from the background executor
     QueryResult {
@@ -146,6 +148,7 @@ pub enum AppEvent<S: QuerySupport> {
 /// * `terminal` - The terminal backend to render our app on
 /// * `shoal` - The Shoal client to use for queries
 /// * `settings` - The user's settings
+/// * `log` - The lines the log tab shows
 ///
 /// # Returns
 ///
@@ -155,6 +158,7 @@ async fn run_app<S>(
     terminal: &mut DefaultTerminal,
     shoal: Arc<Shoal<S>>,
     settings: Settings,
+    log: LogLines,
 ) -> std::io::Result<()>
 where
     S: QuerySupport + Send + Sync + 'static,
@@ -177,7 +181,7 @@ where
         >,
 {
     // Create our app with the request channel and the user's own settings
-    let mut app = App::with_settings(shoal, settings);
+    let mut app = App::with_settings(shoal, settings).logged(log);
     // start handling events in shoalctl
     app.start(terminal).await?;
     Ok(())
@@ -185,7 +189,8 @@ where
 
 /// Run the shoalctl TUI application
 ///
-/// Every setting is its default: nothing is read from the user's config, which [`cli::run`] does.
+/// Every setting is its default: nothing is read from the user's config, which [`cli::run`] does. A program that
+/// installed no `tracing` subscriber has the UI's own log started for it.
 ///
 /// # Arguments
 ///
@@ -216,7 +221,9 @@ where
             >,
         >,
 {
-    run_with(shoal, Settings::default()).await
+    let settings = Settings::default();
+    let log = log::start(settings.log_level);
+    run_with(shoal, settings, &log).await
 }
 
 /// Run the shoalctl TUI application with a user's settings
@@ -228,12 +235,13 @@ where
 ///
 /// * `shoal` - An Arc-wrapped Shoal client for the target database
 /// * `settings` - The user's settings
+/// * `log` - The log to show, which [`log::start`] starts, ideally before `shoal` was connected
 ///
 /// # Returns
 ///
 /// * `Ok(())` - The application ran and exited successfully
 /// * `Err(_)` - An error occurred during initialization or execution
-pub async fn run_with<S>(shoal: Arc<Shoal<S>>, settings: Settings) -> color_eyre::Result<()>
+pub async fn run_with<S>(shoal: Arc<Shoal<S>>, settings: Settings, log: &Log) -> color_eyre::Result<()>
 where
     S: QuerySupport + Send + Sync + 'static,
     S::TableNames: Send,
@@ -263,7 +271,7 @@ where
     // that restores the terminal on any thread's panic, so keep it to the UI's own
     tasks::guard_terminal();
     // start our app
-    let result = tasks::on_ui(run_app(&mut terminal, shoal, settings)).await;
+    let result = tasks::on_ui(run_app(&mut terminal, shoal, settings, log.lines())).await;
     // restore the terminal to its original state
     ratatui::restore();
     // stop capturing and handling mouse clicks

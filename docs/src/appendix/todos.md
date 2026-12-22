@@ -2438,7 +2438,8 @@ installs one now** and a capture honors its config, since
 [F34](../features/benchmark-tracing.md), which also answered the second of the two decisions the
 item named: a capture keeps getting the subscriber the file asks for, and the level it ran at is
 recorded on the artifact so a comparison across a change to it is named rather than silent.
-`shoalctl` and every test still install nothing, so no test can observe any event the server emits
+~~`shoalctl` and~~ Every test still installs nothing (`shoalctl` has kept [a log](../operations/shoalctl.md#the-log) since
+2026-12-22), so no test can observe any event the server emits
 ([Test Coverage](test-coverage.md)), and the *first* decision — whether a library should install a
 **global** subscriber at all — is still unmade. Filed as [item 69](known-issues.md).
 
@@ -2497,8 +2498,9 @@ What it built, kept for the reasoning:
   site rather than another bump, and that the rkyv field would sit inside the archive every shard
   reads on the hot path.
 
-**Still open beside it: `shoalctl` installs no subscriber**, so an operator running it gets no
-output from the seven client spans that now exist. Three lines, unblocked, and named again below.
+~~**Still open beside it: `shoalctl` installs no subscriber**, so an operator running it gets no
+output from the seven client spans that now exist. Three lines, unblocked, and named again below.~~ It keeps
+[a log](../operations/shoalctl.md#the-log) since 2026-12-22, whose events name the spans they happened in. It exports no span.
 
 **Link a flush to the writes it made durable.** `StreamWriter`'s `fdatasync` tasks, `ArchiveMap`'s
 writers and `FileSystemCompactor` are each their own trace, deliberately: one flush covers every

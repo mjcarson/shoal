@@ -66,10 +66,15 @@ impl TabContent {
         area: Rect,
         selected: Option<&mut Tab<S>>,
     ) {
-        // an answer's rows are drawn as a grid of cells
         if let Some(tab) = selected {
+            // a log tab shows neither rows nor text of its own
+            if let Some(log) = &tab.log {
+                log.draw(frame, area, self.border, tab.scroll_x);
+                return;
+            }
             // the title says whose the rows are, and what the tab is waiting for
             let (title, paging) = (tab.title(), tab.paging());
+            // an answer's rows are drawn as a grid of cells
             if let Some(grid) = &mut tab.grid {
                 grid.draw(frame, area, &title, paging, self.border);
                 return;

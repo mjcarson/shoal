@@ -163,7 +163,7 @@ Terminal input, query results and the cluster tab's frames and outcomes arrive o
 Queries run as background tokio tasks and post results back tagged with the tab's `Uuid`, and with the query's own
 flag, so an answer to a query the tab has since replaced is dropped. While one runs, the rows before it stay up under
 ~~`Results (reading Movie...)`~~ `Results (reading Movie... ⠙ 3.2s)`. `Tick` is sent only while something runs, to
-[draw that time again](#what-a-tab-is-running). A panic in a task is shown as its tab's error, and its report is printed once the UI exits
+[draw that time again](#what-a-tab-is-running), or while [the log](#the-log) is on screen, whose lines come with no event. A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
 (`shoalctl/src/tasks.rs`).
 
 Panes are managed by `ratatui-hypertile`, giving a tiling layout with multiple independent
@@ -190,6 +190,7 @@ shoalctl:
       read_only: true              # every write refused
     lab:
       accent: yellow               # what a session that can write is marked in
+      log_level: debug             # how much of what the client does is logged
 ```
 
 | Setting | What it is |
@@ -198,6 +199,7 @@ shoalctl:
 | `keys.bindings` | A context, an action in it, and the keys that action has there |
 | `read_only` | Whether every write is [refused](#a-session-that-may-not-write), `false` if absent |
 | `accent` | The colour a session that can write is marked in: a name such as `yellow`, `#rrggbb`, or an index of the terminal's 256. `magenta` if absent, and drawn nowhere in a read-only session |
+| `log_level` | How much is [logged](#the-log): `off`, `error`, `warn`, `info`, `debug` or `trace`. `info` if absent |
 | `inventories` | Any of the settings above, for one cluster |
 
 **A binding goes from the action to its keys.** The contexts are named [below](#keys), and the actions in `actions!` in
@@ -221,10 +223,11 @@ Caused by:
 ```
 
 `shoaladm` carries the section without reading it, so a mistake there stops no command of its own. `shoalctl::run` reads
-no config either: a program with a client of its own passes [`Settings`](code:shoalctl/src/settings.rs::Settings) to `shoalctl::run_with`.
+no config either: a program with a client of its own passes [`Settings`](code:shoalctl/src/settings.rs::Settings), and the log it started
+with [`log::start`](code:shoalctl/src/log.rs::start), to `shoalctl::run_with`.
 
-What the UI remembers between runs will be kept under `~/.local/state/shoal` (`$XDG_STATE_HOME/shoal` when that is set).
-Nothing is written there yet, and the directory is not made until something is.
+What the UI keeps between runs is under `~/.local/state/shoal` (`$XDG_STATE_HOME/shoal` when that is set).
+~~Nothing is written there yet, and the directory is not made until something is.~~ Since 2026-12-22 its [log](#the-log) is.
 
 ## What a tab is running
 
@@ -250,6 +253,32 @@ completion menu takes the first `Ctrl-c` to close. It never quits, and does noth
 - **A cluster tab's operation is not cancelled.** It is a write, and a cancel never stops a write.
 
 The time is drawn again every 100 ms while any tab runs something, and an idle UI draws nothing.
+
+## The log
+
+Since 2026-12-22 what the client has to say, a dead connection or a refused frame among it, goes in
+`~/.local/state/shoal/shoalctl.log` (`$XDG_STATE_HOME/shoal/shoalctl.log` when that is set). It was said to nobody before
+([item 69](../appendix/resolved/benchmark-tracing.md#the-second-half-shoalctl-logged-nothing)), and a node that died looked like
+a query that hung. `Space l` opens the latest of it in a tab:
+
+```text
+┌Log (/home/me/.local/state/shoal/shoalctl.log)─────────────────────────────────────────────────────
+│2026-12-22T19:05:23.378586Z ERROR shoal_client::client: msg="a connection to the server stopped be
+```
+
+- **The newest line is last**, and the tab follows it. Scrolled up, it stays on the lines it shows and its title says how
+  many are newer; scrolled back to the end, it follows again. The keys and the wheel that scroll text scroll it.
+- **It has no query box**, and there is one log tab: `Space l` anywhere goes to it.
+- **It shows this session's latest 5,000 lines.** The file has every session's, each line under the id of its process.
+- **The file is put aside at 8 MiB**, as `shoalctl.log.1`, in place of the one put aside before it. It is readable by you
+  alone, since an error can quote a query.
+- **`log_level` is the client's and the UI's.** The crates they use are logged only where they warn. `debug` adds each
+  retry, refused endpoint and cancel. An event is under the spans it happened in, and no span is exported.
+- **Logging never holds up the UI, nor stops it opening.** The file is written on a thread of its own. Where it cannot be
+  written, the tab says why in its title and shows the lines all the same.
+- **A program that installed a `tracing` subscriber of its own keeps it**, and the tab says so: a process has one.
+
+A panic in a task is logged as it happens, as well as printed once the UI exits. `shoalctl/src/log.rs`
 
 ## A session that may not write
 
@@ -314,6 +343,7 @@ Outside the query box:
 | `Space t` | `Space t` | Open a new tab |
 | `Space p` | `Space p` | Close the tab |
 | `Space c` | `Space c` | Open a cluster tab ([below](#the-cluster-tab)) |
+| `Space l` | `Space l` | Go to [the log](#the-log), opening its tab if there is none |
 
 Over an answer's rows, these select. Vim's are Helix's ([`Grid::select`](code:shoalctl/src/components/tab/grid.rs::Grid::select)):
 
@@ -736,7 +766,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 34 tests, `grid.rs`, 11, and `scan_view.rs`, 2, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ 13, and `guard.rs`, 5, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, 6, and `task_panic.rs`, 2, that run its
-event loop. None of them needs a server
+event loop, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes

@@ -1,7 +1,8 @@
 # 69. Nothing in the workspace ever installed a tracing subscriber
 
 **Partly resolved.** `shoal-workload` now installs one, and the `tracing:` section of a config is no
-longer inert for a benchmark capture. `shoalctl` and the tests still install nothing, and the
+longer inert for a benchmark capture. ~~`shoalctl` and~~ The tests still install nothing (`shoalctl` logs
+[since 2026-12-22](#the-second-half-shoalctl-logged-nothing)), and the
 decision the remainder waits on is unchanged — see [Still open](#still-open) and
 [Known Issues](../known-issues.md).
 
@@ -111,7 +112,8 @@ the failure this item is about, relocated.
 
 ## Still open
 
-- **`shoalctl` installs nothing**, so an operator using it gets no structured output.
+- ~~**`shoalctl` installs nothing**, so an operator using it gets no structured output.~~ It does since 2026-12-22,
+  [below](#the-second-half-shoalctl-logged-nothing).
 - **No test can observe any event the server emits.** `setup` installs a global subscriber, so the
   first test to call it would decide what every other test in that binary sees. The recovery
   summary has no automated coverage for this reason
@@ -140,6 +142,61 @@ These keep item 69 filed in [Known Issues](../known-issues.md), the way items ~~
 | `two_lifted_v1_captures_still_share_their_workload` (`compare/macro_layer.rs`) | the pre-F34 corpus is declared uncomparable with itself |
 | `resource_attributes_reach_the_exporter` (`trace.rs`) | `TraceOptions::attributes` stops reaching the resource |
 | `a_sample_ratio_selects_a_sampler` (`trace.rs`) | an absent ratio starts sampling, dropping spans for every existing config |
+
+## The second half: shoalctl logged nothing
+
+**Symptom.** The client reports a dead connection, a refused frame or a dropped answer as an `event!` and, in several
+of those cases, nowhere else. `shoalctl` had no subscriber, so an operator whose node died saw a query that never
+answered, and had nothing to read afterwards.
+
+**Evidence.** Reproduced (2026-12-22): a listener that accepts the handshake and answers the first query with an error
+frame naming no query, which the client logs as *the server failed this connection*. With no subscriber installed the
+test finds no log to read:
+
+```text
+thread 'a_refused_frame_reaches_the_file_and_never_the_terminal' panicked at shoalctl/tests/log.rs:229:73:
+/tmp/.tmp9Ouc7N/shoal/shoalctl.log: No such file or directory (os error 2)
+```
+
+Then by hand, a node killed under the UI: ten `ERROR` lines, one a connection, in the log tab and in the file, the
+screen left whole.
+
+**The fix.** `shoalctl/src/log.rs` installs a subscriber that writes each event to `shoalctl.log` in the
+[state directory](../../operations/shoalctl.md#the-log), on a thread of its own, and to the latest 5,000 lines, which a log
+tab draws. `cli::run` starts it before it connects, so why a connection failed is in it.
+
+**Alternatives rejected.**
+
+- **`trace::setup_with`, the fix this item wrote down.** It is the engine's, which `shoalctl` does not link (F15), and its
+  console layer writes to stdout or stderr, which are both the terminal the UI is drawn on.
+- **`tracing-appender`'s rolling file.** It prints to stderr when it cannot rotate, so a full disk would tear the UI.
+  Only its non-blocking writer is used, over a file of our own.
+- **A file a session**, which has no cap for one long session, and **a file emptied at each start**, which loses the log of
+  the hang that made the operator restart. Decided by the user (2026-12-22), as were the tab and the level.
+- **Refusing to start without a log.** A home that cannot be written is no reason to refuse a query.
+
+**Invariants to uphold.**
+
+- **Nothing in `shoalctl/src/log.rs` may print.** The layer sets `log_internal_errors(false)`, and `CappedFile::flush`
+  never fails, since the writer's thread prints a flush that does.
+- **The `Log` outlives the UI.** Dropping it writes what is left, and prints if its thread is stuck. `run_with` borrows it, so
+  it is dropped once the terminal is restored.
+- **An event is one write to the file**, so two sessions' never cut into each other.
+- **A program's own subscriber is kept.** There is one a process, and the log tab then says why it shows nothing.
+
+**Tests.**
+
+| Test | What breaks if the fix is reverted |
+| --- | --- |
+| `a_refused_frame_reaches_the_file_and_never_the_terminal` (`log.rs`) | the client's errors go nowhere, or onto the UI |
+| `the_log_tab_opens_from_a_key_and_shows_the_newest_last` (`log.rs`) | the tab is gone, or loses the reader's place as lines come |
+| `a_line_logged_while_the_log_is_shown_is_drawn` (`log.rs`) | the tab shows a new line only once a key is pressed |
+| `the_earliest_lines_are_let_go_of` (`log.rs`) | the lines kept in memory grow without end |
+| `a_full_file_is_put_aside_once` (`log.rs`) | the file does, or two sessions put aside each other's |
+| `a_log_with_no_file_is_still_shown` (`log.rs`) | a home that cannot be written hides the log |
+| `a_level_is_the_clients_and_not_its_dependencies` (`log.rs`) | `debug` is drowned by other crates |
+| `a_cluster_is_logged_at_its_own_level` (`settings.rs`) | `log_level` is refused or ignored |
+| `a_panic_in_a_querys_task_is_its_tabs_error_and_leaves_the_terminal_be` (`task_panic.rs`) | a panic is read only once the UI exits |
 
 ## Related
 

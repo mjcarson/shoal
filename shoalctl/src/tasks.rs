@@ -18,6 +18,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use tokio::task::AbortHandle;
+use tracing::{Level, event};
 
 /// The most reports of a panic kept until the terminal is released
 const KEPT_REPORTS: usize = 16;
@@ -93,12 +94,14 @@ pub async fn on_ui<U: Future>(ui: U) -> U::Output {
 /// Leave the terminal to the UI when anything but the UI panics, until [`released`]
 ///
 /// Call this once the hook that restores the terminal is installed, since it is that hook this keeps for
-/// the UI's own task. Any other panic has its report kept, and touches nothing.
+/// the UI's own task. Any other panic has its report logged and kept, and touches nothing.
 pub fn guard_terminal() {
     let restoring = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // a panic off the UI's task is not the end of the UI
         if GUARDED.load(Ordering::SeqCst) && ON_UI.try_with(|()| ()).is_err() {
+            // the log has it now, and the terminal once the UI is done with it
+            event!(Level::ERROR, msg = "a task panicked", report = %info);
             let mut kept = reports();
             if kept.len() < KEPT_REPORTS {
                 kept.push(info.to_string());

@@ -4,6 +4,7 @@
 //! default_inventory: /home/me/db/inventory.yml
 //! shoalctl:
 //!   keys: {preset: vim, bindings: {grid: {select_row: [x, V]}}}
+//!   log_level: info
 //!   inventories:
 //!     prod: {read_only: true}
 //!     lab: {keys: {preset: plain}, accent: yellow}
@@ -26,6 +27,7 @@ use std::path::Path;
 
 use crate::guard::{Access, WRITES_ACCENT};
 use crate::keymap::{Keymap, KeysConfig};
+use crate::log::LogLevel;
 
 /// The settings that can be given for every cluster and for one, each absent where it is not given
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -37,6 +39,8 @@ struct Overrides {
     read_only: Option<bool>,
     /// The colour a session that can write is marked in
     accent: Option<String>,
+    /// How much is logged
+    log_level: Option<LogLevel>,
 }
 
 /// The `shoalctl` section of the config file
@@ -52,6 +56,8 @@ struct Section {
     read_only: Option<bool>,
     /// The colour a session that can write is marked in
     accent: Option<String>,
+    /// How much is logged
+    log_level: Option<LogLevel>,
     /// What one cluster is given instead, by the cluster's name
     inventories: Option<BTreeMap<String, Option<Overrides>>>,
 }
@@ -73,6 +79,8 @@ pub struct Settings {
     pub keymap: Keymap,
     /// Whether the session may write, and the colour it is marked in if so
     pub access: Access,
+    /// How much is logged
+    pub log_level: LogLevel,
 }
 
 /// The settings a config file gives, for every cluster and for each it names
@@ -121,6 +129,7 @@ impl SettingsFile {
             keys: section.keys,
             read_only: section.read_only,
             accent: section.accent,
+            log_level: section.log_level,
         };
         // each layer goes by where it is written, for a refusal to name
         let place = format!("{}: shoalctl", path.display());
@@ -194,9 +203,12 @@ impl Settings {
             },
             _ => Access::Writes { accent },
         };
+        // the last layer that says how much is logged decides it
+        let log_level = layers.iter().rev().find_map(|(_, layer)| layer.log_level);
         Ok(Self {
             keymap: Keymap::layered(&keys)?,
             access,
+            log_level: log_level.unwrap_or_default(),
         })
     }
 }

@@ -24,6 +24,7 @@ use crate::AppEvent;
 use crate::app::QueryResult;
 use crate::guard::{self, Access, Step, WriteKind};
 use crate::keymap::Action;
+use crate::log::LogLines;
 use crate::tasks;
 use shoaladm::cluster::{ClusterAction, ClusterModel, Follow};
 
@@ -31,6 +32,7 @@ mod completion;
 mod content;
 mod error;
 mod grid;
+mod log_view;
 mod query_bar;
 mod running;
 
@@ -38,6 +40,7 @@ pub use completion::{CompletionMenu, CompletionState};
 pub use content::TabContent;
 pub use error::{ErrorBar, QueryError};
 pub use grid::{COLUMN_CAP, CellKind, Column, Grid, Paging, SCAN_VIEW_ROWS, SelectedRow, Selection, Shape, Written};
+pub use log_view::LogView;
 pub use query_bar::{QueryLayout, QueryRow, TabQueryBar, layout_query};
 
 /// What a tab is for
@@ -48,6 +51,8 @@ pub enum TabKind {
     /// The cluster's state and the operations run on it
     /// ([F50](../../../docs/src/features/cluster-operations.md))
     Cluster,
+    /// The latest lines the UI logged, with no query box
+    Log,
 }
 
 /// What a cluster tab holds beside its content
@@ -373,6 +378,8 @@ pub struct Tab<S: QuerySupport> {
     pub kind: TabKind,
     /// The cluster this tab shows, on a cluster tab
     pub cluster: ClusterState,
+    /// The view of the log, on a log tab
+    pub log: Option<LogView>,
     /// The scan this tab shows, when its query was one
     pub scan: ScanView,
     /// The display label for this tab
@@ -664,6 +671,7 @@ where
             id: Uuid::new_v4(),
             kind: TabKind::Query,
             cluster: ClusterState::default(),
+            log: None,
             scan: ScanView::default(),
             label: label.into(),
             grid: None,
@@ -1580,6 +1588,24 @@ where
         self.active = self.tabs.len() - 1;
     }
 
+    /// Go to the log tab, opening it if there is none
+    ///
+    /// # Arguments
+    ///
+    /// * `lines` - The lines it shows
+    pub fn show_log(&mut self, lines: &LogLines) {
+        // one is enough, since each would show the same lines
+        if let Some(open) = self.tabs.iter().position(|tab| tab.kind == TabKind::Log) {
+            self.active = open;
+            return;
+        }
+        let mut tab = Tab::new("Log");
+        tab.kind = TabKind::Log;
+        tab.log = Some(LogView::new(lines.clone()));
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+    }
+
     /// Close our currently active tab
     pub fn close_active_tab(&mut self) -> bool {
         // a cluster tab's poller stops with it, and so does a scan a query tab is showing
@@ -1704,6 +1730,13 @@ where
         let Some(tab) = self.get_active_mut() else {
             return;
         };
+        // a log's window moves over its lines, and right as far as the widest of those it shows
+        if let Some(log) = &mut tab.log {
+            log.scroll(dy, vh);
+            let max_x = log.width(vh).saturating_sub(vw);
+            tab.scroll_x = tab.scroll_x.saturating_add_signed(dx).min(max_x);
+            return;
+        }
         // a grid moves its window over its rows
         if let Some(grid) = &mut tab.grid {
             let at_end = grid.scroll(i64::from(dy), isize::from(dx.signum()));

@@ -795,8 +795,8 @@ a PBKDF2 derivation on both ends. Nothing measures it
   it now […] `shoal-workload` and `shoalctl` still install no subscriber, so a benchmark capture's
   `tracing` section still configures nothing~~ — **the example and `shoal-workload` both call it**,
   so the client's spans reach a collector on every benchmark run and a capture honors its
-  `tracing:` section ([F34](../features/benchmark-tracing.md)). `shoalctl` and the tests still
-  install nothing ([item 69](../appendix/known-issues.md)). What F16 measured is still a statement
+  `tracing:` section ([F34](../features/benchmark-tracing.md)). ~~`shoalctl` and~~ The tests still
+  install nothing, and `shoalctl` has kept [a log](../operations/shoalctl.md#the-log) since 2026-12-22 ([item 69](../appendix/known-issues.md)). What F16 measured is still a statement
   about spans nobody was listening to: it was taken before any of this, under no subscriber.
   **And they are no longer a trace of their own**: [F35](../features/wire-trace-context.md) put a
   W3C trace context on the request frame, so a client built with `otel` is the *parent* of every

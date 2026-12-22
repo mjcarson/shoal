@@ -2378,6 +2378,9 @@ cargo test -p shoalctl --test guard
 # subscription, without which a scan waits 5 s before its first page
 cargo test -p shoalctl --test cancel
 cargo test -p shoaladm --lib config::
+# shoalctl's log (2026-12-22): a refused frame in the file and never on the terminal, the log tab, and the file's cap. Its
+# first row runs itself again as a child (SHOALCTL_LOG_CHILD), since a process has one subscriber
+cargo test -p shoalctl --test log
 # O177's A/B: the commit before (3504e64e) against O177 (0ac92531), both built as one codegen unit
 # (CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_TARGET_DIR=target-cgu1 in each worktree, one after the other) in
 # target/lab/o177-ab/wt-before and wt-after, four rounds a side by target/lab/o177-ab/inproc-cgu1.sh (kept beside its

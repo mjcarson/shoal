@@ -84,6 +84,7 @@ actions! {
     NextTab, "next_tab", "Next tab";
     PreviousTab, "previous_tab", "Previous tab";
     OpenClusterTab, "open_cluster_tab", "Open a cluster tab";
+    OpenLogTab, "open_log_tab", "Open the log";
     GrowPane, "grow_pane", "Grow the pane";
     ShrinkPane, "shrink_pane", "Shrink the pane";
     Quit, "quit", "Quit";
@@ -430,6 +431,7 @@ const SHARED: &[PresetBinding] = &[
     (Context::Normal, Action::NewTab, &["space t"]),
     (Context::Normal, Action::CloseTab, &["space p"]),
     (Context::Normal, Action::OpenClusterTab, &["space c"]),
+    (Context::Normal, Action::OpenLogTab, &["space l"]),
     (Context::Normal, Action::GrowPane, &["]"]),
     (Context::Normal, Action::ShrinkPane, &["["]),
 ];

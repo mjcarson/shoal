@@ -25,10 +25,12 @@ use crate::components::{
 };
 use crate::guard::Access;
 use crate::keymap::{Action, Chord, Context, Keymap, Resolved, written};
+use crate::log::LogLines;
 use crate::settings::Settings;
 use crate::tasks;
 
-/// How long is left between two frames of what is running, whose spinner and time are drawn again each
+/// How long is left between two frames of what is running, whose spinner and time are drawn again each, and of the
+/// log, whose lines come with no event
 const TICK: Duration = Duration::from_millis(100);
 
 /// The result of a query execution
@@ -115,6 +117,8 @@ pub struct App<S: QuerySupport + Send + Sync> {
     keymap: Keymap,
     /// Whether the session may write
     access: Access,
+    /// The lines the log tab shows
+    log: LogLines,
     /// The keys pressed so far of a binding that takes more than one
     pending: Vec<Chord>,
     /// Whether the user has asked shoalctl to exit
@@ -185,7 +189,8 @@ where
     /// * `shoal` - The client to send queries through
     /// * `settings` - The user's settings
     pub fn with_settings(shoal: Arc<Shoal<S>>, settings: Settings) -> Self {
-        let Settings { keymap, access } = settings;
+        // the log is started by whoever opens the UI, at the level this gives
+        let Settings { keymap, access, log_level: _ } = settings;
         // create the channel for app events we need to handle
         let (app_tx, app_rx) = kanal::unbounded_async::<AppEvent<S>>();
         // create the initial tab state so we can grab the first tab's UUID
@@ -223,6 +228,7 @@ where
             completion_menu: CompletionMenu::new(),
             keymap,
             access,
+            log: LogLines::default(),
             pending: Vec::new(),
             should_quit: false,
             ticking: false,
@@ -230,6 +236,17 @@ where
             panes,
             focused_content_pane: content_pane,
         }
+    }
+
+    /// Show a log in this app's log tab
+    ///
+    /// # Arguments
+    ///
+    /// * `log` - The log's lines
+    #[must_use]
+    pub fn logged(mut self, log: LogLines) -> Self {
+        self.log = log;
+        self
     }
 
     /// Update the focused content pane's tab UUID to match the currently active tab.
@@ -370,6 +387,12 @@ where
                 self.sync_focused_pane_tab();
                 self.focus_query();
             }
+            // go to the log, whose tab has no query box to be in
+            Action::OpenLogTab => {
+                self.blur_query();
+                self.tabs.show_log(&self.log);
+                self.sync_focused_pane_tab();
+            }
             // close the current tab, and the application with its last
             Action::CloseTab => {
                 if self.tabs.close_active_tab() {
@@ -422,8 +445,17 @@ where
             .apply_action(HypertileAction::ResizeFocused { delta });
     }
 
+    /// Whether the active tab shows the log
+    fn on_log(&self) -> bool {
+        self.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Log)
+    }
+
     /// Focus the query box, bringing up the completions for whatever it already holds
     fn focus_query(&mut self) {
+        // a log tab has none
+        if self.on_log() {
+            return;
+        }
         self.query_focused = true;
         // show what could be typed at the cursor without waiting for a keystroke
         self.tabs.refresh_completions();
@@ -654,7 +686,12 @@ where
         use ratatui::layout::{Constraint, Layout};
 
         // the query box is only as tall as its query, so measure it before laying anything out
-        let query_height = TabQueryBar::height(self.tabs.get_active(), frame.area().width);
+        // a log tab has none, so it is not drawn there either
+        let querying = self.tabs.get_active().filter(|tab| tab.kind != TabKind::Log);
+        let query_height = match self.on_log() {
+            true => 0,
+            false => TabQueryBar::height(querying, frame.area().width),
+        };
         // the error box is only there while there is an error, so it usually measures zero
         let error_height = ErrorBar::height(self.tabs.get_active(), frame.area().width);
         // Fixed chrome: tab bar + query bar + error box + hypertile middle + status bar
@@ -675,7 +712,7 @@ where
         // draw the query box, which hands back where it put the cursor
         let cursor =
             self.query_input
-                .render(frame, chunks[1], self.tabs.get_active(), self.query_focused);
+                .render(frame, chunks[1], querying, self.query_focused);
         // draw whatever went wrong with that query under it
         self.error_bar
             .render(frame, chunks[2], self.tabs.get_active());
@@ -793,11 +830,13 @@ where
         Ok(true)
     }
 
-    /// Have the loop draw again shortly if any tab is running something, whose time moves with no event
+    /// Have the loop draw again shortly if any tab is running something, whose time moves with no event, or the log
+    /// is on screen, whose lines come with none
     ///
     /// It is an event like any other, so the loop waits on its channel alone, and an idle UI is sent none.
     fn tick(&mut self) {
-        if self.ticking || !self.tabs.tabs.iter().any(|tab| tab.elapsed().is_some()) {
+        let moving = self.on_log() || self.tabs.tabs.iter().any(|tab| tab.elapsed().is_some());
+        if self.ticking || !moving {
             return;
         }
         self.ticking = true;
