@@ -18,6 +18,7 @@ use shoal::shared::traits::RkyvSupport;
 use shoal::traits::QuerySupport;
 use shoal::{ShoalProjection, ShoalSortedTable, ShoalUnsortedTable};
 use shoalctl::components::{COLUMN_CAP, Grid, Paging, Shape, Tab, TabContent, TabState};
+use shoalctl::keymap::{Context, Keymap, Resolved};
 use std::sync::atomic::Ordering;
 use uuid::Uuid;
 
@@ -134,7 +135,20 @@ fn lines(buffer: &Buffer) -> Vec<String> {
         .collect()
 }
 
-/// Press a key on the active tab's grid
+/// Press one key on the active tab's grid, returning whether the grid took it
+///
+/// # Arguments
+///
+/// * `state` - The tabs
+/// * `key` - The key pressed
+fn grid_takes(state: &mut TabState<GridDbClient>, key: KeyEvent) -> bool {
+    match Keymap::default().resolve(&[Context::Grid], &mut Vec::new(), key) {
+        Resolved::Action(action) => state.act(action),
+        _ => false,
+    }
+}
+
+/// Press keys on the active tab's grid
 ///
 /// # Arguments
 ///
@@ -142,7 +156,7 @@ fn lines(buffer: &Buffer) -> Vec<String> {
 /// * `keys` - The characters pressed, in order
 fn press(state: &mut TabState<GridDbClient>, keys: &str) {
     for key in keys.chars() {
-        let taken = state.handle_grid_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
+        let taken = grid_takes(state, KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE));
         assert!(taken, "the grid did not take {key:?}");
     }
 }
@@ -299,7 +313,7 @@ fn every_shape_of_selection_names_its_cells() {
     let block = ["h1=\"r2c1\"", "h2=\"r2c2\"", "h1=\"r3c1\"", "h2=\"r3c2\""].map(str::to_owned).to_vec();
     assert_eq!(picked(&state), (Shape::Block, vec![2, 3], block.clone()));
     // the corner that moves swapped, so moving up and left grows it the other way
-    assert!(state.handle_grid_key(KeyEvent::new(KeyCode::Char(';'), KeyModifiers::ALT)));
+    assert!(grid_takes(&mut state, KeyEvent::new(KeyCode::Char(';'), KeyModifiers::ALT)));
     assert_eq!(picked(&state), (Shape::Block, vec![2, 3], block));
     press(&mut state, "k");
     assert_eq!(picked(&state).1, vec![1, 2, 3]);

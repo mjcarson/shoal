@@ -57,6 +57,7 @@
 pub mod app;
 pub mod cli;
 pub mod components;
+pub mod keymap;
 
 /// The result type the UI returns, so a schema's program needs no dependency for it
 pub type Result<T, E = color_eyre::Report> = std::result::Result<T, E>;

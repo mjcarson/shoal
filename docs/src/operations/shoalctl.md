@@ -164,46 +164,66 @@ query tabs.
 
 ## Keys
 
-From `App::handle_normal_mode_key` (`shoalctl/src/app.rs:336-374`):
+Everything the UI does is an action with a name and a description ([`Action`](code:shoalctl/src/keymap.rs::Action)), and a
+keymap ([`Keymap`](code:shoalctl/src/keymap.rs::Keymap)) binds keys to actions in each context. `shoalctl/src/keymap.rs` is
+the only file that names a key.
+
+**The context is where the key is pressed**, and several may hold at once, the innermost asked first:
+
+- in the query box: `completion` while its menu is open, `preview` while an operation waits to be sent, then `query_box`;
+- in insert mode, outside the query box: `insert`;
+- anywhere else: `grid` where the tab shows rows, `cluster_tab` where it shows a cluster, then `normal`;
+- `sequence`, while a binding of more than one key waits for its next.
+
+**A binding may take more than one key**, such as `Space q` or `g n`. Once its first is pressed, a window lists the keys that
+could come next and what each does, drawn from the keymap, with the completion menu's under them. It waits as long as it
+has to. `Esc` gives up on it, and a key that finishes no binding is dropped and does nothing.
+
+There are two presets. **Vim is the one every UI starts with**: `shoalctl` reads no keys from its config yet, so only a
+program that builds its own [`App`](code:shoalctl/src/app.rs::App) can choose the other or change a key, with
+`App::with_keymap`.
+
+Outside the query box:
+
+| Vim | Plain | Action |
+| --- | --- | --- |
+| `h` `j` `k` `l` / arrows | arrows | Move the cursor over an answer's cells, or scroll text ([below](#the-grid)) |
+| `g n` / `g p` | `Ctrl-PageDown` / `Ctrl-PageUp` | Next or previous tab, wrapping around. `g n` and `g p` are Helix's |
+| `n` / `+` / `=` | `Ctrl-t` | Open a new tab |
+| `-` | `Ctrl-w` | Close the tab, and shoalctl with its last |
+| `i` | `Insert` | Enter insert mode, where no key does anything yet but `Esc` |
+| `[` / `]` | `[` / `]` | Shrink or grow the focused content pane by 5% |
+| `q` | `Ctrl-q` | Quit |
+| `Space q` | `Space q` | Focus the query box |
+| `Space w` | `Space w` | Clear the query box |
+| `Space t` | `Space t` | Open a new tab |
+| `Space p` | `Space p` | Close the tab |
+| `Space c` | `Space c` | Open a cluster tab ([below](#the-cluster-tab)) |
+
+Over an answer's rows, these select. Vim's are Helix's ([`Grid::select`](code:shoalctl/src/components/tab/grid.rs::Grid::select)):
+
+| Vim | Plain | Action |
+| --- | --- | --- |
+| `v` | `Space v` | Enter or leave select mode, where moving grows a block of cells |
+| `x` | `Space r` | Select the row; again, the next row with it |
+| `X` | `Space R` | Widen the selection to whole rows |
+| `C` | `Space o` | Select the column; again, the next column with it. Helix selects no columns, so this is the nearest it has, its copy of a selection down the lines |
+| `%` | `Ctrl-a` | Select every row held |
+| `;` | `Space d` | Drop the selection to the cursor |
+| `Alt-;` | `Space e` | Swap the end of the selection that moves |
+| `Esc` | `Esc` | Leave select mode and drop the selection |
+
+In the query box, in both presets:
 
 | Key | Action |
 | --- | --- |
-| `q` | Quit |
-| `i` | Insert mode (edit the query bar) |
-| `Esc` | Back to normal mode |
-| `h` `j` `k` `l` / arrows | Move the cursor over an answer's cells, or scroll text ([below](#the-grid)) |
-| `n` / `+` / `=` | Add a pane |
-| `-` | Remove a pane |
-| `[` / `]` | Resize the focused content pane by 5% |
-| `Space` | Enter shortcut mode |
+| `Enter` | Run the query, or preview a cluster tab's operation, then send it |
+| `Left` / `Right` / `Home` / `End` | Move in the query |
+| `Backspace` / `Delete` | Delete the character before or at the cursor |
+| `Ctrl-Space` | Open the completion menu even with nothing typed |
+| `Esc` | Forget a previewed operation, or else leave the query box |
 
-Over an answer's rows, these select, and are Helix's ([`Grid::handle_select_key`](code:shoalctl/src/components/tab/grid.rs::Grid::handle_select_key),
-`shoalctl/src/components/tab/grid.rs`):
-
-| Key | Action |
-| --- | --- |
-| `v` | Enter or leave select mode, where moving grows a block of cells |
-| `x` | Select the row; again, the next row with it |
-| `X` | Widen the selection to whole rows |
-| `C` | Select the column; again, the next column with it. Helix selects no columns, so this is the nearest it has, its copy of a selection down the lines |
-| `%` | Select every row held |
-| `;` | Drop the selection to the cursor |
-| `Alt-;` | Swap the end of the selection that moves |
-| `Esc` | Leave select mode and drop the selection |
-
-The query box has to be out of focus for any of these: click the results to leave it.
-
-Shortcut mode (`app.rs:402-432`):
-
-| Key | Action |
-| --- | --- |
-| `q` | Focus the query bar |
-| `w` | Clear the query |
-| `p` | Focus a pane |
-| `c` | Open a cluster tab ([below](#the-cluster-tab)) |
-
-Query box, when the completion menu is open (`TabState::handle_query_input`,
-`shoalctl/src/components/tab.rs`):
+And while the completion menu is open:
 
 | Key | Action |
 | --- | --- |
@@ -211,7 +231,10 @@ Query box, when the completion menu is open (`TabState::handle_query_input`,
 | `Shift-Tab` / `Up` / `Ctrl-p` | Previous suggestion |
 | `Enter` | Accept the selected suggestion |
 | `Esc` / `Ctrl-c` | Close the menu |
-| `Ctrl-Space` | Open the menu even with nothing typed |
+
+~~The query box has to be out of focus for any of the results' keys: click the results to leave it.~~ Since 2026-12-22 `Esc`
+leaves it too, once the menu is closed. Since then a letter pressed with `Ctrl` or `Alt` is no longer taken as the letter
+alone: `Ctrl-j` types no `j`, and moves nothing.
 
 `Enter` only submits the query when the menu is closed, so how a query gets run depends on where
 it ends. `SELECT * FROM Movie WHERE id = 550` ends on a value that could be anything, which puts
@@ -584,18 +607,19 @@ The coarsest spans still cover the whole query and so cannot be underlined
 and the query box does not scroll to bring an underlined span that wrapped off screen back into
 view.
 
-`TabState::next` and `TabState::prev` are dead code (`components/tab.rs`).
+~~`TabState::next` and `TabState::prev` are dead code (`components/tab.rs`).~~ They are the next and previous tab actions
+since 2026-12-22 ([keys](#keys)).
 
 `Tab::submit_query` still `tokio::spawn`s the query and then immediately `.await`s the join
 handle (`tab.rs:153-159`), so the spawn buys nothing and the UI blocks for the round trip.
 
-`app.rs:436` carries `// TODO: Handle insert mode for editing rows` — insert mode edits the
-query bar only; result rows are read-only.
+Insert mode does nothing: result rows are read-only, and the query bar is edited by focusing it.
 
 There are two doctests — the crate-level example (`lib.rs`), which is compile-only (`no_run`),
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 34 tests, `grid.rs`, 11, and `scan_view.rs`, 2, that drive a tab the way the key handler does and
-render into a `TestBackend`, so none of them needs a server or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
+render into a `TestBackend`, and `keymap.rs`, 12, that sends a whole `App` a terminal's events. None of them needs a server
+or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
 

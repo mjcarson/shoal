@@ -331,8 +331,8 @@ and a half to two times `primary_failover_after` ([C7](failover.md#the-window-an
 ## shoalctl
 
 `shoalctl` is the query tool it always was, opened with no subcommand and built for the
-schema by itself since [F63](../features/shoaladm.md) - `i` to type, `Enter` to run, `Space` for the
-shortcut mode ([keys](../operations/shoalctl.md#keys)) - with a cluster tab since
+schema by itself since [F63](../features/shoaladm.md) - type and press `Enter` to run, then `Esc` and `Space` for
+the shortcuts ([keys](../operations/shoalctl.md#keys)) - with a cluster tab since
 [F50](../features/cluster-operations.md). `Space c` opens it against the node the connection
 reached; it polls `Members`, `Readiness`, `Replication`, `Plans`, `Backups` and `Recoveries`
 once a second and draws one model:

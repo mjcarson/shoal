@@ -42,7 +42,7 @@ all eight had drifted.
 | --- | --- | --- |
 | `shoal-client/src/client.rs`, `is_valid` | `implement a ping/pong type request?` | `is_valid` calls `peer_addr()`, which cannot detect a dead peer. ~~Needs a message-type field the wire format does not have~~ — the format has one since [F10](../features/framing-and-protocol-evolution.md), and `Ping` and `Pong` are message types 7 and 8 with nothing behind them. What is left is a send, a handler, and a deadline: [D6](../direction/connection-pool.md#health-checks-that-work). No longer a flag day. |
 | ~~`shoal-client/src/client.rs`, `ShoalQueryStream::send`~~ | ~~`make it so we don't need to do this`~~ | ~~`ShoalQueryStream::send` overwrites `queries.id` on every bundle. The stream's id should be set at construction.~~ It still overwrites it, now with a fresh identity per bundle rather than the stream's, which is the point: [Resolved #138](resolved/stream-bundle-identity.md). The TODO is gone. |
-| `shoalctl/src/app.rs:465` | `Handle insert mode for editing rows` | Insert mode edits the query bar only; result rows are read-only. Writing would also need SHQL to parse mutations. |
+| ~~`shoalctl/src/app.rs:465`~~ | ~~`Handle insert mode for editing rows`~~ | ~~Insert mode edits the query bar only;~~ The comment went with the handler it sat in when shoalctl's [keymap](../operations/shoalctl.md#keys) replaced it (2026-12-22). Insert mode still does nothing: result rows are read-only. Writing would also need SHQL to parse mutations. |
 
 ## Larger unbuilt work
 

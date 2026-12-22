@@ -3,7 +3,6 @@
 //! This module provides a clickable tab bar that allows users to switch
 //! between different views in the application.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use kanal::AsyncSender;
 use ratatui::{
     Frame,
@@ -20,6 +19,7 @@ use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
 
 use crate::AppEvent;
+use crate::keymap::Action;
 use shoaladm::cluster::{ClusterAction, ClusterModel, Follow};
 
 mod completion;
@@ -654,37 +654,64 @@ where
         self.completion.refresh(completions, forced);
     }
 
-    /// Handle a key aimed at the completion menu
-    ///
-    /// These are the keys helix binds its own completion menu to. Enter is only taken when the
-    /// menu is open, which leaves it free to submit the query the rest of the time.
+    /// Type a character into the query, which always gives the menu another chance to open
     ///
     /// # Arguments
     ///
-    /// * `key` - The key that was pressed
+    /// * `c` - The character typed
+    pub fn type_char(&mut self, c: char) {
+        self.insert_char(c);
+        self.completion.undismiss();
+        self.refresh_completions(false);
+    }
+
+    /// Do what an action does to the query or its completion menu, returning whether it does anything
+    /// to them
     ///
-    /// # Returns
+    /// # Arguments
     ///
-    /// Whether the menu consumed this key
-    pub fn handle_completion_key(&mut self, key: KeyEvent) -> bool {
-        // whether this key was pressed with control held down
-        let control = key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            // ask for completions even when there is no word to trigger on
-            KeyCode::Char(' ') if control => self.refresh_completions(true),
-            // move down the menu
-            KeyCode::Tab | KeyCode::Down => self.completion.move_down(),
-            KeyCode::Char('n') if control => self.completion.move_down(),
-            // move up the menu
-            KeyCode::BackTab | KeyCode::Up => self.completion.move_up(),
-            KeyCode::Char('p') if control => self.completion.move_up(),
-            // close the menu
-            KeyCode::Char('c') if control => self.completion.close(),
-            // accept whatever is selected, but only while the menu is open
-            KeyCode::Enter if self.completion.is_open() => self.accept_completion(),
-            // this key isn't ours
+    /// * `action` - The action to do
+    pub fn edit(&mut self, action: Action) -> bool {
+        match action {
+            // the menu's own actions leave what it offers alone
+            Action::ShowCompletions => {
+                // ask for completions even when there is no word to trigger on
+                self.refresh_completions(true);
+                return true;
+            }
+            Action::NextCompletion => {
+                self.completion.move_down();
+                return true;
+            }
+            Action::PreviousCompletion => {
+                self.completion.move_up();
+                return true;
+            }
+            Action::AcceptCompletion => {
+                self.accept_completion();
+                return true;
+            }
+            Action::CloseCompletions => {
+                self.completion.close();
+                return true;
+            }
+            // delete character before cursor
+            Action::DeleteBefore => self.delete_char_before(),
+            // delete character at cursor
+            Action::DeleteAt => self.delete_char_at(),
+            // move cursor left
+            Action::CursorLeft => self.move_cursor_left(),
+            // move cursor right
+            Action::CursorRight => self.move_cursor_right(),
+            // move cursor to start
+            Action::CursorStart => self.query_cursor = 0,
+            // move cursor to end
+            Action::CursorEnd => self.query_cursor = self.query.len(),
+            // this action is not of the query
             _ => return false,
         }
+        // the cursor or the word at it has changed, and what could be typed there with it
+        self.refresh_completions(false);
         true
     }
 
@@ -1349,16 +1376,9 @@ where
             // we have no more tabs so flag that we should exit
             return true;
         }
-        // get the largest valid tab index
-        let largest = self.tabs.len() - 1;
-        // find the available tab to make active
-        if self.active < largest {
-            // set the tab after us as the new active tab
-            self.active += 1
-        } else {
-            // set the tab before us as the new active tab
-            self.active -= 1
-        }
+        // the tab after the closed one is at its index now, or the one before it if it was the last
+        // (item 497)
+        self.active = self.active.min(self.tabs.len() - 1);
         // we still have tabs so no need to exit
         false
     }
@@ -1366,7 +1386,7 @@ where
     /// Move to the next tab in the tab order
     ///
     /// Wraps around from the last tab to the first.
-    fn next(&mut self) {
+    pub fn next(&mut self) {
         if self.tabs.is_empty() {
             return;
         }
@@ -1376,7 +1396,7 @@ where
     /// Move to the previous tab in the tab order
     ///
     /// Wraps around from the first tab to the last.
-    fn prev(&mut self) {
+    pub fn prev(&mut self) {
         if self.tabs.is_empty() {
             return;
         }
@@ -1385,78 +1405,6 @@ where
         } else {
             self.active - 1
         };
-    }
-
-    /// Handle key input when the query box is focused
-    ///
-    /// The completion menu takes the keys helix binds it to — tab, the arrows, and control n
-    /// and p move through it, and enter accepts whatever is selected. Enter only submits the
-    /// query when the menu is closed.
-    ///
-    /// # Arguments
-    ///
-    /// * `key` - The key that was pressed
-    /// * `shoal` - A client to shoal to submit queries with
-    /// * `app_tx` - The channel to send query results back over
-    pub async fn handle_query_input(
-        &mut self,
-        key: KeyEvent,
-        shoal: &Arc<Shoal<S>>,
-        app_tx: &mut AsyncSender<AppEvent<S>>,
-    ) where
-        S: 'static,
-        S::QueryKinds: Send,
-        S::ResponseKinds: Send,
-    {
-        // get the currently active tab
-        let Some(active_tab) = self.get_active_mut() else {
-            return;
-        };
-        // let the completion menu take the keys it is bound to first
-        if active_tab.handle_completion_key(key) {
-            return;
-        }
-        match key.code {
-            // type characters, which always gives the menu another chance to open
-            KeyCode::Char(c) => {
-                active_tab.insert_char(c);
-                active_tab.completion.undismiss();
-                active_tab.refresh_completions(false);
-            }
-            // delete character before cursor
-            KeyCode::Backspace => {
-                active_tab.delete_char_before();
-                active_tab.refresh_completions(false);
-            }
-            // delete character at cursor
-            KeyCode::Delete => {
-                active_tab.delete_char_at();
-                active_tab.refresh_completions(false);
-            }
-            // move cursor left
-            KeyCode::Left => {
-                active_tab.move_cursor_left();
-                active_tab.refresh_completions(false);
-            }
-            // move cursor right
-            KeyCode::Right => {
-                active_tab.move_cursor_right();
-                active_tab.refresh_completions(false);
-            }
-            // move cursor to start
-            KeyCode::Home => {
-                active_tab.query_cursor = 0;
-                active_tab.refresh_completions(false);
-            }
-            // move cursor to end
-            KeyCode::End => {
-                active_tab.query_cursor = active_tab.query.len();
-                active_tab.refresh_completions(false);
-            }
-            // submit this query, since an open menu would have taken this key already
-            KeyCode::Enter => active_tab.submit_query(shoal, app_tx).await,
-            _ => {}
-        }
     }
 
     /// Rebuild the completions on offer for the active tab's query
@@ -1470,29 +1418,58 @@ where
         }
     }
 
-    /// Handle a key aimed at the active tab's grid, returning whether it was one
+    /// Do what an action does to the active tab, returning whether it does anything to it
     ///
     /// # Arguments
     ///
-    /// * `key` - The key that was pressed
-    pub fn handle_grid_key(&mut self, key: KeyEvent) -> bool {
-        // text has no cells to move over
-        let Some((grid, scan)) = self.get_active_mut().and_then(|tab| Some((tab.grid.as_mut()?, &tab.scan))) else {
-            return false;
-        };
-        let past = match key.code {
-            KeyCode::Char('j') | KeyCode::Down => grid.move_cursor(1, 0),
-            KeyCode::Char('k') | KeyCode::Up => grid.move_cursor(-1, 0),
-            KeyCode::Char('h') | KeyCode::Left => grid.move_cursor(0, -1),
-            KeyCode::Char('l') | KeyCode::Right => grid.move_cursor(0, 1),
-            // any other key is only ours if it selects
-            _ => return grid.handle_select_key(key),
-        };
-        // a scan's next page is asked for as the cursor is moved past the last row there is
-        if past {
-            scan.more();
+    /// * `action` - The action to do
+    pub fn act(&mut self, action: Action) -> bool {
+        match action {
+            // move over the cells of an answer's rows
+            Action::MoveDown => self.move_cursor(1, 0),
+            Action::MoveUp => self.move_cursor(-1, 0),
+            Action::MoveLeft => self.move_cursor(0, -1),
+            Action::MoveRight => self.move_cursor(0, 1),
+            // scroll whatever is shown
+            Action::ScrollDown => self.scroll(1, 0),
+            Action::ScrollUp => self.scroll(-1, 0),
+            Action::ScrollLeft => self.scroll(0, -1),
+            Action::ScrollRight => self.scroll(0, 1),
+            // empty the query box
+            Action::ClearQuery => self.clear_query(),
+            // forget the operation a cluster tab is previewing
+            Action::ForgetPreview => {
+                if let Some(tab) = self.get_active_mut()
+                    && tab.cluster.pending.take().is_some()
+                {
+                    tab.redraw_cluster();
+                }
+            }
+            // anything else is of the query, or of the selection if the tab has cells to select
+            _ => {
+                return self.get_active_mut().is_some_and(|tab| {
+                    tab.edit(action) || tab.grid.as_mut().is_some_and(|grid| grid.select(action))
+                });
+            }
         }
         true
+    }
+
+    /// Move the cursor over the active tab's grid
+    ///
+    /// # Arguments
+    ///
+    /// * `down` - The rows to move down by, or up if negative
+    /// * `right` - The columns to move right by, or left if negative
+    fn move_cursor(&mut self, down: i64, right: isize) {
+        // text has no cells to move over
+        let Some((grid, scan)) = self.get_active_mut().and_then(|tab| Some((tab.grid.as_mut()?, &tab.scan))) else {
+            return;
+        };
+        // a scan's next page is asked for as the cursor is moved past the last row there is
+        if grid.move_cursor(down, right) {
+            scan.more();
+        }
     }
 
     /// Scroll what the active tab shows, held to its bounds

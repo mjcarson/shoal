@@ -4,7 +4,6 @@
 //! screen are formatted when a frame is drawn. So a frame costs what it shows however many rows are
 //! held, and every value can be reached by its row, its column and its row's key.
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
     Frame,
     layout::Rect,
@@ -17,6 +16,8 @@ use shoal::shared::queries::parser::{FieldInfo, FieldRole};
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+use crate::keymap::Action;
 
 /// The most rows a scan's grid keeps, its earliest let go as later pages come
 /// ([O177](../../../../docs/src/appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page)),
@@ -467,32 +468,34 @@ impl Grid {
         had
     }
 
-    /// Handle a key that selects, returning whether it was one
+    /// Do what an action does to the selection, returning whether it does anything to it
     ///
-    /// The keys are helix's. It has no selection of whole columns, so that is on `C`, its copy of a
-    /// selection down the lines below.
+    /// The selections are helix's. It has none of whole columns, so that is this grid's own.
     ///
     /// # Arguments
     ///
-    /// * `key` - The key that was pressed
-    pub fn handle_select_key(&mut self, key: KeyEvent) -> bool {
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        match key.code {
+    /// * `action` - The action to do
+    pub fn select(&mut self, action: Action) -> bool {
+        match action {
             // swap which end of the selection moves
-            KeyCode::Char(';') if alt => std::mem::swap(&mut self.cursor, &mut self.anchor),
+            Action::SwapEnds => std::mem::swap(&mut self.cursor, &mut self.anchor),
             // drop the selection to the cursor
-            KeyCode::Char(';') => self.collapse(),
+            Action::DropSelection => self.collapse(),
             // enter or leave select mode, the selection kept either way
-            KeyCode::Char('v') => self.selecting = !self.selecting,
+            Action::ToggleSelecting => self.selecting = !self.selecting,
             // select the row, then the next
-            KeyCode::Char('x') => self.select_rows(),
-            // widen the selection to whole rows, however many times it is pressed
-            KeyCode::Char('X') => self.shape = Shape::Rows,
+            Action::SelectRow => self.select_rows(),
+            // widen the selection to whole rows, however many times it is done
+            Action::WidenToRows => self.shape = Shape::Rows,
             // select the column, then the next
-            KeyCode::Char('C') => self.select_columns(),
+            Action::SelectColumn => self.select_columns(),
             // select every row
-            KeyCode::Char('%') => self.select_all(),
-            // this key isn't ours
+            Action::SelectAll => self.select_all(),
+            // leave select mode, the selection dropped with it
+            Action::ClearSelection => {
+                self.clear_selection();
+            }
+            // this action is not of a selection
             _ => return false,
         }
         true

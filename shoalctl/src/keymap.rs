@@ -1,0 +1,859 @@
+//! The keymap: each thing the UI does as a named action, and the keys bound to it in each context
+//!
+//! This is the only module that names a key. [`App`](crate::app::App) says which [`Context`]s are active,
+//! innermost first, and [`Keymap::resolve`] answers what a key press means in them. The shortcut overlay is
+//! drawn from the same map, so it cannot list a key that does something else.
+//!
+//! A [`Preset`] binds every action, and a user's own [`KeysConfig`] is laid over it.
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::fmt;
+
+/// Generate [`Action`] from one list, so an action cannot be without a name or a description
+macro_rules! actions {
+    ($($variant:ident, $name:literal, $description:literal;)*) => {
+        /// Something the UI does, which a key can be bound to
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum Action {
+            $(#[doc = $description] $variant,)*
+        }
+
+        impl Action {
+            /// Every action there is
+            pub const ALL: &'static [Action] = &[$(Action::$variant,)*];
+
+            /// The name a config calls this action by
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(Action::$variant => $name,)*
+                }
+            }
+
+            /// What this action does, as it is shown to a user
+            pub fn description(self) -> &'static str {
+                match self {
+                    $(Action::$variant => $description,)*
+                }
+            }
+        }
+    };
+}
+
+actions! {
+    CancelKeys, "cancel_keys", "Forget the keys pressed so far";
+    NextCompletion, "next_completion", "Next suggestion";
+    PreviousCompletion, "previous_completion", "Previous suggestion";
+    AcceptCompletion, "accept_completion", "Accept the suggestion";
+    CloseCompletions, "close_completions", "Close the suggestions";
+    ShowCompletions, "show_completions", "Show every suggestion";
+    SendPreviewed, "send_previewed", "Send the previewed operation";
+    ForgetPreview, "forget_preview", "Forget the previewed operation";
+    RunQuery, "run_query", "Run the query";
+    DeleteBefore, "delete_before", "Delete the character before the cursor";
+    DeleteAt, "delete_at", "Delete the character at the cursor";
+    CursorLeft, "cursor_left", "Move left in the query";
+    CursorRight, "cursor_right", "Move right in the query";
+    CursorStart, "cursor_start", "Move to the start of the query";
+    CursorEnd, "cursor_end", "Move to the end of the query";
+    LeaveQueryBox, "leave_query_box", "Leave the query box";
+    FocusQuery, "focus_query", "Focus the query box";
+    ClearQuery, "clear_query", "Clear the query box";
+    EnterInsert, "enter_insert", "Enter insert mode";
+    LeaveInsert, "leave_insert", "Leave insert mode";
+    MoveDown, "move_down", "Move down a row";
+    MoveUp, "move_up", "Move up a row";
+    MoveLeft, "move_left", "Move left a column";
+    MoveRight, "move_right", "Move right a column";
+    ToggleSelecting, "toggle_selecting", "Enter or leave select mode";
+    SelectRow, "select_row", "Select the row, then the next";
+    WidenToRows, "widen_to_rows", "Widen the selection to whole rows";
+    SelectColumn, "select_column", "Select the column, then the next";
+    SelectAll, "select_all", "Select every row";
+    DropSelection, "drop_selection", "Drop the selection to the cursor";
+    SwapEnds, "swap_ends", "Swap which end of the selection moves";
+    ClearSelection, "clear_selection", "Leave select mode and drop the selection";
+    ScrollDown, "scroll_down", "Scroll down";
+    ScrollUp, "scroll_up", "Scroll up";
+    ScrollLeft, "scroll_left", "Scroll left";
+    ScrollRight, "scroll_right", "Scroll right";
+    NewTab, "new_tab", "Open a new tab";
+    CloseTab, "close_tab", "Close the tab";
+    NextTab, "next_tab", "Next tab";
+    PreviousTab, "previous_tab", "Previous tab";
+    OpenClusterTab, "open_cluster_tab", "Open a cluster tab";
+    GrowPane, "grow_pane", "Grow the pane";
+    ShrinkPane, "shrink_pane", "Shrink the pane";
+    Quit, "quit", "Quit";
+}
+
+impl Action {
+    /// Find an action by the name a config calls it by
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name to look for
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|action| action.name() == name)
+    }
+}
+
+/// Where a key is pressed, which decides what it is bound to
+///
+/// Several are active at once, the innermost asked first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Context {
+    /// The keys pressed so far begin a longer binding, whose next key is waited for
+    Sequence,
+    /// The completion menu is open
+    Completion,
+    /// An operation is previewed, and the query box that sends it is focused
+    Preview,
+    /// The query box is focused
+    QueryBox,
+    /// Insert mode, outside the query box
+    Insert,
+    /// The tab shows an answer's rows
+    Grid,
+    /// The tab shows a cluster
+    ClusterTab,
+    /// The schema's sidebar is focused. There is no sidebar yet, so this is never active
+    Sidebar,
+    /// Anywhere outside the query box and insert mode
+    Normal,
+}
+
+impl Context {
+    /// Every context there is
+    pub const ALL: &'static [Context] = &[
+        Context::Sequence,
+        Context::Completion,
+        Context::Preview,
+        Context::QueryBox,
+        Context::Insert,
+        Context::Grid,
+        Context::ClusterTab,
+        Context::Sidebar,
+        Context::Normal,
+    ];
+
+    /// The name a config calls this context by
+    pub fn name(self) -> &'static str {
+        match self {
+            Context::Sequence => "sequence",
+            Context::Completion => "completion",
+            Context::Preview => "preview",
+            Context::QueryBox => "query_box",
+            Context::Insert => "insert",
+            Context::Grid => "grid",
+            Context::ClusterTab => "cluster_tab",
+            Context::Sidebar => "sidebar",
+            Context::Normal => "normal",
+        }
+    }
+
+    /// Find a context by the name a config calls it by
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name to look for
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|context| context.name() == name)
+    }
+
+    /// Whether a character pressed here is typed into the query unless it is bound
+    fn types(self) -> bool {
+        matches!(
+            self,
+            Context::Completion | Context::Preview | Context::QueryBox
+        )
+    }
+}
+
+/// The keys that are written by a name rather than by the character they type
+const NAMED_KEYS: &[(&str, KeyCode)] = &[
+    ("space", KeyCode::Char(' ')),
+    ("enter", KeyCode::Enter),
+    ("tab", KeyCode::Tab),
+    ("esc", KeyCode::Esc),
+    ("backspace", KeyCode::Backspace),
+    ("delete", KeyCode::Delete),
+    ("insert", KeyCode::Insert),
+    ("left", KeyCode::Left),
+    ("right", KeyCode::Right),
+    ("up", KeyCode::Up),
+    ("down", KeyCode::Down),
+    ("home", KeyCode::Home),
+    ("end", KeyCode::End),
+    ("pageup", KeyCode::PageUp),
+    ("pagedown", KeyCode::PageDown),
+];
+
+/// How each modifier is written, long and short
+const MODIFIERS: &[(&str, &str, KeyModifiers)] = &[
+    ("ctrl-", "C-", KeyModifiers::CONTROL),
+    ("alt-", "A-", KeyModifiers::ALT),
+    ("shift-", "S-", KeyModifiers::SHIFT),
+];
+
+/// One key and what is held down with it
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Chord {
+    /// The key
+    code: KeyCode,
+    /// The modifiers held, shift among them only where the key does not already say so
+    modifiers: KeyModifiers,
+}
+
+impl Chord {
+    /// The chord a key press is, however the terminal reported it
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The key that was pressed
+    pub fn pressed(key: KeyEvent) -> Self {
+        Self::normal(key.code, key.modifiers)
+    }
+
+    /// Build a chord in the one form its key can take
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - The key
+    /// * `modifiers` - What is held down with it
+    fn normal(code: KeyCode, modifiers: KeyModifiers) -> Self {
+        // only these three can be bound
+        let mut modifiers =
+            modifiers & (KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT);
+        let code = match code {
+            // terminals name shift and tab as a key of its own
+            KeyCode::BackTab => {
+                modifiers |= KeyModifiers::SHIFT;
+                KeyCode::Tab
+            }
+            // a character's case already says whether shift was held, and control has no case
+            KeyCode::Char(c) => {
+                modifiers -= KeyModifiers::SHIFT;
+                match modifiers.contains(KeyModifiers::CONTROL) {
+                    true => KeyCode::Char(c.to_ascii_lowercase()),
+                    false => KeyCode::Char(c),
+                }
+            }
+            other => other,
+        };
+        Self { code, modifiers }
+    }
+
+    /// Read a chord as a config writes it, such as `x`, `ctrl-n`, `shift-tab` or `f5`
+    ///
+    /// # Arguments
+    ///
+    /// * `written` - The chord's text
+    fn parse(written: &str) -> Result<Self, String> {
+        let mut rest = written;
+        let mut modifiers = KeyModifiers::NONE;
+        // take modifiers off the front, leaving at least one character to be the key
+        while let Some((left, modifier)) = MODIFIERS.iter().find_map(|(long, short, modifier)| {
+            let left = rest
+                .strip_prefix(long)
+                .or_else(|| rest.strip_prefix(short))?;
+            (!left.is_empty()).then_some((left, *modifier))
+        }) {
+            rest = left;
+            modifiers |= modifier;
+        }
+        // a key is named, a function key, or the one character it types
+        let mut characters = rest.chars();
+        let code = if let Some((_, code)) = NAMED_KEYS.iter().find(|(name, _)| *name == rest) {
+            *code
+        } else if let (Some(c), None) = (characters.next(), characters.next()) {
+            KeyCode::Char(c)
+        } else if let Some(number) = function_key(rest) {
+            KeyCode::F(number)
+        } else {
+            return Err(format!("there is no key '{rest}'"));
+        };
+        // shift changes the character, so it is the character that is written
+        if matches!(code, KeyCode::Char(_)) && modifiers.contains(KeyModifiers::SHIFT) {
+            return Err(format!(
+                "'{written}' is written as the character shift makes, such as 'X'"
+            ));
+        }
+        let chord = Self::normal(code, modifiers);
+        // these three reach a program as another key, so a binding on one would never be pressed
+        if chord.modifiers == KeyModifiers::CONTROL
+            && let Some(sent) = match chord.code {
+                KeyCode::Char('i') => Some("tab"),
+                KeyCode::Char('m') => Some("enter"),
+                KeyCode::Char('[') => Some("esc"),
+                _ => None,
+            }
+        {
+            return Err(format!("a terminal sends '{chord}' as '{sent}'"));
+        }
+        Ok(chord)
+    }
+
+    /// The character this chord types where text is taken, if it types one
+    fn types(self) -> Option<char> {
+        // control and alt held together are how some terminals report a third level character
+        let control = self.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = self.modifiers.contains(KeyModifiers::ALT);
+        match self.code {
+            KeyCode::Char(c) if control == alt => Some(c),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for Chord {
+    /// Write this chord as a config does
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - The formatter to write to
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // the modifiers, by their long names
+        for (long, _, modifier) in MODIFIERS {
+            if self.modifiers.contains(*modifier) {
+                f.write_str(long)?;
+            }
+        }
+        // then the key, by its name if it has one
+        match (
+            NAMED_KEYS.iter().find(|(_, code)| *code == self.code),
+            self.code,
+        ) {
+            (Some((name, _)), _) => f.write_str(name),
+            (None, KeyCode::Char(c)) => write!(f, "{c}"),
+            (None, KeyCode::F(number)) => write!(f, "f{number}"),
+            (None, other) => write!(f, "{other:?}"),
+        }
+    }
+}
+
+/// The number of a function key written as `f1` to `f24`, if it is one
+///
+/// # Arguments
+///
+/// * `written` - The key's text
+fn function_key(written: &str) -> Option<u8> {
+    written
+        .strip_prefix('f')?
+        .parse()
+        .ok()
+        .filter(|number| (1..=24).contains(number))
+}
+
+/// Write chords as a config does, a space between them
+///
+/// # Arguments
+///
+/// * `keys` - The chords, in the order they are pressed
+pub fn written(keys: &[Chord]) -> String {
+    keys.iter()
+        .map(Chord::to_string)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether two bindings cannot both be reached: they are the same keys, or one begins the other
+///
+/// # Arguments
+///
+/// * `a` - One binding's keys
+/// * `b` - The other's
+fn overlap(a: &[Chord], b: &[Chord]) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// A set of bindings to start from
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Preset {
+    /// Vim's motions and Helix's selections
+    #[default]
+    Vim,
+    /// Arrows and control keys, for a user of neither
+    Plain,
+}
+
+/// A preset's keys for one action in one context
+type PresetBinding = (Context, Action, &'static [&'static str]);
+
+/// The bindings every preset has
+const SHARED: &[PresetBinding] = &[
+    (Context::Sequence, Action::CancelKeys, &["esc"]),
+    (
+        Context::Completion,
+        Action::NextCompletion,
+        &["tab", "down", "ctrl-n"],
+    ),
+    (
+        Context::Completion,
+        Action::PreviousCompletion,
+        &["shift-tab", "up", "ctrl-p"],
+    ),
+    (Context::Completion, Action::AcceptCompletion, &["enter"]),
+    (
+        Context::Completion,
+        Action::CloseCompletions,
+        &["esc", "ctrl-c"],
+    ),
+    (Context::Preview, Action::SendPreviewed, &["enter"]),
+    (Context::Preview, Action::ForgetPreview, &["esc"]),
+    (Context::QueryBox, Action::RunQuery, &["enter"]),
+    (Context::QueryBox, Action::DeleteBefore, &["backspace"]),
+    (Context::QueryBox, Action::DeleteAt, &["delete"]),
+    (Context::QueryBox, Action::CursorLeft, &["left"]),
+    (Context::QueryBox, Action::CursorRight, &["right"]),
+    (Context::QueryBox, Action::CursorStart, &["home"]),
+    (Context::QueryBox, Action::CursorEnd, &["end"]),
+    (Context::QueryBox, Action::ShowCompletions, &["ctrl-space"]),
+    (Context::QueryBox, Action::CloseCompletions, &["ctrl-c"]),
+    (Context::QueryBox, Action::LeaveQueryBox, &["esc"]),
+    (Context::Insert, Action::LeaveInsert, &["esc"]),
+    (Context::Grid, Action::ClearSelection, &["esc"]),
+    (Context::ClusterTab, Action::ForgetPreview, &["esc"]),
+    (Context::Normal, Action::FocusQuery, &["space q"]),
+    (Context::Normal, Action::ClearQuery, &["space w"]),
+    (Context::Normal, Action::NewTab, &["space t"]),
+    (Context::Normal, Action::CloseTab, &["space p"]),
+    (Context::Normal, Action::OpenClusterTab, &["space c"]),
+    (Context::Normal, Action::GrowPane, &["]"]),
+    (Context::Normal, Action::ShrinkPane, &["["]),
+];
+
+/// What the vim preset binds beside the shared bindings
+const VIM: &[PresetBinding] = &[
+    (Context::Grid, Action::MoveDown, &["j", "down"]),
+    (Context::Grid, Action::MoveUp, &["k", "up"]),
+    (Context::Grid, Action::MoveLeft, &["h", "left"]),
+    (Context::Grid, Action::MoveRight, &["l", "right"]),
+    (Context::Grid, Action::ToggleSelecting, &["v"]),
+    (Context::Grid, Action::SelectRow, &["x"]),
+    (Context::Grid, Action::WidenToRows, &["X"]),
+    (Context::Grid, Action::SelectColumn, &["C"]),
+    (Context::Grid, Action::SelectAll, &["%"]),
+    (Context::Grid, Action::DropSelection, &[";"]),
+    (Context::Grid, Action::SwapEnds, &["alt-;"]),
+    (Context::Normal, Action::ScrollDown, &["j", "down"]),
+    (Context::Normal, Action::ScrollUp, &["k", "up"]),
+    (Context::Normal, Action::ScrollLeft, &["h", "left"]),
+    (Context::Normal, Action::ScrollRight, &["l", "right"]),
+    (Context::Normal, Action::EnterInsert, &["i"]),
+    (Context::Normal, Action::NewTab, &["n", "+", "="]),
+    (Context::Normal, Action::CloseTab, &["-"]),
+    (Context::Normal, Action::NextTab, &["g n"]),
+    (Context::Normal, Action::PreviousTab, &["g p"]),
+    (Context::Normal, Action::Quit, &["q"]),
+];
+
+/// What the plain preset binds beside the shared bindings
+const PLAIN: &[PresetBinding] = &[
+    (Context::Grid, Action::MoveDown, &["down"]),
+    (Context::Grid, Action::MoveUp, &["up"]),
+    (Context::Grid, Action::MoveLeft, &["left"]),
+    (Context::Grid, Action::MoveRight, &["right"]),
+    (Context::Grid, Action::ToggleSelecting, &["space v"]),
+    (Context::Grid, Action::SelectRow, &["space r"]),
+    (Context::Grid, Action::WidenToRows, &["space R"]),
+    (Context::Grid, Action::SelectColumn, &["space o"]),
+    (Context::Grid, Action::SelectAll, &["ctrl-a"]),
+    (Context::Grid, Action::DropSelection, &["space d"]),
+    (Context::Grid, Action::SwapEnds, &["space e"]),
+    (Context::Normal, Action::ScrollDown, &["down"]),
+    (Context::Normal, Action::ScrollUp, &["up"]),
+    (Context::Normal, Action::ScrollLeft, &["left"]),
+    (Context::Normal, Action::ScrollRight, &["right"]),
+    (Context::Normal, Action::EnterInsert, &["insert"]),
+    (Context::Normal, Action::NewTab, &["ctrl-t"]),
+    (Context::Normal, Action::CloseTab, &["ctrl-w"]),
+    (Context::Normal, Action::NextTab, &["ctrl-pagedown"]),
+    (Context::Normal, Action::PreviousTab, &["ctrl-pageup"]),
+    (Context::Normal, Action::Quit, &["ctrl-q"]),
+];
+
+/// A user's own keys, as a config writes them
+///
+/// ```yaml
+/// preset: vim
+/// bindings:
+///   grid:
+///     select_row: [x, V]
+///   normal:
+///     quit: []
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct KeysConfig {
+    /// The bindings to start from
+    pub preset: Preset,
+    /// The keys of each action of each context, in place of all the preset gave that action there
+    pub bindings: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+}
+
+/// Why a user's keys were refused
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeymapError {
+    /// No context has this name
+    UnknownContext(String),
+    /// No action has this name
+    UnknownAction {
+        /// The context it was bound in
+        context: Context,
+        /// The name
+        name: String,
+    },
+    /// Keys that cannot be bound
+    BadKeys {
+        /// The context they were bound in
+        context: Context,
+        /// The action they were bound to
+        action: Action,
+        /// The keys as written
+        keys: String,
+        /// Why they cannot be
+        why: String,
+    },
+    /// Two actions of one context whose keys cannot both be reached
+    Conflict {
+        /// The context
+        context: Context,
+        /// The action bound first, and its keys
+        first: (Action, String),
+        /// The action bound second, and its keys
+        second: (Action, String),
+    },
+}
+
+impl fmt::Display for KeymapError {
+    /// Say what was refused, naming it as the config does
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - The formatter to write to
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            KeymapError::UnknownContext(name) => write!(f, "keys: there is no context '{name}'"),
+            KeymapError::UnknownAction { context, name } => {
+                write!(f, "keys: {}: there is no action '{name}'", context.name())
+            }
+            KeymapError::BadKeys {
+                context,
+                action,
+                keys,
+                why,
+            } => {
+                write!(
+                    f,
+                    "keys: {}: {}: '{keys}' cannot be bound: {why}",
+                    context.name(),
+                    action.name()
+                )
+            }
+            KeymapError::Conflict {
+                context,
+                first,
+                second,
+            } if first.1 == second.1 => write!(
+                f,
+                "keys: {}: '{}' is bound to both {} and {}",
+                context.name(),
+                first.1,
+                first.0.name(),
+                second.0.name()
+            ),
+            KeymapError::Conflict {
+                context,
+                first,
+                second,
+            } => write!(
+                f,
+                "keys: {}: '{}' ({}) and '{}' ({}) cannot both be bound, since one begins the other",
+                context.name(),
+                first.1,
+                first.0.name(),
+                second.1,
+                second.0.name()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for KeymapError {}
+
+/// Keys bound to an action in a context
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Binding {
+    /// Where the keys are pressed
+    context: Context,
+    /// The keys, in the order they are pressed
+    keys: Vec<Chord>,
+    /// What they do
+    action: Action,
+}
+
+/// What a key press means where it was pressed
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Resolved {
+    /// Do this
+    Action(Action),
+    /// The keys pressed so far begin a binding, so wait for the next
+    Pending,
+    /// Type this character into the query box
+    Typed(char),
+    /// Nothing is bound to it
+    Unbound,
+}
+
+/// The keys bound to each action in each context
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Keymap {
+    /// Every binding, no two of one context overlapping
+    bindings: Vec<Binding>,
+}
+
+impl Default for Keymap {
+    /// The default preset, with nothing of a user's laid over it
+    fn default() -> Self {
+        Self::new(&KeysConfig::default())
+            .expect("a preset is refused by its own test before it is shipped")
+    }
+}
+
+impl Keymap {
+    /// Lay a user's keys over a preset
+    ///
+    /// # Arguments
+    ///
+    /// * `config` - The preset and the user's keys
+    ///
+    /// # Errors
+    ///
+    /// When the user's keys name something there is none of, or two of their bindings in one context
+    /// conflict.
+    pub fn new(config: &KeysConfig) -> Result<Self, KeymapError> {
+        // read the user's bindings first, since they decide which of the preset's are kept
+        let mut own: Vec<Binding> = Vec::new();
+        let mut rebound: Vec<(Context, Action)> = Vec::new();
+        for (context, actions) in &config.bindings {
+            let context = Context::named(context)
+                .ok_or_else(|| KeymapError::UnknownContext(context.clone()))?;
+            for (name, all) in actions {
+                let action = Action::named(name).ok_or_else(|| KeymapError::UnknownAction {
+                    context,
+                    name: name.clone(),
+                })?;
+                rebound.push((context, action));
+                for keys in all {
+                    Self::add(&mut own, Self::read(context, action, keys)?)?;
+                }
+            }
+        }
+        let preset = match config.preset {
+            Preset::Vim => VIM,
+            Preset::Plain => PLAIN,
+        };
+        let mut bindings = Vec::new();
+        for (context, action, all) in SHARED.iter().chain(preset) {
+            // an action the user gave keys to here keeps none of the preset's
+            if rebound.contains(&(*context, *action)) {
+                continue;
+            }
+            for keys in *all {
+                let binding = Self::read(*context, *action, keys)?;
+                // and a key the user bound here is no longer the preset's
+                if !own
+                    .iter()
+                    .any(|own| own.context == *context && overlap(&own.keys, &binding.keys))
+                {
+                    Self::add(&mut bindings, binding)?;
+                }
+            }
+        }
+        bindings.append(&mut own);
+        Ok(Self { bindings })
+    }
+
+    /// Read the keys of one binding, refusing any that could not be pressed there
+    ///
+    /// # Arguments
+    ///
+    /// * `context` - Where they are bound
+    /// * `action` - What they are bound to
+    /// * `written` - The keys as written, a space between them
+    fn read(context: Context, action: Action, written: &str) -> Result<Binding, KeymapError> {
+        let refuse = |why: String| KeymapError::BadKeys {
+            context,
+            action,
+            keys: written.to_owned(),
+            why,
+        };
+        let keys = written
+            .split_whitespace()
+            .map(Chord::parse)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(refuse)?;
+        match keys.first() {
+            None => Err(refuse("it names no key".to_owned())),
+            // a character bound where text is typed could never be typed again
+            Some(first) if context.types() && first.types().is_some() => {
+                Err(refuse(format!("'{first}' is typed into the query there")))
+            }
+            // a sequence is already waiting for its next key, and for no more than one
+            Some(_) if context == Context::Sequence && keys.len() > 1 => {
+                Err(refuse("only one key can be bound there".to_owned()))
+            }
+            Some(_) => Ok(Binding {
+                context,
+                keys,
+                action,
+            }),
+        }
+    }
+
+    /// Add a binding to others, refusing one that overlaps them
+    ///
+    /// # Arguments
+    ///
+    /// * `bindings` - The bindings to add to
+    /// * `binding` - The one to add
+    fn add(bindings: &mut Vec<Binding>, binding: Binding) -> Result<(), KeymapError> {
+        let overlapping = bindings
+            .iter()
+            .find(|other| other.context == binding.context && overlap(&other.keys, &binding.keys));
+        match overlapping {
+            // the same key given to the same action twice is no conflict, and is kept once
+            Some(other) if other.action == binding.action && other.keys == binding.keys => Ok(()),
+            Some(other) => Err(KeymapError::Conflict {
+                context: binding.context,
+                first: (other.action, written(&other.keys)),
+                second: (binding.action, written(&binding.keys)),
+            }),
+            None => {
+                bindings.push(binding);
+                Ok(())
+            }
+        }
+    }
+
+    /// What keys mean in one context: an action, the start of a longer binding, or nothing
+    ///
+    /// # Arguments
+    ///
+    /// * `context` - The context
+    /// * `keys` - The keys pressed, in order
+    fn find(&self, context: Context, keys: &[Chord]) -> Option<Resolved> {
+        // no two bindings of a context overlap, so the first that starts with these keys settles it
+        self.bindings
+            .iter()
+            .find(|binding| binding.context == context && binding.keys.starts_with(keys))
+            .map(|binding| match binding.keys.len() == keys.len() {
+                true => Resolved::Action(binding.action),
+                false => Resolved::Pending,
+            })
+    }
+
+    /// Say what a key press means, keeping the keys pressed so far while a binding waits for more
+    ///
+    /// # Arguments
+    ///
+    /// * `contexts` - The active contexts, innermost first
+    /// * `pending` - The keys pressed before this one that began a binding, emptied once it is settled
+    /// * `key` - The key that was pressed
+    pub fn resolve(
+        &self,
+        contexts: &[Context],
+        pending: &mut Vec<Chord>,
+        key: KeyEvent,
+    ) -> Resolved {
+        let chord = Chord::pressed(key);
+        let waiting = !pending.is_empty();
+        // a sequence can be given up on whatever it would have come to
+        if waiting && let Some(resolved) = self.find(Context::Sequence, &[chord]) {
+            pending.clear();
+            return resolved;
+        }
+        pending.push(chord);
+        // the innermost context these keys mean something in decides
+        let resolved = contexts
+            .iter()
+            .find_map(|context| self.find(*context, pending));
+        if resolved == Some(Resolved::Pending) {
+            return Resolved::Pending;
+        }
+        // the keys are settled, whatever they came to
+        pending.clear();
+        match (resolved, chord.types()) {
+            (Some(resolved), _) => resolved,
+            // a character nothing took is typed, but never one that failed to finish a sequence
+            (None, Some(c)) if !waiting && contexts.contains(&Context::QueryBox) => {
+                Resolved::Typed(c)
+            }
+            (None, _) => Resolved::Unbound,
+        }
+    }
+
+    /// The actions bound in a context, each with its keys as written, in the keymap's order
+    ///
+    /// # Arguments
+    ///
+    /// * `context` - The context
+    pub fn bindings(&self, context: Context) -> Vec<(Action, Vec<String>)> {
+        self.continuations(&[context], &[])
+    }
+
+    /// The actions that could follow the keys pressed so far, each with the keys left to press
+    ///
+    /// # Arguments
+    ///
+    /// * `contexts` - The active contexts, innermost first
+    /// * `pending` - The keys pressed so far
+    pub fn continuations(
+        &self,
+        contexts: &[Context],
+        pending: &[Chord],
+    ) -> Vec<(Action, Vec<String>)> {
+        let mut seen: Vec<&[Chord]> = Vec::new();
+        let mut found: Vec<(Action, Vec<String>)> = Vec::new();
+        for context in contexts {
+            // what the contexts inside this one took, which hides this one's
+            let inner = seen.len();
+            for binding in self
+                .bindings
+                .iter()
+                .filter(|binding| binding.context == *context)
+            {
+                let Some(rest) = binding
+                    .keys
+                    .strip_prefix(pending)
+                    .filter(|rest| !rest.is_empty())
+                else {
+                    continue;
+                };
+                // a key an inner context settles, or waits on, never reaches this binding
+                if seen[..inner].iter().any(|taken| overlap(taken, rest)) {
+                    continue;
+                }
+                seen.push(rest);
+                // an action's keys are listed together
+                match found
+                    .iter_mut()
+                    .find(|(action, _)| *action == binding.action)
+                {
+                    Some((_, keys)) => keys.push(written(rest)),
+                    None => found.push((binding.action, vec![written(rest)])),
+                }
+            }
+        }
+        found
+    }
+}

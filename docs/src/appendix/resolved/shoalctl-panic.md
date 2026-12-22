@@ -1,6 +1,6 @@
 # 24. A bad query could leave the terminal in raw mode
 
-The fixed half of item 24. The remaining shoalctl warnings — dead `TabState::next`/`prev`, and
+The fixed half of item 24. The remaining shoalctl warnings — ~~dead `TabState::next`/`prev`~~ (the tab actions since 2026-12-22), and
 `submit_query` spawning a task only to immediately await it — stay in
 [Known Issues](../known-issues.md#24-shoalctl-warnings).
 

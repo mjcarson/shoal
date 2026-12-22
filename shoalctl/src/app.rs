@@ -4,7 +4,7 @@
 //! handles user input, and coordinates rendering of all components.
 
 use crossterm::event::{
-    Event, EventStream, KeyCode, KeyEvent, KeyEventKind, MouseButton, MouseEventKind,
+    Event, EventStream, KeyEvent, KeyEventKind, MouseButton, MouseEventKind,
 };
 use futures::StreamExt;
 use kanal::{AsyncReceiver, AsyncSender};
@@ -18,9 +18,10 @@ use uuid::Uuid;
 
 use crate::AppEvent;
 use crate::components::{
-    CompletionMenu, ErrorBar, HelpOverlay, QueryError, StatusBar, TabContent, TabQueryBar,
-    TabSelector, TabState,
+    CompletionMenu, ErrorBar, HelpOverlay, QueryError, StatusBar, TabContent, TabKind,
+    TabQueryBar, TabSelector, TabState,
 };
+use crate::keymap::{Action, Chord, Context, Keymap, Resolved, written};
 
 /// The result of a query execution
 pub enum QueryResult<S: QuerySupport> {
@@ -100,8 +101,10 @@ pub struct App<S: QuerySupport + Send + Sync> {
     help_overlay: HelpOverlay,
     /// The completion menu component for suggesting query text
     completion_menu: CompletionMenu,
-    /// Whether shortcut mode is active (triggered by spacebar)
-    shortcut_mode_active: bool,
+    /// The keys bound to each action
+    keymap: Keymap,
+    /// The keys pressed so far of a binding that takes more than one
+    pending: Vec<Chord>,
     /// Whether the user has asked shoalctl to exit
     should_quit: bool,
     /// BSP tiling layout manager for the content area
@@ -136,12 +139,22 @@ where
     /// Create a new application instance
     ///
     /// Initializes the app with the default tabs and all components
-    /// in their default state. Starts in Normal mode.
+    /// in their default state. Starts in Normal mode, with the default preset's keys.
     ///
     /// # Arguments
     ///
-    /// * `query_tx` - Channel to send query requests to the background executor
+    /// * `shoal` - The client to send queries through
     pub fn new(shoal: Arc<Shoal<S>>) -> Self {
+        Self::with_keymap(shoal, Keymap::default())
+    }
+
+    /// Create a new application instance with keys of its own
+    ///
+    /// # Arguments
+    ///
+    /// * `shoal` - The client to send queries through
+    /// * `keymap` - The keys bound to each action
+    pub fn with_keymap(shoal: Arc<Shoal<S>>, keymap: Keymap) -> Self {
         // create the channel for app events we need to handle
         let (app_tx, app_rx) = kanal::unbounded_async::<AppEvent<S>>();
         // create the initial tab state so we can grab the first tab's UUID
@@ -172,7 +185,8 @@ where
             error_bar: ErrorBar::new(),
             help_overlay: HelpOverlay::new(),
             completion_menu: CompletionMenu::new(),
-            shortcut_mode_active: false,
+            keymap,
+            pending: Vec::new(),
             should_quit: false,
             hypertile,
             panes,
@@ -225,121 +239,128 @@ where
 
     /// Handle a key press event
     ///
-    /// When the query box is focused, all typing goes to the query.
-    /// When unfocused, key behavior depends on the current mode.
-    /// Escape always closes the completion menu, switches from Insert to Normal mode, or
-    /// exits shortcut mode.
+    /// What the key does is the keymap's to say, from where it was pressed.
     ///
     /// # Arguments
     ///
     /// * `key` - The key that was pressed
     async fn handle_key(&mut self, key: KeyEvent) {
-        // pull out the key that was pressed, since most handling only cares about that
-        let code = key.code;
-        // if the escape key was hit then revert to normal mode or minimize the help window
-        if code == KeyCode::Esc {
-            // check if we need to close the completion menu
-            if let Some(tab) = self.tabs.get_active_mut()
-                && tab.completion.is_open()
-            {
-                // close the completion menu
-                tab.completion.close();
-                // we only exit one thing at a time
-                return;
+        let contexts = self.contexts();
+        match self.keymap.resolve(&contexts, &mut self.pending, key) {
+            Resolved::Action(action) => self.perform(action).await,
+            // text goes to the query
+            Resolved::Typed(c) => {
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.type_char(c);
+                }
             }
-            // a cluster tab's previewed operation is forgotten first
-            if let Some(tab) = self.tabs.get_active_mut()
-                && tab.cluster.pending.is_some()
-            {
-                tab.cluster.pending = None;
-                tab.redraw_cluster();
-                return;
-            }
-            // check if we need to minimize the shortcut help window
-            if self.shortcut_mode_active {
-                // minimize the shortcut help window
-                self.shortcut_mode_active = false;
-                // we only exit one thing at a time
-                return;
-            }
-            // check if we need to revert back to normal mode
-            if self.mode == Mode::Insert {
-                // revert back to normal mode
-                self.mode = Mode::Normal;
-                // we only exit one thing at a time
-                return;
-            }
-            // drop the grid's selection last, and only while its keys are the ones being taken
-            if !self.query_focused
-                && let Some(grid) = self.tabs.get_active_mut().and_then(|tab| tab.grid.as_mut())
-                && grid.clear_selection()
-            {
-                return;
-            }
-        }
-        // ff shortcut mode is active, handle shortcut keys
-        if self.shortcut_mode_active {
-            // try to process this shortcut
-            self.handle_shortcut_mode_key(code);
-            // if were in shortcut mode we don't also want to type or do other things
-            return;
-        }
-        // If the query box is focused, handle input for the query
-        if self.query_focused {
-            self.tabs
-                .handle_query_input(key, &self.shoal, &mut self.app_tx)
-                .await;
-        } else {
-            // Query not focused, use mode-based handling
-            match self.mode {
-                Mode::Normal => self.handle_normal_mode_key(key),
-                Mode::Insert => self.handle_insert_mode_key(code),
-            }
+            // the overlay is drawn while a binding waits for its next key
+            Resolved::Pending | Resolved::Unbound => {}
         }
     }
 
-    /// Handle a key press in Normal mode (when query is not focused)
+    /// Where a key pressed now would be pressed, innermost first
+    pub fn contexts(&self) -> Vec<Context> {
+        let tab = self.tabs.get_active();
+        let mut contexts = Vec::new();
+        if self.query_focused {
+            // an open menu takes its keys before the box it hangs over
+            if tab.is_some_and(|tab| tab.completion.is_open()) {
+                contexts.push(Context::Completion);
+            }
+            // a previewed operation is sent or forgotten before anything else is done with its line
+            if tab.is_some_and(|tab| tab.cluster.pending.is_some()) {
+                contexts.push(Context::Preview);
+            }
+            contexts.push(Context::QueryBox);
+        } else if self.mode == Mode::Insert {
+            contexts.push(Context::Insert);
+        } else {
+            // a tab showing rows moves over them and selects them first
+            if tab.is_some_and(|tab| tab.grid.is_some()) {
+                contexts.push(Context::Grid);
+            }
+            if tab.is_some_and(|tab| tab.kind == TabKind::Cluster) {
+                contexts.push(Context::ClusterTab);
+            }
+            contexts.push(Context::Normal);
+        }
+        contexts
+    }
+
+    /// Do what an action does
     ///
     /// # Arguments
     ///
-    /// * `key` - The key that was pressed
-    fn handle_normal_mode_key(&mut self, key: KeyEvent) {
-        // a tab showing rows moves over them and selects them first
-        if self.tabs.handle_grid_key(key) {
-            return;
-        }
-        match key.code {
-            // activate shortcut mode
-            KeyCode::Char(' ') => self.shortcut_mode_active = true,
-            // switch to insert mode
-            KeyCode::Char('i') => self.mode = Mode::Insert,
+    /// * `action` - The action to do
+    pub async fn perform(&mut self, action: Action) {
+        match action {
+            // the keys were forgotten as this was resolved
+            Action::CancelKeys => {}
             // quit the application
-            KeyCode::Char('q') => self.should_quit = true,
-            // scroll text
-            KeyCode::Char('j') | KeyCode::Down => self.tabs.scroll(1, 0),
-            KeyCode::Char('k') | KeyCode::Up => self.tabs.scroll(-1, 0),
-            KeyCode::Char('h') | KeyCode::Left => self.tabs.scroll(0, -1),
-            KeyCode::Char('l') | KeyCode::Right => self.tabs.scroll(0, 1),
+            Action::Quit => self.should_quit = true,
+            // move between the query box and what is under it
+            Action::FocusQuery => self.focus_query(),
+            Action::LeaveQueryBox => self.blur_query(),
+            // switch between modes
+            Action::EnterInsert => self.mode = Mode::Insert,
+            Action::LeaveInsert => self.mode = Mode::Normal,
+            // run the query, or preview the operation, that the box holds
+            Action::RunQuery => self.submit().await,
+            // an operation is only sent if one was previewed
+            Action::SendPreviewed => {
+                if self.tabs.get_active().is_some_and(|tab| tab.cluster.pending.is_some()) {
+                    self.submit().await;
+                }
+            }
             // add a new tab
-            KeyCode::Char('+') | KeyCode::Char('=') | KeyCode::Char('n') => {
+            Action::NewTab => {
                 self.tabs.add_tab();
                 self.sync_focused_pane_tab();
             }
-            // close the current tab
-            KeyCode::Char('-') => {
+            // open a cluster tab ([F50](../../docs/src/features/cluster-operations.md))
+            Action::OpenClusterTab => {
+                self.tabs.add_cluster_tab(&self.shoal, &self.app_tx);
+                self.sync_focused_pane_tab();
+                self.focus_query();
+            }
+            // close the current tab, and the application with its last
+            Action::CloseTab => {
                 if self.tabs.close_active_tab() {
                     self.should_quit = true;
                 } else {
                     self.sync_focused_pane_tab();
                 }
             }
-            // resize: grow the focused pane
-            KeyCode::Char(']') => self.resize_focused_pane(0.05),
-            // resize: shrink the focused pane
-            KeyCode::Char('[') => self.resize_focused_pane(-0.05),
-            // ignore all other keys
-            _ => {}
+            // move between tabs
+            Action::NextTab => {
+                self.tabs.next();
+                self.sync_focused_pane_tab();
+            }
+            Action::PreviousTab => {
+                self.tabs.prev();
+                self.sync_focused_pane_tab();
+            }
+            // resize the focused pane
+            Action::GrowPane => self.resize_focused_pane(0.05),
+            Action::ShrinkPane => self.resize_focused_pane(-0.05),
+            // everything else is the active tab's
+            _ => {
+                self.tabs.act(action);
+            }
         }
+    }
+
+    /// Submit what the active tab's query box holds
+    async fn submit(&mut self) {
+        if let Some(tab) = self.tabs.get_active_mut() {
+            tab.submit_query(&self.shoal, &mut self.app_tx).await;
+        }
+    }
+
+    /// Whether the user has asked shoalctl to exit
+    pub fn quitting(&self) -> bool {
+        self.should_quit
     }
 
     /// Resize the focused content pane by the given delta.
@@ -368,64 +389,6 @@ where
         // a menu hanging over an unfocused box has nothing to accept it
         if let Some(tab) = self.tabs.get_active_mut() {
             tab.completion.clear();
-        }
-    }
-
-    /// Handle a key press in shortcut mode
-    ///
-    /// Shortcut mode is activated by pressing spacebar in normal mode.
-    /// Available shortcuts:
-    /// - q: Focus the query box
-    /// - w: Clear the query box
-    /// - t: Create a new tab
-    /// - p: Close the current tab
-    ///
-    /// # Arguments
-    ///
-    /// * `code` - The key code that was pressed
-    fn handle_shortcut_mode_key(&mut self, code: KeyCode) {
-        // Always exit shortcut mode after handling a key
-        self.shortcut_mode_active = false;
-
-        match code {
-            // focus the query box
-            KeyCode::Char('q') => self.focus_query(),
-            // clear the query box
-            KeyCode::Char('w') => self.tabs.clear_query(),
-            // open a cluster tab ([F50](../../docs/src/features/cluster-operations.md))
-            KeyCode::Char('c') => {
-                self.tabs.add_cluster_tab(&self.shoal, &self.app_tx);
-                self.sync_focused_pane_tab();
-                self.shortcut_mode_active = false;
-                self.focus_query();
-            }
-            // create a new tab
-            //KeyCode::Char('t') => self.add_tab(),
-            // close the current tab
-            KeyCode::Char('p') => {
-                if self.tabs.close_active_tab() {
-                    self.should_quit = true;
-                } else {
-                    self.sync_focused_pane_tab();
-                }
-            }
-            // any other key just exits shortcut mode (already done above)
-            _ => {}
-        }
-    }
-
-    /// Handle a key press in Insert mode (when query is not focused)
-    ///
-    /// In Insert mode without query focus, this will be used for editing
-    /// table rows in the future.
-    ///
-    /// # Arguments
-    ///
-    /// * `code` - The key code that was pressed
-    fn handle_insert_mode_key(&mut self, code: KeyCode) {
-        match code {
-            // TODO: Handle insert mode for editing rows
-            _ => {}
         }
     }
 
@@ -560,6 +523,8 @@ where
     /// * `x` - The column position of the click
     /// * `y` - The row position of the click
     fn handle_click(&mut self, x: u16, y: u16) {
+        // a click moves on from whatever keys were pressed before it
+        self.pending.clear();
         // Check if the click was on the query input area
         if let Some(query_area) = self.query_area {
             if x >= query_area.x
@@ -661,9 +626,13 @@ where
             self.completion_menu.render(frame, cursor, tab);
         }
 
-        // render the help overlay if shortcut mode is active
-        if self.shortcut_mode_active {
-            self.help_overlay.render(frame, frame.area());
+        // list what could be pressed next while a binding waits for it, and the menu's keys under them
+        if !self.pending.is_empty() {
+            let next = self.keymap.continuations(&self.contexts(), &self.pending);
+            let completion = self.keymap.bindings(Context::Completion);
+            let cancel = self.keymap.bindings(Context::Sequence);
+            self.help_overlay
+                .render(frame, frame.area(), &written(&self.pending), &[&next, &completion, &cancel]);
         }
     }
 

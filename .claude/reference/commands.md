@@ -2364,6 +2364,9 @@ cargo test -p shoalctl --test scan_view -- --exact a_view_past_65535_lines_scrol
 # shoalctl's grid of cells (2026-12-22): its cursor, selections and keys, what a frame formats, and each kind of
 # answer drawn, with no server
 cargo test -p shoalctl --test grid
+# shoalctl's keymap (2026-12-22): what each key does where, a user's own bindings, what the overlay lists, and that no
+# source but `keymap.rs` names a key; item 497's two rows, closing the first tab
+cargo test -p shoalctl --test keymap
 # O177's A/B: the commit before (3504e64e) against O177 (0ac92531), both built as one codegen unit
 # (CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_TARGET_DIR=target-cgu1 in each worktree, one after the other) in
 # target/lab/o177-ab/wt-before and wt-after, four rounds a side by target/lab/o177-ab/inproc-cgu1.sh (kept beside its

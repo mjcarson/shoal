@@ -5853,6 +5853,7 @@ dependencies = [
  "ratatui-hypertile",
  "rkyv 0.8.18",
  "serde",
+ "serde_yaml",
  "shoal",
  "shoaladm",
  "tokio",
