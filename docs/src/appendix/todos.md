@@ -2211,8 +2211,11 @@ arises. Shoal has no transaction to retry, so it has to answer the question dire
 SHQL is SELECT only ([SHQL](../api/shql.md)). The pieces would carry over: `WHERE pk = .. AND
 version = ..` builds the table's filter through `shql_build_filters` unchanged, and `IF NOT
 EXISTS` is `Absent`. What is missing is the write grammar itself, `INSERT`, `UPDATE` and
-`DELETE`, and a second parsed form beside `ParsedSelect`. It was not built because no caller
-wanted to write through SHQL, and conditional writes alone are not a reason to start.
+`DELETE`, and a second parsed form beside `ParsedSelect`. ~~It was not built because no caller
+wanted to write through SHQL, and conditional writes alone are not a reason to start.~~ shoalctl
+does now: its plan, kept in reef, decided on 2026-12-22 (Q64) that its edits are SHQL statements
+bound by generated code. `shql-writes` there builds the grammar, and `shql-conditional` the
+conditions after it.
 
 ### Refusals in the figures
 
