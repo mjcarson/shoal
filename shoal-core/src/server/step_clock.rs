@@ -348,6 +348,20 @@ impl PartClock {
         self.parts[self.current.index()] = self.parts[self.current.index()].saturating_add(took);
         self.last = now;
     }
+
+    /// Count the running part's wall up to an instant and run another part from there, handing back
+    /// the part that was running
+    ///
+    /// # Arguments
+    ///
+    /// * `part` - The part that begins
+    /// * `now` - The instant it begins at
+    fn enter(&mut self, part: PollPart, now: Instant) -> PollPart {
+        // the running part's wall counted up to here
+        self.count_to(now);
+        // this part running from here, and the one it replaced handed back
+        std::mem::replace(&mut self.current, part)
+    }
 }
 
 thread_local! {
@@ -374,10 +388,42 @@ pub fn enter_poll_part(part: PollPart) {
     // the running part's wall counted up to here, and this part running from here
     PART_CLOCK.with(|clock| {
         if let Some(clock) = clock.borrow_mut().as_mut() {
-            clock.count_to(Instant::now());
-            clock.current = part;
+            clock.enter(part, Instant::now());
         }
     });
+}
+
+/// Run a stretch of work as a part of its own inside whatever part is running, and go back to that
+/// part once it ends, so a part that holds two kinds of work can be read apart; nothing, at one load
+/// and the work, unless a test records long polls
+/// ([item 471](../../../docs/src/appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page),
+/// [O225](../../../docs/src/appendix/optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step))
+///
+/// The work runs with no borrow of the parts' clock held, so it may enter parts of its own; the part
+/// that was running when it began runs again from where it ends. An entry outside a recorded poll does
+/// nothing, as [`enter_poll_part`]'s does.
+///
+/// # Arguments
+///
+/// * `part` - The part the work is
+/// * `work` - The work
+pub fn within_poll_part<T>(part: PollPart, work: impl FnOnce() -> T) -> T {
+    // nothing recorded: one load, and the work
+    if !faults::long_polls_recorded() {
+        return work();
+    }
+    // the running part's wall counted up to here, and this part running from here
+    let outer = PART_CLOCK.with(|clock| clock.borrow_mut().as_mut().map(|clock| clock.enter(part, Instant::now())));
+    let done = work();
+    // the part that was running, running again from here
+    if let Some(outer) = outer {
+        PART_CLOCK.with(|clock| {
+            if let Some(clock) = clock.borrow_mut().as_mut() {
+                clock.enter(outer, Instant::now());
+            }
+        });
+    }
+    done
 }
 
 /// The monotonic clock, in nanoseconds, which a test's clients read too, and a bpftrace's `nsecs` (O215)
@@ -735,7 +781,8 @@ impl CaptureClock {
 
 #[cfg(test)]
 mod tests {
-    use super::{pinned_cpu, thread_cpu_ns, CaptureClock, StepClock};
+    use super::{pinned_cpu, thread_cpu_ns, CaptureClock, PartClock, StepClock};
+    use crate::server::faults::{PollPart, POLL_PARTS};
     use crate::shared::protocol::stats::CapturePart;
     use crate::shared::protocol::stats::KernelEvents;
     use std::time::{Duration, Instant};
@@ -1028,5 +1075,37 @@ mod tests {
         assert_eq!((parts.view_delta_ns, parts.view_runs_ns), (1_000, 2_000));
         assert_eq!(parts.rest_ns, 0);
         assert_eq!(parts.with_rest(parts.timed_ns() + 500).rest_ns, 500);
+    }
+
+    /// A part entered inside another is counted as its own, and the part it was entered in runs again
+    /// from where it ends, as `within_poll_part` does with a look's validation
+    /// ([O225](../../../docs/src/appendix/optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step))
+    #[test]
+    fn a_part_within_another_gives_it_back() {
+        // a poll in a look from an instant, read at offsets from it
+        let start = Instant::now();
+        let at = |micros: u64| start + Duration::from_micros(micros);
+        let mut clock = PartClock {
+            last: start,
+            current: PollPart::Look,
+            parts: [0; POLL_PARTS],
+        };
+        // a validation inside the look from 10 µs to 50 µs, handing the look back
+        let outer = clock.enter(PollPart::Validate, at(10));
+        assert_eq!(outer, PollPart::Look);
+        let inner = clock.enter(outer, at(50));
+        assert_eq!(inner, PollPart::Validate);
+        // the look's count runs on to 58 µs, where the poll ends
+        clock.count_to(at(58));
+        assert_eq!(clock.current, PollPart::Look);
+        assert_eq!(clock.parts[PollPart::Look.index()], 18_000);
+        assert_eq!(clock.parts[PollPart::Validate.index()], 40_000);
+        // no other part counted any of it
+        let others: u64 = PollPart::ALL
+            .iter()
+            .filter(|part| !matches!(part, PollPart::Look | PollPart::Validate))
+            .map(|part| clock.parts[part.index()])
+            .sum();
+        assert_eq!(others, 0);
     }
 }

@@ -32,7 +32,9 @@
 //! each arm records its pages' merge and task polls past 100 µs over its window beside them
 //! (`faults::record_long_polls`), split by the wall into the parts their work ran, and sets each beside
 //! the get in flight across its end on the same monotonic clock: whether a get waited for it, and for
-//! how long.
+//! how long. Since [O225](../../docs/src/appendix/optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step)
+//! a merge's look at a record is two parts, its validation (`validate`) and the rest, its count of the
+//! record's live rows (`look`).
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};

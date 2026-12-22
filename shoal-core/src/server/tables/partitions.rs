@@ -1,5 +1,7 @@
 //! A partition is a collection of data in shoal accesible by a partition key
 
+use crate::server::faults::PollPart;
+use crate::server::step_clock::within_poll_part;
 use crate::server::tables::persistent::RowSink;
 use crate::server::tables::walk::StepCopy;
 use deepsize2::DeepSizeOf;
@@ -315,8 +317,9 @@ impl Kept {
     where
         T: rkyv::Portable + for<'a> CheckBytes<crate::shared::partitions::PartitionValidator<'a>> + 'static,
     {
-        // every byte validated, the one time a look validates them
-        rkyv::access::<T, rkyv::rancor::Error>(bytes)?;
+        // every byte validated, the one time a look validates them, as a part of its own inside the
+        // look's in a long poll a test records (O225)
+        within_poll_part(PollPart::Validate, || rkyv::access::<T, rkyv::rancor::Error>(bytes))?;
         count_walk_validated(bytes.len());
         Ok(Kept {
             kind: TypeId::of::<T>(),

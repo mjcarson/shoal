@@ -1794,7 +1794,8 @@ pub enum PollPart {
     HandOut,
     /// A task's walk: its answer taken onto the page, and the next walk set up and asked for
     Walk,
-    /// A task's validation of a piece no look kept as validated
+    /// A validation of a record no look kept as validated: a task's of a piece, or the validation
+    /// inside a merge's look, which is its own part since O225
     Validate,
     /// A task's count of a piece's live rows
     Count,
