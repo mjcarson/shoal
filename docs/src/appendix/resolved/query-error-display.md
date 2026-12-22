@@ -65,7 +65,8 @@ the parse error was never drawn: [
 
 The error the parser produced for that query is `Unknown field 'bogus'. Valid fields are: ["id",
 "title", "watched", "data"]`, spanning bytes 26 to 31 — exactly the five characters of `bogus`.
-All of that was known and none of it reached the screen.
+All of that was known and none of it reached the screen. (Since [Resolved #28](unknown-field-names-a-valid-one.md) the
+list leaves out `data`, which no `WHERE` may name.)
 
 ## The fix
 

@@ -417,10 +417,12 @@ Unsorted gets used to carry a single scalar partition key, so `WHERE id = 1 AND 
 `id = 1` and dropped the second value without a word. `UnsortedGet` now carries a `Vec<u64>`
 like `SortedGet` does, and both split across shards the same way.
 
-A field with no role — declared on the struct but marked neither partition, sort, nor filter —
-has no `FieldRole` and produces `Unknown field`. The error lists `T::field_names()`, which
-includes *all* fields, so it can report a field as unknown while listing it as valid. Mildly
-confusing.
+A field marked neither partition, sort, nor filter has no `FieldRole`, so no condition may name it.
+It is refused by what it was declared to do: `'data' is an update field of Movie, which this WHERE
+cannot name`. Only a name that is no field of the table is `Unknown field`. Both list the fields the
+statement may name and no others: keys and filters for a `SELECT`, filters alone for a `SCAN`.
+~~It was called unknown while the list held every field, itself among them~~
+([Resolved #28](../appendix/resolved/unknown-field-names-a-valid-one.md)).
 
 **Build the filters.** Conditions naming a filterable field are converted into the table's
 generated `*Filter` struct by `shql_build_filters`, an inherent function emitted alongside the
@@ -663,8 +665,8 @@ by `shoalctl/tests/completion.rs`.
   ([Resolved #42](../appendix/resolved/sort-keys-of-any-type.md)), but not in part and not by a
   range. Composite *partition* keys still cannot be named
   ([#41](../appendix/known-issues.md#41-shql-cannot-express-a-composite-partition-key)).
-- "Unknown field" can name a field that appears in the list of valid fields
-  ([#28](../appendix/known-issues.md#28-shql-unknown-field-names-the-field-it-is-listing-as-valid)).
+- ~~"Unknown field" can name a field that appears in the list of valid fields~~
+  ([Resolved #28](../appendix/resolved/unknown-field-names-a-valid-one.md)).
 - Requires `serde::DeserializeOwned` on every field type.
 
 [winnow]: https://docs.rs/winnow/

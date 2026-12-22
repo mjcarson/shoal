@@ -189,6 +189,14 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             #table_name_str => Some(<#inner_type as ::shoal::shared::traits::TableSchemaSupport>::fields()),
         }
     });
+    // build our table_columns arms
+    let table_columns_arms = tables.iter().map(|table| {
+        let inner_type = &table.inner_type;
+        let table_name_str = inner_type.to_string();
+        quote! {
+            #table_name_str => Some(<#inner_type as ::shoal::shared::traits::TableSchemaSupport>::columns()),
+        }
+    });
     // build our table_field_validator arms
     let table_field_validator_arms = tables.iter().map(|table| {
         let inner_type = &table.inner_type;
@@ -234,24 +242,20 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
         quote! {
             #table_name_str => {
                 for condition in &parsed.conditions {
-                    // the field exists
-                    let names = <#inner_type as ::shoal::shared::traits::TableSchemaSupport>::field_names();
-                    if !names.iter().any(|name| *name == condition.field.as_str()) {
-                        return Err(::shoal::client::ShqlParseError::new(
-                            format!(
-                                "Unknown field '{}'. Valid fields are: {:?}",
-                                condition.field,
-                                names
+                    // the field is one a where clause may name, or is refused by its role
+                    let role = <#inner_type as ::shoal::shared::traits::TableSchemaSupport>::get_field_role(&condition.field)
+                        .ok_or_else(|| ::shoal::client::ShqlParseError::new(
+                            ::shoal::shared::queries::parser::refused_field::<#inner_type>(
+                                #table_name_str,
+                                &condition.field,
+                                &[::shoal::shared::queries::parser::FieldRole::Filter],
                             ),
                             condition.field_start,
                             condition.field_end,
                             query,
-                        ));
-                    }
-                    // and is a filter's: a key named is a get, never a scan, and a field with
-                    // no role is one nothing can be asked by
-                    let role = <#inner_type as ::shoal::shared::traits::TableSchemaSupport>::get_field_role(&condition.field);
-                    if role != Some(::shoal::shared::queries::parser::FieldRole::Filter) {
+                        ))?;
+                    // and is a filter's: a key named is a get, never a scan
+                    if role != ::shoal::shared::queries::parser::FieldRole::Filter {
                         return Err(::shoal::client::ShqlParseError::new(
                             format!(
                                 "'{}' is not a filter field of {}: a SCAN reads its table whole and names \
@@ -418,13 +422,17 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
         // actually hold, so the check runs per value rather than per condition
         let check_conditions = quote! {
             for condition in &parsed.conditions {
-                // Validate field exists
+                // Validate a where clause may name this field, refusing it by its role if not
                 let _role = <#inner_type as ::shoal::shared::traits::TableSchemaSupport>::get_field_role(&condition.field)
                     .ok_or_else(|| ::shoal::client::ShqlParseError::new(
-                        format!(
-                            "Unknown field '{}'. Valid fields are: {:?}",
-                            condition.field,
-                            <#inner_type as ::shoal::shared::traits::TableSchemaSupport>::field_names()
+                        ::shoal::shared::queries::parser::refused_field::<#inner_type>(
+                            #table_name_str,
+                            &condition.field,
+                            &[
+                                ::shoal::shared::queries::parser::FieldRole::Partition,
+                                ::shoal::shared::queries::parser::FieldRole::Sort,
+                                ::shoal::shared::queries::parser::FieldRole::Filter,
+                            ],
                         ),
                         condition.field_start,
                         condition.field_end,
@@ -926,6 +934,18 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             fn table_fields(table: &str) -> Option<Vec<::shoal::shared::queries::parser::FieldInfo>> {
                 match table {
                     #(#table_fields_arms)*
+                    _ => None,
+                }
+            }
+
+            /// Get every column of a table: its name, every role it was declared with and its type
+            ///
+            /// # Arguments
+            ///
+            /// * `table` - The name of the table to get columns for
+            fn table_columns(table: &str) -> Option<Vec<::shoal::shared::queries::parser::ColumnInfo>> {
+                match table {
+                    #(#table_columns_arms)*
                     _ => None,
                 }
             }

@@ -459,7 +459,8 @@ key, so it will tell you which fields can be paged.
 | `Expected a value for field 'x'` | The literal is malformed — an unterminated string, or a number too large for its type |
 | `Unexpected trailing input` | Something follows the query, including a dangling `AND` or `OR` |
 | `Unknown table 'x'` | No table in the schema has that struct name |
-| `Unknown field 'x'` | The table has no field by that name, or the field is marked neither partition, sort, nor filter |
+| `Unknown field 'x'` | The table has no field by that name |
+| `'x' is an update field of T, which this WHERE cannot name` | The field is marked neither partition, sort, nor filter, so it is refused by the roles it has |
 | `Type mismatch for field 'x'` | The literal cannot deserialize into the field's declared type |
 | `Missing partition key in WHERE clause` | The query parsed but constrains no partition key |
 
@@ -481,7 +482,7 @@ was typed:
 └──────────────────────────────────────┘
 ┌ Error ───────────────────────────────┐
 │Unknown field 'bogus'. Valid fields    │
-│are: ["id", "title", "watched", "data"]│
+│are: ["id", "title", "watched"]        │
 └──────────────────────────────────────┘
 ```
 

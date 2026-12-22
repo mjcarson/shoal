@@ -230,6 +230,74 @@ fn a_tables_fields_are_described() {
     assert!(<CheckDbClient as QuerySupport>::table_fields("Nonexistent").is_none());
 }
 
+/// Every column says all it was declared to do and its type, with no engine
+///
+/// Reverted, a client can find neither an update field nor an aggregate one, nor any column's type.
+#[test]
+fn a_tables_columns_name_every_role_and_type() {
+    use shoal::shared::queries::parser::ColumnRole::{Aggregate, Filter, Partition, Sort, Update};
+    use shoal_client_check::ColumnCheckDbClient;
+    // each column as its name, its roles, its type and whether it is optional
+    let columns = <ColumnCheckDbClient as QuerySupport>::table_columns("Screening")
+        .expect("a declared table describes its columns");
+    let found: Vec<_> = columns
+        .iter()
+        .map(|column| (column.name, column.roles, column.type_name.as_str(), column.optional))
+        .collect();
+    // an option and a time each report their type's name, and a field with no role has none
+    let expected: [(&str, &[_], &str, bool); 6] = [
+        ("cinema", &[Partition], "u64", false),
+        ("starts", &[Sort], "UtcDateTime", false),
+        ("subtitle", &[Filter, Update], "String", true),
+        ("ended", &[Update], "UtcDateTime", true),
+        ("sold", &[Aggregate], "u32", false),
+        ("note", &[], "String", false),
+    ];
+    assert_eq!(found, expected);
+    // one role of several is found by asking for it
+    assert!(columns[2].has_role(Update) && !columns[2].has_role(Aggregate));
+    // and a table nobody declared has no columns
+    assert!(<ColumnCheckDbClient as QuerySupport>::table_columns("Nonexistent").is_none());
+}
+
+/// A declared order's columns say how each takes part in it (F163)
+#[test]
+fn a_declared_orders_columns_name_their_part_in_it() {
+    use shoal::shared::queries::parser::ColumnRole::{Cover, Order, Partition, Place};
+    use shoal_client_check::OrderCheckDbClient;
+    // the sensor places, the day orders newest first, and an entry covers the value
+    let columns = <OrderCheckDbClient as QuerySupport>::table_columns("Reading")
+        .expect("a declared table describes its columns");
+    let roles: Vec<_> = columns.iter().map(|column| (column.name, column.roles)).collect();
+    let expected: [(&str, &[_]); 3] = [
+        ("sensor", &[Partition, Place]),
+        ("day", &[Partition, Order { descending: true }]),
+        ("value", &[Cover]),
+    ];
+    assert_eq!(roles, expected);
+}
+
+/// A where clause names no update field, and says so with no engine (item 28)
+#[test]
+fn a_where_refuses_an_update_field_by_its_role() {
+    use shoal_client_check::ColumnCheckDbClient;
+    // each field a where clause may not name, and what it is refused as
+    for (field, why) in [
+        ("ended", "'ended' is an update field of Screening"),
+        ("sold", "'sold' is an aggregate field of Screening"),
+        ("note", "'note' is a field of Screening with no role"),
+        ("nope", "Unknown field 'nope'"),
+    ] {
+        let query = format!("SELECT * FROM Screening WHERE cinema = 1 AND {field} = 1;");
+        let message = <ColumnCheckDbClient as QuerySupport>::parse(&query)
+            .expect_err("a field with no part in a query was named in one")
+            .to_string();
+        assert!(message.contains(why), "{field} was refused as something else: {message}");
+        // and only what a where clause may name is listed
+        assert!(message.contains(r#"["cinema", "starts", "subtitle"]"#), "{message}");
+    }
+}
+
 /// A row still hashes its own partition key
 ///
 /// This is `PartitionKeySupport`, which is why `gxhash` cannot be gated behind the engine: a

@@ -228,6 +228,39 @@ pub struct KeyCheckDb {
     pub showings: PersistentSortedTable<Showing, FileSystem>,
 }
 
+/// A row whose columns cover every role an undeclared order leaves, and types a client names
+#[derive(
+    Debug, Archive, Serialize, Deserialize, Clone, ShoalSortedTable, PartialEq, DeepSizeOf,
+)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "ColumnCheckDb")]
+pub struct Screening {
+    /// The cinema this screening is at
+    #[shoal(partition)]
+    pub cinema: u64,
+    /// When the screening starts
+    #[shoal(sort)]
+    pub starts: shoal::time::UtcDateTime,
+    /// The film's subtitle, if it has one, which can be filtered on and updated
+    #[shoal(filter, update)]
+    pub subtitle: Option<String>,
+    /// When the screening ended, if it has, which only an update names
+    #[shoal(update)]
+    pub ended: Option<shoal::time::UtcDateTime>,
+    /// The seats sold, which only an aggregate names
+    #[shoal(aggregate)]
+    pub sold: u32,
+    /// A note nothing can name
+    pub note: String,
+}
+
+/// A schema of the screenings alone, apart from `CheckDb` so that schema's frozen ids stay
+#[shoal::db(client)]
+pub struct ColumnCheckDb {
+    /// The screenings, by cinema, in the order they start
+    pub screenings: PersistentSortedTable<Screening, FileSystem>,
+}
+
 // no `use shoal::tables::...` and no `use shoal::storage::...`, deliberately - see the module docs.
 // `Bucket` is read for its name the same way `PersistentUnsortedTable` is
 #[shoal::db(client)]
