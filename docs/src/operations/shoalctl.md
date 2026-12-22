@@ -148,6 +148,7 @@ path is exactly what it would be without it.
 ```rust
 pub enum AppEvent<S: QuerySupport> {
     Terminal(Event),
+    Tick,
     QueryResult { tab_id: Uuid, alive: Arc<AtomicBool>, table: String, result: QueryResult<S> },
     ScanPage { tab_id: Uuid, alive: Arc<AtomicBool>, rows: Result<Vec<Vec<String>>, String>, done: bool },
     ClusterFrame { tab_id: Uuid, model: Result<cluster::ClusterModel, String> },
@@ -161,7 +162,8 @@ pub enum AppEvent<S: QuerySupport> {
 Terminal input, query results and the cluster tab's frames and outcomes arrive on one channel, so the UI never blocks on a query.
 Queries run as background tokio tasks and post results back tagged with the tab's `Uuid`, and with the query's own
 flag, so an answer to a query the tab has since replaced is dropped. While one runs, the rows before it stay up under
-`Results (reading Movie...)`. A panic in a task is shown as its tab's error, and its report is printed once the UI exits
+~~`Results (reading Movie...)`~~ `Results (reading Movie... ⠙ 3.2s)`. `Tick` is sent only while something runs, to
+[draw that time again](#what-a-tab-is-running). A panic in a task is shown as its tab's error, and its report is printed once the UI exits
 (`shoalctl/src/tasks.rs`).
 
 Panes are managed by `ratatui-hypertile`, giving a tiling layout with multiple independent
@@ -224,6 +226,31 @@ no config either: a program with a client of its own passes [`Settings`](code:sh
 What the UI remembers between runs will be kept under `~/.local/state/shoal` (`$XDG_STATE_HOME/shoal` when that is set).
 Nothing is written there yet, and the directory is not made until something is.
 
+## What a tab is running
+
+Since 2026-12-22 a tab waiting for an answer, an aggregate's total or a scan's page says so in the title of its results,
+with a spinner and how long it has waited. Its label in the tab bar has the spinner too, so a tab left running in the
+background is seen:
+
+```text
+┌Results (scanning MovieByKeyword... ⠹ 2.2s)───────────
+```
+
+**`Ctrl-c` cancels it**, from the query box, the results or insert mode ([`Tab::cancel`](code:shoalctl/src/components/tab.rs::Tab::cancel)). An open
+completion menu takes the first `Ctrl-c` to close. It never quits, and does nothing in a tab that runs nothing.
+
+- **The node stops too.** The task that waits is ended where it is ([`ScanView::stop`](code:shoalctl/src/components/tab.rs::ScanView::stop)), which drops its query or its scan, and
+  the client sends a `Cancel` for each query and page still owed ([F75](../features/client-cancel.md)). Closing the tab
+  and running another query in it do the same. Before this they were noticed only between a scan's pages, so a `SELECT`, an
+  aggregate or a page in flight ran to its end.
+- **What it handed out stays.** A cancelled scan keeps its rows, under `Results (the scan was cancelled after 1.2s)`. Rows
+  of the query before are said to be stale, and a cancelled aggregate shows no total.
+- **A scan waiting for you is not running.** One whose next page has not been asked for shows no spinner, and the time is of
+  the page being waited for, not of the whole scan. `Ctrl-c` still ends it.
+- **A cluster tab's operation is not cancelled.** It is a write, and a cancel never stops a write.
+
+The time is drawn again every 100 ms while any tab runs something, and an idle UI draws nothing.
+
 ## A session that may not write
 
 Since 2026-12-22 a session is read-only when `--read-only` is given, or when its [settings](#settings) say `read_only: true`
@@ -280,6 +307,7 @@ Outside the query box:
 | `-` | `Ctrl-w` | Close the tab, and shoalctl with its last |
 | `i` | `Insert` | Enter insert mode, where no key does anything yet but `Esc` |
 | `[` / `]` | `[` / `]` | Shrink or grow the focused content pane by 5% |
+| `Ctrl-c` | `Ctrl-c` | Cancel [what the tab is running](#what-a-tab-is-running), in insert mode too |
 | `q` | `Ctrl-q` | Quit |
 | `Space q` | `Space q` | Focus the query box |
 | `Space w` | `Space w` | Clear the query box |
@@ -308,6 +336,7 @@ In the query box, in both presets:
 | `Left` / `Right` / `Home` / `End` | Move in the query |
 | `Backspace` / `Delete` | Delete the character before or at the cursor |
 | `Ctrl-Space` | Open the completion menu even with nothing typed |
+| `Ctrl-c` | Cancel [what the tab is running](#what-a-tab-is-running) |
 | `Esc` | Forget a previewed operation, or else leave the query box |
 
 And while the completion menu is open:
@@ -706,7 +735,7 @@ Insert mode does nothing: result rows cannot be edited yet, in any session, and 
 There are two doctests — the crate-level example (`lib.rs`), which is compile-only (`no_run`),
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 34 tests, `grid.rs`, 11, and `scan_view.rs`, 2, that drive a tab the way the key handler does and
-render into a `TestBackend`, and `keymap.rs`, ~~12~~ 13, and `guard.rs`, 5, that send a whole `App` a terminal's events, and `query_task.rs`, 4, and `task_panic.rs`, 2, that run its
+render into a `TestBackend`, and `keymap.rs`, ~~12~~ 13, and `guard.rs`, 5, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, 6, and `task_panic.rs`, 2, that run its
 event loop. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
@@ -744,7 +773,8 @@ rows.
   ordered `SCAN <table> UNDER ..` pages a declared order's placement value the same way since
   [F169](../features/shql-ordered-scan.md), 200 entries or rows a page, uncompleted and undriven by hand too.
 - ~~Dead `next`/`prev` methods.~~ ~~The query round trip blocks the UI despite being spawned.~~ Neither since 2026-12-22.
-- A running query cannot be cancelled by a key, and does not say how long it has run.
+- ~~A running query cannot be cancelled by a key, and does not say how long it has run.~~ Neither since 2026-12-22
+  ([above](#what-a-tab-is-running)).
 - No connection retry or reconnect if the server goes away; a cluster tab whose poll fails
   keeps drawing its last model and says the poll failed.
 - The cluster tab shows the node the connection reached: `Replication` is that node's own

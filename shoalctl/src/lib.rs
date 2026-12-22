@@ -83,6 +83,8 @@ use settings::Settings;
 pub enum AppEvent<S: QuerySupport> {
     /// A terminal event (keyboard, mouse, resize, etc.)
     Terminal(Event),
+    /// Time to draw again how long what is running has run, sent only while something is
+    Tick,
     /// A query result from the background executor
     QueryResult {
         /// The tab

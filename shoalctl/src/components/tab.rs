@@ -15,6 +15,8 @@ use shoal::shared::queries::parser;
 use shoal::{client::Shoal, traits::QuerySupport};
 use std::marker::PhantomData;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::task::AbortHandle;
 use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
 
@@ -30,6 +32,7 @@ mod content;
 mod error;
 mod grid;
 mod query_bar;
+mod running;
 
 pub use completion::{CompletionMenu, CompletionState};
 pub use content::TabContent;
@@ -71,8 +74,8 @@ pub struct ClusterState {
 ///
 /// The scan runs on a task of its own, which asks for one page, sends it to the app, and then
 /// waits until the view has asked for another. The tab says it wants one by raising `wanted`,
-/// and stops the scan by clearing `alive`: the task drops its scan, which cancels the pages it
-/// has in flight. The rows are the tab's [`Grid`]'s, never this's, since the task holds a clone.
+/// and stops the scan with [`ScanView::stop`], which ends the task wherever it waits: it drops its scan,
+/// which cancels the pages it has in flight. A `SELECT` is held the same way, with no pages. The rows are the tab's [`Grid`]'s, never this's, since the task holds a clone.
 #[derive(Debug, Clone, Default)]
 pub struct ScanView {
     /// Whether the scan's task should keep going; cleared when the tab closes or runs another
@@ -84,6 +87,10 @@ pub struct ScanView {
     pub pages: u64,
     /// Whether the scan has ended
     pub done: bool,
+    /// What ends the task, once it is started
+    pub task: Option<AbortHandle>,
+    /// When what is being waited for was asked: an answer, a total or a page. None while nothing is
+    pub since: Option<Instant>,
 }
 
 impl ScanView {
@@ -92,20 +99,33 @@ impl ScanView {
     pub fn started() -> Self {
         ScanView {
             alive: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            since: Some(Instant::now()),
             ..ScanView::default()
         }
     }
 
-    /// Stop the scan, if one is running
-    pub fn stop(&self) {
+    /// Stop the scan, if one is running, whatever it is waiting for
+    ///
+    /// Its task is dropped where it waits, and with it the scan or the query it holds, which has its node
+    /// stop too ([F75](../../../docs/src/features/client-cancel.md)).
+    pub fn stop(&mut self) {
+        // whatever it already sent is dropped by this
         self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.since = None;
+        // a task that has ended is left as it is
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 
     /// Ask the scan for the page after those shown, once however often it is asked for
-    pub fn more(&self) {
+    pub fn more(&mut self) {
         // a scan that is over has no page to ask for
-        if self.running() {
-            self.wanted.fetch_max(self.pages, std::sync::atomic::Ordering::SeqCst);
+        if self.running()
+            && self.wanted.fetch_max(self.pages, std::sync::atomic::Ordering::SeqCst) < self.pages
+        {
+            // this is what asked for it, so it is waited for from now
+            self.since = Some(Instant::now());
         }
     }
 
@@ -363,6 +383,8 @@ pub struct Tab<S: QuerySupport> {
     opening: Option<Grid>,
     /// Whether what this tab runs has yet to answer, `content` saying what that is
     waiting: bool,
+    /// What this tab was running when it was cancelled and how long it had, until it runs something else
+    cancelled: Option<String>,
     /// The text to display where there are no rows: a message, or a cluster tab's frames
     pub content: String,
     /// The error to display under the query, which is cleared by any edit to it
@@ -398,6 +420,7 @@ impl<S: QuerySupport> Tab<S> {
         // no scan's page may be added to these
         self.opening = None;
         self.waiting = false;
+        self.cancelled = None;
         self.scan = ScanView::default();
         self.error = None;
     }
@@ -411,6 +434,7 @@ impl<S: QuerySupport> Tab<S> {
         self.grid = None;
         self.opening = None;
         self.waiting = false;
+        self.cancelled = None;
         self.scan = ScanView::default();
         self.content = text;
         self.scroll_y = 0;
@@ -474,6 +498,7 @@ impl<S: QuerySupport> Tab<S> {
         self.halt();
         self.scan = ScanView::started();
         self.waiting = true;
+        self.cancelled = None;
         self.content = waiting;
         self.error = None;
         self.scroll_y = 0;
@@ -487,6 +512,54 @@ impl<S: QuerySupport> Tab<S> {
         // what was being waited for is no answer to leave up
         if std::mem::take(&mut self.waiting) {
             self.content.clear();
+        }
+    }
+
+    /// Stop what this tab is running because it was asked to, saying so and leaving up the rows there are
+    ///
+    /// Nothing is done to a tab that runs nothing. A cluster tab's operation is a write and is not stopped.
+    pub fn cancel(&mut self) {
+        if !self.waiting && !self.scan.running() {
+            return;
+        }
+        // how long it was waited for, which a scan waiting for its reader was not
+        let after = self.elapsed().map_or_else(String::new, |ran| format!(" after {}", running::time(ran)));
+        let what = match self.waiting {
+            true => self.content.trim_end_matches('.').to_owned(),
+            false => "the scan".to_owned(),
+        };
+        self.halt();
+        let said = format!("{what} was cancelled{after}");
+        // a tab with no rows says it where they would be
+        if self.grid.is_none() {
+            self.content.clone_from(&said);
+        }
+        self.cancelled = Some(said);
+    }
+
+    /// How long this tab has waited for the answer, the total or the page it is running for, if it is
+    ///
+    /// A scan whose reader has yet to ask for its next page is waited for by nobody.
+    #[must_use]
+    pub fn elapsed(&self) -> Option<Duration> {
+        self.scan.since.map(|since| since.elapsed())
+    }
+
+    /// The title of the results: what is being waited for and how long it has been, or what became of it
+    #[must_use]
+    pub fn title(&self) -> String {
+        // rows are an earlier query's until a page of this one's is shown
+        let earlier = self.scan.pages == 0 && self.grid.is_some();
+        match (&self.cancelled, self.elapsed()) {
+            // an error is about the query in the box, which the rows do not answer
+            _ if self.error.is_some() => "Results (stale)".to_owned(),
+            (Some(cancelled), _) if earlier => format!("Results (stale: {cancelled})"),
+            (Some(cancelled), _) => format!("Results ({cancelled})"),
+            (None, Some(ran)) => {
+                let what = self.waiting().unwrap_or("reading the next page...");
+                format!("Results ({what} {} {})", running::spinner(ran), running::time(ran))
+            }
+            (None, None) => "Results".to_owned(),
         }
     }
 
@@ -520,6 +593,8 @@ impl<S: QuerySupport> Tab<S> {
     /// * `done` - Whether the scan has ended
     pub fn show_scan_page(&mut self, rows: Result<Vec<Vec<String>>, String>, done: bool) {
         self.scan.done = done;
+        // the page waited for is in
+        self.scan.since = None;
         match rows {
             Ok(rows) => {
                 // the first page puts its scan's grid in place of whatever was shown before
@@ -594,6 +669,7 @@ where
             grid: None,
             opening: None,
             waiting: false,
+            cancelled: None,
             content: String::new(),
             error: None,
             query: String::new(),
@@ -827,7 +903,7 @@ where
                 self.scan.clone(),
                 app_tx.clone(),
             );
-            tasks::spawn(pages, self.lost_pages(app_tx));
+            self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
             return;
         }
         // an ordered SCAN of a declared order, its entries or rows shown a page at a time as a scan's (F169)
@@ -847,7 +923,7 @@ where
                 self.scan.clone(),
                 app_tx.clone(),
             );
-            tasks::spawn(pages, self.lost_pages(app_tx));
+            self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
             return;
         }
         // a SCAN is a statement of its own, shown a page at a time
@@ -867,7 +943,7 @@ where
                 self.scan.clone(),
                 app_tx.clone(),
             );
-            tasks::spawn(pages, self.lost_pages(app_tx));
+            self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
             return;
         }
         // try to parse our query
@@ -914,10 +990,11 @@ where
                 .await;
         };
         let answered = post.clone();
-        tasks::spawn(
+        let task = tasks::spawn(
             async move { answered(work.await).await },
             move |said| post(QueryResult::Panicked(said)),
         );
+        self.scan.task = Some(task);
     }
 
     /// What ends this tab's scan if the task reading its pages panics
@@ -1347,8 +1424,11 @@ impl TabSelector {
         let mut x = area.x + 1;
         // build each tab span
         for (index, tab) in tabs.tabs.iter().enumerate() {
-            // add padding around the label
-            let label = format!(" {} ", tab.label);
+            // add padding around the label, and a spinner while the tab is running something
+            let label = match tab.elapsed() {
+                Some(ran) => format!(" {} {} ", running::spinner(ran), tab.label),
+                None => format!(" {} ", tab.label),
+            };
             let label_len = label.width() as u16;
             // track this tab's position
             self.tab_positions.push((x, x + label_len, index));
@@ -1503,7 +1583,7 @@ where
     /// Close our currently active tab
     pub fn close_active_tab(&mut self) -> bool {
         // a cluster tab's poller stops with it, and so does a scan a query tab is showing
-        if let Some(tab) = self.tabs.get(self.active) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.cluster
                 .alive
                 .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1603,7 +1683,7 @@ where
     /// * `right` - The columns to move right by, or left if negative
     fn move_cursor(&mut self, down: i64, right: isize) {
         // text has no cells to move over
-        let Some((grid, scan)) = self.get_active_mut().and_then(|tab| Some((tab.grid.as_mut()?, &tab.scan))) else {
+        let Some((grid, scan)) = self.get_active_mut().and_then(|tab| Some((tab.grid.as_mut()?, &mut tab.scan))) else {
             return;
         };
         // a scan's next page is asked for as the cursor is moved past the last row there is

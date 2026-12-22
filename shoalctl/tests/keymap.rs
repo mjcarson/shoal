@@ -286,7 +286,7 @@ fn every_key_handled_today_reaches_its_action() {
             Context::QueryBox,
             Char('c'),
             control,
-            Action::CloseCompletions,
+            Action::Cancel,
         ),
         (Context::QueryBox, Backspace, none, Action::DeleteBefore),
         (Context::QueryBox, Delete, none, Action::DeleteAt),

@@ -15,6 +15,7 @@ use shoal::client::{Errors, Shoal, ShoalResponse};
 use shoal::traits::QuerySupport;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
 
 use crate::AppEvent;
@@ -26,6 +27,9 @@ use crate::guard::Access;
 use crate::keymap::{Action, Chord, Context, Keymap, Resolved, written};
 use crate::settings::Settings;
 use crate::tasks;
+
+/// How long is left between two frames of what is running, whose spinner and time are drawn again each
+const TICK: Duration = Duration::from_millis(100);
 
 /// The result of a query execution
 pub enum QueryResult<S: QuerySupport> {
@@ -115,6 +119,8 @@ pub struct App<S: QuerySupport + Send + Sync> {
     pending: Vec<Chord>,
     /// Whether the user has asked shoalctl to exit
     should_quit: bool,
+    /// Whether a [`AppEvent::Tick`] is on its way, so there is one at a time
+    ticking: bool,
     /// BSP tiling layout manager for the content area
     hypertile: Hypertile,
     /// Map from hypertile pane ID to what that pane displays
@@ -219,6 +225,7 @@ where
             access,
             pending: Vec::new(),
             should_quit: false,
+            ticking: false,
             hypertile,
             panes,
             focused_content_pane: content_pane,
@@ -340,6 +347,12 @@ where
             Action::LeaveInsert => self.mode = Mode::Normal,
             // run the query, or preview the operation, that the box holds
             Action::RunQuery => self.submit(),
+            // stop what the tab is running, on its node too
+            Action::Cancel => {
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.cancel();
+                }
+            }
             // an operation is only sent if one was previewed
             Action::SendPreviewed => {
                 if self.tabs.get_active().is_some_and(|tab| tab.cluster.pending.is_some()) {
@@ -734,6 +747,7 @@ where
     pub async fn drive<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<(), B::Error> {
         // draw an initial frame until we get an event to handle
         terminal.draw(|frame| self.render(frame))?;
+        self.tick();
         // keep handling events until we get an exit event, or there are none to come
         while !self.should_quit && self.step(terminal).await? {}
         Ok(())
@@ -750,6 +764,8 @@ where
             return Ok(false);
         };
         match event {
+            // there is nothing to do for it but the drawing below
+            AppEvent::Tick => self.ticking = false,
             AppEvent::Terminal(terminal_event) => self.handle_event(terminal_event),
             AppEvent::QueryResult {
                 tab_id,
@@ -773,6 +789,23 @@ where
         }
         // Redraw after handling any event
         terminal.draw(|frame| self.render(frame))?;
+        self.tick();
         Ok(true)
+    }
+
+    /// Have the loop draw again shortly if any tab is running something, whose time moves with no event
+    ///
+    /// It is an event like any other, so the loop waits on its channel alone, and an idle UI is sent none.
+    fn tick(&mut self) {
+        if self.ticking || !self.tabs.tabs.iter().any(|tab| tab.elapsed().is_some()) {
+            return;
+        }
+        self.ticking = true;
+        let app_tx = self.app_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(TICK).await;
+            // with the UI gone there is nothing to draw
+            let _ = app_tx.send(AppEvent::Tick).await;
+        });
     }
 }

@@ -17,6 +17,7 @@ use std::io::stdout;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use tokio::task::AbortHandle;
 
 /// The most reports of a panic kept until the terminal is released
 const KEPT_REPORTS: usize = 16;
@@ -55,13 +56,14 @@ fn message(payload: &(dyn Any + Send)) -> String {
 
 /// Run work on a task of its own, a panic in it handed to `panicked` as what to tell the user
 ///
-/// It is one task and not a task watching another, so whatever stops it stops the work.
+/// It is one task and not a task watching another, so what this hands back stops the work itself: the work is
+/// dropped where it waits, and `panicked` is not called.
 ///
 /// # Arguments
 ///
 /// * `work` - The work, which posts what came of it itself
 /// * `panicked` - What to do if the work panics, given a line that says so
-pub fn spawn<W, P, F>(work: W, panicked: P)
+pub fn spawn<W, P, F>(work: W, panicked: P) -> AbortHandle
 where
     W: Future<Output = ()> + Send + 'static,
     P: FnOnce(String) -> F + Send + 'static,
@@ -75,7 +77,8 @@ where
             drop(payload);
             panicked(said).await;
         }
-    });
+    })
+    .abort_handle()
 }
 
 /// Run the UI, marking its task as the one whose panic ends it

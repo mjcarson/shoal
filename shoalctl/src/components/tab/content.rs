@@ -68,13 +68,8 @@ impl TabContent {
     ) {
         // an answer's rows are drawn as a grid of cells
         if let Some(tab) = selected {
-            let (stale, paging) = (tab.error.is_some(), tab.paging());
-            // the rows are an earlier query's while they are stale, or while a scan has yet to answer
-            let title = match tab.waiting() {
-                _ if stale => "Results (stale)".to_owned(),
-                Some(waiting) => format!("Results ({waiting})"),
-                None => "Results".to_owned(),
-            };
+            // the title says whose the rows are, and what the tab is waiting for
+            let (title, paging) = (tab.title(), tab.paging());
             if let Some(grid) = &mut tab.grid {
                 grid.draw(frame, area, &title, paging, self.border);
                 return;
@@ -101,9 +96,11 @@ impl TabContent {
             Some(_) => ("Enter a query and press Enter to see results", 0, 0),
             None => ("No tab selected", 0, 0),
         };
-        // say so when these rows answer a query that is no longer the one in the box
-        let stale = matches!(selected, Some(tab) if tab.error.is_some() && !tab.content.is_empty());
-        let title = if stale { "Results (stale)" } else { "Results" };
+        // say whose this is, and what the tab is waiting for; a tab showing nothing has nothing to be stale
+        let title = match selected {
+            Some(tab) if !tab.content.is_empty() => tab.title(),
+            _ => "Results".to_owned(),
+        };
         // only the lines the pane shows, inside its border: so a line past any count is reached, and no line
         // past those is laid out each frame (item 480)
         let shown = usize::from(area.height.saturating_sub(2));

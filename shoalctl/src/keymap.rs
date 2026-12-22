@@ -51,6 +51,7 @@ actions! {
     SendPreviewed, "send_previewed", "Send the previewed operation";
     ForgetPreview, "forget_preview", "Forget the previewed operation";
     RunQuery, "run_query", "Run the query";
+    Cancel, "cancel", "Cancel what the tab is running";
     DeleteBefore, "delete_before", "Delete the character before the cursor";
     DeleteAt, "delete_at", "Delete the character at the cursor";
     CursorLeft, "cursor_left", "Move left in the query";
@@ -417,11 +418,13 @@ const SHARED: &[PresetBinding] = &[
     (Context::QueryBox, Action::CursorStart, &["home"]),
     (Context::QueryBox, Action::CursorEnd, &["end"]),
     (Context::QueryBox, Action::ShowCompletions, &["ctrl-space"]),
-    (Context::QueryBox, Action::CloseCompletions, &["ctrl-c"]),
+    (Context::QueryBox, Action::Cancel, &["ctrl-c"]),
     (Context::QueryBox, Action::LeaveQueryBox, &["esc"]),
     (Context::Insert, Action::LeaveInsert, &["esc"]),
+    (Context::Insert, Action::Cancel, &["ctrl-c"]),
     (Context::Grid, Action::ClearSelection, &["esc"]),
     (Context::ClusterTab, Action::ForgetPreview, &["esc"]),
+    (Context::Normal, Action::Cancel, &["ctrl-c"]),
     (Context::Normal, Action::FocusQuery, &["space q"]),
     (Context::Normal, Action::ClearQuery, &["space w"]),
     (Context::Normal, Action::NewTab, &["space t"]),

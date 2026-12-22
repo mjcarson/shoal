@@ -411,7 +411,7 @@ fn a_scan_draws_into_the_grid() {
     // the next scan leaves these rows up until it answers, and says that it has not
     state.tabs[0].open_scan(&scan);
     let drawn = lines(&draw(&mut state, (80, 10)));
-    assert!(drawn[0].contains("Results (scanning Film...)"), "{drawn:#?}");
+    assert!(drawn[0].contains("Results (scanning Film... "), "{drawn:#?}");
     assert!(drawn[4].starts_with("3 │ 550 │ Fight"), "{drawn:#?}");
     // refused before a row, it leaves them marked as an earlier answer's
     state.tabs[0].show_scan_page(Err("refused".to_owned()), true);

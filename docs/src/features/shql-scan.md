@@ -76,7 +76,9 @@ A query tab whose line begins with `SCAN` runs a scan instead of a query
 - Scrolling down to the end of what is drawn asks for the next page.
 - A page with no rows is not shown and not waited on: the next is asked at once.
 - Running another query in the tab, or closing it, stops the scan. Its task drops the scan, which
-  cancels the pages it has in flight.
+  cancels the pages it has in flight. ~~The task looked only between its pages, so a page in flight was
+  waited for first.~~ Since 2026-12-22 the task is ended where it waits, and `Ctrl-c` stops it too
+  ([what a tab is running](../operations/shoalctl.md#what-a-tab-is-running)).
 
 A scan that is refused keeps the rows it handed out and shows the refusal under the query.
 

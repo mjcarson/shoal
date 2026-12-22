@@ -4140,8 +4140,8 @@ it, and a token would have to be judged against a total nobody signs.
 
 ## shoalctl's running total, and SHQL's completion of `SCAN`
 
-Left out of F156. shoalctl folds an aggregate whole and draws its total once, so a long count shows nothing until it
-ends; a running total redrawn a page at a time would show it moving. And the query box's completion
+Left out of F156. shoalctl folds an aggregate whole and draws its total once, so a long count shows ~~nothing~~ only how
+long it has run (since 2026-12-22) until it ends; a running total redrawn a page at a time would show it moving. And the query box's completion
 (`parser/complete.rs`) knows nothing of `SCAN`, its aggregates or their fields, as it knew nothing of `SCAN` before.
 
 ## M27: the rest of the order index

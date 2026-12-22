@@ -221,14 +221,17 @@ async fn a_held_query_leaves_the_loop_drawing_and_taking_keys() {
     assert!(took < AT_ONCE, "the loop was over five keys for {took:?}");
     // the key typed is drawn, and so are the rows before, said to be waiting for the query's
     assert_eq!(app.tabs.tabs[0].query, format!("{QUERY} "));
-    assert!(screen.contains("Results (reading Movie...)"), "{screen}");
+    assert!(screen.contains("Results (reading Movie... "), "{screen}");
     assert!(screen.contains("Alien"), "{screen}");
-    // the node hangs up on it, which the tab says and waits no longer
+    // the node hangs up on it, which the tab says and waits no longer; until then the loop is sent ticks
     let mut terminal = terminal();
-    tokio::time::timeout(HELD * 5, app.step(&mut terminal))
-        .await
-        .expect("the query's failure never came")
-        .expect("failed to draw");
+    tokio::time::timeout(HELD * 5, async {
+        while app.tabs.tabs[0].waiting().is_some() {
+            app.step(&mut terminal).await.expect("failed to draw");
+        }
+    })
+    .await
+    .expect("the query's failure never came");
     assert_eq!(app.tabs.tabs[0].waiting(), None);
     assert!(app.tabs.tabs[0].error.is_some(), "the query's failure was not shown");
     assert!(drawn(&mut app).contains("Results (stale)"));
