@@ -17,7 +17,11 @@ use super::Tab;
 /// The content area component
 ///
 /// Displays content based on the currently selected tab.
-pub struct TabContent;
+#[derive(Debug, Clone)]
+pub struct TabContent {
+    /// The colour of the pane's border
+    border: Color,
+}
 
 impl TabContent {
     /// Create a new tab content component
@@ -26,7 +30,20 @@ impl TabContent {
     ///
     /// A new TabContent instance
     pub fn new() -> Self {
-        Self
+        Self {
+            border: Color::Cyan,
+        }
+    }
+
+    /// Give the pane's border a colour of its own, as a session that can write does
+    ///
+    /// # Arguments
+    ///
+    /// * `border` - The colour
+    #[must_use]
+    pub fn bordered(mut self, border: Color) -> Self {
+        self.border = border;
+        self
     }
 
     /// Render the content area to the frame
@@ -59,7 +76,7 @@ impl TabContent {
                 None => "Results".to_owned(),
             };
             if let Some(grid) = &mut tab.grid {
-                grid.draw(frame, area, &title, paging);
+                grid.draw(frame, area, &title, paging, self.border);
                 return;
             }
             self.render_text(frame, area, Some(tab));
@@ -97,7 +114,7 @@ impl TabContent {
                 Block::default()
                     .borders(Borders::ALL)
                     .title(title)
-                    .border_style(Style::default().fg(Color::Cyan)),
+                    .border_style(Style::default().fg(self.border)),
             )
             .style(Style::default().fg(Color::White))
             .scroll((0, scroll_x));

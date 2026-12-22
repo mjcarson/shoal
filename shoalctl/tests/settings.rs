@@ -2,6 +2,8 @@
 //! them, and what of it is refused
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::style::Color;
+use shoalctl::guard::{Access, WRITES_ACCENT, WriteKind};
 use shoalctl::keymap::{Action, Context, Keymap, KeysConfig, Preset, Resolved};
 use shoalctl::settings::{Settings, SettingsFile};
 use std::path::PathBuf;
@@ -114,6 +116,10 @@ fn an_unknown_key_or_bad_value_is_refused_by_name() {
         ("{keys: {bindings: {gird: {quit: [q]}}}}", "gird"),
         ("{keys: {bindings: {grid: {quti: [q]}}}}", "quti"),
         ("{keys: {bindings: {grid: {quit: [retrun]}}}}", "retrun"),
+        ("{read_only: maybe}", "read_only"),
+        ("{accent: mauvish}", "mauvish"),
+        // a colour is checked where it would not be drawn too
+        ("{read_only: true, accent: mauvish}", "mauvish"),
         (
             "{keys: {bindings: {grid: {quit: [V], select_all: [V]}}}}",
             "'V' is bound to both",
@@ -144,4 +150,45 @@ fn an_unknown_key_or_bad_value_is_refused_by_name() {
     let (_dir, path) = config("shoalclt: {}\n");
     let error = SettingsFile::read(&path).expect_err("a mistyped section");
     assert!(format!("{error:#}").contains("shoalclt"));
+}
+
+/// A cluster is read-only when its entry says so, or when the file does and its entry does not say
+/// otherwise, and a refusal names the setting that decided it
+#[test]
+fn a_cluster_is_read_only_by_the_setting_named() {
+    let (_dir, path) = config(
+        "shoalctl:\n\
+         \x20 accent: yellow\n\
+         \x20 inventories:\n\
+         \x20   prod: {read_only: true}\n\
+         \x20   lab: {accent: '#ff8800'}\n",
+    );
+    let file = SettingsFile::read(&path).expect("the settings were refused");
+    // the entry alone is read-only, and is what is named, with its file
+    let prod = file.clone().for_cluster(Some("prod")).access;
+    assert_eq!(prod.accent(), None);
+    let said = prod.check(WriteKind::Insert).expect_err("an insert was taken").to_string();
+    assert!(said.contains(&format!("`read_only` is set in {}: shoalctl: inventories: prod", path.display())), "{said}");
+    // the others can write, each in its own accent or the file's
+    assert_eq!(file.clone().for_cluster(Some("lab")).access.accent(), Some(Color::Rgb(255, 136, 0)));
+    assert_eq!(file.clone().for_cluster(None).access.accent(), Some(Color::Yellow));
+    // the file's own holds for a cluster whose entry does not say, and one that says may write
+    let (_dir, path) = config(
+        "shoalctl:\n\
+         \x20 read_only: true\n\
+         \x20 inventories:\n\
+         \x20   prod: {accent: red}\n\
+         \x20   lab: {read_only: false}\n",
+    );
+    let file = SettingsFile::read(&path).expect("the settings were refused");
+    for cluster in [None, Some("prod"), Some("other")] {
+        let access = file.clone().for_cluster(cluster).access;
+        let by = format!("`read_only` is set in {}: shoalctl", path.display());
+        assert_eq!(access, Access::ReadOnly { by });
+    }
+    let lab = file.for_cluster(Some("lab"));
+    assert_eq!(lab.access, Access::Writes { accent: WRITES_ACCENT });
+    // which the flag takes away again, and is what is named then
+    let said = lab.read_only().access.check(WriteKind::Upload).expect_err("an upload was taken");
+    assert!(said.to_string().contains("--read-only"), "{said}");
 }

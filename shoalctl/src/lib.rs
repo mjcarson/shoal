@@ -57,6 +57,7 @@
 pub mod app;
 pub mod cli;
 pub mod components;
+pub mod guard;
 pub mod keymap;
 pub mod settings;
 
@@ -158,8 +159,8 @@ where
             >,
         >,
 {
-    // Create our app with the request channel and the user's own keys
-    let mut app = App::with_keymap(shoal, settings.keymap);
+    // Create our app with the request channel and the user's own settings
+    let mut app = App::with_settings(shoal, settings);
     // start handling events in shoalctl
     app.start(terminal).await?;
     Ok(())

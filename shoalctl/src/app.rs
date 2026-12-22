@@ -21,7 +21,9 @@ use crate::components::{
     CompletionMenu, ErrorBar, HelpOverlay, QueryError, StatusBar, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState,
 };
+use crate::guard::Access;
 use crate::keymap::{Action, Chord, Context, Keymap, Resolved, written};
+use crate::settings::Settings;
 
 /// The result of a query execution
 pub enum QueryResult<S: QuerySupport> {
@@ -103,6 +105,8 @@ pub struct App<S: QuerySupport + Send + Sync> {
     completion_menu: CompletionMenu,
     /// The keys bound to each action
     keymap: Keymap,
+    /// Whether the session may write
+    access: Access,
     /// The keys pressed so far of a binding that takes more than one
     pending: Vec<Chord>,
     /// Whether the user has asked shoalctl to exit
@@ -148,13 +152,30 @@ where
         Self::with_keymap(shoal, Keymap::default())
     }
 
-    /// Create a new application instance with keys of its own
+    /// Create a new application instance with keys of its own, and every other setting its default
     ///
     /// # Arguments
     ///
     /// * `shoal` - The client to send queries through
     /// * `keymap` - The keys bound to each action
     pub fn with_keymap(shoal: Arc<Shoal<S>>, keymap: Keymap) -> Self {
+        Self::with_settings(
+            shoal,
+            Settings {
+                keymap,
+                ..Settings::default()
+            },
+        )
+    }
+
+    /// Create a new application instance with a user's settings
+    ///
+    /// # Arguments
+    ///
+    /// * `shoal` - The client to send queries through
+    /// * `settings` - The user's settings
+    pub fn with_settings(shoal: Arc<Shoal<S>>, settings: Settings) -> Self {
+        let Settings { keymap, access } = settings;
         // create the channel for app events we need to handle
         let (app_tx, app_rx) = kanal::unbounded_async::<AppEvent<S>>();
         // create the initial tab state so we can grab the first tab's UUID
@@ -169,6 +190,11 @@ where
         // build the pane-kind map
         let mut panes = HashMap::new();
         panes.insert(content_pane, PaneKind::Content(first_tab_id));
+        // the results are bordered in the accent where the session can write
+        let content_component = match access.accent() {
+            Some(accent) => TabContent::new().bordered(accent),
+            None => TabContent::new(),
+        };
         // create our app
         Self {
             shoal,
@@ -179,13 +205,14 @@ where
             query_area: None,
             query_focused: true,
             tabs_component: TabSelector::new(),
-            content_component: TabContent::new(),
-            status_bar: StatusBar::new(),
+            content_component,
+            status_bar: StatusBar::new(access.clone()),
             query_input: TabQueryBar::new(),
             error_bar: ErrorBar::new(),
             help_overlay: HelpOverlay::new(),
             completion_menu: CompletionMenu::new(),
             keymap,
+            access,
             pending: Vec::new(),
             should_quit: false,
             hypertile,
@@ -354,7 +381,7 @@ where
     /// Submit what the active tab's query box holds
     async fn submit(&mut self) {
         if let Some(tab) = self.tabs.get_active_mut() {
-            tab.submit_query(&self.shoal, &mut self.app_tx).await;
+            tab.submit_query(&self.shoal, &mut self.app_tx, &self.access).await;
         }
     }
 

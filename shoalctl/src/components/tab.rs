@@ -19,6 +19,7 @@ use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
 
 use crate::AppEvent;
+use crate::guard::{self, Access, Step, WriteKind};
 use crate::keymap::Action;
 use shoaladm::cluster::{ClusterAction, ClusterModel, Follow};
 
@@ -736,10 +737,17 @@ where
     }
 
     /// Try to submit the current query
+    ///
+    /// # Arguments
+    ///
+    /// * `shoal` - The client to send through
+    /// * `app_tx` - Where the answer goes
+    /// * `access` - Whether the session may write
     pub async fn submit_query(
         &mut self,
         shoal: &Arc<Shoal<S>>,
         app_tx: &mut AsyncSender<AppEvent<S>>,
+        access: &Access,
     ) where
         S: 'static,
         S::QueryKinds: Send,
@@ -751,7 +759,7 @@ where
         }
         // a cluster tab's line is an operation, previewed once and sent on the second Enter
         if self.kind == TabKind::Cluster {
-            self.submit_action(shoal, app_tx);
+            self.submit_action(shoal, app_tx, access);
             return;
         }
         // whatever this tab was scanning, it is scanning no longer
@@ -939,7 +947,8 @@ where
     ///
     /// * `shoal` - The client to send through
     /// * `app_tx` - Where the outcome goes
-    fn submit_action(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &mut AsyncSender<AppEvent<S>>)
+    /// * `access` - Whether the session may write
+    fn submit_action(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &mut AsyncSender<AppEvent<S>>, access: &Access)
     where
         S: 'static,
         S::QueryKinds: Send,
@@ -961,14 +970,26 @@ where
                 return;
             }
         };
-        // the first Enter on a mutation previews it; the second, on the same line, sends it
-        if action.is_mutation() && self.cluster.pending.as_ref() != Some(&action) {
-            self.cluster.pending = Some(action);
-            self.cluster.outcome.clear();
-            self.redraw_cluster();
-            return;
-        }
-        self.cluster.pending = None;
+        // the first Enter on a mutation previews it, and the second, on the same line, sends it; a read
+        // changes nothing, so it is sent at once and in any session
+        let action = if action.is_mutation() {
+            match guard::enter(access, WriteKind::Operation, &mut self.cluster.pending, action) {
+                Ok(Step::Send(action)) => action,
+                Ok(Step::Previewed) => {
+                    self.cluster.outcome.clear();
+                    self.redraw_cluster();
+                    return;
+                }
+                // the line is left as it was typed, under what refused it
+                Err(refused) => {
+                    self.error = Some(QueryError::plain(refused.to_string()));
+                    return;
+                }
+            }
+        } else {
+            self.cluster.pending = None;
+            action
+        };
         self.query.clear();
         self.query_cursor = 0;
         // a node that cannot decode a kind closes the connection, so a kind the model says the

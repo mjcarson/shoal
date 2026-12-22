@@ -414,7 +414,9 @@ go through `shoal`.**
   it (`shoal-spike-scan/results/o194/`)
 - **shoalctl** - The terminal UI, a library entered by `shoalctl::cli::main_blocking::<DbClient>()`
   and a binary that builds that program for the project's schema and runs it (F63). Depends on
-  `shoaladm` for the cluster tab's model and for connecting to a deployed cluster; links no engine
+  `shoaladm` for the cluster tab's model and for connecting to a deployed cluster; links no engine. **Every write it
+  sends goes through `guard::enter`** (`shoalctl/src/guard.rs`), which refuses it in a read-only session and else holds
+  it as a preview until a second `Enter`; a new kind of write is a `WriteKind`
 
 ### Key Abstractions
 

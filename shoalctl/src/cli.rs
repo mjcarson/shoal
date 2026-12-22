@@ -16,7 +16,8 @@
 //!
 //! The same config's `shoalctl` section holds the UI's own settings ([`crate::settings`]), with those
 //! of the cluster the inventory names laid over them. An address is no cluster the config could name,
-//! so it is opened with the section's own.
+//! so it is opened with the section's own. `--read-only` refuses every write whatever they say, and
+//! nothing here lifts a `read_only` they give ([`crate::guard`]).
 //!
 //! A program with commands of its own takes [`TuiArgs`] as one of them and hands it to [`run`],
 //! as the TMDB dataset loader does with its `tui`
@@ -58,6 +59,9 @@ pub struct TuiArgs {
     /// A deployed cluster to connect to as its admin; the project's inventory.yml or the config's default if not given
     #[clap(long, short)]
     pub inventory: Option<PathBuf>,
+    /// Refuse every write, whatever the config says
+    #[clap(long)]
+    pub read_only: bool,
 }
 
 /// Run a terminal UI for a schema, reading where to connect from the process arguments
@@ -173,7 +177,12 @@ where
         }
         (None, None) => (connect::<S>(DEFAULT_ADDR).await?, None),
     };
-    crate::run_with(shoal, settings.for_cluster(cluster.as_deref())).await
+    // the flag goes over whatever the cluster was given, and only takes writing away
+    let mut settings = settings.for_cluster(cluster.as_deref());
+    if args.read_only {
+        settings = settings.read_only();
+    }
+    crate::run_with(shoal, settings).await
 }
 
 /// Which inventory the UI opens: the flag, the project's file or the config's default, or none
@@ -245,5 +254,20 @@ mod tests {
         assert!(parse(&["--addr", "10.0.0.1:12000", "-i", "lab.yml"]).is_err());
         assert!(parse(&["tui"]).is_err());
         assert!(parse(&["cluster", "status"]).is_err());
+    }
+
+    /// A session is read-only only when asked, wherever it connects
+    #[test]
+    fn read_only_is_taken_wherever_it_connects() {
+        assert!(!parse(&[]).unwrap().tui.read_only);
+        for args in [
+            &["--read-only"][..],
+            &["--read-only", "--addr", "10.0.0.1:12000"],
+            &["-i", "lab.yml", "--read-only"],
+        ] {
+            assert!(parse(args).unwrap().tui.read_only, "{args:?}");
+        }
+        // it takes no value, so it cannot be used to lift a config's setting
+        assert!(parse(&["--read-only=false"]).is_err());
     }
 }

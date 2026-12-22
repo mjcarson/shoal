@@ -5,7 +5,8 @@
 //! shoalctl:
 //!   keys: {preset: vim, bindings: {grid: {select_row: [x, V]}}}
 //!   inventories:
-//!     prod: {keys: {preset: plain}}
+//!     prod: {read_only: true}
+//!     lab: {keys: {preset: plain}, accent: yellow}
 //! ```
 //!
 //! An entry of `inventories` is laid over the section for the cluster of that name, the `name` its
@@ -16,12 +17,14 @@
 //! A setting is added to [`Overrides`], where it is an `Option`, and to [`Settings`], where
 //! [`SettingsFile::for_cluster`] resolves it.
 
-use color_eyre::eyre::WrapErr;
+use color_eyre::eyre::{WrapErr, eyre};
+use ratatui::style::Color;
 use serde::Deserialize;
 use shoaladm::config::Config;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::guard::{Access, WRITES_ACCENT};
 use crate::keymap::{Keymap, KeysConfig};
 
 /// The settings that can be given for every cluster and for one, each absent where it is not given
@@ -30,6 +33,10 @@ use crate::keymap::{Keymap, KeysConfig};
 struct Overrides {
     /// The keys bound to each action
     keys: Option<KeysConfig>,
+    /// Whether every write is refused
+    read_only: Option<bool>,
+    /// The colour a session that can write is marked in
+    accent: Option<String>,
 }
 
 /// The `shoalctl` section of the config file
@@ -41,6 +48,10 @@ struct Overrides {
 struct Section {
     /// The keys bound to each action
     keys: Option<KeysConfig>,
+    /// Whether every write is refused
+    read_only: Option<bool>,
+    /// The colour a session that can write is marked in
+    accent: Option<String>,
     /// What one cluster is given instead, by the cluster's name
     inventories: Option<BTreeMap<String, Option<Overrides>>>,
 }
@@ -60,6 +71,8 @@ struct File {
 pub struct Settings {
     /// The keys bound to each action
     pub keymap: Keymap,
+    /// Whether the session may write, and the colour it is marked in if so
+    pub access: Access,
 }
 
 /// The settings a config file gives, for every cluster and for each it names
@@ -104,13 +117,20 @@ impl SettingsFile {
             .wrap_err_with(|| format!("{} has a setting shoalctl cannot take", path.display()))?;
         let section = file.shoalctl.unwrap_or_default();
         // the file's own settings, then each cluster's laid over them
-        let own = Overrides { keys: section.keys };
-        let base =
-            Settings::resolve(&[&own]).wrap_err_with(|| format!("{}: shoalctl", path.display()))?;
+        let own = Overrides {
+            keys: section.keys,
+            read_only: section.read_only,
+            accent: section.accent,
+        };
+        // each layer goes by where it is written, for a refusal to name
+        let place = format!("{}: shoalctl", path.display());
+        let base = Settings::resolve(&[(&place, &own)]).wrap_err_with(|| place.clone())?;
         let mut inventories = BTreeMap::new();
         for (name, overrides) in section.inventories.unwrap_or_default() {
-            let settings = Settings::resolve(&[&own, &overrides.unwrap_or_default()])
-                .wrap_err_with(|| format!("{}: shoalctl: inventories: {name}", path.display()))?;
+            let entry = format!("{place}: inventories: {name}");
+            let overrides = overrides.unwrap_or_default();
+            let settings = Settings::resolve(&[(&place, &own), (&entry, &overrides)])
+                .wrap_err_with(|| entry.clone())?;
             inventories.insert(name, settings);
         }
         Ok(Self { base, inventories })
@@ -128,23 +148,55 @@ impl SettingsFile {
 }
 
 impl Settings {
+    /// These settings for a session `--read-only` was given to
+    ///
+    /// The flag only ever takes writing away: no argument lifts a config's `read_only`.
+    #[must_use]
+    pub fn read_only(mut self) -> Self {
+        self.access = Access::ReadOnly {
+            by: "`--read-only` was given".to_owned(),
+        };
+        self
+    }
+
     /// Resolve every setting from the layers that may give it
     ///
     /// # Arguments
     ///
-    /// * `layers` - The layers, each over the ones before it
+    /// * `layers` - The layers and where each is written, each over the ones before it
     ///
     /// # Errors
     ///
     /// When a layer gives a setting a value it cannot have.
-    fn resolve(layers: &[&Overrides]) -> color_eyre::Result<Self> {
+    fn resolve(layers: &[(&str, &Overrides)]) -> color_eyre::Result<Self> {
         // the keys are laid action by action, rather than the last layer's taken whole
         let keys: Vec<&KeysConfig> = layers
             .iter()
-            .filter_map(|layer| layer.keys.as_ref())
+            .filter_map(|(_, layer)| layer.keys.as_ref())
             .collect();
+        // a colour that means nothing is refused even where it would not be drawn
+        let mut accent = WRITES_ACCENT;
+        for (_, layer) in layers {
+            if let Some(name) = &layer.accent {
+                accent = name
+                    .parse::<Color>()
+                    .map_err(|_| eyre!("accent: `{name}` is not a colour"))?;
+            }
+        }
+        // the last layer that says whether the session may write decides it, and is what a refusal names
+        let decided = layers
+            .iter()
+            .rev()
+            .find_map(|(place, layer)| Some((place, layer.read_only?)));
+        let access = match decided {
+            Some((place, true)) => Access::ReadOnly {
+                by: format!("`read_only` is set in {place}"),
+            },
+            _ => Access::Writes { accent },
+        };
         Ok(Self {
             keymap: Keymap::layered(&keys)?,
+            access,
         })
     }
 }

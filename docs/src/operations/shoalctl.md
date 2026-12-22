@@ -17,6 +17,7 @@ cd my-database          # a project with `#[shoal::db] pub struct MyDb`
 shoalctl                # builds my-database-MyDb-ctl once, then opens it
 shoalctl -i lab.yml     # a deployed cluster, connected to as its admin
 shoalctl --addr 10.0.0.1:12000   # a node, connected to as nobody
+shoalctl --read-only    # any of them, with every write refused
 ```
 
 With nothing named it opens the inventory the operator is working with - `inventory.yml` in
@@ -180,12 +181,17 @@ shoalctl:
   inventories:
     prod:                          # the cluster's name, as its inventory gives it
       keys: {preset: plain}
+      read_only: true              # every write refused
+    lab:
+      accent: yellow               # what a session that can write is marked in
 ```
 
 | Setting | What it is |
 | --- | --- |
 | `keys.preset` | The [keys](#keys) to start from, `vim` if absent |
 | `keys.bindings` | A context, an action in it, and the keys that action has there |
+| `read_only` | Whether every write is [refused](#a-session-that-may-not-write), `false` if absent |
+| `accent` | The colour a session that can write is marked in: a name such as `yellow`, `#rrggbb`, or an index of the terminal's 256. `magenta` if absent, and drawn nowhere in a read-only session |
 | `inventories` | Any of the settings above, for one cluster |
 
 **A binding goes from the action to its keys.** The contexts are named [below](#keys), and the actions in `actions!` in
@@ -213,6 +219,30 @@ no config either: a program with a client of its own passes [`Settings`](code:sh
 
 What the UI remembers between runs will be kept under `~/.local/state/shoal` (`$XDG_STATE_HOME/shoal` when that is set).
 Nothing is written there yet, and the directory is not made until something is.
+
+## A session that may not write
+
+Since 2026-12-22 a session is read-only when `--read-only` is given, or when its [settings](#settings) say `read_only: true`
+for its cluster or for every one. Any other can write. An entry's `read_only: false` lifts the section's for that cluster,
+but **no argument lifts what the config says**: the file is changed instead.
+
+**A session that can write is marked.** Its mode badge, the rule over the status bar and the border of the results are in
+its accent, magenta unless `accent` names another. A read-only one has the colours the UI always had, and its status bar
+says `READ-ONLY`.
+
+**A read-only session refuses a write before it is previewed**, with nothing sent, and names the setting to change:
+
+```text
+this session is read-only, so the operation was not sent: `read_only` is set in /home/me/.config/shoal/config.yaml: shoalctl: inventories: prod
+```
+
+What the UI writes today is a cluster tab's operations. Every one that is previewed is refused, `backup` and
+`repair <table> verify` among them. `status`, `grants`, `pools`, `devices`, `buckets` and `help` still answer.
+
+**Every write is previewed on the first `Enter` and sent on the second.** One edited since is another write, and is
+previewed in its turn. Every write goes through [`guard::enter`](code:shoalctl/src/guard.rs::enter), which holds both rules.
+This guards against a mistake, and is no access control: what a principal may write is the cluster's
+[grants](../features/authorization.md).
 
 ## Keys
 
@@ -348,7 +378,7 @@ placement, once, in the order typed - [runbook 1](runbooks.md#1-bootstrap)), `de
 **preview** under the model - the identity it
 touches as the model knows it, what will move, and the boundary that cannot be undone - and the
 second `Enter` on the same line sends it against the version the model was built at; `Esc`
-forgets it. `status <op>` and `grants` are sent at once; `grants` draws a line a principal and
+forgets it. A [read-only session](#a-session-that-may-not-write) refuses a mutation instead of previewing it. `status <op>` and `grants` are sent at once; `grants` draws a line a principal and
 table. An applied operation is followed by its record at the
 poll's cadence, its steps or groups drawn under the model until it is done. A mutation needs
 the connection to have authenticated as a principal `cluster.admins` names; otherwise the
@@ -666,12 +696,12 @@ since 2026-12-22 ([keys](#keys)).
 `Tab::submit_query` still `tokio::spawn`s the query and then immediately `.await`s the join
 handle (`tab.rs:153-159`), so the spawn buys nothing and the UI blocks for the round trip.
 
-Insert mode does nothing: result rows are read-only, and the query bar is edited by focusing it.
+Insert mode does nothing: result rows cannot be edited yet, in any session, and the query bar is edited by focusing it.
 
 There are two doctests — the crate-level example (`lib.rs`), which is compile-only (`no_run`),
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 34 tests, `grid.rs`, 11, and `scan_view.rs`, 2, that drive a tab the way the key handler does and
-render into a `TestBackend`, and `keymap.rs`, 12, that sends a whole `App` a terminal's events. None of them needs a server
+render into a `TestBackend`, and `keymap.rs`, ~~12~~ 13, and `guard.rs`, 5, that send a whole `App` a terminal's events. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes

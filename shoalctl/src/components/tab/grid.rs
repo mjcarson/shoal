@@ -531,7 +531,8 @@ impl Grid {
     /// * `area` - The pane to draw in
     /// * `title` - The pane's title
     /// * `paging` - Whether more rows will come, which the last line says
-    pub fn draw(&mut self, frame: &mut Frame, area: Rect, title: &str, paging: Paging) {
+    /// * `border` - The colour of the pane's border
+    pub fn draw(&mut self, frame: &mut Frame, area: Rect, title: &str, paging: Paging, border: Color) {
         // the border takes a line a side, and the header and the last line one each
         let height = usize::from(area.height.saturating_sub(4));
         let inner = usize::from(area.width.saturating_sub(2));
@@ -588,7 +589,7 @@ impl Grid {
         let block = Block::default()
             .borders(Borders::ALL)
             .title(title.to_owned())
-            .border_style(Style::default().fg(Color::Cyan));
+            .border_style(Style::default().fg(border));
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
 
