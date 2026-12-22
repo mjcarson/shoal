@@ -205,6 +205,16 @@ the walk's 52,600, its pages' reads 12.7 ms at p99 against 9.2, the one differen
 whose ranges are disjoint. Beside the cell, neither the read nor the insert tail moved from the
 walk's.
 
+**A poll's budget** ([O224](../appendix/optimizations.md#o224-a-scans-poll-ends-only-at-its-queues-preempt-timer-which-a-gets-arrival-cannot-cut-short), 2026-12-22,
+[the record](../../../shoal-spike-scan/results/o224/README.md)). A scan's step ends its poll once its shard's last io
+poll is `scans.poll_budget` (40 µs) past, where it had run to its first step after the 100 µs timer. In `page_holds`
+on europa a walk page's merge polls past 100 µs fell from 1,302 a run to none, and a client page's long polls with a
+get across their end from 705 to 173, while every get's p99 beside client pages rose from 70 to 96 µs, inside W7's read
+clause. On the lab, twelve rounds at the timer alone, 40 and 20 µs: a Zen1 member's task polls past 100 µs scanning
+Big alone fell from 5,740 a 10,000 to 770, and Big's whole scan beside the cell took 26.55 s on both sides, Big alone
+151,700 partitions a second against 150,600, the cell's read p99 beside it 2.877 ms against 3.04, every range
+overlapping.
+
 ## Tests
 
 | Test | Proves |

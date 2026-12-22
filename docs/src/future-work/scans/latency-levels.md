@@ -47,7 +47,10 @@ current head (`4fb93d2`):
   `sys/uring.rs`). Disk reads and writes go to the poll ring if their device polls and to the main ring otherwise
   (since the fork's `a063f96` a stacked device, an LVM volume's, never polls: [Resolved
   #465](../../appendix/resolved/polled-reads-through-device-mapper.md));
-  socket receives, accepts and connects go to the latency ring; everything else to the main ring. A source carries
+  socket receives, accepts and connects go to the latency ring; everything else to the main ring. A socket receive
+  there is a `SockRecv` submitted to the ring: a `TcpStream`'s read tries a nonblocking recv and then waits on a
+  `PollAdd`, which goes to the main ring, so a Shoal connection's readiness preempts nothing ([item
+  471](../../appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page)). A source carries
   `IoRequirements`, a latency, which nothing reads to choose a ring. glommio keeps busy requests off the latency ring on
   purpose: "the more request we issue there, the less effective it becomes".
 - **The latency ring is a preemption signal.** `need_preempt` reads its completion queue's head and tail
@@ -55,7 +58,12 @@ current head (`4fb93d2`):
   among the active `Latency::Matters` queues, and the eventfd another thread's wake lands on.
 - **Task queues are picked by virtual runtime weighted by shares** (`executor/mod.rs`), a fair scheduler that gives an
   idle executor's whole time to any queue with work. A queue's latency only sets how soon the preempt timer fires.
-  Preemption is cooperative: a task yields where it checks.
+  Preemption is cooperative: a task yields where it checks. A queue that wakes is given the active queues' least
+  virtual runtime plus one, so it runs after a busy queue's next poll
+  ([O242](../../appendix/optimizations.md#o242-a-queue-woken-while-another-runs-waits-for-that-queues-next-poll)).
+  Since [O224](../../appendix/optimizations.md#o224-a-scans-poll-ends-only-at-its-queues-preempt-timer-which-a-gets-arrival-cannot-cut-short)
+  a task may also ask for a preemption by its own clock (the fork's `yield_if_past`), honoured until the next io poll;
+  a scan's steps do, at `scans.poll_budget`.
 - **Every SQE has an `ioprio` field** (`uring_sys`), which nothing sets.
 
 So **a level is not a ring.** The rings are three submission paths sorted by the kind of I/O. Every ring's requests to

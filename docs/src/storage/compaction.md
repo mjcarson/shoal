@@ -578,8 +578,11 @@ Since O192:
 
 - **The compactor runs in a queue of its own**, `MergePriority`, with medium's 500 shares and a
   500 µs goal (`steps::MERGE_GOAL`), the write queue's own. The goal is what makes a step real. glommio's
-  `yield_if_needed` gives the core up only on a latency-ring event: a socket's receive, another
-  thread's wake, or the preempt timer, which is armed at the shortest goal among the active queues.
+  `yield_if_needed` gives the core up only on a latency-ring event: a ~~socket's receive~~ receive submitted
+  to the ring (`SockRecv`), another thread's wake, or the preempt timer, which is armed at the shortest goal
+  among the active queues. A Shoal connection's read waits on a `PollAdd` on the main ring and preempts
+  nothing
+  ([item 471](../appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page)).
   Medium's goal is 100 ms, so a WAL sync's completion a write waited on was seen only when the merge
   suspended. `yield_task_queue_now` keeps its queue active and runs the next one without polling
   the reactor, so it is no substitute
