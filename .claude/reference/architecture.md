@@ -865,7 +865,12 @@ go through `shoal`.**
   queue full is judged at its door (`FairShare::door`), and gone pages are swept at the next ask or freed place.
   `FairShare::admit`'s give-way and #463's `asked_again` are gone with it.
 - Since [F117](docs/src/features/scan-class.md) a table shard has a third queue, the scan queue (100 shares, 100 us),
-  where a scan's walk page reads in 64 KiB steps, and its loop a second inbox (`shard/idle.rs`) whose steps run only
+  where a scan's walk page reads in 64 KiB steps (since
+  [O224](docs/src/appendix/optimizations.md#o224-a-scans-poll-ends-only-at-its-queues-preempt-timer-which-a-gets-arrival-cannot-cut-short)
+  `Steps::scan`, each ending its poll once the shard's last io poll is `scans.poll_budget` past, through the glommio
+  fork's `yield_if_past`, since a get's readiness is a `PollAdd` on the main ring that only a poll reaps; **only the
+  scan queue's steps take a budget**: a driver's planned page and a merge yield at their queue's timer alone, and an
+  offer reads the clock once in `OFFERS_A_CLOCK`), and its loop a second inbox (`shard/idle.rs`) whose steps run only
   while no message waits, or one at most every 10 ms and fifty of its holds. **A scan page's copy, boundary and
   installs are read at its capture from the second inbox, never carried from its admission**, and a driver's page
   is captured at its admission, as it always was (F116's class decides which), and since F129 planned there, its

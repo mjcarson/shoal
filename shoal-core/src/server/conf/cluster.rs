@@ -131,11 +131,12 @@ impl Consistency {
     }
 }
 
-/// A duration written the way a person writes one: `500ms`, `5s`, `30m`, `2h`
+/// A duration written the way a person writes one: `40us`, `500ms`, `5s`, `30m`, `2h`
 ///
 /// Its own type rather than a `u64` of milliseconds so that the file reads the way C1's block
 /// is written, and so that a bare number - which could be any unit - is refused. No dependency:
-/// the grammar is a number and one of four suffixes.
+/// the grammar is a number and one of five suffixes, microseconds since a scan's poll budget
+/// ([O224](../../../../docs/src/appendix/optimizations.md#o224-a-scans-poll-ends-only-at-its-queues-preempt-timer-which-a-gets-arrival-cannot-cut-short)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DurationSpec(pub Duration);
 
@@ -144,7 +145,7 @@ impl DurationSpec {
     ///
     /// # Arguments
     ///
-    /// * `text` - The written form, a whole number followed by `ms`, `s`, `m` or `h`
+    /// * `text` - The written form, a whole number followed by `us`, `ms`, `s`, `m` or `h`
     ///
     /// # Errors
     ///
@@ -154,18 +155,19 @@ impl DurationSpec {
         let text = text.trim();
         let split = text
             .find(|character: char| !character.is_ascii_digit())
-            .ok_or_else(|| format!("{text:?} has no unit; write it as 500ms, 5s, 30m or 2h"))?;
+            .ok_or_else(|| format!("{text:?} has no unit; write it as 40us, 500ms, 5s, 30m or 2h"))?;
         let (number, unit) = text.split_at(split);
         let number: u64 = number
             .parse()
             .map_err(|_| format!("{text:?} does not start with a whole number"))?;
-        // one of four units, and nothing else
+        // one of five units, and nothing else
         let duration = match unit {
+            "us" => Duration::from_micros(number),
             "ms" => Duration::from_millis(number),
             "s" => Duration::from_secs(number),
             "m" => Duration::from_secs(number * 60),
             "h" => Duration::from_secs(number * 60 * 60),
-            other => return Err(format!("{text:?} has unit {other:?}; use ms, s, m or h")),
+            other => return Err(format!("{text:?} has unit {other:?}; use us, ms, s, m or h")),
         };
         Ok(DurationSpec(duration))
     }
@@ -186,14 +188,18 @@ impl From<Duration> for DurationSpec {
 impl std::fmt::Display for DurationSpec {
     /// Write the duration back in the largest unit that divides it exactly
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let millis = self.0.as_millis();
+        let micros = self.0.as_micros();
         // largest unit first, so thirty minutes reads as 30m and not 1800000ms
-        for (unit, suffix) in [(3_600_000, "h"), (60_000, "m"), (1_000, "s")] {
-            if millis > 0 && millis % unit == 0 {
-                return write!(f, "{}{suffix}", millis / unit);
+        for (unit, suffix) in [(3_600_000_000, "h"), (60_000_000, "m"), (1_000_000, "s"), (1_000, "ms")] {
+            if micros > 0 && micros % unit == 0 {
+                return write!(f, "{}{suffix}", micros / unit);
             }
         }
-        write!(f, "{millis}ms")
+        // nothing reads as it always did, and what is no whole millisecond in microseconds (O224)
+        if micros == 0 {
+            return write!(f, "0ms");
+        }
+        write!(f, "{micros}us")
     }
 }
 
@@ -1936,18 +1942,29 @@ mod tests {
         );
         assert!(DurationSpec::parse("5d").is_err(), "days are not a unit");
         assert!(DurationSpec::parse("ms").is_err(), "a unit with no number");
+        // microseconds, a scan's poll budget's unit (O224)
+        assert_eq!(
+            DurationSpec::parse("40us").unwrap().duration(),
+            Duration::from_micros(40)
+        );
+        assert!(DurationSpec::parse("us").is_err(), "a unit with no number");
     }
 
     /// A duration is written back in the largest unit that fits, and round trips
     #[test]
     fn a_duration_round_trips() {
-        for text in ["500ms", "5s", "30m", "2h", "90s", "1500ms"] {
+        for text in ["500ms", "5s", "30m", "2h", "90s", "1500ms", "40us", "1500us"] {
             let parsed = DurationSpec::parse(text).unwrap();
             let again = DurationSpec::parse(&parsed.to_string()).unwrap();
             assert_eq!(parsed, again, "{text} did not round trip");
         }
         assert_eq!(DurationSpec::parse("30m").unwrap().to_string(), "30m");
         assert_eq!(DurationSpec::parse("1800s").unwrap().to_string(), "30m");
+        // a whole millisecond in microseconds reads in milliseconds, anything finer in microseconds,
+        // and nothing as it always did (O224)
+        assert_eq!(DurationSpec::parse("2000us").unwrap().to_string(), "2ms");
+        assert_eq!(DurationSpec::parse("40us").unwrap().to_string(), "40us");
+        assert_eq!(DurationSpec::from(Duration::ZERO).to_string(), "0ms");
     }
 
     /// The defaults are the ones C1 writes down

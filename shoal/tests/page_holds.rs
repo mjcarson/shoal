@@ -20,7 +20,9 @@
 //! the `get` path's partitions with a line written over each one's archive unread before its get, so every get
 //! merges its pieces under that line, O201's), `PAGE_HOLD_KEEP` (a
 //! walk's pages' bytes kept until the gets end), `PAGE_HOLD_PIN` (every thread but the node's own
-//! moved off the shard's cpu), `PAGE_HOLD_SECS` (how long the gets run beside the pages, `8`) and
+//! moved off the shard's cpu), `PAGE_HOLD_POLL_BUDGETS` (the scans' poll budgets in µs, each arm but
+//! `cut` and `merge` run at each in turn, `0` for the scan queue's timer alone, the node's default
+//! unless named, O224's), `PAGE_HOLD_SECS` (how long the gets run beside the pages, `8`) and
 //! `PAGE_HOLD_EXCLUDE_CORES` (the physical cores the shard keeps off, which places it: a `taskset`
 //! does not, since an executor pins itself wherever its node's conf says). `PAGE_HOLD_TRACE` has each
 //! arm run `sudo -n bpftrace` on the shard's own thread alone, which names the thread that ran on its
@@ -1146,6 +1148,10 @@ struct Arms {
     /// Whether each `merge` arm in turn rewrites a partition in pieces whole, as before O167, or only the
     /// pieces its batch lands in
     merge_whole: Vec<bool>,
+    /// The scans' poll budgets each arm but `cut` and `merge` runs at in turn, none for the scan
+    /// queue's preempt timer alone
+    /// ([O224](../../docs/src/appendix/optimizations.md#o224-a-scans-poll-ends-only-at-its-queues-preempt-timer-which-a-gets-arrival-cannot-cut-short))
+    budgets: Vec<Option<Duration>>,
     /// Whether a walk's pages' bytes are kept until the gets end
     keep: bool,
     /// Whether every thread but the node's own is moved off the shard's cpu
@@ -1177,6 +1183,15 @@ impl Arms {
             merge_whole: std::env::var("PAGE_HOLD_MERGE_SIDES")
                 .map(|list| list.split(',').map(|side| side.trim() == "whole").collect())
                 .unwrap_or_else(|_| vec![true, false, false, true]),
+            // in microseconds, 0 for none, or the node's own default
+            budgets: std::env::var("PAGE_HOLD_POLL_BUDGETS")
+                .map(|list| {
+                    list.split(',')
+                        .filter_map(|each| each.trim().parse::<u64>().ok())
+                        .map(|micros| (micros > 0).then(|| Duration::from_micros(micros)))
+                        .collect()
+                })
+                .unwrap_or_else(|_| vec![shoal::server::conf::Scans::default().poll_budget_duration()]),
             keep: std::env::var("PAGE_HOLD_KEEP").is_ok(),
             pin: std::env::var("PAGE_HOLD_PIN").is_ok(),
             secs: std::env::var("PAGE_HOLD_SECS").ok().and_then(|secs| secs.parse().ok()).unwrap_or(8),
@@ -1352,11 +1367,20 @@ fn records_of(pool: &ShoalPool<HoldsDb>) -> Option<u64> {
 /// * `mebibytes` - The partition's size
 /// * `kibibytes` - Its records' bound
 /// * `path` - How its pages are asked, or `get` for gets that load a partition in their place
-async fn arm(arms: &Arms, mebibytes: usize, kibibytes: usize, path: &str) -> Result<(), TestError> {
+/// * `budget` - The scans' poll budget, or none for the scan queue's timer alone (O224)
+async fn arm(
+    arms: &Arms,
+    mebibytes: usize,
+    kibibytes: usize,
+    path: &str,
+    budget: Option<Duration>,
+) -> Result<(), TestError> {
     // a walk's whole page needs a budget that holds it; a client's pages read at the default
     let scan_memory = (path == "walk").then_some(1 << 30);
     let temp_dir = storage_dir()?;
-    let conf = conf(&temp_dir, kibibytes << 10, scan_memory, mebibytes);
+    let mut conf = conf(&temp_dir, kibibytes << 10, scan_memory, mebibytes);
+    // its scans' polls ended past the budget, or at their queue's timer alone (O224)
+    conf.scans = conf.scans.clone().poll_budget(budget);
     // a get's loads take large partitions in turn, so none is still resident when it is got again
     // (O165), and so do an overlay's merges (O201); a page reads its one
     let docs: Vec<String> = match path {
@@ -1510,7 +1534,12 @@ async fn arm(arms: &Arms, mebibytes: usize, kibibytes: usize, path: &str) -> Res
         kibibytes if kibibytes >= 1 << 20 => "one whole record".to_owned(),
         kibibytes => format!("bounded at {kibibytes} KiB"),
     };
-    let label = format!("{mebibytes} MiB, {shape}, {path}, shard on cpu {cpu}");
+    // the scans' poll budget it ran at (O224)
+    let budget = match budget {
+        Some(budget) => format!("poll budget {} µs", budget.as_micros()),
+        None => "timer alone".to_owned(),
+    };
+    let label = format!("{mebibytes} MiB, {shape}, {path}, {budget}, shard on cpu {cpu}");
     println!(
         "\n| {label} | {} | {} µs, {} µs, {} | {} µs, {} µs | {}, {} in {} s |",
         cost.pages,
@@ -1961,7 +1990,10 @@ async fn what_a_large_partitions_page_holds_its_shard_for() -> Result<(), TestEr
                     }
                     continue;
                 }
-                arm(&arms, *mebibytes, *kibibytes, path).await?;
+                // each poll budget in turn (O224)
+                for budget in &arms.budgets {
+                    arm(&arms, *mebibytes, *kibibytes, path, *budget).await?;
+                }
             }
         }
     }

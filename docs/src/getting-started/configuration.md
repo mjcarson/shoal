@@ -144,6 +144,7 @@ scans:                               # optional; what this node does for a scan'
   link_share: 25%                    # default; of each link's speed, every scan answer leaving by it together (F147)
   # link_speed: 2.5Gbit              # read from each interface unless set; a gigabit where one reports none (F147)
   # stall_after: 30s                 # a scan's answer its client takes none of for this ends the connection (item 380)
+  poll_budget: 40us                  # default; past this since its shard's last io poll a scan's step ends its poll, null for the timer alone (O224)
 ```
 
 ### resources
@@ -1046,6 +1047,7 @@ waits on.
 | `link_share` | `25%` | The share of each link's speed every scan answer leaving by it takes together, shared out among the connections writing one and paced on each by the kernel ([F147](../features/scan-link-pace.md)); `null` paces none, and one at `0%` or past `100%` refuses the node's start. A loopback connection is never paced. A quarter, chosen from [the lab's sweep](../future-work/scans/link-pace.md#the-sweep) (2026-11-13), where it cost the foreground's inserts what an eighth did for a scan twice as fast |
 | `link_speed` | none | The speed every link but loopback is taken to have, `"1Gbit"`, `"2.5Gbit"` or `"2500Mbit"`, in place of what each interface reports at the node's start; unset, an interface that reports none (`-1`) is taken at a gigabit. Set it where an interface misreports, as a container's does, or where the narrowest link is beyond the node's own |
 | `stall_after` | 30s | How long a scan's answer may wait with none of it taken by its client before the node ends the connection, every answer it owes and their draws on the scan budget let go with it. Far past what a frame takes at any link's share among many connections, so only a client that has stopped reading meets it; a connection whose client takes none for a second meanwhile takes no share of its link ([item 380](../appendix/resolved/unread-scan-answers-bounded.md)) |
+| `poll_budget` | `40us` | How long past its shard's last io poll a scan's step ends its poll, asking for a preemption so the shard polls its rings before any queue runs again ([O224](../appendix/optimizations.md#o224-a-scans-poll-ends-only-at-its-queues-preempt-timer-which-a-gets-arrival-cannot-cut-short)). A get's arrival is seen only at such a poll, and the scan queue's 100 µs timer alone let a scan's poll run to its first step past it with a get waiting; 40 µs is that goal less a client page's cut, the longest item between two steps. Written with `us`, `ms` or `s`; `null` ends a scan's poll at its queue's timer alone, and `0us` refuses the node's start. Each poll it ends costs an io poll; a driver's walk and a merge never take it |
 
 A scan's archived reads are paced by the device their table's archives are on: as fast as the
 ceiling ~~allows~~ and the device's share of time allow while no get or write is reading the device,

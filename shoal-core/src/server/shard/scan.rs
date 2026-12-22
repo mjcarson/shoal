@@ -2938,7 +2938,8 @@ where
             admitted,
             full: false,
             table,
-            steps: Steps::yielding(),
+            // its poll ended by its steps' own clock past the budget, as its walks' are (O224)
+            steps: Steps::scan(self.scans.poll_budget),
             refused: Vec::new(),
             copies,
             groups,

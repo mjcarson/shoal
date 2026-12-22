@@ -49,8 +49,20 @@ in the medium queue.
 `glommio::yield_if_needed` once `STEP`, 64 KiB, is done since the last yield; every handling counts
 at least 256 bytes, so a run of empty partitions ends a step too. `finish` takes one and counts every
 partition it handles by the bytes it took, captured and read, never the rows it kept. A scan page's
-are `Steps::yielding()`; a driver's are `Steps::unyielding()`, which count nothing, so a driver's
-page is scheduled exactly as before.
+are ~~`Steps::yielding()`~~ `Steps::scan(scans.poll_budget)` since
+[O224](../appendix/optimizations.md#o224-a-scans-poll-ends-only-at-its-queues-preempt-timer-which-a-gets-arrival-cannot-cut-short);
+a driver's are `Steps::unyielding()`, which count nothing, so a driver's page is scheduled exactly as
+before.
+
+Since O224 a scan's step also ends its poll by its own clock: once its shard's last io poll is
+`scans.poll_budget` (40 µs) past, it asks for a preemption that lasts until the next io poll
+(`glommio::yield_if_past`, in the fork), so the shard polls its rings before any queue runs again.
+A get's arrival on a Shoal connection is a `PollAdd` on glommio's main ring, which only such a poll
+reaps and which never makes a preemption due, so at the timer alone a scan's poll ran to its first
+step past 100 µs with the get waiting ([item 471](../appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page)).
+An offer, which follows each row a filter or a fold holds, reads the clock once in sixteen
+(`OFFERS_A_CLOCK`), since a row may cost less than a read of the clock. A driver's planned page in
+the medium queue keeps `Steps::yielding()`, its queue's timer alone.
 
 ### The second inbox
 
@@ -138,8 +150,11 @@ would rebuild the walk ahead of X16's baseline and X17's measurements.
 - **A step's first stretch runs under the timer its last poll armed.** glommio arms the preempt
   timer at an I/O poll for the queues active then, so work that starts just after a poll made while
   no queue with a goal was active runs under that poll's timer, 100 ms, until it fires once. A scan's
-  reads park on I/O often enough that this is a page's first stretch at most, and a socket's receive
-  preempts it regardless; `a_scan_step_yields_to_the_foreground` measures past it.
+  reads park on I/O often enough that this is a page's first stretch at most~~, and a socket's receive
+  preempts it regardless~~: a Shoal connection's read waits on a `PollAdd` on the main ring, which
+  preempts nothing (item 471); `a_scan_step_yields_to_the_foreground` measures past it. Since O224 a
+  scan's step ends that stretch at its poll budget too, which is judged from the last io poll, not
+  the timer it armed.
 - **Only a scan's page uses any of this.** Compaction, a backup's copy and the drivers' pages run as
   they did (the drivers' pages, since [F129](drivers-on-the-rebuilt-walk.md), in steps that yield in the medium queue, never in
   the scan queue or its second inbox) ([W1](../future-work/scans/prerequisites.md#a-scan-class-on-every-table-shard) lists them

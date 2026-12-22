@@ -1279,6 +1279,10 @@ pub struct ScanResources {
     /// What every principal's answered and unwritten pages hold of the scan budget, a principal's
     /// next page shed while its share is spent ([F148](../../../docs/src/features/scan-shares.md))
     pub principals: crate::server::scan_shares::PrincipalHolds,
+    /// How long past its shard's last io poll a scan's step ends its poll by its own clock, none
+    /// for its queue's preempt timer alone
+    /// ([O224](../../../docs/src/appendix/optimizations.md#o224-a-scans-poll-ends-only-at-its-queues-preempt-timer-which-a-gets-arrival-cannot-cut-short))
+    pub poll_budget: Option<std::time::Duration>,
 }
 
 impl ScanResources {
@@ -1314,6 +1318,8 @@ impl ScanResources {
             }),
             // and no principal holding past its share of the budget unwritten (F148)
             principals: crate::server::scan_shares::PrincipalHolds::default(),
+            // and each scan's poll ended by its own clock past the budget, unless none is set (O224)
+            poll_budget: conf.scans.poll_budget_duration(),
         }
     }
 }

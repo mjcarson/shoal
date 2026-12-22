@@ -2329,6 +2329,12 @@ pub const DEFAULT_SCAN_DEVICE_TIME: std::time::Duration = std::time::Duration::f
 /// meets it
 pub const DEFAULT_SCAN_STALL_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long past its shard's last io poll a scan's step ends its poll when the config says nothing:
+/// the scan queue's 100 µs goal less the longest item a scan runs between two steps, a client page's
+/// cut at 60 µs, so a get that arrives during a scan's poll waits for it no longer than the goal
+/// ([O224](../../../docs/src/appendix/optimizations.md#o224-a-scans-poll-ends-only-at-its-queues-preempt-timer-which-a-gets-arrival-cannot-cut-short))
+pub const DEFAULT_SCAN_POLL_BUDGET: std::time::Duration = std::time::Duration::from_micros(40);
+
 /// The reads every shard's scans keep in flight on one device together when the config says
 /// nothing, so a foreground read finds at most these of a scan's ahead of it (F128): a page's
 /// sixteen runs, since at four a 970 EVO's share bought a scan alone a third less and cost each of
@@ -2609,13 +2615,19 @@ pub struct Scans {
     /// is ended, its answers' draws let go; [`DEFAULT_SCAN_STALL_AFTER`] unless set
     /// ([item 380](../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
     pub stall_after: DurationSpec,
+    /// How long past its shard's last io poll a scan's step ends its poll, asking for a preemption
+    /// so the shard polls its rings before any queue runs again: a get's readiness lands where only
+    /// a poll reaps it, and the scan queue's preempt timer alone let a scan's poll run to its first
+    /// step past 100 µs; [`DEFAULT_SCAN_POLL_BUDGET`] unless set, `null` for the timer alone
+    /// ([O224](../../../docs/src/appendix/optimizations.md#o224-a-scans-poll-ends-only-at-its-queues-preempt-timer-which-a-gets-arrival-cannot-cut-short))
+    pub poll_budget: Option<DurationSpec>,
 }
 
 impl Default for Scans {
     /// Scans answered, two pages a shard, as many as its drivers read, at 75 ms of a device's time
     /// a second and at most the ceiling its kind of disk takes (O208), 2 MiB while a foreground read
     /// is in flight on it, sixteen reads in flight a device (O146), and their answers at a share of
-    /// each link's speed (F147)
+    /// each link's speed (F147), each scan poll ended 40 µs past its shard's last io poll (O224)
     fn default() -> Self {
         Scans {
             enabled: true,
@@ -2627,6 +2639,7 @@ impl Default for Scans {
             link_share: Some(DEFAULT_SCAN_LINK_SHARE),
             link_speed: None,
             stall_after: DurationSpec::from(DEFAULT_SCAN_STALL_AFTER),
+            poll_budget: Some(DurationSpec::from(DEFAULT_SCAN_POLL_BUDGET)),
         }
     }
 }
@@ -2744,6 +2757,25 @@ impl Scans {
         self
     }
 
+    /// Set how long past its shard's last io poll a scan's step ends its poll, or none (O224)
+    ///
+    /// # Arguments
+    ///
+    /// * `budget` - The budget, or `None` for a scan's poll ended by its queue's preempt timer alone
+    #[must_use]
+    pub fn poll_budget(mut self, budget: Option<std::time::Duration>) -> Self {
+        self.poll_budget = budget.map(DurationSpec::from);
+        self
+    }
+
+    /// How long past its shard's last io poll a scan's step ends its poll, if it ends one by its
+    /// own clock (O224)
+    #[must_use]
+    pub fn poll_budget_duration(&self) -> Option<std::time::Duration> {
+        // the written form unwrapped
+        self.poll_budget.map(|budget| budget.0)
+    }
+
     /// Refuse a setting no node can serve by
     ///
     /// # Errors
@@ -2800,6 +2832,15 @@ impl Scans {
         if self.stall_after.0.is_zero() {
             return Err(
                 "scans.stall_after is 0, which would end every connection at its first scan frame; set how long                  a scan's answer may wait with none of it taken, 30s unless set"
+                    .to_string(),
+            );
+        }
+        // a budget of nothing would poll a shard's rings at every step of every scan; null is how to
+        // say a scan's poll ends at its queue's timer alone (O224)
+        if self.poll_budget.is_some_and(|budget| budget.0.is_zero()) {
+            return Err(
+                "scans.poll_budget is 0us, which would poll a shard's rings at every step of a scan; set it \
+                 above nothing, 40us unless set, or null for a scan's poll ended by its queue's timer alone"
                     .to_string(),
             );
         }
@@ -3252,6 +3293,33 @@ mod tests {
             let refused = scans.check().expect_err("a share that reads nothing was taken");
             assert!(refused.contains("scans.device_time") && !refused.contains("  "), "{refused}");
         }
+    }
+
+    /// A scan's poll ends 40 µs past its shard's last io poll unless named, a budget reads as a
+    /// duration and `null` as none, and a budget of nothing is refused by name
+    /// ([O224](../../../docs/src/appendix/optimizations.md#o224-a-scans-poll-ends-only-at-its-queues-preempt-timer-which-a-gets-arrival-cannot-cut-short))
+    #[test]
+    fn a_scans_poll_budget_reads_as_a_duration_or_none() {
+        // unnamed: 40 µs, served by
+        let defaults = super::Scans::default();
+        assert_eq!(defaults.poll_budget_duration(), Some(std::time::Duration::from_micros(40)));
+        defaults.check().expect("the defaults are served by");
+        // named, in microseconds, and written back as it was read
+        let parsed: super::Scans = serde_yaml::from_str("poll_budget: 25us\n").expect("a budget parses");
+        assert_eq!(parsed.poll_budget_duration(), Some(std::time::Duration::from_micros(25)));
+        let written = serde_yaml::to_string(&parsed).expect("a budget is written");
+        assert!(written.contains("poll_budget: 25us"), "{written}");
+        // null for the timer alone, served by
+        let none: super::Scans = serde_yaml::from_str("poll_budget: null\n").expect("none parses");
+        assert_eq!(none.poll_budget_duration(), None);
+        none.check().expect("no budget is served by");
+        // a bare number is refused as it is read, and a budget of nothing by check, by name
+        assert!(serde_yaml::from_str::<super::Scans>("poll_budget: 40\n").is_err());
+        let refused = super::Scans::default()
+            .poll_budget(Some(std::time::Duration::ZERO))
+            .check()
+            .expect_err("a budget of nothing was taken");
+        assert!(refused.contains("scans.poll_budget") && !refused.contains("  "), "{refused}");
     }
 
     /// A node's scans keep at least four reads in flight on a device once settled: a number named
