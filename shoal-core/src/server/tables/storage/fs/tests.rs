@@ -1300,7 +1300,35 @@ fn a_format_1_archive_reads_unverified_and_is_counted() {
         assert_eq!(&read[..], &payload[..]);
         assert_eq!(map.integrity.unverified_reads.get(), 1);
         assert_eq!(map.integrity.checksum_failures.get(), 0);
+        // a walk's read of it is not verified either, so every look at it validates it (O225)
+        let shared = map.read_record_shared(&entry).await.unwrap();
+        assert_eq!(&shared[..], &payload[..]);
+        assert!(!shared.is_verified());
+        assert_eq!(map.integrity.unverified_reads.get(), 2);
         // a flipped byte in it is not caught here, which is the whole reason format 2 exists
+        map.close_all().await.unwrap();
+    });
+}
+
+/// A walk's read of a checksummed record, alone or in a run, hands it back verified, so a look at it
+/// reads it with no validation
+/// ([O225](../../../../../../docs/src/appendix/optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step))
+#[test]
+fn a_format_2_shared_read_is_verified() {
+    LocalExecutor::default().run(async {
+        let temp_dir = test_dir();
+        let (_conf, map) = archive_map(&temp_dir).await;
+        let entry = one_record(&map, None).await;
+        // a read of it alone, verified against its checksum
+        let alone = map.read_record_shared(&entry).await.unwrap();
+        assert!(alone.is_verified());
+        // and a read of it in a run
+        let archive = map.get_archive(&entry.archive).await.unwrap();
+        let run = map.read_run_shared(&archive, &[entry]).await.unwrap();
+        archive.release().await.unwrap();
+        assert_eq!(run.len(), 1);
+        assert!(run.into_iter().all(|read| read.unwrap().is_verified()));
+        assert_eq!(map.integrity.unverified_reads.get(), 0);
         map.close_all().await.unwrap();
     });
 }

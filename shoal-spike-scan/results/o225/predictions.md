@@ -42,3 +42,40 @@ commit. It is **met** only if none of the four runs has such a poll past 100 µs
 what a node does. Otherwise it is **unmet**, and the figures (a look's length at each bound, validation's share, the
 long polls at each bound and budget) go to the user to choose between skipping validation of a checksum-verified
 record on the scan path and a 256 KiB default bound, or leaving O225 open.
+
+## The fix's runs, predicted before them
+
+Titan's runs above met no prediction's lower bound: a 1 MiB look took 221 µs, 201 of it validation (0.9 of a look),
+so every record a walk page read was a merge poll past 100 µs at either budget, 2,436 a run, and criterion 1 is
+**unmet** ([README](README.md)). The user chose (2026-12-22) to skip rkyv's validation of a record whose read verified
+its checksum, on the walk's path only: a get, a cut, a format 1 archive's record and bytes a fold or an encode step
+made validate as before, with no switch to turn it back on. An archive pass also holds a format 1 record to its type
+before writing it under a checksum, so a checksum a walk trusts always covers bytes the engine serialized or
+validated. Committed with the fix, before any of its runs.
+
+**The runs.** Titan, as above, by [host.sh](host.sh) with `BINS=before,after`. `before` is the binary of the runs
+above (fc1fb7fc, sha256 `f10ec112`) and `after` is the fix's, built the same way (znver1, one codegen unit).
+Both binaries run every round, their order reversed on even rounds, at a 1 MiB bound, at 40 µs and the timer alone,
+on the walk and client paths (`PATHS=walk,client`), for four rounds. Then europa, as O224's in-process runs: the shard
+on cpu 8, the harness under `taskset -c 9-14`, storage on `/optane`, two native builds at the same two commits,
+alternated over four rounds.
+
+1. **On titan's walk at 1 MiB and 40 µs no merge poll held most by `look` or `validate` passes 100 µs in any of
+   the four after runs** (criterion 1, `walk-long-polls` 0, against 2,436 before). `validate` does not appear among
+   the long polls' parts.
+2. **A look apart from validation is 15 to 25 µs on titan** (19 to 20 before), so at the timer alone a merge poll
+   holds four or five looks and some still pass 100 µs, each held most by `look`. That is the timer's own length,
+   not O225's: the default budget is 40 µs.
+3. **A page costs its shard's cpu 5 to 9% less**, 85 records × 201 µs being 17 ms of 239 ms, and the pages beside the
+   gets go from 29 to 30 or 31 in 8 s.
+4. **Every get's p99 beside the pages at 40 µs falls from 488 µs to 150 to 250 µs**, near the 174 µs measured at
+   256 KiB and 40 µs, where long polls were rare.
+5. **On the client path no task or merge poll held most by `look` or `validate` passes 100 µs after**; before, one
+   a record read. The long polls left are [O244](../../../docs/src/appendix/optimizations.md#o244-a-chunks-serialize-alone-holds-a-scans-task-past-100-µs-about-once-a-run)'s
+   chunk, one or two a run.
+6. **On europa no walk merge poll held most by `look` or `validate` passes 100 µs at either budget after**. The
+   smoke run above had 504 at the timer alone before, with a mean of 124 µs, 111 of it validation.
+
+**The rule.** Criterion 1 is judged on titan's four after runs at 1 MiB and 40 µs, on the walk path: **met** only if
+none has a merge poll held most by `look` or `validate` past 100 µs. The before runs are the baseline, and the
+predictions are judged in the README whatever they find.

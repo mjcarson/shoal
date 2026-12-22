@@ -58,6 +58,14 @@ type carries the fact that validation happened rather than each reader having to
 archive shares its bytes with a scan's page through `shared_record`, keeping its own validation, only where a
 clone of its bytes is a handle to the same buffer (`SharedBytes`): a copy is other bytes.
 
+**A walk's record its read verified against its checksum is not validated at all** since
+[O225](../appendix/optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step). The archive map's shared reads
+(`read_record_shared`, `read_run_shared`) make a format 2 record `RecordBytes::verified`, and its first look keeps it
+as the type its walk asks for with no validation (`Kept::verified`), on the checksum's word that these are the bytes
+the engine serialized or validated as that type. A 1 MiB record's look was 221 µs on a Zen1 shard, 201 of it
+validation. A get's `ValidatedArchive::new` and `CheckedRecord::check`, a cut's read, a format 1 archive's record and
+bytes a fold or an encode step made still validate.
+
 **Four sites construct one**, and they are exactly the places a partition arrives from disk:
 `PersistentSortedTable::load_partition`, `PersistentUnsortedTable::load_partition` (twice, for the
 vacant and the stale-accessible entry), and `FileSystem::load_scanned` on the recovery path.
@@ -172,8 +180,11 @@ This is the section to read before changing `ValidatedArchive`.
    takes a proof that they were.** Since O165 there are two: `new`, and `from_checked`, which takes a
    `CheckedRecord` only `CheckedRecord::check::<P>` makes and refuses one whose `TypeId` or length is not
    its own. Since O173 a third, `from_record`, takes a walk's `RecordBytes` whose kept look names `P`'s
-   archived type, which only `RecordBytes::check` sets after validating it, and validates any other. Every guarantee here reduces to "this value exists,
-   therefore these bytes were validated". A third way to build one — a `From`, a struct literal
+   archived type, which only `RecordBytes::check` sets after validating it, and validates any other. ~~Every guarantee here reduces to "this value exists,
+   therefore these bytes were validated".~~ Since O225 `RecordBytes::check` also keeps, with no validation, a look of a
+   record its read verified against its checksum (`RecordBytes::verified`, `Kept::verified`), so `from_record` of one
+   validates nothing. Every guarantee here reduces to "this value exists, therefore these bytes were validated, or
+   were verified against a checksum over bytes the engine serialized or validated as `P`" (invariant 6). A third way to build one — a `From`, a struct literal
    reachable from outside the module, a `#[cfg(test)]` shortcut — voids it, and so does a way to make a
    `CheckedRecord` that did not run `P::access` or to reach its bytes by `&mut`. This is also where
    **alignment** is checked: `access_pos_unchecked` only `debug_assert!`s alignment, so in a release
@@ -192,10 +203,19 @@ This is the section to read before changing `ValidatedArchive`.
    together.** It asserts that `archived()` returns the same pointer the checked `access` does. If
    rkyv ever changes where a root sits, that test fails rather than the read silently returning
    nonsense. Do not delete it, and do not weaken it to a value comparison.
-6. **Nothing may be validated *less* often than once.** The narrow form is what keeps a corrupt
+6. ~~**Nothing may be validated *less* often than once.**~~ **Nothing may be validated less often than once, but a
+   walk's record its read verified against its checksum** (O225). The narrow form is what keeps a corrupt
    archive from becoming a bad pointer. Turning `new` into a no-op is the `Major` change this
    deliberately did not make, and it needs [archive checksums](../appendix/todos.md#archive-checksums)
-   first.
+   first. Archive checksums came with [F44](repair.md#integrity-metadata-every-record-checksummed), and since
+   O225 a walk takes a format 2 record's verified checksum in place of its validation. That holds only while **every
+   checksum covers bytes the engine serialized, or validated as their table's partition type**: a merge and a fold
+   serialize what they write, a snapshot install validates every record it is sent, and an archive pass holds each
+   record of a format 1 archive to its type before it writes it under a checksum (`decodes_as`,
+   `fs/compactor.rs`), keeping one that is not where it lies. A path that writes a record under a checksum must do
+   one of these, or a walk reads bytes no validation saw. **A walk reads a verified record only as its table's
+   partition types**, the types its archives were written as. `new` and `from_checked` still validate every get's
+   read.
 7. **`MaybeLoaded`'s buffer parameter must stay defaulted.** Production never names it. If it stops
    being defaulted, the eight `MaybeLoaded<..>` signatures that rely on the default all have to
    change and the parameter stops being free.
@@ -303,6 +323,7 @@ Recorded rather than explained away, and filed as
 | `an_accessible_unsorted_update_deserializes` | An update against an archived unsorted partition |
 | `a_record_validated_once_is_read_as_its_type_without_validating` | A walk's record validated again after a look kept that it was, or read unchecked as a type it was never validated as, or a copy keeping its original's look (O173) |
 | `a_shared_or_kept_record_is_never_validated_again` | A resident record shared with a page, or a kept record taken by `from_record`, validated again, or an unkept one taken unvalidated (O173) |
+| `a_verified_record_is_read_unvalidated` | A walk's record its read verified against its checksum validated by a look, a read in place or `from_record`, or its clone losing that it was verified, or the same bytes read with no checksum not validated, or a verified record too short for its root read unchecked (O225) |
 | `partition_sorted/maybe_loaded/*` | Not a test — the benchmark group that adjudicates this, and the first one to reach `MaybeLoaded` at all |
 
 ## Related

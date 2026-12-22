@@ -91,7 +91,10 @@ looks at an archived record through what an earlier look kept of it (`Look`), va
 kept, and the record keeps that it did (`RecordBytes::check`), so the page's rows, aggregate or listing encoder
 reads it where it lies with no validation. A resident partition's records are shared keeping that their load
 validated them (`SharedRecord`), so its fold validates nothing; its copy is other bytes and keeps nothing, and the
-encoder validates it once.
+encoder validates it once. Since
+[O225](../appendix/optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step) a record its read verified against
+its checksum is not validated at all: its first look keeps it as its type on the checksum's word
+(`RecordBytes::verified`).
 
 **A page draws what it holds, once.**
 
@@ -204,9 +207,12 @@ their entries.
   since `ServerMsg`'s `unsafe impl` would hide them.
 - **A read record is at a sixteen byte boundary.** `RecordBytes::read` is its only constructor, and it
   copies one that is not.
-- **A record keeps a look only for its very bytes** (O173): `RecordBytes::check` validates before it keeps, a
-  constructor keeps nothing, and a clone keeps it only as a handle to a read record's buffer, never as a copy of
-  bytes of their own.
+- **A record keeps a look only for its very bytes** (O173): `RecordBytes::check` validates before it keeps, ~~a~~
+  unless its read verified the record against its checksum (O225), a constructor keeps nothing, and a clone keeps
+  it only as a handle to a read record's buffer, never as a copy of bytes of their own.
+- **Only a read that verified a record's checksum makes it verified** (O225): `RecordBytes::verified`, called by the
+  archive map's shared reads for a format 2 archive alone. A clone keeps it, since a copy holds the bytes the
+  checksum covered; a fold's, a capture's or a step's bytes never have it.
 - **A walked partition's bytes are held no longer than its page's draw.** `WalkPage` and
   `PartitionBody` hold both, and a driver that reads a page's rows drops the page before it awaits
   anything long.

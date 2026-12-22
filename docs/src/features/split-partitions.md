@@ -304,7 +304,7 @@ partitions, every range disjoint. An archived scan's wall time is its device's p
 | `a_split_partition_reads_only_the_fragments_over_its_window` | the same | Every page reads every fragment over the partition (O172) |
 | `split_tests::parts_clamped_at_a_cut_keep_only_rows_at_or_before_it`, `split_tests::a_fragment_meets_a_window_only_where_its_keys_do` | `shoal-core`, `tables/walk.rs` | An overlay's part passes the page's cut, or a fragment is kept or skipped against its span |
 | `fragment_span_tests::a_maps_fragment_spans_stay_within_their_bounds` | `shoal-core`, `storage/fs/map.rs` | The spans a map keeps pass their count or bytes, or one is found by another fragment's place |
-| `a_cut_partition_validates_each_record_it_reads_once` | `shoal`, `scan_pages.rs` | A page cut inside an archived partition validates a record again, at its cut, its fold or its encoder in rows (O173) |
+| `a_cut_partition_validates_no_record_its_reads_verified` | `shoal`, `scan_pages.rs` | A page cut inside an archived partition validates a record again, at its cut, its fold or its encoder in rows (O173), ~~once~~ or at all where its read verified its checksum ([O225](../appendix/optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step)) |
 | `a_resident_cut_partition_is_validated_only_as_its_copies` | the same | A page cut inside a partition held as its archive's records validates a record its load validated (O173) |
 
 ## Related

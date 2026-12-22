@@ -48,7 +48,11 @@ its handle is opened and fixed for the handle's life: read as it always was, cou
 *unverified read*, and rewritten into the format 2 active archive by the next archive
 compaction whatever its utilization - the fifty percent rule is waived for an archive with no
 checksums, since rewriting is how its records come to have them. A restart mints a new active
-archive, so a format 1 one is never written to again.
+archive, so a format 1 one is never written to again. Since
+[O225](../appendix/optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step) each of its records is first held to
+its table's partition type (`decodes_as`, `fs/compactor.rs`), since a walk reads a record whose checksum its read
+verified with no validation: one that is not its type is kept where it lies, its archive with it, and reported as
+a record that failed its checksum is, never written under a checksum.
 
 `checkpoint.json` carries `"checksum"`, gxhash64 over the compact JSON of its groups; zero is a
 file from before, read unchecked with a warning. `retries.bin` is `[b"SHOALRTY"][gxhash64][postcard]`,
@@ -456,7 +460,9 @@ it installs, which one field on the begin carries.
 - **An archive's format is fixed for its handle's life and decided from its header.** A format
   1 archive is never written to again, and a format 2 one never loses its header.
 - **A corrupt record is never a source and never laundered.** The cut and the archive
-  compaction fail on it rather than pass it on.
+  compaction fail on it rather than pass it on. Since O225 **every checksum covers bytes the engine serialized
+  or validated**, since a walk reads a verified record with no validation: an archive compaction holds a format 1
+  record to its type before it writes it under one, and a snapshot install validates what it is sent.
 - **The scrub is applied in committed order and its cut taken before `applied` moves.** The
   canonical cut is the state at `B` because nothing has applied `B+1` yet; the task's reads
   are of that state because the handles were collected then and no record is rewritten in
@@ -523,7 +529,9 @@ records the cost a scrub pays that an incremental digest kept in the map would n
 | `repair_is_authorized_versioned_and_resumable_by_id` | `shoal/tests/cluster_fixture.rs` | A non-admin, a stale version or a repeat is answered wrongly, a record differs between nodes, or a control leader killed mid-scrub leaves the record unfinished |
 | `scheduled_scrub_quarantines_without_an_operator` | `shoal/tests/cluster_fixture.rs` | A scheduled pass quarantines a clean copy, misses a divergent one, or installs |
 | `archive_records_are_checksummed_and_a_flipped_byte_is_refused` | `shoal-core/src/server/tables/storage/fs/tests.rs` | A record loses its header or checksum, a flipped byte is served, or the failure is retried |
-| `a_format_1_archive_reads_unverified_and_is_counted` | `shoal-core/src/server/tables/storage/fs/tests.rs` | An archive from before checksums stops reading, or its reads stop being counted |
+| `a_format_1_archive_reads_unverified_and_is_counted` | `shoal-core/src/server/tables/storage/fs/tests.rs` | An archive from before checksums stops reading, or its reads stop being counted, or a walk's read of it is taken as verified (O225) |
+| `a_format_2_shared_read_is_verified` | `shoal-core/src/server/tables/storage/fs/tests.rs` | A walk's read of a checksummed record, alone or in a run, is not handed back verified, so every look validates it again (O225) |
+| `a_pass_holds_a_record_from_before_checksums_to_its_type` | `shoal/tests/piece_merges.rs` | An archive compaction writes a format 1 record that is not its table's partition under a fresh checksum, which a walk would then read unvalidated (O225) |
 | `a_torn_record_is_refused` | `shoal-core/src/server/tables/storage/fs/tests.rs` | A short read is served as a record |
 | `checkpoint_and_retries_are_checksummed` | `shoal-core/src/server/wal/tests.rs` | Either file loses its checksum, a torn one is read, or one from before stops reading |
 | `canonical_fold_is_layout_and_order_independent` | `shoal-core/src/server/replication/digest.rs` | The fold depends on insertion order, two rows run together, a tombstone counts, or the schema or the tablets stop being folded in |

@@ -478,7 +478,9 @@ another type ([O165](optimizations.md#o165-a-gets-load-of-a-partition-in-pieces-
 
 **Kept look** — What the first look a walk's page took at a record found, kept with its bytes
 (`RecordBytes`): the archived type it validated as and its root's position. Set only by `RecordBytes::check`,
-which validates first, and kept by no copy, so every later look at it as that type, its table's span and fold, a
+which validates first, ~~and~~ unless the record is verified (since
+[O225](appendix/optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step): its read checked its checksum, so it is
+kept as its type with no validation), and kept by no copy, so every later look at it as that type, its table's span and fold, a
 fold over pieces and the page's encoder, reads it where it lies. A resident record shared with a page keeps its
 load's validation the same way (`SharedRecord`). A `Look` is a table's view of a record through what was kept
 ([O173](optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it)).

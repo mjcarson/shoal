@@ -2924,7 +2924,8 @@ impl ArchiveMap {
         Ok(read)
     }
 
-    /// The heap read and the check of one record, apart from the handle's lifetime (F134)
+    /// The heap read and the check of one record, apart from the handle's lifetime (F134), handed
+    /// back verified where its checksum was checked (O225)
     ///
     /// # Arguments
     ///
@@ -2949,8 +2950,14 @@ impl ArchiveMap {
                 .set(self.integrity.unverified_reads.get() + 1);
             self.record_range(entry, &buffer, at, entry.size)?
         };
-        // the payload where the read put it, inside the buffer since its range was judged so
-        Ok(RecordBytes::read(buffer.slice(payload)))
+        // the payload where the read put it, inside the buffer since its range was judged so, and
+        // verified against its checksum where it has one, so a look reads it with no validation (O225)
+        let payload = buffer.slice(payload);
+        Ok(if verified {
+            RecordBytes::verified(payload)
+        } else {
+            RecordBytes::read(payload)
+        })
     }
 
     /// Read a run of records that sit near each other in one archive with one read into a buffer
@@ -2960,7 +2967,9 @@ impl ArchiveMap {
     /// I/O, the bytes of other partitions between them included, and each record is judged exactly
     /// as [`ArchiveMap::read_run_each`] judges one: refused with the error a read of it alone
     /// answers, counted once, and the records beside it handed on. Every record handed back shares
-    /// the one buffer, which lives as long as any of them.
+    /// the one buffer, which lives as long as any of them, and is verified where its checksum was
+    /// checked, so a look reads it with no validation
+    /// ([O225](../../../../../../docs/src/appendix/optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step)).
     ///
     /// Returns each record's payload, or why it was refused, in the run's order.
     ///
@@ -3007,7 +3016,14 @@ impl ArchiveMap {
                         .set(self.integrity.unverified_reads.get() + 1);
                     self.record_range(entry, &buffer, at, entry.size)?
                 };
-                Ok(RecordBytes::read(buffer.slice(payload)))
+                // verified against its checksum where it has one, so a look reads it with no
+                // validation (O225)
+                let payload = buffer.slice(payload);
+                Ok(if verified {
+                    RecordBytes::verified(payload)
+                } else {
+                    RecordBytes::read(payload)
+                })
             })
             .collect();
         Ok(records)

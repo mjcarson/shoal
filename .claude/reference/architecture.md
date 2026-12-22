@@ -223,7 +223,12 @@ go through `shoal`.**
     a record is validated once a page, by its first look, which keeps the archived type it validated as and its
     root (`RecordBytes::check`, a `Look` for a table's span and fold, `ValidatedArchive::from_record` for a fold over
     pieces, `piece.archived::<R::Partition>()` in the rows, aggregate and listing encoders): **a kept look is set only
-    by validating those very bytes, every constructor sets none, and a copy of bytes of their own keeps none**; a
+    by validating those very bytes, every constructor sets none, and a copy of bytes of their own keeps none**. Since
+    [O225](docs/src/appendix/optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step)
+    **a record its read verified against its checksum is never validated on a walk** (`RecordBytes::verified`, made
+    only by the map's shared reads of a format 2 archive; `Kept::verified`), so **every checksum must cover bytes the
+    engine serialized or validated**: an archive pass holds a format 1 record to its type before it rewrites it
+    (`decodes_as`), and an install validates what it is sent. A get and a cut still validate every read; a
     resident archive's records are shared keeping their load's validation (`SharedRecord`, `shared_record`) **only
     where a clone of its bytes is a handle to the same buffer** (`SharedBytes`). A record's span is learned once and
     kept for its cut, `walk_edge` gone. Every validation on a walk's path is counted on its shard's thread

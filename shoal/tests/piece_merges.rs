@@ -376,3 +376,78 @@ async fn a_pass_counts_a_chain_it_folds() -> Result<(), TestError> {
     stop(pool).await?;
     Ok(())
 }
+
+/// An archive pass holds a record from an archive written before checksums to its table's partition type
+/// before it writes it under a checksum, since a walk reads a record its read verified with no validation:
+/// a record that is not one stays where it lies, its archive with it, and is refused to a get by name, while
+/// the records beside it move under checksums and read as they were written
+/// ([O225](../../docs/src/appendix/optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_holds_a_record_from_before_checksums_to_its_type() -> Result<(), TestError> {
+    let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp_dir = utils::test_dir();
+    // an archive pass with no wait, so each start's passes run behind its merge
+    let mut conf = conf(&temp_dir);
+    let throughput = &mut conf.storage.default.filesystem.throughput_sensitive;
+    *throughput = throughput.clone().archive_pass_interval(Duration::ZERO);
+    // documents of five lines each, a record apiece, archived together by the next start
+    let docs: Vec<String> = (0..8).map(|doc| format!("doc-{doc}")).collect();
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf.clone()).await?;
+    write_lines(&client, docs.iter().flat_map(|doc| (0..5).map(move |seq| line(doc, seq))).collect()).await?;
+    stop(pool).await?;
+    cycle(&conf).await?;
+    // the archive the first document lies in, and the documents beside it there
+    let chains = chains_on_disk(temp_dir.path());
+    let rotten_key = line(&docs[0], 0).get_partition_key();
+    let rotten = chains[&rotten_key].clone();
+    assert!(rotten.is_single(), "{rotten:?}");
+    let old = rotten.base.archive;
+    let beside: Vec<u64> = chains
+        .values()
+        .filter(|chain| chain.base.archive == old && chain.base.key != rotten_key)
+        .map(|chain| chain.base.key)
+        .collect();
+    assert!(!beside.is_empty(), "the first document's archive holds no other: {chains:?}");
+    // made an archive from before checksums: its sixteen byte header gone, so it opens as format 1 with
+    // every payload still where its entry names it, and the first document's record rotted, the root of
+    // its partition pointed nowhere, which no checksum is left to catch
+    let path = temp_dir.path().join("Line").join("archives").join(old.to_string());
+    let mut bytes = std::fs::read(&path)?;
+    bytes[..16].fill(0);
+    let offset = usize::try_from(rotten.base.offset).unwrap();
+    let end = offset + rotten.base.size;
+    bytes[end - 8..end].fill(0xff);
+    std::fs::write(&path, &bytes)?;
+    // a start's pass rewrites every archive from before checksums whatever it holds, so the records
+    // beside the rotten one move
+    let mut moved = false;
+    for _ in 0..6 {
+        cycle(&conf).await?;
+        let now = chains_on_disk(temp_dir.path());
+        if beside.iter().all(|key| now[key].base.archive != old) {
+            moved = true;
+            break;
+        }
+    }
+    assert!(moved, "no pass moved the records beside the rotten one out of {old}");
+    // and the rotten one stays where it lies, never written under a checksum, its archive with it
+    let now = chains_on_disk(temp_dir.path());
+    assert_eq!(
+        now[&rotten_key].base.archive, old,
+        "a record from before checksums that is not its table's partition was moved under a checksum: {:?}",
+        now[&rotten_key]
+    );
+    assert!(path.exists(), "the archive holding the rotten record was removed");
+    // a get of it is refused by name, and every document beside it reads as it was written
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf).await?;
+    match client.send_one(LineGet::new(vec![docs[0].clone()])).await {
+        Err(shoal::client::Errors::Server { code: ErrorCode::CorruptArchive, .. }) => (),
+        Err(other) => panic!("a get of a rotten record from before checksums was refused as {other:?}"),
+        Ok(_) => panic!("a get of a rotten record from before checksums was answered"),
+    }
+    for doc in &docs[1..] {
+        assert_eq!(count(&client, LineGet::new(vec![doc.clone()])).await?, 5, "{doc}'s lines");
+    }
+    stop(pool).await?;
+    Ok(())
+}

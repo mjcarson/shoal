@@ -1872,13 +1872,16 @@ impl CutScan {
 }
 
 /// A sorted partition far past a page, handed out across pages from its archive in partitions and in
-/// rows, has each record its scan reads validated once, by the first look its page takes at it: where
+/// rows, has ~~each record its scan reads validated once, by the first look its page takes at it: where
 /// the page is cut, or its fold. Neither the fold after a cut nor the rows encoder validates it again,
-/// so the node's validations are its reads of records and their bytes the bytes it read, and every row
-/// is handed out once
-/// ([O173](../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
+/// so the node's validations are its reads of records and their bytes the bytes it read~~ no record its
+/// scan reads validated, since each read verified its record against its checksum: not where the page
+/// is cut, nor by its fold, nor by the rows encoder, so the node validates nothing while it reads every
+/// record, and every row is handed out once
+/// ([O173](../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it),
+/// [O225](../../docs/src/appendix/optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step))
 #[tokio::test]
-async fn a_cut_partition_validates_each_record_it_reads_once() -> Result<(), TestError> {
+async fn a_cut_partition_validates_no_record_its_reads_verified() -> Result<(), TestError> {
     let _turn = turn();
     let temp_dir = utils::test_dir();
     let conf = split_conf(&temp_dir);
@@ -1893,12 +1896,14 @@ async fn a_cut_partition_validates_each_record_it_reads_once() -> Result<(), Tes
         }
         assert!(scanned.cut >= 3, "600 KiB in pages of 64 KiB was cut {} times", scanned.cut);
         assert_eq!(scanned.from_memory, 0);
-        // each record read validated once: as many validations as reads, of the bytes read
+        // every record read, each verified against its checksum, and none of them validated (O225)
+        assert!(scanned.reads() > 0, "rows={rows}: no record was read from its archive");
         let (validated, validated_bytes) = scanned.validated();
         assert_eq!(
             (validated, validated_bytes),
-            (scanned.reads(), scanned.from_archives),
-            "rows={rows}: validations and their bytes against the records read and their bytes"
+            (0, 0),
+            "rows={rows}: validations and their bytes of {} records read, every one verified",
+            scanned.reads()
         );
     }
     pool.exit()?;

@@ -247,6 +247,13 @@ pub const RECORD_BYTES_ALIGN: usize = 16;
 /// encoder
 /// ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it)).
 ///
+/// A record its read verified against the checksum the engine wrote with it ([`RecordBytes::verified`])
+/// is never validated at all: its first look keeps it as the type the walk asks for, on the checksum's
+/// word that these are the bytes the engine serialized as that type, at about a tenth of a validated
+/// look's cost
+/// ([O225](../../../../docs/src/appendix/optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step)).
+/// A get and a cut read archives as their own validated types, and validate as they did.
+///
 /// # Invariants
 ///
 /// **A read record is always at a [`RECORD_BYTES_ALIGN`] boundary.** [`RecordBytes::read`] is the
@@ -257,11 +264,23 @@ pub const RECORD_BYTES_ALIGN: usize = 16;
 /// record of that read is dropped; a page's draw on its scan budget covers the buffer for as long as
 /// the page holds any of them.
 ///
-/// **A kept look is what validating these very bytes found.** [`RecordBytes::check`] is the only
-/// way to set one, and it validates first; every constructor sets none; the bytes never change
+/// **A kept look is what validating these very bytes found**, or, for a verified record, what their
+/// checksum vouches for (O225). [`RecordBytes::check`] is the only way to set one, and it validates
+/// first unless the record is verified; every constructor sets none; the bytes never change
 /// ([`StableBytes`]) and `held` is never assigned after a record is made; and a clone keeps it only
 /// for a read record, whose clone is a handle to the same buffer. A copy of bytes of their own is
 /// other bytes, at another address, and keeps none (O173).
+///
+/// **Only a read that verified a record's checksum makes it verified** (O225): [`RecordBytes::verified`]
+/// alone sets it, which the archive map calls for a format 2 record whose checksum it checked. A
+/// format 1 archive's record, and bytes a fold, a capture or an encode step made, are never verified,
+/// and every look validates them as it did before O225. A clone keeps it, since a copy holds the very
+/// bytes the checksum covered.
+///
+/// **A verified record is read as whatever type its walk asks for**, so a walk reads its table's
+/// records only as that table's partition types, which its archives were written as. A record too
+/// short or too misaligned for the type's root is no archive the engine wrote, and is validated, which
+/// refuses it.
 #[derive(Default)]
 pub struct RecordBytes {
     /// What holds the bytes, private so a read record is made only by [`RecordBytes::read`]
@@ -269,6 +288,10 @@ pub struct RecordBytes {
     /// What a look that validated these bytes found, private so only [`RecordBytes::check`] sets it
     /// (O173)
     kept: Option<Kept>,
+    /// Whether the read that made these bytes verified them against the checksum the engine wrote with
+    /// them, private so only [`RecordBytes::verified`] sets it
+    /// ([O225](../../../../docs/src/appendix/optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step))
+    verified: bool,
 }
 
 /// What holds a [`RecordBytes`]'s bytes
@@ -296,8 +319,9 @@ impl Default for HeldBytes {
 /// kept with the bytes so no later look at them as that type validates them again
 /// ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
 ///
-/// Private, and made only by [`Kept::validate`], so one that exists was found by validating the bytes
-/// it was kept with, as [`CheckedRecord`]'s check was.
+/// Private, and made only by [`Kept::validate`] or, for a record its read verified against its checksum,
+/// [`Kept::verified`] (O225), so one that exists was found by validating the bytes it was kept with, as
+/// [`CheckedRecord`]'s check was, or is vouched for by their checksum.
 #[derive(Debug, Clone, Copy)]
 struct Kept {
     /// The archived type the bytes validated as
@@ -327,6 +351,38 @@ impl Kept {
         })
     }
 
+    /// Keep bytes a read verified against the checksum the engine wrote with them as an archived type,
+    /// with no validation, as what the engine serialized as that type; bytes too short or too misaligned
+    /// to hold that type's root are no archive the engine wrote, and are validated, which refuses them
+    /// ([O225](../../../../docs/src/appendix/optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step))
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The record's bytes, verified against their checksum by the read that made them
+    ///
+    /// # Errors
+    ///
+    /// Bytes that cannot hold the type's root and do not validate as it.
+    fn verified<T>(bytes: &[u8]) -> Result<Kept, rkyv::rancor::Error>
+    where
+        T: rkyv::Portable + for<'a> CheckBytes<crate::shared::partitions::PartitionValidator<'a>> + 'static,
+    {
+        // the root where rkyv's own access looks for it, from the length the checksum covered
+        let root_pos = rkyv::api::root_position::<T>(bytes.len());
+        // a root the bytes cannot hold whole, or one off its type's alignment, is no archive the engine
+        // wrote: validated, which refuses it
+        let fits = bytes.len() >= std::mem::size_of::<T>();
+        let aligned = (bytes.as_ptr() as usize).wrapping_add(root_pos) % std::mem::align_of::<T>() == 0;
+        if !fits || !aligned {
+            return Self::validate::<T>(bytes);
+        }
+        // kept as the type its walk asks for, on the checksum's word, with no validation and no count of one
+        Ok(Kept {
+            kind: TypeId::of::<T>(),
+            root_pos,
+        })
+    }
+
     /// Whether the bytes were found an archive of this type
     fn is<T: 'static>(&self) -> bool {
         // the very type, never one of the same layout
@@ -337,10 +393,12 @@ impl Kept {
     ///
     /// # Safety
     ///
-    /// `bytes` must be the very bytes [`Kept::validate`] found this of, unchanged since, and `T` the
-    /// type it found them to be ([`Kept::is`]). `rkyv::access` is a check of the root's position
-    /// followed by `access_pos_unchecked` at it, so this is the second half of a call that already
-    /// succeeded, as [`ValidatedArchive::archived`] is.
+    /// `bytes` must be the very bytes [`Kept::validate`] found this of, or that a read verified against
+    /// their checksum and [`Kept::verified`] kept this of (O225), unchanged since, and `T` the type it
+    /// found or kept them as ([`Kept::is`]). `rkyv::access` is a check of the root's position followed
+    /// by `access_pos_unchecked` at it, so this is the second half of a call that already succeeded, as
+    /// [`ValidatedArchive::archived`] is; for a verified record the first half is the checksum's word that
+    /// these are the bytes the engine serialized as `T`, which its walk reads only as its table's types.
     ///
     /// # Arguments
     ///
@@ -383,12 +441,38 @@ impl RecordBytes {
             return RecordBytes {
                 held: HeldBytes::Owned(owned),
                 kept: None,
+                verified: false,
             };
         }
         RecordBytes {
             held: HeldBytes::Read(bytes),
             kept: None,
+            verified: false,
         }
+    }
+
+    /// A record its read verified against the checksum the engine wrote with it, where its read put it
+    /// or a copy of it if it does not lie at a sixteen byte boundary, as [`RecordBytes::read`] makes
+    /// one; a look reads it as its type with no validation
+    /// ([O225](../../../../docs/src/appendix/optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step))
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - The record's range of the buffer its read filled, its checksum verified
+    #[must_use]
+    pub fn verified(bytes: bytes::Bytes) -> Self {
+        // the record as any read makes it, the same bytes wherever they are held
+        let mut record = Self::read(bytes);
+        // and what its read found of them
+        record.verified = true;
+        record
+    }
+
+    /// Whether the read that made these bytes verified them against their checksum (O225)
+    #[must_use]
+    pub fn is_verified(&self) -> bool {
+        // set only by the constructor a verified read calls
+        self.verified
     }
 
     /// The record's bytes as a part of a range a connection's writer streams, where they lie: a read
@@ -425,8 +509,9 @@ impl RecordBytes {
         self.kept.is_some()
     }
 
-    /// Read the record as an archived type, validating it the first time and keeping that it did, so
-    /// every later look at it as that type reads it where it lies
+    /// Read the record as an archived type, validating it the first time, unless its read verified it
+    /// against its checksum (O225), and keeping that it did, so every later look at it as that type
+    /// reads it where it lies
     /// ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
     ///
     /// # Errors
@@ -436,22 +521,28 @@ impl RecordBytes {
     where
         T: rkyv::Portable + for<'a> CheckBytes<crate::shared::partitions::PartitionValidator<'a>> + 'static,
     {
-        // validated only if no look kept that these bytes are this type
+        // validated only if no look kept that these bytes are this type and no read verified them
         let kept = match self.kept.filter(Kept::is::<T>) {
             Some(kept) => kept,
             None => {
-                let kept = Kept::validate::<T>(self)?;
+                // a record its read verified kept as the type on its checksum's word (O225), any other
+                // validated
+                let kept = if self.verified {
+                    Kept::verified::<T>(self)?
+                } else {
+                    Kept::validate::<T>(self)?
+                };
                 self.kept = Some(kept);
                 kept
             }
         };
-        // SAFETY: `kept` was found of these very bytes, which never change and are never replaced
-        // (this type's invariants), as `T`
+        // SAFETY: `kept` was found, or kept on their verified checksum's word, of these very bytes,
+        // which never change and are never replaced (this type's invariants), as `T`
         Ok(unsafe { kept.read::<T>(self) })
     }
 
     /// Read the record as an archived type: where it lies if a look kept that it validated as that
-    /// type, and validated otherwise, keeping nothing (O173)
+    /// type or its read verified it (O225), and validated otherwise, keeping nothing (O173)
     ///
     /// # Errors
     ///
@@ -464,6 +555,13 @@ impl RecordBytes {
             // SAFETY: `kept` was found of these very bytes, which never change and are never
             // replaced (this type's invariants), as `T`
             Some(kept) => Ok(unsafe { kept.read::<T>(self) }),
+            // a record its read verified, read as the type on its checksum's word and kept nowhere (O225)
+            None if self.verified => {
+                let kept = Kept::verified::<T>(self)?;
+                // SAFETY: `kept` was kept of these very bytes, which their read verified against their
+                // checksum and which never change, as `T`
+                Ok(unsafe { kept.read::<T>(self) })
+            }
             None => validated_walked::<T>(self),
         }
     }
@@ -471,43 +569,51 @@ impl RecordBytes {
 
 impl Clone for RecordBytes {
     /// Another handle to a read record's buffer, which keeps what a look found of it, or a copy of
-    /// bytes of their own, which keeps nothing: it is other bytes (O173)
+    /// bytes of their own, which keeps nothing: it is other bytes (O173); either keeps whether its read
+    /// verified them, since a copy holds the very bytes it verified (O225)
     fn clone(&self) -> Self {
         match &self.held {
             HeldBytes::Read(read) => RecordBytes {
                 held: HeldBytes::Read(read.clone()),
                 kept: self.kept,
+                verified: self.verified,
             },
             HeldBytes::Owned(owned) => RecordBytes {
                 held: HeldBytes::Owned(owned.clone()),
                 kept: None,
+                verified: self.verified,
             },
-            // a copy of a step's copy is bytes of their own, which no thread keeps (O202)
+            // a copy of a step's copy is bytes of their own, which no thread keeps (O202), and no read
+            // verified
             HeldBytes::Step(copy) => RecordBytes {
                 held: HeldBytes::Owned(crate::server::tables::walk::aligned(copy)),
                 kept: None,
+                verified: false,
             },
         }
     }
 }
 
 impl From<AlignedVec> for RecordBytes {
-    /// Bytes of their own, as a fold or a capture made them, which no look has validated yet
+    /// Bytes of their own, as a fold or a capture made them, which no look has validated yet and no
+    /// read verified
     fn from(owned: AlignedVec) -> Self {
         RecordBytes {
             held: HeldBytes::Owned(owned),
             kept: None,
+            verified: false,
         }
     }
 }
 
 impl From<StepCopy> for RecordBytes {
-    /// An encode step's copy, which no look has validated yet, its room kept by its thread once the
-    /// record is dropped there (O202)
+    /// An encode step's copy, which no look has validated yet and no read verified, its room kept by
+    /// its thread once the record is dropped there (O202)
     fn from(copy: StepCopy) -> Self {
         RecordBytes {
             held: HeldBytes::Step(copy),
             kept: None,
+            verified: false,
         }
     }
 }
@@ -961,7 +1067,9 @@ impl<P, B: StableBytes> ValidatedArchive<P, B> {
 
 impl<P> ValidatedArchive<P, RecordBytes> {
     /// The archive of a record a walk read, which validates nothing where a look kept that the record
-    /// validated as `P`'s archived type, and validates it otherwise, as [`Self::new`] would
+    /// validated as `P`'s archived type or where its read verified it against its checksum
+    /// ([O225](../../../../docs/src/appendix/optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step)),
+    /// and validates it otherwise, as [`Self::new`] would
     /// ([O173](../../../../docs/src/appendix/optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it))
     ///
     /// # Arguments
@@ -6313,6 +6421,45 @@ mod tests {
         assert!(!broken.is_kept());
         assert!(broken.check::<ArchivedSortedPartition<TestRow>>().is_err());
         assert_eq!(validated(), before);
+    }
+
+    /// A record its read verified against the checksum the engine wrote with it is read as its type
+    /// where it lies with no validation, by a look, a read in place and a fold that takes it, and a clone
+    /// keeps that it was verified; the same bytes read with no checksum are validated, and a verified
+    /// record too short to hold its root is validated, and refused
+    /// ([O225](../../../../docs/src/appendix/optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step))
+    #[test]
+    fn a_verified_record_is_read_unvalidated() {
+        use super::{ArchivedSortedPartition, Look, RecordBytes};
+        let raw = archived_of(&["a", "b", "c"]);
+        // a record whose read verified its checksum: no look at it validates
+        let mut record = RecordBytes::verified(bytes::Bytes::from_owner(raw.clone()));
+        assert!(record.is_verified() && !record.is_kept());
+        let before = validated();
+        assert_eq!(record.archived::<ArchivedSortedPartition<TestRow>>().unwrap().rows.len(), 3);
+        assert_eq!(record.check::<ArchivedSortedPartition<TestRow>>().unwrap().rows.len(), 3);
+        assert!(record.is_kept());
+        let looked = Look::record(&mut record).archived::<ArchivedSortedPartition<TestRow>>().unwrap();
+        assert_eq!(looked.rows.len(), 3);
+        assert_eq!(validated(), before, "a verified record was validated");
+        // its clone keeps that it was verified, and a fold takes it, or a fresh one, with no validation
+        let clone = record.clone();
+        assert!(clone.is_verified());
+        let taken = ValidatedArchive::<SortedPartition<TestRow>, RecordBytes>::from_record(clone).unwrap();
+        assert_eq!(taken.archived().rows.len(), 3);
+        let fresh = RecordBytes::verified(bytes::Bytes::from_owner(raw.clone()));
+        ValidatedArchive::<SortedPartition<TestRow>, RecordBytes>::from_record(fresh).unwrap();
+        assert_eq!(validated(), before, "a verified record taken by a fold was validated");
+        // the same bytes read with no checksum, as a format 1 archive's are, are validated
+        let mut unverified = RecordBytes::read(bytes::Bytes::from_owner(raw.clone()));
+        assert!(!unverified.is_verified());
+        unverified.check::<ArchivedSortedPartition<TestRow>>().unwrap();
+        assert_eq!(validated(), before + 1);
+        // a verified record too short to hold its root is no archive the engine wrote: validated, and
+        // refused
+        let mut short = RecordBytes::verified(bytes::Bytes::from_owner(raw[..2].to_vec()));
+        assert!(short.check::<ArchivedSortedPartition<TestRow>>().is_err());
+        assert!(!short.is_kept());
     }
 
     /// A resident record shared from the archive its load validated, and a walk's record a look kept

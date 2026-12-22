@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
-"""O225's in-process figures: page_holds' walk arms at each record bound and scans poll budget, side by side.
+"""O225's in-process figures: page_holds' arms at each binary, path, record bound and scans poll budget, side by side.
 
 Reads every page_holds output in a folder (one file a run, each holding every arm at every bound and budget in
-turn) and prints, for each bound and budget, the median of its runs with their range: the pages beside the gets and
-what a page cost its shard, the merge polls past 100 us and how many were held most by a record's look (`look`, or
-its validation, `validate`, a part of its own since O225), the longest merge poll, each long merge poll's parts, and
-every get's latency beside the pages. Criterion 1 of O225 is the row "held most by a look" at 1024 KiB and 40 us.
+turn) and prints, for each path, a table whose columns are each binary, bound and budget, the median of its runs with
+their range: the pages beside the gets and what a page cost its shard, the merge polls past 100 us and how many were
+held most by a record's look (`look`, or its validation, `validate`, a part of its own since O225), the longest merge
+poll, each long merge poll's parts, the task polls past 100 us and what held them, and every get's latency beside the
+pages. Criterion 1 of O225 is the walk's row "held most by a look" at 1024 KiB and 40 us.
+
+A run's binary is named in its file's name, `r<round>-<binary>-<bounds>-<budgets>.txt`, as host.sh writes it when it
+runs more than one (`BINS`); a run of one binary (`r<round>-<bounds>-<budgets>.txt`) has none.
 
     python3 -I shoal-spike-scan/results/o225/report.py ../shoal-benchmarks/shoal-spike-scan/results/o225/titan
+    python3 -I shoal-spike-scan/results/o225/report.py ../shoal-benchmarks/shoal-spike-scan/results/o225/titan-fix
 """
 
 import re
@@ -35,20 +40,23 @@ POLLS = re.compile(
     r"longest (?P<mlong>\d+) µs, readers \[(?P<r>\d+), \d+, \d+\], longest \d+ µs, tasks \[(?P<t>\d+), \d+, \d+\], "
     r"longest (?P<tlong>\d+) µs"
 )
-# the long merge polls: how many, their mean and longest, what held them most, each part's mean, the kernel's events
+# the long polls of one kind (merges, readers or tasks): how many, their mean and longest, what held them most, each
+# part's mean, the kernel's events
 LONG = re.compile(
-    "^" + LABEL + r", long polls of its merges: (?:(?P<n>\d+) past 100 µs, mean (?P<mean>\d+) µs by the wall and "
+    "^" + LABEL + r", long polls of its (?P<kind>merges|readers|tasks): (?:(?P<n>\d+) past 100 µs, mean (?P<mean>\d+) µs by the wall and "
     r"(?P<mcpu>\d+) µs on its cpu, longest (?P<longest>\d+) µs; held most by: (?P<held>[^;]+); mean µs by part: "
     r"(?P<parts>[^;]+); (?P<faults>\d+) faults, (?P<invol>\d+) involuntary switches, (?P<vol>\d+) voluntary|none recorded)"
 )
-# the gets in flight across a long merge poll's end
+# the gets in flight across a long poll's end, of one kind
 WAITING = re.compile(
-    "^" + LABEL + r", gets waiting on its merges' long polls: (?P<with>\d+) of (?P<of>\d+) long polls "
+    "^" + LABEL + r", gets waiting on its (?P<kind>merges|readers|tasks)' long polls: (?P<with>\d+) of (?P<of>\d+) long polls "
     r"had a get in flight across their end"
 )
 
 # the parts a record's look is made of since O225
 LOOK_PARTS = ("look", "validate")
+# a run's binary, from its file's name where host.sh ran more than one
+BINARY = re.compile(r"^r\d+-(?P<bin>[A-Za-z_]+)-")
 
 
 def named_counts(text):
@@ -70,26 +78,35 @@ def named_counts(text):
 
 
 def parse(path):
-    """Reads one run's output into its arms' figures, keyed by bound and budget.
+    """Reads one run's output into its arms' figures, keyed by binary, path, bound and budget.
+
+    The merges' long-poll figures are named `long_*` and `waiting_*`, as they were before the tasks' were read;
+    the readers' and tasks' are named `long_readers_*`, `long_tasks_*` and so on.
 
     Arguments:
         path: the run's page_holds output
 
     Returns:
-        a dict of (bound, budget) to a dict of figure names to numbers
+        a dict of (binary, path, bound, budget) to a dict of figure names to numbers
     """
-    # every arm's figures, by its bound and budget
+    # the run's binary, none for a run of one
+    named = BINARY.match(path.name)
+    binary = named["bin"] if named else ""
+    # every arm's figures, by its binary, path, bound and budget
     arms = {}
     for line in path.read_text(errors="replace").splitlines():
         line = line.strip()
-        for name, pattern in (("row", ROW), ("records", RECORDS), ("cost", COST), ("polls", POLLS),
+        for base, pattern in (("row", ROW), ("records", RECORDS), ("cost", COST), ("polls", POLLS),
                               ("long", LONG), ("waiting", WAITING)):
             found = pattern.match(line)
-            if not found or found["path"] != "walk":
+            if not found:
                 continue
-            figures = arms.setdefault((int(found["bound"]), found["budget"]), {})
-            figures["cpu"] = int(found["cpu"])
             values = found.groupdict()
+            # a merge's figures keep their names, another kind's are named by it
+            kind = values.pop("kind", None)
+            name = base if kind in (None, "merges") else f"{base}_{kind}"
+            figures = arms.setdefault((binary, found["path"], int(found["bound"]), found["budget"]), {})
+            figures["cpu"] = int(found["cpu"])
             # the lists read apart, the rest as numbers
             held = values.pop("held", None)
             parts = values.pop("parts", None)
@@ -97,15 +114,15 @@ def parse(path):
                 if key in ("label", "bound", "path", "budget", "cpu") or value is None:
                     continue
                 figures[f"{name}_{key}"] = float(value)
-            if name == "long":
+            if base == "long":
                 if found["n"] is None:
                     # none recorded: no long poll, held by nothing
-                    figures["long_n"] = 0.0
-                    figures["long_held"] = {}
-                    figures["long_parts"] = {}
+                    figures[f"{name}_n"] = 0.0
+                    figures[f"{name}_held"] = {}
+                    figures[f"{name}_parts"] = {}
                 else:
-                    figures["long_held"] = named_counts(held)
-                    figures["long_parts"] = named_counts(parts)
+                    figures[f"{name}_held"] = named_counts(held)
+                    figures[f"{name}_parts"] = named_counts(parts)
     return arms
 
 
@@ -195,42 +212,68 @@ FIGURES = [
     ("Their faults, a run", lambda f: f.get("long_faults") if f.get("long_n") else None),
     ("Their involuntary switches, a run", lambda f: f.get("long_invol") if f.get("long_n") else None),
     ("Long merge polls with a get across their end", lambda f: f.get("waiting_with")),
+    ("Task polls past 100 µs", lambda f: f.get("polls_t")),
+    ("Longest task poll, µs", lambda f: f.get("polls_tlong")),
+    ("Long task polls held most by a look (look or validate)",
+     lambda f: None if "long_tasks_held" not in f else sum(f["long_tasks_held"].get(p, 0.0) for p in LOOK_PARTS)),
+    ("Long task polls' mean by the wall, µs", lambda f: f.get("long_tasks_mean") if f.get("long_tasks_n") else None),
     ("Every get beside, p99 µs", lambda f: f.get("row_bp99")),
     ("Every get beside, max µs", lambda f: f.get("row_bmax")),
     ("Gets alone, p99 µs", lambda f: f.get("row_ap99")),
 ]
 
 
+def column(key):
+    """A column's heading: its binary where the runs had more than one, its bound and its budget.
+
+    Arguments:
+        key: the arm's (binary, path, bound, budget)
+    """
+    # the binary first, where there is one
+    binary, _, bound, budget = key
+    return f"{binary + ', ' if binary else ''}{bound} KiB, {budget}"
+
+
 def main():
-    """Prints every bound and budget's figures, one column each, and what held the long polls run by run."""
+    """Prints a table a path, a column for every binary, bound and budget, and what held the long polls run by run."""
     # the folder of runs, one file a run
     folder = Path(sys.argv[1] if len(sys.argv) > 1 else "../shoal-benchmarks/shoal-spike-scan/results/o225/titan")
     runs = sorted(p for p in folder.rglob("r*.txt"))
     if not runs:
         sys.exit(f"no runs in {folder}")
     parsed = [(run.name, parse(run)) for run in runs]
-    print(f"Runs: {', '.join(name for name, _ in parsed)}\n")
-    # every bound and budget any run had: the larger bound first, the budget before the timer alone
-    keys = sorted({key for _, arms in parsed for key in arms}, key=lambda k: (-k[0], k[1] == "timer alone", k[1]))
-    print("| Figure | " + " | ".join(f"{bound} KiB, {budget}" for bound, budget in keys) + " |")
-    print("| --- | " + " | ".join("---" for _ in keys) + " |")
-    for name, read in FIGURES:
-        cells = []
-        for key in keys:
-            values = [read(arms[key]) for _, arms in parsed if key in arms]
-            cells.append(spread([v for v in values if v is not None]))
-        if all(cell == "-" for cell in cells):
-            continue
-        print(f"| {name} | " + " | ".join(cells) + " |")
-    # what held the long merge polls most, run by run
-    print()
-    for key in keys:
-        held = []
-        for run, arms in parsed:
-            if key in arms:
-                counts = arms[key].get("long_held", {})
-                held.append(", ".join(f"{part} {count:.0f}" for part, count in counts.items()) or "none")
-        print(f"- {key[0]} KiB, {key[1]}, long merge polls held most by, run by run: {'; '.join(held)}")
+    print(f"Runs: {', '.join(name for name, _ in parsed)}")
+    # every path any run had, the walk first
+    paths = sorted({key[1] for _, arms in parsed for key in arms}, key=lambda p: (p != "walk", p))
+    for path in paths:
+        # every binary, bound and budget any run had on this path: the larger bound first, the budget before the
+        # timer alone, each binary beside the other
+        keys = sorted(
+            {key for _, arms in parsed for key in arms if key[1] == path},
+            key=lambda k: (-k[2], k[3] == "timer alone", k[3], k[0]),
+        )
+        print(f"\n### The {path} path\n")
+        print("| Figure | " + " | ".join(column(key) for key in keys) + " |")
+        print("| --- | " + " | ".join("---" for _ in keys) + " |")
+        for name, read in FIGURES:
+            cells = []
+            for key in keys:
+                values = [read(arms[key]) for _, arms in parsed if key in arms]
+                cells.append(spread([v for v in values if v is not None]))
+            if all(cell == "-" for cell in cells):
+                continue
+            print(f"| {name} | " + " | ".join(cells) + " |")
+        # what held the long merge and task polls most, run by run
+        print()
+        for kind, field in (("merge", "long_held"), ("task", "long_tasks_held")):
+            for key in keys:
+                held = []
+                for run, arms in parsed:
+                    if key in arms and field in arms[key]:
+                        counts = arms[key][field]
+                        held.append(", ".join(f"{part} {count:.0f}" for part, count in counts.items()) or "none")
+                if held:
+                    print(f"- {column(key)}, long {kind} polls held most by, run by run: {'; '.join(held)}")
 
 
 if __name__ == "__main__":

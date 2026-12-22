@@ -2309,7 +2309,7 @@ python3 -I shoal-spike-scan/results/o185/inproc-report.py ../shoal-benchmarks/sh
 # `ValidatedArchive::from_record`), `walk_edge` gone for a span learned once; reproduced first on the tree before it (an
 # archived cut partition validated 14 records for the 10 it read, a resident one 18 where it need validate none)
 cargo test -p shoal-core --lib -- a_record_validated_once_is_read_as_its_type_without_validating a_shared_or_kept_record_is_never_validated_again
-cargo test -p shoal --test scan_pages -- a_cut_partition_validates_each_record_it_reads_once a_resident_cut_partition_is_validated_only_as_its_copies
+cargo test -p shoal --test scan_pages -- a_cut_partition_validates_no_record_its_reads_verified a_resident_cut_partition_is_validated_only_as_its_copies   # renamed by O225, which validates none of a verified read
 # Its measurement in process: a 64 MiB sorted partition cut at every page, archived then resident, in rows and in
 # partitions, a JSON line a run; and F157's harness, placed and with each way's validated bytes a row
 SHOAL_O173_DIR=/optane/o173 SHOAL_O173_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal \

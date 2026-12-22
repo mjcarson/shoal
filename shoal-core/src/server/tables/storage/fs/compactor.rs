@@ -1002,6 +1002,24 @@ async fn read_placed<T: IntentReadSupport<R>, R: RkyvSupport>(
     }))
 }
 
+/// Whether a record read from an archive from before checksums decodes as its table's partition, which
+/// it has to before a pass writes it under a checksum a walk trusts
+/// ([O225](../../../../../../docs/src/appendix/optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step))
+///
+/// A chain's records need no such check: a piece and a fields record are written only by builds that
+/// write checksums (F133, F155), and a chain with fragments is folded, which decodes every record.
+///
+/// # Arguments
+///
+/// * `bytes` - The record's payload, as its read put it
+fn decodes_as<T: IntentReadSupport<R>, R: RkyvSupport>(bytes: &[u8]) -> bool {
+    // copied to an archive's alignment, since a format 1 record may lie eight past one (Resolved #228)
+    let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
+    aligned.extend_from_slice(bytes);
+    // decoded whole, its validation first
+    T::decode(&aligned).is_ok()
+}
+
 /// Read the records of a partition in pieces that lie in archives a pass is emptying, each verified, and
 /// name the rest where they lie, in the chain's order
 /// ([O167](../../../../../../docs/src/appendix/optimizations.md#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole))
@@ -3391,6 +3409,9 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
         // cover the pass's budget; an archive nothing lives in is deleted as it is met
         let mut chosen: Vec<(Uuid, usize, PathBuf, DmaFile)> = Vec::new();
         let mut planned = 0u64;
+        // the chosen archives from before checksums, whose records are held to their type before
+        // they are written under one (O225)
+        let mut before_checksums: HashSet<Uuid> = HashSet::new();
         // the archives found lost whose live records no pass has gathered yet, gathered with the
         // chosen archives' and reported, so every copy they held records of is repaired (item 363)
         let mut lost: Vec<Uuid> = Vec::new();
@@ -3481,6 +3502,9 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                     continue;
                 }
                 planned += *used as u64;
+                if unverified {
+                    before_checksums.insert(*old_id);
+                }
                 chosen.push((*old_id, *used, path, archive));
             }
         }
@@ -3524,6 +3548,8 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             }
             // this archive's live records, as the index named them when the pass began
             let contents = gathered.remove(&old_id).unwrap_or_default();
+            // whether its records carry no checksum, so none of them has had a check a walk trusts
+            let unchecked = before_checksums.contains(&old_id);
             // get a copy of our active archive id
             let active_id = *self.map.active.borrow();
             // whether a record here could not be moved - it failed its checksum, or its chain
@@ -3672,6 +3698,15 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
                     }
                     Err(error) => return Err(error),
                 };
+                // a record from before checksums is held to its table's partition type before it is
+                // written under one, since a walk reads a record its read verified with no validation:
+                // one that is not its type is kept where it lies and reported as a corrupt one is
+                // ([O225](../../../../../../docs/src/appendix/optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step))
+                if unchecked && !decodes_as::<T, R>(&read) {
+                    kept = true;
+                    self.report_corrupt(entry.key, false).await;
+                    continue;
+                }
                 // what the map holds for it now, a record of its own: a partition in pieces is
                 // gathered as a chain, never here (F133); and its live rows, where it held them (O203)
                 let rows = counted.get(&entry.key).copied();
