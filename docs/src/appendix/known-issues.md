@@ -686,7 +686,9 @@ the work was the poll's own. What holds them:
 - a record's look under 100 µs
   ([O225](optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step)): a smaller record bound, or
   no validation of a record its reader verified by checksum, a decision of its own, ~~and~~ not needed on europa since
-  O224 ends a poll at one look, and not measured on a Zen1 host;
+  O224 ends a poll at one look, ~~and not measured on a Zen1 host~~ but on titan a look takes about 221 µs, nine tenths
+  of it validation, so every record a page reads holds a poll past 100 µs; the user chose (2026-12-22) to skip a
+  verified record's validation on the scan path ([the record](../../../shoal-spike-scan/results/o225/README.md));
 - a get's queue placed ahead of a busy one when it wakes ([O242](optimizations.md#o242-a-queue-woken-while-another-runs-waits-for-that-queues-next-poll)), so it waits for the rest of
   one scan poll rather than another poll after it: every queue's turn on every shard, a decision of its own.
 
