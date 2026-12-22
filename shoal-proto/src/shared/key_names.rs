@@ -300,11 +300,12 @@ impl KeyEncodings {
     /// Only the names of some identities, in the order they were kept
     ///
     /// Names that hold together are in order of their identities, as [`KeyEncodings::in_order`] leaves them
-    /// and as [`KeyEncodings::covers`] requires, so each identity kept is found by a search and only its own
-    /// names are read: narrowing n names to k identities reads about k log n identities and the k identities'
-    /// names, never all n. A table parks each partition a get reads from disk as a get of that partition
-    /// alone, narrowed to its one identity, which once read every name of the get for each: a get of 1,000
-    /// archived partitions read a million names, 40 µs a partition in a debug build and 1.2 µs in release
+    /// and as [`KeyEncodings::covers`] requires, so each identity kept is found by a search forward from the
+    /// last and only its own names are read: narrowing n names to k identities looks at about k log(n/k)
+    /// identities and reads the k identities' names. A table parks each partition a get reads from disk as a
+    /// get of that partition alone, narrowed to its one identity, which once read every name of the get for
+    /// each: a get of 1,000 archived partitions read a million names, 40 µs a partition in a debug build and
+    /// 1.2 µs in release
     /// ([O226](../../../docs/src/appendix/optimizations.md#o226-a-get-of-archived-partitions-loads-22-times-slower-in-a-debug-build-than-at-resolved-338-about-15-in-release)).
     ///
     /// Names whose identities are out of order cover nothing; narrowed, they keep only the names a search of
@@ -326,11 +327,16 @@ impl KeyEncodings {
             sorted = owned;
             &sorted
         };
-        // where an identity's names lie, the run of it a search of the ordered identities finds
-        let run = |id: u64| {
-            let first = self.ids.partition_point(|named| *named < id);
-            let last = first + self.ids[first..].partition_point(|named| *named == id);
-            first..last
+        // each kept identity's run of names, found by a search forward from the run before it, so a few kept
+        // are a search each and every one kept, as a get split to one shard keeps, one walk of the names
+        let runs = || {
+            let mut from = 0;
+            kept.iter().map(move |id| {
+                let first = from + gallop(&self.ids[from..], |named| named < id);
+                let last = first + self.ids[first..].iter().take_while(|named| *named == id).count();
+                from = last;
+                (*id, first..last)
+            })
         };
         // the bytes a run of names spans, from where the name before it ends to where its last ends, and
         // never more than the buffer holds whatever the ends say
@@ -344,24 +350,21 @@ impl KeyEncodings {
             end.saturating_sub(start).min(self.bytes.len())
         };
         // the buffers sized for every kept name, so each is allocated once
-        let count = kept.iter().map(|id| run(*id).len()).sum();
-        let spanned = kept
-            .iter()
-            .map(|id| span(run(*id)))
-            .sum::<usize>()
-            .min(self.bytes.len());
+        let (count, spanned) = runs().fold((0, 0), |(count, spanned), (_, run)| {
+            (count + run.len(), spanned + span(run))
+        });
         let mut narrowed = KeyEncodings {
             ids: Vec::with_capacity(count),
             ends: Vec::with_capacity(count),
-            bytes: Vec::with_capacity(spanned),
+            bytes: Vec::with_capacity(spanned.min(self.bytes.len())),
         };
-        for id in kept {
-            for at in run(*id) {
+        for (id, run) in runs() {
+            for at in run {
                 // a name of an identity kept, where it lies whole
                 #[cfg(test)]
                 tests::NAMES_READ.with(|read| read.set(read.get() + 1));
                 if let Some(name) = self.name(at) {
-                    narrowed.push(*id, name);
+                    narrowed.push(id, name);
                 }
             }
         }
@@ -382,6 +385,27 @@ impl KeyEncodings {
             .take_while(|at| self.ids.get(*at) == Some(&id))
             .any(|at| self.name(at) == Some(key))
     }
+}
+
+/// Where a predicate that holds for a prefix of a slice stops holding, found by steps doubling from its start
+/// and a search of the last step, so a place near the start costs a few looks and one far a search (O226)
+///
+/// A slice the predicate holds for in no prefix still gets a place within it, never a panic.
+///
+/// # Arguments
+///
+/// * `slice` - The slice searched
+/// * `holds` - Holds for every element before the place and for none after it
+fn gallop<T>(slice: &[T], holds: impl Fn(&T) -> bool) -> usize {
+    // the first step whose last element the predicate fails at, doubling, and the step before it
+    let (mut low, mut step) = (0, 1);
+    while step <= slice.len() && holds(&slice[step - 1]) {
+        low = step;
+        step *= 2;
+    }
+    // the place lies after low and at most at the step's end
+    let high = step.min(slice.len());
+    low + slice[low..high].partition_point(|element| holds(element))
 }
 
 /// A declared table's plain intents carry its keys' names, as they have since item 441
@@ -488,6 +512,25 @@ mod tests {
         let (share, read) = names_read(|| names.narrowed(&[9_999, 3, 12_000, 3, 7]));
         assert_eq!(read, 3, "narrowing to three identities read {read} names");
         assert!(share.covers(&[3, 7, 9_999]) && !share.covers(&[12_000]) && !share.covers(&[5_000]));
+        // narrowed to every identity, as a get split to one shard is, it reads every name once
+        let every: Vec<u64> = (0..10_000).rev().collect();
+        let (all, read) = names_read(|| names.narrowed(&every));
+        assert_eq!(read, 10_001, "narrowing to every identity read {read} names");
+        assert_eq!(all, names);
+    }
+
+    /// A gallop finds where a prefix ends wherever it ends, and a place within any slice
+    #[test]
+    fn a_gallop_finds_where_a_prefix_ends() {
+        // every length to a few doubling steps, and every place in it
+        for len in 0..40usize {
+            let slice: Vec<usize> = (0..len).collect();
+            for place in 0..=len {
+                assert_eq!(super::gallop(&slice, |element| *element < place), place, "{place} of {len}");
+            }
+        }
+        // a slice out of order gets a place within it
+        assert!(super::gallop(&[5, 1, 9, 0], |element| *element < 4) <= 4);
     }
 
     /// Narrowing names that hold together keeps exactly what a scan of every name kept, as narrowing did
