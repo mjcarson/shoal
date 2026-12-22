@@ -2353,7 +2353,7 @@ SHOAL_O177_DIR=/optane/o177 SHOAL_O177_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 
     --test scan_cpu -- --ignored --nocapture --exact what_small_copies_cost
 # The change: a chunk of rows serialized where it lies (RowsRef) into a root reserved at its size in line, the next
 # chunk gathering into the vectors the last left; a page in partitions read into rows once (into_projected); shoalctl's
-# scan view kept to 10,000 rows, each drawn once (ScanView::push_page). Its rows (scan_copies failing on the tree
+# scan view kept to 10,000 rows (a Grid's since 2026-12-22, which formats only the rows on screen). Its rows (scan_copies failing on the tree
 # before, 4.01 allocations a row in partitions against 2.01 in rows; --nocapture prints both)
 cargo test -p shoal-core --lib -- a_chunks_root_is_a_gets_answer_of_its_rows a_warmed_chunk_allocates_only_its_root
 cargo test -p shoal --test scan_copies -- --nocapture
@@ -2361,6 +2361,9 @@ cargo test -p shoalctl --test scan_view
 # item 480 (2026-12-03): a tab's view past 65,535 lines scrolled back and never reached its end; its row, failing on
 # the tree before ("the view moved back from line 59980 to line 4444 of 70000")
 cargo test -p shoalctl --test scan_view -- --exact a_view_past_65535_lines_scrolls_to_its_end
+# shoalctl's grid of cells (2026-12-22): its cursor, selections and keys, what a frame formats, and each kind of
+# answer drawn, with no server
+cargo test -p shoalctl --test grid
 # O177's A/B: the commit before (3504e64e) against O177 (0ac92531), both built as one codegen unit
 # (CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_TARGET_DIR=target-cgu1 in each worktree, one after the other) in
 # target/lab/o177-ab/wt-before and wt-after, four rounds a side by target/lab/o177-ab/inproc-cgu1.sh (kept beside its

@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::AppEvent;
 use crate::components::{
     CompletionMenu, ErrorBar, HelpOverlay, QueryError, StatusBar, TabContent, TabQueryBar,
-    TabSelector, TabState, format_ascii_table,
+    TabSelector, TabState,
 };
 
 /// The result of a query execution
@@ -269,6 +269,13 @@ where
                 // we only exit one thing at a time
                 return;
             }
+            // drop the grid's selection last, and only while its keys are the ones being taken
+            if !self.query_focused
+                && let Some(grid) = self.tabs.get_active_mut().and_then(|tab| tab.grid.as_mut())
+                && grid.clear_selection()
+            {
+                return;
+            }
         }
         // ff shortcut mode is active, handle shortcut keys
         if self.shortcut_mode_active {
@@ -285,7 +292,7 @@ where
         } else {
             // Query not focused, use mode-based handling
             match self.mode {
-                Mode::Normal => self.handle_normal_mode_key(code),
+                Mode::Normal => self.handle_normal_mode_key(key),
                 Mode::Insert => self.handle_insert_mode_key(code),
             }
         }
@@ -295,16 +302,20 @@ where
     ///
     /// # Arguments
     ///
-    /// * `code` - The key code that was pressed
-    fn handle_normal_mode_key(&mut self, code: KeyCode) {
-        match code {
+    /// * `key` - The key that was pressed
+    fn handle_normal_mode_key(&mut self, key: KeyEvent) {
+        // a tab showing rows moves over them and selects them first
+        if self.tabs.handle_grid_key(key) {
+            return;
+        }
+        match key.code {
             // activate shortcut mode
             KeyCode::Char(' ') => self.shortcut_mode_active = true,
             // switch to insert mode
             KeyCode::Char('i') => self.mode = Mode::Insert,
             // quit the application
             KeyCode::Char('q') => self.should_quit = true,
-            // scroll content
+            // scroll text
             KeyCode::Char('j') | KeyCode::Down => self.tabs.scroll(1, 0),
             KeyCode::Char('k') | KeyCode::Up => self.tabs.scroll(-1, 0),
             KeyCode::Char('h') | KeyCode::Left => self.tabs.scroll(0, -1),
@@ -431,11 +442,11 @@ where
         if let Some(tab) = self.tabs.tabs.iter_mut().find(|t| t.id == tab_id) {
             match result {
                 QueryResult::Response(response) => {
-                    tab.content = match response.format_response() {
-                        Some((headers, rows)) => format_ascii_table(&headers, &rows),
-                        None => format!("[{}] {:?}", table_name, response),
-                    };
-                    tab.error = None;
+                    // rows go in a grid, and anything else is shown as it reads
+                    match response.format_response() {
+                        Some((headers, rows)) => tab.show_rows(&table_name.to_string(), &headers, rows),
+                        None => tab.show_text(format!("[{}] {:?}", table_name, response)),
+                    }
                 }
                 QueryResult::Error(error) => {
                     // a server error has nothing in the query to point at, and arrives as
@@ -464,11 +475,11 @@ where
         let Some(tab) = self.tabs.tabs.iter_mut().find(|t| t.id == tab_id) else {
             return;
         };
-        // a page of a scan the tab has since replaced is not this view's
-        if !std::sync::Arc::ptr_eq(alive, &tab.scan.alive) {
+        // a page of a scan the tab has since replaced or stopped is not this view's
+        if !std::sync::Arc::ptr_eq(alive, &tab.scan.alive) || !alive.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
-        // its rows drawn once each under the rows before them, the view kept to its cap (O177)
+        // its rows under the rows before them, the grid kept to its cap (O177)
         tab.show_scan_page(rows, done);
     }
 
@@ -635,7 +646,7 @@ where
             match self.panes.get(&snap.id) {
                 Some(PaneKind::Content(tab_id)) => {
                     let tab_id = *tab_id;
-                    let tab = self.tabs.tabs.iter().find(|t| t.id == tab_id);
+                    let tab = self.tabs.tabs.iter_mut().find(|t| t.id == tab_id);
                     self.content_component.render(frame, snap.rect, tab);
                 }
                 None => {}

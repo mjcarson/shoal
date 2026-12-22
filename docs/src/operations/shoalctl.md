@@ -171,11 +171,27 @@ From `App::handle_normal_mode_key` (`shoalctl/src/app.rs:336-374`):
 | `q` | Quit |
 | `i` | Insert mode (edit the query bar) |
 | `Esc` | Back to normal mode |
-| `h` `j` `k` `l` / arrows | Scroll results |
+| `h` `j` `k` `l` / arrows | Move the cursor over an answer's cells, or scroll text ([below](#the-grid)) |
 | `n` / `+` / `=` | Add a pane |
 | `-` | Remove a pane |
 | `[` / `]` | Resize the focused content pane by 5% |
 | `Space` | Enter shortcut mode |
+
+Over an answer's rows, these select, and are Helix's ([`Grid::handle_select_key`](code:shoalctl/src/components/tab/grid.rs::Grid::handle_select_key),
+`shoalctl/src/components/tab/grid.rs`):
+
+| Key | Action |
+| --- | --- |
+| `v` | Enter or leave select mode, where moving grows a block of cells |
+| `x` | Select the row; again, the next row with it |
+| `X` | Widen the selection to whole rows |
+| `C` | Select the column; again, the next column with it. Helix selects no columns, so this is the nearest it has, its copy of a selection down the lines |
+| `%` | Select every row held |
+| `;` | Drop the selection to the cursor |
+| `Alt-;` | Swap the end of the selection that moves |
+| `Esc` | Leave select mode and drop the selection |
+
+The query box has to be out of focus for any of these: click the results to leave it.
 
 Shortcut mode (`app.rs:402-432`):
 
@@ -383,8 +399,8 @@ identifier is not, so `from movie` fails while `from Movie` works.
 **`WHERE` is mandatory and must constrain a partition key** in a `SELECT`. Every get starts by
 locating a partition, so ~~there is no way to express a full scan~~ a `SELECT` cannot express a full
 scan; `SCAN Movie` does, as a statement of its own ([F146](../features/shql-scan.md)), shown a page
-at a time: scroll down to the end of what is drawn for the next page. The tab keeps the latest 10,000 rows, a
-line above them saying how many earlier ones it let go
+at a time: move the cursor down past the last row, or scroll to it, for the next page. The tab keeps the latest
+10,000 rows, the line under them saying how many earlier ones it let go
 ([O177](../appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page)),
 and any view scrolls to its last line however long it is ([item 480](../appendix/resolved/long-views-scroll-to-their-end.md)). `SELECT * FROM Movie` and
 `SELECT * FROM Movie WHERE title = 'Fight Club'` are both errors — the second parses fine and
@@ -511,8 +527,35 @@ The generated impl matches the response variant, pulls `TableRowFormat::headers(
 (`shoal-derive/src/structs/client.rs:85-108`). Note it formats **archived** rows — shoalctl
 renders query results without ever deserializing them.
 
-`format_ascii_table` (`app.rs:33`) then lays those out with `unicode-width` for correct column
-alignment on wide characters.
+~~`format_ascii_table` (`app.rs:33`) then lays those out with `unicode-width` for correct column
+alignment on wide characters.~~ The rows are drawn in a grid of cells since 2026-12-22.
+
+### The grid
+
+An answer's rows, whether a `SELECT`'s, a `SCAN`'s, an aggregate's or a `LIST`'s, are cells under a
+cursor ([`Grid`](code:shoalctl/src/components/tab/grid.rs::Grid), `shoalctl/src/components/tab/grid.rs`). Text, which is a cluster tab's frames and an
+answer with no rows in it, is still scrolled by its lines.
+
+```text
+# │  id │ title        │ tagline │ score
+1 │ 550 │ Fight "Club" │ NULL    │   8.4
+2 │   7 │ None         │ None    │ NULL
+2 rows
+```
+
+- **Only what is on screen is formatted.** The rows are held as the values they came as, and a frame
+  formats the rows and columns it shows, however many are held.
+- **The header and the row numbers stay in view** as the cursor moves down and right. The columns move a
+  whole one at a time.
+- **A string is drawn without its quotes, and a number against the right of its column.** An absent value
+  is a dimmed `NULL`, which a string reading `NULL` or `None` is told from by its colour. A control character is
+  drawn as its picture (`␊`).
+- **A column is at most 40 wide** ([`COLUMN_CAP`](code:shoalctl/src/components/tab/grid.rs::COLUMN_CAP)), and a wider value is cut with an ellipsis. The whole
+  value is still held, and nothing shows it yet.
+- **A row knows its key**: the values of its partition and sort fields, or an object's path. A
+  projection that leaves one out has no key, and neither has an aggregate.
+- **A scan's next page is asked for once**, however often the cursor is sent past the last row before it
+  comes. The rows of the query before stay up, the title saying what is being read, until its first page.
 
 ## Known rough edges
 
@@ -550,8 +593,8 @@ query bar only; result rows are read-only.
 
 There are two doctests — the crate-level example (`lib.rs`), which is compile-only (`no_run`),
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
-34 tests that drive a tab the way the key handler does and render into a `TestBackend`, so none
-of them needs a server or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
+34 tests, `grid.rs`, 11, and `scan_view.rs`, 2, that drive a tab the way the key handler does and
+render into a `TestBackend`, so none of them needs a server or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
 
@@ -571,6 +614,8 @@ rows.
 
 ## Limitations
 
+- The UI does not start where nothing names an inventory, `--addr` or not
+  ([item 496](../appendix/known-issues.md#496-shoalctl-does-not-start-where-nothing-names-an-inventory)).
 - ~~The schema must be written into the shoalctl binary as well as the server's.~~ The UI is
   built against the schema, by `shoalctl` itself from the project since [F63](../features/shoaladm.md).
   ~~No drift detection~~ - the hello refuses a mismatched fingerprint, and a UI built from the
@@ -578,10 +623,10 @@ rows.
 - Read-only: SHQL parses no writes, so shoalctl cannot insert, update, or delete.
 - ~~Every query must name a partition key, so there is no way to browse a table.~~ A `SELECT` must
   name a partition key; `SCAN <table> [WHERE <filter fields>] [LIMIT n]` browses a table a page at a
-  time since [F146](../features/shql-scan.md), on a standalone node. Its paging has not been driven
-  by hand yet. An aggregate's `SCAN` is folded whole before its total is drawn, with no running total
+  time since [F146](../features/shql-scan.md), on a standalone node. ~~Its paging has not been driven
+  by hand yet.~~ Its paging was driven by hand on one on 2026-12-22, 6,000 rows to their last. An aggregate's `SCAN` is folded whole before its total is drawn, with no running total
   ([F156](../features/shard-aggregates.md)). `LIST <bucket> [LIMIT n]` browses a bucket the same way since
-  [F160](../features/shql-list.md), its paging driven by hand no more than a scan's, and neither is completed. An
+  [F160](../features/shql-list.md), its paging not driven by hand, and neither is completed. An
   ordered `SCAN <table> UNDER ..` pages a declared order's placement value the same way since
   [F169](../features/shql-ordered-scan.md), 200 entries or rows a page, uncompleted and undriven by hand too.
 - Dead `next`/`prev` methods.

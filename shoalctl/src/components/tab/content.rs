@@ -47,8 +47,35 @@ impl TabContent {
         &self,
         frame: &mut Frame,
         area: Rect,
-        selected: Option<&Tab<S>>,
+        selected: Option<&mut Tab<S>>,
     ) {
+        // an answer's rows are drawn as a grid of cells
+        if let Some(tab) = selected {
+            let (stale, paging) = (tab.error.is_some(), tab.paging());
+            // the rows are an earlier query's while they are stale, or while a scan has yet to answer
+            let title = match tab.waiting() {
+                _ if stale => "Results (stale)".to_owned(),
+                Some(waiting) => format!("Results ({waiting})"),
+                None => "Results".to_owned(),
+            };
+            if let Some(grid) = &mut tab.grid {
+                grid.draw(frame, area, &title, paging);
+                return;
+            }
+            self.render_text(frame, area, Some(tab));
+            return;
+        }
+        self.render_text::<S>(frame, area, None);
+    }
+
+    /// Draw a tab's text, or a placeholder where it has none
+    ///
+    /// # Arguments
+    ///
+    /// * `frame` - The frame to render to
+    /// * `area` - The area to render the content in
+    /// * `selected` - The currently selected tab, or None if no tabs exist
+    fn render_text<S: QuerySupport + Send + Sync>(&self, frame: &mut Frame, area: Rect, selected: Option<&Tab<S>>) {
         // get the content and scroll offsets
         let (text, scroll_y, scroll_x) = match selected {
             Some(tab) if !tab.content.is_empty() => {

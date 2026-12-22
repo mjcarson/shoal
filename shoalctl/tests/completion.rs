@@ -225,7 +225,7 @@ fn render_query(
 /// * `tab` - The tab whose results should be drawn
 /// * `size` - The width and height of the terminal to draw into
 /// * `area` - The area to draw the results pane in
-fn render_content(tab: &Tab<TestDbClient>, size: (u16, u16), area: Rect) -> Vec<String> {
+fn render_content(tab: &mut Tab<TestDbClient>, size: (u16, u16), area: Rect) -> Vec<String> {
     // draw the results pane into an in memory terminal
     let (width, height) = size;
     let mut terminal =
@@ -1003,14 +1003,14 @@ fn stale_rows_say_so() {
     let mut tab = errored("SELECT * FROM Movie WHERE bogus = 1");
     tab.content = "| id | title |".to_string();
     // the pane says the rows no longer answer the query in the box
-    let rendered = render_content(&tab, (40, 4), Rect::new(0, 0, 40, 4));
+    let rendered = render_content(&mut tab, (40, 4), Rect::new(0, 0, 40, 4));
     assert!(
         rendered[0].contains("Results (stale)"),
         "stale rows were not labelled: {rendered:#?}"
     );
     // and it goes back to plain results once the query is being fixed
     tab.insert_char('2');
-    let rendered = render_content(&tab, (40, 4), Rect::new(0, 0, 40, 4));
+    let rendered = render_content(&mut tab, (40, 4), Rect::new(0, 0, 40, 4));
     assert!(
         rendered[0].contains("Results") && !rendered[0].contains("stale"),
         "rows stayed labelled stale after the error went: {rendered:#?}"

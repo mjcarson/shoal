@@ -135,10 +135,12 @@ M25.
   can still be given `.level()` and `.page()` before `start`.
 - **A parsed scan is answered in rows.** Partitions are a typed scan's.
 - ~~**shoalctl keeps every row it has shown in memory**, and redraws the whole table at each page.~~
-  **shoalctl keeps the latest 10,000 rows it has shown** (`SCAN_VIEW_ROWS`) and draws each once as it
-  comes, a line above them saying how many earlier ones it let go, since [O177](../appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page). A reader
-  cannot scroll back past them; running the `SCAN` again reads them again.
-- **shoalctl's paging was not driven by hand here.** It was compiled and its pieces are tested
+  **shoalctl keeps the latest 10,000 rows it has shown** (`SCAN_VIEW_ROWS`) ~~and draws each once as it
+  comes, a line above them~~, the line under them saying how many earlier ones it let go, since [O177](../appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page). A reader
+  cannot scroll back past them; running the `SCAN` again reads them again. Since 2026-12-22 the rows are
+  [a grid of cells](../operations/shoalctl.md#the-grid), and only those on screen are drawn, a frame at a time.
+- ~~**shoalctl's paging was not driven by hand here.**~~ It was driven on 2026-12-22, a standalone node's 6,000 rows to
+  their last. When this was built it was compiled and its pieces are tested
   below; the machine it was built on has no terminal to drive a UI in. The scan it runs is the one
   `shql_scan_names_filters_and_refuses_a_key` runs.
 - **`scan_once_client` records the time the driver waited for a page**, not a page's own round
