@@ -105,8 +105,7 @@ async fn client() -> Arc<Shoal<KeyDbClient>> {
 /// * `code` - The key
 /// * `modifiers` - What was held down with it
 async fn press(app: &mut App<KeyDbClient>, code: KeyCode, modifiers: KeyModifiers) {
-    app.handle_event(Event::Key(KeyEvent::new(code, modifiers)))
-        .await;
+    app.handle_event(Event::Key(KeyEvent::new(code, modifiers)));
 }
 
 /// Closing a tab shows the one after it, or the one before it if it was the last (item 497)

@@ -17,7 +17,7 @@ use shoal::shared::responses::{GetRows, Response, ResponseAction};
 use shoal::shared::traits::RkyvSupport;
 use shoal::traits::QuerySupport;
 use shoal::{ShoalProjection, ShoalSortedTable, ShoalUnsortedTable};
-use shoalctl::components::{COLUMN_CAP, Grid, Paging, Shape, Tab, TabContent, TabState};
+use shoalctl::components::{COLUMN_CAP, Grid, Paging, Shape, TabContent, TabState};
 use shoalctl::keymap::{Context, Keymap, Resolved};
 use std::sync::atomic::Ordering;
 use uuid::Uuid;

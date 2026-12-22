@@ -60,6 +60,7 @@ pub mod components;
 pub mod guard;
 pub mod keymap;
 pub mod settings;
+pub mod tasks;
 
 /// The result type the UI returns, so a schema's program needs no dependency for it
 pub type Result<T, E = color_eyre::Report> = std::result::Result<T, E>;
@@ -84,8 +85,13 @@ pub enum AppEvent<S: QuerySupport> {
     Terminal(Event),
     /// A query result from the background executor
     QueryResult {
+        /// The tab
         tab_id: Uuid,
-        table_name: S::TableNames,
+        /// The query's own flag, which tells its answer from that of a query the tab ran before
+        alive: Arc<std::sync::atomic::AtomicBool>,
+        /// The name of the table the query reads
+        table: String,
+        /// What came of it
         result: QueryResult<S>,
     },
     /// A page of a scan a tab is showing, or why the scan ended
@@ -107,6 +113,15 @@ pub enum AppEvent<S: QuerySupport> {
         tab_id: Uuid,
         /// The model built from the frames
         model: Result<shoaladm::cluster::ClusterModel, String>,
+    },
+    /// The record of the operation a cluster tab follows, read once more
+    Followed {
+        /// The tab
+        tab_id: Uuid,
+        /// The operation
+        op: Uuid,
+        /// The lines to show and whether the record is done, or why it could not be read
+        record: Result<(Vec<String>, bool), String>,
     },
     /// What an operation a cluster tab submitted came to
     AdminOutcome {
@@ -243,12 +258,18 @@ where
     execute!(stdout(), EnableMouseCapture)?;
     // initialize the terminal
     let mut terminal = ratatui::init();
+    // that restores the terminal on any thread's panic, so keep it to the UI's own
+    tasks::guard_terminal();
     // start our app
-    let result = run_app(&mut terminal, shoal, settings).await;
+    let result = tasks::on_ui(run_app(&mut terminal, shoal, settings)).await;
     // restore the terminal to its original state
     ratatui::restore();
     // stop capturing and handling mouse clicks
     execute!(stdout(), DisableMouseCapture)?;
+    // report whatever panicked while the terminal was not there to report it on
+    for report in tasks::released() {
+        eprintln!("{report}");
+    }
     // handle any errors here instead of returning it so it can be converted
     // to a nice eyre error
     result?;

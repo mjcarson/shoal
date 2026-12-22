@@ -938,17 +938,21 @@ impl Deployment {
             for line in caches.lines() {
                 let mut parts = line.split('\t');
                 match (parts.next(), parts.next(), parts.next(), parts.next()) {
-                    (Some("nohdparm"), Some(path), _, _) => bail!(
-                        "{}'s device {path} is on a disk the kernel calls rotational, and the host has \
-                         no hdparm to turn its write cache off; install it, or write write_cache: on",
-                        node.name
-                    ),
-                    (Some("cache"), Some(path), Some(disk), Some(state)) if state != "write through" => bail!(
-                        "{}'s device {path} is on {disk}, which the kernel calls rotational, and its write \
-                         cache still says {state:?} after hdparm -W0 and a rescan; turn it off, or write \
-                         write_cache: on",
-                        node.name
-                    ),
+                    (Some("nohdparm"), Some(path), _, _) => {
+                        bail!(
+                            "{}'s device {path} is on a disk the kernel calls rotational, and the host has \
+                             no hdparm to turn its write cache off; install it, or write write_cache: on",
+                            node.name
+                        );
+                    }
+                    (Some("cache"), Some(path), Some(disk), Some(state)) if state != "write through" => {
+                        bail!(
+                            "{}'s device {path} is on {disk}, which the kernel calls rotational, and its write \
+                             cache still says {state:?} after hdparm -W0 and a rescan; turn it off, or write \
+                             write_cache: on",
+                            node.name
+                        );
+                    }
                     (Some("cache"), Some(path), Some(disk), Some(_)) => step(
                         Some(&node.name),
                         &format!("the write cache of {disk}, under {path}, is off and kept off at boot"),

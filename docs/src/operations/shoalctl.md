@@ -148,17 +148,21 @@ path is exactly what it would be without it.
 ```rust
 pub enum AppEvent<S: QuerySupport> {
     Terminal(Event),
-    QueryResult { tab_id: Uuid, table_name: S::TableNames, result: QueryResult<S> },
+    QueryResult { tab_id: Uuid, alive: Arc<AtomicBool>, table: String, result: QueryResult<S> },
+    ScanPage { tab_id: Uuid, alive: Arc<AtomicBool>, rows: Result<Vec<Vec<String>>, String>, done: bool },
     ClusterFrame { tab_id: Uuid, model: Result<cluster::ClusterModel, String> },
+    Followed { tab_id: Uuid, op: Uuid, record: Result<(Vec<String>, bool), String> },
     AdminOutcome { tab_id: Uuid, outcome: Result<Vec<String>, String>, follow: Option<(Uuid, cluster::Follow)> },
 }
 ```
 
-`shoalctl/src/lib.rs:77-103`
+`shoalctl/src/lib.rs`
 
 Terminal input, query results and the cluster tab's frames and outcomes arrive on one channel, so the UI never blocks on a query.
-Queries run as background tokio tasks and post results back tagged with the tab's `Uuid`
-(`app.rs:444`).
+Queries run as background tokio tasks and post results back tagged with the tab's `Uuid`, and with the query's own
+flag, so an answer to a query the tab has since replaced is dropped. While one runs, the rows before it stay up under
+`Results (reading Movie...)`. A panic in a task is shown as its tab's error, and its report is printed once the UI exits
+(`shoalctl/src/tasks.rs`).
 
 Panes are managed by `ratatui-hypertile`, giving a tiling layout with multiple independent
 query tabs.
@@ -693,15 +697,17 @@ view.
 ~~`TabState::next` and `TabState::prev` are dead code (`components/tab.rs`).~~ They are the next and previous tab actions
 since 2026-12-22 ([keys](#keys)).
 
-`Tab::submit_query` still `tokio::spawn`s the query and then immediately `.await`s the join
-handle (`tab.rs:153-159`), so the spawn buys nothing and the UI blocks for the round trip.
+~~`Tab::submit_query` still `tokio::spawn`s the query and then immediately `.await`s the join
+handle, so the spawn buys nothing and the UI blocks for the round trip.~~ A query runs on a task of its own since
+2026-12-22 ([24](../appendix/resolved/shoalctl-panic.md#the-second-half-a-query-held-the-ui-for-its-round-trip)).
 
 Insert mode does nothing: result rows cannot be edited yet, in any session, and the query bar is edited by focusing it.
 
 There are two doctests — the crate-level example (`lib.rs`), which is compile-only (`no_run`),
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 34 tests, `grid.rs`, 11, and `scan_view.rs`, 2, that drive a tab the way the key handler does and
-render into a `TestBackend`, and `keymap.rs`, ~~12~~ 13, and `guard.rs`, 5, that send a whole `App` a terminal's events. None of them needs a server
+render into a `TestBackend`, and `keymap.rs`, ~~12~~ 13, and `guard.rs`, 5, that send a whole `App` a terminal's events, and `query_task.rs`, 4, and `task_panic.rs`, 2, that run its
+event loop. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -737,8 +743,8 @@ rows.
   [F160](../features/shql-list.md), its paging not driven by hand, and neither is completed. An
   ordered `SCAN <table> UNDER ..` pages a declared order's placement value the same way since
   [F169](../features/shql-ordered-scan.md), 200 entries or rows a page, uncompleted and undriven by hand too.
-- Dead `next`/`prev` methods.
-- The query round trip blocks the UI despite being spawned.
+- ~~Dead `next`/`prev` methods.~~ ~~The query round trip blocks the UI despite being spawned.~~ Neither since 2026-12-22.
+- A running query cannot be cancelled by a key, and does not say how long it has run.
 - No connection retry or reconnect if the server goes away; a cluster tab whose poll fails
   keeps drawing its last model and says the poll failed.
 - The cluster tab shows the node the connection reached: `Replication` is that node's own

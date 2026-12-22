@@ -19,8 +19,10 @@ use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
 
 use crate::AppEvent;
+use crate::app::QueryResult;
 use crate::guard::{self, Access, Step, WriteKind};
 use crate::keymap::Action;
+use crate::tasks;
 use shoaladm::cluster::{ClusterAction, ClusterModel, Follow};
 
 mod completion;
@@ -56,6 +58,8 @@ pub struct ClusterState {
     pub pending: Option<ClusterAction>,
     /// The operation being followed by its record, if one is
     pub following: Option<(Uuid, Follow)>,
+    /// Whether that record is being read, so a slow node is asked for it once at a time
+    pub reading: bool,
     /// The lines the follow-up last rendered, drawn under the model
     pub outcome: Vec<String>,
     /// Whether the poller should keep going; cleared when the tab closes
@@ -357,6 +361,8 @@ pub struct Tab<S: QuerySupport> {
     pub grid: Option<Grid>,
     /// The grid of a scan that has yet to answer, shown once its first page comes
     opening: Option<Grid>,
+    /// Whether what this tab runs has yet to answer, `content` saying what that is
+    waiting: bool,
     /// The text to display where there are no rows: a message, or a cluster tab's frames
     pub content: String,
     /// The error to display under the query, which is cleared by any edit to it
@@ -391,6 +397,7 @@ impl<S: QuerySupport> Tab<S> {
         self.grid = Some(grid);
         // no scan's page may be added to these
         self.opening = None;
+        self.waiting = false;
         self.scan = ScanView::default();
         self.error = None;
     }
@@ -403,6 +410,7 @@ impl<S: QuerySupport> Tab<S> {
     pub fn show_text(&mut self, text: String) {
         self.grid = None;
         self.opening = None;
+        self.waiting = false;
         self.scan = ScanView::default();
         self.content = text;
         self.scroll_y = 0;
@@ -452,14 +460,54 @@ impl<S: QuerySupport> Tab<S> {
     /// * `grid` - The grid its pages go in
     /// * `waiting` - What to say until the first comes
     fn open(&mut self, grid: Grid, waiting: String) {
-        // a view of its own, so a page of the scan before it is told apart and dropped
-        self.scan.stop();
-        self.scan = ScanView::started();
+        self.wait(waiting);
         self.opening = Some(grid.capped());
+    }
+
+    /// Start waiting for an answer, the rows before it left up until it comes
+    ///
+    /// # Arguments
+    ///
+    /// * `waiting` - What to say until then
+    fn wait(&mut self, waiting: String) {
+        // a view of its own, so what is left of whatever ran before it is told apart and dropped
+        self.halt();
+        self.scan = ScanView::started();
+        self.waiting = true;
         self.content = waiting;
         self.error = None;
         self.scroll_y = 0;
         self.scroll_x = 0;
+    }
+
+    /// Stop whatever this tab is running, nothing it has yet to answer waited for any more
+    fn halt(&mut self) {
+        self.scan.stop();
+        self.opening = None;
+        // what was being waited for is no answer to leave up
+        if std::mem::take(&mut self.waiting) {
+            self.content.clear();
+        }
+    }
+
+    /// Show why this tab's query, or its scan, came to nothing, under the rows there are
+    ///
+    /// # Arguments
+    ///
+    /// * `error` - What to say
+    pub fn show_failure(&mut self, error: &str) {
+        self.halt();
+        self.error = Some(QueryError::plain(format!("Error: {error}")));
+    }
+
+    /// Whether a flag is that of what this tab is running, rather than of what it ran before or stopped
+    ///
+    /// # Arguments
+    ///
+    /// * `alive` - The flag an answer came with
+    #[must_use]
+    pub fn runs(&self, alive: &Arc<std::sync::atomic::AtomicBool>) -> bool {
+        Arc::ptr_eq(alive, &self.scan.alive) && alive.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Show a page of this tab's scan under the pages before it, the rows on its screen kept where they are as
@@ -478,6 +526,7 @@ impl<S: QuerySupport> Tab<S> {
                 if let Some(opened) = self.opening.take() {
                     self.grid = Some(opened);
                 }
+                self.waiting = false;
                 if let Some(grid) = &mut self.grid {
                     grid.push(rows);
                 }
@@ -485,12 +534,7 @@ impl<S: QuerySupport> Tab<S> {
                 self.error = None;
             }
             // the rows handed out so far stay, under the refusal that ended the scan
-            Err(error) => {
-                self.opening = None;
-                // with none handed out there is nothing left to wait for
-                self.content.clear();
-                self.error = Some(QueryError::plain(format!("Error: {error}")));
-            }
+            Err(error) => self.show_failure(&error),
         }
     }
 
@@ -509,10 +553,10 @@ impl<S: QuerySupport> Tab<S> {
         }
     }
 
-    /// What this tab is waiting for the first page of, if it is
+    /// What this tab is waiting for the answer or the first page of, if it is
     #[must_use]
     pub fn waiting(&self) -> Option<&str> {
-        self.opening.as_ref().map(|_| self.content.as_str())
+        self.waiting.then_some(self.content.as_str())
     }
 }
 
@@ -549,6 +593,7 @@ where
             label: label.into(),
             grid: None,
             opening: None,
+            waiting: false,
             content: String::new(),
             error: None,
             query: String::new(),
@@ -736,17 +781,17 @@ where
         self.refresh_completions(false);
     }
 
-    /// Try to submit the current query
+    /// Try to submit the current query, which runs on a task of its own and posts what comes of it
     ///
     /// # Arguments
     ///
     /// * `shoal` - The client to send through
     /// * `app_tx` - Where the answer goes
     /// * `access` - Whether the session may write
-    pub async fn submit_query(
+    pub fn submit_query(
         &mut self,
         shoal: &Arc<Shoal<S>>,
-        app_tx: &mut AsyncSender<AppEvent<S>>,
+        app_tx: &AsyncSender<AppEvent<S>>,
         access: &Access,
     ) where
         S: 'static,
@@ -762,8 +807,8 @@ where
             self.submit_action(shoal, app_tx, access);
             return;
         }
-        // whatever this tab was scanning, it is scanning no longer
-        self.scan.stop();
+        // whatever this tab was running, it is running no longer
+        self.halt();
         // a LIST is a statement of its own, a bucket's objects shown a page at a time as a scan's rows
         // are (F160)
         if parser::is_list(&self.query) {
@@ -775,13 +820,14 @@ where
                 }
             };
             self.open_list(&list);
-            tokio::task::spawn(run_list::<S>(
+            let pages = run_list::<S>(
                 shoal.clone(),
                 self.id,
                 list,
                 self.scan.clone(),
                 app_tx.clone(),
-            ));
+            );
+            tasks::spawn(pages, self.lost_pages(app_tx));
             return;
         }
         // an ordered SCAN of a declared order, its entries or rows shown a page at a time as a scan's (F169)
@@ -794,13 +840,14 @@ where
                 }
             };
             self.open_ordered(&ordered);
-            tokio::task::spawn(run_ordered::<S>(
+            let pages = run_ordered::<S>(
                 shoal.clone(),
                 self.id,
                 self.query.clone(),
                 self.scan.clone(),
                 app_tx.clone(),
-            ));
+            );
+            tasks::spawn(pages, self.lost_pages(app_tx));
             return;
         }
         // a SCAN is a statement of its own, shown a page at a time
@@ -813,13 +860,14 @@ where
                 }
             };
             self.open_scan(&scan);
-            tokio::task::spawn(run_scan::<S>(
+            let pages = run_scan::<S>(
                 shoal.clone(),
                 self.id,
                 scan,
                 self.scan.clone(),
                 app_tx.clone(),
-            ));
+            );
+            tasks::spawn(pages, self.lost_pages(app_tx));
             return;
         }
         // try to parse our query
@@ -832,20 +880,73 @@ where
                 return;
             }
         };
-        // Get the table name from the query
-        let table_name = S::query_table_name(&query);
-        // Get the current tab ID
-        let tab = self.id;
-        // clone our shoal client
-        let shoal = shoal.clone();
-        // clone our event sender channel
-        let app_tx = app_tx.clone();
-        // start a task to execute this query
-        tokio::task::spawn(async move {
-            query_bar::run::<S>(shoal, tab, table_name, query, app_tx).await
-        })
-        .await
-        .unwrap();
+        // run it off the loop, which draws and takes keys meanwhile
+        let table = S::query_table_name(&query).to_string();
+        self.start_query(table, query_bar::run::<S>(shoal.clone(), query), app_tx);
+    }
+
+    /// Run a query on a task of its own, the rows before it left up until it answers
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The name of the table the query reads
+    /// * `work` - The query's round trip
+    /// * `app_tx` - Where what comes of it goes
+    pub fn start_query<W>(&mut self, table: String, work: W, app_tx: &AsyncSender<AppEvent<S>>)
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+        W: Future<Output = QueryResult<S>> + Send + 'static,
+    {
+        self.wait(format!("reading {table}..."));
+        // what posts the query's answer, whether it is one or a panic
+        let (tab_id, alive, app_tx) = (self.id, self.scan.alive.clone(), app_tx.clone());
+        let post = move |result| async move {
+            // with the UI gone there is nobody to tell
+            let _ = app_tx
+                .send(AppEvent::QueryResult {
+                    tab_id,
+                    alive,
+                    table,
+                    result,
+                })
+                .await;
+        };
+        let answered = post.clone();
+        tasks::spawn(
+            async move { answered(work.await).await },
+            move |said| post(QueryResult::Panicked(said)),
+        );
+    }
+
+    /// What ends this tab's scan if the task reading its pages panics
+    ///
+    /// # Arguments
+    ///
+    /// * `app_tx` - Where the scan's end goes
+    fn lost_pages(
+        &self,
+        app_tx: &AsyncSender<AppEvent<S>>,
+    ) -> impl FnOnce(String) -> futures::future::BoxFuture<'static, ()> + Send + 'static
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+    {
+        let (tab_id, alive, app_tx) = (self.id, self.scan.alive.clone(), app_tx.clone());
+        move |said| {
+            Box::pin(async move {
+                let _ = app_tx
+                    .send(AppEvent::ScanPage {
+                        tab_id,
+                        alive,
+                        rows: Err(said),
+                        done: true,
+                    })
+                    .await;
+            })
+        }
     }
 }
 
@@ -891,7 +992,12 @@ where
         let shoal = shoal.clone();
         let app_tx = app_tx.clone();
         let id = tab.id;
-        tokio::task::spawn(async move {
+        // a poller that panicked polls no more, which the tab says over the last frames it drew
+        let lost = app_tx.clone();
+        let panicked = move |said| async move {
+            let _ = lost.send(AppEvent::ClusterFrame { tab_id: id, model: Err(said) }).await;
+        };
+        let polling = async move {
             // the leader's client, once a poll has found it, for the figures only it holds
             let mut leader = None;
             while alive.load(std::sync::atomic::Ordering::SeqCst) {
@@ -912,7 +1018,8 @@ where
                 }
                 tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             }
-        });
+        };
+        tasks::spawn(polling, panicked);
         tab
     }
 
@@ -948,7 +1055,7 @@ where
     /// * `shoal` - The client to send through
     /// * `app_tx` - Where the outcome goes
     /// * `access` - Whether the session may write
-    fn submit_action(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &mut AsyncSender<AppEvent<S>>, access: &Access)
+    fn submit_action(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>, access: &Access)
     where
         S: 'static,
         S::QueryKinds: Send,
@@ -1028,7 +1135,18 @@ where
         let is_status = matches!(action, ClusterAction::Status { .. });
         // a retry is followed by the record of the restore it retries
         let followed = action.followed(op);
-        tokio::task::spawn(async move {
+        // an operation whose task panicked may still have been sent, so its panic is all there is to say
+        let lost = app_tx.clone();
+        let panicked = move |said| async move {
+            let _ = lost
+                .send(AppEvent::AdminOutcome {
+                    tab_id: id,
+                    outcome: Err(said),
+                    follow: None,
+                })
+                .await;
+        };
+        let sending = async move {
             let outcome = send_admin::<S>(&shoal, op, version, kind, follow, is_status).await;
             let follow_up = match &outcome {
                 Ok(_) if follow != Follow::None && !is_status => Some((followed, follow)),
@@ -1041,7 +1159,8 @@ where
                     follow: follow_up,
                 })
                 .await;
-        });
+        };
+        tasks::spawn(sending, panicked);
     }
 }
 

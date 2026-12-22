@@ -8,7 +8,8 @@ use crossterm::event::{
 };
 use futures::StreamExt;
 use kanal::{AsyncReceiver, AsyncSender};
-use ratatui::{DefaultTerminal, Frame};
+use ratatui::backend::Backend;
+use ratatui::{DefaultTerminal, Frame, Terminal};
 use ratatui_hypertile::{Hypertile, HypertileAction, PaneId};
 use shoal::client::{Errors, Shoal, ShoalResponse};
 use shoal::traits::QuerySupport;
@@ -24,6 +25,7 @@ use crate::components::{
 use crate::guard::Access;
 use crate::keymap::{Action, Chord, Context, Keymap, Resolved, written};
 use crate::settings::Settings;
+use crate::tasks;
 
 /// The result of a query execution
 pub enum QueryResult<S: QuerySupport> {
@@ -31,6 +33,8 @@ pub enum QueryResult<S: QuerySupport> {
     Response(ShoalResponse<S>),
     /// Query failed with an error
     Error(Errors),
+    /// The query's own task panicked, and what it said
+    Panicked(String),
 }
 
 /// The current mode of the application
@@ -237,16 +241,18 @@ where
 
     /// Handle an incoming terminal event
     ///
-    /// Dispatches key presses and mouse clicks to the appropriate handlers.
+    /// Dispatches key presses and mouse clicks to the appropriate handlers. This is no `async fn`, and nor
+    /// is anything else the event loop handles an event with, so none of them can wait on a node: what does
+    /// is started by [`tasks::spawn`] and posts an event of its own.
     ///
     /// # Arguments
     ///
     /// * `event` - The terminal event to process
-    pub async fn handle_event(&mut self, event: Event) {
+    pub fn handle_event(&mut self, event: Event) {
         match event {
             // handle key press events
             Event::Key(key) if key.kind == KeyEventKind::Press => {
-                self.handle_key(key).await;
+                self.handle_key(key);
             }
             // handle mouse click events (work in any mode)
             Event::Mouse(mouse) => match mouse.kind {
@@ -271,10 +277,10 @@ where
     /// # Arguments
     ///
     /// * `key` - The key that was pressed
-    async fn handle_key(&mut self, key: KeyEvent) {
+    fn handle_key(&mut self, key: KeyEvent) {
         let contexts = self.contexts();
         match self.keymap.resolve(&contexts, &mut self.pending, key) {
-            Resolved::Action(action) => self.perform(action).await,
+            Resolved::Action(action) => self.perform(action),
             // text goes to the query
             Resolved::Typed(c) => {
                 if let Some(tab) = self.tabs.get_active_mut() {
@@ -320,7 +326,7 @@ where
     /// # Arguments
     ///
     /// * `action` - The action to do
-    pub async fn perform(&mut self, action: Action) {
+    pub fn perform(&mut self, action: Action) {
         match action {
             // the keys were forgotten as this was resolved
             Action::CancelKeys => {}
@@ -333,11 +339,11 @@ where
             Action::EnterInsert => self.mode = Mode::Insert,
             Action::LeaveInsert => self.mode = Mode::Normal,
             // run the query, or preview the operation, that the box holds
-            Action::RunQuery => self.submit().await,
+            Action::RunQuery => self.submit(),
             // an operation is only sent if one was previewed
             Action::SendPreviewed => {
                 if self.tabs.get_active().is_some_and(|tab| tab.cluster.pending.is_some()) {
-                    self.submit().await;
+                    self.submit();
                 }
             }
             // add a new tab
@@ -379,9 +385,9 @@ where
     }
 
     /// Submit what the active tab's query box holds
-    async fn submit(&mut self) {
+    fn submit(&mut self) {
         if let Some(tab) = self.tabs.get_active_mut() {
-            tab.submit_query(&self.shoal, &mut self.app_tx, &self.access).await;
+            tab.submit_query(&self.shoal, &self.app_tx, &self.access);
         }
     }
 
@@ -422,27 +428,36 @@ where
     /// Handle a single query result
     ///
     /// Called by the main event loop when a query result is received.
+    ///
+    /// # Arguments
+    ///
+    /// * `tab_id` - The tab
+    /// * `alive` - The flag of the query this is the result of
+    /// * `table` - The name of the table the query reads
+    /// * `result` - What came of it
     pub fn handle_result(
         &mut self,
         tab_id: Uuid,
-        table_name: S::TableNames,
+        alive: &Arc<std::sync::atomic::AtomicBool>,
+        table: &str,
         result: QueryResult<S>,
     ) {
-        // Find the tab with matching tab_id
-        if let Some(tab) = self.tabs.tabs.iter_mut().find(|t| t.id == tab_id) {
+        // Find the tab with matching tab_id, unless it has since run another query
+        if let Some(tab) = self.tabs.tabs.iter_mut().find(|t| t.id == tab_id && t.runs(alive)) {
             match result {
                 QueryResult::Response(response) => {
                     // rows go in a grid, and anything else is shown as it reads
                     match response.format_response() {
-                        Some((headers, rows)) => tab.show_rows(&table_name.to_string(), &headers, rows),
-                        None => tab.show_text(format!("[{}] {:?}", table_name, response)),
+                        Some((headers, rows)) => tab.show_rows(table, &headers, rows),
+                        None => tab.show_text(format!("[{table}] {response:?}")),
                     }
                 }
                 QueryResult::Error(error) => {
                     // a server error has nothing in the query to point at, and arrives as
                     // pretty printed debug output that the error box has to flatten
-                    tab.error = Some(QueryError::plain(format!("Error: {error:?}")));
+                    tab.show_failure(&format!("{error:?}"));
                 }
+                QueryResult::Panicked(said) => tab.show_failure(&said),
             }
         }
     }
@@ -466,20 +481,20 @@ where
             return;
         };
         // a page of a scan the tab has since replaced or stopped is not this view's
-        if !std::sync::Arc::ptr_eq(alive, &tab.scan.alive) || !alive.load(std::sync::atomic::Ordering::SeqCst) {
+        if !tab.runs(alive) {
             return;
         }
         // its rows under the rows before them, the grid kept to its cap (O177)
         tab.show_scan_page(rows, done);
     }
 
-    /// Draw a cluster tab's frames, and read the record it follows once more
+    /// Draw a cluster tab's frames, and start reading the record it follows once more
     ///
     /// # Arguments
     ///
     /// * `tab_id` - The tab
     /// * `model` - The model the poll built, or why it could not
-    async fn handle_cluster_frame(
+    fn handle_cluster_frame(
         &mut self,
         tab_id: Uuid,
         model: Result<shoaladm::cluster::ClusterModel, String>,
@@ -495,16 +510,50 @@ where
             Err(error) => tab.cluster.poll_error = Some(error),
         }
         // an operation being followed is read at the same cadence, until its record is done
-        if let Some((op, follow)) = tab.cluster.following {
-            match shoaladm::cluster::follow_once::<S>(&self.shoal, op, follow).await {
-                Ok((lines, done)) => {
-                    tab.cluster.outcome = lines;
-                    if done {
-                        tab.cluster.following = None;
-                    }
+        // but not again while it is still being read
+        if let Some((op, follow)) = tab.cluster.following
+            && !tab.cluster.reading
+        {
+            tab.cluster.reading = true;
+            let shoal = self.shoal.clone();
+            // what posts the record, or a panic reading it
+            let app_tx = self.app_tx.clone();
+            let post = move |record| async move {
+                let _ = app_tx.send(AppEvent::Followed { tab_id, op, record }).await;
+            };
+            let read = post.clone();
+            tasks::spawn(
+                async move { read(shoaladm::cluster::follow_once::<S>(&shoal, op, follow).await).await },
+                move |said| post(Err(said)),
+            );
+        }
+        tab.redraw_cluster();
+    }
+
+    /// Draw the record of the operation a cluster tab follows, as it was last read
+    ///
+    /// # Arguments
+    ///
+    /// * `tab_id` - The tab
+    /// * `op` - The operation the record is of
+    /// * `record` - The lines to show and whether the record is done, or why it could not be read
+    fn handle_followed(&mut self, tab_id: Uuid, op: Uuid, record: Result<(Vec<String>, bool), String>) {
+        let Some(tab) = self.tabs.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        tab.cluster.reading = false;
+        // a record read for an operation the tab has since stopped following is not drawn over the next's
+        if tab.cluster.following.is_none_or(|(followed, _)| followed != op) {
+            return;
+        }
+        match record {
+            Ok((lines, done)) => {
+                tab.cluster.outcome = lines;
+                if done {
+                    tab.cluster.following = None;
                 }
-                Err(error) => tab.cluster.outcome = vec![format!("following {op}: {error}")],
             }
+            Err(error) => tab.cluster.outcome = vec![format!("following {op}: {error}")],
         }
         tab.redraw_cluster();
     }
@@ -667,51 +716,63 @@ where
     pub async fn start(&mut self, terminal: &mut DefaultTerminal) -> std::io::Result<()> {
         // Spawn the terminal event forwarder (sends terminal events to event channel)
         tokio::spawn(terminal_event_forwarder::<S>(self.app_tx.clone()));
+        self.drive(terminal).await
+    }
+
+    /// Where the events this handles are sent
+    pub fn events(&self) -> AsyncSender<AppEvent<S>> {
+        self.app_tx.clone()
+    }
+
+    /// Handle events and draw after each, until the user has asked to exit
+    ///
+    /// The only thing this awaits is the next event.
+    ///
+    /// # Arguments
+    ///
+    /// * `terminal` - The terminal to draw on
+    pub async fn drive<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<(), B::Error> {
         // draw an initial frame until we get an event to handle
         terminal.draw(|frame| self.render(frame))?;
-        // keep handling events until we get an exit event
-        while !self.should_quit {
-            match self.app_rx.recv().await {
-                Ok(event) => {
-                    match event {
-                        AppEvent::Terminal(terminal_event) => {
-                            self.handle_event(terminal_event).await;
-                        }
-                        AppEvent::QueryResult {
-                            tab_id,
-                            table_name,
-                            result,
-                        } => {
-                            self.handle_result(tab_id, table_name, result);
-                        }
-                        AppEvent::ClusterFrame { tab_id, model } => {
-                            self.handle_cluster_frame(tab_id, model).await;
-                        }
-                        AppEvent::ScanPage {
-                            tab_id,
-                            alive,
-                            rows,
-                            done,
-                        } => {
-                            self.handle_scan_page(tab_id, &alive, rows, done);
-                        }
-                        AppEvent::AdminOutcome {
-                            tab_id,
-                            outcome,
-                            follow,
-                        } => {
-                            self.handle_admin_outcome(tab_id, outcome, follow);
-                        }
-                    }
-                    // Redraw after handling any event
-                    terminal.draw(|frame| self.render(frame))?;
-                }
-                Err(_) => {
-                    // Channel closed, exit
-                    break;
-                }
-            }
-        }
+        // keep handling events until we get an exit event, or there are none to come
+        while !self.should_quit && self.step(terminal).await? {}
         Ok(())
+    }
+
+    /// Wait for one event, handle it and draw, returning whether there may be another
+    ///
+    /// # Arguments
+    ///
+    /// * `terminal` - The terminal to draw on
+    pub async fn step<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<bool, B::Error> {
+        // with the channel closed there is nothing more to handle
+        let Ok(event) = self.app_rx.recv().await else {
+            return Ok(false);
+        };
+        match event {
+            AppEvent::Terminal(terminal_event) => self.handle_event(terminal_event),
+            AppEvent::QueryResult {
+                tab_id,
+                alive,
+                table,
+                result,
+            } => self.handle_result(tab_id, &alive, &table, result),
+            AppEvent::ClusterFrame { tab_id, model } => self.handle_cluster_frame(tab_id, model),
+            AppEvent::Followed { tab_id, op, record } => self.handle_followed(tab_id, op, record),
+            AppEvent::ScanPage {
+                tab_id,
+                alive,
+                rows,
+                done,
+            } => self.handle_scan_page(tab_id, &alive, rows, done),
+            AppEvent::AdminOutcome {
+                tab_id,
+                outcome,
+                follow,
+            } => self.handle_admin_outcome(tab_id, outcome, follow),
+        }
+        // Redraw after handling any event
+        terminal.draw(|frame| self.render(frame))?;
+        Ok(true)
     }
 }

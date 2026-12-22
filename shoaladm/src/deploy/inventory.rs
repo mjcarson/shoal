@@ -966,8 +966,12 @@ impl Inventory {
             });
             match millis {
                 Some(millis) if millis >= 100 => {}
-                Some(_) => bail!("failover is {failover:?}; the engine needs at least 100ms"),
-                None => bail!("failover is {failover:?}; write it as 1500ms, 2s or 1m"),
+                Some(_) => {
+                    bail!("failover is {failover:?}; the engine needs at least 100ms");
+                }
+                None => {
+                    bail!("failover is {failover:?}; write it as 1500ms, 2s or 1m");
+                }
             }
         }
         // a WAL commit delay wherever it is set: a duration the engine reads, at most its 10ms
@@ -992,8 +996,12 @@ impl Inventory {
             });
             match millis {
                 Some(millis) if millis <= 10 => {}
-                Some(_) => bail!("wal_commit_delay of {level} is {delay:?}; the engine takes at most 10ms"),
-                None => bail!("wal_commit_delay of {level} is {delay:?}; write it as 3ms"),
+                Some(_) => {
+                    bail!("wal_commit_delay of {level} is {delay:?}; the engine takes at most 10ms");
+                }
+                None => {
+                    bail!("wal_commit_delay of {level} is {delay:?}; write it as 3ms");
+                }
             }
         }
         // a group name is a key an operator types, so it is held to the cluster name's alphabet

@@ -141,8 +141,7 @@ fn read_only() -> Access {
 /// * `app` - The UI
 /// * `code` - The key
 async fn press(app: &mut App<GuardDbClient>, code: KeyCode) {
-    app.handle_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)))
-        .await;
+    app.handle_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
 }
 
 /// Type a line into the query box
