@@ -299,20 +299,68 @@ impl KeyEncodings {
 
     /// Only the names of some identities, in the order they were kept
     ///
+    /// Names that hold together are in order of their identities, as [`KeyEncodings::in_order`] leaves them
+    /// and as [`KeyEncodings::covers`] requires, so each identity kept is found by a search and only its own
+    /// names are read: narrowing n names to k identities reads about k log n identities and the k identities'
+    /// names, never all n. A table parks each partition a get reads from disk as a get of that partition
+    /// alone, narrowed to its one identity, which once read every name of the get for each: a get of 1,000
+    /// archived partitions read a million names, 40 µs a partition in a debug build and 1.2 µs in release
+    /// ([O226](../../../docs/src/appendix/optimizations.md#o226-a-get-of-archived-partitions-loads-22-times-slower-in-a-debug-build-than-at-resolved-338-about-15-in-release)).
+    ///
+    /// Names whose identities are out of order cover nothing; narrowed, they keep only the names a search of
+    /// them finds, each a name they held, so a narrowing never names a key its query did not.
+    ///
     /// # Arguments
     ///
     /// * `ids` - The identities kept
     #[must_use]
     pub fn narrowed(&self, ids: &[u64]) -> Self {
-        // the identities kept, searched rather than scanned once there are a few
-        let mut kept: Vec<u64> = ids.to_vec();
-        kept.sort_unstable();
-        kept.dedup();
-        let mut narrowed = KeyEncodings::default();
-        for at in 0..self.ids.len() {
-            // a name of an identity kept, where it lies whole
-            if let (Some(id), Some(name)) = (self.ids.get(at), self.name(at)) {
-                if kept.binary_search(id).is_ok() {
+        // the identities kept, in order once each: borrowed where they are already, as a parked get's one is
+        let sorted: Vec<u64>;
+        let kept: &[u64] = if ids.windows(2).all(|pair| pair[0] < pair[1]) {
+            ids
+        } else {
+            let mut owned = ids.to_vec();
+            owned.sort_unstable();
+            owned.dedup();
+            sorted = owned;
+            &sorted
+        };
+        // where an identity's names lie, the run of it a search of the ordered identities finds
+        let run = |id: u64| {
+            let first = self.ids.partition_point(|named| *named < id);
+            let last = first + self.ids[first..].partition_point(|named| *named == id);
+            first..last
+        };
+        // the bytes a run of names spans, from where the name before it ends to where its last ends, and
+        // never more than the buffer holds whatever the ends say
+        let span = |run: std::ops::Range<usize>| -> usize {
+            // where the name at a place ends, and nothing before the first
+            let end_of = |at: Option<usize>| at.and_then(|at| self.ends.get(at)).map_or(0, |end| *end as usize);
+            if run.is_empty() {
+                return 0;
+            }
+            let (start, end) = (end_of(run.start.checked_sub(1)), end_of(Some(run.end - 1)));
+            end.saturating_sub(start).min(self.bytes.len())
+        };
+        // the buffers sized for every kept name, so each is allocated once
+        let count = kept.iter().map(|id| run(*id).len()).sum();
+        let spanned = kept
+            .iter()
+            .map(|id| span(run(*id)))
+            .sum::<usize>()
+            .min(self.bytes.len());
+        let mut narrowed = KeyEncodings {
+            ids: Vec::with_capacity(count),
+            ends: Vec::with_capacity(count),
+            bytes: Vec::with_capacity(spanned),
+        };
+        for id in kept {
+            for at in run(*id) {
+                // a name of an identity kept, where it lies whole
+                #[cfg(test)]
+                tests::NAMES_READ.with(|read| read.set(read.get() + 1));
+                if let Some(name) = self.name(at) {
                     narrowed.push(*id, name);
                 }
             }
@@ -356,6 +404,24 @@ impl KeyNamesSupport for KeyEncodings {
 #[cfg(test)]
 mod tests {
     use super::{KeyEncodings, KeyNamesSupport};
+    use std::cell::Cell;
+
+    thread_local! {
+        /// How many names this thread's narrowings have read, so a test can count a narrowing's work (O226)
+        pub(super) static NAMES_READ: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The names a narrowing reads, from nothing
+    ///
+    /// # Arguments
+    ///
+    /// * `narrowing` - The narrowing counted
+    fn names_read<T>(narrowing: impl FnOnce() -> T) -> (T, usize) {
+        // counted from nothing, on this thread
+        NAMES_READ.with(|read| read.set(0));
+        let narrowed = narrowing();
+        (narrowed, NAMES_READ.with(Cell::get))
+    }
 
     /// Names are put in order of their identities and bytes, each exact repeat dropped, and a row is
     /// named by any name of its identity, whichever came first
@@ -397,6 +463,67 @@ mod tests {
         assert!(narrowed.names(9, b"\x00\x02n") && !narrowed.names(3, b"\x00\x00c"));
         // and narrowed to nothing, nothing
         assert!(names.narrowed(&[]).is_empty());
+    }
+
+    /// Narrowing reads only the names of the identities kept, each found by a search, never every name: a
+    /// get of 1,000 archived partitions, narrowed to each of its identities in turn as it parked them, read a
+    /// million names (O226)
+    #[test]
+    fn narrowing_reads_only_the_names_of_the_identities_kept() {
+        // ten thousand keys' names, one an identity, and a second key colliding at 5,000
+        let mut names = KeyEncodings::default();
+        for id in 0..10_000u64 {
+            names.push(id, &id.to_be_bytes());
+        }
+        names.push(5_000, b"\x00\x01other");
+        let names = names.in_order();
+        // narrowed to one identity, as a parked get is, it reads that identity's two names alone
+        let (one, read) = names_read(|| names.narrowed(&[5_000]));
+        assert_eq!(read, 2, "narrowing to one identity read {read} names");
+        assert_eq!(one.len(), 2);
+        assert!(one.covers(&[5_000]));
+        assert!(one.names(5_000, &5_000u64.to_be_bytes()) && one.names(5_000, b"\x00\x01other"));
+        // narrowed to a shard's share, asked out of order with a repeat and an identity no name has, it reads
+        // the three kept names alone
+        let (share, read) = names_read(|| names.narrowed(&[9_999, 3, 12_000, 3, 7]));
+        assert_eq!(read, 3, "narrowing to three identities read {read} names");
+        assert!(share.covers(&[3, 7, 9_999]) && !share.covers(&[12_000]) && !share.covers(&[5_000]));
+    }
+
+    /// Narrowing names that hold together keeps exactly what a scan of every name kept, as narrowing did
+    /// before O226, whatever identities collide and whichever are asked for
+    #[test]
+    fn narrowing_keeps_what_a_scan_of_every_name_kept() {
+        // the scan narrowing was before O226: every name, in the order it lies, kept where its identity is
+        let scanned = |names: &KeyEncodings, ids: &[u64]| {
+            let mut narrowed = KeyEncodings::default();
+            for at in 0..names.ids.len() {
+                if let (Some(id), Some(name)) = (names.ids.get(at), names.name(at)) {
+                    if ids.contains(id) {
+                        narrowed.push(*id, name);
+                    }
+                }
+            }
+            narrowed
+        };
+        // names of a few identities, often colliding, some empty, from a fixed generator so a failure repeats
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            state >> 33
+        };
+        for _ in 0..500 {
+            let mut names = KeyEncodings::default();
+            for _ in 0..next() % 64 {
+                let id = next() % 32;
+                let key: Vec<u8> = (0..next() % 4).map(|_| (next() % 3) as u8).collect();
+                names.push(id, &key);
+            }
+            let names = names.in_order();
+            // identities asked for in any order, repeats and identities no name has among them
+            let kept: Vec<u64> = (0..next() % 10).map(|_| next() % 40).collect();
+            assert_eq!(names.narrowed(&kept), scanned(&names, &kept), "{names:?} narrowed to {kept:?}");
+        }
     }
 
     /// Names whose buffers do not hold together cover nothing and name nothing, and never panic

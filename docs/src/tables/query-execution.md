@@ -256,7 +256,11 @@ should answer now — in two cases, and they are different in kind:
 
 `to_blocked` narrows the query to the single partition being waited on
 (`shared/queries/sorted.rs:91-98`), so when it resumes it does not redo work already
-accumulated in `pending_data`.
+accumulated in `pending_data`. Its names are narrowed with it, to the partition's own identity,
+found by a search of the query's names, which are in order of their identities: a get that parks
+each of a thousand partitions reads each one's names alone. Until
+[O226](../appendix/optimizations.md#o226-a-get-of-archived-partitions-loads-22-times-slower-in-a-debug-build-than-at-resolved-338-about-15-in-release)
+every narrowing read every name of its query, so parking a get of n keys' partitions read n² names.
 
 Note the query is parked under `blocked[partition_key]`, keyed by partition rather than by
 query. Several queries waiting on the same partition share one entry and are all released by
