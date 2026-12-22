@@ -451,7 +451,7 @@ fn every_action_has_a_name_and_a_description() {
     }
     for preset in [Preset::Vim, Preset::Plain] {
         let keymap = Keymap::new(&KeysConfig {
-            preset,
+            preset: Some(preset),
             ..KeysConfig::default()
         })
         .expect("a preset is refused");
@@ -549,6 +549,27 @@ fn a_conflict_in_one_context_is_refused_by_name() {
         "bindings: {grid: {select_all: [V]}, normal: {quit: [V]}}",
     ))
     .expect("two contexts conflicted");
+}
+
+/// A later layer takes a key, or an action's keys, from an earlier one, where two bindings of one layer
+/// would conflict
+#[test]
+fn a_later_layer_takes_an_earlier_ones_keys() {
+    let first = config("preset: plain\nbindings: {grid: {select_row: [V], select_all: [A]}}");
+    let second = config("bindings: {grid: {select_column: [V], select_all: [B]}}");
+    let keymap = Keymap::layered(&[&first, &second]).expect("two layers conflicted");
+    let grid = |c| {
+        let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        keymap.resolve(&[Context::Grid], &mut Vec::new(), key)
+    };
+    // the key both gave is the later one's, and so are the keys of the action both bound
+    assert_eq!(grid('V'), Resolved::Action(Action::SelectColumn));
+    assert_eq!(grid('B'), Resolved::Action(Action::SelectAll));
+    assert_eq!(grid('A'), Resolved::Unbound);
+    // the preset is the last one named, which the second layer left alone
+    assert_eq!(grid('x'), Resolved::Unbound);
+    // no layers at all are the default preset
+    assert_eq!(Keymap::layered(&[]), Ok(Keymap::default()));
 }
 
 /// Keys that name nothing, or could never be pressed where they are bound, are refused by name
@@ -722,7 +743,7 @@ fn listed_key(written: &str) -> (KeyCode, KeyModifiers) {
 async fn every_key_the_overlay_lists_does_what_it_says() {
     for preset in [Preset::Vim, Preset::Plain] {
         let keymap = Keymap::new(&KeysConfig {
-            preset,
+            preset: Some(preset),
             ..KeysConfig::default()
         })
         .expect("a preset is refused");

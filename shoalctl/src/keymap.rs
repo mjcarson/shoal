@@ -494,8 +494,8 @@ const PLAIN: &[PresetBinding] = &[
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct KeysConfig {
-    /// The bindings to start from
-    pub preset: Preset,
+    /// The bindings to start from; the default preset, or whatever these keys are laid over, if absent
+    pub preset: Option<Preset>,
     /// The keys of each action of each context, in place of all the preset gave that action there
     pub bindings: BTreeMap<String, BTreeMap<String, Vec<String>>>,
 }
@@ -641,7 +641,53 @@ impl Keymap {
     /// When the user's keys name something there is none of, or two of their bindings in one context
     /// conflict.
     pub fn new(config: &KeysConfig) -> Result<Self, KeymapError> {
-        // read the user's bindings first, since they decide which of the preset's are kept
+        Self::layered(&[config])
+    }
+
+    /// Lay a user's keys over a preset, each layer over the ones before it
+    ///
+    /// A layer takes an action's keys, or a key, from those under it as a user's own take them from
+    /// the preset, so only two bindings of one layer can conflict.
+    ///
+    /// # Arguments
+    ///
+    /// * `layers` - The keys to lay, the last one's preset the one that is started from
+    ///
+    /// # Errors
+    ///
+    /// When a layer names something there is none of, or two of its bindings in one context conflict.
+    pub fn layered(layers: &[&KeysConfig]) -> Result<Self, KeymapError> {
+        // start from the last preset a layer names
+        let preset = layers
+            .iter()
+            .rev()
+            .find_map(|layer| layer.preset)
+            .unwrap_or_default();
+        let preset = match preset {
+            Preset::Vim => VIM,
+            Preset::Plain => PLAIN,
+        };
+        let mut bindings = Vec::new();
+        for (context, action, all) in SHARED.iter().chain(preset) {
+            for keys in *all {
+                Self::add(&mut bindings, Self::read(*context, *action, keys)?)?;
+            }
+        }
+        // then lay each layer over what is there
+        for layer in layers {
+            Self::lay(&mut bindings, layer)?;
+        }
+        Ok(Self { bindings })
+    }
+
+    /// Lay one set of a user's keys over the bindings there are
+    ///
+    /// # Arguments
+    ///
+    /// * `bindings` - The bindings to lay them over
+    /// * `config` - The user's keys, whose preset is not looked at
+    fn lay(bindings: &mut Vec<Binding>, config: &KeysConfig) -> Result<(), KeymapError> {
+        // read the user's bindings first, since they decide which of the others are kept
         let mut own: Vec<Binding> = Vec::new();
         let mut rebound: Vec<(Context, Action)> = Vec::new();
         for (context, actions) in &config.bindings {
@@ -658,29 +704,16 @@ impl Keymap {
                 }
             }
         }
-        let preset = match config.preset {
-            Preset::Vim => VIM,
-            Preset::Plain => PLAIN,
-        };
-        let mut bindings = Vec::new();
-        for (context, action, all) in SHARED.iter().chain(preset) {
-            // an action the user gave keys to here keeps none of the preset's
-            if rebound.contains(&(*context, *action)) {
-                continue;
-            }
-            for keys in *all {
-                let binding = Self::read(*context, *action, keys)?;
-                // and a key the user bound here is no longer the preset's
-                if !own
+        bindings.retain(|binding| {
+            // an action the user gave keys to here keeps none it had, and a key the user bound here
+            // is no longer another's
+            !rebound.contains(&(binding.context, binding.action))
+                && !own
                     .iter()
-                    .any(|own| own.context == *context && overlap(&own.keys, &binding.keys))
-                {
-                    Self::add(&mut bindings, binding)?;
-                }
-            }
-        }
+                    .any(|own| own.context == binding.context && overlap(&own.keys, &binding.keys))
+        });
         bindings.append(&mut own);
-        Ok(Self { bindings })
+        Ok(())
     }
 
     /// Read the keys of one binding, refusing any that could not be pressed there

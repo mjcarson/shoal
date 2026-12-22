@@ -391,7 +391,9 @@ go through `shoal`.**
   `project` scans `src/main.rs` then `src/lib.rs` for `#[shoal::db]`, `build` generates a wrapper
   crate under the project's `target/shoal-build/` and runs cargo, `cpu` probes a host and names
   its `-C target-cpu`, `config` reads `~/.config/shoal/config.yaml` and installs programs under
-  `~/.local/shoal/bin`. The binary knows no schema: for a command that connects it builds the
+  `~/.local/shoal/bin`. That file's `shoalctl` section is the UI's: shoaladm carries it unread, and
+  `shoalctl/src/settings.rs` reads it, refusing an unknown key at start. **Never rewrite the file whole over a
+  person's own**: `Config::set_default_inventory` edits its one line. The binary knows no schema: for a command that connects it builds the
   schema's admin program and `exec`s it. Since F66 `bench/` is `shoaladm bench`: the bench's own
   cluster (`owned.rs`, every root moved and checked disjoint), host changes undone on every way out
   (`hosts.rs`), events, `--profile` builds (a wrapper of their own, `build::Flavor`), and the run on

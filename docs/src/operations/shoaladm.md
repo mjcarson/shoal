@@ -299,7 +299,11 @@ bin_dir: /home/me/.local/shoal/bin                       # optional; this is the
 | Command | What it does |
 | --- | --- |
 | `shoaladm config show` | Print the file, or the defaults and where the file would be |
-| `shoaladm config default-inventory <file>` | Set the inventory every command reads when given none |
+| `shoaladm config default-inventory <file>` | Set the inventory every command reads when given none, changing that line of the file and no other |
+
+The file may also hold a `shoalctl` section, the terminal UI's [settings](shoalctl.md#settings). shoaladm keeps it and does
+not read it. A file laid out so that `default_inventory` has no line of its own, such as one written in braces, is refused
+and left as it was: set it by hand.
 
 A missing file is the defaults. Every command that takes `-i` resolves the flag, then
 `inventory.yml` in the project, then `default_inventory`, and says how to set one otherwise.

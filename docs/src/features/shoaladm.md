@@ -97,7 +97,9 @@ alone.
 `~/.config/shoal/config.yaml` (`$XDG_CONFIG_HOME/shoal/config.yaml` when set) holds
 `default_inventory` and, optionally, `bin_dir`. `shoaladm config show` prints it and `shoaladm
 config default-inventory <file>` writes it, absolute, through a `.partial` and a rename at
-`0600`. Every command that takes `-i` resolves the flag, then `inventory.yml` in the project,
+`0600`. Since 2026-12-22 the file may hold a `shoalctl` section too, the terminal UI's
+[settings](../operations/shoalctl.md#settings), which shoaladm carries unread; so that a person's comments there
+are kept, `default-inventory` changes its own line and nothing else, ~~where it wrote the file anew~~. Every command that takes `-i` resolves the flag, then `inventory.yml` in the project,
 then the config's default, and says how to set one otherwise; `shoalctl` with nothing at all
 falls back to `127.0.0.1:12000` as it always did.
 

@@ -162,6 +162,58 @@ Queries run as background tokio tasks and post results back tagged with the tab'
 Panes are managed by `ratatui-hypertile`, giving a tiling layout with multiple independent
 query tabs.
 
+## Settings
+
+The UI's own settings are the `shoalctl` section of the config file it shares with
+[shoaladm](shoaladm.md#the-config), `~/.config/shoal/config.yaml`. The file, the section and everything in it are optional:
+
+```yaml
+default_inventory: /home/me/my-database/inventory.yml
+shoalctl:
+  keys:
+    preset: vim                    # or plain
+    bindings:
+      grid:
+        select_row: [x, V]         # in place of every key the preset gives this action here
+      normal:
+        quit: []                   # no key at all
+  inventories:
+    prod:                          # the cluster's name, as its inventory gives it
+      keys: {preset: plain}
+```
+
+| Setting | What it is |
+| --- | --- |
+| `keys.preset` | The [keys](#keys) to start from, `vim` if absent |
+| `keys.bindings` | A context, an action in it, and the keys that action has there |
+| `inventories` | Any of the settings above, for one cluster |
+
+**A binding goes from the action to its keys.** The contexts are named [below](#keys), and the actions in `actions!` in
+`shoalctl/src/keymap.rs`. A key given to one action is taken from the preset's other. Two of your own on one key, or one that
+begins the other, are refused.
+
+**An entry of `inventories` is laid over the section, action by action.** Above, `prod` starts from the plain preset and
+still selects a row with `x` and `V`. An entry is found by the `name` in the cluster's inventory file, so it holds
+wherever that file is. **A name that is no cluster's matches nothing, and is not reported**: the config cannot know every
+inventory. `--addr` names no cluster, so a UI opened with it, or with nothing naming a cluster, has the section's own
+settings.
+
+**The whole section is checked before anything is connected to**, the entries of other clusters too. An unknown key or a
+value that means nothing stops the UI, naming it and the file:
+
+```text
+Error: /home/me/.config/shoal/config.yaml has a setting shoalctl cannot take
+
+Caused by:
+    shoalctl: unknown field `kyes`, expected `keys` or `inventories` at line 1 column 12
+```
+
+`shoaladm` carries the section without reading it, so a mistake there stops no command of its own. `shoalctl::run` reads
+no config either: a program with a client of its own passes [`Settings`](code:shoalctl/src/settings.rs::Settings) to `shoalctl::run_with`.
+
+What the UI remembers between runs will be kept under `~/.local/state/shoal` (`$XDG_STATE_HOME/shoal` when that is set).
+Nothing is written there yet, and the directory is not made until something is.
+
 ## Keys
 
 Everything the UI does is an action with a name and a description ([`Action`](code:shoalctl/src/keymap.rs::Action)), and a
@@ -179,9 +231,10 @@ the only file that names a key.
 could come next and what each does, drawn from the keymap, with the completion menu's under them. It waits as long as it
 has to. `Esc` gives up on it, and a key that finishes no binding is dropped and does nothing.
 
-There are two presets. **Vim is the one every UI starts with**: `shoalctl` reads no keys from its config yet, so only a
-program that builds its own [`App`](code:shoalctl/src/app.rs::App) can choose the other or change a key, with
-`App::with_keymap`.
+There are two presets, and **vim is the one a UI starts with**. ~~`shoalctl` reads no keys from its config yet, so only a
+program that builds its own [`App`] can choose the other or change a key.~~ Since 2026-12-22 the config's
+[settings](#settings) choose the preset and change its keys; a program that builds its own [`App`](code:shoalctl/src/app.rs::App) gives it
+the keys with `App::with_keymap`.
 
 Outside the query box:
 

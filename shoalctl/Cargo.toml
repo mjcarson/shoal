@@ -19,8 +19,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 uuid = { version = "1.11", features = ["v4"] }
 # the command line, and the `--project`/`--db`/`-i` a schema's own program shares with shoaladm
 clap = { version = "4.2", features = ["derive"] }
-# a user's own keys, read from the config's yaml
+# the `shoalctl` section of the config file, and a user's own keys in it
 serde = { version = "1", features = ["derive"] }
+serde_yaml = "0.9"
 
 # the cluster tab's model, connecting to a deployed cluster as its admin, the user config that
 # names a default inventory, and building this program for a schema from its project (F63).
@@ -33,5 +34,5 @@ deepsize2 = { workspace = true }
 kanal = { workspace = true }
 
 [dev-dependencies]
-# the keymap's tests read a user's keys as the config file writes them
-serde_yaml = "0.9"
+# the settings' tests write config files they can throw away
+tempfile = "3"

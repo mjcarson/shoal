@@ -2367,6 +2367,10 @@ cargo test -p shoalctl --test grid
 # shoalctl's keymap (2026-12-22): what each key does where, a user's own bindings, what the overlay lists, and that no
 # source but `keymap.rs` names a key; item 497's two rows, closing the first tab
 cargo test -p shoalctl --test keymap
+# shoalctl's settings (2026-12-22): the config file's `shoalctl` section, a cluster's entry laid over it, and what is
+# refused by name; and shoaladm's side of the file, its one line edited and the state directory
+cargo test -p shoalctl --test settings
+cargo test -p shoaladm --lib config::
 # O177's A/B: the commit before (3504e64e) against O177 (0ac92531), both built as one codegen unit
 # (CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_TARGET_DIR=target-cgu1 in each worktree, one after the other) in
 # target/lab/o177-ab/wt-before and wt-after, four rounds a side by target/lab/o177-ab/inproc-cgu1.sh (kept beside its

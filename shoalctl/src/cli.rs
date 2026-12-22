@@ -14,6 +14,10 @@
 //! which is what every program built against [`crate::run`] did before it had a command line.
 //! A deployed cluster is connected to as its admin; an address as nobody.
 //!
+//! The same config's `shoalctl` section holds the UI's own settings ([`crate::settings`]), with those
+//! of the cluster the inventory names laid over them. An address is no cluster the config could name,
+//! so it is opened with the section's own.
+//!
 //! A program with commands of its own takes [`TuiArgs`] as one of them and hands it to [`run`],
 //! as the TMDB dataset loader does with its `tui`
 //! ([F54](../../docs/src/features/tmdb-dataset-deployment.md)).
@@ -27,6 +31,8 @@ use shoaladm::config::{self, Config};
 use shoaladm::deploy::Deployment;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+use crate::settings::SettingsFile;
 
 /// The address the terminal UI connects to when nothing names a cluster
 pub const DEFAULT_ADDR: &str = "127.0.0.1:12000";
@@ -130,7 +136,7 @@ where
 ///
 /// # Errors
 ///
-/// Whatever the UI failed with.
+/// When the config holds a setting the UI cannot take, or whatever the UI failed with.
 pub async fn run<S>(project: &ProjectArgs, args: TuiArgs) -> color_eyre::Result<()>
 where
     S: QuerySupport + Send + Sync + 'static,
@@ -152,19 +158,22 @@ where
             >,
         >,
 {
+    // a setting that means nothing is refused before anything is connected to
+    let settings = SettingsFile::load()?;
     // an address connects as nobody; anything else is a deployed cluster, connected to as its
     // admin, or the default address when nothing names one
-    let shoal: Arc<Shoal<S>> = match (&args.addr, inventory(project, args.inventory.as_deref())?) {
-        (Some(addr), _) => connect::<S>(addr).await?,
+    let (shoal, cluster): (Arc<Shoal<S>>, Option<String>) = match (&args.addr, inventory(project, args.inventory.as_deref())?) {
+        (Some(addr), _) => (connect::<S>(addr).await?, None),
         (None, Some(path)) => {
             // only its state is needed, not the program it was deployed with
             let deployment = Deployment::attach(&path)?;
             let record = deployment.state.record()?;
-            deployment.any_member::<S>(&record).await?
+            let shoal = deployment.any_member::<S>(&record).await?;
+            (shoal, Some(deployment.inventory.name))
         }
-        (None, None) => connect::<S>(DEFAULT_ADDR).await?,
+        (None, None) => (connect::<S>(DEFAULT_ADDR).await?, None),
     };
-    crate::run(shoal).await
+    crate::run_with(shoal, settings.for_cluster(cluster.as_deref())).await
 }
 
 /// Which inventory the UI opens: the flag, the project's file or the config's default, or none

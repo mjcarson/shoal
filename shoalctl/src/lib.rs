@@ -58,6 +58,7 @@ pub mod app;
 pub mod cli;
 pub mod components;
 pub mod keymap;
+pub mod settings;
 
 /// The result type the UI returns, so a schema's program needs no dependency for it
 pub type Result<T, E = color_eyre::Report> = std::result::Result<T, E>;
@@ -74,6 +75,7 @@ use std::io::stdout;
 use uuid::Uuid;
 
 use app::{App, QueryResult};
+use settings::Settings;
 
 /// Events that can be received by the main event loop
 pub enum AppEvent<S: QuerySupport> {
@@ -125,12 +127,17 @@ pub enum AppEvent<S: QuerySupport> {
 ///
 /// * `terminal` - The terminal backend to render our app on
 /// * `shoal` - The Shoal client to use for queries
+/// * `settings` - The user's settings
 ///
 /// # Returns
 ///
 /// * `Ok(())` - The application exited normally
 /// * `Err(_)` - An I/O error occurred during rendering or event handling
-async fn run_app<S>(terminal: &mut DefaultTerminal, shoal: Arc<Shoal<S>>) -> std::io::Result<()>
+async fn run_app<S>(
+    terminal: &mut DefaultTerminal,
+    shoal: Arc<Shoal<S>>,
+    settings: Settings,
+) -> std::io::Result<()>
 where
     S: QuerySupport + Send + Sync + 'static,
     S::TableNames: Send,
@@ -151,8 +158,8 @@ where
             >,
         >,
 {
-    // Create our app with the request channel
-    let mut app = App::new(shoal);
+    // Create our app with the request channel and the user's own keys
+    let mut app = App::with_keymap(shoal, settings.keymap);
     // start handling events in shoalctl
     app.start(terminal).await?;
     Ok(())
@@ -160,8 +167,7 @@ where
 
 /// Run the shoalctl TUI application
 ///
-/// This function initializes the terminal, enables mouse capture, runs the main
-/// application loop, and cleans up on exit.
+/// Every setting is its default: nothing is read from the user's config, which [`cli::run`] does.
 ///
 /// # Arguments
 ///
@@ -192,6 +198,44 @@ where
             >,
         >,
 {
+    run_with(shoal, Settings::default()).await
+}
+
+/// Run the shoalctl TUI application with a user's settings
+///
+/// This function initializes the terminal, enables mouse capture, runs the main
+/// application loop, and cleans up on exit.
+///
+/// # Arguments
+///
+/// * `shoal` - An Arc-wrapped Shoal client for the target database
+/// * `settings` - The user's settings
+///
+/// # Returns
+///
+/// * `Ok(())` - The application ran and exited successfully
+/// * `Err(_)` - An error occurred during initialization or execution
+pub async fn run_with<S>(shoal: Arc<Shoal<S>>, settings: Settings) -> color_eyre::Result<()>
+where
+    S: QuerySupport + Send + Sync + 'static,
+    S::TableNames: Send,
+    S::QueryKinds: Send,
+    S::ResponseKinds: Send,
+    <S::ResponseKinds as Archive>::Archived: Send
+        + rkyv::Deserialize<
+            S::ResponseKinds,
+            rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>,
+        >,
+    for<'a> <<S as QuerySupport>::ResponseKinds as Archive>::Archived: rkyv::bytecheck::CheckBytes<
+            rkyv::rancor::Strategy<
+                rkyv::validation::Validator<
+                    rkyv::validation::archive::ArchiveValidator<'a>,
+                    rkyv::validation::shared::SharedValidator,
+                >,
+                rkyv::rancor::Error,
+            >,
+        >,
+{
     // setup eyre so it can help us have nice errors
     color_eyre::install()?;
     // start capturing and handling mouse clicks
@@ -199,7 +243,7 @@ where
     // initialize the terminal
     let mut terminal = ratatui::init();
     // start our app
-    let result = run_app(&mut terminal, shoal).await;
+    let result = run_app(&mut terminal, shoal, settings).await;
     // restore the terminal to its original state
     ratatui::restore();
     // stop capturing and handling mouse clicks
