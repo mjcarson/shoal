@@ -3062,16 +3062,59 @@ nodes:
           after: [23.1, 22.7, 23.3]
   - id: "O223"
     title: "O223 A client page's cut and its look, and a chunk's rows and its serialize, share one poll"
+    status: "done"
     optional: true
     needs: ["O224"]
     docs: ["../../../appendix/optimizations.md#o223-a-client-pages-cut-and-its-look-and-a-chunks-rows-and-its-serialize-share-one-poll"]
     description:
       why: "A client page's merge cuts a record (~60 µs) and looks at the piece (~46 µs) with no step between, and a task serializes a chunk (~80 µs) right after its rows, so each poll passes 100 µs though no part does."
-      what: "A scan page offers a step between its cut and its look and before a chunk's serialize, so a poll O224 ends by its clock never holds two of these parts together."
-      details: "Found by I471's attribution (2026-12-12): 432 to 480 merge polls past 100 µs a run in 516 client pages held most by fit, 10 to 61 task polls held most by chunk. A step yields only when a preemption is due, so alone it ~~changes~~ changed nothing until O224. Taken up apart from I471 with the user. Since O224 (2026-12-22, its budget at 40 µs, six runs of `page_holds`): 194 to 679 client merge polls a run past 100 µs, every one held most by fit with the look behind it, 168 to 579 with a get across their end, and a task's none or one, a chunk's serialize alone at 102 to 105 µs. So it carries O224's first criterion, moved here from O224 since the walk's long polls O225 was filed for end at O224's budget on europa."
+      what: "~~A scan page offers a step between its cut and its look and before a chunk's serialize, so a poll O224 ends by its clock never holds two of these parts together.~~ A client page that cuts a partition inside its records takes a step between its cut and its look that reads its clock, so a poll O224 ends by its clock never holds both; a chunk takes no step of its own, since the row step before it reads the clock already."
+      details: "Found by I471's attribution (2026-12-12): 432 to 480 merge polls past 100 µs a run in 516 client pages held most by fit, 10 to 61 task polls held most by chunk. A step yields only when a preemption is due, so alone it ~~changes~~ changed nothing until O224. Taken up apart from I471 with the user. Since O224 (2026-12-22, its budget at 40 µs, six runs of `page_holds`): 194 to 679 client merge polls a run past 100 µs, every one held most by fit with the look behind it, 168 to 579 with a get across their end, and a task's none or one, a chunk's serialize alone at 102 to 105 µs. So it carries O224's first criterion, moved here from O224 since the walk's long polls O225 was filed for end at O224's budget on europa. Built at accb3f7a (2026-12-22): `Steps::between`, a step that reads its clock every time where an offer reads it once in sixteen, taken in `split_archived` once a window is read and cut and before its records are looked at. No step before a chunk, decided with the user before the code: the row loop's step that crosses 64 KiB falls on the row that fills a chunk. Measured in process ([the record](../../../../../shoal-spike-scan/results/o223/README.md), eight runs alternating a build at e0ff7dec and one at accb3f7a): no client merge poll passed 100 µs, the longest 82 to 86 µs; what is left of both criteria is one or two task polls a run held by a chunk alone, 97 to 129 µs of it with about a chunk root's pages faulted fresh, every one with a get across its end. So both are unmet and carried by O244, as decided with the user before the runs. Every get's p99 beside the pages rose from 87.5 to 94.5 µs, the ranges apart, inside W7's read clause; a page's cpu did not move."
     acceptance:
-      - perf: "In page_holds' client path no merge poll held most by fit and no task poll held most by chunk passes 100 µs (client-long-polls)"
-      - perf: "Beside back-to-back pages of a 64 MiB partition on a core of its own (page_holds), no merge or task poll past 100 µs has a get in flight across its end, O224's budget on (scan-long-polls-with-a-get)"
+      - kind: "performance"
+        text: "In page_holds' client path no merge poll held most by fit and no task poll held most by chunk passes 100 µs (client-long-polls)"
+        metric: "client-long-polls"
+        at-most: 0
+        test: "shoal/tests/page_holds.rs::what_a_large_partitions_page_holds_its_shard_for"
+      - kind: "performance"
+        text: "Beside back-to-back pages of a 64 MiB partition on a core of its own (page_holds), no merge or task poll past 100 µs has a get in flight across its end, O224's budget on (scan-long-polls-with-a-get)"
+        metric: "scan-long-polls-with-a-get"
+        at-most: 0
+        test: "shoal/tests/page_holds.rs::what_a_large_partitions_page_holds_its_shard_for"
+    performance:
+      labels: ["before O223 (e0ff7dec, O224 at 40 µs)", "O223 (accb3f7a, O224 at 40 µs)"]
+      note: "In process on europa (2026-12-22): page_holds with PAGE_HOLD_PATHS=client, one archived 64 MiB partition in records of 1 MiB, the shard on cpu 8 alone, the harness on cpus 9 to 14, storage on the Optane, mimalloc at a purge delay of 100 ms, governor powersave; a release build at e0ff7dec and one at accb3f7a, each from its own tree, both at the default poll budget of 40 µs, eight runs A B B A B A A B; medians and ranges of four runs a side (shoal-spike-scan/results/o223/README.md and page-holds.md)."
+      metrics:
+        - name: "client pages' merge polls past 100 µs, a run (page_holds)"
+          key: "client-long-merge-polls"
+          better: "lower"
+          before: [302, 211, 569]
+          after: [0, 0, 0]
+        - name: "client pages' polls past 100 µs held most by fit or by chunk, a run (page_holds)"
+          key: "client-long-polls"
+          better: "lower"
+          before: [249.5, 182, 478]
+          after: [1.5, 1, 2]
+        - name: "client pages' merge and task polls past 100 µs with a get in flight across their end, a run (page_holds)"
+          key: "scan-long-polls-with-a-get"
+          better: "lower"
+          before: [223, 182, 485]
+          after: [1.5, 1, 2]
+        - name: "client pages' longest merge poll, µs (page_holds)"
+          key: "client-longest-merge-poll"
+          better: "lower"
+          before: [147, 139, 152]
+          after: [83, 82, 86]
+        - name: "every get's p99 beside client pages, µs (page_holds)"
+          key: "client-get-p99-beside-pages"
+          better: "lower"
+          before: [87.5, 83, 93]
+          after: [94.5, 94, 98]
+        - name: "a client page's cost on its shard's cpu, µs (page_holds)"
+          key: "client-page-cpu-us"
+          better: "lower"
+          before: [10486, 10032, 10778]
+          after: [10501, 10219, 10786]
   - id: "O224"
     title: "O224 A scan's poll ends only at its queue's preempt timer, which a get's arrival cannot cut short"
     status: "done"
@@ -3161,6 +3204,17 @@ nodes:
       details: "Found by O224's lab rounds (2026-12-22, shoal-spike-scan/results/o224/README.md): europa's 405 to 409 a 10,000 at the timer alone against 450 to 472 at 40 µs, hyperion's 1,521 to 1,753 against 1,832 to 1,890; titan's overlapped. Keyword's rate and its cpu a partition did not move. Attributing it takes `page_holds` beside pages of small partitions with `faults::record_long_polls`."
     acceptance:
       - perf: "On the lab, Keyword alone's merge polls past 100 µs a 10,000 are no higher on any member at O224's budget than at the timer alone (keyword-long-merge-polls)"
+  - id: "O244"
+    title: "O244 A chunk's serialize alone holds a scan's task past 100 µs, about once a run"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o244-a-chunks-serialize-alone-holds-a-scans-task-past-100-µs-about-once-a-run"]
+    description:
+      why: "Beside client pages at O224's budget, one or two task polls a run pass 100 µs held by a chunk's draw, serialize and place alone, 97 to 129 µs, each with a get waiting across its end."
+      what: "A scan page's chunk holds its task's poll under 100 µs, so no task poll past 100 µs has a get waiting across its end."
+      details: "Found by O223's in-process runs (2026-12-22, `page_holds` on europa, [the record](../../../../../shoal-spike-scan/results/o223/README.md)), both before O223's step and with it. A run's one such poll took 18 or 19 page faults, and two of them 71 or 72 between them; 19 pages are 76 KiB, about a chunk root's for 64 KiB of rows, so such a chunk is likely one whose root was made in memory the allocator had purged. Not established: a poll under 100 µs is not recorded, and no chunk's faults are counted apart. A step before it ends nothing, since the poll is the chunk. Carries O223's criteria, which these polls alone left unmet, as decided with the user before the runs."
+    acceptance:
+      - perf: "In page_holds' client path, O224's budget on, no task poll held most by chunk passes 100 µs, and so no merge or task poll past 100 µs has a get in flight across its end (client-long-polls)"
+
   - id: "O226"
     title: "O226 A get of archived partitions loads 2.2 times slower in a debug build than at Resolved #338, about 15% in release"
     optional: true

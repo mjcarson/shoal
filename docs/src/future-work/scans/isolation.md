@@ -60,8 +60,9 @@ with the intervals overlapping, on titan, hyperion and europa. And:
   [item 471](../../appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page),
   attributed since: ~~a 1 MiB record's look in one step~~ two 1 MiB records' looks in one poll, or a page's cut
   and its look in one poll, which a get waits for and cannot cut short (O223, O224, O225). Since O224 a scan's
-  poll ends past its budget, 40 µs from its shard's last io poll, and on europa only the cut and its look
-  pass 100 µs (O223); a get still waits for one more poll after its arrival's (O242);
+  poll ends past its budget, 40 µs from its shard's last io poll, and on europa ~~only the cut and its look
+  pass 100 µs (O223)~~ since O223 put a step between the cut and its look only a chunk alone passes 100 µs,
+  once or twice a run (O244); a get still waits for one more poll after its arrival's (O242);
 - no change in how long a small answer waits in a connection's outbox;
 - the scan's own rate, MiB/s and partitions a second a node, reported beside it, so the price of the
   ceiling is a number too.

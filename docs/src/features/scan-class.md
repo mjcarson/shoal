@@ -223,12 +223,23 @@ Big alone fell from 5,740 a 10,000 to 770, and Big's whole scan beside the cell 
 151,700 partitions a second against 150,600, the cell's read p99 beside it 2.877 ms against 3.04, every range
 overlapping.
 
+**A step between a page's cut and its look** ([O223](../appendix/optimizations.md#o223-a-client-pages-cut-and-its-look-and-a-chunks-rows-and-its-serialize-share-one-poll),
+2026-12-22, [the record](../../../shoal-spike-scan/results/o223/README.md)). In `page_holds` on europa, eight runs
+alternating a build before it and one with it, both at 40 µs: a client page's merge polls past 100 µs fell from 302 a
+run to none, the longest from 147 to 83 µs, and its long polls with a get across their end from 223 to 1 or 2, every
+one a task's chunk alone
+([O244](../appendix/optimizations.md#o244-a-chunks-serialize-alone-holds-a-scans-task-past-100-µs-about-once-a-run)).
+Every get's p99 beside the pages rose from 87.5 to 94.5 µs, inside W7's read clause, and the pages and a page's cost
+on its shard's cpu did not move.
+
 ## Tests
 
 | Test | Proves |
 | --- | --- |
 | `a_scan_step_yields_to_the_foreground` (`shoal-core/src/server/steps.rs`) | Work in steps in a queue of 100 shares at a 100 µs goal leaves a foreground task waiting for a step, never for the work left |
 | `a_step_is_offered_up_every_64_kib` (same) | A step offers its core up every 64 KiB and every few hundred empty handlings; a driver's steps never do |
+| `a_step_between_parts_reads_its_clock` (same) | A step between two parts ends its poll past a scan's budget at one call, where one offer and steps at the queue's timer alone go on (O223) |
+| `a_pages_cut_and_its_look_take_two_polls` (`shoal/tests/scan_encodes.rs`) | A client page that cuts a partition inside its records ends the poll its cut held past the budget before its look: no merge poll a stretched cut held holds a look too (O223) |
 | `an_idle_step_runs_ahead_of_a_queued_message_only_when_due` (`shoal-core/src/server/shard/idle.rs`) | A forced step waits 10 ms and fifty holds after the last; an unforced step moves nothing |
 | `queued_captures_drain_with_no_other_message` (`shoal/tests/scan_admission.rs`) | Eight scan pages queued together in a shard's second inbox are all captured with no other message to wake the loop |
 | `a_scan_page_reports_the_boundary_of_its_capture` (`shoal/tests/cluster_fixture.rs`) | A scan page held in node zero's second inbox while writes land reports a boundary at or past the copy's applied index when it was let go, hands out the rows written while it waited, and says it waited |
