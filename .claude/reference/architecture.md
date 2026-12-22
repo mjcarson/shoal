@@ -870,7 +870,10 @@ go through `shoal`.**
   `Steps::scan`, each ending its poll once the shard's last io poll is `scans.poll_budget` past, through the glommio
   fork's `yield_if_past`, since a get's readiness is a `PollAdd` on the main ring that only a poll reaps; **only the
   scan queue's steps take a budget**: a driver's planned page and a merge yield at their queue's timer alone, and an
-  offer reads the clock once in `OFFERS_A_CLOCK`), and its loop a second inbox (`shard/idle.rs`) whose steps run only
+  offer reads the clock once in `OFFERS_A_CLOCK`; since
+  [O223](docs/src/appendix/optimizations.md#o223-a-client-pages-cut-and-its-look-and-a-chunks-rows-and-its-serialize-share-one-poll)
+  a client page's cut of a partition inside its records takes `Steps::between`, a step that reads the clock every
+  time, between the cut and its look), and its loop a second inbox (`shard/idle.rs`) whose steps run only
   while no message waits, or one at most every 10 ms and fifty of its holds. **A scan page's copy, boundary and
   installs are read at its capture from the second inbox, never carried from its admission**, and a driver's page
   is captured at its admission, as it always was (F116's class decides which), and since F129 planned there, its

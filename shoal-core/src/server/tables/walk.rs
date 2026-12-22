@@ -516,6 +516,8 @@ fn past_of(key: u64, order: WalkOrder, span: Option<&(AlignedVec, AlignedVec)>, 
 /// * `record` - A look at the record
 /// * `known` - Its span, if a look learned it, which this keeps
 fn cut_after(key: u64, span_of: WalkSpan, record: Look<'_>, known: &mut Option<Span>) -> Result<Option<AlignedVec>, ServerError> {
+    // a test may lengthen the merge's poll at each cut (O223)
+    faults::stretch_page_poll(faults::PagePoll::Cut);
     // learned once, by the record's first look
     let span = match known.take() {
         Some(span) => span,
@@ -5609,6 +5611,12 @@ impl PendingWalk {
                 return Ok(Split::Cut(None, None, read_bytes));
             }
             page.archived += 1;
+            // the cut validated the window's last record in this poll, and the look at its records that
+            // follows is about as long, so a scan's page takes a step between them that reads its clock:
+            // past its budget the poll ends after the cut, and a get waiting on the rings is let in
+            // before the look
+            // ([O223](../../../../docs/src/appendix/optimizations.md#o223-a-client-pages-cut-and-its-look-and-a-chunks-rows-and-its-serialize-share-one-poll))
+            steps.between().await;
             // fragments that meet the window, and a record the position lies in, which holds rows before
             // it, are folded a step at a time into pieces of the page's own; anything else is handed out
             // as it lies

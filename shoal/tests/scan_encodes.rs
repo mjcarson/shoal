@@ -93,6 +93,7 @@ fn turn() -> MutexGuard<'static, ()> {
     faults::stretch_page_polls(faults::PagePoll::Merge, None);
     faults::stretch_page_polls(faults::PagePoll::Reader, None);
     faults::stretch_page_polls(faults::PagePoll::Task, None);
+    faults::stretch_page_polls(faults::PagePoll::Cut, None);
     faults::record_long_polls(false);
     faults::exact_poll_cpu(false);
     turn
@@ -522,7 +523,7 @@ async fn a_pages_long_polls_off_its_loop_are_counted() -> Result<(), TestError> 
             // the held poll past 100 µs in its own part, and past 1 ms for one held 2 ms, the longest
             // at least it
             let (now, then) = match part {
-                faults::PagePoll::Merge => (after.polls.merges, before.polls.merges),
+                faults::PagePoll::Merge | faults::PagePoll::Cut => (after.polls.merges, before.polls.merges),
                 faults::PagePoll::Reader => (after.polls.readers, before.polls.readers),
                 faults::PagePoll::Task => (after.polls.tasks, before.polls.tasks),
             };
@@ -591,7 +592,7 @@ async fn a_pages_polls_are_counted_by_their_wall_unless_asked() -> Result<(), Te
             // the part's own cpu over the page: its polls' wall, the sleep in it, or its thread's
             // clock, which leaves the sleep out
             let (now, then) = match part {
-                faults::PagePoll::Merge => (after.polls.merges, before.polls.merges),
+                faults::PagePoll::Merge | faults::PagePoll::Cut => (after.polls.merges, before.polls.merges),
                 faults::PagePoll::Reader => (after.polls.readers, before.polls.readers),
                 faults::PagePoll::Task => (after.polls.tasks, before.polls.tasks),
             };
@@ -709,6 +710,66 @@ async fn a_long_polls_parts_are_recorded() -> Result<(), TestError> {
     let scanned: BTreeMap<String, Entry> = scanned.into_iter().map(|row| (row.seq.clone(), row)).collect();
     assert_eq!(scanned, expected, "the client's scan's rows");
     stretched_poll(&polls, faults::PolledKind::Task, faults::PollPart::Validate, held, (from, to));
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A client page that cuts a partition inside its archived records takes a step between its cut and its
+/// look at the records it hands out, so a poll its cut holds past the scan's budget ends before the
+/// look: no merge poll a cut held holds a look too, and the pages hand out every row
+/// ([O223](../../docs/src/appendix/optimizations.md#o223-a-client-pages-cut-and-its-look-and-a-chunks-rows-and-its-serialize-share-one-poll))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pages_cut_and_its_look_take_two_polls() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    // records of 16 KiB, so the group is archived in many records and a page of 64 KiB is cut inside them
+    let mut conf = utils::build_single_shard_config(&temp_dir);
+    let throughput = &mut conf.storage.default.filesystem.throughput_sensitive;
+    *throughput = throughput.clone().max_record_bytes(16 << 10);
+    // the group, archived by a start's merge and left on disk by the next, so each page reads the
+    // records it cuts
+    let (client, pool) = utils::start_with_conf::<EncodeDb>(conf.clone()).await?;
+    let rows: Vec<Entry> = (0..ROWS).map(|seq| entry(seq, 1)).collect();
+    write(&client, &rows).await?;
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<EncodeDb>(conf.clone()).await?;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    pool.exit()?;
+    drop(client);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (client, pool) = utils::start_with_conf::<EncodeDb>(conf).await?;
+    let expected: BTreeMap<String, Entry> = rows.iter().map(|row| (row.seq.clone(), row.clone())).collect();
+    // each cut held on its cpu far past the node's 40 µs budget, while a test records long polls
+    let held = Duration::from_millis(3);
+    let held_ns = u64::try_from(held.as_nanos()).expect("a short hold");
+    faults::stretch_page_polls(faults::PagePoll::Cut, Some((held, faults::Stretch::Spin)));
+    faults::record_long_polls(true);
+    let mut scanned = Vec::new();
+    let mut count = 0usize;
+    let mut pages = client.scan(EntryScan::new()).page(1_000, 64 << 10, 0).start().await?;
+    while let Some(page) = pages.next_page().await {
+        scanned.extend(page?);
+        count += 1;
+    }
+    drop(pages);
+    faults::stretch_page_polls(faults::PagePoll::Cut, None);
+    // what was kept read before the recording stops, which clears it
+    let polls = faults::long_polls();
+    faults::record_long_polls(false);
+    let scanned: BTreeMap<String, Entry> = scanned.into_iter().map(|row| (row.seq.clone(), row)).collect();
+    assert_eq!(scanned, expected, "the cut pages' rows");
+    // the merge's polls a cut held, one a page that ended inside the group
+    let cuts: Vec<&faults::LongPoll> = polls
+        .iter()
+        .filter(|poll| poll.kind == faults::PolledKind::Merge && poll.parts[faults::PollPart::Fit.index()] >= held_ns)
+        .collect();
+    assert!(cuts.len() >= 2, "{count} pages held no more than one cut's poll: {polls:?}");
+    // each ended at the step after its cut, before any look at the records it hands out
+    for poll in cuts {
+        assert_eq!(poll.parts[faults::PollPart::Look.index()], 0, "a cut's poll held a look too: {poll:?}");
+    }
     pool.exit()?;
     drop(client);
     Ok(())

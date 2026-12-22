@@ -1684,13 +1684,17 @@ pub enum PagePoll {
     /// A scan page's task, once at each piece of a partition it encodes rows from
     /// ([item 471](../../../docs/src/appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page))
     Task,
+    /// The page's merge, once at each cut of a partition inside its records, as it learns where the cut
+    /// record ends
+    /// ([O223](../../../docs/src/appendix/optimizations.md#o223-a-client-pages-cut-and-its-look-and-a-chunks-rows-and-its-serialize-share-one-poll))
+    Cut,
 }
 
 /// Whether a test lengthens any page's polls off its loop, so the check costs one load until it does
 static PAGE_POLLS_STRETCHED: AtomicBool = AtomicBool::new(false);
 
-/// How each part's polls are lengthened: the merge's first, a reader's second and a task's third
-static PAGE_POLL_STRETCHES: Mutex<[Option<(std::time::Duration, Stretch)>; 3]> = Mutex::new([None, None, None]);
+/// How each part's polls are lengthened: the merge's first, a reader's second, a task's third and a cut's fourth
+static PAGE_POLL_STRETCHES: Mutex<[Option<(std::time::Duration, Stretch)>; 4]> = Mutex::new([None, None, None, None]);
 
 /// Where a part's stretch is kept
 ///
@@ -1702,13 +1706,16 @@ fn page_poll_slot(part: PagePoll) -> usize {
         PagePoll::Merge => 0,
         PagePoll::Reader => 1,
         PagePoll::Task => 2,
+        PagePoll::Cut => 3,
     }
 }
 
 /// Lengthen a poll of every walk page's merge at each partition it takes, of its readers at each
-/// read they issue, or of a scan page's task at each piece it encodes rows from, inside the poll; or
-/// stop ([Resolved #375](../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md),
-/// [item 471](../../../docs/src/appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page))
+/// read they issue, of a scan page's task at each piece it encodes rows from, or of a merge at each
+/// cut of a partition inside its records, inside the poll; or stop
+/// ([Resolved #375](../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md),
+/// [item 471](../../../docs/src/appendix/known-issues.md#471-a-pages-merge-polls-hold-their-shard-past-100-µs-about-forty-times-a-64-mib-page),
+/// [O223](../../../docs/src/appendix/optimizations.md#o223-a-client-pages-cut-and-its-look-and-a-chunks-rows-and-its-serialize-share-one-poll))
 ///
 /// A page's merge and its readers run in their shard's scan or medium queue, apart from its loop's
 /// steps, so a test sees their long polls counted by the wall as a step's are. Process wide, as every

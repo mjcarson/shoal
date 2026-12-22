@@ -234,6 +234,25 @@ impl Steps {
         // the check alone is a read of the executor's own state, and yields only when asked to
         glommio::yield_if_needed().await;
     }
+
+    /// Offer the core up between two parts of one item's work, each tens of microseconds long with no
+    /// await between them, reading the clock every time: past the budget since the shard's last io poll
+    /// it ends the poll, so the two parts never share one
+    /// ([O223](../../../docs/src/appendix/optimizations.md#o223-a-client-pages-cut-and-its-look-and-a-chunks-rows-and-its-serialize-share-one-poll))
+    ///
+    /// A client page's cut validates its window's last record and its look counts a record's live rows,
+    /// about 64 and 45 µs on europa, so a poll that holds both passes 100 µs; a step between them at a
+    /// scan's budget ends the poll after the cut. Steps with no budget yield at their queue's timer
+    /// alone, and steps that never yield offer nothing.
+    pub async fn between(&mut self) {
+        // steps that never yield offer nothing
+        if !self.yields {
+            return;
+        }
+        // the clock read here, so the offers after it count afresh
+        self.unclocked = 0;
+        yield_by(self.budget).await;
+    }
 }
 
 /// Offer the core up past a budget since the shard's last io poll, asking for a preemption, or
@@ -471,6 +490,72 @@ mod tests {
         // at the timer alone each waits for it, a tenth of them within 10 ms
         let timed = reads_beside_steps(Steps::yielding(), false);
         assert!(within_10_ms(&timed) < 15, "the timer alone let the reader in at once: {timed:?}");
+    }
+
+    /// Whether work that spun past a budget and then took one step gave its core up to a task queued
+    /// behind it in the same queue, whose goal arms a timer far past the budget, before going on
+    ///
+    /// # Arguments
+    ///
+    /// * `steps` - The steps the work takes
+    /// * `between` - Whether the step is one between two parts, or an offer as a row held to a filter takes
+    fn yielded_at_one_step(steps: Steps, between: bool) -> bool {
+        LocalExecutorBuilder::default()
+            .spawn(move || async move {
+                // one queue for both tasks, at a goal whose timer is far past a budget
+                let queue = glommio::executor().create_task_queue(
+                    Shares::Static(100),
+                    Latency::Matters(Duration::from_millis(100)),
+                    "test-parts",
+                );
+                let behind_ran = Rc::new(Cell::new(false));
+                // the work: a part past the budget, its step, and whether the task behind ran meanwhile
+                let work = {
+                    let behind_ran = behind_ran.clone();
+                    glommio::spawn_local_into(
+                        async move {
+                            let mut steps = steps;
+                            let started = Instant::now();
+                            while started.elapsed() < Duration::from_micros(60) {}
+                            if between {
+                                steps.between().await;
+                            } else {
+                                steps.offer().await;
+                            }
+                            behind_ran.get()
+                        },
+                        queue,
+                    )
+                    .expect("the work's task")
+                };
+                // the task behind it, which runs before the work goes on only if the work gave its core up
+                let behind = {
+                    let behind_ran = behind_ran.clone();
+                    glommio::spawn_local_into(async move { behind_ran.set(true) }, queue).expect("the task behind")
+                };
+                let yielded = work.await;
+                behind.await;
+                yielded
+            })
+            .expect("an executor")
+            .join()
+            .expect("the test ran")
+    }
+
+    /// A step between two parts reads its clock every time, so past a scan's budget one step ends its
+    /// poll, where one offer, which reads it once in sixteen, and steps at the queue's timer alone go on
+    /// ([O223](../../../docs/src/appendix/optimizations.md#o223-a-client-pages-cut-and-its-look-and-a-chunks-rows-and-its-serialize-share-one-poll))
+    #[test]
+    fn a_step_between_parts_reads_its_clock() {
+        let budget = Some(Duration::from_micros(40));
+        // past a 40 µs budget the step ends the poll, and the task behind runs first
+        assert!(yielded_at_one_step(Steps::scan(budget), true), "a step between parts past the budget kept its poll");
+        // one offer past it reads no clock, and keeps the poll
+        assert!(!yielded_at_one_step(Steps::scan(budget), false), "one offer past the budget ended its poll");
+        // at the queue's 100 ms timer alone the step keeps it too
+        assert!(!yielded_at_one_step(Steps::yielding(), true), "a step at the timer alone ended its poll");
+        // and steps that never yield never give it up
+        assert!(!yielded_at_one_step(Steps::unyielding(), true), "a driver's step ended its poll");
     }
 
     /// A run of offers, each after a row a filter or a fold held, ends its poll by the clock it

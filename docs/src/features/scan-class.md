@@ -64,6 +64,14 @@ An offer, which follows each row a filter or a fold holds, reads the clock once 
 (`OFFERS_A_CLOCK`), since a row may cost less than a read of the clock. A driver's planned page in
 the medium queue keeps `Steps::yielding()`, its queue's timer alone.
 
+Since [O223](../appendix/optimizations.md#o223-a-client-pages-cut-and-its-look-and-a-chunks-rows-and-its-serialize-share-one-poll)
+a client page that cuts a partition inside its archived records takes a step between its cut and its look
+(`Steps::between` in `split_archived`), which reads the clock every time, unlike an offer. The cut validates the
+window's last record and the look counts a record's live rows, about 64 and 45 µs on europa with no await between
+them, so at the timer alone or a budget read only at 64 KiB the two shared a poll past 100 µs; past the budget the
+poll now ends after the cut. A chunk's serialize gets no such step: the row loop's step that crosses 64 KiB falls on
+the row that fills a chunk, so the clock is read just before every chunk already.
+
 ### The second inbox
 
 `IdleSteps` (`shoal-core/src/server/shard/idle.rs`) is a plain queue on the shard, since only the
