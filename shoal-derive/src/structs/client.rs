@@ -241,13 +241,13 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             quote! {
                 #table_name_str => Ok(match statement {
                     ::shoal::shared::queries::parser::ParsedWrite::Insert(insert) => {
-                        <#inner_type>::shql_bind_insert(insert)?.into()
+                        <#inner_type>::shql_bind_insert(insert)?.into_query()
                     }
                     ::shoal::shared::queries::parser::ParsedWrite::Update(update) => {
-                        <#inner_type>::shql_bind_update(update)?.into()
+                        <#inner_type>::shql_bind_update(update)?.into_query()
                     }
                     ::shoal::shared::queries::parser::ParsedWrite::Delete(delete) => {
-                        <#inner_type>::shql_bind_delete(delete)?.into()
+                        <#inner_type>::shql_bind_delete(delete)?.into_query()
                     }
                 }),
             }

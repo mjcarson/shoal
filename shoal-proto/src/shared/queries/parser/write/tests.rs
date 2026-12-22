@@ -55,6 +55,7 @@ fn each_write_parses_to_its_fields_and_values() {
             field("title", json!("Fight Club")),
             field("genres", json!(["drama", "thriller"])),
         ],
+        if_absent: false,
     });
     assert_eq!(insert, expected);
     // an update keeps what it sets apart from the key it sets it under
@@ -64,6 +65,7 @@ fn each_write_parses_to_its_fields_and_values() {
         table: "Review".into(),
         set: vec![field("data", json!("x")), field("stars", json!(4.5))],
         key: vec![field("movie", json!(1)), field("critic", json!("ebert"))],
+        condition: vec![],
     });
     assert_eq!(update, expected);
     // a delete is a key alone
@@ -71,8 +73,42 @@ fn each_write_parses_to_its_fields_and_values() {
     let expected = ParsedWrite::Delete(ParsedDelete {
         table: "Movie".into(),
         key: vec![field("id", json!(550))],
+        condition: vec![],
     });
     assert_eq!(delete, expected);
+}
+
+/// An `IF` is kept apart from the key before it, and a statement without one has no condition
+#[test]
+fn each_condition_parses_beside_its_write() {
+    // an insert has one condition, which is there or is not
+    let absent = |statement: &str| match parse(statement) {
+        ParsedWrite::Insert(insert) => insert.if_absent,
+        other => panic!("'{statement}' parsed as {other:?}"),
+    };
+    assert!(!absent("INSERT INTO Movie (id) VALUES (1)"));
+    assert!(absent("INSERT INTO Movie (id) VALUES (1) IF NOT EXISTS"));
+    assert!(absent("insert into Movie(id)values(1)if not\n exists;"));
+    // an update's and a delete's name fields and the values they have to hold
+    let held = vec![field("title", json!("it's")), field("rating", json!(null))];
+    let update = parse("UPDATE Movie SET data = 'x' WHERE id = 1 IF title = 'it''s' AND rating = null");
+    let expected = ParsedWrite::Update(ParsedUpdate {
+        table: "Movie".into(),
+        set: vec![field("data", json!("x"))],
+        key: vec![field("id", json!(1))],
+        condition: held.clone(),
+    });
+    assert_eq!(update, expected);
+    let delete = parse("delete from Movie where id=1 if title='it''s' and rating=null;");
+    let expected = ParsedWrite::Delete(ParsedDelete {
+        table: "Movie".into(),
+        key: vec![field("id", json!(1))],
+        condition: held,
+    });
+    assert_eq!(delete, expected);
+    // a field may be called what a keyword is
+    let odd = parse("DELETE FROM Movie WHERE id = 1 IF not = 2");
+    assert_eq!(odd.to_string(), "DELETE FROM Movie WHERE id = 1 IF not = 2");
 }
 
 /// Keywords take any case, whitespace is free around punctuation, and a semicolon may end a write
@@ -132,22 +168,31 @@ fn a_printed_write_parses_back_to_itself() {
         json!({"it's": {"deep": [1, 2.0]}, "": false}),
     ];
     for value in values {
-        // in each place a statement holds a value
-        let writes = [
-            ParsedWrite::Insert(ParsedInsert {
-                table: "Movie".into(),
-                fields: vec![field("id", json!(1)), field("data", value.clone())],
-            }),
-            ParsedWrite::Update(ParsedUpdate {
-                table: "Movie".into(),
-                set: vec![field("data", value.clone()), field("other", json!(2))],
-                key: vec![field("id", value.clone()), field("day", json!(3))],
-            }),
-            ParsedWrite::Delete(ParsedDelete {
-                table: "Movie".into(),
-                key: vec![field("id", value.clone())],
-            }),
+        // in each place a statement holds a value, with a condition and without one
+        let conditions = [
+            vec![],
+            vec![field("title", value.clone()), field("year", json!(4))],
         ];
+        let writes = conditions.into_iter().flat_map(|condition| {
+            [
+                ParsedWrite::Insert(ParsedInsert {
+                    table: "Movie".into(),
+                    fields: vec![field("id", json!(1)), field("data", value.clone())],
+                    if_absent: !condition.is_empty(),
+                }),
+                ParsedWrite::Update(ParsedUpdate {
+                    table: "Movie".into(),
+                    set: vec![field("data", value.clone()), field("other", json!(2))],
+                    key: vec![field("id", value.clone()), field("day", json!(3))],
+                    condition: condition.clone(),
+                }),
+                ParsedWrite::Delete(ParsedDelete {
+                    table: "Movie".into(),
+                    key: vec![field("id", value.clone())],
+                    condition,
+                }),
+            ]
+        });
         for write in writes {
             assert_eq!(parse(&write.to_string()), write, "printed as {write}");
         }
@@ -158,6 +203,18 @@ fn a_printed_write_parses_back_to_itself() {
         printed,
         "UPDATE Movie SET tags = {'a': [1.0, 'it''s']} WHERE id = 1"
     );
+    for (typed, printed) in [
+        (
+            "insert into Movie(id)values(1)if not exists;",
+            "INSERT INTO Movie (id) VALUES (1) IF NOT EXISTS",
+        ),
+        (
+            "delete from Movie where id=1 if a=2.0 and b='c'",
+            "DELETE FROM Movie WHERE id = 1 IF a = 2.0 AND b = 'c'",
+        ),
+    ] {
+        assert_eq!(parse(typed).to_string(), printed);
+    }
 }
 
 /// A literal nested past the cap is refused by name, however deep it goes, and one at the cap is not
@@ -321,6 +378,56 @@ fn a_malformed_write_is_refused_where_it_is_wrong() {
             "DELETE FROM Movie WHERE name = 'é",
             "Expected a value for field 'name'",
             "'",
+        ),
+        (
+            "INSERT INTO Movie (id) VALUES (1) IF id = 1",
+            "Expected NOT EXISTS, the one condition",
+            "i",
+        ),
+        (
+            "INSERT INTO Movie (id) VALUES (1) IF NOT",
+            "Expected NOT EXISTS, the one condition",
+            "N",
+        ),
+        (
+            "INSERT INTO Movie (id) VALUES (1) IF NOT EXISTS AND id = 1",
+            "Unexpected trailing input",
+            "AND id = 1",
+        ),
+        (
+            "UPDATE Movie SET a = 1 WHERE id = 1 IF NOT EXISTS",
+            "IF NOT EXISTS is an INSERT's alone",
+            "N",
+        ),
+        (
+            "DELETE FROM Movie WHERE id = 1 IF",
+            "Expected a filter field",
+            "",
+        ),
+        (
+            "DELETE FROM Movie WHERE id = 1 IF a IN (1, 2)",
+            "An IF holds each field to one value, so 'a' takes '='",
+            "I",
+        ),
+        (
+            "DELETE FROM Movie WHERE id = 1 IF a >= 1",
+            "An IF holds each field to one value, so 'a' takes '='",
+            ">",
+        ),
+        (
+            "DELETE FROM Movie WHERE id = 1 IF a = 1 OR b = 2",
+            "every field it names, so it takes AND and never OR",
+            "O",
+        ),
+        (
+            "DELETE FROM Movie WHERE id = 1 IF a = 1 AND a = 2",
+            "'a' is named twice",
+            "a",
+        ),
+        (
+            "DELETE FROM Movie IF a = 1",
+            "Expected WHERE, naming every field",
+            "I",
         ),
         (
             "SELECT * FROM Movie WHERE id = 1",

@@ -107,6 +107,13 @@ pub enum ExpectingWrite {
         /// Whether every field named has its value
         filled: bool,
     },
+    /// The end of an `INSERT`, or the `IF` before its `NOT EXISTS`
+    /// ([F173](../../../../../docs/src/features/shql-conditions.md))
+    InsertEnd,
+    /// The `NOT` of an `IF NOT EXISTS`
+    Not,
+    /// The `EXISTS` of an `IF NOT EXISTS`
+    Exists,
     /// The `SET` of an `UPDATE`
     Set,
     /// The name of a field an `UPDATE` sets
@@ -115,8 +122,12 @@ pub enum ExpectingWrite {
     SetEnd,
     /// The name of a field of the row's key
     KeyField,
-    /// Another field of the row's key, or the end of the statement
+    /// Another field of the row's key, the `IF` that holds the row to more, or the end of the statement
     KeyEnd,
+    /// The name of a filter field an `IF` holds the row to
+    ConditionField,
+    /// Another field to hold the row to, or the end of the statement
+    ConditionEnd,
     /// The `=` between a field and its value
     Equals {
         /// The field whose value comes next
@@ -151,6 +162,8 @@ enum WriteClause {
     Set,
     /// The `WHERE` of an `UPDATE` or a `DELETE`
     Key,
+    /// The `IF` of an `UPDATE` or a `DELETE`
+    Condition,
 }
 
 /// Where the cursor sits in a partially typed query
@@ -424,6 +437,10 @@ impl WriteWalk {
                 return self.next_insert_value(context);
             }
             (Write::InsertValueEnd { filled: false }, Token::Comma) => return self.next_insert_value(context),
+            // the one condition an insert takes, after which nothing is left
+            (Write::InsertValueEnd { filled: true }, Token::CloseParen) => Write::InsertEnd,
+            (Write::InsertEnd, Token::Ident(word)) if is_keyword(word, "IF") => Write::Not,
+            (Write::Not, Token::Ident(word)) if is_keyword(word, "NOT") => Write::Exists,
             // an update's fields, up to the WHERE that names its row
             (Write::Set, Token::Ident(word)) if is_keyword(word, "SET") => {
                 return self.start(WriteClause::Set, context);
@@ -432,10 +449,15 @@ impl WriteWalk {
             (Write::SetEnd, Token::Ident(word)) if is_keyword(word, "WHERE") => {
                 return self.start(WriteClause::Key, context);
             }
-            // the fields of the key, joined by AND alone
+            // the fields of the key, joined by AND alone, up to an IF
             (Write::KeyEnd, Token::Ident(word)) if is_keyword(word, "AND") => Write::KeyField,
+            (Write::KeyEnd, Token::Ident(word)) if is_keyword(word, "IF") => {
+                return self.start(WriteClause::Condition, context);
+            }
+            // the fields of the condition, joined the same way
+            (Write::ConditionEnd, Token::Ident(word)) if is_keyword(word, "AND") => Write::ConditionField,
             // a field, its equals sign and its value
-            (Write::SetField | Write::KeyField, Token::Ident(field)) => {
+            (Write::SetField | Write::KeyField | Write::ConditionField, Token::Ident(field)) => {
                 context.named.push(field.clone());
                 Write::Equals { field: field.clone() }
             }
@@ -480,6 +502,7 @@ impl WriteWalk {
             }
             WriteClause::Set => ExpectingWrite::SetEnd,
             WriteClause::Key => ExpectingWrite::KeyEnd,
+            WriteClause::Condition => ExpectingWrite::ConditionEnd,
         })
     }
 
@@ -492,10 +515,11 @@ impl WriteWalk {
     fn start(&mut self, clause: WriteClause, context: &mut CompletionContext) -> Expecting {
         self.clause = clause;
         context.named.clear();
-        Expecting::Write(if clause == WriteClause::Set {
-            ExpectingWrite::SetField
-        } else {
-            ExpectingWrite::KeyField
+        Expecting::Write(match clause {
+            // an insert's values name no field, and are never started here
+            WriteClause::Key | WriteClause::Values => ExpectingWrite::KeyField,
+            WriteClause::Set => ExpectingWrite::SetField,
+            WriteClause::Condition => ExpectingWrite::ConditionField,
         })
     }
 
@@ -899,9 +923,16 @@ fn write_candidates<S: QuerySupport>(expecting: &ExpectingWrite, context: &Compl
             .map(|column| Suggestion::new(column.name, SuggestionKind::Field, column_detail(column)))
             .collect()
     };
-    // the columns an update may set, and those that find a row
+    // a keyword a whole statement may go on with. an open menu takes enter, so it is offered only once it has been
+    // started: offered after a space, it would stand between a finished statement and the enter that runs it
+    let optional = |keyword: &str| match context.word.is_empty() {
+        true => Vec::new(),
+        false => vec![keyword_suggestion(keyword, &context.word)],
+    };
+    // the columns an update may set, those that find a row, and those a condition may hold it to
     let settable = |column: &ColumnInfo| column.has_role(ColumnRole::Update);
     let keyed = |column: &ColumnInfo| column.has_role(ColumnRole::Partition) || column.has_role(ColumnRole::Sort);
+    let filtered = |column: &ColumnInfo| column.has_role(ColumnRole::Filter);
     match expecting {
         // the keywords and punctuation that hold a write together
         ExpectingWrite::Into => vec![keyword_suggestion("INTO", &context.word)],
@@ -943,9 +974,19 @@ fn write_candidates<S: QuerySupport>(expecting: &ExpectingWrite, context: &Compl
             next
         }
         ExpectingWrite::KeyField => left(&keyed),
-        // a whole key ends the statement, and offering nothing leaves enter to run it
-        ExpectingWrite::KeyEnd if left(&keyed).is_empty() => Vec::new(),
+        // a whole key may end the statement, or go on to an IF where the table has a field for one
+        ExpectingWrite::KeyEnd if left(&keyed).is_empty() => {
+            if columns.iter().any(filtered) { optional("IF") } else { Vec::new() }
+        }
         ExpectingWrite::KeyEnd => vec![keyword_suggestion("AND", &context.word)],
+        // only what a condition may name, and another only while one is left
+        ExpectingWrite::ConditionField => left(&filtered),
+        ExpectingWrite::ConditionEnd if left(&filtered).is_empty() => Vec::new(),
+        ExpectingWrite::ConditionEnd => optional("AND"),
+        // an insert's one condition, a word at a time
+        ExpectingWrite::InsertEnd => optional("IF"),
+        ExpectingWrite::Not => vec![keyword_suggestion("NOT", &context.word)],
+        ExpectingWrite::Exists => vec![keyword_suggestion("EXISTS", &context.word)],
         // the literals this field will accept, with the opening of a list or a map where it is one
         ExpectingWrite::Value { field } => {
             let Some(validator) = context.table.as_ref().and_then(|table| S::table_field_validator(table, field)) else {

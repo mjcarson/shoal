@@ -24,14 +24,16 @@ with no text at all. It prints as the statement it is.
 
 ```
 write   := ws ( insert | update | delete ) [ws ";"] ws eof
-insert  := "INSERT" "INTO" table "(" field {"," field} ")" "VALUES" "(" literal {"," literal} ")"
-update  := "UPDATE" table "SET" field "=" literal {"," field "=" literal} "WHERE" key
-delete  := "DELETE" "FROM" table "WHERE" key
+insert  := "INSERT" "INTO" table "(" field {"," field} ")" "VALUES" "(" literal {"," literal} ")" [absent]
+update  := "UPDATE" table "SET" field "=" literal {"," field "=" literal} "WHERE" key [held]
+delete  := "DELETE" "FROM" table "WHERE" key [held]
 key     := field "=" literal {"AND" field "=" literal}
+absent  := "IF" "NOT" "EXISTS"
+held    := "IF" field "=" literal {"AND" field "=" literal}
 literal := value | "[" [literal {"," literal}] "]" | "{" [string ":" literal {"," string ":" literal}] "}"
 ```
 
-`value` is a read's literal. A field named twice, a map key written twice, a trailing comma, a count of values that
+`value` is a read's literal, and an `IF` is [F173](shql-conditions.md)'s. A field named twice, a map key written twice, a trailing comma, a count of values that
 differs from the fields', and `IN`, `OR` or a range in a write's `WHERE` are each refused where they are written.
 
 **The binding.** `QuerySupport::bind_write(&ParsedWrite)` is generated for a schema and dispatches on the table. Each
@@ -84,8 +86,9 @@ after `SET`; key fields after `WHERE`.
 
 ## Limitations
 
-- **No conditions.** `IF NOT EXISTS` and `IF field = value` are not parsed, so an `INSERT` replaces a row with the same
-  key, which its preview says ([todos](../appendix/todos.md#conditional-writes-in-shql)).
+- ~~**No conditions.** `IF NOT EXISTS` and `IF field = value` are not parsed, so an `INSERT` replaces a row with the same
+  key, which its preview says.~~ Both are since [F173](shql-conditions.md). An `INSERT` without one still replaces, and
+  its preview says so.
 - **One row a statement**, and no transaction over several.
 - **A field whose type is not read from a string, a number, a boolean, a list or a map cannot be written.** A value is
   JSON read as the field's type.
@@ -125,5 +128,5 @@ benchmark was taken.
 
 ## Related
 
-[SHQL](../api/shql.md#writes); [shoalctl](../operations/shoalctl.md#writing-rows); [F68](conditional-writes.md), the
-conditions a statement does not name yet; [F146](shql-scan.md) and [F160](shql-list.md), SHQL's other statements.
+[SHQL](../api/shql.md#writes); [shoalctl](../operations/shoalctl.md#writing-rows); [F68](conditional-writes.md) and
+[F173](shql-conditions.md), the conditions a statement may end with; [F146](shql-scan.md) and [F160](shql-list.md), SHQL's other statements.

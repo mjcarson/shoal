@@ -418,7 +418,8 @@ go through `shoal`.**
   sends goes through `guard::enter`** (`shoalctl/src/guard.rs`), which refuses it in a read-only session and else holds
   it as a preview until a second `Enter`; a new kind of write is a `WriteKind`. **SHQL's writes
   are `ParsedWrite`, bound by `QuerySupport::bind_write` or `parse_write` and never by `parse`** (F172): a tab previews the
-  statement it will send, and sends that one. **What a tab runs is started by
+  statement it will send, and sends that one. **A binder answers a `BoundWrite`**, so the condition of a statement's `IF`
+  is never left behind (F173), and an empty condition is none. **What a tab runs is started by
   `tasks::spawn` and its handle kept in `ScanView::task`**, since `ScanView::stop` aborts it to have the client cancel what
   it is owed; a write's handle is never kept, as a write is never cancelled. **Nothing it runs may print while the UI is
   up**: `shoalctl/src/log.rs` logs to a `CappedFile` under the state directory and never by `tracing-appender`'s rolling

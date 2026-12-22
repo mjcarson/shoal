@@ -895,7 +895,7 @@ snapshot manifest [F43](../features/node-recovery.md) sends with a stream, which
 boundary and checksum.
 
 **SHQL** — Shoal Query Language. A small ~~`SELECT`-only~~ parser, of writes of one row too since
-[F172](../features/shql-writes.md) (`INSERT`, `UPDATE`, `DELETE`): `SELECT <*|projection> FROM t
+[F172](../features/shql-writes.md) (`INSERT`, `UPDATE`, `DELETE`, each with an `IF` since [F173](../features/shql-conditions.md)): `SELECT <*|projection> FROM t
 WHERE f = v [AND ...] [LIMIT n]`. Equality and `IN` on any field, plus `<`, `<=`, `>`, `>=` on a sort key;
 `WHERE` mandatory, no `ORDER BY`. Rows come back partition by partition in the order the query
 named them, and in sort-key order within each, so a `LIMIT` takes the first of those. See

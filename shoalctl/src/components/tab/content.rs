@@ -101,10 +101,15 @@ impl TabContent {
     fn render_preview(&self, frame: &mut Frame, area: Rect, write: &ParsedWrite) {
         // the keys go first, so a long statement never pushes them out of the pane
         let mut lines = vec![Line::from("--- preview: Enter submits, Esc forgets ---"), Line::default()];
-        // an insert says nothing of a row already there, so say what becomes of it
+        // say what becomes of a row an insert finds already there
         if let ParsedWrite::Insert(insert) = write {
-            let warning = format!("a row of {} with the same key is replaced", insert.table.name);
-            lines.extend([Line::from(warning), Line::default()]);
+            let table = &insert.table.name;
+            let said = if insert.if_absent {
+                format!("refused if a row of {table} already has this key")
+            } else {
+                format!("a row of {table} with the same key is replaced, unless IF NOT EXISTS ends the statement")
+            };
+            lines.extend([Line::from(said), Line::default()]);
         }
         // a string in the statement may hold lines of its own
         lines.extend(write.to_string().lines().map(|line| Line::from(line.to_owned())));

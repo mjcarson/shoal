@@ -414,6 +414,32 @@ fn offers_each_writes_own_fields() {
 }
 
 #[test]
+/// An `IF` is offered once it is begun and never before, so enter still runs a statement that is whole, and takes
+/// the table's filter fields alone
+fn offers_a_condition_once_it_is_begun() {
+    let insert = "INSERT INTO Movie (title, id, data, watched) VALUES ('x', 1, 'y', true)";
+    let update = "UPDATE Movie SET data = 'x' WHERE id = 1";
+    // nothing stands between a whole statement and the enter that runs it
+    for whole in [insert.to_owned(), update.to_owned(), format!("{update} IF title = 'x'")] {
+        assert!(!typed(&format!("{whole} ")).completion.is_open(), "after '{whole} '");
+    }
+    // begun, it is offered in the case it was typed in, and an insert's takes one condition alone
+    assert_eq!(offered(&typed(&format!("{insert} i"))), vec!["if"]);
+    assert_eq!(offered(&typed(&format!("{insert} IF "))), vec!["NOT"]);
+    assert_eq!(offered(&typed(&format!("{insert} IF NOT "))), vec!["EXISTS"]);
+    assert!(offered(&typed(&format!("{insert} IF NOT EXISTS "))).is_empty());
+    assert_eq!(offered(&typed(&format!("{update} I"))), vec!["IF"]);
+    // an update's and a delete's take each filter field once, by equality
+    assert_eq!(offered(&typed(&format!("{update} IF "))), vec!["title", "watched"]);
+    assert_eq!(offered(&typed("DELETE FROM Movie WHERE id = 1 IF title ")), vec!["="]);
+    assert_eq!(offered(&typed(&format!("{update} IF watched = "))), vec!["true", "false"]);
+    assert_eq!(offered(&typed(&format!("{update} IF watched = true A"))), vec!["AND"]);
+    assert_eq!(offered(&typed(&format!("{update} IF watched = true AND "))), vec!["title"]);
+    // and no other once each is named
+    assert!(offered(&typed(&format!("{update} IF watched = true AND title = 'x' A"))).is_empty());
+}
+
+#[test]
 /// The menu stays shut wherever anything at all could be typed
 fn stays_shut_when_anything_could_be_typed() {
     // a u64 is not a set of options, so there is nothing to put on offer

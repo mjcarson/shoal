@@ -198,8 +198,9 @@ mod tests;
 pub use complete::{analyze, CompletionContext, Expecting, ExpectingWrite};
 
 pub use write::{
-    check_delete, check_insert, check_update, is_write, read_field, read_set_field, ParsedDelete, ParsedInsert,
-    ParsedUpdate, ParsedWrite, Span, WriteError, WriteField, WriteTable, LITERAL_NESTING_CAP,
+    check_delete, check_insert, check_update, is_write, read_condition_field, read_field, read_set_field,
+    BoundWrite, ParsedDelete, ParsedInsert, ParsedUpdate, ParsedWrite, Span, WriteError, WriteField, WriteTable,
+    LITERAL_NESTING_CAP,
 };
 
 #[cfg(feature = "shql-complete")]

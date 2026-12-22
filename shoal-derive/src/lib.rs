@@ -215,7 +215,7 @@ pub fn derive_shoal_sorted_table(stream: TokenStream) -> TokenStream {
     // let a row, its update and its delete be made conditional on the row stored under its keys
     traits::conditional::add_sorted(&mut output, name);
     // and let a SHQL write be bound to each of the three (F172)
-    traits::write_binder::add(&mut output, name, &all_fields, &partition_fields, &sort_fields, &update_fields);
+    traits::write_binder::add(&mut output, name, &all_fields, &partition_fields, &sort_fields, &update_fields, &filter_fields);
     // generate the ShoalTableSupport implementation
     tables::add(&mut output, name, &filter_fields, &update_fields, &aggregate_fields);
     // generate the ShoalUnsortedTable implementation
@@ -356,7 +356,7 @@ pub fn derive_shoal_unsorted_table(stream: TokenStream) -> TokenStream {
     // let a row, its update and its delete be made conditional on the row stored under its key
     traits::conditional::add_unsorted(&mut output, name);
     // and let a SHQL write be bound to each of the three (F172)
-    traits::write_binder::add(&mut output, name, &all_fields, &partition_fields, &[], &update_fields);
+    traits::write_binder::add(&mut output, name, &all_fields, &partition_fields, &[], &update_fields, &filter_fields);
     // generate the ShoalTableSupport implementation
     tables::add(&mut output, name, &filter_fields, &update_fields, &aggregate_fields);
     // a declared order's placement, order and entry types, and the items its table impl gains; a table

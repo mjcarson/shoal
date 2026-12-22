@@ -12,6 +12,7 @@ use ratatui::backend::Backend;
 use ratatui::{DefaultTerminal, Frame, Terminal};
 use ratatui_hypertile::{Hypertile, HypertileAction, PaneId};
 use shoal::client::{Errors, Shoal, ShoalResponse};
+use shoal::shared::protocol::error::ErrorCode;
 use shoal::traits::QuerySupport;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -77,6 +78,29 @@ fn outcome(kind: WriteKind, table: &str) -> String {
         WriteKind::Delete => format!("deleted one row of {table}"),
         // no other write is sent from the query box
         WriteKind::Upload | WriteKind::DeleteObject | WriteKind::Operation => format!("the {} was done", kind.name()),
+    }
+}
+
+/// Say why a write did nothing, or as much as is known where it failed
+///
+/// # Arguments
+///
+/// * `kind` - What the write was
+/// * `table` - The table it was to
+/// * `error` - What came back
+fn write_failure(kind: WriteKind, table: &str, error: &Errors) -> String {
+    let name = kind.name();
+    match error {
+        // the row was not as its condition expected, which is an answer and not a failure (F68)
+        Errors::Refused { reason, .. } => format!("the {name} was refused, {reason:?}: {reason}"),
+        // a cluster that takes no condition yet names the wire that would let it
+        Errors::Server { code: ErrorCode::WireVersion, msg, .. } => format!("the {name} was refused: {msg}"),
+        // a write whose key no row has says so, rather than that a query did not succeed
+        Errors::QueryDidNotSucceed { .. } if matches!(kind, WriteKind::Update | WriteKind::Delete) => {
+            format!("no row of {table} has this key, so the {name} did nothing")
+        }
+        // anything else is said as a read's failure is
+        _ => format!("{error:?}"),
     }
 }
 
@@ -509,11 +533,9 @@ where
             match result {
                 // a write that worked has no rows, so it is said in words
                 QueryResult::Response(_) if let Some(kind) = writing => tab.show_text(outcome(kind, table)),
-                // and one whose key no row has says so, rather than that a query did not succeed
-                QueryResult::Error(Errors::QueryDidNotSucceed { .. })
-                    if let Some(kind @ (WriteKind::Update | WriteKind::Delete)) = writing =>
-                {
-                    tab.show_failure(&format!("no row of {table} has this key, so the {} did nothing", kind.name()));
+                // and one that did not is told by what stopped it
+                QueryResult::Error(error) if let Some(kind) = writing => {
+                    tab.show_failure(&write_failure(kind, table, &error));
                 }
                 QueryResult::Response(response) => {
                     // rows go in a grid, and anything else is shown as it reads
@@ -871,5 +893,46 @@ where
             // with the UI gone there is nothing to draw
             let _ = app_tx.send(AppEvent::Tick).await;
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use shoal::shared::queries::ConditionRefusal;
+    use shoal::shared::responses::ResponseActionNames;
+
+    use super::*;
+
+    /// A write that did nothing is told by why, a refusal by its kind and a wire not activated by its version
+    #[test]
+    fn a_failed_write_says_why() {
+        // each kind a condition is refused by, whichever write it was on
+        for (kind, reason, says) in [
+            (WriteKind::Insert, ConditionRefusal::RowExists, "the insert was refused, RowExists: a row exists"),
+            (WriteKind::Update, ConditionRefusal::RowMissing, "the update was refused, RowMissing: no row exists"),
+            (WriteKind::Delete, ConditionRefusal::RowMismatch, "the delete was refused, RowMismatch: the row does not"),
+        ] {
+            let refused = Errors::Refused { id: Uuid::nil(), index: 0, reason, end: true };
+            let said = write_failure(kind, "Movie", &refused);
+            assert!(said.starts_with(says), "{said}");
+        }
+        // a cluster too old for a condition is told by the wire it needs
+        let wire = Errors::Server {
+            query_id: None,
+            index: None,
+            code: ErrorCode::WireVersion,
+            msg: "a conditional write needs wire version 7 activated".to_owned(),
+        };
+        let said = write_failure(WriteKind::Insert, "Movie", &wire);
+        assert_eq!(said, "the insert was refused: a conditional write needs wire version 7 activated");
+        // and a key no row has is said as before
+        let nothing = Errors::QueryDidNotSucceed {
+            id: Uuid::nil(),
+            index: 0,
+            kind: ResponseActionNames::Update,
+            end: true,
+        };
+        let said = write_failure(WriteKind::Update, "Movie", &nothing);
+        assert_eq!(said, "no row of Movie has this key, so the update did nothing");
     }
 }

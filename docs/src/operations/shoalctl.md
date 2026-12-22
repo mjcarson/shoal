@@ -510,6 +510,8 @@ What is offered depends on where the cursor sits in the grammar:
 | In an `INSERT`'s list of fields | Every column not yet named, those it needs first |
 | After `SET` | The table's update fields not yet named, and nothing else |
 | In a write's `WHERE` | The key's fields not yet named, and `AND` only while one is left |
+| After a whole write | `IF`, and `AND` after a condition, only once a letter of it is typed, so `Enter` runs the statement |
+| In a write's `IF` | `NOT EXISTS` in an `INSERT`, and otherwise the table's filter fields not yet named |
 | At a list or map field's value, in a write | `[` or `{` |
 
 Only fields that can appear in a `WHERE` clause are offered. A field marked `#[shoal(update)]`
@@ -576,15 +578,22 @@ Since [F172](../features/shql-writes.md) the query box writes a row too:
 INSERT INTO MovieByKeyword (keyword, title) VALUES ('alien', 'Alien')
 UPDATE Movie SET overview = 'In space' WHERE id = 348
 DELETE FROM MovieByKeyword WHERE keyword = 'alien' AND title = 'Alien'
+INSERT INTO MovieByKeyword (keyword, title) VALUES ('alien', 'Alien') IF NOT EXISTS
+UPDATE Movie SET overview = 'In space' WHERE id = 348 IF title = 'Alien'
 ```
 
 The first `Enter` checks the statement against the schema and previews it, and the second sends it. An `INSERT`'s preview
-says that a row with the same key is replaced. `Esc` or any edit forgets the preview, and the rows it covered come back.
+says that a row with the same key is replaced, or refuses it where the statement ends with `IF NOT EXISTS`. `Esc` or any edit forgets the preview, and the rows it covered come back.
 Once answered, the results say what was done, such as `inserted one row into MovieByKeyword`; the row itself is not read
 back. A [read-only session](#a-session-that-may-not-write) refuses all three.
 
 `SET` names `#[shoal(update)]` fields alone, and a write's `WHERE` the row's whole key with `=`. A list is written
 `['a', 'b']` and a map `{'k': 1}`.
+
+**An `IF` holds a write to the row it was meant for** ([F173](../features/shql-conditions.md)). An update's or a delete's
+names `#[shoal(filter)]` fields, each with `=`, joined by `AND`. A write whose condition does not hold changes nothing and
+is told by what was found: `RowExists`, `RowMissing` or `RowMismatch`. A cluster takes conditions from wire 7, and one
+below it refuses them by that number.
 
 ### Five rules that catch people out
 
@@ -663,6 +672,10 @@ key, so it will tell you which fields can be paged.
 | `A write names one row of T by its whole key, and this WHERE lacks 'x'` | An `UPDATE` or a `DELETE` named part of the key |
 | `T has no update field, so no UPDATE can change its rows` | `INSERT` the whole row instead |
 | `no row of T has this key, so the update did nothing` | The write was sent and answered, and found no row |
+| `'x' is an update field of T, and IF names filter fields alone` | A condition named a field that is not marked `#[shoal(filter)]`; the message lists those that are |
+| `the insert was refused, RowExists: ..` | An `IF NOT EXISTS`, and a row has the key |
+| `the update was refused, RowMissing: ..` | The write has an `IF`, and no row has the key |
+| `the update was refused, RowMismatch: ..` | The row holds other values than the `IF` names; read it again |
 
 ### How an error is shown
 
@@ -825,7 +838,7 @@ rows.
   ~~No drift detection~~ - the hello refuses a mismatched fingerprint, and a UI built from the
   project is built from the same struct as the node.
 - ~~Read-only: SHQL parses no writes, so shoalctl cannot insert, update, or delete.~~ The query box
-  [writes a row](#writing-rows) since [F172](../features/shql-writes.md), with no condition and no read back, and a cell is still not
+  [writes a row](#writing-rows) since [F172](../features/shql-writes.md), held to its row by an `IF` since [F173](../features/shql-conditions.md), with no read back, and a cell is still not
   edited in place.
 - ~~Every query must name a partition key, so there is no way to browse a table.~~ A `SELECT` must
   name a partition key; `SCAN <table> [WHERE <filter fields>] [LIMIT n]` browses a table a page at a

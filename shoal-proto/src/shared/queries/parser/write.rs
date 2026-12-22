@@ -1,25 +1,27 @@
-//! SHQL's writes: `INSERT`, `UPDATE` and `DELETE` ([F172](../../../../../docs/src/features/shql-writes.md))
+//! SHQL's writes: `INSERT`, `UPDATE` and `DELETE` ([F172](../../../../../docs/src/features/shql-writes.md)), and
+//! the `IF` that holds one to the row it was meant for ([F173](../../../../../docs/src/features/shql-conditions.md))
 //!
 //! A write is a [`ParsedWrite`]: a table, and fields paired with values. It comes from text by
 //! [`ParsedWrite::new`], or is built with no text at all, as an import builds one, and either way it prints
 //! back as the statement it is. What it means to a schema is `QuerySupport::bind_write`'s to say, whose
-//! generated half is built out of [`check_insert`], [`check_update`], [`check_delete`], [`read_field`] and
-//! [`read_set_field`].
+//! generated half is built out of [`check_insert`], [`check_update`], [`check_delete`], [`read_field`],
+//! [`read_set_field`] and [`read_condition_field`], and answers a [`BoundWrite`].
 //!
 //! # Grammar
 //!
 //! ```text
 //! write   := ws ( insert | update | delete ) [ws ";"] ws eof
-//! insert  := "INSERT" ws1 "INTO" ws1 identifier ws "(" name { "," name } ")" ws "VALUES" ws "(" literal { "," literal } ")"
-//! update  := "UPDATE" ws1 identifier ws1 "SET" ws1 assign { "," assign } ws "WHERE" ws1 key
-//! delete  := "DELETE" ws1 "FROM" ws1 identifier ws1 "WHERE" ws1 key
+//! insert  := "INSERT" ws1 "INTO" ws1 identifier ws "(" name { "," name } ")" ws "VALUES" ws "(" literal { "," literal } ")" [ ws "IF" ws1 "NOT" ws1 "EXISTS" ]
+//! update  := "UPDATE" ws1 identifier ws1 "SET" ws1 assign { "," assign } ws "WHERE" ws1 key [ "IF" ws1 held ]
+//! delete  := "DELETE" ws1 "FROM" ws1 identifier ws1 "WHERE" ws1 key [ "IF" ws1 held ]
 //! key     := assign { "AND" assign }
+//! held    := assign { "AND" assign }
 //! assign  := ws identifier ws "=" ws literal ws
 //! literal := value | "[" [ literal { "," literal } ] "]" | "{" [ string ":" literal { "," string ":" literal } ] "}"
 //! ```
 //!
 //! `value` is a read's literal. A key names every partition field, and in a sorted table every sort field,
-//! which is the binder's to check since only it knows them.
+//! which is the binder's to check since only it knows them. An `IF` names filter fields, which is its to check too.
 
 use std::fmt;
 
@@ -32,6 +34,7 @@ use super::{
     ws,
 };
 use crate::client::ShqlParseError;
+use crate::shared::queries::{Conditional, ConditionalWrite};
 use crate::shared::traits::TableSchemaSupport;
 
 #[cfg(test)]
@@ -186,6 +189,8 @@ pub struct ParsedInsert {
     pub table: WriteTable,
     /// The row's fields, in the order they were named
     pub fields: Vec<WriteField>,
+    /// Whether the row goes in only if no row has its key, which is `IF NOT EXISTS`
+    pub if_absent: bool,
 }
 
 /// An `UPDATE` of one row
@@ -197,6 +202,8 @@ pub struct ParsedUpdate {
     pub set: Vec<WriteField>,
     /// The fields of the row's key, in the order they were named
     pub key: Vec<WriteField>,
+    /// The filter fields its `IF` holds the row to, in the order they were named; empty is no condition at all
+    pub condition: Vec<WriteField>,
 }
 
 /// A `DELETE` of one row
@@ -206,6 +213,8 @@ pub struct ParsedDelete {
     pub table: WriteTable,
     /// The fields of the row's key, in the order they were named
     pub key: Vec<WriteField>,
+    /// The filter fields its `IF` holds the row to, in the order they were named; empty is no condition at all
+    pub condition: Vec<WriteField>,
 }
 
 /// A SHQL write, before it is bound to a schema
@@ -229,6 +238,30 @@ pub enum ParsedWrite {
     Update(ParsedUpdate),
     /// Take a row out
     Delete(ParsedDelete),
+}
+
+/// A write bound to its table's typed query, on its own or with the condition its `IF` asked for
+///
+/// The generated binders answer this rather than the typed query alone, so whoever sends one cannot leave its
+/// condition behind ([F173](../../../../../docs/src/features/shql-conditions.md)).
+#[derive(Debug, Clone)]
+pub enum BoundWrite<Q: ConditionalWrite> {
+    /// A write applied whatever row is stored under its key
+    Plain(Q),
+    /// A write applied only if the row stored under its key is as its condition says
+    Conditional(Conditional<Q>),
+}
+
+impl<Q: ConditionalWrite> BoundWrite<Q> {
+    /// Turn this into the query kinds of its schema
+    #[must_use]
+    pub fn into_query<K: From<Q> + From<Conditional<Q>>>(self) -> K {
+        // each is converted the way a caller's own typed write is
+        match self {
+            BoundWrite::Plain(write) => write.into(),
+            BoundWrite::Conditional(write) => write.into(),
+        }
+    }
 }
 
 /// Whether a statement is a write, by its first keyword
@@ -263,6 +296,48 @@ fn take_keyword(input: &mut &str, keyword: &str) -> bool {
     }
     *input = rest;
     true
+}
+
+/// A clause of a write that joins fields and their values by `AND`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Matching {
+    /// The `WHERE`, which names the row's key
+    Key,
+    /// The `IF`, which names what the row has to hold
+    Condition,
+}
+
+impl Matching {
+    /// What an error says was expected where a field of this clause goes
+    fn field(self) -> &'static str {
+        match self {
+            Matching::Key => "a field of the row's key",
+            Matching::Condition => "a filter field to hold the row to",
+        }
+    }
+
+    /// Say why this clause takes a field by `=` alone
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name of the field
+    fn equals_alone(self, name: &str) -> String {
+        let why = match self {
+            Matching::Key => "A write names one row",
+            Matching::Condition => "An IF holds each field to one value",
+        };
+        format!("{why}, so '{name}' takes '=' and one value, never a range or a list of them")
+    }
+
+    /// Say why this clause takes no `OR`
+    fn and_alone(self) -> &'static str {
+        match self {
+            Matching::Key => "A write names one row, so its WHERE takes AND and never OR",
+            Matching::Condition => {
+                "An IF holds a row to every field it names, so it takes AND and never OR"
+            }
+        }
+    }
 }
 
 /// A statement part way through being parsed
@@ -501,32 +576,85 @@ impl<'a> Reader<'a> {
     fn key(&mut self) -> Result<Vec<WriteField>, ShqlParseError> {
         // a write with no WHERE would write every row, which nothing here does
         self.keyword("WHERE", "WHERE, naming every field of the row's key")?;
+        self.matching(Matching::Key)
+    }
+
+    /// Parse the `IF` of an update or a delete if it has one: what the row has to hold, a value a field
+    ///
+    /// No `IF` is no fields, which is no condition.
+    fn condition(&mut self) -> Result<Vec<WriteField>, ShqlParseError> {
+        self.skip();
+        if !take_keyword(&mut self.input, "IF") {
+            return Ok(Vec::new());
+        }
+        // an insert's condition would never let either of these do anything, so it is refused by name
+        self.skip();
+        let before = self.input;
+        if self.not_exists() {
+            self.input = before;
+            return Err(self.error(
+                "IF NOT EXISTS is an INSERT's alone, since this write needs a row: IF names filter fields and \
+                 their values here",
+            ));
+        }
+        self.input = before;
+        self.matching(Matching::Condition)
+    }
+
+    /// Parse the `IF NOT EXISTS` of an insert, answering whether it has one
+    fn if_absent(&mut self) -> Result<bool, ShqlParseError> {
+        self.skip();
+        if !take_keyword(&mut self.input, "IF") {
+            return Ok(false);
+        }
+        // point at what follows the IF, rather than part way into it
+        self.skip();
+        let before = self.input;
+        if self.not_exists() {
+            return Ok(true);
+        }
+        self.input = before;
+        Err(self.error("Expected NOT EXISTS, the one condition an INSERT's IF takes"))
+    }
+
+    /// Consume `NOT EXISTS` if it is next, which leaves the input part way through where only `NOT` is
+    fn not_exists(&mut self) -> bool {
+        self.skip();
+        if !take_keyword(&mut self.input, "NOT") {
+            return false;
+        }
+        self.skip();
+        take_keyword(&mut self.input, "EXISTS")
+    }
+
+    /// Parse the fields of a clause and their values, joined by `AND`
+    ///
+    /// # Arguments
+    ///
+    /// * `clause` - The clause, which says how each error reads
+    fn matching(&mut self, clause: Matching) -> Result<Vec<WriteField>, ShqlParseError> {
         let mut fields = Vec::new();
         loop {
-            // a field of the key, and its value
-            let (name, span) = self.name("a field of the row's key")?;
+            // a field of the clause, and its value
+            let (name, span) = self.name(clause.field())?;
             refuse_repeat(&fields, &name, span)
                 .map_err(|error| error.into_parse_error(self.original))?;
             self.skip();
-            // a read's other operators name more than one row, so say why they are refused here
+            // a read's other operators name more than one value, so say why they are refused here
             if self.input.starts_with(['<', '>']) || starts_with_in(self.input) {
-                return Err(self.error(format!(
-                    "A write names one row, so '{name}' takes '=' and one value, never a range or a list of them"
-                )));
+                return Err(self.error(clause.equals_alone(&name)));
             }
             if !self.take('=') {
                 return Err(self.error(format!("Expected '=' after field '{name}'")));
             }
             fields.push(self.field_value(name, span)?);
-            // another field of the key, or the clause's end
+            // another field, or the clause's end
             self.skip();
             let before = self.input;
             if take_keyword(&mut self.input, "OR") {
                 // point at the OR rather than past it
                 self.input = before;
-                return Err(
-                    self.error("A write names one row, so its WHERE takes AND and never OR")
-                );
+                return Err(self.error(clause.and_alone()));
             }
             if !take_keyword(&mut self.input, "AND") {
                 return Ok(fields);
@@ -588,7 +716,12 @@ impl<'a> Reader<'a> {
             fields.push(self.field_value(named.name, span)?);
         }
         if self.take(')') {
-            return Ok(ParsedInsert { table, fields });
+            let if_absent = self.if_absent()?;
+            return Ok(ParsedInsert {
+                table,
+                fields,
+                if_absent,
+            });
         }
         // anything but a comma here is a malformed value, and a comma is one value too many
         self.skip();
@@ -602,11 +735,17 @@ impl<'a> Reader<'a> {
     /// Parse what follows `UPDATE`
     fn update(&mut self) -> Result<ParsedUpdate, ShqlParseError> {
         let table = self.table("UPDATE <table> SET <field> = <value>, .. WHERE <key>")?;
-        // what it sets, and the row it sets it in
+        // what it sets, the row it sets it in, and what that row has to hold
         self.keyword("SET", "SET and the fields to change")?;
         let set = self.assignments()?;
         let key = self.key()?;
-        Ok(ParsedUpdate { table, set, key })
+        let condition = self.condition()?;
+        Ok(ParsedUpdate {
+            table,
+            set,
+            key,
+            condition,
+        })
     }
 
     /// Parse what follows `DELETE`
@@ -615,7 +754,12 @@ impl<'a> Reader<'a> {
         self.keyword("FROM", shape)?;
         let table = self.table(shape)?;
         let key = self.key()?;
-        Ok(ParsedDelete { table, key })
+        let condition = self.condition()?;
+        Ok(ParsedDelete {
+            table,
+            key,
+            condition,
+        })
     }
 }
 
@@ -777,6 +921,21 @@ fn write_assignments(
     Ok(())
 }
 
+/// Write the `IF` of an update or a delete, or nothing where it has no condition
+///
+/// # Arguments
+///
+/// * `condition` - The fields the row is held to
+/// * `f` - The formatter to write to
+fn write_condition(condition: &[WriteField], f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    // an IF of nothing would not parse back
+    if condition.is_empty() {
+        return Ok(());
+    }
+    f.write_str(" IF ")?;
+    write_assignments(condition, " AND ", f)
+}
+
 impl fmt::Display for ParsedWrite {
     /// Write this as the statement that parses back to it
     ///
@@ -796,18 +955,21 @@ impl fmt::Display for ParsedWrite {
                     f.write_str(if at > 0 { ", " } else { "" })?;
                     write_literal(&field.value, f)?;
                 }
-                f.write_str(")")
+                // and what has to be true of the row's key, if anything does
+                f.write_str(if insert.if_absent { ") IF NOT EXISTS" } else { ")" })
             }
             ParsedWrite::Update(update) => {
-                // what it sets, then the row it sets it in
+                // what it sets, then the row it sets it in and what that row has to hold
                 write!(f, "UPDATE {} SET ", update.table.name)?;
                 write_assignments(&update.set, ", ", f)?;
                 f.write_str(" WHERE ")?;
-                write_assignments(&update.key, " AND ", f)
+                write_assignments(&update.key, " AND ", f)?;
+                write_condition(&update.condition, f)
             }
             ParsedWrite::Delete(delete) => {
                 write!(f, "DELETE FROM {} WHERE ", delete.table.name)?;
-                write_assignments(&delete.key, " AND ", f)
+                write_assignments(&delete.key, " AND ", f)?;
+                write_condition(&delete.condition, f)
             }
         }
     }
@@ -916,6 +1078,44 @@ fn check_key<T: TableSchemaSupport>(table: &str, key: &[WriteField]) -> Result<(
     Ok(())
 }
 
+/// Check the condition of a write: filter fields of its table, and nothing else
+///
+/// A write with no condition names none, which is always allowed.
+///
+/// # Arguments
+///
+/// * `table` - The name of the table
+/// * `condition` - The fields the write's `IF` names
+fn check_condition<T: TableSchemaSupport>(
+    table: &str,
+    condition: &[WriteField],
+) -> Result<(), WriteError> {
+    // nothing named is nothing to check, whatever the table can filter on
+    let Some(first) = condition.first() else {
+        return Ok(());
+    };
+    check_shape(condition)?;
+    // a condition is judged by the table's own filter, so it names what a filter may
+    let columns = T::columns();
+    let fields: Vec<&str> = columns
+        .iter()
+        .filter(|column| column.has_role(ColumnRole::Filter))
+        .map(|column| column.name)
+        .collect();
+    if fields.is_empty() {
+        let message = format!("{table} has no filter field, so no IF can hold a write of it to its row");
+        return Err(WriteError::new(message, first.name_span));
+    }
+    if let Some(other) = condition
+        .iter()
+        .find(|field| !fields.contains(&field.name.as_str()))
+    {
+        let why = "and IF names filter fields alone";
+        return Err(refuse_field::<T>(table, other, why, &fields));
+    }
+    Ok(())
+}
+
 /// Quote names and join them with commas
 ///
 /// # Arguments
@@ -978,7 +1178,7 @@ pub fn check_insert<T: TableSchemaSupport>(insert: &ParsedInsert) -> Result<(), 
 ///
 /// # Errors
 ///
-/// A field `SET` may not name, refused by its role, and a key named in part or by another field.
+/// A field `SET` or `IF` may not name, refused by its role, and a key named in part or by another field.
 pub fn check_update<T: TableSchemaSupport>(update: &ParsedUpdate) -> Result<(), WriteError> {
     let table = &update.table.name;
     // the fields declared for an update to set
@@ -1011,7 +1211,8 @@ pub fn check_update<T: TableSchemaSupport>(update: &ParsedUpdate) -> Result<(), 
             None,
         ));
     }
-    check_key::<T>(table, &update.key)
+    check_key::<T>(table, &update.key)?;
+    check_condition::<T>(table, &update.condition)
 }
 
 /// Check that a `DELETE` names its row by its whole key
@@ -1022,9 +1223,10 @@ pub fn check_update<T: TableSchemaSupport>(update: &ParsedUpdate) -> Result<(), 
 ///
 /// # Errors
 ///
-/// A key named in part, or by a field that is not of it.
+/// A key named in part, or by a field that is not of it, and a field `IF` may not name, refused by its role.
 pub fn check_delete<T: TableSchemaSupport>(delete: &ParsedDelete) -> Result<(), WriteError> {
-    check_key::<T>(&delete.table.name, &delete.key)
+    check_key::<T>(&delete.table.name, &delete.key)?;
+    check_condition::<T>(&delete.table.name, &delete.condition)
 }
 
 /// Read a value as the type of the field it is for
@@ -1080,4 +1282,23 @@ pub fn read_set_field<F: DeserializeOwned>(
         .find(|field| field.name == name)
         .map(read_value)
         .transpose()
+}
+
+/// Read a field of a write's condition, as its table's filter holds it: the values it may be, or nothing where
+/// the condition does not name it
+///
+/// # Arguments
+///
+/// * `fields` - The fields the condition names
+/// * `name` - The field to read
+///
+/// # Errors
+///
+/// A value the field's type cannot hold.
+pub fn read_condition_field<F: DeserializeOwned>(
+    fields: &[WriteField],
+    name: &str,
+) -> Result<Option<Vec<F>>, WriteError> {
+    // an IF gives a field one value, where a filter may hold it to any of several
+    Ok(read_set_field(fields, name)?.map(|value| vec![value]))
 }

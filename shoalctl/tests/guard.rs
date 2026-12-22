@@ -390,6 +390,32 @@ async fn a_shql_write_is_sent_on_the_second_enter() {
     }
 }
 
+/// A write's condition is in its preview, an insert's saying what becomes of a row already there, and one changed
+/// since is previewed again
+#[tokio::test]
+async fn a_condition_is_previewed_with_its_write() {
+    let (mut app, sent) = session(Access::default()).await;
+    for (statement, says) in [
+        ("INSERT INTO Movie (id, title) VALUES (1, 'x') IF NOT EXISTS", "refused if a row of Movie already has this key"),
+        ("DELETE FROM Movie WHERE id = 1 IF title = 'x'", "IF title = 'x'"),
+    ] {
+        app.tabs.clear_query();
+        type_line(&mut app, statement).await;
+        app.tabs.tabs[0].completion.close();
+        press(&mut app, KeyCode::Enter).await;
+        let drawn = screen(&mut app);
+        assert!(drawn.contains(says) && !drawn.contains("is replaced"), "{drawn}");
+    }
+    // another condition is another write, however alike the rest of it is
+    app.tabs.clear_query();
+    type_line(&mut app, "DELETE FROM Movie WHERE id = 1 IF title = 'y'").await;
+    app.tabs.tabs[0].completion.close();
+    press(&mut app, KeyCode::Enter).await;
+    assert!(screen(&mut app).contains("IF title = 'y'"));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(sent.load(Ordering::SeqCst), 0, "a write was sent on its first enter");
+}
+
 /// A write that could not be sent is refused by the first enter, marked where it is wrong, and never previewed
 #[tokio::test]
 async fn a_write_that_does_not_bind_is_never_previewed() {
@@ -399,6 +425,7 @@ async fn a_write_that_does_not_bind_is_never_previewed() {
         ("DELETE FROM Movie WHERE title = 'x'", "'title' is a filter field of Movie"),
         ("INSERT INTO Movie (id) VALUES (1)", "lacks 'title'"),
         ("DELETE FROM Movie", "Expected WHERE"),
+        ("DELETE FROM Movie WHERE id = 1 IF overview = 'x'", "'overview' is an update field of Movie"),
     ] {
         app.tabs.clear_query();
         type_line(&mut app, statement).await;

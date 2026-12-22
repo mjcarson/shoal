@@ -470,7 +470,8 @@ inherent function rather than a `TableSchemaSupport` method because the filter t
 
 `Movie::shql_bind_insert`, `shql_bind_update` and `shql_bind_delete` each take a parsed statement and build the row,
 `MovieUpdate` or `MovieDelete`, reading each field's value as that field's type ([F172](../features/shql-writes.md)).
-The row needs no `Deserialize`. `#[db]` generates `QuerySupport::bind_write`, which picks the table's by its name and
+Each answers a `BoundWrite`, the typed write alone or with the condition its statement's `IF` names, whose filter
+fields fill a `MovieFilter` ([F173](../features/shql-conditions.md)). The row needs no `Deserialize`. `#[db]` generates `QuerySupport::bind_write`, which picks the table's by its name and
 refuses a table a bucket generated.
 
 ### TableSchemaSupport

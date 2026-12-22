@@ -310,8 +310,8 @@ pub struct Seat {
     /// Its number in that row
     #[shoal(sort)]
     pub number: u32,
-    /// Who has it, if anybody does
-    #[shoal(update)]
+    /// Who has it, if anybody does, which a condition may hold it to
+    #[shoal(filter, update)]
     pub taken_by: Option<String>,
 }
 

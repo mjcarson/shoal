@@ -2205,7 +2205,10 @@ Worth knowing before designing it: [FoundationDB](../direction/prior-art.md#foun
 solve this, it sidesteps it — it retries the *transaction*, so the request-level question never
 arises. Shoal has no transaction to retry, so it has to answer the question directly.
 
-### Conditional writes in SHQL
+### ~~Conditional writes in SHQL~~
+
+**Built** as [F173](../features/shql-conditions.md) (2026-12-22): `IF NOT EXISTS` and `IF <filter field> = <value>`, a clause
+of their own rather than the `WHERE` sketched here. What was filed:
 
 [F68](../features/conditional-writes.md) built conditional writes as typed queries only, because
 SHQL ~~is~~ was SELECT only ([SHQL](../api/shql.md)). The pieces would carry over: `WHERE pk = .. AND
@@ -2284,7 +2287,8 @@ admin operations, versioned and audited, which the cluster tab's command line al
 `grant <principal> <table|*> <privileges>`. A `GRANT read ON Movie TO reader` would be a second
 parsed form beside `ParsedSelect`, turned into the same `AdminKind::Grant` by the UI rather than
 sent as a query; it was not built because nothing but the spelling would change, and
-[conditional writes in SHQL](#conditional-writes-in-shql) is filed for the same reason.
+~~[conditional writes in SHQL](#conditional-writes-in-shql) is filed for the same reason~~ conditional writes in SHQL,
+once filed for the same reason, were built as [F173](../features/shql-conditions.md) when shoalctl's edits needed them.
 
 #### The inventory's grants on a cluster that exists
 

@@ -183,23 +183,30 @@ Since [F172](../features/shql-writes.md) a row is inserted, updated or deleted b
 INSERT INTO Movie (id, title, genres) VALUES (550, 'Fight Club', ['Drama', 'Thriller'])
 UPDATE Movie SET overview = 'It''s about soap' WHERE id = 550
 DELETE FROM MovieByKeyword WHERE keyword = 'alien' AND order = 'a'
+INSERT INTO Movie (id, title, genres) VALUES (551, 'Alien', []) IF NOT EXISTS
+DELETE FROM Movie WHERE id = 551 IF title = 'Alien'
 ```
 
 ```
-insert  := "INSERT" "INTO" table "(" field {"," field} ")" "VALUES" "(" literal {"," literal} ")"
-update  := "UPDATE" table "SET" field "=" literal {"," field "=" literal} "WHERE" key
-delete  := "DELETE" "FROM" table "WHERE" key
+insert  := "INSERT" "INTO" table "(" field {"," field} ")" "VALUES" "(" literal {"," literal} ")" [absent]
+update  := "UPDATE" table "SET" field "=" literal {"," field "=" literal} "WHERE" key [held]
+delete  := "DELETE" "FROM" table "WHERE" key [held]
 key     := field "=" literal {"AND" field "=" literal}
+absent  := "IF" "NOT" "EXISTS"
+held    := "IF" field "=" literal {"AND" field "=" literal}
 literal := value | "[" [literal {"," literal}] "]" | "{" [string ":" literal {"," string ":" literal}] "}"
 ```
 
-- **An `INSERT` names every field that is not optional**, and replaces a row with the same key.
+- **An `INSERT` names every field that is not optional**, and replaces a row with the same key unless it ends with
+  `IF NOT EXISTS`.
 - **`SET` names update fields alone**, and a `WHERE` the whole key with `=`: every partition field, and a sorted
   table's sort fields. A field of another role, and a key lacking one, are refused by name.
 - **Lists and maps are literals in a write alone**, nested 32 deep at most.
 - **They are parsed by `QuerySupport::parse_write`**, never by `parse`, which still takes a `SELECT` alone. The
   statement (`ParsedWrite`) is bound by the generated `bind_write`, and one can be built with no text.
-- **There is no `IF`** ([todos](../appendix/todos.md#conditional-writes-in-shql)).
+- ~~**There is no `IF`.**~~ **An `IF` holds a write to its row** since [F173](../features/shql-conditions.md). An
+  update's or a delete's names filter fields alone, each with `=`, and a row that is missing or holds another value
+  refuses the write. A cluster takes one from wire 7.
 
 ## What it does not support
 
@@ -229,7 +236,8 @@ literal := value | "[" [literal {"," literal}] "]" | "{" [string ":" literal {",
   each page counting and folding its rows where they are, every field one marked `#[shoal(aggregate)]`, with no
   `LIMIT`. There is still no grouping, no `COUNT(field)` and no `DISTINCT`.
 - ~~**No `INSERT`, `UPDATE`, or `DELETE`.** Writes must be built as typed queries.~~ Each is a statement since
-  [F172](../features/shql-writes.md), [above](#writes). A write names one row, with no condition.
+  [F172](../features/shql-writes.md), [above](#writes). A write names one row, and may end with a
+  condition ([F173](../features/shql-conditions.md)).
 - ~~**No escape syntax in string literals.** A value containing a single quote cannot be
   expressed at all.~~ A quote inside a literal is written twice, as SQL writes it: `'it''s'` is
   `it's` ([Resolved #27](../appendix/resolved/shql-quote-escape.md)). There is still no backslash

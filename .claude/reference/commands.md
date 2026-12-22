@@ -2382,7 +2382,8 @@ cargo test -p shoaladm --lib config::
 # first row runs itself again as a child (SHOALCTL_LOG_CHILD), since a process has one subscriber
 cargo test -p shoalctl --test log
 # SHQL's writes (F172): the statement and its printing, completion, the generated binder with no engine, and each typed in
-# shoalctl's query box against a standalone node in process, which lives in tmdb-dataset since shoalctl links no engine
+# shoalctl's query box against a standalone node in process, which lives in tmdb-dataset since shoalctl links no engine;
+# and their conditions (F173), each refusal shown by its kind there
 cargo test -p shoal-proto --features shql-complete --lib parser
 cargo test -p shoal-client-check --test client_half
 cargo test -p tmdb-dataset --test shoalctl_writes

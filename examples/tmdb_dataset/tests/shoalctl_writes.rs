@@ -216,3 +216,59 @@ fn a_write_in_the_query_box_is_read_back() {
     drop(runtime);
     pool.exit().expect("the node stopped");
 }
+
+/// A write whose condition does not hold is refused by the name of what was found and changes nothing, and one
+/// whose condition holds is applied ([F173](../../../docs/src/features/shql-conditions.md))
+#[test]
+fn each_refusal_is_shown_by_name() {
+    // a directory on a real filesystem, since direct IO is off on a tmpfs
+    let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("a directory for the node");
+    let mut pool = ShoalPool::<Tmdb>::start(conf(&dir)).expect("the node started");
+    let addr = pool.ready(PATIENCE).expect("the node is ready").to_string();
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime for the UI");
+    runtime.block_on(async {
+        let shoal = Shoal::<TmdbClient>::new(&addr).await.expect("failed to connect");
+        let mut screen = Screen {
+            app: App::new(Arc::new(shoal)),
+            // wide enough for every column of a movie to be drawn
+            terminal: Terminal::new(TestBackend::new(1000, 30)).expect("a terminal in memory"),
+        };
+        let read = "SELECT * FROM Movie WHERE id = 161";
+        let (heist, crowd) = ("title = 'Ocean''s Eleven'", "title = 'Ocean''s Twelve'");
+        // neither an update nor a delete finds the row before it is there
+        for (write, kind) in [
+            (format!("UPDATE Movie SET overview = 'x' WHERE id = 161 IF {heist}"), "update"),
+            (format!("DELETE FROM Movie WHERE id = 161 IF {heist}"), "delete"),
+        ] {
+            let shown = screen.write(&write).await;
+            assert!(shown.contains(&format!("the {kind} was refused, RowMissing:")), "{shown}");
+        }
+        // an insert goes in only the first time
+        let shown = screen.write(&format!("{INSERT_MOVIE} IF NOT EXISTS")).await;
+        assert!(shown.contains("inserted one row into Movie"), "{shown}");
+        let again = INSERT_MOVIE.replace("A heist", "Another heist");
+        let shown = screen.write(&format!("{again} IF NOT EXISTS")).await;
+        assert!(shown.contains("the insert was refused, RowExists:"), "{shown}");
+        // a row that is not as expected is neither updated nor deleted
+        for (write, kind) in [
+            (format!("UPDATE Movie SET overview = 'x' WHERE id = 161 IF {crowd}"), "update"),
+            (format!("DELETE FROM Movie WHERE id = 161 IF {crowd}"), "delete"),
+        ] {
+            let shown = screen.write(&write).await;
+            assert!(shown.contains(&format!("the {kind} was refused, RowMismatch:")), "{shown}");
+        }
+        // so the row is still the one first put in
+        let shown = screen.read(read).await;
+        assert!(shown.contains("A heist") && !shown.contains("Another heist"), "{shown}");
+        // and one that is as expected is updated, then deleted
+        let shown = screen.write(&format!("UPDATE Movie SET overview = 'A crowd' WHERE id = 161 IF {heist}")).await;
+        assert!(shown.contains("updated one row of Movie"), "{shown}");
+        assert!(screen.read(read).await.contains("A crowd"));
+        let shown = screen.write(&format!("DELETE FROM Movie WHERE id = 161 IF {heist}")).await;
+        assert!(shown.contains("deleted one row of Movie"), "{shown}");
+        assert!(!screen.read(read).await.contains("A crowd"));
+    });
+    // the client goes before its node does
+    drop(runtime);
+    pool.exit().expect("the node stopped");
+}

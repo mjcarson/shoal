@@ -362,7 +362,7 @@ fn walks_each_write() {
     let value = |field: &str| Write::Value { field: field.to_owned() };
     let equals = |field: &str| Write::Equals { field: field.to_owned() };
     // the text before the cursor, what it expects, and the fields its clause has named
-    let cases: [(&str, Write, &[&str]); 25] = [
+    let cases: [(&str, Write, &[&str]); 34] = [
         ("INSERT ", Write::Into, &[]),
         ("insert into Movie ", Write::OpenFields, &[]),
         ("INSERT INTO Movie (", Write::InsertField, &[]),
@@ -388,6 +388,16 @@ fn walks_each_write() {
         ("DELETE FROM Movie WHERE id = ", value("id"), &["id"]),
         ("DELETE FROM Movie WHERE id = 1 ", Write::KeyEnd, &["id"]),
         ("DELETE FROM Movie WHERE id = 1 AND ", Write::KeyField, &["id"]),
+        // the condition of each, whose fields are its own
+        ("INSERT INTO Movie (id) VALUES (1) ", Write::InsertEnd, &["id"]),
+        ("INSERT INTO Movie (id) VALUES (1) IF ", Write::Not, &["id"]),
+        ("INSERT INTO Movie (id) VALUES (1) if not ", Write::Exists, &["id"]),
+        ("DELETE FROM Movie WHERE id = 1 I", Write::KeyEnd, &["id"]),
+        ("DELETE FROM Movie WHERE id = 1 IF ", Write::ConditionField, &[]),
+        ("DELETE FROM Movie WHERE id = 1 IF title ", equals("title"), &["title"]),
+        ("DELETE FROM Movie WHERE id = 1 IF title = ", value("title"), &["title"]),
+        ("UPDATE Movie SET data = 'x' WHERE id = 1 IF title = 'x' ", Write::ConditionEnd, &["title"]),
+        ("UPDATE Movie SET data = 'x' WHERE id = 1 IF title = 'x' AND ", Write::ConditionField, &["title"]),
     ];
     for (typed, expecting, named) in cases {
         let context = at_end(typed);
@@ -411,7 +421,11 @@ fn a_write_with_nothing_to_offer_expects_nothing() {
         "UPDATE Movie SET data = [",
         "UPDATE Movie SET data = {'a': ",
         "UPDATE Movie SET data = [[1], ",
-        "INSERT INTO Movie (id) VALUES (1)",
+        "INSERT INTO Movie (id) VALUES (1);",
+        "INSERT INTO Movie (id) VALUES (1) IF NOT EXISTS ",
+        "INSERT INTO Movie (id) VALUES (1) AND ",
+        "DELETE FROM Movie WHERE id = 1 IF title = 'x' OR ",
+        "DELETE FROM Movie WHERE id = 1 IF title = 'x' IF ",
         "DELETE FROM Movie WHERE id = 1;",
         "DELETE FROM Movie WHERE id > ",
         "DELETE FROM Movie WHERE id = 1 OR ",
