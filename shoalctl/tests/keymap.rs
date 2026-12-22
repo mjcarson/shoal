@@ -295,7 +295,7 @@ fn every_key_handled_today_reaches_its_action() {
         (Context::QueryBox, Home, none, Action::CursorStart),
         (Context::QueryBox, End, none, Action::CursorEnd),
         (Context::QueryBox, Enter, none, Action::RunQuery),
-        // a previewed operation's, sent or forgotten
+        // a previewed write's, sent or forgotten
         (Context::Preview, Enter, none, Action::SendPreviewed),
         (Context::Preview, Esc, none, Action::ForgetPreview),
         (Context::ClusterTab, Esc, none, Action::ForgetPreview),

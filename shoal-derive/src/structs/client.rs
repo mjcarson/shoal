@@ -230,6 +230,44 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             )),
         }
     });
+    // build the write arms for each table a client can write, whose derive reads the statement's fields
+    let write_arms = tables
+        .iter()
+        .zip(&schema.tables)
+        .filter(|(_, table)| table.bucket.is_none())
+        .map(|(table, _)| {
+            let inner_type = &table.inner_type;
+            let table_name_str = inner_type.to_string();
+            quote! {
+                #table_name_str => Ok(match statement {
+                    ::shoal::shared::queries::parser::ParsedWrite::Insert(insert) => {
+                        <#inner_type>::shql_bind_insert(insert)?.into()
+                    }
+                    ::shoal::shared::queries::parser::ParsedWrite::Update(update) => {
+                        <#inner_type>::shql_bind_update(update)?.into()
+                    }
+                    ::shoal::shared::queries::parser::ParsedWrite::Delete(delete) => {
+                        <#inner_type>::shql_bind_delete(delete)?.into()
+                    }
+                }),
+            }
+        });
+    // and refuse a bucket's tables by name, as a read of one is
+    let generated_write_arms = schema.generated().map(|table| {
+        let table_name_str = table.row.to_string();
+        let bucket = table
+            .bucket
+            .as_ref()
+            .map(Ident::to_string)
+            .unwrap_or_default();
+        let message = format!(
+            "'{table_name_str}' is a table bucket {bucket} generated, which no query reaches; it is \
+             reached through the bucket alone"
+        );
+        quote! {
+            #table_name_str => Err(::shoal::shared::queries::parser::WriteError::new(#message, table.span)),
+        }
+    });
     // build the scan arms for each table a client can scan: a `SCAN` names filter fields alone
     let scan_arms = tables
         .iter()
@@ -825,6 +863,26 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                         0,
                         query.len(),
                         query,
+                    )),
+                }
+            }
+
+            /// Bind a parsed SHQL write to the typed query it asks for
+            ///
+            /// # Arguments
+            ///
+            /// * `statement` - The write to bind
+            fn bind_write(
+                statement: &::shoal::shared::queries::parser::ParsedWrite,
+            ) -> Result<Self::QueryKinds, ::shoal::shared::queries::parser::WriteError> {
+                // Match on the table name
+                let table = statement.table();
+                match table.name.as_str() {
+                    #(#write_arms)*
+                    #(#generated_write_arms)*
+                    _ => Err(::shoal::shared::queries::parser::WriteError::new(
+                        format!("Unknown table '{}'", table.name),
+                        table.span,
                     )),
                 }
             }

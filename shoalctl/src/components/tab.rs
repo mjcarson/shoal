@@ -11,7 +11,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
-use shoal::shared::queries::parser;
+use shoal::shared::queries::parser::{self, ParsedWrite};
 use shoal::{client::Shoal, traits::QuerySupport};
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -392,6 +392,11 @@ pub struct Tab<S: QuerySupport> {
     waiting: bool,
     /// What this tab was running when it was cancelled and how long it had, until it runs something else
     cancelled: Option<String>,
+    /// The write previewed last, sent by a second `Enter` and forgotten by `Esc` or any edit
+    /// ([F172](../../../docs/src/features/shql-writes.md))
+    pub preview: Option<ParsedWrite>,
+    /// The write this tab waits for the outcome of, if it does
+    writing: Option<WriteKind>,
     /// The text to display where there are no rows: a message, or a cluster tab's frames
     pub content: String,
     /// The error to display under the query, which is cleared by any edit to it
@@ -427,6 +432,7 @@ impl<S: QuerySupport> Tab<S> {
         // no scan's page may be added to these
         self.opening = None;
         self.waiting = false;
+        self.writing = None;
         self.cancelled = None;
         self.scan = ScanView::default();
         self.error = None;
@@ -441,6 +447,7 @@ impl<S: QuerySupport> Tab<S> {
         self.grid = None;
         self.opening = None;
         self.waiting = false;
+        self.writing = None;
         self.cancelled = None;
         self.scan = ScanView::default();
         self.content = text;
@@ -516,6 +523,7 @@ impl<S: QuerySupport> Tab<S> {
     fn halt(&mut self) {
         self.scan.stop();
         self.opening = None;
+        self.writing = None;
         // what was being waited for is no answer to leave up
         if std::mem::take(&mut self.waiting) {
             self.content.clear();
@@ -524,7 +532,9 @@ impl<S: QuerySupport> Tab<S> {
 
     /// Stop what this tab is running because it was asked to, saying so and leaving up the rows there are
     ///
-    /// Nothing is done to a tab that runs nothing. A cluster tab's operation is a write and is not stopped.
+    /// Nothing is done to a tab that runs nothing. A write is not stopped by this, on its node or anywhere: a
+    /// tab waiting for one only stops waiting, and says that it may still be applied. A cluster tab's operation
+    /// is a write too, and is left as it is.
     pub fn cancel(&mut self) {
         if !self.waiting && !self.scan.running() {
             return;
@@ -535,8 +545,11 @@ impl<S: QuerySupport> Tab<S> {
             true => self.content.trim_end_matches('.').to_owned(),
             false => "the scan".to_owned(),
         };
+        let said = match self.writing {
+            Some(kind) => format!("stopped waiting{after}: the {} may still be applied", kind.name()),
+            None => format!("{what} was cancelled{after}"),
+        };
         self.halt();
-        let said = format!("{what} was cancelled{after}");
         // a tab with no rows says it where they would be
         if self.grid.is_none() {
             self.content.clone_from(&said);
@@ -635,6 +648,18 @@ impl<S: QuerySupport> Tab<S> {
         }
     }
 
+    /// The write this tab waits for the outcome of, if it does
+    #[must_use]
+    pub fn writing(&self) -> Option<WriteKind> {
+        self.writing
+    }
+
+    /// Whether a write or an operation is previewed here, for the next `Enter` to send
+    #[must_use]
+    pub fn previewing(&self) -> bool {
+        self.preview.is_some() || self.cluster.pending.is_some()
+    }
+
     /// What this tab is waiting for the answer or the first page of, if it is
     #[must_use]
     pub fn waiting(&self) -> Option<&str> {
@@ -678,6 +703,8 @@ where
             opening: None,
             waiting: false,
             cancelled: None,
+            preview: None,
+            writing: None,
             content: String::new(),
             error: None,
             query: String::new(),
@@ -714,8 +741,11 @@ where
     /// error describes the query it was parsed from. Moving the cursor leaves that query alone,
     /// so the error is still true; changing a character of it means the error is about a query
     /// that no longer exists, and the span it carries no longer points at what it named.
+    ///
+    /// A previewed write is forgotten with it, since it is not what the box holds any more.
     fn clear_error(&mut self) {
         self.error = None;
+        self.preview = None;
     }
 
     /// Insert a character at the current cursor position
@@ -891,6 +921,22 @@ where
             self.submit_action(shoal, app_tx, access);
             return;
         }
+        // a write still out is waited for, since running anything else would lose what became of it
+        if let Some(kind) = self.writing {
+            let said = format!(
+                "the {} before this has yet to answer, and running this would lose what became of it: wait for \
+                 it, or cancel it to stop waiting",
+                kind.name()
+            );
+            self.error = Some(QueryError::plain(said));
+            return;
+        }
+        // an INSERT, UPDATE or DELETE is previewed once and sent on the second Enter (F172)
+        if parser::is_write(&self.query) {
+            self.submit_write(shoal, app_tx, access);
+            return;
+        }
+        self.preview = None;
         // whatever this tab was running, it is running no longer
         self.halt();
         // a LIST is a statement of its own, a bucket's objects shown a page at a time as a scan's rows
@@ -969,6 +1015,58 @@ where
         self.start_query(table, query_bar::run::<S>(shoal.clone(), query), app_tx);
     }
 
+    /// Take a SHQL write: preview it, or send the one previewed
+    ///
+    /// It is bound before it is previewed, so one that could not be sent is refused by the first `Enter`.
+    ///
+    /// # Arguments
+    ///
+    /// * `shoal` - The client to send through
+    /// * `app_tx` - Where the outcome goes
+    /// * `access` - Whether the session may write
+    fn submit_write(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>, access: &Access)
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+    {
+        // parse the statement and bind it to the schema, pointing at whatever was wrong
+        let bound = ParsedWrite::new(&self.query).and_then(|write| {
+            let query = S::bind_write(&write).map_err(|error| error.into_parse_error(&self.query))?;
+            Ok((write, query))
+        });
+        let (write, query) = match bound {
+            Ok(bound) => bound,
+            Err(error) => {
+                self.preview = None;
+                self.error = Some(QueryError::parse(&error));
+                return;
+            }
+        };
+        // say what is being done as it is waited for
+        let table = write.table().name.clone();
+        let (kind, waiting) = match &write {
+            ParsedWrite::Insert(_) => (WriteKind::Insert, format!("inserting into {table}...")),
+            ParsedWrite::Update(_) => (WriteKind::Update, format!("updating {table}...")),
+            ParsedWrite::Delete(_) => (WriteKind::Delete, format!("deleting from {table}...")),
+        };
+        match guard::enter(access, kind, &mut self.preview, write) {
+            Ok(Step::Send(_)) => {
+                self.start(waiting, table, query_bar::run::<S>(shoal.clone(), query), app_tx);
+                self.writing = Some(kind);
+                // its handle is not kept, so nothing that stops this tab stops a write already entered
+                self.scan.task = None;
+            }
+            // the menu is put away, so the next Enter is the preview's
+            Ok(Step::Previewed) => {
+                self.error = None;
+                self.completion.close();
+            }
+            // the statement is left as it was typed, under what refused it
+            Err(refused) => self.error = Some(QueryError::plain(refused.to_string())),
+        }
+    }
+
     /// Run a query on a task of its own, the rows before it left up until it answers
     ///
     /// # Arguments
@@ -983,7 +1081,25 @@ where
         S::ResponseKinds: Send,
         W: Future<Output = QueryResult<S>> + Send + 'static,
     {
-        self.wait(format!("reading {table}..."));
+        self.start(format!("reading {table}..."), table, work, app_tx);
+    }
+
+    /// Run a read or a write on a task of its own, the rows before it left up until it answers
+    ///
+    /// # Arguments
+    ///
+    /// * `waiting` - What to say until it answers
+    /// * `table` - The name of the table it is of
+    /// * `work` - The query's round trip
+    /// * `app_tx` - Where what comes of it goes
+    fn start<W>(&mut self, waiting: String, table: String, work: W, app_tx: &AsyncSender<AppEvent<S>>)
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+        W: Future<Output = QueryResult<S>> + Send + 'static,
+    {
+        self.wait(waiting);
         // what posts the query's answer, whether it is one or a panic
         let (tab_id, alive, app_tx) = (self.id, self.scan.alive.clone(), app_tx.clone());
         let post = move |result| async move {
@@ -1683,12 +1799,13 @@ where
             Action::ScrollRight => self.scroll(0, 1),
             // empty the query box
             Action::ClearQuery => self.clear_query(),
-            // forget the operation a cluster tab is previewing
+            // forget the write or the operation being previewed
             Action::ForgetPreview => {
-                if let Some(tab) = self.get_active_mut()
-                    && tab.cluster.pending.take().is_some()
-                {
-                    tab.redraw_cluster();
+                if let Some(tab) = self.get_active_mut() {
+                    tab.preview = None;
+                    if tab.cluster.pending.take().is_some() {
+                        tab.redraw_cluster();
+                    }
                 }
             }
             // anything else is of the query, or of the selection if the tab has cells to select

@@ -46,7 +46,8 @@ What was there:
 
 Decided with the user on 2026-10-10: grants committed and seeded from the file, every principal
 denied what no grant names with admins holding everything, privileges of read and write, and admin
-commands as the way to write them, SHQL staying read-only.
+commands as the way to write them, SHQL staying read-only. SHQL writes rows since [F172](shql-writes.md), each held
+to its principal's `write` as the typed query it binds to is; grants are still written by admin commands alone.
 
 ## What it does
 

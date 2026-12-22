@@ -894,7 +894,8 @@ one step by the next start at the same count and refused by name by any other. N
 snapshot manifest [F43](../features/node-recovery.md) sends with a stream, which names a file's
 boundary and checksum.
 
-**SHQL** — Shoal Query Language. A small `SELECT`-only parser: `SELECT <*|projection> FROM t
+**SHQL** — Shoal Query Language. A small ~~`SELECT`-only~~ parser, of writes of one row too since
+[F172](../features/shql-writes.md) (`INSERT`, `UPDATE`, `DELETE`): `SELECT <*|projection> FROM t
 WHERE f = v [AND ...] [LIMIT n]`. Equality and `IN` on any field, plus `<`, `<=`, `>`, `>=` on a sort key;
 `WHERE` mandatory, no `ORDER BY`. Rows come back partition by partition in the order the query
 named them, and in sort-key order within each, so a `LIMIT` takes the first of those. See

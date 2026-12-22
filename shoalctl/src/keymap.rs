@@ -48,8 +48,8 @@ actions! {
     AcceptCompletion, "accept_completion", "Accept the suggestion";
     CloseCompletions, "close_completions", "Close the suggestions";
     ShowCompletions, "show_completions", "Show every suggestion";
-    SendPreviewed, "send_previewed", "Send the previewed operation";
-    ForgetPreview, "forget_preview", "Forget the previewed operation";
+    SendPreviewed, "send_previewed", "Send the previewed write";
+    ForgetPreview, "forget_preview", "Forget the previewed write";
     RunQuery, "run_query", "Run the query";
     Cancel, "cancel", "Cancel what the tab is running";
     DeleteBefore, "delete_before", "Delete the character before the cursor";

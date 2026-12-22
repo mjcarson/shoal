@@ -2208,13 +2208,14 @@ arises. Shoal has no transaction to retry, so it has to answer the question dire
 ### Conditional writes in SHQL
 
 [F68](../features/conditional-writes.md) built conditional writes as typed queries only, because
-SHQL is SELECT only ([SHQL](../api/shql.md)). The pieces would carry over: `WHERE pk = .. AND
+SHQL ~~is~~ was SELECT only ([SHQL](../api/shql.md)). The pieces would carry over: `WHERE pk = .. AND
 version = ..` builds the table's filter through `shql_build_filters` unchanged, and `IF NOT
-EXISTS` is `Absent`. What is missing is the write grammar itself, `INSERT`, `UPDATE` and
-`DELETE`, and a second parsed form beside `ParsedSelect`. ~~It was not built because no caller
+EXISTS` is `Absent`. ~~What is missing is the write grammar itself, `INSERT`, `UPDATE` and
+`DELETE`, and a second parsed form beside `ParsedSelect`.~~ [F172](../features/shql-writes.md) built both
+(`ParsedWrite`), so what is missing is the `IF` clause and its binding. ~~It was not built because no caller
 wanted to write through SHQL, and conditional writes alone are not a reason to start.~~ shoalctl
 does now: its plan, kept in reef, decided on 2026-12-22 (Q64) that its edits are SHQL statements
-bound by generated code. `shql-writes` there builds the grammar, and `shql-conditional` the
+bound by generated code. `shql-writes` there built the grammar, and `shql-conditional` is the
 conditions after it.
 
 ### Refusals in the figures
@@ -2278,7 +2279,7 @@ Each was weighed while [F77](../features/authorization.md) was built and left ou
 
 #### `GRANT` and `REVOKE` in SHQL
 
-SHQL is a read parser a human types into the query bar ([SHQL](../api/shql.md)), and grants are
+SHQL ~~is a read parser~~ reads and, since [F172](../features/shql-writes.md), writes rows, as a human types it into the query bar ([SHQL](../api/shql.md)), and grants are
 admin operations, versioned and audited, which the cluster tab's command line already takes as
 `grant <principal> <table|*> <privileges>`. A `GRANT read ON Movie TO reader` would be a second
 parsed form beside `ParsedSelect`, turned into the same `AdminKind::Grant` by the UI rather than

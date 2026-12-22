@@ -4,7 +4,7 @@
 //! actual table and field names is covered by the tests in the `shoal` crate, where a real
 //! database schema is available.
 
-use super::{analyze, Expecting};
+use super::{analyze, Expecting, ExpectingWrite};
 
 /// Analyze a query with the cursor at the end of it
 ///
@@ -352,4 +352,73 @@ fn an_or_expects_another_field_the_way_an_and_does() {
     // and a lowercase or is the same keyword
     let context = at_end("SELECT * FROM Movie WHERE id = 550 or ");
     assert_eq!(context.expecting, Expecting::Field);
+}
+
+/// Each part of a write is expected in its turn, and the clause's fields are kept
+#[test]
+fn walks_each_write() {
+    use ExpectingWrite as Write;
+    // a value for a field, and the equals sign before it
+    let value = |field: &str| Write::Value { field: field.to_owned() };
+    let equals = |field: &str| Write::Equals { field: field.to_owned() };
+    // the text before the cursor, what it expects, and the fields its clause has named
+    let cases: [(&str, Write, &[&str]); 25] = [
+        ("INSERT ", Write::Into, &[]),
+        ("insert into Movie ", Write::OpenFields, &[]),
+        ("INSERT INTO Movie (", Write::InsertField, &[]),
+        ("INSERT INTO Movie (id ", Write::InsertFieldEnd, &["id"]),
+        ("INSERT INTO Movie (id, ti", Write::InsertField, &["id"]),
+        ("INSERT INTO Movie (id, title) ", Write::Values, &["id", "title"]),
+        ("INSERT INTO Movie (id, title) VALUES ", Write::OpenValues, &["id", "title"]),
+        ("INSERT INTO Movie (id, title) VALUES (", value("id"), &["id", "title"]),
+        ("INSERT INTO Movie (id, title) VALUES (1 ", Write::InsertValueEnd { filled: false }, &["id", "title"]),
+        ("INSERT INTO Movie (id, title) VALUES (1, ", value("title"), &["id", "title"]),
+        ("INSERT INTO Movie (id, title) VALUES ([1, {'a': 2}], ", value("title"), &["id", "title"]),
+        ("INSERT INTO Movie (id, title) VALUES (1, 'a, b' ", Write::InsertValueEnd { filled: true }, &["id", "title"]),
+        ("UPDATE Movie ", Write::Set, &[]),
+        ("UPDATE Movie SET ", Write::SetField, &[]),
+        ("UPDATE Movie SET data ", equals("data"), &["data"]),
+        ("UPDATE Movie SET data = ", value("data"), &["data"]),
+        ("UPDATE Movie SET data = 'x' ", Write::SetEnd, &["data"]),
+        ("UPDATE Movie SET data = ['x', 1] ", Write::SetEnd, &["data"]),
+        ("UPDATE Movie SET data = null, ", Write::SetField, &["data"]),
+        ("UPDATE Movie SET data = null WHERE ", Write::KeyField, &[]),
+        ("DELETE FROM Movie WHERE ", Write::KeyField, &[]),
+        ("DELETE FROM Movie WHERE id ", equals("id"), &["id"]),
+        ("DELETE FROM Movie WHERE id = ", value("id"), &["id"]),
+        ("DELETE FROM Movie WHERE id = 1 ", Write::KeyEnd, &["id"]),
+        ("DELETE FROM Movie WHERE id = 1 AND ", Write::KeyField, &["id"]),
+    ];
+    for (typed, expecting, named) in cases {
+        let context = at_end(typed);
+        assert_eq!(context.expecting, Expecting::Write(expecting), "after '{typed}'");
+        assert_eq!(context.named, named, "after '{typed}'");
+        // the table is known as soon as it is named
+        assert_eq!(context.table.is_some(), typed.contains("Movie"), "after '{typed}'");
+    }
+    // what a write shares with a read is expected as a read's is
+    assert_eq!(at_end("INSERT INTO ").expecting, Expecting::Table);
+    assert_eq!(at_end("UPDATE ").expecting, Expecting::Table);
+    assert_eq!(at_end("DELETE ").expecting, Expecting::From);
+    assert_eq!(at_end("DELETE FROM ").expecting, Expecting::Table);
+    assert_eq!(at_end("DELETE FROM Movie ").expecting, Expecting::Where);
+}
+
+/// Nothing is expected inside a list or a map, after a finished write, or once one is malformed
+#[test]
+fn a_write_with_nothing_to_offer_expects_nothing() {
+    for typed in [
+        "UPDATE Movie SET data = [",
+        "UPDATE Movie SET data = {'a': ",
+        "UPDATE Movie SET data = [[1], ",
+        "INSERT INTO Movie (id) VALUES (1)",
+        "DELETE FROM Movie WHERE id = 1;",
+        "DELETE FROM Movie WHERE id > ",
+        "DELETE FROM Movie WHERE id = 1 OR ",
+        "UPDATE Movie WHERE ",
+        "INSERT INTO Movie VALUES ",
+        "UPDATE Movie SET data = ] ",
+    ] {
+        assert_eq!(at_end(typed).expecting, Expecting::Nothing, "after '{typed}'");
+    }
 }

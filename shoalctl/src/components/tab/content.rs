@@ -8,8 +8,9 @@ use ratatui::{
     layout::Rect,
     style::{Color, Style},
     text::Line,
-    widgets::{Block, Borders, Paragraph},
+    widgets::{Block, Borders, Paragraph, Wrap},
 };
+use shoal::shared::queries::parser::ParsedWrite;
 use shoal::traits::QuerySupport;
 
 use super::Tab;
@@ -72,6 +73,11 @@ impl TabContent {
                 log.draw(frame, area, self.border, tab.scroll_x);
                 return;
             }
+            // a previewed write is drawn over whatever is shown, which comes back once it is sent or forgotten
+            if let Some(write) = &tab.preview {
+                self.render_preview(frame, area, write);
+                return;
+            }
             // the title says whose the rows are, and what the tab is waiting for
             let (title, paging) = (tab.title(), tab.paging());
             // an answer's rows are drawn as a grid of cells
@@ -83,6 +89,36 @@ impl TabContent {
             return;
         }
         self.render_text::<S>(frame, area, None);
+    }
+
+    /// Draw a write about to be sent, as the statement it parsed to
+    ///
+    /// # Arguments
+    ///
+    /// * `frame` - The frame to render to
+    /// * `area` - The area to render the content in
+    /// * `write` - The write
+    fn render_preview(&self, frame: &mut Frame, area: Rect, write: &ParsedWrite) {
+        // the keys go first, so a long statement never pushes them out of the pane
+        let mut lines = vec![Line::from("--- preview: Enter submits, Esc forgets ---"), Line::default()];
+        // an insert says nothing of a row already there, so say what becomes of it
+        if let ParsedWrite::Insert(insert) = write {
+            let warning = format!("a row of {} with the same key is replaced", insert.table.name);
+            lines.extend([Line::from(warning), Line::default()]);
+        }
+        // a string in the statement may hold lines of its own
+        lines.extend(write.to_string().lines().map(|line| Line::from(line.to_owned())));
+        let content = Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title("Preview")
+                    .border_style(Style::default().fg(self.border)),
+            )
+            .style(Style::default().fg(Color::White))
+            .wrap(Wrap { trim: false });
+        // render the content widget
+        frame.render_widget(content, area);
     }
 
     /// Draw a tab's text, or a placeholder where it has none

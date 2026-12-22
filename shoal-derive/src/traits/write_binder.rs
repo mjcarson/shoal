@@ -1,0 +1,116 @@
+//! Generate the functions that bind a parsed SHQL write to a table's typed writes
+//!
+//! Only the table's derive knows its fields' types and how `{Row}Update` and `{Row}Delete` hold its keys, so
+//! it reads each value as its field's own type ([F172](../../../docs/src/features/shql-writes.md)).
+//! `#[shoal::db]` only picks the table and wraps what comes back in its query kinds.
+
+use quote::{format_ident, quote};
+use syn::{Ident, Type};
+
+/// Build the expression reading a key out of the fields a write's `WHERE` names
+///
+/// A key of one field is that field, and a key of several is a tuple of them, as the typed queries hold it.
+///
+/// # Arguments
+///
+/// * `fields` - The key's fields, in declaration order
+fn read_key(fields: &[(Ident, Type)]) -> proc_macro2::TokenStream {
+    // read each field of the key as its own type
+    let reads = fields.iter().map(|(ident, ty)| {
+        let name = ident.to_string();
+        quote! { ::shoal::shared::queries::parser::read_field::<#ty>(key, #name)? }
+    });
+    // only a key of several fields is a tuple
+    if fields.len() == 1 {
+        quote! { #(#reads)* }
+    } else {
+        quote! { (#(#reads),*) }
+    }
+}
+
+/// Extend a token stream with the functions binding a SHQL write to a table's typed writes
+///
+/// # Arguments
+///
+/// * `stream` - The stream to extend
+/// * `name` - The name of the table's row type
+/// * `all_fields` - Every field of the row
+/// * `partition_fields` - The fields of the partition key
+/// * `sort_fields` - The fields of the sort key, empty for an unsorted table
+/// * `update_fields` - The fields an update may set
+pub fn add(
+    stream: &mut proc_macro2::TokenStream,
+    name: &Ident,
+    all_fields: &[(Ident, Type)],
+    partition_fields: &[(Ident, Type)],
+    sort_fields: &[(Ident, Type)],
+    update_fields: &[(Ident, Type)],
+) {
+    // build the names of this table's update and delete structs
+    let update_name = format_ident!("{}Update", name);
+    let delete_name = format_ident!("{}Delete", name);
+    // read every field of a row
+    let row_fields = all_fields.iter().map(|(ident, ty)| {
+        let field = ident.to_string();
+        quote! { #ident: ::shoal::shared::queries::parser::read_field::<#ty>(&insert.fields, #field)? }
+    });
+    // read every field an update may set, those it leaves alone among them
+    let set_fields = update_fields.iter().map(|(ident, ty)| {
+        let field = ident.to_string();
+        quote! { #ident: ::shoal::shared::queries::parser::read_set_field::<#ty>(&update.set, #field)? }
+    });
+    // read the key a write finds its row by, which holds a sort key only in a sorted table
+    let partition_key = read_key(partition_fields);
+    let sort_key = if sort_fields.is_empty() {
+        quote! {}
+    } else {
+        let sort_key = read_key(sort_fields);
+        quote! { sort_key: #sort_key, }
+    };
+    // extend our token stream with a function for each of the three writes
+    stream.extend(quote! {
+        #[automatically_derived]
+        impl #name {
+            /// Build the row a SHQL `INSERT` puts in
+            ///
+            /// # Arguments
+            ///
+            /// * `insert` - The parsed statement
+            pub fn shql_bind_insert(
+                insert: &::shoal::shared::queries::parser::ParsedInsert,
+            ) -> Result<Self, ::shoal::shared::queries::parser::WriteError> {
+                // check which fields it names before reading any of them
+                ::shoal::shared::queries::parser::check_insert::<Self>(insert)?;
+                Ok(#name { #(#row_fields),* })
+            }
+
+            /// Build the typed update a SHQL `UPDATE` asks for
+            ///
+            /// # Arguments
+            ///
+            /// * `update` - The parsed statement
+            pub fn shql_bind_update(
+                update: &::shoal::shared::queries::parser::ParsedUpdate,
+            ) -> Result<#update_name, ::shoal::shared::queries::parser::WriteError> {
+                // check which fields it names before reading any of them
+                ::shoal::shared::queries::parser::check_update::<Self>(update)?;
+                let key = &update.key;
+                Ok(#update_name { partition_key: #partition_key, #sort_key #(#set_fields),* })
+            }
+
+            /// Build the typed delete a SHQL `DELETE` asks for
+            ///
+            /// # Arguments
+            ///
+            /// * `delete` - The parsed statement
+            pub fn shql_bind_delete(
+                delete: &::shoal::shared::queries::parser::ParsedDelete,
+            ) -> Result<#delete_name, ::shoal::shared::queries::parser::WriteError> {
+                // check which fields it names before reading any of them
+                ::shoal::shared::queries::parser::check_delete::<Self>(delete)?;
+                let key = &delete.key;
+                Ok(#delete_name { partition_key: #partition_key, #sort_key })
+            }
+        }
+    });
+}

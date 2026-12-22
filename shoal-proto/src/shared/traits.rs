@@ -20,7 +20,7 @@ mod sorted;
 mod unsorted;
 
 use crate::client::{Errors, QuerySuceededOpts, ShqlParseError};
-use crate::shared::queries::parser::{ColumnInfo, FieldInfo, FieldRole, TypeValidator};
+use crate::shared::queries::parser::{ColumnInfo, FieldInfo, FieldRole, ParsedWrite, TypeValidator, WriteError};
 use crate::shared::responses::{ArchivedResponseError, ResponseActionNames, ResponseError};
 
 pub use cover::CoverValue;
@@ -291,8 +291,8 @@ pub trait QuerySupport: 'static + Sized {
 
     /// Parse a SHQL (Shoal Query Language) string into a query
     ///
-    /// SHQL supports SQL-like SELECT queries for reading data from tables.
-    /// Currently only GET queries are supported.
+    /// This takes a `SELECT` and nothing else, so text handed to it never writes. A write is
+    /// [`QuerySupport::parse_write`]'s, and a scan [`QuerySupport::parse_scan`]'s.
     ///
     /// # Syntax
     ///
@@ -304,6 +304,37 @@ pub trait QuerySupport: 'static + Sized {
     ///
     /// * `query` - The SHQL query string to parse
     fn parse(query: &str) -> Result<Self::QueryKinds, ShqlParseError>;
+
+    /// Bind a parsed SHQL write to the typed query it asks for
+    /// ([F172](../../../docs/src/features/shql-writes.md))
+    ///
+    /// The query is the one its row, `{Row}Update` or `{Row}Delete` converts into. This takes the
+    /// statement rather than its text, so one built from a file's fields is bound as a typed one is.
+    ///
+    /// # Arguments
+    ///
+    /// * `statement` - The write to bind
+    ///
+    /// # Errors
+    ///
+    /// A table or a field this schema lacks, a field the clause may not name, refused by its role, a key
+    /// named in part, an insert that lacks a field, and a value its field cannot hold.
+    fn bind_write(statement: &ParsedWrite) -> Result<Self::QueryKinds, WriteError>;
+
+    /// Parse a SHQL `INSERT`, `UPDATE` or `DELETE` into the typed query it asks for
+    ///
+    /// # Arguments
+    ///
+    /// * `statement` - The SHQL statement to parse
+    ///
+    /// # Errors
+    ///
+    /// A malformed statement, and everything [`QuerySupport::bind_write`] refuses.
+    fn parse_write(statement: &str) -> Result<Self::QueryKinds, ShqlParseError> {
+        // parse the statement, then bind it, pointing any refusal back into its text
+        let parsed = ParsedWrite::new(statement)?;
+        Self::bind_write(&parsed).map_err(|error| error.into_parse_error(statement))
+    }
 
     /// Parse a SHQL `SCAN` statement into a scan of the table it names
     ///

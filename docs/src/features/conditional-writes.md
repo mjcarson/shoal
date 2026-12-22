@@ -195,7 +195,8 @@ identity is answered with the same refusal**, even after the row has come to mat
   commit must not fall behind is held in the row as a stamp and a fence, which change only
   with the sequence, so a stager judges them on the row it read
   ([the record](../object-storage/contract.md#q16-and-q18-and-q14-q15-q19-in-part-the-stripe-protocol-modelled-2026-10-06)).
-- **No SHQL.** SHQL is SELECT only, so a conditional write is a typed query only
+- **No SHQL.** ~~SHQL is SELECT only~~ SHQL's writes ([F172](shql-writes.md)) take no condition yet, so a
+  conditional write is a typed query only
   ([todos](../appendix/todos.md#conditional-writes-in-shql)).
 - **A fresh cluster refuses conditional writes until wire 7 is activated.** This is by design,
   and an operator step all the same.

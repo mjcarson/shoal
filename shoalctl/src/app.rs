@@ -20,10 +20,10 @@ use uuid::Uuid;
 
 use crate::AppEvent;
 use crate::components::{
-    CompletionMenu, ErrorBar, HelpOverlay, QueryError, StatusBar, TabContent, TabKind,
+    CompletionMenu, ErrorBar, HelpOverlay, QueryError, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState,
 };
-use crate::guard::Access;
+use crate::guard::{Access, WriteKind};
 use crate::keymap::{Action, Chord, Context, Keymap, Resolved, written};
 use crate::log::LogLines;
 use crate::settings::Settings;
@@ -62,6 +62,22 @@ pub enum Mode {
 enum PaneKind {
     /// A results/content pane tied to a specific tab
     Content(Uuid),
+}
+
+/// Say what a write that worked did
+///
+/// # Arguments
+///
+/// * `kind` - What the write was
+/// * `table` - The table it was to
+fn outcome(kind: WriteKind, table: &str) -> String {
+    match kind {
+        WriteKind::Insert => format!("inserted one row into {table}"),
+        WriteKind::Update => format!("updated one row of {table}"),
+        WriteKind::Delete => format!("deleted one row of {table}"),
+        // no other write is sent from the query box
+        WriteKind::Upload | WriteKind::DeleteObject | WriteKind::Operation => format!("the {} was done", kind.name()),
+    }
 }
 
 /// Background task that forwards terminal events to the central event channel
@@ -325,8 +341,8 @@ where
             if tab.is_some_and(|tab| tab.completion.is_open()) {
                 contexts.push(Context::Completion);
             }
-            // a previewed operation is sent or forgotten before anything else is done with its line
-            if tab.is_some_and(|tab| tab.cluster.pending.is_some()) {
+            // a previewed write or operation is sent or forgotten before anything else is done with its line
+            if tab.is_some_and(Tab::previewing) {
                 contexts.push(Context::Preview);
             }
             contexts.push(Context::QueryBox);
@@ -362,7 +378,7 @@ where
             // switch between modes
             Action::EnterInsert => self.mode = Mode::Insert,
             Action::LeaveInsert => self.mode = Mode::Normal,
-            // run the query, or preview the operation, that the box holds
+            // run the query, or preview the write or the operation, that the box holds
             Action::RunQuery => self.submit(),
             // stop what the tab is running, on its node too
             Action::Cancel => {
@@ -370,9 +386,9 @@ where
                     tab.cancel();
                 }
             }
-            // an operation is only sent if one was previewed
+            // a write or an operation is only sent if one was previewed
             Action::SendPreviewed => {
-                if self.tabs.get_active().is_some_and(|tab| tab.cluster.pending.is_some()) {
+                if self.tabs.get_active().is_some_and(Tab::previewing) {
                     self.submit();
                 }
             }
@@ -489,7 +505,16 @@ where
     ) {
         // Find the tab with matching tab_id, unless it has since run another query
         if let Some(tab) = self.tabs.tabs.iter_mut().find(|t| t.id == tab_id && t.runs(alive)) {
+            let writing = tab.writing();
             match result {
+                // a write that worked has no rows, so it is said in words
+                QueryResult::Response(_) if let Some(kind) = writing => tab.show_text(outcome(kind, table)),
+                // and one whose key no row has says so, rather than that a query did not succeed
+                QueryResult::Error(Errors::QueryDidNotSucceed { .. })
+                    if let Some(kind @ (WriteKind::Update | WriteKind::Delete)) = writing =>
+                {
+                    tab.show_failure(&format!("no row of {table} has this key, so the {} did nothing", kind.name()));
+                }
                 QueryResult::Response(response) => {
                     // rows go in a grid, and anything else is shown as it reads
                     match response.format_response() {

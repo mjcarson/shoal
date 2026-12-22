@@ -369,10 +369,10 @@ fn typing_opens_the_menu() {
 #[test]
 /// The menu opens with nothing typed wherever the grammar leaves a known set of options
 fn opens_when_the_options_are_known() {
-    // an empty query box already knows the only word a query can start with
+    // an empty query box already knows the only words a statement can start with, a read's first
     let mut tab = Tab::<TestDbClient>::new("test");
     tab.refresh_completions(false);
-    assert_eq!(offered(&tab), vec!["SELECT"]);
+    assert_eq!(offered(&tab), vec!["SELECT", "INSERT", "UPDATE", "DELETE"]);
     // and after FROM it knows every table it could read
     let tab = typed("SELECT * FROM ");
     assert!(tab.completion.is_open());
@@ -380,6 +380,37 @@ fn opens_when_the_options_are_known() {
     // a string field cannot be guessed at, but its opening quote can
     let tab = typed("SELECT * FROM Movie WHERE title = ");
     assert_eq!(offered(&tab), vec!["'"]);
+}
+
+#[test]
+/// Each write is offered by its keyword, and its clauses only the fields the binder would take
+fn offers_each_writes_own_fields() {
+    // a keyword is found by its start, in the case it was typed in
+    for (word, keyword) in [("ins", "insert"), ("UPD", "UPDATE"), ("del", "delete")] {
+        assert_eq!(offered(&typed(word)).first().map(String::as_str), Some(keyword));
+    }
+    // a SET offers update fields alone, and none once each is set
+    assert_eq!(offered(&typed("UPDATE Movie SET ")), vec!["data"]);
+    assert_eq!(offered(&typed("UPDATE Movie SET data = ")), vec!["'"]);
+    assert_eq!(offered(&typed("UPDATE Movie SET data = 'x' ")), vec!["WHERE"]);
+    // a table with no update field has none to offer
+    assert!(offered(&typed("UPDATE MovieByKeyword SET ")).is_empty());
+    // a write's WHERE offers the key alone, by equality alone, until it is whole
+    assert_eq!(offered(&typed("UPDATE Movie SET data = 'x' WHERE ")), vec!["id"]);
+    assert_eq!(offered(&typed("DELETE FROM MovieByKeyword WHERE ")), vec!["keyword", "title"]);
+    assert_eq!(offered(&typed("DELETE FROM MovieByKeyword WHERE keyword ")), vec!["="]);
+    assert_eq!(offered(&typed("DELETE FROM MovieByKeyword WHERE keyword = 'a' ")), vec!["AND"]);
+    assert_eq!(offered(&typed("DELETE FROM MovieByKeyword WHERE keyword = 'a' AND ")), vec!["title"]);
+    // and nothing after it, so enter runs the statement rather than taking a suggestion
+    assert!(offered(&typed("DELETE FROM MovieByKeyword WHERE keyword = 'a' AND title = 'b' ")).is_empty());
+    // an insert offers each field once, and its end only once none is missing
+    assert_eq!(offered(&typed("INSERT INTO Movie (")), vec!["id", "title", "watched", "data"]);
+    assert_eq!(offered(&typed("INSERT INTO Movie (title, id ")), vec![","]);
+    assert_eq!(offered(&typed("INSERT INTO Movie (title, id, data, watched ")), vec![")"]);
+    let values = "INSERT INTO Movie (title, id, data, watched) VALUES ('x', 1, 'y', ";
+    assert_eq!(offered(&typed(values)), vec!["true", "false"]);
+    assert_eq!(offered(&typed(&format!("{values}true "))), vec![")"]);
+    assert!(offered(&typed(&format!("{values}true)"))).is_empty());
 }
 
 #[test]

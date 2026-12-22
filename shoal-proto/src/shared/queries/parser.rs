@@ -1,8 +1,9 @@
-//! Parses SELECT queries from a string in shoal
+//! Parses SHQL statements from a string in shoal
 //!
-//! SHQL — Shoal Query Language — is a deliberately small SQL-like language for read queries. It
-//! exists so that a human can type a query into `shoalctl` rather than building one out of the
-//! generated `*Get` structs. It is not a general query language.
+//! SHQL — Shoal Query Language — is a deliberately small SQL-like language. It exists so that a
+//! human can type a statement into `shoalctl` rather than building one out of the generated `*Get`,
+//! `*Update` and `*Delete` structs. It is not a general query language. What follows is its reads;
+//! its writes are [`ParsedWrite`]'s, whose grammar is in `parser/write.rs`.
 //!
 //! # Grammar
 //!
@@ -172,9 +173,10 @@
 //!   of one range. Two values for one field are a union, not an intersection, so that has to be
 //!   written with `IN` to say what it means.
 //! - No `ORDER BY`, `GROUP BY`, `JOIN`, or aggregates.
-//! - No `INSERT`, `UPDATE`, or `DELETE` — writes must be built as typed queries.
+//! - A write names one row: [`ParsedWrite`]'s `UPDATE` and `DELETE` take a whole key and no other
+//!   condition, and an `INSERT` takes one row.
 //! - A `WHERE` clause is mandatory, and it must constrain a partition key.
-//! - String literals have no escape syntax, so a string cannot contain a single quote.
+//! - A string literal's only escape is a quote written twice.
 //! - Floats need digits on both sides of the point and have no exponent form.
 
 use serde_json::Value;
@@ -188,11 +190,17 @@ use crate::client::ShqlParseError;
 use crate::shared::traits::TableSchemaSupport;
 
 mod complete;
+mod write;
 
 #[cfg(test)]
 mod tests;
 
-pub use complete::{analyze, CompletionContext, Expecting};
+pub use complete::{analyze, CompletionContext, Expecting, ExpectingWrite};
+
+pub use write::{
+    check_delete, check_insert, check_update, is_write, read_field, read_set_field, ParsedDelete, ParsedInsert,
+    ParsedUpdate, ParsedWrite, Span, WriteError, WriteField, WriteTable, LITERAL_NESTING_CAP,
+};
 
 #[cfg(feature = "shql-complete")]
 pub use complete::{suggest, Completions, Suggestion, SuggestionKind};
@@ -480,19 +488,9 @@ pub fn refused_field<T: TableSchemaSupport>(table: &str, field: &str, usable: &[
         .filter(|info| info.role.is_some_and(|role| usable.contains(&role)))
         .map(|info| info.name)
         .collect();
-    // a name that is no field of the table is unknown
-    let Some(column) = T::columns().into_iter().find(|column| column.name == field) else {
+    // a name that is no field of the table is unknown, and one that is a field is refused by its roles
+    let Some(what) = field_roles::<T>(table, field) else {
         return format!("Unknown field '{field}'. Valid fields are: {valid:?}");
-    };
-    // and one that is a field is refused by what it was declared to do
-    let roles: Vec<String> = column.roles.iter().map(ToString::to_string).collect();
-    let what = match roles.first() {
-        None => format!("a field of {table} with no role"),
-        Some(first) => {
-            // the roles that start with a vowel's sound
-            let article = if first.starts_with(['a', 'o', 'u']) { "an" } else { "a" };
-            format!("{article} {} field of {table}", roles.join(" and "))
-        }
     };
     // a statement that names filters alone says so, as it does of a key
     let why = if usable == [FieldRole::Filter] {
@@ -501,6 +499,26 @@ pub fn refused_field<T: TableSchemaSupport>(table: &str, field: &str, usable: &[
         "which this WHERE cannot name"
     };
     format!("'{field}' is {what}, {why}. Valid fields are: {valid:?}")
+}
+
+/// Say what a field was declared to do, as an error names it, or nothing if it is no field of the table
+///
+/// # Arguments
+///
+/// * `table` - The name of the table, as the query spells it
+/// * `field` - The field to describe
+fn field_roles<T: TableSchemaSupport>(table: &str, field: &str) -> Option<String> {
+    let column = T::columns().into_iter().find(|column| column.name == field)?;
+    // every role it has, in the words its attributes are spelled with
+    let roles: Vec<String> = column.roles.iter().map(ToString::to_string).collect();
+    Some(match roles.first() {
+        None => format!("a field of {table} with no role"),
+        Some(first) => {
+            // the roles that start with a vowel's sound
+            let article = if first.starts_with(['a', 'o', 'u']) { "an" } else { "a" };
+            format!("{article} {} field of {table}", roles.join(" and "))
+        }
+    })
 }
 
 /// A numeric literal that cannot be represented by the type it was parsed as

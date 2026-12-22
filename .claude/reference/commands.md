@@ -2381,6 +2381,11 @@ cargo test -p shoaladm --lib config::
 # shoalctl's log (2026-12-22): a refused frame in the file and never on the terminal, the log tab, and the file's cap. Its
 # first row runs itself again as a child (SHOALCTL_LOG_CHILD), since a process has one subscriber
 cargo test -p shoalctl --test log
+# SHQL's writes (F172): the statement and its printing, completion, the generated binder with no engine, and each typed in
+# shoalctl's query box against a standalone node in process, which lives in tmdb-dataset since shoalctl links no engine
+cargo test -p shoal-proto --features shql-complete --lib parser
+cargo test -p shoal-client-check --test client_half
+cargo test -p tmdb-dataset --test shoalctl_writes
 # O177's A/B: the commit before (3504e64e) against O177 (0ac92531), both built as one codegen unit
 # (CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_TARGET_DIR=target-cgu1 in each worktree, one after the other) in
 # target/lab/o177-ab/wt-before and wt-after, four rounds a side by target/lab/o177-ab/inproc-cgu1.sh (kept beside its

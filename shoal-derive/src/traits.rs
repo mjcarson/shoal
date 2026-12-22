@@ -16,3 +16,4 @@ pub mod rkyv;
 pub mod table_name;
 pub mod table_row_format;
 pub mod table_schema;
+pub mod write_binder;

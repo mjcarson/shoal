@@ -170,6 +170,7 @@ Movie
 ├── MovieDelete       — a delete query     (structs/delete.rs)
 ├── MovieFilter       — a filter predicate (structs/filter.rs)
 │                       plus Movie::shql_build_filters, for SHQL
+├── Movie::shql_bind_insert, _update and _delete — SHQL's writes (traits/write_binder.rs, F172)
 ├── MovieFilterSet    — the filter's long fields held for lookup (structs/filter.rs, O207)
 └── impls:
     ├── RkyvSupport
@@ -464,6 +465,13 @@ the query named no filterable field. The generated `QuerySupport::parse` arms ca
 populate `MovieGet::filters` ([SHQL](shql.md#stage-2-bind-to-a-table)). It has to be an
 inherent function rather than a `TableSchemaSupport` method because the filter type comes from
 `ShoalTableSupport::Filters`, which `TableSchemaSupport` cannot name.
+
+### SHQL's writes
+
+`Movie::shql_bind_insert`, `shql_bind_update` and `shql_bind_delete` each take a parsed statement and build the row,
+`MovieUpdate` or `MovieDelete`, reading each field's value as that field's type ([F172](../features/shql-writes.md)).
+The row needs no `Deserialize`. `#[db]` generates `QuerySupport::bind_write`, which picks the table's by its name and
+refuses a table a bucket generated.
 
 ### TableSchemaSupport
 

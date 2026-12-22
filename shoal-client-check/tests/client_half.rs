@@ -821,3 +821,218 @@ fn a_client_scans_a_declared_order() {
     }
     let _ = read;
 }
+
+/// The bytes a query goes on the wire as
+///
+/// # Arguments
+///
+/// * `query` - The query to serialize
+fn wire(query: &shoal_client_check::WriteCheckDbQueryKinds) -> Vec<u8> {
+    RkyvSupport::serialize(query).expect("a query this test built archives").to_vec()
+}
+
+/// Bind a write that is refused, and return its message and the text it blames
+///
+/// # Arguments
+///
+/// * `statement` - The write to bind
+fn write_refused<S: QuerySupport>(statement: &str) -> (String, &str) {
+    match S::parse_write(statement) {
+        Ok(_) => panic!("'{statement}' bound"),
+        Err(error) => (error.message, &statement[error.start..error.end]),
+    }
+}
+
+/// Each write binds to the query a caller builds by hand, down to its bytes, with no engine
+#[test]
+fn a_write_binds_to_the_typed_query() {
+    use shoal_client_check::{Film, FilmDelete, FilmUpdate, Seat, SeatDelete, SeatUpdate, WriteCheckDbClient, WriteCheckDbQueryKinds};
+    use std::collections::HashMap;
+    // bind a statement and check it against the typed query
+    let check = |statement: &str, typed: WriteCheckDbQueryKinds| {
+        let bound = WriteCheckDbClient::parse_write(statement).unwrap_or_else(|error| panic!("'{statement}': {error}"));
+        assert_eq!(wire(&bound), wire(&typed), "'{statement}' bound to {bound:?}");
+    };
+    // a row of lists and maps, its optional fields left out being empty, with a whole number for a float
+    check(
+        "INSERT INTO Film (title, id, rating, genres, titles) VALUES ('It''s', 1, 8, ['a', 'b'], {'fr': 'C''est'})",
+        Film {
+            id: 1,
+            title: "It's".to_owned(),
+            rating: 8.0,
+            genres: vec!["a".to_owned(), "b".to_owned()],
+            titles: HashMap::from([("fr".to_owned(), "C'est".to_owned())]),
+            tagline: None,
+            note: None,
+        }
+        .into(),
+    );
+    // a field set to null is set to nothing, and a field not named is left alone
+    let update = FilmUpdate {
+        partition_key: 1,
+        rating: Some(7.5),
+        genres: Some(vec![]),
+        titles: None,
+        tagline: Some(None),
+    };
+    check("UPDATE Film SET tagline = null, rating = 7.5, genres = [] WHERE id = 1", update.into());
+    check("DELETE FROM Film WHERE id = 1", FilmDelete::new(1).into());
+    // a sorted table whose keys are each of two fields, named in any order
+    check(
+        "INSERT INTO Seat (cinema, screen, row, number, taken_by) VALUES (1, 2, 'c', 3, 'sam')",
+        Seat {
+            cinema: 1,
+            screen: 2,
+            row: "c".to_owned(),
+            number: 3,
+            taken_by: Some("sam".to_owned()),
+        }
+        .into(),
+    );
+    let update = SeatUpdate {
+        partition_key: (1, 2),
+        sort_key: ("c".to_owned(), 3),
+        taken_by: Some(None),
+    };
+    check(
+        "UPDATE Seat SET taken_by = null WHERE number = 3 AND row = 'c' AND screen = 2 AND cinema = 1",
+        update.into(),
+    );
+    check(
+        "DELETE FROM Seat WHERE cinema = 1 AND screen = 2 AND row = 'c' AND number = 3",
+        SeatDelete::new(1, 2, "c".to_owned(), 3).into(),
+    );
+}
+
+/// A statement built with no text binds as its text would, and is held to the same rules
+#[test]
+fn a_write_binds_without_text() {
+    use shoal::shared::queries::parser::{ParsedInsert, ParsedUpdate, ParsedWrite, WriteField};
+    use shoal_client_check::WriteCheckDbClient;
+    // a row filled in field by field, as an import fills one
+    let insert = |fields: Vec<WriteField>| {
+        ParsedWrite::Insert(ParsedInsert {
+            table: "Seat".into(),
+            fields,
+        })
+    };
+    let fields = vec![
+        WriteField::new("cinema", 1),
+        WriteField::new("screen", 2),
+        WriteField::new("row", "c"),
+        WriteField::new("number", 3),
+    ];
+    let built = insert(fields.clone());
+    let bound = WriteCheckDbClient::bind_write(&built).expect("a whole row binds");
+    let parsed = WriteCheckDbClient::parse_write(&built.to_string()).expect("a printed row binds");
+    assert_eq!(wire(&bound), wire(&parsed));
+    // a field named twice, and a value past the cap, are refused though no parser saw them
+    let mut twice = fields.clone();
+    twice.push(WriteField::new("row", "d"));
+    let error = WriteCheckDbClient::bind_write(&insert(twice)).expect_err("a field named twice bound");
+    assert_eq!((error.message.as_str(), error.span), ("'row' is named twice", None));
+    let mut deep = fields;
+    let nested = (0..40).fold(shoal::serde_json::json!([]), |inner, _| shoal::serde_json::json!([inner]));
+    deep.push(WriteField::new("taken_by", nested));
+    let error = WriteCheckDbClient::bind_write(&insert(deep)).expect_err("a value nested too deep bound");
+    assert!(error.message.contains("nests more than 32"), "{error}");
+    // and an update that sets nothing is no update
+    let nothing = ParsedWrite::Update(ParsedUpdate {
+        table: "Film".into(),
+        set: vec![],
+        key: vec![WriteField::new("id", 1)],
+    });
+    let error = WriteCheckDbClient::bind_write(&nothing).expect_err("an update of nothing bound");
+    assert!(error.message.contains("sets no field"), "{error}");
+}
+
+/// A `SET` names update fields alone, and any other field is refused by its role
+#[test]
+fn a_set_refuses_a_field_by_its_role() {
+    use shoal_client_check::WriteCheckDbClient;
+    // a key field
+    let (message, blamed) = write_refused::<WriteCheckDbClient>("UPDATE Film SET id = 2 WHERE id = 1");
+    assert!(message.contains("'id' is a partition field of Film, and SET names update fields alone"), "{message}");
+    assert!(message.contains(r#"["rating", "genres", "titles", "tagline"]"#), "{message}");
+    assert_eq!(blamed, "id");
+    // a sort field
+    let statement = "UPDATE Seat SET row = 'd' WHERE cinema = 1 AND screen = 2 AND row = 'c' AND number = 3";
+    let (message, _) = write_refused::<WriteCheckDbClient>(statement);
+    assert!(message.contains("'row' is a sort field of Seat"), "{message}");
+    // a filter field that is not an update field too, where one that is both is set
+    let (message, _) = write_refused::<WriteCheckDbClient>("UPDATE Film SET title = 'x' WHERE id = 1");
+    assert!(message.contains("'title' is a filter field of Film"), "{message}");
+    WriteCheckDbClient::parse_write("UPDATE Film SET rating = 1.0 WHERE id = 1").expect("a filter and update field is set");
+    // a field with no role, and a name that is no field
+    let (message, _) = write_refused::<WriteCheckDbClient>("UPDATE Film SET note = 'x' WHERE id = 1");
+    assert!(message.contains("'note' is a field of Film with no role"), "{message}");
+    let (message, _) = write_refused::<WriteCheckDbClient>("UPDATE Film SET nope = 'x' WHERE id = 1");
+    assert!(message.contains("Unknown field 'nope'"), "{message}");
+    // and a table with no update field has no update at all
+    let (message, blamed) = write_refused::<CheckDbClient>("UPDATE Release SET title = 'x' WHERE id = 1");
+    assert!(message.contains("Release has no update field"), "{message}");
+    assert_eq!(blamed, "Release");
+}
+
+/// An `UPDATE` or a `DELETE` names its whole key and nothing else, and is told what it lacks
+#[test]
+fn a_write_names_its_whole_key() {
+    use shoal_client_check::WriteCheckDbClient;
+    // each kind of key in part: a composite partition key, a sort key left out, and a composite one in part
+    let cases = [
+        ("DELETE FROM Seat WHERE cinema = 1 AND row = 'c' AND number = 3", "lacks 'screen'"),
+        ("DELETE FROM Seat WHERE cinema = 1 AND screen = 2", "lacks 'row', 'number'"),
+        ("UPDATE Seat SET taken_by = 'x' WHERE cinema = 1 AND screen = 2 AND row = 'c'", "lacks 'number'"),
+    ];
+    for (statement, lacks) in cases {
+        let (message, _) = write_refused::<WriteCheckDbClient>(statement);
+        assert!(message.contains(lacks), "'{statement}' said: {message}");
+    }
+    let (message, _) = write_refused::<CheckDbClient>("DELETE FROM Release WHERE year = 1999");
+    assert!(message.contains("lacks 'month', 'id'"), "{message}");
+    let (message, _) = write_refused::<CheckDbClient>("DELETE FROM MovieByKeyword WHERE keyword = 'a'");
+    assert!(message.contains("lacks 'title'"), "{message}");
+    // an unsorted table's one key field is not named by a filter in its place
+    for statement in [
+        "DELETE FROM Film WHERE title = 'x'",
+        "UPDATE Film SET rating = 1.0 WHERE id = 1 AND title = 'x'",
+    ] {
+        let (message, blamed) = write_refused::<WriteCheckDbClient>(statement);
+        assert!(message.contains("'title' is a filter field of Film, and a write's WHERE names the row's key"), "{message}");
+        assert_eq!(blamed, "title");
+    }
+}
+
+/// An `INSERT` names every field that is not optional, and each value has to fit its field
+#[test]
+fn an_insert_names_every_field_it_needs() {
+    use shoal_client_check::WriteCheckDbClient;
+    // the optional fields are not asked for
+    let (message, _) = write_refused::<WriteCheckDbClient>("INSERT INTO Film (id, titles) VALUES (1, {})");
+    assert!(message.contains("lacks 'title', 'rating', 'genres'"), "{message}");
+    assert!(!message.contains("tagline"), "{message}");
+    // a field the table lacks
+    let (message, blamed) = write_refused::<WriteCheckDbClient>("INSERT INTO Film (id, nope) VALUES (1, 2)");
+    assert!(message.contains("Unknown field 'nope'"), "{message}");
+    assert_eq!(blamed, "nope");
+    // a value of the wrong type is blamed itself, in a row and in a key
+    let statement = "INSERT INTO Film (id, title, rating, genres, titles) VALUES (1, 'x', 1.0, ['a', 2], {})";
+    let (message, blamed) = write_refused::<WriteCheckDbClient>(statement);
+    assert!(message.contains("Type mismatch for field 'genres'"), "{message}");
+    assert_eq!(blamed, "['a', 2]");
+    let (message, blamed) = write_refused::<WriteCheckDbClient>("DELETE FROM Film WHERE id = -1");
+    assert!(message.contains("Type mismatch for field 'id'"), "{message}");
+    assert_eq!(blamed, "-1");
+}
+
+/// A write names a table the schema has, never one a bucket generated, and a read never parses one
+#[test]
+fn a_write_names_a_table_a_client_may_write() {
+    let (message, blamed) = write_refused::<CheckDbClient>("DELETE FROM Nope WHERE id = 1");
+    assert_eq!((message.as_str(), blamed), ("Unknown table 'Nope'", "Nope"));
+    let (message, blamed) = write_refused::<CheckDbClient>("DELETE FROM PostersObjectMeta WHERE id = 1");
+    assert!(message.contains("a table bucket Posters generated"), "{message}");
+    assert_eq!(blamed, "PostersObjectMeta");
+    // text handed to the read parser never writes
+    assert!(CheckDbClient::parse("DELETE FROM Movie WHERE id = 1").is_err());
+}

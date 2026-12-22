@@ -236,6 +236,7 @@
   - [F169. SHQL's ordered SCAN and shoalctl](features/shql-ordered-scan.md)
   - [F170. A table arm offered at a rate](features/bench-offered-rate.md)
   - [F171. A get pass through each member, and a repeated scan event](features/bench-get-pass-and-event-repeat.md)
+  - [F172. SHQL's INSERT, UPDATE and DELETE](features/shql-writes.md)
 
 # Direction
 

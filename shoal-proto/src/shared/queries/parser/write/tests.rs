@@ -1,0 +1,336 @@
+//! Tests for parsing and printing SHQL's writes
+//!
+//! What a write means to a schema needs one, so binding is tested in `shoal-client-check`.
+
+use serde_json::json;
+
+use super::{
+    LITERAL_NESTING_CAP, ParsedDelete, ParsedInsert, ParsedUpdate, ParsedWrite, WriteField,
+    is_write, nests_too_deep,
+};
+
+/// Parse a write, failing the test if it does not
+///
+/// # Arguments
+///
+/// * `statement` - The statement to parse
+fn parse(statement: &str) -> ParsedWrite {
+    ParsedWrite::new(statement)
+        .unwrap_or_else(|error| panic!("'{statement}' did not parse: {error}"))
+}
+
+/// Parse a write that is refused, and return the message and the text it blames
+///
+/// # Arguments
+///
+/// * `statement` - The statement to parse
+fn refused(statement: &str) -> (String, &str) {
+    match ParsedWrite::new(statement) {
+        Ok(write) => panic!("'{statement}' parsed as {write:?}"),
+        Err(error) => (error.message, &statement[error.start..error.end]),
+    }
+}
+
+/// A field and its value with no text behind them
+///
+/// # Arguments
+///
+/// * `name` - The name of the field
+/// * `value` - Its value
+fn field(name: &str, value: serde_json::Value) -> WriteField {
+    WriteField::new(name, value)
+}
+
+/// Each statement parses to its table, its fields and their values
+#[test]
+fn each_write_parses_to_its_fields_and_values() {
+    // an insert pairs each field with the value in its place
+    let insert = parse(
+        "INSERT INTO Movie (id, title, genres) VALUES (550, 'Fight Club', ['drama', 'thriller'])",
+    );
+    let expected = ParsedWrite::Insert(ParsedInsert {
+        table: "Movie".into(),
+        fields: vec![
+            field("id", json!(550)),
+            field("title", json!("Fight Club")),
+            field("genres", json!(["drama", "thriller"])),
+        ],
+    });
+    assert_eq!(insert, expected);
+    // an update keeps what it sets apart from the key it sets it under
+    let update =
+        parse("UPDATE Review SET data = 'x', stars = 4.5 WHERE movie = 1 AND critic = 'ebert'");
+    let expected = ParsedWrite::Update(ParsedUpdate {
+        table: "Review".into(),
+        set: vec![field("data", json!("x")), field("stars", json!(4.5))],
+        key: vec![field("movie", json!(1)), field("critic", json!("ebert"))],
+    });
+    assert_eq!(update, expected);
+    // a delete is a key alone
+    let delete = parse("DELETE FROM Movie WHERE id = 550");
+    let expected = ParsedWrite::Delete(ParsedDelete {
+        table: "Movie".into(),
+        key: vec![field("id", json!(550))],
+    });
+    assert_eq!(delete, expected);
+}
+
+/// Keywords take any case, whitespace is free around punctuation, and a semicolon may end a write
+#[test]
+fn a_write_is_as_loose_as_a_read() {
+    let tidy = parse("INSERT INTO Movie (id, tags) VALUES (1, {'a': [1, 2]})");
+    assert_eq!(
+        parse("  insert into Movie(id,tags)values(1,{'a':[1,2]}) ; "),
+        tidy
+    );
+    assert_eq!(
+        parse("insert\n into Movie\n ( id , tags )\n values ( 1 , { 'a' : [ 1 , 2 ] } );"),
+        tidy
+    );
+}
+
+/// A statement is a write by its first word alone, and a whole word at that
+#[test]
+fn a_write_is_told_by_its_first_word() {
+    for statement in ["INSERT INTO", " update Movie", "delete", "DELETE\nFROM"] {
+        assert!(is_write(statement), "'{statement}' is a write");
+    }
+    for statement in [
+        "",
+        "SELECT * FROM Movie",
+        "SCAN Movie",
+        "LIST Posters",
+        "updated Movie",
+        "deletes",
+    ] {
+        assert!(!is_write(statement), "'{statement}' is no write");
+    }
+}
+
+/// A printed statement parses back to the same statement, whatever its values hold
+#[test]
+fn a_printed_write_parses_back_to_itself() {
+    // each value that a careless printer would lose or change
+    let values = [
+        json!("it's 'quoted'"),
+        json!("'"),
+        json!(""),
+        json!("a\\b\n\"c\" é"),
+        json!(8.0),
+        json!(-0.5),
+        json!(1e300),
+        json!(5e-324),
+        json!(f64::MAX),
+        json!(0.1),
+        json!(u64::MAX),
+        json!(i64::MIN),
+        json!(true),
+        json!(null),
+        json!([]),
+        json!({}),
+        json!(["a", ["b's"], 1.0, null]),
+        json!({"it's": {"deep": [1, 2.0]}, "": false}),
+    ];
+    for value in values {
+        // in each place a statement holds a value
+        let writes = [
+            ParsedWrite::Insert(ParsedInsert {
+                table: "Movie".into(),
+                fields: vec![field("id", json!(1)), field("data", value.clone())],
+            }),
+            ParsedWrite::Update(ParsedUpdate {
+                table: "Movie".into(),
+                set: vec![field("data", value.clone()), field("other", json!(2))],
+                key: vec![field("id", value.clone()), field("day", json!(3))],
+            }),
+            ParsedWrite::Delete(ParsedDelete {
+                table: "Movie".into(),
+                key: vec![field("id", value.clone())],
+            }),
+        ];
+        for write in writes {
+            assert_eq!(parse(&write.to_string()), write, "printed as {write}");
+        }
+    }
+    // and it reads as somebody would write it
+    let printed = parse("update Movie set tags={'a':[1.0,'it''s']} where id=1;").to_string();
+    assert_eq!(
+        printed,
+        "UPDATE Movie SET tags = {'a': [1.0, 'it''s']} WHERE id = 1"
+    );
+}
+
+/// A literal nested past the cap is refused by name, however deep it goes, and one at the cap is not
+#[test]
+fn a_literal_nested_past_the_cap_is_refused() {
+    // a literal of this many lists, one inside another
+    let lists = |depth: usize| {
+        let (open, close) = ("[".repeat(depth), "]".repeat(depth));
+        format!("UPDATE Movie SET data = {open}{close} WHERE id = 1")
+    };
+    parse(&lists(LITERAL_NESTING_CAP));
+    // deep enough to overflow any stack that was not capped
+    for depth in [LITERAL_NESTING_CAP + 1, 100_000] {
+        let statement = lists(depth);
+        let (message, blamed) = refused(&statement);
+        assert!(
+            message.contains("field 'data' nests more than 32 lists and maps"),
+            "{message}"
+        );
+        assert_eq!(blamed, "[");
+    }
+    // maps are capped as lists are, with nothing closing them
+    let statement = format!("DELETE FROM Movie WHERE id = {}", "{'a': [".repeat(50_000));
+    assert!(
+        refused(&statement)
+            .0
+            .contains("field 'id' nests more than 32")
+    );
+    // a value built with no text is judged by the same count
+    let mut value = json!([]);
+    for _ in 1..LITERAL_NESTING_CAP {
+        value = json!([value]);
+    }
+    assert!(!nests_too_deep(&value, 0));
+    assert!(nests_too_deep(&json!({ "a": value }), 0));
+}
+
+/// Each malformed write is refused at the part that is wrong
+#[test]
+fn a_malformed_write_is_refused_where_it_is_wrong() {
+    // the statement, what its refusal says, and what it points at
+    let cases = [
+        (
+            "INSERT Movie (id) VALUES (1)",
+            "Expected INSERT INTO <table>",
+            "M",
+        ),
+        (
+            "INSERT INTO Movie VALUES (1)",
+            "Expected '(' and the fields",
+            "V",
+        ),
+        (
+            "INSERT INTO Movie () VALUES ()",
+            "Expected the name of a field",
+            ")",
+        ),
+        (
+            "INSERT INTO Movie (id, id) VALUES (1, 2)",
+            "'id' is named twice",
+            "id",
+        ),
+        (
+            "INSERT INTO Movie (id,) VALUES (1)",
+            "Expected the name of a field",
+            ")",
+        ),
+        (
+            "INSERT INTO Movie (id, title) VALUES (1)",
+            "2 fields are named and only 1 given a value: 'title'",
+            ")",
+        ),
+        (
+            "INSERT INTO Movie (id) VALUES (1, 2)",
+            "More values than the 1 fields named",
+            ",",
+        ),
+        (
+            "INSERT INTO Movie (id) VALUES (1 2)",
+            "Expected ',' or ')' after a value",
+            "2",
+        ),
+        (
+            "INSERT INTO Movie (id) VALUES (1e5)",
+            "Expected a value for field 'id'",
+            "1",
+        ),
+        (
+            "INSERT INTO Movie (id) VALUES ([1,])",
+            "Expected a value for field 'id'",
+            "]",
+        ),
+        (
+            "INSERT INTO Movie (id) VALUES ([1 2])",
+            "Expected ',' or ']'",
+            "2",
+        ),
+        (
+            "INSERT INTO Movie (id) VALUES ({a: 1})",
+            "Expected a quoted key",
+            "a",
+        ),
+        (
+            "INSERT INTO Movie (id) VALUES ({'a' 1})",
+            "Expected ':' after a key",
+            "1",
+        ),
+        (
+            "INSERT INTO Movie (id) VALUES ({'a': 1, 'a': 2})",
+            "names the key 'a' twice",
+            "'a'",
+        ),
+        ("UPDATE Movie WHERE id = 1", "Expected SET", "W"),
+        (
+            "UPDATE Movie SET WHERE id = 1",
+            "Expected '=' after field 'WHERE'",
+            "i",
+        ),
+        (
+            "UPDATE Movie SET a = 1, a = 2 WHERE id = 1",
+            "'a' is named twice",
+            "a",
+        ),
+        (
+            "UPDATE Movie SET a = 1",
+            "Expected WHERE, naming every field",
+            "",
+        ),
+        ("DELETE Movie WHERE id = 1", "Expected DELETE FROM", "M"),
+        (
+            "DELETE FROM Movie",
+            "Expected WHERE, naming every field",
+            "",
+        ),
+        (
+            "DELETE FROM Movie WHERE id IN (1, 2)",
+            "A write names one row, so 'id' takes '='",
+            "I",
+        ),
+        (
+            "DELETE FROM Movie WHERE id > 1",
+            "A write names one row, so 'id' takes '='",
+            ">",
+        ),
+        (
+            "DELETE FROM Movie WHERE id = 1 OR id = 2",
+            "takes AND and never OR",
+            "O",
+        ),
+        (
+            "DELETE FROM Movie WHERE id = 1 AND id = 2",
+            "'id' is named twice",
+            "id",
+        ),
+        (
+            "DELETE FROM Movie WHERE id = 1 LIMIT 1",
+            "Unexpected trailing input: 'LIMIT 1'",
+            "LIMIT 1",
+        ),
+        (
+            "DELETE FROM Movie WHERE name = 'é",
+            "Expected a value for field 'name'",
+            "'",
+        ),
+        (
+            "SELECT * FROM Movie WHERE id = 1",
+            "Expected INSERT, UPDATE or DELETE",
+            "S",
+        ),
+    ];
+    for (statement, says, points_at) in cases {
+        let (message, blamed) = refused(statement);
+        assert!(message.contains(says), "'{statement}' said: {message}");
+        assert_eq!(blamed, points_at, "'{statement}' said: {message}");
+    }
+}

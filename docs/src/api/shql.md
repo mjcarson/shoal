@@ -1,6 +1,7 @@
 # SHQL
 
-SHQL — Shoal Query Language — is a small SQL-like parser for read queries, built with
+SHQL — Shoal Query Language — is a small SQL-like parser for ~~read queries~~ reads and, since
+[F172](../features/shql-writes.md), [writes of one row](#writes), built with
 [winnow] in `shoal-core/src/shared/queries/parser.rs`. It exists mainly to give
 [shoalctl](../operations/shoalctl.md) a way to accept typed queries from a human.
 
@@ -11,6 +12,9 @@ For the user-facing version of this page — what to type into the query bar and
 mean — see [shoalctl](../operations/shoalctl.md#writing-queries).
 
 ## Grammar
+
+A `SELECT`'s. The writes' is [below](#writes), and `SCAN` and `LIST` are under
+[What it does not support](#what-it-does-not-support).
 
 ```
 query      := ws "SELECT" ws1 projection ws1 "FROM" ws1 identifier where [ws limit] [ws ";"] ws eof
@@ -170,6 +174,33 @@ partition key: a row matches if its value is any of the listed ones. Filters on 
 fields must all match, so `title IN ('Alien', 'Aliens') AND watched = true` is a disjunction
 inside a conjunction.
 
+## Writes
+
+Since [F172](../features/shql-writes.md) a row is inserted, updated or deleted by a statement. Here a `Movie` has an
+`id`, a `title`, a list of `genres` and an optional `overview` it may be updated in:
+
+```sql
+INSERT INTO Movie (id, title, genres) VALUES (550, 'Fight Club', ['Drama', 'Thriller'])
+UPDATE Movie SET overview = 'It''s about soap' WHERE id = 550
+DELETE FROM MovieByKeyword WHERE keyword = 'alien' AND order = 'a'
+```
+
+```
+insert  := "INSERT" "INTO" table "(" field {"," field} ")" "VALUES" "(" literal {"," literal} ")"
+update  := "UPDATE" table "SET" field "=" literal {"," field "=" literal} "WHERE" key
+delete  := "DELETE" "FROM" table "WHERE" key
+key     := field "=" literal {"AND" field "=" literal}
+literal := value | "[" [literal {"," literal}] "]" | "{" [string ":" literal {"," string ":" literal}] "}"
+```
+
+- **An `INSERT` names every field that is not optional**, and replaces a row with the same key.
+- **`SET` names update fields alone**, and a `WHERE` the whole key with `=`: every partition field, and a sorted
+  table's sort fields. A field of another role, and a key lacking one, are refused by name.
+- **Lists and maps are literals in a write alone**, nested 32 deep at most.
+- **They are parsed by `QuerySupport::parse_write`**, never by `parse`, which still takes a `SELECT` alone. The
+  statement (`ParsedWrite`) is bound by the generated `bind_write`, and one can be built with no text.
+- **There is no `IF`** ([todos](../appendix/todos.md#conditional-writes-in-shql)).
+
 ## What it does not support
 
 - ~~**Only `SELECT *`.** No projection — the literal `*` is required.~~ A projection is now a
@@ -192,12 +223,13 @@ inside a conjunction.
   fields has a tuple `PartitionKey`, and no SHQL literal can produce one. Such a table compiles
   and every typed query reaches it
   ([Resolved #92, #198](../appendix/resolved/composite-partition-key.md)); a SHQL query against it
-  is refused at the parse ([item 41](../appendix/known-issues.md#41-shql-cannot-express-a-composite-partition-key)).
+  is refused at the parse, though a [write](#writes) names every key field and reaches one ([item 41](../appendix/known-issues.md#41-shql-cannot-express-a-composite-partition-key)).
 - **No `ORDER BY`, `GROUP BY` or `JOIN`~~, or aggregates~~.** Since [F156](../features/shard-aggregates.md) a
   `SCAN` names aggregates: `SCAN COUNT(*), SUM(f), MIN(f), MAX(f), AVG(f) FROM <table> [WHERE <filter fields>]`,
   each page counting and folding its rows where they are, every field one marked `#[shoal(aggregate)]`, with no
   `LIMIT`. There is still no grouping, no `COUNT(field)` and no `DISTINCT`.
-- **No `INSERT`, `UPDATE`, or `DELETE`.** Writes must be built as typed queries.
+- ~~**No `INSERT`, `UPDATE`, or `DELETE`.** Writes must be built as typed queries.~~ Each is a statement since
+  [F172](../features/shql-writes.md), [above](#writes). A write names one row, with no condition.
 - ~~**No escape syntax in string literals.** A value containing a single quote cannot be
   expressed at all.~~ A quote inside a literal is written twice, as SQL writes it: `'it''s'` is
   `it's` ([Resolved #27](../appendix/resolved/shql-quote-escape.md)). There is still no backslash
