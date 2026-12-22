@@ -46,3 +46,19 @@ Big alone.
    45 µs on B, so B makes about twice the io polls, each a few microseconds on a Zen1 core.
 8. **The cell's read p99 beside the scan does not rise**, and may fall: a get waits for a scan's poll no longer than
    its budget and an item.
+
+## Added after the in-process runs, before the lab's rounds: a third side at 20 µs
+
+In process (page-holds.md, page-holds-sweep.md) the 40 µs budget raised every get's p99 beside client pages from about
+70 µs to 87 to 98, where 20, 60 and 80 µs left it at 69 to 74, and a budget of 20 µs ended every long walk poll as
+40 µs did. So the lab's rounds run three sides from the one build, four rounds each in the order
+A B C C B A A B C C B A: A at `poll_budget: null`, B at `poll_budget: 40us`, C at `poll_budget: 20us`. Predictions 6
+to 8 hold for B against A as written, and for C against A:
+
+9. **Big's whole scan beside the cell takes no more than 3% longer on C than on A**, or the ranges overlap; Big alone
+   loses no more than 5%. A Zen1 look is longer than europa's, so most of C's polls end at the same step B's do.
+10. **The cell's read p99 beside the scan is no higher on C than on A, and no higher than on B**, the ranges overlapping
+    or C's lower.
+
+Which side becomes the default is decided by these: the budget with the lower cell read p99 beside the scan, its scan
+no more than 3% longer than A's; at a tie of ranges, 40 µs stays.
