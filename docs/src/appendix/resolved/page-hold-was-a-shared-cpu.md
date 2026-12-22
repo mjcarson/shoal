@@ -155,7 +155,8 @@ comparison and no clock. Each class's `WalkClassFigures::polls` counts, by part 
 - **A page's merge polls pass 100 µs about forty times a 64 MiB walk page**, at most 221 µs. A client's
   scan page's merge and task each pass it about once a page (item 471). Attributed since (2026-12-12): each
   walk page's is one 1 MiB record's look, each client page's its cut and its look in one poll, and a get in
-  flight waits for nearly all of one, its fixes filed as O223, O224 and O225.
+  flight waits for nearly all of one, its fixes filed as O223, O224 and O225. All three are applied (2026-12-22);
+  what is left is O244's chunk on both hosts and, on a Zen1 host, O245's page cut, a few polls a run.
 - ~~**`taskset` does not place a node's shards** (item 472). The single-shard timings this repository
   quotes as run under `taskset -c 12-15` ran their shards on cpus 16 and 1 to 3 on europa.~~ Resolved
   ([Resolved #472](timings-placed-off-pinned-cores.md)): every in-process timing places its shards off every

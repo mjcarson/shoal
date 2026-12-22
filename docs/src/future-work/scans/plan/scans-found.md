@@ -1989,6 +1989,16 @@ nodes:
       details: "Filed 2026-12-21 by I489, reading the unjudged `try_send`s on bounded channels. Established by reading; not reproduced. `ShrinkCache` is sent the same way and is harmless, since the limit it acts on is an atomic set beside it. Fix direction: keep the newest map where every executor reads it and send the message only as a wake, or judge the send by `Ok(true)` and send a map not taken again."
     acceptance:
       - unit: "A map installed while an object executor's mailbox is full is the map that executor holds once its mailbox drains"
+
+  - id: "I503"
+    title: "Item 503: a standalone node never judges the row types its archives were written as"
+    docs: ["../../../appendix/known-issues.md#503-a-standalone-node-never-judges-the-row-types-its-archives-were-written-as"]
+    description:
+      why: "A standalone node records no table fingerprint beside its data, so a build whose row type changed starts over archives of the old layout, and since O225 a walk reads them as the new type with no validation."
+      what: "A standalone node refuses to start a build whose table's row type differs from the one its archives were written as, naming the table, as a cluster refuses a build without its committed schema."
+      details: "Filed 2026-12-22 by O225, reading where `SCHEMA_FINGERPRINT` and `table_fingerprints` are read (a client's handshake and a cluster's committed schema alone). Established by reading; not reproduced. Before O225 every read of such an archive was validated, which refused it where its bytes did not hold as the new type; since O225 a walk trusts a verified checksum, so a scan, aggregate, listing or backup reads the old bytes as the new type, while a get still refuses them. Fix direction: keep each table's fingerprint beside its archives and refuse a start whose table's differs, or mark an archive with it in the format 2 header's reserved word."
+    acceptance:
+      - integration: "A standalone node whose table's row type changed since its archives were written refuses to start, naming the table, and starts again under the build that wrote them"
   - id: "I490"
     title: "Item 490: a write with a move's old quorum short by one is answered Ok under the workspace's load"
     status: done
@@ -3174,15 +3184,67 @@ nodes:
           after: [770, 676, 835]
   - id: "O225"
     title: "O225 A 1 MiB record's look holds its shard about 120 µs in one step"
+    status: "done"
     optional: true
     needs: ["O224"]
     docs: ["../../../appendix/optimizations.md#o225-a-1-mib-records-look-holds-its-shard-about-120-µs-in-one-step"]
     description:
       why: "A record's look validates a whole 1 MiB record and counts its live rows in one call, about 58 µs on europa and 221 µs on a Zen1 core, which passes W7's 100 µs step by itself there; europa's long walk polls were two looks each, which O224's budget ends at one."
-      what: "~~A record's look holds its shard under 100 µs, by a smaller default record bound or by not validating a record its reader verified by checksum, chosen with the user first.~~ A record's look on the scan path holds its shard under 100 µs, by not validating a record its reader verified by checksum, so a look is its count of live rows; a get still validates what it reads."
-      details: "Found by I471's attribution (2026-12-12): 503 to 504 merge polls past 100 µs in 12 walk pages of a 64 MiB partition, ~~about 100 µs of each look its rkyv validation~~ read then as one look each. Corrected by O224's runs (2026-12-22): each was two looks of about 58 µs, 42 a page of 85 records, and with O224's budget at 40 µs none passed 100 µs on europa (the longest 82 to 93 µs), so it waited on a Zen1 look measured. Measured at `fc1fb7fc` (2026-12-22, `page_holds` in process on titan, four runs, [the record](../../../../../shoal-spike-scan/results/o225/README.md)), a look's validation a part of its own (`validate`) since that commit: a 1 MiB look takes about 221 µs on titan, 201 of it validation and about 20 its count, so every record a page reads is a merge poll past 100 µs at either budget, 2,436 a run; at 256 KiB a look takes about 57 µs, one look-held poll still passed 100 µs in three runs of four, and a page cost 17% more cpu. On europa validation is 111 of 124 µs of two looks. Criterion 1 unmet at `fc1fb7fc` by the rule written before the runs. The user chose (2026-12-22) to skip validation of a checksum-verified record on the scan path over a 256 KiB bound, a check in steps by hand, or leaving it open. Skipping it makes an archive the engine wrote wrong undefined behaviour rather than a refusal on that path, against F4's invariant 6, which waited on archive checksums (F44 delivered them). Taken up apart from I471 with the user."
+      what: "~~A record's look holds its shard under 100 µs, by a smaller default record bound or by not validating a record its reader verified by checksum, chosen with the user first.~~ ~~A record's look on the scan path holds its shard under 100 µs, by not validating a record its reader verified by checksum, so a look is its count of live rows; a get still validates what it reads.~~ A walk reads a record its read verified against its format 2 checksum with no validation, so a look is its count of live rows; gets, cuts and format 1 records still validate."
+      details: "Found by I471's attribution (2026-12-12): 503 to 504 merge polls past 100 µs in 12 walk pages of a 64 MiB partition, ~~about 100 µs of each look its rkyv validation~~ read then as one look each. Corrected by O224's runs (2026-12-22): each was two looks of about 58 µs, and with O224's budget at 40 µs none passed 100 µs on europa, so it waited on a Zen1 look measured. Measured at `fc1fb7fc` (2026-12-22, `page_holds` in process on titan, four runs, [the record](../../../../../shoal-spike-scan/results/o225/README.md)): a 1 MiB look took about 221 µs on titan, 201 of it validation, so every record a page read was a merge poll past 100 µs at either budget, 2,436 a run. The user chose (2026-12-22) to skip validation of a checksum-verified record on the scan path, with no switch, over a 256 KiB bound, a check in steps by hand, or leaving it open. Applied at `4f3ef30f`: the archive map's shared reads make a format 2 record `RecordBytes::verified`, and its first look keeps it as its type with no validation (`Kept::verified`). Building it found that an archive pass wrote a format 1 record under a fresh checksum unvalidated, which a walk would then trust; the pass now holds such a record to its type first (`decodes_as`), reproduced by `a_pass_holds_a_record_from_before_checksums_to_its_type`. F4's invariant 6 is amended: every checksum must cover bytes the engine serialized or validated. Found on the way: O245 (titan's client page cut alone passes 100 µs 1 to 4 times a run) and I503 (a standalone node never judges the row types its archives were written as). On europa's client path at the timer alone, task polls held by a chunk rose from 20 a run to 82, added to O244."
     acceptance:
-      - perf: "On a Zen1 host, in page_holds' walk path no merge poll held most by a record's look (`look` or its `validate`) passes 100 µs (walk-long-polls)"
+      - kind: "performance"
+        text: "On a Zen1 host, in page_holds' walk path no merge poll held most by a record's look (`look` or its `validate`) passes 100 µs (walk-long-polls)"
+        metric: "walk-long-polls"
+        at-most: 0
+    performance:
+      labels: ["fc1fb7fc", "4f3ef30f"]
+      note: "`page_holds::what_a_large_partitions_page_holds_its_shard_for` in process, a standalone node of one shard, one archived 64 MiB partition in 85 records of 1 MiB, its pages back to back for 8 s beside a resident cell's gets on the same shard, mimalloc at a purge delay of 100 ms. titan (Zen1): `host.sh` with `BINS=before,after`, both built for znver1 with one codegen unit, the shard on cpu 4 alone, the harness under `taskset -c 6,7`, storage on /xfs, its tmdb node, timers and governor held (performance) and put back, four rounds, each running both binaries in an order reversed on even rounds, 2026-12-22. europa: `europa.sh`, native builds of the same commits, the shard on cpu 8, the harness under `taskset -c 9-14`, the Optane, powersave and its tmdb node running as O224's runs, four rounds the same way. Every figure is [median, lo, hi] of the four runs a side, at the default poll budget of 40 µs unless it names the timer alone. Runs in ../shoal-benchmarks/shoal-spike-scan/results/o225/titan-fix and europa-fix."
+      metrics:
+        - name: "titan, walk: merge polls past 100 µs held most by a record's look, a run"
+          key: "walk-long-polls"
+          better: "lower"
+          before: [2436, 2436, 2436]
+          after: [0, 0, 0]
+        - name: "titan, walk: the longest merge poll"
+          key: "walk-longest-merge-poll-us"
+          unit: "µs"
+          better: "lower"
+          before: [315, 298, 367]
+          after: [90, 85, 91]
+        - name: "titan, walk: every get beside the pages, p99"
+          key: "walk-get-p99-beside-pages"
+          unit: "µs"
+          better: "lower"
+          before: [491, 486, 492]
+          after: [163, 161, 165]
+        - name: "titan, walk: a page's cost on its shard's cpu"
+          key: "walk-page-cpu-ms"
+          unit: "ms"
+          better: "lower"
+          before: [239.7, 239.1, 239.9]
+          after: [229.8, 221.9, 231.4]
+        - name: "titan, walk at the timer alone: a long merge poll's validation"
+          key: "zen1-validate-us"
+          unit: "µs"
+          better: "lower"
+          before: [202, 202, 203]
+          after: [0, 0, 0]
+        - name: "titan, client: merge polls past 100 µs held most by a record's look, a run"
+          key: "client-look-long-polls"
+          better: "lower"
+          before: [376, 168, 588]
+          after: [0, 0, 0]
+        - name: "europa, walk at the timer alone: merge polls past 100 µs, a run"
+          key: "europa-walk-long-polls-timer"
+          better: "lower"
+          before: [1297, 1293, 1299]
+          after: [720, 696, 744]
+        - name: "europa, client at the timer alone: task polls past 100 µs held most by a chunk, a run"
+          key: "europa-client-chunk-polls-timer"
+          better: "lower"
+          before: [20, 9, 30]
+          after: [82, 36, 104]
 
   - id: "O242"
     title: "O242 A queue woken while another runs waits for that queue's next poll"
@@ -3212,10 +3274,20 @@ nodes:
     description:
       why: "Beside client pages at O224's budget, one or two task polls a run pass 100 µs held by a chunk's draw, serialize and place alone, 97 to 129 µs, each with a get waiting across its end."
       what: "A scan page's chunk holds its task's poll under 100 µs, so no task poll past 100 µs has a get waiting across its end."
-      details: "Found by O223's in-process runs (2026-12-22, `page_holds` on europa, [the record](../../../../../shoal-spike-scan/results/o223/README.md)), both before O223's step and with it. A run's one such poll took 18 or 19 page faults, and two of them 71 or 72 between them; 19 pages are 76 KiB, about a chunk root's for 64 KiB of rows, so such a chunk is likely one whose root was made in memory the allocator had purged. Not established: a poll under 100 µs is not recorded, and no chunk's faults are counted apart. A step before it ends nothing, since the poll is the chunk. Carries O223's criteria, which these polls alone left unmet, as decided with the user before the runs."
+      details: "Found by O223's in-process runs (2026-12-22, `page_holds` on europa, [the record](../../../../../shoal-spike-scan/results/o223/README.md)), both before O223's step and with it. A run's one such poll took 18 or 19 page faults, and two of them 71 or 72 between them; 19 pages are 76 KiB, about a chunk root's for 64 KiB of rows, so such a chunk is likely one whose root was made in memory the allocator had purged. Not established: a poll under 100 µs is not recorded, and no chunk's faults are counted apart. A step before it ends nothing, since the poll is the chunk. Carries O223's criteria, which these polls alone left unmet, as decided with the user before the runs. Since O225 (2026-12-22, its before and after, [the record](../../../../../shoal-spike-scan/results/o225/README.md#the-fix-before-and-after)): at 40 µs one such poll a run is left on titan and 0 or 1 on europa, as before it. With the scan queue's timer alone europa's rose from 20 a run [9, 30] to 82 [36, 104], disjoint, while titan's did not move (818 to 782). Not attributed; one reading is that a record's validation had warmed its lines before the chunk's copy read them."
     acceptance:
       - perf: "In page_holds' client path, O224's budget on, no task poll held most by chunk passes 100 µs, and so no merge or task poll past 100 µs has a get in flight across its end (client-long-polls)"
 
+  - id: "O245"
+    title: "O245 A Zen1 client page's cut alone holds its merge past 100 µs a few times a run"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o245-a-zen1-client-pages-cut-alone-holds-its-merge-past-100-µs-a-few-times-a-run"]
+    description:
+      why: "Beside back-to-back client pages on titan at O224's budget, 1 to 4 merge polls a run pass 100 µs held most by the page's cut (`fit`) alone, 101 to 173 µs, most with a get waiting across their end."
+      what: "A client page's cut holds its merge's poll under 100 µs on a Zen1 host, so no merge poll held most by `fit` passes 100 µs there."
+      details: "Found by O225's before and after on titan (2026-12-22, `page_holds` in process, four runs a side, [the record](../../../../../shoal-spike-scan/results/o225/README.md#the-fix-before-and-after)), 0 to 2 a run before O225 and 1 to 4 with it; on europa a cut is about 60 µs and none passes 100 µs. Not attributed: a poll under 100 µs is not recorded, so which cuts are long is not known. If a cut's length follows the rows it passes, it can step by rows as a fold does (F127)."
+    acceptance:
+      - perf: "In page_holds' client path on a Zen1 host, O224's budget at 40 µs, no merge poll held most by `fit` passes 100 µs in a run (zen1-fit-long-polls)"
   - id: "O226"
     title: "O226 A get of archived partitions loads 2.2 times slower in a debug build than at Resolved #338, about 15% in release"
     optional: true
