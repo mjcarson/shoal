@@ -64,7 +64,23 @@
 #     cpu, and the time its thread spent since its last step, its lines kept as <label>.steps;
 #   - `perf=1` counts the shards' cpus each second (`perf stat -C $SHARD_CPUS -A -I 1000`, PERF_EVENTS,
 #     pinned to the sampler's cpu), its lines kept as <label>.perf after a first line of the wall's time
-#     it started at.
+#     it started at;
+#   - `freestrace=1` (O230) traces what empties the pages the shards' allocator later hands back to the
+#     kernel (`o230-frees.bt`, pinned to the sampler's cpu): the pages a thread's own free emptied, the
+#     blocks freed by a thread that does not own them, and the pages handed back to their segments, each by
+#     its stack and by its block size, its lines kept as <label>.frees. Its stacks need a build with frame
+#     pointers (RUSTFLAGS_EXTRA and CFLAGS below). Never beside another trace in one arm.
+#
+# O230's two settings of a whole run, each left unset by every run before it:
+#
+#   - ALLOC=node runs every node at a deployed node's allocator setting: beside the purge delay, the purge
+#     budget and the heap's collection at mimalloc's ceiling every unit shoaladm renders has set since
+#     2026-12-19 (MIMALLOC_PURGE_BUDGET=50 and MIMALLOC_GENERIC_COLLECT=1000000, shoaladm/src/deploy/unit.rs's
+#     ALLOCATOR_PURGE_BUDGET_US and ALLOCATOR_GENERIC_COLLECT). Unset, the node runs at mimalloc's own;
+#   - RUSTFLAGS_EXTRA is added to `build`'s RUSTFLAGS after `-C target-cpu=znver1`, as
+#     `-C force-frame-pointers=yes` for `freestrace=1`'s stacks, with CFLAGS=-fno-omit-frame-pointer
+#     reaching mimalloc's C from the environment. The flags a build was made with are kept beside its
+#     programs, and a run names them.
 #
 # And X39's pre-check (docs/src/future-work/scans/spikes.md#x39-the-next-cursor-sent-ahead-priced):
 #
@@ -177,6 +193,11 @@ PURGE_DELAY=${PURGE_DELAY:-100}
 NETWORKING_EXTRA=${NETWORKING_EXTRA:-}
 # an arm's own variable for the node's environment, KEY=VALUE, none unless an item names one
 NODE_ENV_EXTRA=${NODE_ENV_EXTRA:-}
+# the allocator's setting beyond its purge delay for every node of the run (O230): `node` is a deployed
+# node's, unset is mimalloc's own, as every run before O230 had
+ALLOC=${ALLOC:-}
+# what `build` adds to its RUSTFLAGS after the target cpu (O230's frame pointers), none unless named
+RUSTFLAGS_EXTRA=${RUSTFLAGS_EXTRA:-}
 # the programs' features (`stage-profile` for item 391's write stages), and whether the node writes
 # each write's stages beside its figures, one in STAGE_SAMPLE kept, each shard handing them over
 # every STAGE_FLUSH_AT so a node stopped after an arm loses none of its scan's
@@ -360,16 +381,24 @@ cmd_build() {
     for bd_fork in glommio openraft base2histogram; do
         [ -e "$LAB/$bd_fork" ] || ln -s "$(dirname "$REPO")/$bd_fork" "$LAB/$bd_fork"
     done
-    (cd "$BUILD" && CARGO_TARGET_DIR="$BUILD/target/deploy" RUSTFLAGS="-C target-cpu=znver1" \
+    # the target cpu, and any flag a run names beside it (O230's frame pointers)
+    bd_flags="-C target-cpu=znver1${RUSTFLAGS_EXTRA:+ $RUSTFLAGS_EXTRA}"
+    (cd "$BUILD" && CARGO_TARGET_DIR="$BUILD/target/deploy" RUSTFLAGS="$bd_flags" \
         cargo build -q --release -p shoal-spike-scan --bin m24-node --bin m24-exit ${BUILD_FEATURES:+--features $BUILD_FEATURES}) \
         || die "the build failed"
+    # the flags it was made with, kept beside its programs for a run to name
+    echo "RUSTFLAGS='$bd_flags' CFLAGS='${CFLAGS:-}' CARGO_PROFILE_RELEASE_CODEGEN_UNITS='${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-}'" \
+        > "$BUILD/target/deploy/m24-flags"
     echo "$bd_head"
+    cat "$BUILD/target/deploy/m24-flags"
     sha256sum "$BIN/m24-node" "$BIN/m24-exit"
 }
 
 cmd_check() {
     build_ok
     [ -d "$SNAP/titan-before" ] || die "take a snapshot first (\`snapshot\`)"
+    # the allocator's setting is a deployed node's or mimalloc's own (O230)
+    case ${ALLOC:-} in ''|node) ;; *) die "ALLOC is node or unset, not $ALLOC" ;; esac
     # the node's root is this run's own and nothing else's, since it is removed whole
     case $ROOT in /xfs/shoal-m24-exit*) ;; *) die "ROOT must be under /xfs/shoal-m24-exit, not $ROOT" ;; esac
     on "$NODE_HOST" "[ ! -e $ROOT ]" || die "$NODE_HOST already has $ROOT: a run left it, look before removing it"
@@ -495,6 +524,14 @@ node_served() {
     on "$NODE_HOST" "cat $STAGE/node.log 2>/dev/null | grep -c SHOAL_NODE_SERVING; true"
 }
 
+# the node's allocator setting beyond its purge delay, as systemd-run's options (O230): a deployed node's
+# purge budget and heap collection for ALLOC=node, from shoaladm/src/deploy/unit.rs's
+# ALLOCATOR_PURGE_BUDGET_US and ALLOCATOR_GENERIC_COLLECT, and nothing when it is unset
+alloc_env() {
+    [ "${ALLOC:-}" = node ] || return 0
+    printf '%s' "--setenv=MIMALLOC_PURGE_BUDGET=50 --setenv=MIMALLOC_GENERIC_COLLECT=1000000"
+}
+
 # start the node, its figures to a file named for what runs next, and wait until it serves
 node_up() {
     nu_label=$1
@@ -502,7 +539,7 @@ node_up() {
     on "$NODE_HOST" "sudo systemd-run --quiet --unit=$UNIT --collect --uid=shoal --gid=shoal \
         -p LimitMEMLOCK=infinity -p LimitNOFILE=1048576 -p KillSignal=SIGTERM -p TimeoutStopSec=180 \
         -p WorkingDirectory=$STAGE -p StandardOutput=append:$STAGE/node.log -p StandardError=append:$STAGE/node.log \
-        --setenv=MIMALLOC_PURGE_DELAY=$PURGE_DELAY ${NODE_ENV_EXTRA:+--setenv=$NODE_ENV_EXTRA} \
+        --setenv=MIMALLOC_PURGE_DELAY=$PURGE_DELAY $(alloc_env) ${NODE_ENV_EXTRA:+--setenv=$NODE_ENV_EXTRA} \
         ${STAGES:+--setenv=SHOAL_STAGE_SAMPLE=$STAGE_SAMPLE --setenv=SHOAL_STAGE_FLUSH_AT=$STAGE_FLUSH_AT} \
         $STAGE/m24-node --conf $STAGE/shoal.yml --figures $STAGE/figures/$nu_label.jsonl \
         ${STAGES:+--stages $STAGE/figures/$nu_label.stages}" || die "the node's unit did not start"
@@ -801,12 +838,16 @@ quickack_set() {
 # Its compiler's warnings are left out, so a trace's file holds its lines alone
 trace_start() {
     ts_label=$1; ts_script=${2:-item-391-fsync.bt}; ts_ext=${3:-trace}
+    # what a trace takes after its seconds: `o230-frees.bt` a gap it leaves unused and the node's program,
+    # which its probes attach to
+    ts_more=""
+    [ "$ts_script" = o230-frees.bt ] && ts_more="0 $STAGE/m24-node"
     ts_pid=$(on "$NODE_HOST" "systemctl show $UNIT -p MainPID --value")
     [ -n "$ts_pid" ] && [ "$ts_pid" != 0 ] || die "the node has no pid to trace ($ts_label)"
     scp -q "$REPO/shoal-spike-scan/results/$ts_script" "$NODE_HOST:/tmp/$ts_script" \
         || die "the trace did not copy"
     ssh -o BatchMode=yes "$NODE_HOST" "sudo taskset -c $SAMPLER_CPU bpftrace -q --no-warnings /tmp/$ts_script $ts_pid $SHARD_MASK \
-        $((WARMUP + BEFORE + DURING + AFTER + 60))" > "$CAPS/$ts_label.$ts_ext" 2>&1 &
+        $((WARMUP + BEFORE + DURING + AFTER + 60)) $ts_more" > "$CAPS/$ts_label.$ts_ext" 2>&1 &
     echo $! > "$LAB/run/trace.pid"
     # its probes attached before the arm's driver starts
     sleep 10
@@ -814,8 +855,8 @@ trace_start() {
 
 # the trace stopped, wherever it is, and its script removed: after a traced arm and on every way out
 trace_stop() {
-    on "$NODE_HOST" "sudo pkill -INT -f '[i]tem-391-fsync.bt|[o]180-alloc.bt|[o]180-steps.bt'; \
-        rm -f /tmp/item-391-fsync.bt /tmp/o180-alloc.bt /tmp/o180-steps.bt; true"
+    on "$NODE_HOST" "sudo pkill -INT -f '[i]tem-391-fsync.bt|[o]180-alloc.bt|[o]180-steps.bt|[o]230-frees.bt'; \
+        rm -f /tmp/item-391-fsync.bt /tmp/o180-alloc.bt /tmp/o180-steps.bt /tmp/o230-frees.bt; true"
     if [ -s "$LAB/run/trace.pid" ]; then
         wait "$(cat "$LAB/run/trace.pid")" 2>/dev/null
         rm -f "$LAB/run/trace.pid"
@@ -955,7 +996,7 @@ pace_items() {
                 # a share, then any of what item 391's diagnostic moves an arm by
                 rp_share=${rp_value%%,*}
                 RESOURCES_EXTRA=""; PURGE_DELAY=100; NODE_ENV_EXTRA=""; rp_flags=""; rp_qdisc=""; rp_bulk=""; rp_sendcpu=""
-                rp_trace=""; rp_slice=""; rp_nodeslice=""; NETWORKING_EXTRA=""; rp_quickack=""; rp_alloc=""; rp_steps=""; rp_perf=""
+                rp_trace=""; rp_slice=""; rp_nodeslice=""; NETWORKING_EXTRA=""; rp_quickack=""; rp_alloc=""; rp_steps=""; rp_frees=""; rp_perf=""
                 for rp_opt in $(printf '%s' "${rp_value#"$rp_share"}" | tr ',' ' '); do
                     case $rp_opt in
                         purge=*) PURGE_DELAY=${rp_opt#purge=} ;;
@@ -970,6 +1011,7 @@ pace_items() {
                         trace=1) rp_trace=1 ;;
                         alloctrace=1) rp_alloc=1 ;;
                         stepstrace=1) rp_steps=1 ;;
+                        freestrace=1) rp_frees=1 ;;
                         perf=1) rp_perf=1 ;;
                         slice=*) rp_slice=${rp_opt#slice=} ;;
                         nodeslice=*) rp_nodeslice=${rp_opt#nodeslice=} ;;
@@ -977,8 +1019,8 @@ pace_items() {
                     esac
                 done
                 # one trace an arm: both write the trace's pid and stop each other's script
-                [ "$(printf '%s' "$rp_trace$rp_alloc$rp_steps" | wc -c)" -le 1 ] \
-                    || die "$rp_tag names more than one of trace=1, alloctrace=1 and stepstrace=1, which never run in one arm"
+                [ "$(printf '%s' "$rp_trace$rp_alloc$rp_steps$rp_frees" | wc -c)" -le 1 ] \
+                    || die "$rp_tag names more than one of trace=1, alloctrace=1, stepstrace=1 and freestrace=1, which never run in one arm"
                 [ -n "$rp_qdisc" ] && qdisc_set "$rp_qdisc"
                 [ -n "$rp_slice" ] && slice_set "$rp_slice"
                 # before the node's load, so every connection the driver opens takes the route
@@ -995,10 +1037,11 @@ pace_items() {
                     [ -n "$rp_trace" ] && trace_start "r$rd-pace-$rp_lab"
                     [ -n "$rp_alloc" ] && trace_start "r$rd-pace-$rp_lab" o180-alloc.bt alloc
                     [ -n "$rp_steps" ] && trace_start "r$rd-pace-$rp_lab" o180-steps.bt steps
+                    [ -n "$rp_frees" ] && trace_start "r$rd-pace-$rp_lab" o230-frees.bt frees
                     [ -n "$rp_perf" ] && perf_start "r$rd-pace-$rp_lab"
                     arm "r$rd-pace-$rp_lab" cell resident
                     [ -n "$rp_perf" ] && perf_stop
-                    { [ -n "$rp_trace" ] || [ -n "$rp_alloc" ] || [ -n "$rp_steps" ]; } && trace_stop
+                    { [ -n "$rp_trace" ] || [ -n "$rp_alloc" ] || [ -n "$rp_steps" ] || [ -n "$rp_frees" ]; } && trace_stop
                 else
                     SCANS="link_share: $rp_share"
                     fresh_node "r$rd-pace-$rp_lab"
@@ -1006,11 +1049,12 @@ pace_items() {
                     [ -n "$rp_trace" ] && trace_start "r$rd-pace-$rp_lab"
                     [ -n "$rp_alloc" ] && trace_start "r$rd-pace-$rp_lab" o180-alloc.bt alloc
                     [ -n "$rp_steps" ] && trace_start "r$rd-pace-$rp_lab" o180-steps.bt steps
+                    [ -n "$rp_frees" ] && trace_start "r$rd-pace-$rp_lab" o230-frees.bt frees
                     [ -n "$rp_perf" ] && perf_start "r$rd-pace-$rp_lab"
                     # shellcheck disable=SC2086
                     arm "r$rd-pace-$rp_lab" rows resident $rp_flags
                     [ -n "$rp_perf" ] && perf_stop
-                    { [ -n "$rp_trace" ] || [ -n "$rp_alloc" ] || [ -n "$rp_steps" ]; } && trace_stop
+                    { [ -n "$rp_trace" ] || [ -n "$rp_alloc" ] || [ -n "$rp_steps" ] || [ -n "$rp_frees" ]; } && trace_stop
                 fi
                 [ -n "$rp_qdisc" ] && qdisc_set default
                 [ -n "$rp_slice" ] && slice_set default
@@ -1107,6 +1151,12 @@ cmd_run() {
             sha256sum "$rr_build/target/deploy/release/m24-node" "$rr_build/target/deploy/release/m24-exit"
         done
         echo "node $NODE_HOST $NODE_ADDR:$PORT cores $CORES node_memory $NODE_MEMORY root $ROOT scans '${SCANS:-defaults}'"
+        # the allocator's setting every node ran at, and the flags each build was made with (O230)
+        echo "allocator ${ALLOC:-mimalloc's own}, purge delay an arm's own (100 unless it names one) $(alloc_env)"
+        echo "build flags $(cat "$BUILD/target/deploy/m24-flags" 2>/dev/null || echo unknown)"
+        for rr_side in $AB_ORDER; do
+            echo "side $rr_side build flags $(cat "$(side_build "$rr_side")/target/deploy/m24-flags" 2>/dev/null || echo unknown)"
+        done
         if [ -n "${PACE_ONLY:-}" ]; then
             echo "mode the pace sweep, shares $SHARES${OTHER_HOST:+, other client $OTHER_HOST cpus $OTHER_CPUS}"
         elif [ -n "${STREAMS_ONLY:-}" ]; then
@@ -1179,7 +1229,7 @@ cmd_start() {
         --setenv=STREAMS_ONLY="${STREAMS_ONLY:-}" --setenv=AHEAD_ONLY="${AHEAD_ONLY:-}" --setenv=ONE_STREAM_ONLY="${ONE_STREAM_ONLY:-}" \
         --setenv=CONFIRM_SCANS="${CONFIRM_SCANS:-}" --setenv=CONFIRM_BULK="$CONFIRM_BULK" --setenv=OTHER_HOST="$OTHER_HOST" --setenv=OTHER_CPUS="$OTHER_CPUS" \
         --setenv=NODE_HOST="$NODE_HOST" --setenv=STAGES="$STAGES" --setenv=STAGE_SAMPLE="$STAGE_SAMPLE" \
-        --setenv=STAGE_FLUSH_AT="$STAGE_FLUSH_AT" \
+        --setenv=STAGE_FLUSH_AT="$STAGE_FLUSH_AT" --setenv=ALLOC="${ALLOC:-}" \
         sh -c "exec sh $LAB/run/m24-exit-lab.sh run >> $LAB/run/m24-exit.log 2>&1"
     echo "started m24-exit-lab; tail -f $LAB/run/m24-exit.log"
 }

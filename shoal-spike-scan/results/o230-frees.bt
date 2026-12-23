@@ -1,0 +1,98 @@
+// O230: what empties the pages a paced scan's shards later hand back to the kernel, told by who freed what
+// (docs/src/appendix/optimizations.md, O230). mimalloc v2 2.2.4 empties a page in one of two ways, and
+// o195-page-frees.bt's one probe, where the page goes back to its segment and its purge is scheduled
+// (`_mi_segment_page_free`), sees only the last frame of each:
+//
+// - a thread's own free that empties a page retires it (`_mi_page_retire`). The page goes back to its segment at
+//   once, unless it is the only page of its size, which waits a few of its thread's slow allocations
+//   (`_mi_heap_collect_retired`) and so goes back under whatever allocation came then;
+// - another thread's free (`mi_free_block_mt`) only pushes its block on the page's thread-free list. The page
+//   empties when its own thread collects that list inside a later allocation, or a heap collection, whose stack
+//   says nothing of who freed the blocks.
+//
+// So each is probed where it happens, by the node's threads on the counted cpus, a page weighed by its slices of
+// 64 KiB (`mi_page_t::slice_count`, its first field) and a block by its page's block size (`mi_page_t::block_size`,
+// the size_t at byte 40, checked against the fork's types.h by offsetof). The program needs frame pointers
+// (Rust's -Cforce-frame-pointers=yes, and mimalloc's C built with -fno-omit-frame-pointer); without them the
+// stacks are cut short, and the maps by block size still hold.
+//
+// $1 the node's pid, $2 a mask of the cpus whose threads are counted, $3 the seconds to run, $4 unused (the gap
+// o195's burst traces take), $5 the program's path, which the probes are attached to.
+//
+// Every 5 s, while the process lives so its stacks resolve, a line `W <wall> T <at>` (the wall's unix second and
+// the monotonic clock's milliseconds, read together) and then the maps, each emptied after:
+//
+//   @retired[<stack>]: <bytes>           the pages a thread's own free emptied, by the free's stack
+//   @retired_class[<block size>]: <bytes>
+//   @xfree[<stack>]: <bytes>             the blocks freed by a thread that does not own them, by the free's stack
+//   @xfree_class[<block size>]: <bytes>
+//   @emptied[<stack>]: <bytes>           the pages handed back to their segment, their purge scheduled, by
+//                                        whatever handed them back
+//   @emptied_class[<block size>]: <bytes>
+//   @emptied_pages[<block size>]: <pages>
+
+BEGIN
+{
+    @ticks = 0;
+}
+
+// a page a thread's own free emptied, retired: handed back to its segment at once, or kept a few slow
+// allocations if it is the only page of its size
+uprobe:$5:_mi_page_retire
+/pid == $1 && ((1 << cpu) & $2)/
+{
+    $bytes = (uint64)(*(uint32 *)arg0) * 65536;
+    @retired[ustack(24)] = sum($bytes);
+    @retired_class[*(uint64 *)(arg0 + 40)] = sum($bytes);
+}
+
+// a block freed by a thread that does not own its page, put on the page's thread-free list for its owner to
+// collect later
+uprobe:$5:mi_free_block_mt
+/pid == $1 && ((1 << cpu) & $2)/
+{
+    $size = *(uint64 *)(arg0 + 40);
+    @xfree[ustack(24)] = sum($size);
+    @xfree_class[$size] = sum($size);
+}
+
+// a page handed back to its segment, its span's purge scheduled
+uprobe:$5:_mi_segment_page_free
+/pid == $1 && ((1 << cpu) & $2)/
+{
+    $bytes = (uint64)(*(uint32 *)arg0) * 65536;
+    $size = *(uint64 *)(arg0 + 40);
+    @emptied[ustack(24)] = sum($bytes);
+    @emptied_class[$size] = sum($bytes);
+    @emptied_pages[$size] = count();
+}
+
+// the maps every 5 s, so a stack is resolved while its process lives
+interval:s:5
+{
+    time("W %s");
+    printf(" T %llu\n", nsecs / 1000000);
+    print(@retired);
+    print(@retired_class);
+    print(@xfree);
+    print(@xfree_class);
+    print(@emptied);
+    print(@emptied_class);
+    print(@emptied_pages);
+    clear(@retired);
+    clear(@retired_class);
+    clear(@xfree);
+    clear(@xfree_class);
+    clear(@emptied);
+    clear(@emptied_class);
+    clear(@emptied_pages);
+    @ticks += 5;
+    if (@ticks >= $3) { exit(); }
+}
+
+END
+{
+    // nothing printed at exit: what the process frees as it exits is no scan's
+    clear(@retired); clear(@retired_class); clear(@xfree); clear(@xfree_class);
+    clear(@emptied); clear(@emptied_class); clear(@emptied_pages); clear(@ticks);
+}
