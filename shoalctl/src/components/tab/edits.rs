@@ -9,12 +9,13 @@
 
 use shoal::serde_json::{Map, Value};
 use shoal::shared::queries::parser::{
-    self, ColumnInfo, LITERAL_NESTING_CAP, ParsedUpdate, ParsedWrite, TypeValidator, WriteField,
+    self, ColumnInfo, LITERAL_NESTING_CAP, ParsedDelete, ParsedUpdate, ParsedWrite, TypeValidator, WriteField,
 };
 use std::time::Instant;
 use uuid::Uuid;
 
-use crate::keymap::Action;
+use super::round::Round;
+use super::value::ValueEditor;
 
 /// Read a value back out of the debug text a row's field was shown as
 ///
@@ -188,10 +189,10 @@ fn read_shown(name: &str, shown: &str, validator: Option<TypeValidator>) -> Resu
     read_debug(shown)
         .filter(|value| validator.is_none_or(|validator| validator(value).is_ok()))
         .map(|value| WriteField::new(name, value))
-        .ok_or_else(|| format!("'{name}' holds a value that cannot be written as SHQL, so its row cannot be edited"))
+        .ok_or_else(|| format!("'{name}' holds a value that cannot be written as SHQL, so its row can be neither edited nor deleted"))
 }
 
-/// The row an edit is of, as an `UPDATE` names it and holds it
+/// The row an edit or a delete is of, as an `UPDATE` or a `DELETE` names it and holds it
 #[derive(Debug, Clone, PartialEq)]
 pub struct EditedRow {
     /// The row's number in its grid
@@ -200,7 +201,7 @@ pub struct EditedRow {
     pub table: String,
     /// Its whole key
     pub key: Vec<WriteField>,
-    /// Its filter fields as they were shown, which its update is conditional on
+    /// Its filter fields as they were shown, which its write is conditional on
     pub condition: Vec<WriteField>,
 }
 
@@ -231,16 +232,27 @@ impl EditedRow {
         })
     }
 
-    /// The statement that reads this row by its key
+    /// The statement that takes this row out, held to its filter fields as they were shown
     #[must_use]
-    pub fn select(&self) -> String {
-        let key: Vec<String> = self
-            .key
-            .iter()
-            .map(|field| format!("{} = {}", field.name, parser::literal(&field.value)))
-            .collect();
-        format!("SELECT * FROM {} WHERE {}", self.table, key.join(" AND "))
+    pub fn delete(&self) -> ParsedWrite {
+        ParsedWrite::Delete(ParsedDelete {
+            table: self.table.as_str().into(),
+            key: self.key.clone(),
+            condition: self.condition.clone(),
+        })
     }
+}
+
+/// The statement that reads a row by its key
+///
+/// # Arguments
+///
+/// * `table` - The name of the row's table
+/// * `key` - Its whole key
+#[must_use]
+pub fn select_row(table: &str, key: &[WriteField]) -> String {
+    let key: Vec<String> = key.iter().map(|field| format!("{} = {}", field.name, parser::literal(&field.value))).collect();
+    format!("SELECT * FROM {table} WHERE {}", key.join(" AND "))
 }
 
 /// A cell being edited
@@ -250,22 +262,10 @@ pub struct CellEditor {
     row: EditedRow,
     /// The cell's column, by its place in the grid
     column: usize,
-    /// The name of its field
-    field: String,
-    /// The name of its field's type, and that it may be null if it may
-    takes: String,
-    /// What judges a value of its field's type
-    validator: TypeValidator,
     /// The value the grid shows, if it could be read
     shown: Option<Value>,
-    /// The text typed so far
-    text: String,
-    /// The cursor's place in it, in bytes
-    cursor: usize,
-    /// Whether anything was typed, since text left alone stages nothing
-    touched: bool,
-    /// The value the text is, or why it is none its field's type can hold
-    value: Result<Value, String>,
+    /// The value as it is typed
+    typed: ValueEditor,
 }
 
 impl CellEditor {
@@ -288,29 +288,9 @@ impl CellEditor {
         shown: Option<Value>,
         staged: Option<Value>,
     ) -> Self {
-        // start from what the cell says now, a string by its characters and anything else as its literal
-        let holds = staged.or_else(|| shown.clone());
-        let text = match &holds {
-            Some(Value::String(text)) => text.clone(),
-            Some(Value::Null) if takes_any_text(validator) => String::new(),
-            Some(value) => parser::literal(value),
-            None => String::new(),
-        };
-        CellEditor {
-            row,
-            column,
-            field: info.name.to_owned(),
-            takes: match info.optional {
-                true => format!("{} or null", info.type_name),
-                false => info.type_name.clone(),
-            },
-            validator,
-            shown,
-            cursor: text.len(),
-            text,
-            touched: false,
-            value: Ok(holds.unwrap_or(Value::Null)),
-        }
+        // start from what the cell says now
+        let typed = ValueEditor::open(info, validator, staged.or_else(|| shown.clone()));
+        CellEditor { row, column, shown, typed }
     }
 
     /// The number of the row and the place of the column of the cell
@@ -319,112 +299,22 @@ impl CellEditor {
         (self.row.number, self.column)
     }
 
-    /// The text typed so far, and the cursor's place in it in bytes
+    /// The value as it is typed
     #[must_use]
-    pub fn text(&self) -> (&str, usize) {
-        (&self.text, self.cursor)
+    pub fn typed(&self) -> &ValueEditor {
+        &self.typed
     }
 
-    /// Why the text is no value its field can hold, if it is none
-    #[must_use]
-    pub fn problem(&self) -> Option<&str> {
-        self.value.as_ref().err().map(String::as_str)
+    /// The value as it is typed, to type in
+    pub fn typed_mut(&mut self) -> &mut ValueEditor {
+        &mut self.typed
     }
 
     /// What is being edited, as it is said under the rows
     #[must_use]
     pub fn describe(&self) -> String {
-        format!("editing {}, which takes {}", self.field, self.takes)
+        format!("editing {}, which takes {}", self.typed.field(), self.typed.takes())
     }
-
-    /// Type a character at the cursor
-    ///
-    /// # Arguments
-    ///
-    /// * `c` - The character
-    pub fn type_char(&mut self, c: char) {
-        self.text.insert(self.cursor, c);
-        self.cursor += c.len_utf8();
-        self.judge();
-    }
-
-    /// Do what an action does to the text, returning whether it does anything to it
-    ///
-    /// # Arguments
-    ///
-    /// * `action` - The action to do
-    pub fn edit(&mut self, action: Action) -> bool {
-        // the characters either side of the cursor
-        let before = self.text[..self.cursor].chars().next_back().map_or(0, char::len_utf8);
-        let after = self.text[self.cursor..].chars().next().map_or(0, char::len_utf8);
-        match action {
-            Action::CursorLeft => self.cursor -= before,
-            Action::CursorRight => self.cursor += after,
-            Action::CursorStart => self.cursor = 0,
-            Action::CursorEnd => self.cursor = self.text.len(),
-            Action::DeleteBefore if before > 0 => {
-                self.cursor -= before;
-                self.text.remove(self.cursor);
-                self.judge();
-            }
-            Action::DeleteAt if after > 0 => {
-                self.text.remove(self.cursor);
-                self.judge();
-            }
-            Action::DeleteBefore | Action::DeleteAt => {}
-            // this action is not of the text
-            _ => return false,
-        }
-        true
-    }
-
-    /// Judge the text as it now stands
-    fn judge(&mut self) {
-        self.touched = true;
-        self.value = typed_value(&self.text, self.validator)
-            .ok_or_else(|| format!("{} takes {}, which '{}' is not", self.field, self.takes, self.text));
-    }
-
-    /// Give the cell no value, in place of its text
-    ///
-    /// # Errors
-    ///
-    /// When its field's type has to hold one.
-    pub fn set_null(&mut self) -> Result<(), String> {
-        if (self.validator)(&Value::Null).is_err() {
-            return Err(format!("{} takes {}, and never null", self.field, self.takes));
-        }
-        self.touched = true;
-        self.value = Ok(Value::Null);
-        Ok(())
-    }
-}
-
-/// Whether a type takes any text at all, so what is typed for it is never read as anything else
-///
-/// # Arguments
-///
-/// * `validator` - What judges a value of the type
-fn takes_any_text(validator: TypeValidator) -> bool {
-    // a time or a variant is a string too, though never an empty one
-    validator(&Value::String(String::new())).is_ok()
-}
-
-/// Read what was typed as a value of a type, if it is one
-///
-/// # Arguments
-///
-/// * `text` - What was typed
-/// * `validator` - What judges a value of the type
-fn typed_value(text: &str, validator: TypeValidator) -> Option<Value> {
-    let bare = Value::String(text.to_owned());
-    // text typed for a string is that string, whatever it reads as
-    let literal = match takes_any_text(validator) {
-        true => None,
-        false => parser::parse_literal(text).ok(),
-    };
-    // a literal of any other type, or a string written without its quotes, as a time is
-    literal.into_iter().chain([bare]).find(|value| validator(value).is_ok())
 }
 
 /// What has become of an edit
@@ -465,7 +355,7 @@ impl Edit {
     }
 }
 
-/// What came of one row's `UPDATE`
+/// What came of one row's `UPDATE`, or of its `INSERT`
 #[derive(Debug, Clone)]
 pub enum EditOutcome {
     /// It landed, and this is the row as it was read back
@@ -481,21 +371,6 @@ pub enum EditOutcome {
     Unread(String),
     /// It did not land, or is not known to have, and why
     Failed(String),
-}
-
-/// The updates sent together, while any has yet to be answered
-#[derive(Debug, Clone)]
-struct Round {
-    /// Which round this is, so an outcome of one no longer waited for is dropped
-    id: Uuid,
-    /// When it was sent
-    since: Instant,
-    /// How many rows it updates
-    rows: usize,
-    /// How many of them have landed
-    landed: usize,
-    /// The last thing that went other than it should have
-    trouble: Option<String>,
 }
 
 /// Every edit staged on a grid, in the order they were made
@@ -536,10 +411,10 @@ impl Edits {
     /// The cell as it was, when its text is no value its field can hold.
     pub fn stage(&mut self, editor: CellEditor) -> Result<(), Box<CellEditor>> {
         // text nobody touched changes nothing
-        if !editor.touched {
+        if !editor.typed.touched() {
             return Ok(());
         }
-        let value = match &editor.value {
+        let value = match editor.typed.value() {
             Ok(value) => value.clone(),
             Err(_) => return Err(Box::new(editor)),
         };
@@ -551,7 +426,7 @@ impl Edits {
         self.stack.push(Edit {
             row: editor.row,
             column,
-            set: WriteField::new(editor.field, value),
+            set: WriteField::new(editor.typed.field(), value),
             state: EditState::Staged,
         });
         Ok(())
@@ -600,20 +475,16 @@ impl Edits {
         for edit in &mut self.stack {
             edit.state = EditState::Sending;
         }
-        let id = Uuid::new_v4();
-        self.round = Some(Round { id, since: Instant::now(), rows, landed: 0, trouble: None });
+        let round = Round::sent("update", "updated", rows);
+        let id = round.id();
+        self.round = Some(round);
         id
     }
 
     /// When the updates being sent were, and what to say of them, if any are
     #[must_use]
     pub fn sending(&self) -> Option<(Instant, String)> {
-        let round = self.round.as_ref()?;
-        let said = match round.rows {
-            1 => "sending 1 update...".to_owned(),
-            rows => format!("sending {rows} updates..."),
-        };
-        Some((round.since, said))
+        self.round.as_ref().map(Round::sending)
     }
 
     /// Whether an outcome is of the updates being waited for
@@ -623,7 +494,7 @@ impl Edits {
     /// * `round` - The round it came under
     #[must_use]
     pub fn waits_for(&self, round: Uuid) -> bool {
-        self.round.as_ref().is_some_and(|waited| waited.id == round)
+        self.round.as_ref().is_some_and(|waited| waited.id() == round)
     }
 
     /// Take in what came of a row's update, returning what to say once every row has been answered, and whether any
@@ -644,29 +515,28 @@ impl Edits {
             EditOutcome::Unread(why) => Some(format!("row {number} could not be read back: {why}")),
             EditOutcome::Failed(why) => Some(format!("row {number}: {why}")),
         };
+        round.answered(!matches!(outcome, EditOutcome::Failed(_)), trouble);
         if let EditOutcome::Failed(why) = outcome {
             for edit in self.stack.iter_mut().filter(|edit| edit.row.number == number) {
                 edit.state = EditState::Refused(why.clone());
             }
         } else {
-            round.landed += 1;
-            self.stack.retain(|edit| edit.row.number != number);
-        }
-        if trouble.is_some() {
-            round.trouble = trouble;
+            self.drop_row(number);
         }
         // the rest are still waited for
         if self.stack.iter().any(|edit| edit.state == EditState::Sending) {
             return None;
         }
-        let round = self.round.take()?;
-        let rows = if round.rows == 1 { "row" } else { "rows" };
-        Some(match round.trouble {
-            None => (format!("updated {} {rows}", round.landed), false),
-            // every one landed, though not every row is shown as it now is
-            Some(trouble) if round.landed == round.rows => (format!("updated {} {rows}; {trouble}", round.rows), true),
-            Some(trouble) => (format!("updated {} of {} {rows}; {trouble}", round.landed, round.rows), true),
-        })
+        self.round.take().map(Round::summary)
+    }
+
+    /// Drop every edit of a row
+    ///
+    /// # Arguments
+    ///
+    /// * `number` - The row's number
+    pub fn drop_row(&mut self, number: u64) {
+        self.stack.retain(|edit| edit.row.number != number);
     }
 
     /// Stop waiting for the updates being sent, which may still land, returning whether any were

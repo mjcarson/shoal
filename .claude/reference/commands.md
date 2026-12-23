@@ -2390,7 +2390,9 @@ cargo test -p tmdb-dataset --test shoalctl_writes
 # a value edited in its cell (2026-12-23): what is locked, checked, staged, previewed and sent, over a listener that answers
 # updates and gets; the same against a cluster of one (ports 24821 and 24822) and a standalone node; and an archived time
 # printed as its literal, which only compiles with `chrono`
+# a row inserted from a form and rows deleted from the grid (2026-12-23), over the same listener, `shoalctl/tests/films/mod.rs`
 cargo test -p shoalctl --test edits
+cargo test -p shoalctl --test rows
 cargo test -p tmdb-dataset --test shoalctl_edits
 cargo test -p shoal-proto --features shql-complete,chrono --lib time::types
 # O177's A/B: the commit before (3504e64e) against O177 (0ac92531), both built as one codegen unit

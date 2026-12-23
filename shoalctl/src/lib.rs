@@ -121,6 +121,26 @@ pub enum AppEvent<S: QuerySupport> {
         /// What came of it
         outcome: components::EditOutcome,
     },
+    /// What came of the insert of a row filled in
+    InsertOutcome {
+        /// The tab
+        tab_id: Uuid,
+        /// What it was sent under, which tells it from one no longer waited for
+        sent: Uuid,
+        /// What came of it
+        outcome: components::EditOutcome,
+    },
+    /// What came of the delete a selected row was sent
+    DeleteOutcome {
+        /// The tab
+        tab_id: Uuid,
+        /// The round of deletes it was sent in, which tells it from one no longer waited for
+        round: Uuid,
+        /// The row's number in the tab's grid
+        row: u64,
+        /// Whether it landed, or why it did not
+        outcome: Result<(), String>,
+    },
     /// A cluster tab's frames polled again, or why they could not be
     /// ([F50](../../docs/src/features/cluster-operations.md))
     ClusterFrame {

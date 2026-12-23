@@ -13,7 +13,7 @@ use ratatui::{
 };
 use shoal::client::{Errors, SendOptions, Shoal};
 use shoal::shared::protocol::read::ReadLevel;
-use shoal::shared::queries::parser::{self, ColumnRole, ParsedWrite};
+use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole, ParsedWrite, TypeValidator, WriteField};
 use shoal::traits::QuerySupport;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -33,20 +33,27 @@ use shoaladm::cluster::{ClusterAction, ClusterModel, Follow};
 
 mod completion;
 mod content;
+mod deletes;
 mod edits;
 mod error;
+mod form;
 mod grid;
 mod log_view;
 mod query_bar;
+mod round;
 mod running;
+mod value;
 
 pub use completion::{CompletionMenu, CompletionState};
 pub use content::TabContent;
-pub use edits::{CellEditor, Edit, EditOutcome, EditState, EditedRow, Edits, read_debug};
+pub use deletes::{DeleteState, Deletes};
+pub use edits::{CellEditor, Edit, EditOutcome, EditState, EditedRow, Edits, read_debug, select_row};
 pub use error::{ErrorBar, QueryError};
+pub use form::{Form, FormField};
 pub use grid::{COLUMN_CAP, CellKind, Column, Grid, Note, Paging, SCAN_VIEW_ROWS, SelectedRow, Selection, Shape, Written};
 pub use log_view::LogView;
 pub use query_bar::{QueryLayout, QueryRow, TabQueryBar, layout_query};
+pub use value::ValueEditor;
 
 /// What a tab is for
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,11 +381,73 @@ async fn show_pages<S, F, Fut>(
     }
 }
 
-/// What is said to a change of the edits while they are being sent
-const STILL_SENDING: &str = "the edits are being sent: wait for them, or cancel to stop waiting";
+/// The most rows whose updates or deletes are sent at once
+const ROWS_IN_FLIGHT: usize = 8;
 
-/// The most rows whose updates are sent at once
-const EDITS_IN_FLIGHT: usize = 8;
+/// Why nothing can be done to a grid's rows while writes of them are being sent, if any are
+///
+/// # Arguments
+///
+/// * `grid` - The grid
+fn still_sending(grid: &Grid) -> Option<String> {
+    grid.sending()?;
+    let what = if grid.edits.sending().is_some() { "edits" } else { "deletes" };
+    Some(format!("the {what} are being sent: wait for them, or cancel to stop waiting"))
+}
+
+/// A table's fields and what judges a value of each, if the schema has the table
+///
+/// # Arguments
+///
+/// * `table` - The table's name
+fn form_columns<S: QuerySupport>(table: &str) -> Option<Vec<(ColumnInfo, TypeValidator)>> {
+    let columns = S::table_columns(table)?;
+    columns.into_iter().map(|info| S::table_field_validator(table, info.name).map(|judge| (info, judge))).collect()
+}
+
+/// The table a row is inserted into where a tab shows no table's rows: the one its query names, or the only one
+///
+/// # Arguments
+///
+/// * `query` - What the tab's query box holds
+fn named_table<S: QuerySupport>(query: &str) -> Option<&'static str> {
+    // a bucket's own tables are written by the bucket alone
+    let generated = S::generated_tables();
+    let tables: Vec<&str> =
+        S::table_names().iter().copied().filter(|name| generated.iter().all(|(table, _)| table != name)).collect();
+    let words = query.split(|c: char| !parser::is_ident_continue(c));
+    let named = words.into_iter().find_map(|word| tables.iter().copied().find(|table| *table == word));
+    named.or(match tables[..] {
+        [only] => Some(only),
+        _ => None,
+    })
+}
+
+/// Read a row of a table out of a grid: its whole key, and each filter field that is shown
+///
+/// # Arguments
+///
+/// * `grid` - The grid
+/// * `number` - The row's number
+/// * `table` - The name of the table
+/// * `columns` - The table's fields
+///
+/// # Errors
+///
+/// An answer without the row's whole key, or a value of it or of a filter field that cannot be read back.
+fn shown_row<S: QuerySupport>(grid: &Grid, number: u64, table: &str, columns: &[ColumnInfo]) -> Result<EditedRow, String> {
+    let Some(key) = grid.row_key(number) else {
+        return Err(format!(
+            "this answer does not show the whole key of its rows of {table}, so none can be edited or deleted"
+        ));
+    };
+    let judged = |(name, shown)| (name, shown, S::table_field_validator(table, name));
+    let filters = columns
+        .iter()
+        .filter(|info| info.has_role(ColumnRole::Filter))
+        .filter_map(|info| Some((info.name, grid.shown(number, info.name)?)));
+    EditedRow::read(number, table, key.into_iter().map(judged), filters.map(judged))
+}
 
 /// Open the cell under a grid's cursor
 ///
@@ -390,13 +459,16 @@ const EDITS_IN_FLIGHT: usize = 8;
 ///
 /// Why the cell cannot be edited: what its field is, or what its row lacks.
 fn open_cell<S: QuerySupport>(grid: &Grid) -> Result<CellEditor, String> {
-    if grid.edits.sending().is_some() {
-        return Err(STILL_SENDING.to_owned());
+    if let Some(why) = still_sending(grid) {
+        return Err(why);
     }
     let (number, at) = grid.cursor();
     let Some(column) = grid.columns.get(at).filter(|_| !grid.rows.is_empty()) else {
         return Err("there is no cell to edit".to_owned());
     };
+    if grid.deletes.deleted(number) {
+        return Err(format!("row {number} was deleted, so it cannot be edited"));
+    }
     // a total and a bucket's listing are no rows of a table
     let described = grid.table.as_deref().and_then(|table| Some((table, S::table_columns(table)?)));
     let Some((table, columns)) = described else {
@@ -420,22 +492,14 @@ fn open_cell<S: QuerySupport>(grid: &Grid) -> Result<CellEditor, String> {
         return Err(format!("'{name}' is no field of {table}, so it cannot be edited"));
     };
     // the row is named by its whole key, and held to each filter field that is shown
-    let Some(key) = grid.row_key(number) else {
-        return Err(format!("this answer does not show the whole key of its rows of {table}, so none can be edited"));
-    };
-    let judged = |(name, shown)| (name, shown, S::table_field_validator(table, name));
-    let filters = columns
-        .iter()
-        .filter(|info| info.has_role(ColumnRole::Filter))
-        .filter_map(|info| Some((info.name, grid.shown(number, info.name)?)));
-    let row = EditedRow::read(number, table, key.into_iter().map(judged), filters.map(judged))?;
+    let row = shown_row::<S>(grid, number, table, &columns)?;
     // start from what is staged for the cell, or what it shows
     let shown = grid.shown(number, name).and_then(read_debug).filter(|value| validator(value).is_ok());
     let staged = grid.edits.at(number, at).map(|edit| edit.value().clone());
     Ok(CellEditor::open(row, at, info, validator, shown, staged))
 }
 
-/// Send the `UPDATE` of an edited row, and read the row back once it lands
+/// Send a write of one row, returning how a read of the row is held to it
 ///
 /// The read is at `One`, held to the write by the session token the write answered with, so it shows the write
 /// whichever copy serves it ([F41](../../../docs/src/features/read-consistency.md)). A standalone node answers
@@ -444,9 +508,14 @@ fn open_cell<S: QuerySupport>(grid: &Grid) -> Result<CellEditor, String> {
 /// # Arguments
 ///
 /// * `shoal` - The client to send through
-/// * `row` - The row
-/// * `update` - Its update, bound
-async fn send_edit<S>(shoal: Arc<Shoal<S>>, row: EditedRow, update: S::QueryKinds) -> EditOutcome
+/// * `kind` - What the write is
+/// * `table` - The name of the row's table
+/// * `write` - The write, bound
+///
+/// # Errors
+///
+/// Why it did not land, or is not known to have.
+async fn send_write<S>(shoal: &Shoal<S>, kind: WriteKind, table: &str, write: S::QueryKinds) -> Result<SendOptions, String>
 where
     S: QuerySupport + Send + Sync + 'static,
     S::QueryKinds: Send,
@@ -464,18 +533,54 @@ where
             rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>,
         >,
 {
-    // the write, whose refusal is told as a typed one's is
-    let mut options = SendOptions::new().read(ReadLevel::One);
-    match shoal.send_one(update).await {
-        Ok(response) => {
-            if let Some(token) = response.session_token() {
-                options = options.token(token);
-            }
-        }
-        Err(error) => return EditOutcome::Failed(write_failure(WriteKind::Update, &row.table, &error)),
-    }
+    // a refusal is told as a typed write's is
+    let response = shoal.send_one(write).await.map_err(|error| write_failure(kind, table, &error))?;
+    let options = SendOptions::new().read(ReadLevel::One);
+    Ok(match response.session_token() {
+        Some(token) => options.token(token),
+        None => options,
+    })
+}
+
+/// Send a write that leaves a row behind, and read the row back whole once it lands
+///
+/// # Arguments
+///
+/// * `shoal` - The client to send through
+/// * `kind` - What the write is
+/// * `table` - The name of the row's table
+/// * `key` - The row's whole key
+/// * `write` - The write, bound
+async fn write_and_read<S>(
+    shoal: Arc<Shoal<S>>,
+    kind: WriteKind,
+    table: String,
+    key: Vec<WriteField>,
+    write: S::QueryKinds,
+) -> EditOutcome
+where
+    S: QuerySupport + Send + Sync + 'static,
+    S::QueryKinds: Send,
+    for<'a> <<S as QuerySupport>::ResponseKinds as rkyv::Archive>::Archived: rkyv::bytecheck::CheckBytes<
+            rkyv::rancor::Strategy<
+                rkyv::validation::Validator<
+                    rkyv::validation::archive::ArchiveValidator<'a>,
+                    rkyv::validation::shared::SharedValidator,
+                >,
+                rkyv::rancor::Error,
+            >,
+        >,
+    <S::ResponseKinds as rkyv::Archive>::Archived: rkyv::Deserialize<
+            S::ResponseKinds,
+            rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>,
+        >,
+{
+    let options = match send_write(&shoal, kind, &table, write).await {
+        Ok(options) => options,
+        Err(why) => return EditOutcome::Failed(why),
+    };
     // then the row it is in, whole
-    let query = match S::parse(&row.select()) {
+    let query = match S::parse(&select_row(&table, &key)) {
         Ok(query) => query,
         Err(error) => return EditOutcome::Unread(error.to_string()),
     };
@@ -490,6 +595,43 @@ where
         // a get that finds no row answers that it did not succeed
         Err(Errors::QueryDidNotSucceed { .. }) => EditOutcome::Gone,
         Err(error) => EditOutcome::Unread(format!("{error:?}")),
+    }
+}
+
+/// Send writes of several rows, up to [`ROWS_IN_FLIGHT`] at once, posting what comes of each as it is answered
+///
+/// No write's handle is kept, since nothing that stops a tab stops a write already entered.
+///
+/// # Arguments
+///
+/// * `app_tx` - Where each row's outcome goes
+/// * `rows` - Each row's number, and its write's round trip
+/// * `lost` - What came of a write whose task panicked, from what it said
+/// * `event` - The event a row's outcome is posted as
+fn send_rows<S, O, W, L, E>(app_tx: &AsyncSender<AppEvent<S>>, rows: Vec<(u64, W)>, lost: L, event: E)
+where
+    S: QuerySupport,
+    AppEvent<S>: Send,
+    O: Send + 'static,
+    W: Future<Output = O> + Send + 'static,
+    L: FnOnce(String) -> O + Clone + Send + 'static,
+    E: FnOnce(u64, O) -> AppEvent<S> + Clone + Send + 'static,
+{
+    let slots = Arc::new(Semaphore::new(ROWS_IN_FLIGHT));
+    for (number, work) in rows {
+        // what posts the row's outcome, whether it is one or a panic
+        let (app_tx, event, lost, slots) = (app_tx.clone(), event.clone(), lost.clone(), slots.clone());
+        let post = move |outcome| async move {
+            // with the UI gone there is nobody to tell
+            let _ = app_tx.send(event(number, outcome)).await;
+        };
+        let answered = post.clone();
+        let sending = async move {
+            // the semaphore is never closed, so this only waits its turn
+            let _slot = slots.acquire().await;
+            answered(work.await).await;
+        };
+        tasks::spawn(sending, move |said| post(lost(said)));
     }
 }
 
@@ -519,10 +661,13 @@ pub struct Tab<S: QuerySupport> {
     /// The write previewed last, sent by a second `Enter` and forgotten by `Esc` or any edit
     /// ([F172](../../../docs/src/features/shql-writes.md))
     pub preview: Option<ParsedWrite>,
-    /// The updates its staged edits make, previewed last, sent by a second `Enter` and forgotten by `Esc`
-    pub edits_preview: Option<Vec<ParsedWrite>>,
+    /// The row being filled in to be inserted, drawn over the rows, if one is
+    pub form: Option<Form>,
+    /// The writes of its rows previewed last, sent by a second `Enter` and forgotten by `Esc`: the updates its staged
+    /// edits make, the deletes of the rows selected, or the insert of the row filled in, never some of each
+    pub rows_preview: Option<Vec<ParsedWrite>>,
     /// How far down that preview is scrolled, in lines
-    pub preview_scroll: u16,
+    pub preview_scroll: usize,
     /// The write this tab waits for the outcome of, if it does
     writing: Option<WriteKind>,
     /// The text to display where there are no rows: a message, or a cluster tab's frames
@@ -662,14 +807,24 @@ impl<S: QuerySupport> Tab<S> {
     ///
     /// Nothing is done to a tab that runs nothing. A write is not stopped by this, on its node or anywhere: a
     /// tab waiting for one only stops waiting, and says that it may still be applied. A cluster tab's operation
-    /// is a write too, and is left as it is. Edits being sent are stopped waiting for before a scan is cancelled.
+    /// is a write too, and is left as it is. Edits and deletes being sent are stopped waiting for before a scan is
+    /// cancelled, and a row being filled in before either.
     pub fn cancel(&mut self) {
-        // each edit nobody waits for any more is kept, saying so
-        if let Some(grid) = &mut self.grid
-            && grid.edits.stop_waiting()
-        {
-            grid.say("stopped waiting: the updates may still be applied", true);
+        // a row being filled in has the keys, so it is what is given up on: its preview, its insert, or itself
+        if let Some(form) = &mut self.form {
+            if self.rows_preview.take().is_none() && !form.stop_waiting() {
+                self.close_form();
+            }
             return;
+        }
+        // each edit nobody waits for any more is kept, saying so, and so is each row that may yet be deleted
+        if let Some(grid) = &mut self.grid {
+            let updates = grid.edits.stop_waiting();
+            if updates || grid.deletes.stop_waiting() {
+                let what = if updates { "updates" } else { "deletes" };
+                grid.say(format!("stopped waiting: the {what} may still be applied"), true);
+                return;
+            }
         }
         if !self.waiting && !self.scan.running() {
             return;
@@ -804,9 +959,216 @@ impl<S: QuerySupport> Tab<S> {
         self.grid.as_ref().is_some_and(|grid| grid.editor.is_some())
     }
 
-    /// When the edits being sent were, and what to say of them, if any are
+    /// When the writes of its rows being sent were, and what to say of them, if any are
     fn sending(&self) -> Option<(Instant, String)> {
-        self.grid.as_ref()?.edits.sending()
+        let form = self.form.as_ref().and_then(Form::sending);
+        form.or_else(|| self.grid.as_ref()?.sending())
+    }
+
+    /// Say something where it will be seen: under the rows, or under the query where there are none
+    ///
+    /// # Arguments
+    ///
+    /// * `why` - What went wrong
+    fn tell(&mut self, why: String) {
+        match &mut self.grid {
+            Some(grid) => grid.say(why, true),
+            None => self.error = Some(QueryError::plain(why)),
+        }
+    }
+
+    /// Why no row can be filled in here now, if none can
+    ///
+    /// The row takes the place of those shown once it is inserted, so nothing may be lost with them.
+    ///
+    /// # Arguments
+    ///
+    /// * `access` - Whether the session may write
+    fn no_form(&self, access: &Access) -> Option<String> {
+        // a row typed for nothing is refused before it is typed
+        if let Err(refused) = access.check(WriteKind::Insert) {
+            return Some(refused.to_string());
+        }
+        if let Some(kind) = self.writing {
+            return Some(format!("the {} before this has yet to answer: wait for it, or cancel to stop waiting", kind.name()));
+        }
+        let grid = self.grid.as_ref()?;
+        still_sending(grid).or_else(|| {
+            (!grid.edits.is_empty()).then(|| {
+                "there are edits staged on these rows, and an inserted row takes their place: send them or undo them first"
+                    .to_owned()
+            })
+        })
+    }
+
+    /// Open a form to insert a row from: into the table whose rows are shown, or else the one the query names
+    ///
+    /// # Arguments
+    ///
+    /// * `access` - Whether the session may write
+    pub fn insert_row(&mut self, access: &Access) {
+        // a cluster and a log have no rows, and a preview is sent or forgotten before anything else
+        if self.kind != TabKind::Query || self.form.is_some() || self.rows_preview.is_some() {
+            return;
+        }
+        if let Some(why) = self.no_form(access) {
+            self.tell(why);
+            return;
+        }
+        let shown = self.grid.as_ref().and_then(|grid| grid.table.clone());
+        let table = shown.or_else(|| named_table::<S>(&self.query).map(str::to_owned));
+        let columns = table.as_deref().and_then(form_columns::<S>);
+        match table.zip(columns) {
+            Some((table, columns)) => self.open_form(Form::blank(&table, columns)),
+            None => self.tell("no table to insert into: name one in the query box, as SELECT * FROM a table does".to_owned()),
+        }
+    }
+
+    /// Open a form filled in from the row under the cursor
+    ///
+    /// # Arguments
+    ///
+    /// * `access` - Whether the session may write
+    pub fn copy_row(&mut self, access: &Access) {
+        if let Some(why) = self.no_form(access) {
+            self.tell(why);
+            return;
+        }
+        let Some(grid) = &self.grid else { return };
+        let (number, _) = grid.cursor();
+        let columns = grid.table.as_deref().and_then(|table| Some((table, form_columns::<S>(table)?)));
+        let form = match columns {
+            _ if grid.rows.is_empty() => Err("there is no row to copy".to_owned()),
+            None => Err("these are no table's rows, so none of them can be copied".to_owned()),
+            Some((table, columns)) => Ok(Form::copy(table, columns, number, |name| grid.shown(number, name))),
+        };
+        match form {
+            Ok(form) => self.open_form(form),
+            Err(why) => self.tell(why),
+        }
+    }
+
+    /// Put up a form over the rows
+    ///
+    /// # Arguments
+    ///
+    /// * `form` - The form
+    fn open_form(&mut self, form: Form) {
+        // a write previewed in the query box would be drawn over it
+        self.preview = None;
+        if let Some(grid) = &mut self.grid {
+            grid.note = None;
+        }
+        self.form = Some(form);
+    }
+
+    /// Close the form, asking for it twice where anything was typed in it
+    fn close_form(&mut self) {
+        if self.form.as_mut().is_some_and(Form::close) {
+            self.form = None;
+        }
+    }
+
+    /// Do what an action does to the row being filled in, returning whether it does anything to it
+    ///
+    /// # Arguments
+    ///
+    /// * `action` - The action to do
+    pub fn edit_form(&mut self, action: Action) -> bool {
+        // its preview has the keys while there is one
+        if self.rows_preview.is_some() {
+            return false;
+        }
+        let Some(form) = &mut self.form else { return false };
+        if action == Action::CloseForm {
+            self.close_form();
+            return true;
+        }
+        form.edit(action)
+    }
+
+    /// Take in what came of the insert of the row filled in
+    ///
+    /// The row as it was read back is shown in place of those there were, and the form is left as it was filled in
+    /// where the row did not go in.
+    ///
+    /// # Arguments
+    ///
+    /// * `sent` - What the insert was sent under
+    /// * `outcome` - What came of it
+    pub fn settle_insert(&mut self, sent: Uuid, outcome: EditOutcome) {
+        // an outcome nobody waits for any more is of a form that says so already
+        let Some(form) = self.form.as_mut().filter(|form| form.waits_for(sent)) else { return };
+        if let EditOutcome::Failed(why) = outcome {
+            form.refuse(why);
+            return;
+        }
+        let table = form.table().to_owned();
+        let said = format!("inserted one row into {table}");
+        self.form = None;
+        // what is still being read is of the rows this one takes the place of
+        self.halt();
+        match outcome {
+            EditOutcome::Read { headers, values } => {
+                let headers: Vec<&str> = headers.iter().map(String::as_str).collect();
+                self.show_rows(&table, &headers, vec![values]);
+                if let Some(grid) = &mut self.grid {
+                    grid.say(said, false);
+                }
+            }
+            EditOutcome::Gone => self.show_text(format!("{said}, which was gone when it was read back")),
+            EditOutcome::Unread(why) => self.show_text(format!("{said}, which could not be read back: {why}")),
+            // it was told apart above
+            EditOutcome::Failed(_) => {}
+        }
+    }
+
+    /// The deletes of the selected rows, each beside its row, those already deleted left out
+    ///
+    /// # Errors
+    ///
+    /// A selection that is of no table's rows or of whole columns, and a row that cannot be named or held.
+    fn selected_deletes(&self) -> Result<Vec<(EditedRow, ParsedWrite)>, String> {
+        let Some((grid, selection)) = self.grid.as_ref().and_then(|grid| Some((grid, grid.selection()?))) else {
+            return Err("there is no row to delete".to_owned());
+        };
+        let described = grid.table.as_deref().and_then(|table| Some((table, S::table_columns(table)?)));
+        let Some((table, columns)) = described else {
+            return Err("these are no table's rows, so none of them can be deleted".to_owned());
+        };
+        // columns are over every row there is, which is not what selecting one asks for
+        if selection.shape == Shape::Columns {
+            return Err("whole columns are selected: select the rows to delete".to_owned());
+        }
+        let rows = selection.rows.filter(|number| !grid.deletes.deleted(*number));
+        let deletes: Vec<_> = rows
+            .map(|number| shown_row::<S>(grid, number, table, &columns).map(|row| (row.clone(), row.delete())))
+            .collect::<Result<_, _>>()?;
+        if deletes.is_empty() {
+            return Err("every row selected was deleted already".to_owned());
+        }
+        Ok(deletes)
+    }
+
+    /// Take in what came of a row's delete
+    ///
+    /// # Arguments
+    ///
+    /// * `round` - The round of deletes it was sent in
+    /// * `row` - The row's number
+    /// * `outcome` - Whether it landed, or why it did not
+    pub fn settle_delete(&mut self, round: Uuid, row: u64, outcome: &Result<(), String>) {
+        // an outcome nobody waits for any more is of a row that says so already
+        let Some(grid) = self.grid.as_mut().filter(|grid| grid.deletes.waits_for(round)) else {
+            return;
+        };
+        // a row that is gone has nothing left to edit
+        if outcome.is_ok() {
+            grid.edits.drop_row(row);
+        }
+        if let Some((said, problem)) = grid.deletes.settle(row, outcome) {
+            grid.say(said, problem);
+        }
     }
 
     /// Open the cell under the cursor to be edited, or say under the rows why it cannot be
@@ -848,11 +1210,11 @@ impl<S: QuerySupport> Tab<S> {
             Action::StageEdit => grid.stage(),
             Action::DropEdit => grid.editor = None,
             // no value is staged as it is chosen, since there is nothing more to type
-            Action::SetNull => match editor.set_null() {
+            Action::SetNull => match editor.typed_mut().set_null() {
                 Ok(()) => grid.stage(),
                 Err(why) => grid.say(why, true),
             },
-            _ => return editor.edit(action),
+            _ => return editor.typed_mut().edit(action),
         }
         true
     }
@@ -860,8 +1222,8 @@ impl<S: QuerySupport> Tab<S> {
     /// Drop the last edit staged on this tab's rows
     pub fn undo_edit(&mut self) {
         let Some(grid) = &mut self.grid else { return };
-        if grid.edits.sending().is_some() {
-            grid.say(STILL_SENDING, true);
+        if let Some(why) = still_sending(grid) {
+            grid.say(why, true);
         } else if !grid.edits.undo() {
             grid.say("there is no edit to undo", true);
         }
@@ -911,7 +1273,8 @@ where
             waiting: false,
             cancelled: None,
             preview: None,
-            edits_preview: None,
+            form: None,
+            rows_preview: None,
             preview_scroll: 0,
             writing: None,
             content: String::new(),
@@ -1140,6 +1503,17 @@ where
             self.error = Some(QueryError::plain(said));
             return;
         }
+        // an answer would be shown under the row being filled in, and an insert that lands would take its place
+        if self.form.is_some() {
+            let said = "a row is being filled in below, and this would run under it: insert it or drop it first";
+            self.error = Some(QueryError::plain(said.to_owned()));
+            return;
+        }
+        // nor would anybody be told what became of the rows being deleted
+        if let Some(why) = self.grid.as_ref().filter(|grid| grid.edits.is_empty()).and_then(still_sending) {
+            self.error = Some(QueryError::plain(why));
+            return;
+        }
         // an answer would take the place of the rows the staged edits are of, and the edits with them
         if self.grid.as_ref().is_some_and(|grid| !grid.edits.is_empty()) {
             let said = "there are edits staged on the rows below, and running this would lose them: send them or undo \
@@ -1285,8 +1659,7 @@ where
 
     /// Enter this tab's staged edits: preview the `UPDATE`s they make, or send those previewed
     ///
-    /// Each is bound before any is previewed, so one that could not be sent is refused by the first entry. They are
-    /// sent each on its own, up to [`EDITS_IN_FLIGHT`] at once, and nothing that stops this tab stops one.
+    /// Each is bound before any is previewed, so one that could not be sent is refused by the first entry.
     ///
     /// # Arguments
     ///
@@ -1301,8 +1674,8 @@ where
     {
         let Some(grid) = &mut self.grid else { return };
         grid.note = None;
-        if grid.edits.sending().is_some() {
-            grid.say(STILL_SENDING, true);
+        if let Some(why) = still_sending(grid) {
+            grid.say(why, true);
             return;
         }
         let updates = grid.edits.updates();
@@ -1315,7 +1688,7 @@ where
         let bound = match bound {
             Ok(bound) => bound,
             Err(error) => {
-                self.edits_preview = None;
+                self.rows_preview = None;
                 grid.say(error.to_string(), true);
                 return;
             }
@@ -1323,7 +1696,7 @@ where
         // an error of the query box is of a query that was not run, and would have these rows read as stale
         self.error = None;
         let (rows, writes): (Vec<EditedRow>, Vec<ParsedWrite>) = updates.into_iter().unzip();
-        match guard::enter(access, WriteKind::Update, &mut self.edits_preview, writes) {
+        match guard::enter(access, WriteKind::Update, &mut self.rows_preview, writes) {
             Ok(Step::Send(_)) => {}
             Ok(Step::Previewed) => {
                 self.preview_scroll = 0;
@@ -1335,24 +1708,160 @@ where
             }
         }
         let round = grid.edits.sent(rows.len());
-        let slots = Arc::new(Semaphore::new(EDITS_IN_FLIGHT));
-        for (row, update) in rows.into_iter().zip(bound) {
-            // what posts the row's outcome, whether it is one or a panic
-            let (tab_id, number, app_tx) = (self.id, row.number, app_tx.clone());
-            let post = move |outcome| async move {
-                // with the UI gone there is nobody to tell
-                let _ = app_tx.send(AppEvent::EditOutcome { tab_id, round, row: number, outcome }).await;
-            };
-            let (answered, shoal, slots) = (post.clone(), shoal.clone(), slots.clone());
-            let sending = async move {
-                // the semaphore is never closed, so this only waits its turn
-                let _slot = slots.acquire().await;
-                answered(send_edit::<S>(shoal, row, update).await).await;
-            };
-            // its handle is not kept, since a write already entered is never stopped
-            tasks::spawn(sending, move |said| {
-                post(EditOutcome::Failed(format!("{said}, so the update may still be applied")))
-            });
+        let tab_id = self.id;
+        let sending = rows.into_iter().zip(bound).map(|(row, update)| {
+            let work = write_and_read::<S>(shoal.clone(), WriteKind::Update, row.table, row.key, update);
+            (row.number, work)
+        });
+        send_rows(
+            app_tx,
+            sending.collect(),
+            |said| EditOutcome::Failed(format!("{said}, so the update may still be applied")),
+            move |row, outcome| AppEvent::EditOutcome { tab_id, round, row, outcome },
+        );
+    }
+
+    /// Enter the deletes of the selected rows: preview them, or send those previewed
+    ///
+    /// They are read out of the rows again on the second entry, so what is sent is what is selected then, and is
+    /// previewed anew if that is not what was shown.
+    ///
+    /// # Arguments
+    ///
+    /// * `shoal` - The client to send through
+    /// * `app_tx` - Where each row's outcome goes
+    /// * `access` - Whether the session may write
+    pub fn delete_rows(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>, access: &Access)
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+    {
+        // a session that may not write is told so before anything of its selection
+        let deletes = match (access.check(WriteKind::Delete), self.grid.as_ref().and_then(still_sending)) {
+            (Err(refused), _) => Err(refused.to_string()),
+            (Ok(()), Some(why)) => Err(why),
+            (Ok(()), None) => self.selected_deletes(),
+        };
+        // bind every one before any is shown
+        let bound = deletes.and_then(|deletes| {
+            let bound: Result<Vec<_>, _> = deletes.iter().map(|(_, delete)| S::bind_write(delete)).collect();
+            Ok((deletes, bound.map_err(|error| error.to_string())?))
+        });
+        let (deletes, bound) = match bound {
+            Ok(bound) => bound,
+            Err(why) => {
+                self.rows_preview = None;
+                self.tell(why);
+                return;
+            }
+        };
+        self.error = None;
+        let Some(grid) = &mut self.grid else { return };
+        grid.note = None;
+        let (rows, writes): (Vec<EditedRow>, Vec<ParsedWrite>) = deletes.into_iter().unzip();
+        match guard::enter(access, WriteKind::Delete, &mut self.rows_preview, writes) {
+            Ok(Step::Send(_)) => {}
+            Ok(Step::Previewed) => {
+                self.preview_scroll = 0;
+                return;
+            }
+            Err(refused) => {
+                grid.say(refused.to_string(), true);
+                return;
+            }
+        }
+        // the rows are drawn as deleted one by one, so nothing is left selected over them
+        grid.clear_selection();
+        let numbers: Vec<u64> = rows.iter().map(|row| row.number).collect();
+        let round = grid.deletes.sent(&numbers);
+        let tab_id = self.id;
+        let sending = rows.into_iter().zip(bound).map(|(row, delete)| {
+            let shoal = shoal.clone();
+            // a row that is gone is not read back
+            let work = async move { send_write(&shoal, WriteKind::Delete, &row.table, delete).await.map(|_| ()) };
+            (row.number, work)
+        });
+        send_rows(
+            app_tx,
+            sending.collect(),
+            |said| Err(format!("{said}, so the row may still be deleted")),
+            move |row, outcome| AppEvent::DeleteOutcome { tab_id, round, row, outcome },
+        );
+    }
+
+    /// Enter the row being filled in: preview its insert, or send the one previewed
+    ///
+    /// # Arguments
+    ///
+    /// * `shoal` - The client to send through
+    /// * `app_tx` - Where its outcome goes
+    /// * `access` - Whether the session may write
+    pub fn submit_form(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>, access: &Access)
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+    {
+        let Some(form) = &mut self.form else { return };
+        if form.sending().is_some() {
+            form.say(form::STILL_INSERTING);
+            return;
+        }
+        // a field with something wrong is gone to, and says what
+        let Ok(insert) = form.insert() else {
+            self.rows_preview = None;
+            return;
+        };
+        let bound = match S::bind_write(&insert) {
+            Ok(bound) => bound,
+            Err(error) => {
+                self.rows_preview = None;
+                form.say(error.to_string());
+                return;
+            }
+        };
+        match guard::enter(access, WriteKind::Insert, &mut self.rows_preview, vec![insert]) {
+            Ok(Step::Send(_)) => {}
+            Ok(Step::Previewed) => {
+                self.preview_scroll = 0;
+                return;
+            }
+            Err(refused) => {
+                form.say(refused.to_string());
+                return;
+            }
+        }
+        let (tab_id, sent) = (self.id, form.sent());
+        let work = write_and_read::<S>(shoal.clone(), WriteKind::Insert, form.table().to_owned(), form.key(), bound);
+        // it has no row's number yet
+        send_rows(
+            app_tx,
+            vec![(0, work)],
+            |said| EditOutcome::Failed(format!("{said}, so the insert may still be applied")),
+            move |_, outcome| AppEvent::InsertOutcome { tab_id, sent, outcome },
+        );
+    }
+
+    /// Send the writes previewed over this tab's rows, whichever they are
+    ///
+    /// # Arguments
+    ///
+    /// * `shoal` - The client to send through
+    /// * `app_tx` - Where what comes of them goes
+    /// * `access` - Whether the session may write
+    pub fn send_previewed(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>, access: &Access)
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+    {
+        // they are all of one kind, so the first says which
+        match self.rows_preview.as_ref().and_then(|writes| writes.first()) {
+            Some(ParsedWrite::Insert(_)) => self.submit_form(shoal, app_tx, access),
+            Some(ParsedWrite::Update(_)) => self.commit_edits(shoal, app_tx, access),
+            Some(ParsedWrite::Delete(_)) => self.delete_rows(shoal, app_tx, access),
+            None => {}
         }
     }
 
@@ -2129,7 +2638,7 @@ where
             Action::ForgetPreview => {
                 if let Some(tab) = self.get_active_mut() {
                     tab.preview = None;
-                    tab.edits_preview = None;
+                    tab.rows_preview = None;
                     if tab.cluster.pending.take().is_some() {
                         tab.redraw_cluster();
                     }
@@ -2174,9 +2683,14 @@ where
         let Some(tab) = self.get_active_mut() else {
             return;
         };
-        // a preview of edits is over the rows, and scrolls in their place, stopping at its last line as it is drawn
-        if tab.edits_preview.is_some() {
-            tab.preview_scroll = tab.preview_scroll.saturating_add_signed(dy);
+        // a preview is over the rows, and scrolls in their place, stopping at its last line as it is drawn
+        if tab.rows_preview.is_some() {
+            tab.preview_scroll = tab.preview_scroll.saturating_add_signed(isize::from(dy));
+            return;
+        }
+        // and so is a row being filled in, whose fields are moved over
+        if let Some(form) = &mut tab.form {
+            form.step(isize::from(dy.signum()));
             return;
         }
         // a log's window moves over its lines, and right as far as the widest of those it shows

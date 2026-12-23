@@ -154,6 +154,8 @@ pub enum AppEvent<S: QuerySupport> {
     ClusterFrame { tab_id: Uuid, model: Result<cluster::ClusterModel, String> },
     Followed { tab_id: Uuid, op: Uuid, record: Result<(Vec<String>, bool), String> },
     EditOutcome { tab_id: Uuid, round: Uuid, row: u64, outcome: EditOutcome },
+    InsertOutcome { tab_id: Uuid, sent: Uuid, outcome: EditOutcome },
+    DeleteOutcome { tab_id: Uuid, round: Uuid, row: u64, outcome: Result<(), String> },
     AdminOutcome { tab_id: Uuid, outcome: Result<Vec<String>, String>, follow: Option<(Uuid, cluster::Follow)> },
 }
 ```
@@ -254,7 +256,8 @@ completion menu takes the first `Ctrl-c` to close. It never quits, and does noth
 - **A cluster tab's operation is not cancelled.** It is a write, and a cancel never stops a write.
 - **Nor is an `INSERT`, `UPDATE` or `DELETE`.** `Ctrl-c` stops waiting for it and says it may still be applied. A write
   already entered is sent even if its tab is closed, and until it answers `Enter` is refused. The same goes for
-  [edits being sent](#editing-a-cell), which are kept.
+  [edits being sent](#editing-a-cell), which are kept, and for [a row being inserted and rows being
+  deleted](#inserting-and-deleting-rows), whose form and rows are.
 
 The time is drawn again every 100 ms while any tab runs something, and an idle UI draws nothing.
 
@@ -301,8 +304,9 @@ this session is read-only, so the operation was not sent: `read_only` is set in 
 ```
 
 What the UI writes ~~today is a cluster tab's operations~~ is a cluster tab's operations and, since
-[F172](../features/shql-writes.md), the query box's [`INSERT`, `UPDATE` and `DELETE`](#writing-rows), and a [cell's
-edits](#editing-a-cell), whose cells do not open in a read-only session. Every operation that is previewed is refused, `backup` and
+[F172](../features/shql-writes.md), the query box's [`INSERT`, `UPDATE` and `DELETE`](#writing-rows), a [cell's
+edits](#editing-a-cell), whose cells do not open in a read-only session, and [a row's insert and
+deletes](#inserting-and-deleting-rows), whose form does not open in one either. Every operation that is previewed is refused, `backup` and
 `repair <table> verify` among them. `status`, `grants`, `pools`, `devices`, `buckets` and `help` still answer.
 
 **Every write is previewed on the first `Enter` and sent on the second.** One edited since is another write, and is
@@ -319,7 +323,9 @@ the only file that names a key.
 **The context is where the key is pressed**, and several may hold at once, the innermost asked first:
 
 - in the query box: `completion` while its menu is open, `preview` while an operation waits to be sent, then `query_box`;
-- while a cell is edited: `cell_edit`, and while its edits are previewed: `edit_preview`, then `normal`;
+- while a cell is edited: `cell_edit`;
+- while a row to insert is filled in, outside the query box: `form`;
+- while the edits, the deletes or the insert of a tab's rows are previewed: `edit_preview`, then `normal`;
 - in insert mode, outside the query box: `insert`;
 - anywhere else: `grid` where the tab shows rows, `cluster_tab` where it shows a cluster, then `normal`;
 - `sequence`, while a binding of more than one key waits for its next.
@@ -342,6 +348,7 @@ Outside the query box:
 | `n` / `+` / `=` | `Ctrl-t` | Open a new tab |
 | `-` | `Ctrl-w` | Close the tab, and shoalctl with its last |
 | `i` | `Insert` | Enter insert mode, where no key does anything yet but `Esc`. ~~Anywhere outside the query box~~ Where no rows are shown: over rows, `i` [edits a cell](#editing-a-cell) |
+| `o` | `Ctrl-n` | [Fill in a new row](#inserting-and-deleting-rows) |
 | `[` / `]` | `[` / `]` | Shrink or grow the focused content pane by 5% |
 | `Ctrl-c` | `Ctrl-c` | Cancel [what the tab is running](#what-a-tab-is-running), in insert mode too |
 | `q` | `Ctrl-q` | Quit |
@@ -365,13 +372,15 @@ Over an answer's rows, these select. Vim's are Helix's ([`Grid::select`](code:sh
 | `Alt-;` | `Space e` | Swap the end of the selection that moves |
 | `Esc` | `Esc` | Leave select mode and drop the selection |
 
-And these [edit](#editing-a-cell):
+And these [edit](#editing-a-cell), [copy and delete](#inserting-and-deleting-rows):
 
 | Vim | Plain | Action |
 | --- | --- | --- |
 | `i` / `Enter` | `Enter` / `F2` | Edit the cell under the cursor |
 | `u` | `Ctrl-z` | Undo the last staged edit |
 | `w` | `Ctrl-s` | Preview the staged edits; then `Enter` sends them, and `Esc` goes back to the rows |
+| `O` | `Ctrl-d` | Fill in a new row from the one under the cursor |
+| `d` | `Delete` | Preview deleting the selected rows; then `Enter` sends the deletes, and `Esc` goes back to the rows |
 
 While a cell is edited, in both presets:
 
@@ -380,6 +389,18 @@ While a cell is edited, in both presets:
 | `Enter` | Stage the value typed |
 | `Esc` / `Ctrl-c` | Drop it |
 | `Ctrl-n` | Stage no value, `null` |
+| `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
+
+While a row is filled in, in both presets:
+
+| Key | Action |
+| --- | --- |
+| `Tab` / `Down` | Next field |
+| `Shift-Tab` / `Up` | Previous field |
+| `Enter` | Preview the `INSERT`; then `Enter` sends it, and `Esc` goes back to the form |
+| `Ctrl-n` | Give the field no value, `null` |
+| `Ctrl-r` | Let the insert replace a row that has the key, or refuse to again |
+| `Esc` / `Ctrl-c` | Drop the row, the second time in a row if anything was typed. While the insert is being sent, `Ctrl-c` stops waiting for it |
 | `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
 
 In the query box, in both presets:
@@ -606,7 +627,7 @@ UPDATE Movie SET overview = 'In space' WHERE id = 348 IF title = 'Alien'
 The first `Enter` checks the statement against the schema and previews it, and the second sends it. An `INSERT`'s preview
 says that a row with the same key is replaced, or refuses it where the statement ends with `IF NOT EXISTS`. `Esc` or any edit forgets the preview, and the rows it covered come back.
 Once answered, the results say what was done, such as `inserted one row into MovieByKeyword`; the row itself is not read
-back, as one [edited in its cell](#editing-a-cell) is. A [read-only session](#a-session-that-may-not-write) refuses all three.
+back, as one [edited in its cell](#editing-a-cell) or [inserted from a form](#inserting-and-deleting-rows) is. A [read-only session](#a-session-that-may-not-write) refuses all three.
 
 `SET` names `#[shoal(update)]` fields alone, and a write's `WHERE` the row's whole key with `=`. A list is written
 `['a', 'b']` and a map `{'k': 1}`.
@@ -655,6 +676,58 @@ A row's key and filter fields are read back out of the text the grid shows
 ([`read_debug`](code:shoalctl/src/components/tab/edits.rs::read_debug)). A row with one that cannot be read, such as a struct, is refused by the field's
 name rather than guessed at. A time is shown, and read, as `2026-11-05T09:30:00Z`; before this it was shown as its seconds
 and nanoseconds. `shoalctl/src/components/tab/edits.rs`
+
+### Inserting and deleting rows
+
+Since 2026-12-23 a row is inserted from a form. `o` opens a blank one, and `O` one filled in from the row under the cursor.
+Each field has a line, with its type and its roles, and is typed and checked as [a cell](#editing-a-cell) is. `Enter`
+previews the `INSERT`, and a second `Enter` sends it:
+
+```text
+┌Insert into Film, a copy of row 2────────────────────────────────────────────────
+│IF NOT EXISTS: refused if a row already has this key (Ctrl-r to replace it instead)
+│id        u64     partition  2
+│title     String  filter     Ronin
+│overview  String  update     a car chase
+│score     u32     update     7
+│tagline   String  update     left out
+│id takes u64
+```
+
+- **It asks for every field that is not optional.** `Enter` with one missing, or with text that is no value of its field,
+  previews nothing: it goes to the first such field and says what it takes. An optional field left alone is left out of the
+  statement. In a field that takes any text, `Backspace` with nothing typed gives it empty text, drawn `''`.
+- **It is `IF NOT EXISTS`, blank or a copy**, so a copy whose key was not changed is refused `RowExists`. `Ctrl-r` drops that,
+  and the insert then replaces a row that has the key. The form and the preview both say which.
+- **A copy never drops a value unsaid.** A field the answer does not show, or whose text cannot be read back, asks for a value
+  even if it is optional.
+- **It is of the table whose rows are shown.** Where none are, it is of the table the query box names, or of the schema's only
+  one. Rows still up from an earlier query, titled `Results (stale)`, count as shown: name another table from a new tab. A
+  bucket's own tables have no form.
+- **The row takes the place of the rows shown** once it lands, read back at `One` with the insert's session token. One that is
+  refused leaves the form as it was filled in, with the reason under its fields.
+- **While it is open the query box runs nothing**, and it does not open while edits are staged, since the row would take
+  their place.
+
+`d` deletes the rows of a selection, or the one under the cursor. It previews one `DELETE` a row, by the row's whole key, and
+`Enter` sends them, eight at once:
+
+```text
+2 rows are deleted, each on its own: some may land where others are refused
+refused if a field its IF names has changed; a row changed in any other since it was shown is deleted
+
+DELETE FROM Film WHERE id = 1 IF title = 'Heat'
+
+DELETE FROM Film WHERE id = 2 IF title = 'Ronin'
+```
+
+- **A delete is held to the row that was shown** as an update is, by an `IF` of each filter field the answer has.
+- **A deleted row stays where it was, struck through**, until the next query. It cannot be edited, its staged edits go with
+  it, and it can be copied, which is how it is put back.
+- **One that is not deleted turns red**, with the reason on the line under the rows while the cursor is on it.
+- **Whole columns are not rows.** `d` over a selection of columns is refused, since it covers every row held.
+
+`shoalctl/src/components/tab/form.rs`, `shoalctl/src/components/tab/deletes.rs`
 
 ### Five rules that catch people out
 
@@ -735,6 +808,7 @@ key, so it will tell you which fields can be paged.
 | `no row of T has this key, so the update did nothing` | The write was sent and answered, and found no row |
 | `'x' is an update field of T, and IF names filter fields alone` | A condition named a field that is not marked `#[shoal(filter)]`; the message lists those that are |
 | `the insert was refused, RowExists: ..` | An `IF NOT EXISTS`, and a row has the key |
+| `the delete was refused, RowMismatch: ..` | The row holds other values than the `IF` names; read it again |
 | `the update was refused, RowMissing: ..` | The write has an `IF`, and no row has the key |
 | `the update was refused, RowMismatch: ..` | The row holds other values than the `IF` names; read it again |
 
@@ -831,6 +905,8 @@ answer with no rows in it, is still scrolled by its lines.
   projection that leaves one out has no key, and neither has an aggregate.
 - **An edit is drawn over its cell**, yellow while it is staged and red once refused, and the line under the rows counts them
   beside the rows ([Editing a cell](#editing-a-cell)). The values the rows arrived as are kept under them.
+- **A row that was deleted is struck through**, and one whose delete was refused is red ([Inserting and deleting
+  rows](#inserting-and-deleting-rows)).
 - **A scan's next page is asked for once**, however often the cursor is sent past the last row before it
   comes. The rows of the query before stay up, the title saying what is being read, until its first page.
 
@@ -874,7 +950,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ 35 tests, `grid.rs`, 11, and `scan_view.rs`, 2, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ 13, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -903,7 +979,8 @@ rows.
   project is built from the same struct as the node.
 - ~~Read-only: SHQL parses no writes, so shoalctl cannot insert, update, or delete.~~ The query box
   [writes a row](#writing-rows) since [F172](../features/shql-writes.md), held to its row by an `IF` since [F173](../features/shql-conditions.md), with no read back, ~~and a cell is still not
-  edited in place~~ and a cell is [edited in place](#editing-a-cell) since 2026-12-23.
+  edited in place~~ and a cell is [edited in place](#editing-a-cell) since 2026-12-23, as rows are [inserted from a form and
+  deleted from the grid](#inserting-and-deleting-rows).
 - ~~Every query must name a partition key, so there is no way to browse a table.~~ A `SELECT` must
   name a partition key; `SCAN <table> [WHERE <filter fields>] [LIMIT n]` browses a table a page at a
   time since [F146](../features/shql-scan.md), on a standalone node. ~~Its paging has not been driven

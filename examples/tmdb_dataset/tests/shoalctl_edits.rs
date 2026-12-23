@@ -1,7 +1,7 @@
-//! Values edited in their cells in shoalctl, applied by a node and read back from it
+//! Values edited in their cells in shoalctl, and rows inserted and deleted there, applied by a node and read back from it
 //!
-//! What a cell takes and what its edits send is tested with no engine in shoalctl's own tests. This is the same
-//! edits against a node, over a table keyed by a time: a cluster of one, whose writes mint a session token, and a
+//! What a cell and a form take and what each sends is tested with no engine in shoalctl's own tests. This is the same
+//! writes against a node, over a table keyed by a time: a cluster of one, whose writes mint a session token, and a
 //! standalone node, whose writes mint none.
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
@@ -153,9 +153,7 @@ impl Screen {
     async fn answered(&mut self) -> String {
         tokio::time::timeout(PATIENCE, async {
             loop {
-                let tab = &self.app.tabs.tabs[0];
-                let sending = tab.grid.as_ref().is_some_and(|grid| grid.edits.sending().is_some());
-                if tab.waiting().is_none() && !sending {
+                if self.app.tabs.tabs[0].elapsed().is_none() {
                     break;
                 }
                 self.app.step(&mut self.terminal).await.expect("failed to draw");
@@ -208,7 +206,7 @@ impl Screen {
     /// Preview the staged edits and send them, and hand back what is shown once each is answered
     async fn commit(&mut self) -> String {
         self.press(KeyCode::Char('w'));
-        assert!(self.app.tabs.tabs[0].edits_preview.is_some(), "{}", self.drawn());
+        assert!(self.app.tabs.tabs[0].rows_preview.is_some(), "{}", self.drawn());
         self.press(KeyCode::Enter);
         self.answered().await
     }
@@ -304,6 +302,56 @@ fn an_edit_of_a_changed_row_is_refused_and_kept() {
         screen.press(KeyCode::Char('u'));
         let shown = screen.read().await;
         assert!(shown.contains("Alien") && shown.contains("60") && !shown.contains("39"), "{shown}");
+    });
+    // the client goes before its node does
+    drop(runtime);
+    pool.exit().expect("the node stopped");
+}
+
+/// A copy of a row is refused while its key is taken and goes in once it is not, and a deleted row is gone unless its
+/// filter field changed since it was shown
+#[test]
+fn a_row_is_copied_and_deleted() {
+    // a directory on a real filesystem, since direct IO is off on a tmpfs
+    let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("a directory for the node");
+    let mut pool = ShoalPool::<ShowDb>::start(conf(&dir)).expect("the node started");
+    let addr = pool.ready(PATIENCE).expect("the node is ready").to_string();
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime for the UI");
+    runtime.block_on(async {
+        let shoal = Arc::new(Shoal::<ShowDbClient>::new(&addr).await.expect("failed to connect"));
+        for showing in SHOWINGS {
+            write(&shoal, showing).await;
+        }
+        let mut screen = Screen::new(shoal.clone());
+        screen.read().await;
+        // a copy of the first showing has its key, a time read back out of the grid among it
+        screen.press(KeyCode::Char('O'));
+        screen.press(KeyCode::Enter);
+        assert!(screen.app.tabs.tabs[0].rows_preview.is_some(), "{}", screen.drawn());
+        screen.press(KeyCode::Enter);
+        let shown = screen.answered().await;
+        assert!(shown.contains("the insert was refused, RowExists"), "{shown}");
+        // a later start is a showing of its own
+        screen.press(KeyCode::Tab);
+        (0..40).for_each(|_| screen.press(KeyCode::Backspace));
+        "2026-11-06T09:30:00Z".chars().for_each(|c| screen.press(KeyCode::Char(c)));
+        screen.press(KeyCode::Enter);
+        screen.press(KeyCode::Enter);
+        let shown = screen.answered().await;
+        assert!(shown.contains("inserted one row into Showing") && shown.contains("2026-11-06"), "{shown}");
+        assert!(!shown.contains("Ronin"), "{shown}");
+        // all three are there, and another film takes the first one's place before they are deleted
+        let shown = screen.read().await;
+        assert!(shown.contains("2026-11-06") && shown.contains("Ronin"), "{shown}");
+        write(&shoal, &SHOWINGS[0].replace("'Heat', 40", "'Alien', 60")).await;
+        "%d".chars().for_each(|c| screen.press(KeyCode::Char(c)));
+        assert_eq!(screen.app.tabs.tabs[0].rows_preview.as_ref().map(Vec::len), Some(3), "{}", screen.drawn());
+        screen.press(KeyCode::Enter);
+        let shown = screen.answered().await;
+        assert!(shown.contains("deleted 2 of 3 rows; row 1:") && shown.contains("RowMismatch"), "{shown}");
+        // a read from the start finds the changed one alone
+        let shown = screen.read().await;
+        assert!(shown.contains("Alien") && !shown.contains("Ronin") && !shown.contains("2026-11-06"), "{shown}");
     });
     // the client goes before its node does
     drop(runtime);

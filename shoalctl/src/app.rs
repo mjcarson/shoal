@@ -348,9 +348,16 @@ where
             // text goes to the query
             Resolved::Typed(c) => {
                 if let Some(tab) = self.tabs.get_active_mut() {
+                    // or to the row being filled in, unless the query box has the focus
+                    if !self.query_focused
+                        && let Some(form) = &mut tab.form
+                    {
+                        form.type_char(c);
+                        return;
+                    }
                     // or to the cell being edited, which the query box's focus closes
                     match tab.grid.as_mut().and_then(|grid| grid.editor.as_mut()) {
-                        Some(editor) => editor.type_char(c),
+                        Some(editor) => editor.typed_mut().type_char(c),
                         None => tab.type_char(c),
                     }
                 }
@@ -377,9 +384,12 @@ where
         } else if tab.is_some_and(Tab::editing) {
             // a cell being edited takes every key, as text is typed in it
             contexts.push(Context::CellEdit);
-        } else if tab.is_some_and(|tab| tab.edits_preview.is_some()) {
+        } else if tab.is_some_and(|tab| tab.rows_preview.is_some()) {
             // the rows are under the preview, so nothing is done to them
             contexts.extend([Context::EditPreview, Context::Normal]);
+        } else if tab.is_some_and(|tab| tab.form.is_some()) {
+            // a row being filled in takes every key too
+            contexts.push(Context::Form);
         } else if self.mode == Mode::Insert {
             contexts.push(Context::Insert);
         } else {
@@ -428,10 +438,32 @@ where
             }
             // preview the staged edits
             Action::CommitEdits => self.commit_edits(),
-            // the edits previewed over the rows are sent from there, where no query box is
+            // the writes previewed over the rows are sent from there, where no query box is
             Action::SendPreviewed if !self.query_focused => {
-                if self.tabs.get_active().is_some_and(|tab| tab.edits_preview.is_some()) {
-                    self.commit_edits();
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.send_previewed(&self.shoal, &self.app_tx, &self.access);
+                }
+            }
+            // fill in a row, or a copy of one, if the session may write
+            Action::InsertRow => {
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.insert_row(&self.access);
+                }
+            }
+            Action::CopyRow => {
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.copy_row(&self.access);
+                }
+            }
+            // preview the insert of the row filled in, or the deletes of those selected
+            Action::PreviewInsert => {
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.submit_form(&self.shoal, &self.app_tx, &self.access);
+                }
+            }
+            Action::DeleteRows => {
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.delete_rows(&self.shoal, &self.app_tx, &self.access);
                 }
             }
             // a write or an operation is only sent if one was previewed
@@ -479,7 +511,11 @@ where
             Action::ShrinkPane => self.resize_focused_pane(-0.05),
             // everything else is the active tab's
             _ => {
-                self.tabs.act(action);
+                // a row being filled in takes what is done to text, unless the query box has the focus
+                let filled = !self.query_focused && self.tabs.get_active_mut().is_some_and(|tab| tab.edit_form(action));
+                if !filled {
+                    self.tabs.act(action);
+                }
             }
         }
     }
@@ -530,7 +566,7 @@ where
         self.query_focused = true;
         // a cell half typed is closed, and a preview over the rows put away, since neither has the keys any more
         if let Some(tab) = self.tabs.get_active_mut() {
-            tab.edits_preview = None;
+            tab.rows_preview = None;
             if let Some(grid) = &mut tab.grid {
                 grid.editor = None;
             }
@@ -791,8 +827,9 @@ where
 
         // Render fixed chrome
         self.tabs_component.render(frame, chunks[0], &self.tabs);
-        // a cell being edited is typed in as insert mode is
-        let mode = match self.tabs.get_active().is_some_and(Tab::editing) {
+        // a cell being edited and a row being filled in are typed in as insert mode is
+        let typing = |tab: &Tab<S>| tab.editing() || (tab.form.is_some() && tab.rows_preview.is_none());
+        let mode = match self.tabs.get_active().is_some_and(typing) {
             true => Mode::Insert,
             false => self.mode,
         };
@@ -912,6 +949,16 @@ where
                 // a tab closed since has nobody to tell
                 if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
                     tab.settle_edit(round, row, &outcome);
+                }
+            }
+            AppEvent::InsertOutcome { tab_id, sent, outcome } => {
+                if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                    tab.settle_insert(sent, outcome);
+                }
+            }
+            AppEvent::DeleteOutcome { tab_id, round, row, outcome } => {
+                if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                    tab.settle_delete(round, row, &outcome);
                 }
             }
             AppEvent::AdminOutcome {

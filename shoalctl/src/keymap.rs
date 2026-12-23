@@ -78,9 +78,17 @@ actions! {
     EditCell, "edit_cell", "Edit the cell";
     StageEdit, "stage_edit", "Stage the value typed";
     DropEdit, "drop_edit", "Drop the value typed";
-    SetNull, "set_null", "Stage no value for the cell";
+    SetNull, "set_null", "Give the field no value";
     UndoEdit, "undo_edit", "Undo the last staged edit";
     CommitEdits, "commit_edits", "Preview the staged edits";
+    InsertRow, "insert_row", "Fill in a new row";
+    CopyRow, "copy_row", "Fill in a copy of the row";
+    DeleteRows, "delete_rows", "Preview deleting the selected rows";
+    NextField, "next_field", "Next field";
+    PreviousField, "previous_field", "Previous field";
+    PreviewInsert, "preview_insert", "Preview the row's insert";
+    ToggleReplace, "toggle_replace", "Replace a row that has the key, or refuse to";
+    CloseForm, "close_form", "Drop the row being filled in";
     ScrollDown, "scroll_down", "Scroll down";
     ScrollUp, "scroll_up", "Scroll up";
     ScrollLeft, "scroll_left", "Scroll left";
@@ -125,7 +133,9 @@ pub enum Context {
     QueryBox,
     /// A cell of an answer's rows is being edited
     CellEdit,
-    /// The edits staged on an answer's rows are previewed
+    /// A row to insert is being filled in
+    Form,
+    /// The edits staged on an answer's rows, their deletes or a filled in row's insert are previewed
     EditPreview,
     /// Insert mode, outside the query box
     Insert,
@@ -147,6 +157,7 @@ impl Context {
         Context::Preview,
         Context::QueryBox,
         Context::CellEdit,
+        Context::Form,
         Context::EditPreview,
         Context::Insert,
         Context::Grid,
@@ -163,6 +174,7 @@ impl Context {
             Context::Preview => "preview",
             Context::QueryBox => "query_box",
             Context::CellEdit => "cell_edit",
+            Context::Form => "form",
             Context::EditPreview => "edit_preview",
             Context::Insert => "insert",
             Context::Grid => "grid",
@@ -184,11 +196,11 @@ impl Context {
             .find(|context| context.name() == name)
     }
 
-    /// Whether a character pressed here is typed, into the query or a cell, unless it is bound
+    /// Whether a character pressed here is typed, into the query, a cell or a form, unless it is bound
     fn types(self) -> bool {
         matches!(
             self,
-            Context::Completion | Context::Preview | Context::QueryBox | Context::CellEdit
+            Context::Completion | Context::Preview | Context::QueryBox | Context::CellEdit | Context::Form
         )
     }
 }
@@ -444,6 +456,19 @@ const SHARED: &[PresetBinding] = &[
     (Context::CellEdit, Action::CursorRight, &["right"]),
     (Context::CellEdit, Action::CursorStart, &["home"]),
     (Context::CellEdit, Action::CursorEnd, &["end"]),
+    (Context::Form, Action::PreviewInsert, &["enter"]),
+    (Context::Form, Action::NextField, &["tab", "down"]),
+    (Context::Form, Action::PreviousField, &["shift-tab", "up"]),
+    (Context::Form, Action::SetNull, &["ctrl-n"]),
+    (Context::Form, Action::ToggleReplace, &["ctrl-r"]),
+    (Context::Form, Action::CloseForm, &["esc"]),
+    (Context::Form, Action::Cancel, &["ctrl-c"]),
+    (Context::Form, Action::DeleteBefore, &["backspace"]),
+    (Context::Form, Action::DeleteAt, &["delete"]),
+    (Context::Form, Action::CursorLeft, &["left"]),
+    (Context::Form, Action::CursorRight, &["right"]),
+    (Context::Form, Action::CursorStart, &["home"]),
+    (Context::Form, Action::CursorEnd, &["end"]),
     (Context::EditPreview, Action::SendPreviewed, &["enter"]),
     (Context::EditPreview, Action::ForgetPreview, &["esc"]),
     (Context::Insert, Action::LeaveInsert, &["esc"]),
@@ -477,6 +502,9 @@ const VIM: &[PresetBinding] = &[
     (Context::Grid, Action::EditCell, &["i", "enter"]),
     (Context::Grid, Action::UndoEdit, &["u"]),
     (Context::Grid, Action::CommitEdits, &["w"]),
+    (Context::Grid, Action::CopyRow, &["O"]),
+    (Context::Grid, Action::DeleteRows, &["d"]),
+    (Context::Normal, Action::InsertRow, &["o"]),
     (Context::Normal, Action::ScrollDown, &["j", "down"]),
     (Context::Normal, Action::ScrollUp, &["k", "up"]),
     (Context::Normal, Action::ScrollLeft, &["h", "left"]),
@@ -505,6 +533,9 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Grid, Action::EditCell, &["enter", "f2"]),
     (Context::Grid, Action::UndoEdit, &["ctrl-z"]),
     (Context::Grid, Action::CommitEdits, &["ctrl-s"]),
+    (Context::Grid, Action::CopyRow, &["ctrl-d"]),
+    (Context::Grid, Action::DeleteRows, &["delete"]),
+    (Context::Normal, Action::InsertRow, &["ctrl-n"]),
     (Context::Normal, Action::ScrollDown, &["down"]),
     (Context::Normal, Action::ScrollUp, &["up"]),
     (Context::Normal, Action::ScrollLeft, &["left"]),
@@ -644,7 +675,7 @@ pub enum Resolved {
     Action(Action),
     /// The keys pressed so far begin a binding, so wait for the next
     Pending,
-    /// Type this character into the query box, or the cell being edited
+    /// Type this character into the query box, the cell being edited or the row being filled in
     Typed(char),
     /// Nothing is bound to it
     Unbound,
@@ -775,7 +806,11 @@ impl Keymap {
             None => Err(refuse("it names no key".to_owned())),
             // a character bound where text is typed could never be typed again
             Some(first) if context.types() && first.types().is_some() => {
-                let into = if context == Context::CellEdit { "cell" } else { "query" };
+                let into = match context {
+                    Context::CellEdit => "cell",
+                    Context::Form => "form",
+                    _ => "query",
+                };
                 Err(refuse(format!("'{first}' is typed into the {into} there")))
             }
             // a sequence is already waiting for its next key, and for no more than one
@@ -865,7 +900,7 @@ impl Keymap {
         match (resolved, chord.types()) {
             (Some(resolved), _) => resolved,
             // a character nothing took is typed, but never one that failed to finish a sequence
-            (None, Some(c)) if !waiting && contexts.iter().any(|context| matches!(context, Context::QueryBox | Context::CellEdit)) => {
+            (None, Some(c)) if !waiting && contexts.iter().any(|context| matches!(context, Context::QueryBox | Context::CellEdit | Context::Form)) => {
                 Resolved::Typed(c)
             }
             (None, _) => Resolved::Unbound,
