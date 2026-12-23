@@ -188,6 +188,8 @@ pub struct Grid {
     cap: Option<usize>,
     /// The columns that are the row's key, if the answer holds all of it
     key: Option<Vec<usize>>,
+    /// Whether its one row is an aggregate's total, which the line under it says how far to trust
+    total: bool,
     /// The cell the cursor is on
     cursor: Spot,
     /// The cell a selection was started from
@@ -242,6 +244,7 @@ impl Grid {
             dropped: 0,
             cap: None,
             key,
+            total: false,
             cursor: start,
             anchor: start,
             shape: Shape::Cell,
@@ -319,7 +322,7 @@ impl Grid {
     #[must_use]
     pub fn of_aggregate(headings: &[String]) -> Self {
         let columns = headings.iter().map(|heading| Column::new(heading, Written::Number)).collect();
-        Self::new(columns, None)
+        Grid { total: true, ..Self::new(columns, None) }
     }
 
     /// A grid of a bucket's objects, each keyed by its path
@@ -372,6 +375,18 @@ impl Grid {
         self.cursor.row = self.cursor.row.max(first);
         self.anchor.row = self.anchor.row.max(first);
         self.top = self.top.max(first);
+    }
+
+    /// Put an aggregate's total in place of the one before it, or as the first
+    ///
+    /// # Arguments
+    ///
+    /// * `row` - The total, a value a column
+    pub fn set_total(&mut self, row: Vec<String>) {
+        // what was laid out of the row is of the total before
+        self.revision += 1;
+        self.rows.clear();
+        self.push(vec![row]);
     }
 
     /// The number of the first row held
@@ -1024,12 +1039,22 @@ impl Grid {
         line
     }
 
-    /// The line under the rows: how many there have been, and whether more will come
+    /// The line under the rows: how many there have been, and whether more will come, or whether a total is of the
+    /// whole table
     ///
     /// # Arguments
     ///
     /// * `paging` - Whether more rows will come
     fn footer(&self, paging: &Paging) -> String {
+        // a total is always one row, so what is said is how much it is of
+        if self.total {
+            return match paging {
+                Paging::Running => "running total".to_owned(),
+                Paging::Whole | Paging::Ended(End::Done | End::Limit) => "final total".to_owned(),
+                Paging::Ended(End::Refused(name)) => format!("partial total, refused: {name}"),
+                Paging::Cancelled => "partial total, cancelled".to_owned(),
+            };
+        }
         // every row handed out is counted, held or not
         let total = count(self.last(), "row");
         let mut footer = match paging {

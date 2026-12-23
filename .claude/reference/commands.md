@@ -2453,7 +2453,8 @@ cargo test -p tmdb-dataset --test shoalctl_sidebar
 # overlay offers it on, over a listener that answers nothing
 cargo test -p shoalctl --test drill
 # a scan's pages over a stub node that answers each with no rows (2026-12-23): when each says it came (item 502), and a
-# tab counting them
+# tab counting them; and a count's ten pages, each answered when the test lets it, for its running total, its cancel, its refusal
+# and a UI that is behind it
 cargo test -p shoalctl --test scan_pages
 # paging a scan in the grid (2026-12-23): when its next page is asked for, `G`, how it ended, and its progress line, whose
 # parts are unit tests

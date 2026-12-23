@@ -370,6 +370,31 @@ fn the_progress_line_counts_a_scan_of_10000_rows() {
     assert_eq!(rows_drawn(&mut state).len(), SHOWN as usize - 3);
 }
 
+/// An aggregate reads on by itself: moving over its total asks for nothing and leaves its time running, and how long it
+/// has read is drawn, as it is not of a scan of rows
+#[test]
+fn a_total_is_not_paged_by_the_cursor() {
+    let start = Instant::now();
+    let mut state = scanning("SCAN COUNT(*) FROM Movie");
+    let since = state.tabs[0].scan.since;
+    assert!(since.is_some());
+    state.tabs[0].scan.take(ScanRead { pages: vec![page(start, (0, 2_500), "this node", 5_000, 0..2_048)], refused: None });
+    state.tabs[0].show_total(vec!["5000".to_owned()], 5_000, false);
+    for action in [Action::MoveDown, Action::GoToEnd, Action::PageDown, Action::ScrollDown] {
+        state.act(action);
+        assert_eq!((asked(&state), state.tabs[0].scan.since), (0, since), "{action:?}");
+    }
+    let title = state.tabs[0].title();
+    assert!(title.starts_with("Results (reading the table... "), "{title}");
+    let shown = drawn(&mut state);
+    assert!(shown.contains(&"running total".to_owned()), "{shown:#?}");
+    assert!(shown.contains(&"50% · 5,000 rows · 1 page · 2,000 rows/s · 2.5s · 1 node".to_owned()), "{shown:#?}");
+    // the next takes its place, and nothing is waited for once it is final
+    state.tabs[0].show_total(vec!["9000".to_owned()], 9_000, true);
+    assert_eq!((state.tabs[0].grid.as_ref().map(Grid::last), state.tabs[0].elapsed()), (Some(1), None));
+    assert!(drawn(&mut state).contains(&"final total".to_owned()));
+}
+
 /// Pages that hand out no row are counted while the first row is waited for, and are no page to scroll for
 #[test]
 fn pages_of_no_rows_are_counted_and_not_shown() {

@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::AppEvent;
 use crate::components::{
-    CompletionMenu, DeleteKeys, Drill, ErrorBar, HelpOverlay, ListingState, Opened, Preview, PreviewKeys, PromptKeys, QueryError, ScanRead, Sidebar, SidebarKeys, StatusBar, Tab, TabContent, TabKind,
+    CompletionMenu, DeleteKeys, Drill, ErrorBar, Folded, FoldedSlot, HelpOverlay, ListingState, Opened, Preview, PreviewKeys, PromptKeys, QueryError, ScanRead, Sidebar, SidebarKeys, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState, UploadKeys,
 };
 use crate::guard::{Access, WriteKind};
@@ -1091,6 +1091,29 @@ where
         tab.show_scan_page(rows, done);
     }
 
+    /// Show the newest total of a tab's aggregate in place of the one before it
+    ///
+    /// # Arguments
+    ///
+    /// * `tab_id` - The tab
+    /// * `alive` - The flag of the aggregate the total is of
+    /// * `folded` - Where the total is
+    pub fn handle_scan_total(
+        &mut self,
+        tab_id: Uuid,
+        alive: &Arc<std::sync::atomic::AtomicBool>,
+        folded: &FoldedSlot,
+    ) {
+        // a total of an aggregate the tab has since replaced or stopped is not this view's
+        let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id && tab.runs(alive)) else {
+            return;
+        };
+        if let Some(Folded { row, rows, read, done }) = folded.take() {
+            tab.scan.take(read);
+            tab.show_total(row, rows, done);
+        }
+    }
+
     /// Count pages of a tab's scan that handed out no row
     ///
     /// # Arguments
@@ -1498,6 +1521,7 @@ where
                 read,
                 done,
             } => self.handle_scan_page(tab_id, &alive, rows, read, done),
+            AppEvent::ScanTotal { tab_id, alive, folded } => self.handle_scan_total(tab_id, &alive, &folded),
             AppEvent::ScanProgress { tab_id, alive, read } => self.handle_scan_progress(tab_id, &alive, read),
             AppEvent::BucketPage {
                 tab_id,

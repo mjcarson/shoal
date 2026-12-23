@@ -7,6 +7,8 @@ use shoal::shared::protocol::scan::TabletSet;
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
+use super::running;
+
 /// What stands between two figures of a line
 const BETWEEN: &str = " · ";
 
@@ -56,6 +58,8 @@ pub struct Progress {
     nodes: Vec<(String, u64)>,
     /// The times at which any page was being read, in order and none touching another
     reading: Vec<(Instant, Instant)>,
+    /// Whether how long that was is drawn, as it is of a scan that reads on by itself
+    timed: bool,
 }
 
 impl Progress {
@@ -63,6 +67,12 @@ impl Progress {
     #[must_use]
     pub fn of_every_tablet() -> Self {
         Progress { tablets: Some(TabletSet::new()), ..Progress::default() }
+    }
+
+    /// The progress of an aggregate, which reads every tablet by itself, so how long it has read is drawn too
+    #[must_use]
+    pub fn of_a_total() -> Self {
+        Progress { timed: true, ..Progress::of_every_tablet() }
     }
 
     /// Count a page
@@ -129,7 +139,8 @@ impl Progress {
         }
         let share = self.percent().map(|percent| format!("{percent}%"));
         let rate = self.rate().map(|rate| format!("{} rows/s", grouped(rate)));
-        let figures = [share, Some(count(self.rows, "row")), Some(count(self.pages, "page")), rate];
+        let took = self.timed.then(|| running::time(self.took()));
+        let figures = [share, Some(count(self.rows, "row")), Some(count(self.pages, "page")), rate, took];
         let mut line = figures.into_iter().flatten().collect::<Vec<_>>().join(BETWEEN);
         // each node there is room for beside how many are left out, if any are
         let mut before = BETWEEN;

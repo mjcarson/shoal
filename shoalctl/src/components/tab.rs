@@ -13,13 +13,16 @@ use ratatui::{
 };
 use shoal::client::scans::{PageFacts, Scan};
 use shoal::client::{Errors, ListedObject, SendOptions, Shoal};
+use shoal::shared::aggregates::Partial;
 use shoal::shared::identity::{BucketId, NodeId};
+use shoal::shared::placement::TABLET_COUNT;
 use shoal::shared::protocol::read::ReadLevel;
+use shoal::shared::protocol::scan::TabletSet;
 use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole, ParsedSelect, ParsedWrite, TypeValidator, WriteField};
 use shoal::traits::QuerySupport;
 use std::collections::HashMap;
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
@@ -145,6 +148,8 @@ pub struct ScanView {
     refused: Option<String>,
     /// Whether the cursor goes to the new last row once the next page is in, since it was sent to the last there was
     following: bool,
+    /// Whether it is an aggregate's, which reads on to its end without being asked for more
+    totals: bool,
 }
 
 /// What a scan's task read since it last said so
@@ -154,6 +159,53 @@ pub struct ScanRead {
     pub pages: Vec<PageRead>,
     /// What the scan was refused as, if that is how it ended
     pub refused: Option<String>,
+}
+
+/// An aggregate's total over the pages folded so far
+#[derive(Debug, Clone)]
+pub struct Folded {
+    /// The total, a value a column
+    pub row: Vec<String>,
+    /// The rows it counts
+    pub rows: u64,
+    /// What was read since the last total its tab took
+    pub read: ScanRead,
+    /// Whether it is of the whole table
+    pub done: bool,
+}
+
+/// Where an aggregate's newest total waits for its app to take it
+///
+/// Its task folds pages as fast as they come, and each event the app takes is a draw. So a total that was never
+/// taken is replaced by the next, and there is one event at most waiting however far behind the app is.
+#[derive(Debug, Clone, Default)]
+pub struct FoldedSlot(Arc<Mutex<Option<Folded>>>);
+
+impl FoldedSlot {
+    /// Leave a total to be taken, returning whether the app has to be told that there is one
+    ///
+    /// # Arguments
+    ///
+    /// * `folded` - The total
+    pub fn put(&self, mut folded: Folded) -> bool {
+        // nothing panics while it holds this, and a total is whole or absent whatever did
+        let mut slot = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let missed = slot.take();
+        let tell = missed.is_none();
+        // the pages of a total nobody took are still pages that were read
+        if let Some(missed) = missed {
+            let newer = std::mem::replace(&mut folded.read.pages, missed.read.pages);
+            folded.read.pages.extend(newer);
+        }
+        *slot = Some(folded);
+        tell
+    }
+
+    /// Take the newest total, if none has taken it
+    #[must_use]
+    pub fn take(&self) -> Option<Folded> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
 }
 
 impl ScanView {
@@ -184,8 +236,9 @@ impl ScanView {
 
     /// Ask the scan for the page after those shown, once however often it is asked for
     pub fn more(&mut self) {
-        // a scan that is over has no page to ask for
+        // a scan that is over has no page to ask for, and an aggregate asks for its own
         if self.running()
+            && !self.totals
             && self.wanted.fetch_max(self.pages, std::sync::atomic::Ordering::SeqCst) < self.pages
         {
             // this is what asked for it, so it is waited for from now
@@ -242,6 +295,8 @@ struct Pager<S: QuerySupport> {
     read: ScanRead,
     /// When any of it last was
     posted: Instant,
+    /// Where an aggregate's newest total waits for the app
+    folded: FoldedSlot,
 }
 
 impl<S: QuerySupport> Pager<S> {
@@ -255,7 +310,7 @@ impl<S: QuerySupport> Pager<S> {
     /// * `app_tx` - Where the pages go
     fn new(shoal: Arc<Shoal<S>>, tab_id: Uuid, view: ScanView, app_tx: AsyncSender<AppEvent<S>>) -> Self {
         let (nodes, read, posted) = (HashMap::new(), ScanRead::default(), Instant::now());
-        Pager { shoal, tab_id, view, app_tx, nodes, read, posted }
+        Pager { shoal, tab_id, view, app_tx, nodes, read, posted, folded: FoldedSlot::default() }
     }
 
     /// Count a page its scan read
@@ -287,6 +342,23 @@ impl<S: QuerySupport> Pager<S> {
         let (tab_id, alive, read) = (self.tab_id, self.view.alive.clone(), std::mem::take(&mut self.read));
         self.posted = Instant::now();
         self.app_tx.send(AppEvent::ScanPage { tab_id, alive, rows, read, done }).await.is_ok()
+    }
+
+    /// Show an aggregate's total in place of the one before it, false once nobody takes it
+    ///
+    /// # Arguments
+    ///
+    /// * `row` - The total, a value a column
+    /// * `rows` - The rows it counts
+    /// * `done` - Whether it is of the whole table
+    async fn total(&mut self, row: Vec<String>, rows: u64, done: bool) -> bool {
+        let folded = Folded { row, rows, read: std::mem::take(&mut self.read), done };
+        // an app that has yet to take the total before this one takes this one in its place
+        if !self.folded.put(folded) {
+            return true;
+        }
+        let (tab_id, alive, folded) = (self.tab_id, self.view.alive.clone(), self.folded.clone());
+        self.app_tx.send(AppEvent::ScanTotal { tab_id, alive, folded }).await.is_ok()
     }
 
     /// Say how far the scan has got where its pages hand out no row, as often as is worth a draw
@@ -380,19 +452,64 @@ where
     S: QuerySupport + Send + Sync + 'static,
 {
     let shoal = pager.shoal.clone();
-    // an aggregate is folded whole and drawn as one row of its total (F156)
+    // an aggregate is folded here and drawn as one row of its total so far (F156)
     if let Some(aggregate) = scan.aggregate.clone() {
-        let total = match shoal.aggregate_shql(scan).start().await {
-            Ok(mut running) => running.total().await,
+        let folded = match shoal.aggregate_shql(scan).start().await {
+            Ok(running) => run_total(&mut pager, &aggregate, running).await,
             Err(error) => Err(error),
         };
-        pager.send(total.map(|total| vec![aggregate.row(&total)]), true).await;
+        if let Err(error) = folded {
+            pager.send(Err(error), true).await;
+        }
         return;
     }
     match shoal.scan_shql(scan).start().await {
         Ok(running) => pager.show(running).await,
         Err(error) => drop(pager.send(Err(error), true).await),
     }
+}
+
+/// Fold a tab's aggregate to its end, showing the total at each page
+///
+/// It is the client's own fold, [`Scan::total`], which answers only once it has every page.
+///
+/// # Arguments
+///
+/// * `pager` - What sends its totals to the tab
+/// * `aggregate` - The aggregate, which draws a total as a row
+/// * `running` - The scan of its partials, started
+///
+/// # Errors
+///
+/// Whatever ended the scan, or partials that cannot be folded: an integer sum past 128 bits.
+async fn run_total<S>(
+    pager: &mut Pager<S>,
+    aggregate: &shoal::shared::queries::ShqlAggregate,
+    mut running: Scan<'_, S, Partial>,
+) -> Result<(), Errors>
+where
+    S: QuerySupport + Send + Sync + 'static,
+{
+    let mut total = Partial::empty(running.terms());
+    // a scan says it is over only when asked for a page past its last, so its last is told by the tablets left
+    let mut finished = TabletSet::new();
+    while let Some(page) = running.next_page_with_facts().await {
+        let (partials, facts) = page?;
+        for partial in &partials {
+            total
+                .fold(partial)
+                .map_err(|error| Errors::Config(format!("an aggregate's partials did not fold: {error}")))?;
+        }
+        pager.count(partials.iter().map(|partial| partial.rows).sum(), &facts);
+        facts.tablets.iter().filter(|tablet| tablet.next.is_none()).for_each(|tablet| finished.insert(tablet.tablet));
+        let done = finished.len() == TABLET_COUNT;
+        if !pager.total(aggregate.row(&total), total.rows, done).await || done {
+            return Ok(());
+        }
+    }
+    // ended by its scan's own word, with no page that finished the last tablet
+    pager.total(aggregate.row(&total), total.rows, true).await;
+    Ok(())
 }
 
 /// Run a tab's listing of a bucket: a page of its objects, then another each time the view asks,
@@ -960,8 +1077,9 @@ impl<S: QuerySupport> Tab<S> {
                 .described(S::table_columns(scan.table_name)),
         };
         self.open(grid, format!("scanning {}...", scan.table_name), scan.limit);
+        self.scan.totals = scan.aggregate.is_some();
         // it reads every tablet, so what is left of it can be told
-        self.scan.progress = Progress::of_every_tablet();
+        self.scan.progress = if self.scan.totals { Progress::of_a_total() } else { Progress::of_every_tablet() };
     }
 
     /// Start showing a listing of a bucket ([F160](../../../docs/src/features/shql-list.md))
@@ -1522,7 +1640,12 @@ impl<S: QuerySupport> Tab<S> {
             (None, Some(ran)) => {
                 // edits being sent are said where nothing is being read
                 let sending = self.sending().filter(|_| self.scan.since.is_none()).map(|(_, said)| said);
-                let paging = if self.browser.is_some() { "reading the listing..." } else { "reading the next page..." };
+                let paging = match self.browser {
+                    Some(_) => "reading the listing...",
+                    // an aggregate is waited for to its end, and not a page at a time
+                    None if self.scan.totals => "reading the table...",
+                    None => "reading the next page...",
+                };
                 let what = self.waiting().or(sending.as_deref()).unwrap_or(paging);
                 // pages that hand out no row are all there is to say of a scan until one does
                 let read = match self.scan.progress.pages {
@@ -1590,6 +1713,33 @@ impl<S: QuerySupport> Tab<S> {
             }
             // the rows handed out so far stay, under the refusal that ended the scan
             Err(error) => self.show_failure(&error),
+        }
+    }
+
+    /// Show an aggregate's total in place of the one before it, the first in place of whatever was shown before
+    ///
+    /// # Arguments
+    ///
+    /// * `row` - The total, a value a column
+    /// * `rows` - The rows it counts
+    /// * `done` - Whether it is of the whole table
+    pub fn show_total(&mut self, row: Vec<String>, rows: u64, done: bool) {
+        // the first total puts its grid in place of whatever was shown before
+        if let Some(Opening::Grid(opened)) = self.opening.take() {
+            self.put_up(opened);
+            self.browser = None;
+        }
+        self.waiting = false;
+        self.error = None;
+        if let Some(grid) = &mut self.grid {
+            grid.set_total(row);
+        }
+        self.scan.progress.rows = rows;
+        self.scan.pages += 1;
+        self.scan.done = done;
+        // it is waited for from when it was asked until it is final, however many totals come before
+        if done {
+            self.scan.since = None;
         }
     }
 

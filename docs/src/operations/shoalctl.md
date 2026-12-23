@@ -258,7 +258,8 @@ runs nothing it cancels the latest [download](#downloading-objects), or does not
   and running another query in it do the same. Before this they were noticed only between a scan's pages, so a `SELECT`, an
   aggregate or a page in flight ran to its end.
 - **What it handed out stays.** A cancelled scan keeps its rows, under `Results (the scan was cancelled after 1.2s)`. Rows
-  of the query before are said to be stale, and a cancelled aggregate shows no total.
+  of the query before are said to be stale, ~~and a cancelled aggregate shows no total~~ and a cancelled aggregate keeps [the total it
+  had got to](#an-aggregates-running-total), said to be partial, since 2026-12-23. One cancelled before its first page shows none.
 - **A scan waiting for you is not running.** One whose next page has not been asked for shows no spinner, and the time is of
   the page being waited for, not of the whole scan. `Ctrl-c` still ends it.
 - **An object being read is cancelled first**, ~~and the listing of its bucket by the next `Ctrl-c`~~ then the latest
@@ -790,7 +791,7 @@ and any view scrolls to its last line however long it is ([item 480](../appendix
 `SELECT * FROM Movie WHERE title = 'Fight Club'` are both errors — the second parses fine and
 then fails to bind because `title` is a filter, not the partition key. `SCAN COUNT(*), AVG(vote_average)
 FROM Movie` counts and averages where the rows are and draws the total as one row under its headings
-([F156](../features/shard-aggregates.md)). ~~`LIST Posters` lists a bucket's live objects the same way, a page at a
+([F156](../features/shard-aggregates.md)), [as it runs](#an-aggregates-running-total) since 2026-12-23. ~~`LIST Posters` lists a bucket's live objects the same way, a page at a
 time~~ `LIST Posters` [browses a bucket](#browsing-a-bucket) as a tree since 2026-12-23, and `LIST Posters LIMIT 100` lists its live objects the
 same way as a scan, a page at a time, each its path, size, ETag, modified time and content type ([F160](../features/shql-list.md)). `SCAN Reading
 UNDER sensor = 7 FROM day = 100` reads a declared order's placement value in its order the same way, 200 entries a
@@ -1025,6 +1026,32 @@ Under the rows, a line says how many there are and whether more will come, and a
 The line above it says why a scan ended: `everything was read`, `its LIMIT was reached`, `then cancelled`, or `then refused:` and the
 refusal's name, whose whole text is by the query box. A page of a cluster holds the tablets one shard leads, so its pages are smaller than a standalone
 node's: 10,000 small rows were 66 pages on three nodes of two shards each and 11 on one of two.
+
+### An aggregate's running total
+
+A `SCAN COUNT(*)`, or a `SUM`, `MIN`, `MAX` or `AVG`, reads its table to the end by itself. ~~Its total was drawn once, when it ended, so a
+long count looked like a hang.~~ Since 2026-12-23 the total is drawn again at each page folded into it
+([`run_total`](code:shoalctl/src/components/tab.rs::run_total)):
+
+```text
+┌Results (reading the table... ⠼ 2.4s)───────────────────────────────
+│# │ COUNT(*) │       AVG(minutes)
+│1 │   852105 │ 119.47839996244595
+│running total
+│56% · 852,105 rows · 13 pages · 342,509 rows/s · 2.4s · this node ×13
+```
+
+- **The line under the total says how much it is of**: `running total` until the table is read, then `final total`. It is
+  `partial total, cancelled` after `Ctrl-c`, and `partial total, refused:` with the refusal's name if a page was refused, the total got to left up.
+- **The line below is [a scan's](#paging-a-scan)**, with how long pages have been read for as well. Its rows are those counted, so with a
+  `WHERE` they are the rows it kept, and its rows a second are of those too.
+- **A running `MIN`, `MAX` or `AVG` is of the pages read so far**, and may still move either way it can. Only a final one answers the statement.
+- **Nothing has to be pressed.** Moving over the total asks for nothing, and the title's time is of the whole count.
+- **A terminal that draws slowly does not slow the count.** The newest total waits for the UI in one place
+  ([`FoldedSlot`](code:shoalctl/src/components/tab.rs::FoldedSlot)), so a UI that is behind draws that one next and skips those it missed, and
+  `Ctrl-c` never waits behind a queue of them.
+
+The figures above are of one shard of a debug build on jove, over 1,500,000 small rows. They show the display and measure nothing.
 
 ### The schema's sidebar
 
@@ -1413,7 +1440,7 @@ of its own since 2026-12-23, and the query bar is edited by focusing it.
 
 There are two doctests — the crate-level example (`lib.rs`), which is compile-only (`no_run`),
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
-~~34~~ 35 tests, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ 7, that drive a tab the way the key handler does and
+~~34~~ 35 tests, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ 14, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
 event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `drill.rs`, 8, `preview.rs`, ~~8~~ 17, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
@@ -1449,8 +1476,9 @@ rows.
 - ~~Every query must name a partition key, so there is no way to browse a table.~~ A `SELECT` must
   name a partition key; `SCAN <table> [WHERE <filter fields>] [LIMIT n]` browses a table a page at a
   time since [F146](../features/shql-scan.md), on a standalone node. ~~Its paging has not been driven
-  by hand yet.~~ Its paging was driven by hand on one on 2026-12-22, 6,000 rows to their last. An aggregate's `SCAN` is folded whole before its total is drawn, with no running total
-  ([F156](../features/shard-aggregates.md)). ~~`LIST <bucket> [LIMIT n]` browses a bucket the same way since
+  by hand yet.~~ Its paging was driven by hand on one on 2026-12-22, 6,000 rows to their last. ~~An aggregate's `SCAN` is folded whole before its total is drawn, with no running total
+  ([F156](../features/shard-aggregates.md)).~~ An aggregate's `SCAN` draws [its total as it runs](#an-aggregates-running-total) since
+  2026-12-23. ~~`LIST <bucket> [LIMIT n]` browses a bucket the same way since
   [F160](../features/shql-list.md)~~ `LIST <bucket> LIMIT n` pages through a bucket the same way since [F160](../features/shql-list.md), ~~its paging not
   driven by hand~~ paged by hand to its limit on 2026-12-23, and `LIST <bucket>` opens [its tree](#browsing-a-bucket) since 2026-12-23, driven by hand on a standalone node over 10,000
   objects. No `SCAN` or `LIST` is completed, though [the sidebar](#the-schemas-sidebar) writes both. An object is [previewed](#previewing-an-object) since the same day: one stored

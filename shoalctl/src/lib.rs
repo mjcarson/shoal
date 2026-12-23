@@ -129,6 +129,15 @@ pub enum AppEvent<S: QuerySupport> {
         /// What the pages were
         read: components::ScanRead,
     },
+    /// An aggregate a tab is showing has a newer total
+    ScanTotal {
+        /// The tab
+        tab_id: Uuid,
+        /// The aggregate's own flag, which tells its totals from those of one the tab ran before
+        alive: Arc<std::sync::atomic::AtomicBool>,
+        /// Where the newest is, which may be newer than when this was sent
+        folded: components::FoldedSlot,
+    },
     /// Objects of a bucket a tab browses, or why its listing ended
     BucketPage {
         /// The tab

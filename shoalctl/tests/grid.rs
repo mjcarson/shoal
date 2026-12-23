@@ -427,12 +427,12 @@ fn an_aggregate_draws_into_the_grid() {
     let scan = <GridDbClient as QuerySupport>::parse_scan("SCAN COUNT(*), MAX(id) FROM Film").expect("the scan binds");
     let headings = scan.aggregate.as_ref().expect("the scan is an aggregate").headings.clone();
     state.tabs[0].open_scan(&scan);
-    state.tabs[0].show_scan_page(Ok(vec![vec!["0".to_owned(), "NULL".to_owned()]]), true);
+    state.tabs[0].show_total(vec!["0".to_owned(), "NULL".to_owned()], 0, true);
     let buffer = draw(&mut state, (60, 6));
     let drawn = lines(&buffer);
     assert_eq!(drawn[1], format!("# │ {} │ {}", headings[0], headings[1]));
     assert_eq!(drawn[2], format!("1 │ {:>width$} │ NULL", "0", width = headings[0].len()));
-    assert_eq!(drawn[3], "1 row, everything was read");
+    assert_eq!(drawn[3], "final total");
     let column = 1 + drawn[2].chars().position(|c| c == 'N').unwrap() as u16;
     assert_eq!(buffer[(column, 2)].fg, Color::DarkGray);
 }
