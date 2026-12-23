@@ -437,11 +437,11 @@ fn an_aggregate_draws_into_the_grid() {
     assert_eq!(buffer[(column, 2)].fg, Color::DarkGray);
 }
 
-/// A listing's objects are drawn a row each, a path that reads as a null or a number drawn as the path it is
+/// A limited listing's objects are drawn a row each, a path that reads as a null or a number drawn as the path it is
 #[test]
 fn a_listing_draws_into_the_grid() {
     let mut state = TabState::<GridDbClient>::default();
-    let list = ShqlList::parse::<GridDbClient>("LIST Posters").expect("the listing binds");
+    let list = ShqlList::parse::<GridDbClient>("LIST Posters LIMIT 2").expect("the listing binds");
     state.tabs[0].open_list(&list);
     let object = |path: &str, size: &str| [path, size, "e1", "17", "image/png"].map(str::to_owned).to_vec();
     state.tabs[0].show_scan_page(Ok(vec![object("NULL", "5"), object("12", "2048")]), true);

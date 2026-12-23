@@ -10,8 +10,8 @@ mod tab;
 pub use help_overlay::HelpOverlay;
 pub use status_bar::StatusBar;
 pub use tab::{
-    COLUMN_CAP, CellEditor, CellKind, ClusterState, Column, CompletionMenu, CompletionState, DeleteState, Deletes, Edit, EditOutcome, EditState,
-    EditedRow, Edits, ErrorBar, Form, FormField, Grid, LogView, Note, Paging, QueryError, QueryLayout, QueryRow, SCAN_VIEW_ROWS, ScanView,
-    SelectedRow, Selection, Shape, Tab, TabContent, TabKind, TabQueryBar, TabSelector, TabState, ValueEditor, Written,
+    BUCKET_PAUSE, Browser, COLUMN_CAP, CellEditor, CellKind, Chosen, ClusterState, Column, CompletionMenu, CompletionState, DeleteState, Deletes, Edit, EditOutcome, EditState,
+    EditedRow, Edits, ErrorBar, Form, FormField, Grid, ListingState, LogView, Note, Paging, QueryError, QueryLayout, QueryRow, SCAN_VIEW_ROWS, ScanView,
+    SelectedRow, Selection, Shape, SortBy, Tab, TabContent, TabKind, TabQueryBar, TabSelector, TabState, ValueEditor, Written,
     layout_query, read_debug, select_row,
 };

@@ -124,7 +124,7 @@ M26's plan, approved with the user, fixed what this page named in outline:
 | The level | `Quorum` unless the caller asks for `One`, whatever the `ObjectMeta` table's policy |
 | The gate | Wire 21, `LISTING_WIRE_VERSION`: a cluster answers a listing only once it is activated. No capability bit, since a node of an older build refuses a page of kind 2 by name and keeps its connection |
 | What it reads | Fields records (F155), each live entry's fields read where they lie and copied into its entry, a resident row captured as its fields rather than whole, measured before it is kept |
-| By name | SHQL's `LIST <Bucket> [LIMIT n]`, which shoalctl's query tab runs a page at a time as it runs `SCAN` |
+| By name | SHQL's `LIST <Bucket> [LIMIT n]`, which shoalctl's query tab runs a page at a time as it runs `SCAN`, and with no `LIMIT` opens as [a tree](../../operations/shoalctl.md#browsing-a-bucket) since 2026-12-23 |
 
 ### What a listing reads
 

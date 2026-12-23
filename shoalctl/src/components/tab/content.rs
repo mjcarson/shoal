@@ -133,6 +133,11 @@ impl TabContent {
                 grid.draw(frame, area, &title, paging, self.border);
                 return;
             }
+            // and a bucket's objects as a directory of its tree
+            if let Some(browser) = &mut tab.browser {
+                browser.draw(frame, area, &title, self.border);
+                return;
+            }
             self.render_text(frame, area, Some(tab));
             return;
         }

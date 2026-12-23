@@ -7,7 +7,9 @@ LIST Posters LIMIT 100
 ```
 
 Each object comes back as a row of five values: `path`, `size`, `etag`, `modified_ms` and `content_type`. In
-shoalctl's query tab a `LIST` is shown a page at a time, as a `SCAN` is.
+shoalctl's query tab ~~a `LIST` is shown a page at a time, as a `SCAN` is~~ a `LIST` with a `LIMIT` is shown a page at a
+time, as a `SCAN` is, and since 2026-12-23 one with none opens the bucket as
+[a tree of its paths](../operations/shoalctl.md#browsing-a-bucket).
 
 ## Context
 
@@ -30,7 +32,8 @@ name is no bucket's.
 is read by `read_listing_text`, which holds it to `ListingPage`'s rules first and then draws each entry as
 `ShqlList::row` does. A `LIMIT` is the driver's, applied where a scan's limit is.
 
-**shoalctl.** The query tab's submit sees a `LIST` before a `SCAN`. It opens a scan view headed by
+**shoalctl.** The query tab's submit sees a `LIST` before a `SCAN`. Given no `LIMIT` it runs `run_browse`, which reads the
+whole bucket for its tree through F159's listing itself. Given one it opens a scan view headed by
 `ShqlList::HEADERS` and runs `run_list`, which shares the scan's paging loop (`show_pages`): one page, then the next
 each time the view scrolls to the end, the listing dropped and its pages cancelled when the tab runs another query or
 closes.

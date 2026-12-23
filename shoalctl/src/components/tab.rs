@@ -11,7 +11,8 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
-use shoal::client::{Errors, SendOptions, Shoal};
+use shoal::client::{Errors, ListedObject, SendOptions, Shoal};
+use shoal::shared::identity::BucketId;
 use shoal::shared::protocol::read::ReadLevel;
 use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole, ParsedWrite, TypeValidator, WriteField};
 use shoal::traits::QuerySupport;
@@ -31,6 +32,7 @@ use crate::log::LogLines;
 use crate::tasks;
 use shoaladm::cluster::{ClusterAction, ClusterModel, Follow};
 
+mod browser;
 mod completion;
 mod content;
 mod deletes;
@@ -44,6 +46,7 @@ mod round;
 mod running;
 mod value;
 
+pub use browser::{BUCKET_PAUSE, Browser, Chosen, ListingState, SortBy};
 pub use completion::{CompletionMenu, CompletionState};
 pub use content::TabContent;
 pub use deletes::{DeleteState, Deletes};
@@ -252,6 +255,89 @@ async fn run_list<S>(
         }
     };
     show_pages(running, &view, send).await;
+}
+
+/// How long a listing being browsed gathers objects for between two posts of them to its tree
+///
+/// A node answers a page of a thousand objects, and the tree is ordered and drawn again at each post. So a long listing is
+/// drawn as often as a tab's running time is, however fast its pages come.
+const BROWSE_POST: Duration = Duration::from_millis(100);
+
+/// Read a bucket for the tab browsing it, posting what was read as it comes, until its listing ends, is stopped, or has
+/// read as many objects as are read before the view is waited for to ask for more
+///
+/// # Arguments
+///
+/// * `shoal` - The client to list through
+/// * `tab_id` - The tab whose tree the objects go in
+/// * `bucket` - The bucket
+/// * `pause` - How many objects to read before each wait
+/// * `view` - The tab's view of it: whether it is still wanted, and how many posts are
+/// * `app_tx` - Where the objects go
+async fn run_browse<S>(
+    shoal: Arc<Shoal<S>>,
+    tab_id: Uuid,
+    bucket: BucketId,
+    pause: u64,
+    view: ScanView,
+    app_tx: AsyncSender<AppEvent<S>>,
+) where
+    S: QuerySupport + Send + Sync + 'static,
+{
+    // what was read sent to the app, false once nobody takes it
+    let send = |objects: Result<Vec<ListedObject>, String>, state: ListingState| {
+        let (app_tx, alive) = (app_tx.clone(), view.alive.clone());
+        async move { app_tx.send(AppEvent::BucketPage { tab_id, alive, objects, state }).await.is_ok() }
+    };
+    let mut running = match shoal.objects(bucket).list().start().await {
+        Ok(running) => running,
+        Err(error) => {
+            send(Err(format!("{error:?}")), ListingState::Stopped).await;
+            return;
+        }
+    };
+    let mut gathered = Vec::new();
+    let (mut served, mut unpaused) = (0u64, 0u64);
+    let mut posted: Option<Instant> = None;
+    loop {
+        match running.next_page().await {
+            None => {
+                send(Ok(gathered), ListingState::Done).await;
+                return;
+            }
+            Some(Err(error)) => {
+                // what was read before the refusal is shown under it, and nothing read leaves up what was shown before
+                if gathered.is_empty() || send(Ok(gathered), ListingState::Reading).await {
+                    send(Err(format!("{error:?}")), ListingState::Stopped).await;
+                }
+                return;
+            }
+            Some(Ok(objects)) => {
+                unpaused += objects.len() as u64;
+                gathered.extend(objects);
+            }
+        }
+        // the first objects are posted at once, and later ones once enough time has gone by
+        let paused = unpaused >= pause;
+        let due = posted.is_none_or(|posted| posted.elapsed() >= BROWSE_POST);
+        if !paused && (gathered.is_empty() || !due) {
+            continue;
+        }
+        let state = if paused { ListingState::Paused } else { ListingState::Reading };
+        if !send(Ok(std::mem::take(&mut gathered)), state).await {
+            return;
+        }
+        served += 1;
+        posted = Some(Instant::now());
+        if !paused {
+            continue;
+        }
+        // wait until the view asks for more; a stopped listing is dropped here with its task
+        unpaused = 0;
+        while view.wanted.load(std::sync::atomic::Ordering::SeqCst) < served {
+            tokio::time::sleep(SCAN_VIEW_POLL).await;
+        }
+    }
 }
 
 /// The entries or rows a page of an ordered SCAN shows at once (F169)
@@ -635,6 +721,15 @@ where
     }
 }
 
+/// What a scan's or a listing's first page will be shown in, once it comes
+#[derive(Debug, Clone)]
+enum Opening {
+    /// Rows, in a grid
+    Grid(Grid),
+    /// A bucket's objects, in a tree of their paths
+    Bucket(Browser),
+}
+
 /// A single tab in the application
 #[derive(Debug, Clone)]
 pub struct Tab<S: QuerySupport> {
@@ -652,8 +747,12 @@ pub struct Tab<S: QuerySupport> {
     pub label: String,
     /// The rows to display, which are drawn in place of `content` while there are any
     pub grid: Option<Grid>,
-    /// The grid of a scan that has yet to answer, shown once its first page comes
-    opening: Option<Grid>,
+    /// The bucket being browsed, which is never shown beside rows
+    pub browser: Option<Browser>,
+    /// How many objects of a bucket are read before a key is waited for to read as many more
+    pub bucket_pause: u64,
+    /// What a scan or a listing that has yet to answer is shown in, once its first page comes
+    opening: Option<Opening>,
     /// Whether what this tab runs has yet to answer, `content` saying what that is
     waiting: bool,
     /// What this tab was running when it was cancelled and how long it had, until it runs something else
@@ -702,6 +801,7 @@ impl<S: QuerySupport> Tab<S> {
         let mut grid = Grid::of_table(headers, S::table_fields(table)).named(table);
         grid.push(rows);
         self.grid = Some(grid);
+        self.browser = None;
         // no scan's page may be added to these
         self.opening = None;
         self.waiting = false;
@@ -718,6 +818,7 @@ impl<S: QuerySupport> Tab<S> {
     /// * `text` - The text
     pub fn show_text(&mut self, text: String) {
         self.grid = None;
+        self.browser = None;
         self.opening = None;
         self.waiting = false;
         self.writing = None;
@@ -753,6 +854,58 @@ impl<S: QuerySupport> Tab<S> {
         self.open(Grid::of_listing(), format!("listing {}...", list.bucket_name));
     }
 
+    /// Start browsing a bucket as a tree of its objects' paths
+    ///
+    /// # Arguments
+    ///
+    /// * `list` - The listing, as SHQL bound it, which names no limit
+    pub fn open_bucket(&mut self, list: &shoal::shared::queries::ShqlList) {
+        self.wait(format!("listing {}...", list.bucket_name));
+        self.opening = Some(Opening::Bucket(Browser::new(list.bucket, list.bucket_name)));
+    }
+
+    /// Add what was read of a bucket to its tree, or show the refusal that ended its listing over the tree so far
+    ///
+    /// # Arguments
+    ///
+    /// * `objects` - The objects, or the refusal that ended the listing
+    /// * `state` - How far the listing has got
+    pub fn show_bucket_page(&mut self, objects: Result<Vec<ListedObject>, String>, state: ListingState) {
+        let objects = match objects {
+            Ok(objects) => objects,
+            Err(error) => {
+                self.show_failure(&error);
+                return;
+            }
+        };
+        // the first objects put their tree in place of whatever was shown before
+        if let Some(Opening::Bucket(opened)) = self.opening.take() {
+            self.browser = Some(opened);
+            self.grid = None;
+        }
+        self.waiting = false;
+        self.scan.pages += 1;
+        self.scan.done = state == ListingState::Done;
+        // a listing that reads on by itself is still waited for, from when it was asked
+        if state != ListingState::Reading {
+            self.scan.since = None;
+        }
+        self.error = None;
+        if let Some(browser) = &mut self.browser {
+            browser.add(objects);
+            browser.state = state;
+        }
+    }
+
+    /// Have a paused listing read on
+    pub fn read_more(&mut self) {
+        let Some(browser) = self.browser.as_mut().filter(|browser| browser.state == ListingState::Paused) else {
+            return;
+        };
+        browser.state = ListingState::Reading;
+        self.scan.more();
+    }
+
     /// Start showing an ordered scan's entries or rows
     /// ([F169](../../../docs/src/features/shql-ordered-scan.md))
     ///
@@ -772,7 +925,7 @@ impl<S: QuerySupport> Tab<S> {
     /// * `waiting` - What to say until the first comes
     fn open(&mut self, grid: Grid, waiting: String) {
         self.wait(waiting);
-        self.opening = Some(grid.capped());
+        self.opening = Some(Opening::Grid(grid.capped()));
     }
 
     /// Start waiting for an answer, the rows before it left up until it comes
@@ -797,6 +950,10 @@ impl<S: QuerySupport> Tab<S> {
         self.scan.stop();
         self.opening = None;
         self.writing = None;
+        // a tree that was still being read never will be
+        if let Some(browser) = self.browser.as_mut().filter(|browser| browser.state != ListingState::Done) {
+            browser.state = ListingState::Stopped;
+        }
         // what was being waited for is no answer to leave up
         if std::mem::take(&mut self.waiting) {
             self.content.clear();
@@ -833,6 +990,7 @@ impl<S: QuerySupport> Tab<S> {
         let after = self.elapsed().map_or_else(String::new, |ran| format!(" after {}", running::time(ran)));
         let what = match self.waiting {
             true => self.content.trim_end_matches('.').to_owned(),
+            false if self.browser.is_some() => "the listing".to_owned(),
             false => "the scan".to_owned(),
         };
         let said = match self.writing {
@@ -841,7 +999,7 @@ impl<S: QuerySupport> Tab<S> {
         };
         self.halt();
         // a tab with no rows says it where they would be
-        if self.grid.is_none() {
+        if self.grid.is_none() && self.browser.is_none() {
             self.content.clone_from(&said);
         }
         self.cancelled = Some(said);
@@ -860,7 +1018,7 @@ impl<S: QuerySupport> Tab<S> {
     #[must_use]
     pub fn title(&self) -> String {
         // rows are an earlier query's until a page of this one's is shown
-        let earlier = self.scan.pages == 0 && self.grid.is_some();
+        let earlier = self.scan.pages == 0 && (self.grid.is_some() || self.browser.is_some());
         match (&self.cancelled, self.elapsed()) {
             // an error is about the query in the box, which the rows do not answer
             _ if self.error.is_some() => "Results (stale)".to_owned(),
@@ -869,7 +1027,8 @@ impl<S: QuerySupport> Tab<S> {
             (None, Some(ran)) => {
                 // edits being sent are said where nothing is being read
                 let sending = self.sending().filter(|_| self.scan.since.is_none()).map(|(_, said)| said);
-                let what = self.waiting().or(sending.as_deref()).unwrap_or("reading the next page...");
+                let paging = if self.browser.is_some() { "reading the listing..." } else { "reading the next page..." };
+                let what = self.waiting().or(sending.as_deref()).unwrap_or(paging);
                 format!("Results ({what} {} {})", running::spinner(ran), running::time(ran))
             }
             (None, None) => "Results".to_owned(),
@@ -911,8 +1070,9 @@ impl<S: QuerySupport> Tab<S> {
         match rows {
             Ok(rows) => {
                 // the first page puts its scan's grid in place of whatever was shown before
-                if let Some(opened) = self.opening.take() {
+                if let Some(Opening::Grid(opened)) = self.opening.take() {
                     self.grid = Some(opened);
+                    self.browser = None;
                 }
                 self.waiting = false;
                 if let Some(grid) = &mut self.grid {
@@ -1269,6 +1429,8 @@ where
             scan: ScanView::default(),
             label: label.into(),
             grid: None,
+            browser: None,
+            bucket_pause: BUCKET_PAUSE,
             opening: None,
             waiting: false,
             cancelled: None,
@@ -1539,6 +1701,20 @@ where
                     return;
                 }
             };
+            // a whole bucket is browsed as a tree of its paths, and one held to a limit is its first objects as rows
+            if list.limit.is_none() {
+                self.open_bucket(&list);
+                let reading = run_browse::<S>(
+                    shoal.clone(),
+                    self.id,
+                    list.bucket,
+                    self.bucket_pause,
+                    self.scan.clone(),
+                    app_tx.clone(),
+                );
+                self.scan.task = Some(tasks::spawn(reading, self.lost_listing(app_tx)));
+                return;
+            }
             self.open_list(&list);
             let pages = run_list::<S>(
                 shoal.clone(),
@@ -1938,6 +2114,29 @@ where
             move |said| post(QueryResult::Panicked(said)),
         );
         self.scan.task = Some(task);
+    }
+
+    /// What ends this tab's listing of the bucket it browses if the task reading it panics
+    ///
+    /// # Arguments
+    ///
+    /// * `app_tx` - Where the listing's end goes
+    fn lost_listing(
+        &self,
+        app_tx: &AsyncSender<AppEvent<S>>,
+    ) -> impl FnOnce(String) -> futures::future::BoxFuture<'static, ()> + Send + 'static
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+    {
+        let (tab_id, alive, app_tx) = (self.id, self.scan.alive.clone(), app_tx.clone());
+        move |said| {
+            Box::pin(async move {
+                let state = ListingState::Stopped;
+                let _ = app_tx.send(AppEvent::BucketPage { tab_id, alive, objects: Err(said), state }).await;
+            })
+        }
     }
 
     /// What ends this tab's scan if the task reading its pages panics
@@ -2632,6 +2831,12 @@ where
             Action::ScrollUp => self.scroll(-1, 0),
             Action::ScrollLeft => self.scroll(0, -1),
             Action::ScrollRight => self.scroll(0, 1),
+            // read on where a listing waits to be asked
+            Action::ReadMore => {
+                if let Some(tab) = self.get_active_mut() {
+                    tab.read_more();
+                }
+            }
             // empty the query box
             Action::ClearQuery => self.clear_query(),
             // forget the write or the operation being previewed
@@ -2647,7 +2852,9 @@ where
             // anything else is of the query, or of the selection if the tab has cells to select
             _ => {
                 return self.get_active_mut().is_some_and(|tab| {
-                    tab.edit(action) || tab.grid.as_mut().is_some_and(|grid| grid.select(action))
+                    tab.edit(action)
+                        || tab.grid.as_mut().is_some_and(|grid| grid.select(action))
+                        || tab.browser.as_mut().is_some_and(|browser| browser.act(action))
                 });
             }
         }
@@ -2661,6 +2868,11 @@ where
     /// * `down` - The rows to move down by, or up if negative
     /// * `right` - The columns to move right by, or left if negative
     fn move_cursor(&mut self, down: i64, right: isize) {
+        // a bucket's tree has whole entries and no cells, so it is only moved down and up
+        if let Some(browser) = self.get_active_mut().and_then(|tab| tab.browser.as_mut()) {
+            browser.move_cursor(isize::try_from(down).unwrap_or(isize::MAX));
+            return;
+        }
         // text has no cells to move over
         let Some((grid, scan)) = self.get_active_mut().and_then(|tab| Some((tab.grid.as_mut()?, &mut tab.scan))) else {
             return;
@@ -2707,6 +2919,11 @@ where
             if dy > 0 && at_end {
                 tab.scan.more();
             }
+            return;
+        }
+        // and a bucket's tree moves its own over its entries
+        if let Some(browser) = &mut tab.browser {
+            browser.scroll(isize::from(dy));
             return;
         }
         // count the text's lines however many: a count cut to 16 bits wrapped past 65,535 and sent the

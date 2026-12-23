@@ -89,6 +89,11 @@ actions! {
     PreviewInsert, "preview_insert", "Preview the row's insert";
     ToggleReplace, "toggle_replace", "Replace a row that has the key, or refuse to";
     CloseForm, "close_form", "Drop the row being filled in";
+    OpenDirectory, "open_directory", "Open the directory";
+    LeaveDirectory, "leave_directory", "Go up to the directory this is in";
+    NextSort, "next_sort", "Sort by the next column";
+    ReverseSort, "reverse_sort", "Reverse the sort";
+    ReadMore, "read_more", "Read more of a paused listing";
     ScrollDown, "scroll_down", "Scroll down";
     ScrollUp, "scroll_up", "Scroll up";
     ScrollLeft, "scroll_left", "Scroll left";
@@ -141,6 +146,8 @@ pub enum Context {
     Insert,
     /// The tab shows an answer's rows
     Grid,
+    /// The tab shows a bucket's tree
+    Bucket,
     /// The tab shows a cluster
     ClusterTab,
     /// The schema's sidebar is focused. There is no sidebar yet, so this is never active
@@ -161,6 +168,7 @@ impl Context {
         Context::EditPreview,
         Context::Insert,
         Context::Grid,
+        Context::Bucket,
         Context::ClusterTab,
         Context::Sidebar,
         Context::Normal,
@@ -178,6 +186,7 @@ impl Context {
             Context::EditPreview => "edit_preview",
             Context::Insert => "insert",
             Context::Grid => "grid",
+            Context::Bucket => "bucket",
             Context::ClusterTab => "cluster_tab",
             Context::Sidebar => "sidebar",
             Context::Normal => "normal",
@@ -504,6 +513,13 @@ const VIM: &[PresetBinding] = &[
     (Context::Grid, Action::CommitEdits, &["w"]),
     (Context::Grid, Action::CopyRow, &["O"]),
     (Context::Grid, Action::DeleteRows, &["d"]),
+    (Context::Bucket, Action::MoveDown, &["j", "down"]),
+    (Context::Bucket, Action::MoveUp, &["k", "up"]),
+    (Context::Bucket, Action::OpenDirectory, &["enter", "l", "right"]),
+    (Context::Bucket, Action::LeaveDirectory, &["h", "left", "backspace"]),
+    (Context::Bucket, Action::NextSort, &["s"]),
+    (Context::Bucket, Action::ReverseSort, &["S"]),
+    (Context::Bucket, Action::ReadMore, &["m"]),
     (Context::Normal, Action::InsertRow, &["o"]),
     (Context::Normal, Action::ScrollDown, &["j", "down"]),
     (Context::Normal, Action::ScrollUp, &["k", "up"]),
@@ -535,6 +551,13 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Grid, Action::CommitEdits, &["ctrl-s"]),
     (Context::Grid, Action::CopyRow, &["ctrl-d"]),
     (Context::Grid, Action::DeleteRows, &["delete"]),
+    (Context::Bucket, Action::MoveDown, &["down"]),
+    (Context::Bucket, Action::MoveUp, &["up"]),
+    (Context::Bucket, Action::OpenDirectory, &["enter", "right"]),
+    (Context::Bucket, Action::LeaveDirectory, &["left", "backspace"]),
+    (Context::Bucket, Action::NextSort, &["space s"]),
+    (Context::Bucket, Action::ReverseSort, &["space r"]),
+    (Context::Bucket, Action::ReadMore, &["space m"]),
     (Context::Normal, Action::InsertRow, &["ctrl-n"]),
     (Context::Normal, Action::ScrollDown, &["down"]),
     (Context::Normal, Action::ScrollUp, &["up"]),

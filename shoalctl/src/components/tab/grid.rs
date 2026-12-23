@@ -799,7 +799,7 @@ pub(super) fn dim() -> Style {
 /// * `kind` - What its value is
 /// * `at_cursor` - Whether the cursor is on it
 /// * `selected` - Whether it is selected
-fn cell_style(kind: CellKind, at_cursor: bool, selected: bool) -> Style {
+pub(super) fn cell_style(kind: CellKind, at_cursor: bool, selected: bool) -> Style {
     // the cursor is seen over everything else
     if at_cursor {
         return Style::default().fg(Color::Black).bg(Color::Cyan);

@@ -11,7 +11,7 @@ use kanal::{AsyncReceiver, AsyncSender};
 use ratatui::backend::Backend;
 use ratatui::{DefaultTerminal, Frame, Terminal};
 use ratatui_hypertile::{Hypertile, HypertileAction, PaneId};
-use shoal::client::{Errors, Shoal, ShoalResponse};
+use shoal::client::{Errors, ListedObject, Shoal, ShoalResponse};
 use shoal::shared::protocol::error::ErrorCode;
 use shoal::traits::QuerySupport;
 use std::collections::HashMap;
@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::AppEvent;
 use crate::components::{
-    CompletionMenu, ErrorBar, HelpOverlay, QueryError, StatusBar, Tab, TabContent, TabKind,
+    CompletionMenu, ErrorBar, HelpOverlay, ListingState, QueryError, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState,
 };
 use crate::guard::{Access, WriteKind};
@@ -397,6 +397,10 @@ where
             if tab.is_some_and(|tab| tab.grid.is_some()) {
                 contexts.push(Context::Grid);
             }
+            // and one showing a bucket walks its directories
+            if tab.is_some_and(|tab| tab.browser.is_some()) {
+                contexts.push(Context::Bucket);
+            }
             if tab.is_some_and(|tab| tab.kind == TabKind::Cluster) {
                 contexts.push(Context::ClusterTab);
             }
@@ -652,6 +656,34 @@ where
         }
         // its rows under the rows before them, the grid kept to its cap (O177)
         tab.show_scan_page(rows, done);
+    }
+
+    /// Add what was read of a tab's bucket to its tree
+    ///
+    /// # Arguments
+    ///
+    /// * `tab_id` - The tab
+    /// * `alive` - The flag of the listing the objects are of
+    /// * `objects` - The objects, or the refusal that ended the listing
+    /// * `state` - How far the listing has got
+    pub fn handle_bucket_page(
+        &mut self,
+        tab_id: Uuid,
+        alive: &Arc<std::sync::atomic::AtomicBool>,
+        objects: Result<Vec<ListedObject>, String>,
+        state: ListingState,
+    ) {
+        // the key that reads on is whatever the user has it bound to
+        let bound = self.keymap.bindings(Context::Bucket).into_iter().find(|(action, _)| *action == Action::ReadMore);
+        let reads_on = bound.and_then(|(_, keys)| keys.into_iter().next());
+        // objects of a listing the tab has since replaced or stopped are not this tree's
+        let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id && tab.runs(alive)) else {
+            return;
+        };
+        tab.show_bucket_page(objects, state);
+        if let Some(browser) = &mut tab.browser {
+            browser.reads_on = reads_on;
+        }
     }
 
     /// Draw a cluster tab's frames, and start reading the record it follows once more
@@ -945,6 +977,12 @@ where
                 rows,
                 done,
             } => self.handle_scan_page(tab_id, &alive, rows, done),
+            AppEvent::BucketPage {
+                tab_id,
+                alive,
+                objects,
+                state,
+            } => self.handle_bucket_page(tab_id, &alive, objects, state),
             AppEvent::EditOutcome { tab_id, round, row, outcome } => {
                 // a tab closed since has nobody to tell
                 if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {

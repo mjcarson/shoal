@@ -151,6 +151,7 @@ pub enum AppEvent<S: QuerySupport> {
     Tick,
     QueryResult { tab_id: Uuid, alive: Arc<AtomicBool>, table: String, result: QueryResult<S> },
     ScanPage { tab_id: Uuid, alive: Arc<AtomicBool>, rows: Result<Vec<Vec<String>>, String>, done: bool },
+    BucketPage { tab_id: Uuid, alive: Arc<AtomicBool>, objects: Result<Vec<ListedObject>, String>, state: ListingState },
     ClusterFrame { tab_id: Uuid, model: Result<cluster::ClusterModel, String> },
     Followed { tab_id: Uuid, op: Uuid, record: Result<(Vec<String>, bool), String> },
     EditOutcome { tab_id: Uuid, round: Uuid, row: u64, outcome: EditOutcome },
@@ -327,7 +328,7 @@ the only file that names a key.
 - while a row to insert is filled in, outside the query box: `form`;
 - while the edits, the deletes or the insert of a tab's rows are previewed: `edit_preview`, then `normal`;
 - in insert mode, outside the query box: `insert`;
-- anywhere else: `grid` where the tab shows rows, `cluster_tab` where it shows a cluster, then `normal`;
+- anywhere else: `grid` where the tab shows rows, `bucket` where it shows [a bucket's tree](#browsing-a-bucket), `cluster_tab` where it shows a cluster, then `normal`;
 - `sequence`, while a binding of more than one key waits for its next.
 
 **A binding may take more than one key**, such as `Space q` or `g n`. Once its first is pressed, a window lists the keys that
@@ -371,6 +372,8 @@ Over an answer's rows, these select. Vim's are Helix's ([`Grid::select`](code:sh
 | `;` | `Space d` | Drop the selection to the cursor |
 | `Alt-;` | `Space e` | Swap the end of the selection that moves |
 | `Esc` | `Esc` | Leave select mode and drop the selection |
+
+Over a bucket's tree the keys are [its own](#browsing-a-bucket).
 
 And these [edit](#editing-a-cell), [copy and delete](#inserting-and-deleting-rows):
 
@@ -748,8 +751,9 @@ and any view scrolls to its last line however long it is ([item 480](../appendix
 `SELECT * FROM Movie WHERE title = 'Fight Club'` are both errors — the second parses fine and
 then fails to bind because `title` is a filter, not the partition key. `SCAN COUNT(*), AVG(vote_average)
 FROM Movie` counts and averages where the rows are and draws the total as one row under its headings
-([F156](../features/shard-aggregates.md)). `LIST Posters` lists a bucket's live objects the same way, a page at a
-time, each its path, size, ETag, modified time and content type ([F160](../features/shql-list.md)). `SCAN Reading
+([F156](../features/shard-aggregates.md)). ~~`LIST Posters` lists a bucket's live objects the same way, a page at a
+time~~ `LIST Posters` [browses a bucket](#browsing-a-bucket) as a tree since 2026-12-23, and `LIST Posters LIMIT 100` lists its live objects the
+same way as a scan, a page at a time, each its path, size, ETag, modified time and content type ([F160](../features/shql-list.md)). `SCAN Reading
 UNDER sensor = 7 FROM day = 100` reads a declared order's placement value in its order the same way, 200 entries a
 page, or whole rows with `ROWS` ([F169](../features/shql-ordered-scan.md)).
 
@@ -885,7 +889,7 @@ alignment on wide characters.~~ The rows are drawn in a grid of cells since 2026
 
 ### The grid
 
-An answer's rows, whether a `SELECT`'s, a `SCAN`'s, an aggregate's or a `LIST`'s, are cells under a
+An answer's rows, whether a `SELECT`'s, a `SCAN`'s, an aggregate's or a limited `LIST`'s, are cells under a
 cursor ([`Grid`](code:shoalctl/src/components/tab/grid.rs::Grid), `shoalctl/src/components/tab/grid.rs`). Text, which is a cluster tab's frames and an
 answer with no rows in it, is still scrolled by its lines.
 
@@ -913,6 +917,47 @@ answer with no rows in it, is still scrolled by its lines.
   rows](#inserting-and-deleting-rows)).
 - **A scan's next page is asked for once**, however often the cursor is sent past the last row before it
   comes. The rows of the query before stay up, the title saying what is being read, until its first page.
+
+### Browsing a bucket
+
+Since 2026-12-23 a `LIST` with no `LIMIT` opens its bucket as a tree of its objects' paths, split on `/`, in place of
+rows ([`Browser`](code:shoalctl/src/components/tab/browser.rs::Browser)). A `LIST` with a `LIMIT` is still rows, paged as the cursor moves.
+
+```text
+Posters/genre-3/shelf-1/  100 objects, 106.7 KiB
+name                    objects      size ▼  modified (UTC)       created (UTC)        content type
+film-05713.png                      2.0 KiB  2026-12-23 03:02:36  2026-12-23 03:02:36  image/png
+film-01413.png                      2.0 KiB  2026-12-23 03:02:35  2026-12-23 03:02:35  image/png
+genre-3/shelf-1/film-05713.png
+```
+
+| Vim | Plain | Action |
+| --- | --- | --- |
+| `j` / `k` / `Down` / `Up` | `Down` / `Up` | Move to the next or previous entry |
+| `Enter` / `l` / `Right` | `Enter` / `Right` | Open the directory under the cursor |
+| `h` / `Left` / `Backspace` | `Left` / `Backspace` | Go up to the directory this is in, the cursor back on the one left |
+| `s` | `Space s` | Sort by the next column |
+| `S` | `Space r` | Reverse the sort |
+| `m` | `Space m` | Read more of a paused listing |
+
+- **One directory is shown at a time.** The first line says where it is, and how many objects are under it at any depth
+  and their bytes. The last is the whole path under the cursor.
+- **A directory counts everything under it**, and its modified time is the latest of theirs. It has no created time or
+  type, so sorted by either, directories are by name. Directories come before objects whichever way the sort goes.
+- **It says `incomplete` until it is not.** A listing has no order or prefix, so the whole bucket is read to know what one
+  directory holds. The tree can be walked meanwhile, its counts being of what has been read. A listing cancelled or
+  refused part way keeps its tree and still says so.
+- **It pauses each 1,000,000 objects** ([`BUCKET_PAUSE`](code:shoalctl/src/components/tab/browser.rs::BUCKET_PAUSE)), since every object read is held in memory, until the key it
+  names reads the next million.
+- **The cursor stays on its entry** as more are read before it, and as the sort changes.
+- **Every path is itself.** `a//b`, `/a`, `a/` and `a` are four objects: an empty name is drawn `(no name)`, and the last line
+  has the path as it is.
+
+A million made-up objects took 87 MiB in 1,000 directories and 53 MiB in one. Taking in 10,000 more held up the UI for
+4 ms at most in the first and 100 ms in the second, whose million entries are all on show and sorted again each time
+(jove, 2026-12-23, one run of a throwaway test at `opt-level` 1, with no node).
+
+`cargo run -p tmdb-dataset --example bucket_browser` opens the UI on a node of its own with 10,000 objects in 100 directories.
 
 ## Known rough edges
 
@@ -954,7 +999,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ 35 tests, `grid.rs`, 11, and `scan_view.rs`, 2, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ 13, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -989,8 +1034,10 @@ rows.
   name a partition key; `SCAN <table> [WHERE <filter fields>] [LIMIT n]` browses a table a page at a
   time since [F146](../features/shql-scan.md), on a standalone node. ~~Its paging has not been driven
   by hand yet.~~ Its paging was driven by hand on one on 2026-12-22, 6,000 rows to their last. An aggregate's `SCAN` is folded whole before its total is drawn, with no running total
-  ([F156](../features/shard-aggregates.md)). `LIST <bucket> [LIMIT n]` browses a bucket the same way since
-  [F160](../features/shql-list.md), its paging not driven by hand, and neither is completed. An
+  ([F156](../features/shard-aggregates.md)). ~~`LIST <bucket> [LIMIT n]` browses a bucket the same way since
+  [F160](../features/shql-list.md)~~ `LIST <bucket> LIMIT n` pages through a bucket the same way since [F160](../features/shql-list.md), its paging not
+  driven by hand, and `LIST <bucket>` opens [its tree](#browsing-a-bucket) since 2026-12-23, driven by hand on a standalone node over 10,000
+  objects. No `SCAN` or `LIST` is completed. An
   ordered `SCAN <table> UNDER ..` pages a declared order's placement value the same way since
   [F169](../features/shql-ordered-scan.md), 200 entries or rows a page, uncompleted and undriven by hand too.
 - ~~Dead `next`/`prev` methods.~~ ~~The query round trip blocks the UI despite being spawned.~~ Neither since 2026-12-22.

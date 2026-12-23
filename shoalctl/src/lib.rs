@@ -110,6 +110,17 @@ pub enum AppEvent<S: QuerySupport> {
         /// Whether the scan has ended
         done: bool,
     },
+    /// Objects of a bucket a tab browses, or why its listing ended
+    BucketPage {
+        /// The tab
+        tab_id: Uuid,
+        /// The listing's own flag, which tells its pages from those of whatever the tab ran before
+        alive: Arc<std::sync::atomic::AtomicBool>,
+        /// The objects read since the last of these, or the refusal that ended the listing
+        objects: Result<Vec<shoal::client::ListedObject>, String>,
+        /// How far the listing has got
+        state: components::ListingState,
+    },
     /// What came of the update an edited row was sent
     EditOutcome {
         /// The tab
