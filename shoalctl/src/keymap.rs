@@ -97,6 +97,7 @@ actions! {
     DetailDown, "detail_down", "Scroll the row shown whole down";
     DetailUp, "detail_up", "Scroll the row shown whole up";
     FilterByValue, "filter_by_value", "Scan for the rows with this value";
+    CountByValue, "count_by_value", "Count the rows with this value";
     ReadPartition, "read_partition", "Read the partition with this key";
     ReadNextRows, "read_next_rows", "Read the partition's rows after this one";
     ReadInOrder, "read_in_order", "Read on from this row in its table's order";
@@ -136,6 +137,7 @@ actions! {
     FocusSidebar, "focus_sidebar", "Go to the schema";
     LeaveSidebar, "leave_sidebar", "Leave the schema";
     OpenEntry, "open_entry", "Open the table or the bucket";
+    CountEntry, "count_entry", "Count the table's rows";
     UnfoldEntry, "unfold_entry", "Show what the table holds";
     FoldEntry, "fold_entry", "Hide what the table holds";
     ClearFilter, "clear_filter", "Clear the filter, or leave the schema";
@@ -581,6 +583,7 @@ const SHARED: &[PresetBinding] = &[
     (Context::Sidebar, Action::UnfoldEntry, &["right"]),
     (Context::Sidebar, Action::FoldEntry, &["left"]),
     (Context::Sidebar, Action::OpenEntry, &["enter"]),
+    (Context::Sidebar, Action::CountEntry, &["ctrl-t"]),
     (Context::Sidebar, Action::DeleteBefore, &["backspace"]),
     (Context::Sidebar, Action::ClearFilter, &["esc"]),
     (Context::Sidebar, Action::LeaveSidebar, &["tab"]),
@@ -620,6 +623,7 @@ const VIM: &[PresetBinding] = &[
     (Context::Grid, Action::DetailDown, &["J"]),
     (Context::Grid, Action::DetailUp, &["K"]),
     (Context::Grid, Action::FilterByValue, &["f f"]),
+    (Context::Grid, Action::CountByValue, &["f c"]),
     (Context::Grid, Action::ReadPartition, &["f p"]),
     (Context::Grid, Action::ReadNextRows, &["f n"]),
     (Context::Grid, Action::ReadInOrder, &["f o"]),
@@ -678,6 +682,7 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Grid, Action::DetailDown, &["alt-down"]),
     (Context::Grid, Action::DetailUp, &["alt-up"]),
     (Context::Grid, Action::FilterByValue, &["space f f"]),
+    (Context::Grid, Action::CountByValue, &["space f c"]),
     (Context::Grid, Action::ReadPartition, &["space f p"]),
     (Context::Grid, Action::ReadNextRows, &["space f n"]),
     (Context::Grid, Action::ReadInOrder, &["space f o"]),

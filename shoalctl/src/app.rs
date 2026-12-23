@@ -573,6 +573,7 @@ where
             // back to the results, the filter having nothing left to clear
             Action::LeaveSidebar | Action::ClearFilter => self.sidebar_focused = false,
             Action::OpenEntry => self.open_entry(),
+            Action::CountEntry => self.count_entry(),
             // switch between modes
             Action::EnterInsert => self.mode = Mode::Insert,
             Action::LeaveInsert => self.mode = Mode::Normal,
@@ -637,7 +638,11 @@ where
                 self.transfers.clear_ended();
             }
             // ask the query the cell under the cursor implies, in a tab of its own
-            Action::FilterByValue | Action::ReadPartition | Action::ReadNextRows | Action::ReadInOrder => {
+            Action::FilterByValue
+            | Action::CountByValue
+            | Action::ReadPartition
+            | Action::ReadNextRows
+            | Action::ReadInOrder => {
                 let opened = self.tabs.get_active_mut().zip(Drill::of(action)).and_then(|(tab, drill)| tab.drill(drill));
                 if let Some(opened) = opened {
                     self.open_statement(opened);
@@ -971,6 +976,13 @@ where
     /// Open what the sidebar's cursor is on
     fn open_entry(&mut self) {
         if let Some(opened) = self.sidebar.under_cursor() {
+            self.open_statement(opened);
+        }
+    }
+
+    /// Count the rows of the table that the sidebar's cursor is in, if it is in one
+    fn count_entry(&mut self) {
+        if let Some(opened) = self.sidebar.count_under_cursor() {
             self.open_statement(opened);
         }
     }
@@ -1464,6 +1476,7 @@ where
                     // its foot names the keys as the user has them bound
                     let keys = SidebarKeys {
                         open: self.key_of(Context::Sidebar, Action::OpenEntry),
+                        count: self.key_of(Context::Sidebar, Action::CountEntry),
                         unfold: self.key_of(Context::Sidebar, Action::UnfoldEntry),
                         leave: self.key_of(Context::Sidebar, Action::ClearFilter),
                     };

@@ -412,6 +412,7 @@ And these ask [the query a value implies](#from-a-value-to-a-query), in a tab of
 | Vim | Plain | Action |
 | --- | --- | --- |
 | `f f` | `Space f f` | Scan for the rows with this value of a filter field |
+| `f c` | `Space f c` | Count the rows with this value of a filter field |
 | `f p` | `Space f p` | Read the partition with this key |
 | `f n` | `Space f n` | Read the partition's rows after this one |
 | `f o` | `Space f o` | Read on from this row in its table's declared order |
@@ -1045,6 +1046,7 @@ long count looked like a hang.~~ Since 2026-12-23 the total is drawn again at ea
 │56% · 852,105 rows · 13 pages · 342,509 rows/s · 2.4s · this node ×13
 ```
 
+- **A key writes a count**: [`Ctrl-t`](#the-schemas-sidebar) on a table in the sidebar, and [`f c`](#from-a-value-to-a-query) on a filter value.
 - **The line under the total says how much it is of**: `running total` until the table is read, then `final total`. It is
   `partial total, cancelled` after `Ctrl-c`, and `partial total, refused:` with the refusal's name if a page was refused, the total got to left up.
 - **The line below is [a scan's](#paging-a-scan)**, with how long pages have been read for as well. Its rows are those counted, so with a
@@ -1094,6 +1096,7 @@ Since 2026-12-23 `Space b` shows every table and bucket of the schema beside the
 │   keywords              Vec<Strin│
 │48,102 partitions, 11.2 MiB       │
 │read 3s ago                       │
+│ctrl-t counts                     │
 │enter opens, right more, esc out  │
 └──────────────────────────────────┘
 ```
@@ -1104,6 +1107,7 @@ Since 2026-12-23 `Space b` shows every table and bucket of the schema beside the
 | `Up` / `Down` | Move to the previous or next line |
 | `Right` / `Left` | Show or hide what the table holds |
 | `Enter` | Open what is under the cursor |
+| `Ctrl-t` | Count the rows of the table under the cursor |
 | `Backspace` | Delete the filter's last character |
 | `Esc` | Clear the filter, or with none leave the sidebar |
 | `Tab` | Leave the sidebar, its filter kept |
@@ -1118,6 +1122,9 @@ The keys are the same in both presets. A click goes to a line, and the wheel mov
   sidebar has its type and roles in the foot.
 - **Opening writes the statement into the query box and runs it**: `SCAN <table>` for a table, or a column or a projection
   of it, and `LIST <bucket>` for a bucket, which opens [its tree](#browsing-a-bucket).
+- **`Ctrl-t` counts a table's rows** from any line of it, by the statement `SCAN COUNT(*) FROM <table>`, opened and run the same way
+  ([`Sidebar::count_under_cursor`](code:shoalctl/src/components/sidebar.rs::Sidebar::count_under_cursor)). The total [moves as it
+  runs](#an-aggregates-running-total). A bucket has no such statement, so its line's foot does not name the key.
 - **A declared order's scan is written and not run**, since it needs a value for each field that places a partition:
   `SCAN Reading UNDER sensor = `, the cursor where the first goes.
 - **It opens in a tab of its own**, named after the table or the bucket, unless nothing was typed or run in the active one yet.
@@ -1155,12 +1162,17 @@ the overlay lists the queries that this cell can be asked. For a row of `Credit`
 | Key | On | What it runs |
 | --- | --- | --- |
 | `f f` | a filter field | `SCAN Credit WHERE job = 'Director'` |
+| `f c` | a filter field | `SCAN COUNT(*) FROM Credit WHERE job = 'Director'` |
 | `f p` | the partition key | `SELECT * FROM Credit WHERE person = 'Peter O''Toole'` |
 | `f n` | the sort key | `SELECT * FROM Credit WHERE person = 'Peter O''Toole' AND title > 'Movie 016' LIMIT 4` |
 | `f o` | a field that places or orders a [declared order](../features/declared-order.md) | `SCAN Rating UNDER movie = 1 FROM day = 5` |
 
 - **It runs in a tab of its own**, named after the table, with the statement in its query box to be read, changed and run
   again. The tab it was asked from keeps its rows, its staged edits and its scan.
+- **`f c` has the nodes count.** Only the total comes back, [drawn as it runs](#an-aggregates-running-total), and the statement can be
+  edited into a `SUM` or any other aggregate. How many of the rows already loaded have a value is
+  [a selected column's summary](#a-selected-columns-summary). A partition's rows cannot be counted so yet, since aggregates
+  [fold scans alone](../appendix/todos.md#a-partitions-totals-folded-on-its-shard).
 - **`f n` reads as many rows as the statement its row came from**: the `LIMIT` that ran, whatever the query box has said since,
   and none where there was none, which reads the rest of the partition.
 - **A partition key of several fields is named whole** by `f p` and `f n`, from any of its fields, with the row's own values:

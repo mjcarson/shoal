@@ -133,8 +133,9 @@ const FILM: [&str; 7] = ["id", "title", "year", "adult", "tagline", "genres", "r
 const ALIEN: [&str; 7] = ["348", "\"It's \\\"Alien\\\"\"", "-1979", "true", "None", "[\"Horror\"]", "117"];
 
 /// What the overlay says of each query a cell may be asked, beside the key that asks it
-const OFFERS: [(&str, &str); 4] = [
+const OFFERS: [(&str, &str); 5] = [
     ("f", "Scan for the rows with this value"),
+    ("c", "Count the rows with this value"),
     ("p", "Read the partition with this key"),
     ("n", "Read the partition's rows after this one"),
     ("o", "Read on from this row in its table's order"),
@@ -312,6 +313,27 @@ async fn a_filter_value_is_scanned_for() {
     }
 }
 
+/// A filter field's value has its rows counted by the nodes, in a tab of its own that holds the statement
+#[tokio::test]
+async fn a_filter_value_is_counted() {
+    for (on, query) in [
+        ("title", "SCAN COUNT(*) FROM Film WHERE title = 'It''s \"Alien\"'"),
+        ("year", "SCAN COUNT(*) FROM Film WHERE year = -1979"),
+        ("adult", "SCAN COUNT(*) FROM Film WHERE adult = true"),
+        ("tagline", "SCAN COUNT(*) FROM Film WHERE tagline = null"),
+    ] {
+        let mut app = over("Film", &FILM, &ALIEN, on).await;
+        keys(&mut app, "fc");
+        ran(&app, query, "Film");
+        // it is an aggregate, so no row is read to be counted here
+        assert!(DrillDbClient::parse_scan(query).is_ok_and(|scan| scan.aggregate.is_some()));
+    }
+    // a partition is named by no WHERE of a scan
+    let mut app = over("Film", &FILM, &ALIEN, "id").await;
+    keys(&mut app, "fc");
+    assert_eq!(refused(&app), "'id' has role partition: only a filter field's value can be counted by");
+}
+
 /// A partition key's value reads its partition
 #[tokio::test]
 async fn a_partition_key_is_selected() {
@@ -391,7 +413,7 @@ async fn an_action_that_does_not_fit_is_not_offered() {
     let (credit, reading) = (["person", "year"], ["site", "sensor", "day", "level"]);
     let cells: [(&str, &[&str], &[&str], &str, &str); 9] = [
         ("Film", &FILM, &ALIEN, "id", "p"),
-        ("Film", &FILM, &ALIEN, "title", "f"),
+        ("Film", &FILM, &ALIEN, "title", "fc"),
         ("Film", &FILM, &ALIEN, "runtime", ""),
         ("Credit", &credit, &["\"a\"", "1"], "person", "p"),
         ("Credit", &credit, &["\"a\"", "1"], "year", "n"),
@@ -428,15 +450,22 @@ async fn the_plain_preset_asks_the_same() {
     plain.query_focused = false;
     first(&mut plain).show_rows("Film", &FILM, vec![ALIEN.iter().map(ToString::to_string).collect()]);
     (0..2).for_each(|_| assert!(plain.tabs.act(Action::MoveRight)));
-    assert_eq!(offered(&mut plain, " f"), "f");
+    assert_eq!(offered(&mut plain, " f"), "fc");
     keys(&mut plain, " ff");
     ran(&plain, "SCAN Film WHERE year = -1979", "Film");
+    // and its count, from rows of its own
+    let mut plain = App::with_keymap(client().await, Keymap::new(&config).expect("the preset is refused"));
+    plain.query_focused = false;
+    first(&mut plain).show_rows("Film", &FILM, vec![ALIEN.iter().map(ToString::to_string).collect()]);
+    (0..2).for_each(|_| assert!(plain.tabs.act(Action::MoveRight)));
+    keys(&mut plain, " fc");
+    ran(&plain, "SCAN COUNT(*) FROM Film WHERE year = -1979", "Film");
 }
 
 /// What SHQL has no words for, and what the answer does not show, is refused by name and opens nothing
 #[tokio::test]
 async fn what_shql_cannot_name_is_refused_by_name() {
-    let cells: [(&str, &[&str], &[&str], &str, &str, &str); 8] = [
+    let cells: [(&str, &[&str], &[&str], &str, &str, &str); 9] = [
         // a key of several fields that the answer shows in part
         ("Reading", &["site", "day"], &["\"a\"", "2"], "site", "fp", "does not show 'sensor'"),
         ("Shelf", &["aisle", "item"], &["1", "\"a\""], "item", "fn", "does not show 'warehouse'"),
@@ -445,6 +474,7 @@ async fn what_shql_cannot_name_is_refused_by_name() {
         ("Credit", &["year"], &["1979"], "year", "fn", "does not show 'person'"),
         ("Reading", &["site", "day"], &["\"a\"", "2"], "day", "fo", "does not show 'sensor'"),
         ("Film", &FILM, &ALIEN, "genres", "ff", "'genres' holds a list or a map"),
+        ("Film", &FILM, &ALIEN, "genres", "fc", "'genres' holds a list or a map"),
         // a value that is none of its field's type is never written as one
         ("Film", &["id"], &["Odd { a: 1 }"], "id", "fp", "'id' holds a value that cannot be written"),
         ("Film", &["id"], &["\"348\""], "id", "fp", "'id' holds a value that cannot be written"),

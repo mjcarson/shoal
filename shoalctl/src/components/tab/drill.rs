@@ -1,4 +1,4 @@
-//! The queries a cell of a grid implies: the rows that have its value, its partition, or the rows after its own
+//! The queries a cell of a grid implies: the rows that have its value or how many there are, its partition, or the rows after its own
 //!
 //! Nothing here draws or sends anything. An action on a cell is a statement written out of what its row shows, for the
 //! query box to hold and run. A value is read back out of its debug text by [`read_debug`], and one that cannot be is
@@ -20,6 +20,8 @@ use crate::keymap::Action;
 pub enum Drill {
     /// Every row with this value of a filter field
     Filter,
+    /// How many rows have this value of a filter field, which the nodes count
+    Count,
     /// The partition with this row's key, every field of it
     Partition,
     /// The rows of this row's partition past its sort key
@@ -57,6 +59,7 @@ impl Drill {
     pub fn of(action: Action) -> Option<Self> {
         match action {
             Action::FilterByValue => Some(Drill::Filter),
+            Action::CountByValue => Some(Drill::Count),
             Action::ReadPartition => Some(Drill::Partition),
             Action::ReadNextRows => Some(Drill::NextRows),
             Action::ReadInOrder => Some(Drill::Order),
@@ -78,6 +81,7 @@ impl Drill {
         // the role this needs of the cell, and what it is called
         let (has, needs) = match self {
             Drill::Filter => (info.has_role(ColumnRole::Filter), "only a filter field's value can be scanned for"),
+            Drill::Count => (info.has_role(ColumnRole::Filter), "only a filter field's value can be counted by"),
             Drill::Partition => (info.has_role(ColumnRole::Partition), "only a partition field's value names a partition"),
             Drill::NextRows => (info.has_role(ColumnRole::Sort), "only a sort field's value has rows after it"),
             Drill::Order => (
@@ -162,6 +166,7 @@ impl Drill {
         let cell = grid.columns[at].name.as_str();
         let query = match self {
             Drill::Filter => format!("SCAN {table} WHERE {}", compared(cell, "=")?),
+            Drill::Count => format!("SCAN COUNT(*) FROM {table} WHERE {}", compared(cell, "=")?),
             Drill::Partition => format!("SELECT * FROM {table} WHERE {}", partition()?),
             Drill::NextRows => {
                 // the row's partition, then the end of what was read of it
@@ -175,7 +180,7 @@ impl Drill {
         };
         // whatever else SHQL cannot take of it is said here, over the rows, rather than in a tab opened for nothing
         let bound = match self {
-            Drill::Filter => S::parse_scan(&query).map(drop),
+            Drill::Filter | Drill::Count => S::parse_scan(&query).map(drop),
             Drill::Partition | Drill::NextRows => S::parse(&query).map(drop),
             Drill::Order => S::parse_ordered(&query).map(drop),
         };

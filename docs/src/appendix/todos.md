@@ -4142,6 +4142,14 @@ that a client folds by key, bounded by the groups a page may carry before it end
 page (HyperLogLog's registers fold by their greatest); and `COUNT(field)`, the rows that had a value for an optional
 field, is already each term's `counted`, which SHQL has no spelling for. None is asked for yet.
 
+## A partition's totals, folded on its shard
+
+`SELECT COUNT(*) FROM t WHERE <partition key>`, and its sums, leasts and greatests. [F156](../features/shard-aggregates.md) folds
+scans alone, so a partition's rows are counted only by reading them all to the client. shoalctl was to do that for its count of a
+partition, and the user chose a statement the server answers instead (2026-12-23), so its
+[`f c`](../operations/shoalctl.md#from-a-value-to-a-query) is offered on a filter field alone until then. A node of an older build
+cannot answer one, so it probably needs a wire of its own.
+
 ## An aggregate's total in its token
 
 Left out of F156. An aggregate's checkpoint covers exactly the pages folded, but its token carries no total, so a

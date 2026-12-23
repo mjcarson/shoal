@@ -2445,7 +2445,7 @@ cargo test -p tmdb-dataset --test shoalctl_uploads
 cargo test -p shoalctl --test deletes
 cargo test -p shoalctl --lib browser
 cargo test -p tmdb-dataset --test shoalctl_deletes
-# the schema's sidebar (2026-12-23): over a listener that answers nothing, and the TMDB schema's, which needs no node. By hand,
+# the schema's sidebar (2026-12-23), and a table counted from it: over a listener that answers nothing, and the TMDB schema's, which needs no node. By hand,
 # `space b` in the example above
 cargo test -p shoalctl --test sidebar
 cargo test -p tmdb-dataset --test shoalctl_sidebar
@@ -2454,7 +2454,7 @@ cargo test -p tmdb-dataset --test shoalctl_sidebar
 cargo test -p shoalctl --lib figures
 cargo test -p shoalctl --test figures
 cargo test -p shoal --test cluster_fixture -- a_followers_client_reads_the_leaders_figures_signed_in
-# the queries a cell implies (2026-12-23): what each writes and binds to, its `LIMIT`, the tab it runs in, and which cells the
+# the queries a cell implies, a count among them (2026-12-23): what each writes and binds to, its `LIMIT`, the tab it runs in, and which cells the
 # overlay offers it on, over a listener that answers nothing
 cargo test -p shoalctl --test drill
 # a scan's pages over a stub node that answers each with no rows (2026-12-23): when each says it came (item 502), and a

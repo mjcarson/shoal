@@ -322,6 +322,7 @@ fn every_key_handled_today_reaches_its_action() {
         (Context::Sidebar, Right, none, Action::UnfoldEntry),
         (Context::Sidebar, Left, none, Action::FoldEntry),
         (Context::Sidebar, Enter, none, Action::OpenEntry),
+        (Context::Sidebar, Char('t'), control, Action::CountEntry),
         (Context::Sidebar, Backspace, none, Action::DeleteBefore),
         (Context::Sidebar, Esc, none, Action::ClearFilter),
         (Context::Sidebar, Tab, none, Action::LeaveSidebar),

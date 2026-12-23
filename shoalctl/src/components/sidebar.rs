@@ -20,7 +20,7 @@ use crate::figures::{Figures, Holding};
 use crate::keymap::Action;
 
 /// The lines the sidebar draws around its entries: its borders, its filter and its foot
-const CHROME: u16 = 6;
+const CHROME: u16 = 7;
 
 /// How far below the top of the sidebar its first entry is drawn, under its border and its filter
 const HEAD: u16 = 2;
@@ -30,6 +30,8 @@ const HEAD: u16 = 2;
 pub struct SidebarKeys {
     /// The key that opens what is under the cursor
     pub open: Option<String>,
+    /// The key that counts a table's rows
+    pub count: Option<String>,
     /// The key that unfolds a table
     pub unfold: Option<String>,
     /// The key that clears the filter, then leaves
@@ -430,6 +432,19 @@ impl Sidebar {
         })
     }
 
+    /// The statement that counts the rows of the table the cursor is in, on whichever line of it
+    ///
+    /// None counts a bucket's objects, whose line has how many there are already.
+    #[must_use]
+    pub fn count_under_cursor(&self) -> Option<Opened> {
+        let (at, ..) = self.lines().get(self.cursor).copied()?;
+        let Entry { name, kind, .. } = &self.entries[at];
+        // the nodes count them, and only the total comes back
+        let query = format!("SCAN COUNT(*) FROM {name}");
+        matches!(kind, Kind::Table { .. })
+            .then(|| Opened { label: (*name).to_owned(), cursor: query.len(), query, runs: true })
+    }
+
     /// What the foot says of the line under the cursor, which may be wider than the sidebar
     fn detail(&self) -> String {
         let Some((at, part, _)) = self.lines().get(self.cursor).copied() else {
@@ -523,6 +538,9 @@ impl Sidebar {
         lines.resize(self.height + 1, Line::default());
         lines.push(Line::raw(self.detail()));
         lines.push(Line::styled(self.figures.standing(), dim));
+        // a line of its own, since a sidebar of the default width has no room for it beside the others
+        let count = keys.count.as_ref().filter(|_| self.count_under_cursor().is_some());
+        lines.push(Line::styled(count.map(|key| format!("{key} counts")).unwrap_or_default(), dim));
         let named = [(&keys.open, "opens"), (&keys.unfold, "more"), (&keys.leave, "out")];
         let said: Vec<String> =
             named.iter().filter_map(|(key, does)| Some(format!("{} {does}", key.as_ref()?))).collect();

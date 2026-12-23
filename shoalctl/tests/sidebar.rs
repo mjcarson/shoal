@@ -277,6 +277,44 @@ async fn opening_a_table_scans_it_and_a_bucket_lists_it() {
     assert_eq!((app.tabs.tabs.len(), active(&app)), (3, ("SCAN Credit", "Credit")));
 }
 
+/// A table is counted from any line of it, by a statement left in the query box, and a bucket is not
+#[tokio::test]
+async fn counting_a_table_runs_its_count() {
+    let count = |app: &mut App<SideDbClient>| {
+        app.handle_event(Event::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)));
+    };
+    let hint = |app: &mut App<SideDbClient>| place(&drawn(app, 120, 24), "ctrl-t counts");
+    let mut app = ui().await;
+    keys(&mut app, " b");
+    assert!(hint(&mut app).is_some());
+    count(&mut app);
+    assert_eq!((app.tabs.tabs.len(), active(&app)), (1, ("SCAN COUNT(*) FROM Film", "Film")));
+    assert!(app.tabs.tabs[0].elapsed().is_some() && app.tabs.tabs[0].error.is_none());
+    assert!(!app.sidebar_focused && !app.query_focused);
+    // a column's line counts its table, and so does an order's, each beside the count still running
+    press(&mut app, KeyCode::Tab);
+    keys(&mut app, "reading");
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Down);
+    count(&mut app);
+    press(&mut app, KeyCode::Tab);
+    (0..3).for_each(|_| press(&mut app, KeyCode::Down));
+    assert!(app.sidebar.listed()[app.sidebar.cursor()].contains("order: "));
+    count(&mut app);
+    assert_eq!(app.tabs.tabs.len(), 3);
+    for tab in &app.tabs.tabs[1..] {
+        assert_eq!((tab.query.as_str(), tab.label.as_str()), ("SCAN COUNT(*) FROM Reading", "Reading"));
+        assert!(tab.elapsed().is_some() && tab.error.is_none());
+    }
+    // no statement counts a bucket's objects, so its line offers none and the key neither runs nor types anything
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Esc);
+    keys(&mut app, "poster");
+    assert!(hint(&mut app).is_none());
+    count(&mut app);
+    assert_eq!((app.tabs.tabs.len(), app.sidebar_focused, app.sidebar.filter()), (3, true, "poster"));
+}
+
 /// A declared order is offered as its ordered scan, written up to the first value it needs and not run
 #[tokio::test]
 async fn opening_an_order_writes_its_scan_and_runs_nothing() {
