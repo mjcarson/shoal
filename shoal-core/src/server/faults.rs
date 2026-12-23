@@ -1673,6 +1673,74 @@ pub fn piece_decodes_stretched() -> u64 {
     PIECE_DECODES_STRETCHED.load(Ordering::Acquire)
 }
 
+/// The rows a piece of an evicted tree frees that a test set in place of the shard's own, zero for none
+static FREE_PIECE_ROWS: AtomicU64 = AtomicU64::new(0);
+
+/// Have every piece of an evicted tree free a test's number of rows, or the shard's own again
+/// ([O229](../../../docs/src/appendix/optimizations.md#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop))
+///
+/// A test's partition holds a few thousand rows, where a 64 MiB one holds about 160,000, so it frees them a hundred
+/// at a time to be freed in as many pieces as a large one is. Process wide, so a test that sets it runs in a binary
+/// of its own.
+///
+/// # Arguments
+///
+/// * `rows` - The rows a piece frees, none for the shard's own
+pub fn set_free_piece_rows(rows: Option<usize>) {
+    FREE_PIECE_ROWS.store(rows.map_or(0, |rows| rows as u64), Ordering::Release);
+}
+
+/// The rows a piece of an evicted tree frees that a test set, if it set any: one load
+#[must_use]
+pub fn free_piece_rows() -> Option<usize> {
+    match FREE_PIECE_ROWS.load(Ordering::Acquire) {
+        0 => None,
+        rows => Some(usize::try_from(rows).unwrap_or(usize::MAX)),
+    }
+}
+
+/// How long a test has every piece of an evicted tree spin on its thread's cpu, zero for not at all
+static FREE_PIECE_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// How many pieces of evicted trees a test's stretch has lengthened
+static FREE_PIECES_STRETCHED: AtomicU64 = AtomicU64::new(0);
+
+/// Lengthen every piece of an evicted tree's freeing, on the thread's own cpu, or stop
+/// ([O229](../../../docs/src/appendix/optimizations.md#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop))
+///
+/// A piece's stretch stands for freeing that many rows of a large partition, wherever they are freed, so a test sees
+/// whether an eviction holds its shard for one piece or for the whole tree. Process wide, so a test that stretches
+/// them runs in a binary of its own.
+///
+/// # Arguments
+///
+/// * `stretch` - How long each piece spins, none to stop
+pub fn stretch_free_pieces(stretch: Option<std::time::Duration>) {
+    // zero is none, so no piece reads a stretch that was never set
+    let nanos = stretch.map_or(0, |time| u64::try_from(time.as_nanos()).unwrap_or(u64::MAX));
+    FREE_PIECE_NANOS.store(nanos, Ordering::Release);
+}
+
+/// Lengthen a piece of an evicted tree's freeing as a test asked: nothing, at one load, unless one did, and counted
+/// when it did
+pub fn stretch_free_piece() {
+    // nothing stretched: one load
+    let nanos = FREE_PIECE_NANOS.load(Ordering::Acquire);
+    if nanos == 0 {
+        return;
+    }
+    // on the thread's own cpu until it has spent the time, as the frees it stands for would
+    spin_on_cpu(nanos);
+    FREE_PIECES_STRETCHED.fetch_add(1, Ordering::AcqRel);
+}
+
+/// How many pieces of evicted trees a test's stretch has lengthened since the process began
+#[must_use]
+pub fn free_pieces_stretched() -> u64 {
+    // one load
+    FREE_PIECES_STRETCHED.load(Ordering::Acquire)
+}
+
 /// The parts of a walk page's work off its loop whose polls a test may lengthen
 /// ([Resolved #375](../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md))
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

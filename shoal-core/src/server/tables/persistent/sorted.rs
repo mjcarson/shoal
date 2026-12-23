@@ -5203,6 +5203,8 @@ where
                 *self.memory_usage.borrow_mut() = decreased;
                 self.lru.borrow_mut().pop(&(self.table_name, victim));
                 evicted += 1;
+                // its tree freed on the shard's own task a piece a poll if it is a large loaded one (O229)
+                free_evicted(partition, size);
             }
         }
         // a read in flight for a covered partition would land with the old generation
@@ -5351,6 +5353,9 @@ where
                 *self.memory_usage.borrow_mut() = decreased;
                 // track what this pass freed independently of the shards counter
                 removed += size;
+                // its tree freed on the shard's own task a piece a poll if it is a large loaded one, where it was
+                // dropped here in one call (O229)
+                free_evicted(partition, size);
             }
         }
         // and the index's buckets, once most of a tablet's are empty
@@ -5499,6 +5504,29 @@ where
         records.push(bytes);
     }
     Ok(records)
+}
+
+/// Free an evicted partition: a loaded one past a piece of rows on its shard's freeing task, a piece a poll, and a
+/// smaller one or a copy held in place where it is
+/// ([O229](../../../../docs/src/appendix/optimizations.md#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop))
+///
+/// A deserialized 64 MiB partition's tree held its shard's loop about 30 ms dropped in one call. A copy held in
+/// place frees only its read buffers, and a tree of a piece's rows is one piece.
+///
+/// # Arguments
+///
+/// * `partition` - The evicted partition
+/// * `size` - What its rows were counted at, which the shard's counter has already given up
+fn free_evicted<R: ShoalSortedTable + 'static>(partition: MaybeLoaded<SortedPartition<R>>, size: usize)
+where
+    R::Sort: 'static,
+{
+    // a loaded tree past a piece's rows is handed over whole, the rest of its partition dropped here
+    if let MaybeLoaded::Loaded { mut partition, .. } = partition {
+        if partition.rows.len() > crate::server::memory::free_piece_rows() {
+            crate::server::memory::free_in_pieces(std::mem::take(&mut partition.rows).into_iter(), size);
+        }
+    }
 }
 
 /// A sorted partition held where it lies, deserialized whole: every record's rows joined in sort

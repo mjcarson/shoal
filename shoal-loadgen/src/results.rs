@@ -366,6 +366,19 @@ pub struct MemberMemory {
     /// Checks that put their eviction off to the next for a payment they began
     #[serde(default, skip_serializing_if = "is_zero")]
     pub owed_deferrals: u64,
+    /// Loaded partitions' trees its shards' evictions freed a piece a poll on their own task, since the node started
+    /// ([O229](../../docs/src/appendix/optimizations.md#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop))
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub freed_trees: u64,
+    /// What those trees' rows were counted at when they were evicted
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub freed_bytes: u64,
+    /// The pieces those trees were freed in, a poll each
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub freed_pieces: u64,
+    /// Checks that put their eviction off to the next while evicted trees were still being freed
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub freeing_deferrals: u64,
 }
 
 impl MemberMemory {

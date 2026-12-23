@@ -3627,6 +3627,9 @@ pub(super) struct Shard<D: ShoalDatabase> {
     /// check finds the node past its memory
     /// ([O219](../../../docs/src/appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget))
     owed: Rc<crate::server::memory::OwedPayment>,
+    /// This shard's freeing of the trees its evictions handed over, a piece a poll on a task of its own
+    /// ([O229](../../../docs/src/appendix/optimizations.md#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop))
+    freeing: Rc<crate::server::memory::Freeing>,
     /// Whether the last check that found the node past its memory put its eviction off for a payment, so
     /// the next one never does
     owed_deferred: bool,
@@ -3968,6 +3971,7 @@ where
             node_rows,
             evictions: crate::shared::protocol::stats::EvictionFigures::default(),
             owed: Rc::new(crate::server::memory::OwedPayment::default()),
+            freeing: Rc::new(crate::server::memory::Freeing::default()),
             owed_deferred: false,
             lru,
             bound: None,
@@ -4572,6 +4576,8 @@ where
     #[allow(clippy::future_not_send)]
     #[instrument(name = "Shard::init", skip_all, err(Debug))]
     async fn init(&mut self, should_shutdown: Arc<AtomicBool>) -> Result<(), ServerError> {
+        // the large trees this shard evicts are freed on a task of its own, a piece a poll (O229)
+        crate::server::memory::enable_freeing();
         // spawn our client listeners
         self.spawn_client_listener()?;
         // stand up the peer listener and links, on a cluster node, and the tablet groups
@@ -7727,6 +7733,11 @@ where
         let (pieces, bytes) = self.owed.take();
         self.evictions.owed_pieces += pieces;
         self.evictions.owed_bytes += bytes;
+        // and what the freeing of evicted trees freed since (O229)
+        let (pieces, trees, bytes) = self.freeing.take();
+        self.evictions.freed_pieces += pieces;
+        self.evictions.freed_trees += trees;
+        self.evictions.freed_bytes += bytes;
         // the shard's own rows past its own budget
         if *self.memory_usage.borrow() > self.memory_budget {
             return Some(MemoryPressure::Budget);
@@ -7750,6 +7761,14 @@ where
         if resident <= node_memory {
             // under it, so the next check past it may put its eviction off for a payment again
             self.owed_deferred = false;
+            return None;
+        }
+        // trees an earlier eviction handed over are still being freed a piece a poll, so the memory they hold is on
+        // its way back and nothing more is evicted for it: the check puts its eviction off to the next, unless the
+        // check before put one off, so a node that stays past its memory still evicts at every other check (O229)
+        if crate::server::memory::freeing() && !self.owed_deferred {
+            self.owed_deferred = true;
+            self.evictions.freeing_deferrals += 1;
             return None;
         }
         // what a purge budget left owed on this shard's thread goes back first, a piece a poll: memory the
@@ -7829,6 +7848,32 @@ where
         true
     }
 
+    /// Begin freeing the trees this shard's evictions handed over, a piece a poll on a task of its own in the medium
+    /// queue ([O229](../../../docs/src/appendix/optimizations.md#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop))
+    ///
+    /// A task already freeing frees what a later eviction adds, and none begins beside it. Where the task cannot be
+    /// spawned the trees are freed here, as every eviction freed them before O229.
+    fn begin_freeing(&mut self) {
+        use crate::server::memory;
+        // a task already freeing frees these too, and nothing queued needs none
+        if self.freeing.running() || !memory::freeing() {
+            return;
+        }
+        // marked begun before the spawn, which polls the task once before it returns
+        self.freeing.begin();
+        match glommio::spawn_local_into(memory::free_queued(self.freeing.clone()), self.medium_priority) {
+            Ok(task) => {
+                task.detach();
+            }
+            Err(error) => {
+                // freed where they stand
+                self.freeing.end();
+                memory::free_all_queued();
+                event!(Level::WARN, msg = "the freeing of this shard's evicted trees could not be spawned", shard = self.shard_id, ?error);
+            }
+        }
+    }
+
     /// Find partitions to evict, and count the pass under what began it (F104)
     ///
     /// # Arguments
@@ -7883,6 +7928,8 @@ where
             // evict this tables data
             self.tables.evict(table_name, victims);
         }
+        // the large trees those evictions handed over are freed a piece a poll, off this call (O229)
+        self.begin_freeing();
         // the pass, under what began it, for the node's figures and a capture's (F104)
         self.evictions
             .count(pressure, partitions, u64::try_from(freed).unwrap_or(u64::MAX));

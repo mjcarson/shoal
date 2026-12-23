@@ -715,6 +715,152 @@ async fn a_partition_an_apply_read_for_a_refused_write_stays_evictable() -> Resu
     Ok(())
 }
 
+/// Wait for a node's eviction lists to name at least so many partitions
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `partitions` - The partitions to wait for
+async fn wait_listed(pool: &ShoalPool<MergesDb>, partitions: u64) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        // every shard's list, summed
+        let listed = tokio::task::block_in_place(|| evictable_partitions(pool));
+        if listed >= partitions {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the eviction lists named {listed} partitions, never {partitions}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// An eviction of a loaded partition past a piece of rows frees its tree on its shard's own task, a piece a poll, so
+/// the shard answers a resident get between pieces, where its loop dropped the whole tree in one call
+/// ([O229](../../docs/src/appendix/optimizations.md#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop))
+#[tokio::test(flavor = "multi_thread")]
+async fn an_evicted_loaded_partition_is_freed_a_piece_at_a_time() -> Result<(), TestError> {
+    let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp_dir = utils::test_dir();
+    // a budget the cell fits in and the large document loaded does not, and an intent log that rotates at every
+    // write, so a write is merged and its partition listed at once
+    let mut conf = conf(&temp_dir);
+    conf.resources.memory = 256 << 10;
+    let latency = &mut conf.storage.default.filesystem.latency_sensitive;
+    *latency = latency.clone().intent_log_size(1);
+    archived(&conf).await?;
+    // nothing evicted until the large document and the cell are both listed, the document first
+    faults::hold_evictions(true);
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf.clone()).await?;
+    let client = Arc::new(client);
+    // one line inserted into the large document, which holds it loaded, listed once its write is merged
+    write_lines(&client, vec![line("big", BIG_LINES)]).await?;
+    wait_listed(&pool, 1).await;
+    // the cell read, and listed after it
+    assert_eq!(count(&client, LineGet::new(vec!["cell".to_owned()])).await?, CELL_LINES, "the cell's lines");
+    wait_listed(&pool, 2).await;
+    // each piece of the tree a hundred rows, stretched on the shard's cpu
+    faults::set_free_piece_rows(Some(100));
+    faults::stretch_free_pieces(Some(STRETCH));
+    let freed_before = faults::free_pieces_stretched();
+    let pieces = (BIG_LINES as u64 + 1).div_ceil(100);
+    // the evictions let go, which take the large document, the least recently listed, beside the cell's gets
+    let freeing = tokio::spawn(async move {
+        faults::hold_evictions(false);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while faults::free_pieces_stretched() - freed_before < pieces {
+            assert!(Instant::now() < deadline, "the evicted tree was never freed");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    let waits = cell_waits_beside(&client, &freeing).await?;
+    freeing.await.expect("the freeing's watch");
+    faults::stretch_free_pieces(None);
+    faults::set_free_piece_rows(None);
+    let stretched = faults::free_pieces_stretched() - freed_before;
+    // the cell still answers whole
+    let cell = count(&client, LineGet::new(vec!["cell".to_owned()])).await?;
+    stop(pool).await?;
+    assert_eq!(cell, CELL_LINES, "the cell's lines after the eviction");
+    assert_a_piece_at_a_time(&waits, stretched, STRETCH, "an eviction's free");
+    Ok(())
+}
+
+/// One figure of a node's evictions, every shard's summed
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `figure` - The figure's name
+fn eviction_figure(pool: &ShoalPool<MergesDb>, figure: &str) -> u64 {
+    use shoal::server::replication::ReadVerb;
+    // every shard's figures in one ask
+    pool.read_verb(None, ReadVerb::Evictions)
+        .expect("the shards answered")
+        .into_iter()
+        .map(|answer| answer.expect("a shard's evictions")[figure].as_u64().unwrap_or(0))
+        .sum()
+}
+
+/// A memory check that finds the node past its memory while an evicted tree is still being freed puts the eviction
+/// it would have made off to the next check, since the memory the tree holds is on its way back, and the shard counts
+/// the tree, its pieces and the check
+/// ([O229](../../docs/src/appendix/optimizations.md#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_while_an_evicted_tree_is_freed_puts_its_eviction_off() -> Result<(), TestError> {
+    let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp_dir = utils::test_dir();
+    // the timing row's settings: the cell fits, the large document loaded does not, every write merged at once
+    let mut conf = conf(&temp_dir);
+    conf.resources.memory = 256 << 10;
+    let latency = &mut conf.storage.default.filesystem.latency_sensitive;
+    *latency = latency.clone().intent_log_size(1);
+    archived(&conf).await?;
+    faults::hold_evictions(true);
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf.clone()).await?;
+    let client = Arc::new(client);
+    // the large document loaded and listed, then the cell
+    write_lines(&client, vec![line("big", BIG_LINES)]).await?;
+    wait_listed(&pool, 1).await;
+    assert_eq!(count(&client, LineGet::new(vec!["cell".to_owned()])).await?, CELL_LINES, "the cell's lines");
+    wait_listed(&pool, 2).await;
+    // its tree freed in 21 pieces of 50 ms, past four memory checks
+    faults::set_free_piece_rows(Some(100));
+    faults::stretch_free_pieces(Some(Duration::from_millis(50)));
+    let freed_before = faults::free_pieces_stretched();
+    let pieces = (BIG_LINES as u64 + 1).div_ceil(100);
+    // the evictions let go, and the node judged past its memory while the tree is freed
+    let freeing = tokio::spawn(async move {
+        faults::hold_evictions(false);
+        faults::override_node_memory(Some(1));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while faults::free_pieces_stretched() - freed_before < pieces {
+            assert!(Instant::now() < deadline, "the evicted tree was never freed");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    // the cell got meanwhile, so the shard's loop runs its checks
+    cell_waits_beside(&client, &freeing).await?;
+    freeing.await.expect("the freeing's watch");
+    faults::override_node_memory(None);
+    faults::stretch_free_pieces(None);
+    faults::set_free_piece_rows(None);
+    // a check past the node's memory taken after the last piece, which counts what the task freed
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    faults::override_node_memory(Some(1));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    count(&client, LineGet::new(vec!["cell".to_owned()])).await?;
+    faults::override_node_memory(None);
+    let figures = tokio::task::block_in_place(|| {
+        ["freed_trees", "freed_pieces", "freeing_deferrals"].map(|figure| eviction_figure(&pool, figure))
+    });
+    stop(pool).await?;
+    let [trees, freed_pieces, deferrals] = figures;
+    assert_eq!(trees, 1, "the trees evictions handed over");
+    assert_eq!(freed_pieces, pieces, "the pieces the tree was freed in");
+    assert!(deferrals >= 1, "no check put its eviction off while the tree was freed");
+    Ok(())
+}
+
 /// A piece that verifies against its checksum and does not validate as the table's partition type, read
 /// for a get's merge under a resident row, is refused to the get by name, never merged from the pieces
 /// before it, and the partition beside it still reads (O201)

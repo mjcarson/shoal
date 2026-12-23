@@ -1999,6 +1999,16 @@ nodes:
       details: "Filed 2026-12-22 by O225, reading where `SCHEMA_FINGERPRINT` and `table_fingerprints` are read (a client's handshake and a cluster's committed schema alone). Established by reading; not reproduced. Before O225 every read of such an archive was validated, which refused it where its bytes did not hold as the new type; since O225 a walk trusts a verified checksum, so a scan, aggregate, listing or backup reads the old bytes as the new type, while a get still refuses them. Fix direction: keep each table's fingerprint beside its archives and refuse a start whose table's differs, or mark an archive with it in the format 2 header's reserved word."
     acceptance:
       - integration: "A standalone node whose table's row type changed since its archives were written refuses to start, naming the table, and starts again under the build that wrote them"
+  - id: "I504"
+    title: "Item 504: a partition an apply read for a write that wrote nothing stays off its eviction list"
+    status: done
+    docs: ["../../../appendix/resolved/apply-reads-left-unlisted.md"]
+    description:
+      why: "A cluster's apply reads an evicted partition with nothing parked on the table, so its landing releases no query and no MarkEvictable lists it again; a refused insert-if-absent, a failed condition or an update of an absent row writes nothing, and its partition stays resident and unevictable until a later write to it is compacted."
+      what: "A read's landing that releases no query lists its partition on the shard's eviction list if it is evictable at the flushed generation, sorted and unsorted."
+      details: "Found building O227 (2026-12-23), by asking what lists a copy the loader decoded for an apply. Reproduced on 8afc7fd8 by both rows (one partition listed where two). O227 would have made it costlier: an apply's read is decoded since O227 and lands loaded, and a copy held in place a get had listed is decoded for an apply and replaced off the list. Fixed in O227's change (`list_if_evictable`)."
+    acceptance:
+      - integration: { text: "A cluster's refused insert-if-absent into a partition no copy of which is resident leaves it on its shard's eviction list, sorted and unsorted", test: "shoal/tests/piece_merges.rs::a_partition_an_apply_read_for_a_refused_write_stays_evictable", status: met }
   - id: "I490"
     title: "Item 490: a write with a move's old quorum short by one is answered Ok under the workspace's load"
     status: done

@@ -17,7 +17,8 @@
 //! evictable, so it is judged as part of the floor: judged as a row, a shard whose unarchived rows
 //! alone passed its reserve evicted every row the foreground read back at every check.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::hash::{BuildHasherDefault, Hash};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -251,6 +252,212 @@ pub async fn pay_owed(payment: Rc<OwedPayment>, first: Duration) {
         payment.paid(returned);
     }
     payment.end();
+}
+
+/// The rows one piece of an evicted tree frees before the task freeing it gives its core up
+/// ([O229](../../../docs/src/appendix/optimizations.md#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop))
+///
+/// A deserialized 64 MiB partition of about 160,000 rows held its shard's loop about 30 ms dropped in one call, so a
+/// piece of 1,024 rows is about 0.2 ms of it.
+pub const FREE_PIECE_ROWS: usize = 1024;
+
+/// How long the task freeing evicted trees sleeps between two pieces: never already due, so the executor polls its
+/// reactor and the shard's loop runs between them, as the loader's pieces do
+const FREE_PAUSE: Duration = Duration::from_micros(1);
+
+/// The rows a piece of an evicted tree frees: the shard's own, or a test's
+#[must_use]
+pub fn free_piece_rows() -> usize {
+    // a test's partitions are small, and it frees them in as many pieces as a large one's
+    crate::server::faults::free_piece_rows().unwrap_or(FREE_PIECE_ROWS)
+}
+
+/// What an eviction hands over to be freed a piece at a time
+/// ([O229](../../../docs/src/appendix/optimizations.md#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop))
+pub trait FreeInPieces {
+    /// Drop at most `rows` of what is left, and say how many it dropped: fewer than `rows` once nothing is left
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - The most rows this piece drops
+    fn free_piece(&mut self, rows: usize) -> usize;
+}
+
+impl<K, V> FreeInPieces for std::collections::btree_map::IntoIter<K, V> {
+    /// Drop at most `rows` of the tree's rows, each as it is taken, every node freed once the walk has left it
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - The most rows this piece drops
+    fn free_piece(&mut self, rows: usize) -> usize {
+        // each row dropped as it is taken
+        let mut freed = 0;
+        while freed < rows && self.next().is_some() {
+            freed += 1;
+        }
+        freed
+    }
+}
+
+/// An evicted tree waiting on its shard's thread to be freed, and what its rows were counted at
+struct QueuedTree {
+    /// What is left of the tree
+    tree: Box<dyn FreeInPieces>,
+    /// What its rows were counted at when it was evicted
+    bytes: usize,
+}
+
+thread_local! {
+    /// Whether this thread's shard frees evicted trees on a task of its own, rather than where they were evicted
+    static FREEING_ON: Cell<bool> = const { Cell::new(false) };
+    /// The trees this thread's evictions handed over, the one being freed first
+    static FREE_QUEUE: RefCell<VecDeque<QueuedTree>> = const { RefCell::new(VecDeque::new()) };
+    /// What the queued trees' rows were counted at, together
+    static FREE_QUEUED_BYTES: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Have this thread's evictions hand their large trees to a task that frees them a piece a poll, called by a shard
+/// as it starts ([O229](../../../docs/src/appendix/optimizations.md#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop))
+///
+/// A thread that never calls it, a test's own executor among them, frees every tree where it is evicted.
+pub fn enable_freeing() {
+    FREEING_ON.with(|on| on.set(true));
+}
+
+/// Hand an evicted tree over to be freed a piece a poll on this thread, or free it now where this thread's shard has
+/// not turned freeing on ([O229](../../../docs/src/appendix/optimizations.md#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop))
+///
+/// The shard's counter of its rows was lowered when the tree was evicted; what it frees here is only memory the
+/// allocator still holds until its last piece.
+///
+/// # Arguments
+///
+/// * `tree` - What is left of the tree, its rows taken a piece at a time
+/// * `bytes` - What its rows were counted at
+pub fn free_in_pieces<T: FreeInPieces + 'static>(tree: T, bytes: usize) {
+    // a thread that frees nothing on a task of its own frees it here, as every eviction did before O229
+    if !FREEING_ON.with(Cell::get) {
+        drop(tree);
+        return;
+    }
+    // queued behind whatever is being freed already, its bytes counted until its last piece
+    FREE_QUEUE.with(|queue| queue.borrow_mut().push_back(QueuedTree { tree: Box::new(tree), bytes }));
+    FREE_QUEUED_BYTES.with(|queued| queued.set(queued.get().saturating_add(bytes)));
+}
+
+/// Whether any evicted tree is waiting on this thread to be freed
+#[must_use]
+pub fn freeing() -> bool {
+    // one borrow of this thread's queue
+    FREE_QUEUE.with(|queue| !queue.borrow().is_empty())
+}
+
+/// What the evicted trees waiting on this thread to be freed were counted at, together
+#[must_use]
+pub fn freeing_bytes() -> usize {
+    // one read
+    FREE_QUEUED_BYTES.with(Cell::get)
+}
+
+/// Free every tree waiting on this thread at once, for a shard whose freeing task could not be spawned
+pub fn free_all_queued() {
+    // the queue taken whole, so no borrow of it is held while its trees drop
+    let queued = FREE_QUEUE.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
+    FREE_QUEUED_BYTES.with(|bytes| bytes.set(0));
+    drop(queued);
+}
+
+/// A shard's freeing of its evicted trees, shared with the task that frees them
+/// ([O229](../../../docs/src/appendix/optimizations.md#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop))
+///
+/// The task counts here what it frees, and the shard takes the counts into its eviction figures and begins no second
+/// task while one runs.
+#[derive(Debug, Default)]
+pub struct Freeing {
+    /// Whether a task is freeing now
+    running: Cell<bool>,
+    /// The pieces the task freed since the shard last took its counts
+    pieces: Cell<u64>,
+    /// The trees it finished
+    trees: Cell<u64>,
+    /// What those trees' rows were counted at
+    bytes: Cell<u64>,
+}
+
+impl Freeing {
+    /// Whether a task is freeing now
+    #[must_use]
+    pub fn running(&self) -> bool {
+        self.running.get()
+    }
+
+    /// Mark the freeing begun, before its task is spawned
+    pub fn begin(&self) {
+        self.running.set(true);
+    }
+
+    /// Mark the freeing ended, by its task once nothing is queued or by a spawn that failed
+    pub fn end(&self) {
+        self.running.set(false);
+    }
+
+    /// Take the pieces freed, the trees finished and their bytes since the last take
+    pub fn take(&self) -> (u64, u64, u64) {
+        // each count read and started again
+        (self.pieces.take(), self.trees.take(), self.bytes.take())
+    }
+}
+
+/// Free one piece of the tree at the front of this thread's queue, counting it, and say whether a tree is still
+/// queued ([O229](../../../docs/src/appendix/optimizations.md#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop))
+///
+/// The tree is taken out of the queue while its rows drop, so no borrow of the queue is held across them, and put
+/// back at the front if any are left, so a tree is freed whole before the next is begun.
+///
+/// # Arguments
+///
+/// * `state` - The shard's freeing, which counts the piece
+/// * `rows` - The most rows the piece frees
+pub fn free_queued_piece(state: &Freeing, rows: usize) -> bool {
+    // the tree being freed, out of the queue
+    let Some(mut queued) = FREE_QUEUE.with(|queue| queue.borrow_mut().pop_front()) else {
+        return false;
+    };
+    // one piece of its rows, which a test may lengthen
+    let freed = queued.tree.free_piece(rows);
+    crate::server::faults::stretch_free_piece();
+    state.pieces.set(state.pieces.get() + 1);
+    if freed < rows {
+        // nothing is left of it: its last nodes go with it, and its bytes leave the queue's
+        FREE_QUEUED_BYTES.with(|bytes| bytes.set(bytes.get().saturating_sub(queued.bytes)));
+        state.trees.set(state.trees.get() + 1);
+        state.bytes.set(state.bytes.get() + queued.bytes as u64);
+        drop(queued);
+    } else {
+        // rows are left, so it goes back to be freed on
+        FREE_QUEUE.with(|queue| queue.borrow_mut().push_front(queued));
+    }
+    freeing()
+}
+
+/// Free every tree this thread's evictions queued, a piece a poll, sleeping between two pieces so the executor polls
+/// its reactor and the shard's loop runs, until none is left ([O229](../../../docs/src/appendix/optimizations.md#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop))
+///
+/// It runs on its shard's executor, whose thread allocated the trees: freed from it, every block goes back to the
+/// thread's own heap at once, where freed from another thread it would wait on the shard's collection of what other
+/// threads freed.
+///
+/// # Arguments
+///
+/// * `state` - The shard's freeing, which counts each piece and is marked ended once nothing is queued
+pub async fn free_queued(state: Rc<Freeing>) {
+    // the rows a piece frees, read once for the run
+    let rows = free_piece_rows();
+    // a piece a poll until nothing is queued
+    while free_queued_piece(&state, rows) {
+        glommio::timer::sleep(FREE_PAUSE).await;
+    }
+    state.end();
 }
 
 /// The share of its row budget a shard keeps past its node's floor: an eighth
@@ -536,6 +743,53 @@ mod tests {
         // and ended
         payment.end();
         assert!(!payment.paying());
+    }
+
+    /// A tree handed over on a thread that frees on a task of its own is queued and freed by that task at most a piece
+    /// of rows a poll, its bytes counted until its last piece, and the task ends once nothing is queued (O229)
+    #[test]
+    fn a_queued_tree_is_freed_a_piece_a_poll() {
+        glommio::LocalExecutorBuilder::default()
+            .spawn(|| async move {
+                enable_freeing();
+                // a tree of 2,500 rows and a small one behind it, counted at 1,000 and 10 bytes
+                let tree: std::collections::BTreeMap<u64, u64> = (0..2_500).map(|row| (row, row)).collect();
+                free_in_pieces(tree.into_iter(), 1_000);
+                let small: std::collections::BTreeMap<u64, u64> = (0..3).map(|row| (row, row)).collect();
+                free_in_pieces(small.into_iter(), 10);
+                assert!(freeing());
+                assert_eq!(freeing_bytes(), 1_010);
+                // a piece of 1,024 rows at a time: the large tree takes three, the small one a fourth
+                let state = Rc::new(Freeing::default());
+                assert!(free_queued_piece(&state, FREE_PIECE_ROWS));
+                assert!(free_queued_piece(&state, FREE_PIECE_ROWS));
+                assert_eq!((freeing_bytes(), state.take()), (1_010, (2, 0, 0)), "the large tree's first two pieces");
+                assert!(free_queued_piece(&state, FREE_PIECE_ROWS), "the small tree is still queued");
+                assert_eq!((freeing_bytes(), state.take()), (10, (1, 1, 1_000)), "the large tree finished");
+                // and the task frees the rest, then ends
+                state.begin();
+                free_queued(state.clone()).await;
+                assert!(!state.running());
+                assert!(!freeing());
+                assert_eq!((freeing_bytes(), state.take()), (0, (1, 1, 10)));
+            })
+            .expect("the executor started")
+            .join()
+            .expect("the executor ran");
+    }
+
+    /// A tree handed over on a thread whose shard never turned freeing on is freed where it is, nothing queued (O229)
+    #[test]
+    fn a_tree_is_freed_where_it_is_unless_freeing_is_on() {
+        std::thread::spawn(|| {
+            // a thread of its own, which no shard turned freeing on for
+            let tree: std::collections::BTreeMap<u64, u64> = (0..2_500).map(|row| (row, row)).collect();
+            free_in_pieces(tree.into_iter(), 1_000);
+            assert!(!freeing());
+            assert_eq!(freeing_bytes(), 0);
+        })
+        .join()
+        .expect("the thread ran");
     }
 
     /// A payment on a thread that owes nothing pays no piece and marks itself ended after its first pause

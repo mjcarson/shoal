@@ -854,6 +854,12 @@ go through `shoal`.**
   to a chunk drops its units** (`Slice::uncache`, beside `drop_previous` and `keep_previous`), and
   **a background or scrub request neither takes from it nor fills it** (`serve_as`, which `gate`
   hands it in its class since item 299: only a whole chunk's pieces are unwrapped)
+- Since [O229](docs/src/appendix/optimizations.md#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop)
+  an evicted loaded tree past `memory::FREE_PIECE_ROWS` is freed on its shard's own thread, a piece a poll on a task
+  in the medium queue (`free_evicted`, `memory::free_in_pieces`, `Shard::begin_freeing`): **never free one from another
+  thread**, whose frees would wait on the shard's collection of them, **its bytes leave the shard's counter at the
+  eviction**, not at its last piece, and **a check past the node's memory while a tree is queued puts its eviction off
+  once**, sharing O219's `owed_deferred`, so never two checks running.
 - Since [item 504](docs/src/appendix/resolved/apply-reads-left-unlisted.md) **a read's landing that releases no query
   lists its partition there if it is evictable** (`list_if_evictable`, sorted and unsorted): an apply's read parks
   nothing on the table, so no replay's `MarkEvictable` follows it, and a write it then makes takes the partition off

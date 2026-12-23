@@ -7137,7 +7137,8 @@ between two steps.
 - **A dropped decoded copy is freed on the loop**, a whole partition's tree in one call, where one lands on a copy
   held in place. Two reads of one partition are rarely in flight, since `block_on_load` parks behind either.
 
-**Left.** The eviction of a loaded partition drops its tree in one call ([O229](#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop)). ~~A write into a
+**Left.** ~~The eviction of a loaded partition drops its tree in one call~~ ([O229](#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop), freed a piece a poll
+since 2026-12-23). ~~A write into a
 partition held in place in pieces deserializes it whole~~ ([O227](#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call), decoded off the loop since 2026-12-23).
 A get of
 pieces under a fragment folds the whole partition twice
@@ -7545,7 +7546,7 @@ each of which failed against the old order.
 
 | | |
 | --- | --- |
-| **Rank** | ~~**optional**, not scheduled.~~ **Applied** (2026-12-23), with [O229](#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop) taken after it as decided with the user, so an eviction's drop does not hold its longest get as it held O201's. Found building [O201](#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call) (2026-12-12), and filed apart as decided with the user: O201 took a get's merge alone |
+| **Rank** | ~~**optional**, not scheduled.~~ **Applied** (2026-12-23), with [O229](#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop) taken in the same change as decided with the user, so an eviction's drop does not hold its longest get as it held O201's. Found building [O201](#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call) (2026-12-12), and filed apart as decided with the user: O201 took a get's merge alone |
 | **Impact** | ~~**Argued from the source.**~~ **Reproduced** (`piece_merges`, each piece's decode stretched to 20 ms on the shard's cpu, a resident get of another document back to back beside it): before, that get waited 343.0 ms beside an insert into a copy held in place in 17 pieces, 343.0 ms beside an insert into one evicted, which reads it first, and 343.8 ms beside a cluster's applied insert, the whole of each partition's 340 ms of decodes; after, 81.0, 20.8 and 81.2 ms. As argued: a sorted partition a get read is held where it lies (`MaybeLoaded::Accessible`), as its pieces' archives since [F133](../features/bounded-records.md). A write into it turns it into a loaded partition first: an insert, a delete, an update or a conditional write, standalone or applied through its group, deserializes every piece and joins them on the shard's loop in one call (`deserialize_resident`, `persistent/sorted.rs`). That is O201's hold on the write path. Since [Resolved #453](resolved/key-named-for-every-table.md) it is the more common of the two: an insert into an evicted partition reads it first ([O216](#o216-an-insert-into-an-evicted-partition-reads-it-back-whole-to-judge-one-key)), so it lands on the copy held in place and deserializes all of it, where it used to overlay the archive blind and leave the merge to a later get |
 | **Difficulty** | Moderate to high, as argued: a write that meets a partition held in place in more than one piece parks while its pieces are decoded a step each off the loop, with O201's decode (`DecodeFn`, `SortedPartition::append_piece`), and is released once the decoded copy replaces the one held in place, the held pieces' buffers handed to the loader's task by handle. It is a new reason for a write to park, and every write arm, standalone and applied, takes it. What was taken is below |
 | **Depends on** | Nothing. It reuses O201's decode |
@@ -7606,13 +7607,35 @@ deserializes the held copy on the loop, as before, so no write parks on a decode
 
 | | |
 | --- | --- |
-| **Rank** | **optional**, not scheduled. Found by [O201](#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call)'s runs (2026-12-12). Nothing is built for it |
-| **Impact** | **Measured** in O201's `overlay` runs, in process on europa (`shoal-spike-scan/results/o201/`). After O201 the cell's gets past 5 ms in 8 s, 38 and 39, the longest 31.6 and 31.8 ms, were not the merge. A profile of the shard's cpu put 95% of its samples inside the 20 slowest gets in dropping one `BTreeMap<String, MaybeRow<Line>>` (`IntoIter::dying_next`, its `drop`, `mi_free`): the shard's eviction of a merged 64 MiB partition. `Shard::evict_data` runs on the loop, and `PersistentSortedTable::evict` removes each victim from the table's map and drops it there, so a deserialized partition of about 160,000 rows is freed in one call of about 30 ms. Before O201 the same drops ran, hidden under each merge's 60 ms. A partition held in place frees a few read buffers and costs nothing; a loaded one pays, whether merged, deserialized by a write ([O227](#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call)), folded from a chain or built of writes |
-| **Difficulty** | Moderate. The victims could be handed to a task that frees them a step at a time, a tree split into parts (`split_off`) or drained a bounded number of rows a step, the memory counter lowered at eviction as now. Freed from another thread, mimalloc would return each block to the shard's thread-free list, which the shard collects later, so that moves the cost rather than ending it |
+| **Rank** | ~~**optional**, not scheduled.~~ **Applied** (2026-12-23), taken after [O227](#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call) as decided with the user, so neither change's measured longest get is held by the other's work. Found by [O201](#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call)'s runs (2026-12-12) |
+| **Impact** | **Reproduced** (`piece_merges::an_evicted_loaded_partition_is_freed_a_piece_at_a_time`, a loaded partition of 2,001 rows evicted in 21 pieces of 100 rows, each stretched to 20 ms on the shard's cpu, a resident get of another document back to back beside it): before, that get waited 421 ms, the whole tree's 420 ms; after, 80 ms. As measured in O201's `overlay` runs, in process on europa (`shoal-spike-scan/results/o201/`). After O201 the cell's gets past 5 ms in 8 s, 38 and 39, the longest 31.6 and 31.8 ms, were not the merge. A profile of the shard's cpu put 95% of its samples inside the 20 slowest gets in dropping one `BTreeMap<String, MaybeRow<Line>>` (`IntoIter::dying_next`, its `drop`, `mi_free`): the shard's eviction of a merged 64 MiB partition. `Shard::evict_data` runs on the loop, and `PersistentSortedTable::evict` removes each victim from the table's map and drops it there, so a deserialized partition of about 160,000 rows is freed in one call of about 30 ms. Before O201 the same drops ran, hidden under each merge's 60 ms. A partition held in place frees a few read buffers and costs nothing; a loaded one pays, whether merged, deserialized by a write ([O227](#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call)), folded from a chain or built of writes |
+| **Difficulty** | Moderate, as argued: the victims are handed to a task that frees them a bounded number of rows a step, the memory counter lowered at eviction as before. ~~Freed from another thread, mimalloc would return each block to the shard's thread-free list, which the shard collects later, so that moves the cost rather than ending it~~ They are freed on the shard's own thread, in its medium queue, so each block goes back to the thread's own heap at once. What was taken is below |
 | **Depends on** | Nothing |
-| **Blocks** | Nothing waits on it. It holds O201's measured longest get short of half of before's |
-| **Tradeoff** | Memory freed a step at a time stays resident until its last step, and a node past its budget is judged by its resident set ([Resolved #149](resolved/node-memory-budget.md)); a check that ran before the steps ended could evict again |
-| **Benchmark** | `page_holds` with `PAGE_HOLD_PATHS=overlay`: the cell's longest get, and its gets past 5 ms, before and after |
+| **Blocks** | Nothing waits on it. It held O201's measured longest get short of half of before's |
+| **Tradeoff** | Memory freed a step at a time stays resident until its last step, and a node past its budget is judged by its resident set ([Resolved #149](resolved/node-memory-budget.md)); a check that ran before the steps ended could evict again. So a check past the node's memory while trees are still being freed puts its eviction off to the next, under O219's rule: never two checks running (`freeing_deferrals`) |
+| **Benchmark** | `page_holds` with `PAGE_HOLD_PATHS=overlay`: the cell's longest get, and its gets past 5 ms, before and after, with a profile of the after side's slowest gets. `piece_merges::an_evicted_loaded_partition_is_freed_a_piece_at_a_time` stretches each piece, and fails before it; `a_check_while_an_evicted_tree_is_freed_puts_its_eviction_off` fails without the deferral |
+
+**What was taken.** `PersistentSortedTable::evict` and `evict_tablets` hand a loaded partition's tree of more than
+1,024 rows (`memory::FREE_PIECE_ROWS`) to its thread's queue of trees to free (`free_evicted`,
+`memory::free_in_pieces`), at what its rows were counted at, and drop the rest of the partition there. The shard's
+eviction then spawns a task of its own in its medium queue (`Shard::begin_freeing`, `memory::free_queued`) unless
+one is running. The task frees one piece of the tree at the front, at most 1,024 rows, its nodes freed as the walk
+leaves them (`btree_map::IntoIter`), sleeps 1 µs so the reactor is polled and the loop runs, and goes on until no
+tree is queued. A tree is freed whole before the next is begun. A thread that never turned freeing on, a test's own
+executor among them, frees every tree where it is evicted. The shard counts the trees, their bytes and their pieces
+with its eviction figures (`freed_trees`, `freed_bytes`, `freed_pieces`), and a check past the node's memory while
+a tree is queued puts its eviction off once, counted as `freeing_deferrals`.
+
+**Limitations.**
+
+- **A get waits a few pieces beside the task**: in the stretched row 80 ms, about four of its 20 ms pieces, as beside
+  O227's held decode, where neither the task nor its pieces read a disk. A piece of a 64 MiB partition is about
+  0.2 ms.
+- **Only a large loaded tree is freed in pieces.** A copy held in place frees its read buffers, a tree of a piece's
+  rows is one piece, and an unsorted partition is one row: each is freed where it is evicted. A decoded copy dropped
+  where it lands on another (O201's race) and an ephemeral table's install still drop on the loop.
+- **The memory stays resident until the last piece**, though the shard's counter gave it up at the eviction: the
+  shard's own budget judges it gone, the node's resident judgement waits a check for it.
 
 ### O230. A paced scan's shards still purge what its pages free outside its encode steps
 

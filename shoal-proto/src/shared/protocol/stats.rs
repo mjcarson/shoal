@@ -1075,6 +1075,17 @@ pub struct EvictionFigures {
     /// Checks that put the eviction they would have made off to the next check, for a payment they began;
     /// never two checks running
     pub owed_deferrals: u64,
+    /// Loaded partitions' trees evictions handed to their shard's own task, freed a piece a poll there, where each
+    /// was dropped on the shard's loop in one call
+    /// ([O229](../../../../docs/src/appendix/optimizations.md#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop))
+    pub freed_trees: u64,
+    /// What those trees' rows were counted at when they were evicted
+    pub freed_bytes: u64,
+    /// The pieces those trees were freed in, each at most a piece's rows in a poll of its own
+    pub freed_pieces: u64,
+    /// Checks past the node's memory that put the eviction they would have made off to the next check while evicted
+    /// trees were still being freed; never two checks running, with `owed_deferrals`
+    pub freeing_deferrals: u64,
 }
 
 impl EvictionFigures {
@@ -1130,6 +1141,10 @@ impl EvictionFigures {
         self.owed_bytes += other.owed_bytes;
         self.owed_pieces += other.owed_pieces;
         self.owed_deferrals += other.owed_deferrals;
+        self.freed_trees += other.freed_trees;
+        self.freed_bytes += other.freed_bytes;
+        self.freed_pieces += other.freed_pieces;
+        self.freeing_deferrals += other.freeing_deferrals;
     }
 
     /// Whether no pass evicted anything
@@ -4137,5 +4152,30 @@ mod tests {
         let whole: EvictionFigures =
             serde_json::from_str(r#"{"owed_returns":1,"owed_bytes":4096}"#).expect("read without pieces");
         assert_eq!((whole.owed_returns, whole.owed_pieces, whole.owed_deferrals), (1, 0, 0));
+    }
+
+    /// A tree an eviction handed to its shard's freeing task is counted with its bytes, its pieces and the checks it
+    /// put off, apart from every pass; shards' counts add up, and figures from a build before it read as none (O229)
+    #[test]
+    fn a_freed_tree_is_counted_apart_from_evictions() {
+        // one tree of 64 MiB freed in 160 pieces, and one check put off meanwhile
+        let mut shard = EvictionFigures::default();
+        shard.freed_trees += 1;
+        shard.freed_bytes += 64 << 20;
+        shard.freed_pieces += 160;
+        shard.freeing_deferrals += 1;
+        assert!(!shard.is_zero(), "a freed tree alone reads as nothing done");
+        assert_eq!((shard.resident_passes, shard.owed_deferrals), (0, 0));
+        // a node's figures are its shards' summed
+        let mut node = EvictionFigures::default();
+        node.absorb(&shard);
+        node.absorb(&shard);
+        assert_eq!(
+            (node.freed_trees, node.freed_bytes, node.freed_pieces, node.freeing_deferrals),
+            (2, 128 << 20, 320, 2)
+        );
+        // and a build that never counted one reads as having none
+        let before: EvictionFigures = serde_json::from_str(r#"{"owed_returns":1,"owed_deferrals":2}"#).expect("read without it");
+        assert_eq!((before.owed_deferrals, before.freed_trees, before.freeing_deferrals), (2, 0, 0));
     }
 }

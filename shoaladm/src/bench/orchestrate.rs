@@ -1861,6 +1861,11 @@ fn server_sample(model: &crate::cluster::stats::StatsModel, at_ms: u64) -> (Serv
                 owed_bytes: stats.evictions.owed_bytes,
                 owed_pieces: stats.evictions.owed_pieces,
                 owed_deferrals: stats.evictions.owed_deferrals,
+                // and the trees their evictions freed a piece a poll, and the checks put off meanwhile (O229)
+                freed_trees: stats.evictions.freed_trees,
+                freed_bytes: stats.evictions.freed_bytes,
+                freed_pieces: stats.evictions.freed_pieces,
+                freeing_deferrals: stats.evictions.freeing_deferrals,
             },
         );
     }

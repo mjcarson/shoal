@@ -72,6 +72,13 @@ Resident memory now sits at the budget and not at the host's limit. The kernel's
 pages the allocator has not yet returned, so it overshoots the budget by that much. Leave the
 headroom for it: the lab's 8 GiB on 14 GB hosts does.
 
+Two later changes put a check's eviction off to the next, each once, never two checks running (`owed_deferred`).
+Since [O219](../optimizations.md#o219-a-threads-purge-spends-from-a-budget) a check that begins paying what a
+purge budget left owed does. Since
+[O229](../optimizations.md#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop) a check that finds evicted trees still being freed a piece a poll does too,
+since the memory they hold is on its way back (`freeing_deferrals`). The shard's counter is lowered when the trees
+are evicted, so only the resident judgement waits for them.
+
 ## Alternatives rejected
 
 - **Count the archive map in the shard's counter.** Tried and reverted. A shard's archive map
