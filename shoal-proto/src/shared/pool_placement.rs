@@ -686,6 +686,19 @@ pub struct PoolReadiness {
     /// ([F89](../../../docs/src/features/scrub-and-repair.md))
     #[serde(default)]
     pub scrub_requests: crate::shared::scrub::ScrubRequests,
+    /// The stripe groups the map places for its buckets, which a scrub is served by only once
+    /// `recovery`'s figures count each of them once
+    /// ([item 491](../../../docs/src/appendix/resolved/scrub-served-by-every-group.md))
+    #[serde(default, skip_serializing_if = "crate::shared::scrub::GroupTally::is_empty")]
+    pub scrub_groups: crate::shared::scrub::GroupTally,
+    /// `leader` when the answering node leads the control group and holds every member's figures,
+    /// `local` when it holds only its own; empty from a node before item 491
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub source: String,
+    /// The client address of the control group's leader, which a `local` answer names for a
+    /// reader to ask instead
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leader_client: Option<String>,
 }
 
 impl PoolReadiness {
@@ -693,6 +706,23 @@ impl PoolReadiness {
     #[must_use]
     pub fn ready(&self) -> bool {
         self.short.is_empty()
+    }
+
+    /// Whether an operator's latest request of a kind of scrub of it is served: asked, every stripe
+    /// group the map places counted once, and none of them pending
+    /// ([item 491](../../../docs/src/appendix/resolved/scrub-served-by-every-group.md))
+    ///
+    /// An answer from a node before item 491 counts no groups and places none, so it is judged by
+    /// its pending groups alone, as it was.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - The kind
+    #[must_use]
+    pub fn scrub_served(&self, kind: crate::shared::scrub::ScrubKind) -> bool {
+        // the latest request of the kind, if one was made
+        let requested = self.scrub_requests.of(kind);
+        requested > 0 && self.recovery.scrub.served(kind, requested, &self.scrub_groups)
     }
 }
 

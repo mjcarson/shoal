@@ -265,8 +265,10 @@ does and refuses is the [runbooks](runbooks.md). Since [F88](../features/recover
 it also takes `fail-device <device>`, which fails one of a pool's devices so its placement groups
 move off it, and `pools` draws each pool's recovery under its readiness. Since
 [F89](../features/scrub-and-repair.md#operations) it takes `scrub <pool> [light|deep]`, which
-scrubs a pool's placement groups now, deep unless light is asked for, and is followed until no
-group of the pool is pending; `pools` draws a scrub line under the recovery line, and the devices
+scrubs a pool's placement groups now, deep unless light is asked for, and is followed until ~~no
+group of the pool is pending~~ every stripe group the map places is counted once and none is pending,
+a member that does not lead the control group naming the leader to read through instead
+([Resolved #491](../appendix/resolved/scrub-served-by-every-group.md)); `pools` draws a scrub line under the recovery line, and the devices
 section names a device's checksum failures and chunks set aside. Since
 [F90](../features/erasure-coded-pools.md#what-an-operator-sees) `pools` names each pool's
 redundancy after its class, `2+1` or `3 replicas`, and the scrub line ends with the stripes whose parity a

@@ -4534,14 +4534,15 @@ where
                         figures.overflowed += u64::from(part.overflowed);
                     }
                 }
-                // where its scrubs are, against its pool's requests (F89)
+                // where its scrubs are, against its pool's requests (F89), under the group's id, so
+                // a pool's answer can tell a group no member counts from one counted (item 491)
                 if let Some(pool) = stripe_tables.get(&slot.spec.table) {
                     let requests = map.pool_map.scrub_requests_of(pool);
                     recovery
                         .entry(pool.clone())
                         .or_default()
                         .scrub
-                        .note_group(&state.placement.scrub, &requests);
+                        .note_group(report.group, &state.placement.scrub, &requests);
                 }
             }
         }

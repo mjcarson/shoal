@@ -101,6 +101,9 @@ are answered, as the admin reads `devices` and `pool_status`, beside F80's `pool
   [F89](../features/scrub-and-repair.md#operations) it carries each pool's scrub figures too - when
   the oldest light and deep pass finished, the groups pending, what was verified, and what was found
   stale, corrupt, unexplained, disagreeing and lost - and the operator's counts of scrub requests.
+  Since [Resolved #491](../appendix/resolved/scrub-served-by-every-group.md) it names the stripe groups the map places beside the
+  groups the figures counted, and whose figures it holds (`source`, `leader_client`): a scrub is served
+  only once the two agree and none is pending.
 - **`scrub <pool> [light|deep]`** is `Scrub` as built by F89, for a pool alone: committed as a count
   of requests on the pool map, which the leader of every tablet group of a bucket the pool serves
   begins a pass for at once. ~~A scrub of a consumer, a device or a slice is not built.~~ Since

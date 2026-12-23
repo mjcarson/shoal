@@ -641,9 +641,20 @@ placement group without a holder its driving shard's map has down, or one that d
 group as done. That is right, since a pass cannot wait for a node that may stay down for days. But the pass's
 *served* state reads the same as one that reached every holder. Only the pass's INFO line says what it passed over
 (`passed_over`, `unlisted`). A figure beside `light_pending` and `deep_pending` would let `shoaladm`'s scrub wait say
-a pass was served short of a holder: the groups judged without one, counted until a later pass reaches them. Its
-shape waits on [item 491](known-issues.md#491-a-scrub-is-called-served-from-the-groups-one-member-counts), which
-changes what the gauges count.
+a pass was served short of a holder: the groups judged without one, counted until a later pass reaches them. ~~Its
+shape waits on item 491, which changes what the gauges count.~~ Since [Resolved #491](resolved/scrub-served-by-every-group.md) every report
+counts the groups its gauges were read from (`counted`), and a count of groups judged short of a holder would add up
+beside it the same way.
+
+#### A scrub follow reads through the leader a local answer names
+
+[Resolved #491](resolved/scrub-served-by-every-group.md) left this out on purpose. A `PoolStatus` answer from a member that does not lead the
+control group holds only its own groups' figures, so it calls a scrub served only if that member leads every stripe
+group, and it says `source: local` with the leader's client address (`leader_client`). `shoaladm`'s and
+`shoalctl`'s scrub follow (`Follow::Scrub`, through `follow_once`) then names the leader and goes on reading through
+the member the operator reached, so a scrub followed through one never reads done. The stats tab already dials the
+leader a local view names and asks it instead (`leader_stats` in `shoaladm/src/cluster/stats.rs`, with the dial its
+caller gives). A follow could do the same, so a scrub followed through any member ends once it is served.
 
 #### What F91 left for later
 

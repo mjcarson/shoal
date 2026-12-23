@@ -1584,6 +1584,22 @@ pub struct BucketRecord {
 }
 
 impl BucketRecord {
+    /// The name of the bucket's `StripeMeta` table, which its derive names after its marker, if
+    /// it generated one
+    ///
+    /// Each of its stripe table's tablet groups is driven through its scrubs by the group's leader,
+    /// so these are the groups a pool's scrub is served by
+    /// ([item 491](../../../../docs/src/appendix/resolved/scrub-served-by-every-group.md)).
+    #[must_use]
+    pub fn stripe_table(&self) -> Option<&str> {
+        // the derive's name for it, as the bucket recorded it
+        let name = format!("{}StripeMeta", self.name);
+        self.tables
+            .iter()
+            .find(|table| **table == name)
+            .map(String::as_str)
+    }
+
     /// Every bucket a schema declares, with the tables each generated
     ///
     /// # Arguments
@@ -7208,6 +7224,32 @@ mod tests {
             .operations
             .values()
             .any(|operation| operation.kind == "grant" && operation.principal == "alice"));
+    }
+
+    /// A bucket's stripe table is the `StripeMeta` table it generated, and a bucket that recorded
+    /// none has none (item 491)
+    #[test]
+    fn a_buckets_stripe_table_is_the_one_it_generated() {
+        // a bucket with its two generated tables
+        let buckets = BucketRecord::of_schema(
+            &[("Posters", BucketId::of("Posters"))],
+            &[
+                ("PostersObjectMeta", "Posters"),
+                ("PostersStripeMeta", "Posters"),
+            ],
+        );
+        assert_eq!(buckets[0].stripe_table(), Some("PostersStripeMeta"));
+        // a bucket recorded with its objects' table alone, or another bucket's stripe table
+        let objects_only = BucketRecord {
+            tables: vec!["PostersObjectMeta".to_string()],
+            ..buckets[0].clone()
+        };
+        assert_eq!(objects_only.stripe_table(), None);
+        let other = BucketRecord {
+            tables: vec!["ReelsStripeMeta".to_string()],
+            ..buckets[0].clone()
+        };
+        assert_eq!(other.stripe_table(), None);
     }
 
     /// A bucket's grants are committed beside a table's, and a table a bucket generated is no

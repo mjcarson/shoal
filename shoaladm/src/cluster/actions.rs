@@ -1263,8 +1263,8 @@ impl Follow {
                 })
             }
             Follow::Move => record["phase"] == "Done",
-            // every pool an operator asked a scrub of has no tablet group pending, judged against
-            // its latest request
+            // every pool an operator asked a scrub of has every stripe group the map places
+            // counted once and none pending, judged against its latest request (item 491)
             Follow::Scrub(kind) => {
                 let Ok(pools) = shoal::serde_json::from_value::<Vec<PoolReadiness>>(record.clone()) else {
                     return false;
@@ -1273,10 +1273,7 @@ impl Follow {
                     .iter()
                     .filter(|pool| pool.scrub_requests.of(kind) > 0)
                     .collect();
-                !asked.is_empty()
-                    && asked
-                        .iter()
-                        .all(|pool| pool.recovery.scrub.served(kind, pool.scrub_requests.of(kind)))
+                !asked.is_empty() && asked.iter().all(|pool| pool.scrub_served(kind))
             }
             Follow::None => true,
         }
@@ -1341,6 +1338,24 @@ impl Follow {
                     ));
                     if against.is_none_or(|against| against < pool.scrub_requests.of(kind)) {
                         lines.push("  (no member has reported the request yet)".to_string());
+                    }
+                    // a group no member's figures count, or one counted twice, holds the scrub as a
+                    // pending one does (item 491)
+                    if scrub.counted != pool.scrub_groups {
+                        lines.push(format!(
+                            "  (the figures count {} tablet groups, not each of the {} placed once)",
+                            scrub.counted.count, pool.scrub_groups.count
+                        ));
+                    }
+                    // an answer from a member holding only its own figures names the leader to ask
+                    if pool.source == "local" {
+                        lines.push(format!(
+                            "  (figures of the answering member's own groups; read through the leader{})",
+                            pool.leader_client
+                                .as_ref()
+                                .map(|addr| format!(" at {addr}"))
+                                .unwrap_or_default()
+                        ));
                     }
                 }
             }
@@ -1945,6 +1960,30 @@ mod tests {
         assert!(follow.render(Uuid::nil(), &pools(2, 1))[1].contains("fast deep scrub 2: 1 tablet groups pending"));
         // nothing asked of any pool is never done
         assert!(!follow.is_done(&json!([])));
+        // a pool whose figures count one stripe group twice and miss another is not done, though
+        // they count as many groups as are placed and none is pending (item 491)
+        let counted = |count: u64, sum: u64, source: &str| {
+            json!([{
+                "pool": "fast", "class": "ssd", "level": "host", "width": 3, "needed": 2,
+                "devices": 3, "serving": 3, "domains": 3, "serving_domains": 3, "free_bytes": 0,
+                "scrub_requests": {"deep": 2, "light": 0},
+                "scrub_groups": {"count": 3, "sum": 6},
+                "source": source, "leader_client": "10.0.0.9:12000",
+                "recovery": {"scrub": {"deep_against": 2, "deep_pending": 0, "counted": {"count": count, "sum": sum}}}
+            }])
+        };
+        assert!(!follow.is_done(&counted(3, 5, "leader")));
+        assert!(follow.render(Uuid::nil(), &counted(3, 5, "leader"))
+            .iter()
+            .any(|line| line.contains("count 3 tablet groups, not each of the 3 placed once")));
+        // nor one whose figures miss a group, as a member's own figures do
+        assert!(!follow.is_done(&counted(2, 3, "local")));
+        // every group counted once is done
+        assert!(follow.is_done(&counted(3, 6, "leader")));
+        // and an answer from a member holding only its own figures names the leader to ask
+        let local = follow.render(Uuid::nil(), &counted(2, 3, "local"));
+        assert!(local.iter().any(|line| line.contains("read through the leader at 10.0.0.9:12000")), "{local:?}");
+        assert!(!follow.render(Uuid::nil(), &counted(3, 6, "leader")).iter().any(|line| line.contains("read through")));
     }
 
     /// A grant and a revoke parse from a principal, a name and privileges, refuse a privilege

@@ -32157,7 +32157,7 @@ async fn unexplained_chunk_is_found_and_reclaimed() -> Result<(), FixtureError> 
     // a light scrub finds it, its consumer says nothing names it, and it goes; the live one stays
     scrub_now(&mut cluster, 0, "light")?;
     wait_scrubbed(&mut cluster, 0, "light", Duration::from_secs(300))?;
-    wait_every_group_scrubbed(&mut cluster, "light", Duration::from_secs(300)).await?;
+    assert_every_group_scrubbed(&mut cluster, "light").await?;
     // a removal that never comes says what the pass's end and node two's health were (item 475)
     let deadline = Instant::now() + Duration::from_secs(60);
     while chunk_labels(&cluster, 2).keys().any(|(id, _)| *id == orphan.object) {
@@ -32219,7 +32219,7 @@ async fn a_scrub_refused_for_now_judges_its_group_again() -> Result<(), FixtureE
     // the pass asked for removes the copy before it ends
     scrub_now(&mut cluster, 0, "light")?;
     wait_scrubbed(&mut cluster, 0, "light", Duration::from_secs(300))?;
-    wait_every_group_scrubbed(&mut cluster, "light", Duration::from_secs(300)).await?;
+    assert_every_group_scrubbed(&mut cluster, "light").await?;
     // a copy still there says whether it goes later, what the pass's end was read from, and
     // node two's health in every map (item 475)
     if chunk_labels(&cluster, 2).keys().any(|(id, _)| *id == orphan.object) {
@@ -32229,22 +32229,93 @@ async fn a_scrub_refused_for_now_judges_its_group_again() -> Result<(), FixtureE
     Ok(())
 }
 
-/// Wait until every stripe group of the bucket `Reels` has finished a pass of a kind of scrub that
-/// serves the pool's latest request, as the cursor its leader's copy committed says
+/// A scrub's end is never read from one member's groups alone (item 491)
 ///
-/// A `PoolStatus` answer counts each group on the member leading it, as the control leader last
-/// heard each member, so a group whose lead moved between two members' reports is counted on
-/// neither, and the scrub reads served while that group's pass still runs
-/// ([item 491](../../docs/src/appendix/known-issues.md#491-a-scrub-is-called-served-from-the-groups-one-member-counts)).
-/// Each group's own cursor says what it has served.
+/// The control leader's scrub drivers are paused, so the groups it leads never begin the light pass
+/// asked for, while every other member's groups finish it. No node's `PoolStatus` may call the
+/// scrub served while groups it does not count have not begun; a member that does not lead the
+/// control group holds no figures but its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scrubs_end_is_not_read_from_one_members_groups() -> Result<(), FixtureError> {
+    let mut cluster =
+        replicated_cluster(three_copies(), |builder| builder.decide_after(Duration::from_secs(2))).await?;
+    // an object, so its bucket's stripe groups hold placement state, as every scrub row's do
+    let client = objects_client(cluster.node(0).endpoints.client.to_string()).await?;
+    put_when_ready(&client, "ended.bin", &object_bytes(1 << 20, 650), Duration::from_secs(60)).await?;
+    drop(client);
+    // the control leader's scrub drivers paused, so the groups it leads never begin the pass
+    let leader = control_leader(&mut cluster, 0)?.expect("a control leader");
+    cluster.node_mut(leader).command("SCRUBS off")?;
+    let members: Vec<usize> = (0..3).filter(|node| *node != leader).collect();
+    scrub_now(&mut cluster, members[0], "light")?;
+    // every group another member leads finishes the pass asked for
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let finished_on = loop {
+        let mut finished_on = Vec::new();
+        let mut running = false;
+        for node in &members {
+            for (id, (pass, finished, ..)) in light_cursors(&mut cluster, *node)?.into_iter().filter(|(_, (.., leads))| *leads) {
+                if pass >= 1 && finished {
+                    finished_on.push((*node, id));
+                } else {
+                    running = true;
+                }
+            }
+        }
+        if !running && !finished_on.is_empty() {
+            break finished_on;
+        }
+        assert!(Instant::now() < deadline, "the other members' groups never finished: {finished_on:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    // a few reports later, no node calls the scrub served while the leader's groups wait
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for via in 0..3 {
+        let status = admin_read(&mut cluster, via, "PoolStatus")?;
+        assert!(
+            !scrub_served(&status, "light"),
+            "node {via} called the light scrub served while the groups control leader {leader} leads had not \
+             begun it, the groups {finished_on:?} finished: {}",
+            pool_scrub(&status)
+        );
+    }
+    // a member that does not lead the control group says it holds its own figures alone, and
+    // names the leader to read through instead
+    let leader_port = format!(":{}", cluster.node(leader).endpoints.client.port());
+    for via in members.iter().copied() {
+        let status = admin_read(&mut cluster, via, "PoolStatus")?;
+        let pool = status.as_array().into_iter().flatten().find(|pool| pool["pool"] == "fast").cloned().unwrap_or_default();
+        assert_eq!(pool["source"], "local", "node {via}'s answer: {pool}");
+        assert!(
+            pool["leader_client"].as_str().is_some_and(|addr| addr.ends_with(&leader_port)),
+            "node {via}'s answer names no leader at {leader_port}: {pool}"
+        );
+    }
+    // let go, every group finishes, and the scrub is served, as the leader reads it
+    cluster.node_mut(leader).command("SCRUBS on")?;
+    wait_scrubbed(&mut cluster, leader, "light", Duration::from_secs(300))?;
+    assert_every_group_scrubbed(&mut cluster, "light").await?;
+    Ok(())
+}
+
+/// Check that every stripe group of the bucket `Reels` has finished a pass of a kind of scrub that
+/// serves the pool's latest request, as the cursor its leader's copy committed says, once a
+/// `PoolStatus` answer has called the scrub served
+///
+/// The answer is built from reports, which lag the cursors, and a cursor only moves forward, so
+/// every group's leader holds a cursor past the request by then. A group whose leader's cursor is
+/// short of it was called served early, as one whose lead moved between two members' reports was
+/// before [item 491](../../docs/src/appendix/resolved/scrub-served-by-every-group.md). A cursor
+/// short is read again for a quarter of a second, past a new leader's apply of what was committed,
+/// and a group with no leader in any node's view, its lead moving, for a few seconds.
 ///
 /// # Arguments
 ///
 /// * `cluster` - The cluster
 /// * `kind` - `light` or `deep`
-/// * `within` - How long it may take
-async fn wait_every_group_scrubbed(cluster: &mut Cluster, kind: &str, within: Duration) -> Result<(), FixtureError> {
-    let deadline = Instant::now() + within;
+async fn assert_every_group_scrubbed(cluster: &mut Cluster, kind: &str) -> Result<(), FixtureError> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut short_since: Option<Instant> = None;
     loop {
         // the pool's latest request of the kind
         let status = admin_read(cluster, 0, "PoolStatus")?;
@@ -32279,22 +32350,34 @@ async fn wait_every_group_scrubbed(cluster: &mut Cluster, kind: &str, within: Du
                 }
             }
         }
-        // done once every group's leader has served the request
-        let done = requested > 0
-            && !groups.is_empty()
-            && groups
-                .iter()
-                .all(|id| served.get(id).copied().flatten().is_some_and(|at| at >= requested));
-        if done {
+        assert!(
+            requested > 0 && !groups.is_empty(),
+            "a {kind} scrub read served with request {requested} and stripe groups {groups:?}, tables {tables:?}"
+        );
+        // a group whose leader's cursor is short of the request was called served early
+        let short: Vec<(&String, Option<u64>)> = groups
+            .iter()
+            .filter_map(|id| served.get(id).map(|at| (id, *at)))
+            .filter(|(_, at)| at.is_none_or(|at| at < requested))
+            .collect();
+        if short.is_empty() {
+            short_since = None;
+        } else if short_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(250) {
+            panic!(
+                "PoolStatus called the {kind} scrub served while these groups' leaders had not served request \
+                 {requested}: {short:?}; every group's leader served {served:?}"
+            );
+        }
+        // done once every group's leader is found, each past the request
+        if short.is_empty() && groups.iter().all(|id| served.contains_key(id)) {
             return Ok(());
         }
         if Instant::now() > deadline {
             return Err(FixtureError::NotReady(format!(
-                "every stripe group's {kind} scrub never served request {requested}: groups {groups:?}, served by \
-                 their leaders {served:?}, tables {tables:?}"
+                "a stripe group's leader was never found: groups {groups:?}, served by their leaders {served:?}"
             )));
         }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -36172,8 +36255,8 @@ fn pool_scrub(status: &serde_json::Value) -> serde_json::Value {
         .unwrap_or_default()
 }
 
-/// Wait until the pool's latest request for a kind of scrub is served: every tablet group's pass
-/// finished, judged against the request, on every member that reported
+/// Wait until the pool's latest request for a kind of scrub is served: every stripe group the map
+/// places counted once, and each one's pass finished, judged against the request (item 491)
 ///
 /// # Arguments
 ///
@@ -36189,8 +36272,8 @@ fn wait_scrubbed(cluster: &mut Cluster, via: usize, kind: &str, within: Duration
 }
 
 /// Whether a `PoolStatus` read's answer calls the pool `fast`'s latest request for a kind of scrub
-/// served: every tablet group's pass finished, judged against the request, on every member it
-/// has figures of
+/// served: every stripe group the map places counted once, and each one's pass finished, judged
+/// against the request, as `PoolReadiness::scrub_served` judges it for `shoaladm` (item 491)
 ///
 /// # Arguments
 ///
@@ -36201,12 +36284,14 @@ fn scrub_served(status: &serde_json::Value, kind: &str) -> bool {
     let Some(pool) = status.as_array().into_iter().flatten().find(|pool| pool["pool"] == "fast") else {
         return false;
     };
-    // a request asked, judged by every group counted, and none of them pending
-    let requested = pool["scrub_requests"][kind].as_u64().unwrap_or(0);
-    let scrub = &pool["recovery"]["scrub"];
-    requested > 0
-        && scrub[format!("{kind}_against")].as_u64().is_some_and(|against| against >= requested)
-        && scrub[format!("{kind}_pending")].as_u64().unwrap_or(0) == 0
+    // read as the readiness it is, and judged as every reader of it judges it
+    let (Ok(pool), Ok(kind)) = (
+        serde_json::from_value::<shoal::shared::pool_placement::PoolReadiness>(pool.clone()),
+        kind.parse::<shoal::shared::scrub::ScrubKind>(),
+    ) else {
+        return false;
+    };
+    pool.scrub_served(kind)
 }
 
 /// What a node's slices' checks came to: checksum failures, chunks set aside and bytes scrubbed

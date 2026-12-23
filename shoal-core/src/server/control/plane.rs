@@ -4684,6 +4684,13 @@ impl Core {
                 .get(&node)
                 .is_some_and(MemberState::is_placeable)
         };
+        // how old a member's figures may be before where its groups' scrubs stand is not read
+        let (now, stale_after) = (Instant::now(), self.stats_stale_after());
+        // the control group's leader, which a node holding only its own figures names (item 491)
+        let leader_client = self
+            .leader
+            .and_then(|leader| state.members.get(&leader))
+            .map(|member| member.record.client.clone());
         // a pinned pool is judged where its stripes are placed, every other one at the map's now
         policy
             .objects
@@ -4731,19 +4738,74 @@ impl Core {
                     })
                     .map(|device| device.id)
                     .collect();
-                for (stats, _) in self.stats.values() {
+                // and where its scrubs stand, read from the members heard from lately alone: a
+                // member gone quiet still counts the groups it led, which another leads now, and
+                // would count them twice (item 491)
+                let mut cursors = crate::shared::scrub::ScrubFigures::default();
+                for (stats, at) in self.stats.values() {
                     if let Some(figures) = stats.recovery.get(name) {
                         readiness.recovery.absorb(figures);
+                        if now.saturating_duration_since(*at) <= stale_after {
+                            cursors.absorb(&figures.scrub);
+                        }
                     }
                 }
                 if self.stats.is_empty() {
                     if let Some(figures) = self.last_stats.as_ref().and_then(|stats| stats.recovery.get(name)) {
                         readiness.recovery.absorb(figures);
+                        cursors.absorb(&figures.scrub);
                     }
                 }
+                readiness.recovery.scrub.take_cursors(&cursors);
+                // the stripe groups the map places for it, each of which the figures must count
+                // once before a scrub of it is served (item 491)
+                readiness.scrub_groups = self.placed_stripe_groups(&state, name);
+                // and whose figures these are: every member's on the leader, this node's own
+                // anywhere else, which names the leader to ask instead
+                readiness.source = if self.is_leader { "leader" } else { "local" }.to_string();
+                readiness.leader_client = leader_client.clone();
                 readiness
             })
             .collect()
+    }
+
+    /// The stripe groups the map places for a pool's buckets, as a tally
+    ///
+    /// Every bucket bound to the pool has a stripe table, and the map gives that table the groups
+    /// every node builds its own from, each led by one member, whose report notes its scrub
+    /// cursors: a pool's scrub is served only once its figures count each of these once
+    /// ([item 491](../../../../docs/src/appendix/resolved/scrub-served-by-every-group.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `state` - The applied state
+    /// * `pool` - The pool's name
+    fn placed_stripe_groups(&self, state: &ControlState, pool: &str) -> crate::shared::scrub::GroupTally {
+        // nothing is placed before a policy binds a bucket to the pool
+        let mut placed = crate::shared::scrub::GroupTally::default();
+        let Some(policy) = state.policy.as_ref() else {
+            return placed;
+        };
+        // every bucket bound to the pool
+        for (bucket, _) in policy.objects.bindings.iter().filter(|(_, binding)| binding.pool == pool) {
+            // its stripe table, as the cluster committed it
+            let Some(stripes) = state
+                .buckets
+                .iter()
+                .find(|record| record.name == *bucket)
+                .and_then(BucketRecord::stripe_table)
+            else {
+                continue;
+            };
+            let Some((_, table)) = state.tables.iter().find(|(name, _)| name == stripes) else {
+                continue;
+            };
+            // and each group the map gives it
+            for (group, _, _) in self.map.groups_of(*table) {
+                placed.add(group);
+            }
+        }
+        placed
     }
 
     /// Pin every pool that is fitted and ready at the map's generation and not pinned yet

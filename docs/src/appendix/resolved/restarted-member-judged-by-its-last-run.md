@@ -51,8 +51,8 @@ down is the scrub's design; the verdict was the defect.
 Node zero's figures counted two of the three stripe groups (`light_passes` 2, `scrubbed` 3,915 of 4,096). Leads go
 back to their primary about ten seconds after a member rejoins, so a group whose lead moved between two members'
 reports was counted by neither, and the scrub read served while that group's pass ran. That is
-[item 491](../known-issues.md#491-a-scrub-is-called-served-from-the-groups-one-member-counts), filed rather than
-fixed here.
+[item 491](scrub-served-by-every-group.md), filed rather than
+fixed here and resolved since.
 
 ## Evidence
 
@@ -120,7 +120,8 @@ left ["node 0: 2", "node 1: 0", "node 2: 0"]
 
 Two groups counted, each pending by its deep cursor, where the pool has three; the refusals were taken, so the
 orphan's stripe was judged, by a pass that had not ended when its end was read. Item 491's reproduction, through a
-member that does not lead the control group, is under *Still open*.
+member that does not lead the control group, is under *Still open*, and kept in the suite since
+[Resolved #491](scrub-served-by-every-group.md).
 
 ## The fix
 
@@ -132,9 +133,11 @@ member that does not lead the control group, is under *Still open*.
 - Its new run's first report replaces the seed, as any seed's does. A new run that dies before reporting is still
   called down, once the grace has passed.
 
-**The two rows wait for every group's own cursor** as well as for `PoolStatus` (`wait_every_group_scrubbed`). Every
-stripe group of the bucket, named by the `GROUPS` view each running node gives, must have a light cursor on its
-leader's copy (`PLACEMENT`) that served the pool's latest request. What `PoolStatus` gets wrong is item 491's.
+~~**The two rows wait for every group's own cursor** as well as for `PoolStatus` (`wait_every_group_scrubbed`).~~
+**The two rows check every group's own cursor** once `PoolStatus` reads served (`assert_every_group_scrubbed`, since
+[Resolved #491](scrub-served-by-every-group.md)). Every stripe group of the bucket, named by the `GROUPS` view each
+running node gives, must have a light cursor on its leader's copy (`PLACEMENT`) that served the pool's latest
+request. What `PoolStatus` ~~gets~~ got wrong ~~is~~ was item 491's.
 
 After the fix the row passed 40 runs alone in a row and its sibling 20, with no logs. The workspace run is on
 [the flaky page](../flaky-tests.md#runs) as I475.
@@ -154,7 +157,8 @@ After the fix the row passed 40 runs alone in a row and its sibling 20, with no 
   scrub for days. The pass's INFO line now counts what it passed over.
 - **Fixing item 491 here.** Counting which groups each report noted, so `PoolStatus` calls a scrub served only once
   every group the map places is counted once, changes the gauges every member sends and what a member that does
-  not lead the control group can answer. It is filed as a node of its own, with its reproduction.
+  not lead the control group can answer. It is filed as a node of its own, with its reproduction, and
+  [resolved so](scrub-served-by-every-group.md).
 
 ## Invariants to uphold
 
@@ -163,17 +167,19 @@ After the fix the row passed 40 runs alone in a row and its sibling 20, with no 
 - **A seed never replaces evidence of the committed run.** A member whose reports stopped is judged by the silence
   since its last report, not since the next tick (Resolved #459's invariant, narrowed to the run it is about).
 - **A pass that passes over a holder says so** in its *a scrub pass finished* line (`passed_over`, `unlisted`).
-- **A row that asserts what a scrub removed waits for every group's cursor**, until item 491 is fixed: `PoolStatus`
-  alone can call it served while a group's pass runs.
+- ~~**A row that asserts what a scrub removed waits for every group's cursor**, until item 491 is fixed: `PoolStatus`
+  alone can call it served while a group's pass runs.~~ Since [Resolved #491](scrub-served-by-every-group.md) `PoolStatus` calls a scrub served
+  only once every stripe group the map places is counted once, and the two rows check every group's cursor once it does.
 
 ## Still open
 
 - **A pass's served state does not say it passed over a holder.** Only its INFO line does. A figure beside
   `light_pending` is filed in [the todos](../todos.md#a-scrubs-figures-say-what-its-passes-passed-over).
-- **[Item 491](../known-issues.md#491-a-scrub-is-called-served-from-the-groups-one-member-counts).** A scrub is
+- ~~**Item 491.**~~ **[Resolved #491](scrub-served-by-every-group.md).** A scrub ~~is~~ was
   called served from the groups each report counts. A read through a member that does not lead the control group
   counts that member's alone, and a group whose lead moves between reports counts nowhere. It was found on the way
-  and reproduced by this row, which is not kept in the suite:
+  and reproduced by this row, ~~which is not kept in the suite~~ kept in the suite since as
+  `a_scrubs_end_is_not_read_from_one_members_groups`, beside a check that a non-leader names the leader:
 
   <details><summary>The reproduction row</summary>
 
@@ -246,7 +252,7 @@ After the fix the row passed 40 runs alone in a row and its sibling 20, with no 
 | --- | --- | --- |
 | `a_restarted_member_is_not_called_down_for_its_last_runs_silence` | `shoal/tests/cluster_fixture.rs` | The leader calls the restarted member `down` within an interval of its rejoining, every run |
 | `a_newer_run_is_not_judged_by_an_older_runs_silence` | `shoal-core/src/server/control/detector.rs` | A seed at run 2 leaves run 1's silence held, phi 300 |
-| `a_scrub_refused_for_now_judges_its_group_again`, `unexplained_chunk_is_found_and_reclaimed` | `shoal/tests/cluster_fixture.rs` | A scrub asked as node two rejoins passes it over and leaves its copy, about 1 run in 20 alone; without their wait for every group's cursor, they read the scrub's end before a group whose lead moved has finished (item 491), about 1 run in 40 |
+| `a_scrub_refused_for_now_judges_its_group_again`, `unexplained_chunk_is_found_and_reclaimed` | `shoal/tests/cluster_fixture.rs` | A scrub asked as node two rejoins passes it over and leaves its copy, about 1 run in 20 alone; ~~without their wait for every group's cursor, they read the scrub's end before a group whose lead moved has finished (item 491), about 1 run in 40~~ since [Resolved #491](scrub-served-by-every-group.md) they read it from `PoolStatus` alone and check every group's cursor then |
 
 ## Related
 

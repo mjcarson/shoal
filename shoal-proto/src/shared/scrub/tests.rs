@@ -1,9 +1,10 @@
 //! A scrub's spans, windows, schedule and figures
 
 use super::{
-    due, stagger_ms, Due, ScrubCursor, ScrubFigures, ScrubKind, ScrubPolicy, ScrubRequests,
-    ScrubState, ScrubWindow, Span, DEFAULT_DEEP_INTERVAL, DEFAULT_LIGHT_INTERVAL,
+    due, stagger_ms, Due, GroupTally, ScrubCursor, ScrubFigures, ScrubKind, ScrubPolicy,
+    ScrubRequests, ScrubState, ScrubWindow, Span, DEFAULT_DEEP_INTERVAL, DEFAULT_LIGHT_INTERVAL,
 };
+use crate::shared::identity::GroupId;
 
 /// An hour in milliseconds
 const HOUR: u64 = 3_600_000;
@@ -198,15 +199,17 @@ fn figures_count_pending_groups_and_the_oldest_finish() {
         corrupt: 2,
         ..ScrubFigures::default()
     };
-    one.note_group(&state, &requests);
+    one.note_group(GroupId(7), &state, &requests);
     assert_eq!((one.light_pending, one.deep_pending), (0, 1));
     assert_eq!((one.light_last_ms, one.deep_last_ms), (Some(500), Some(300)));
     // a group never scrubbed is pending and finished at zero
     let mut two = ScrubFigures::default();
-    two.note_group(&ScrubState::default(), &ScrubRequests::default());
+    two.note_group(GroupId(9), &ScrubState::default(), &ScrubRequests::default());
     assert_eq!((two.light_pending, two.deep_pending), (1, 1));
     one.absorb(&two);
     assert_eq!(one.corrupt, 2);
+    // each group noted is counted, and the counts add up as the gauges do (item 491)
+    assert_eq!(one.counted, GroupTally { count: 2, sum: 16 });
     assert_eq!((one.light_pending, one.deep_pending), (1, 2));
     assert_eq!((one.light_last_ms, one.deep_last_ms), (Some(0), Some(0)));
     // a node leading no group adds nothing to a time
@@ -214,6 +217,130 @@ fn figures_count_pending_groups_and_the_oldest_finish() {
     three.absorb(&ScrubFigures { light_last_ms: Some(9), ..ScrubFigures::default() });
     assert_eq!(three.light_last_ms, Some(9));
     assert_eq!(three.deep_last_ms, None);
+}
+
+/// A light scrub's cursors that finished a pass serving the pool's first request
+fn finished_light() -> ScrubState {
+    // the light cursor served request one; the deep one never ran
+    let mut state = ScrubState::default();
+    state.light = ScrubCursor {
+        pass: 1,
+        finished: true,
+        request: 1,
+        served: Some(1),
+        last_ms: 500,
+        ..ScrubCursor::default()
+    };
+    state
+}
+
+/// Figures that noted each of some groups' cursors, one member's figures a group, summed
+///
+/// # Arguments
+///
+/// * `groups` - The groups noted, in order; one named twice is counted twice
+fn noted(groups: &[GroupId]) -> ScrubFigures {
+    // the pool's first light request, which every group's pass served
+    let requests = ScrubRequests {
+        light: 1,
+        ..ScrubRequests::default()
+    };
+    let mut figures = ScrubFigures::default();
+    for group in groups {
+        // each group's leader notes it in a report of its own, and the answer adds them up
+        let mut member = ScrubFigures::default();
+        member.note_group(*group, &finished_light(), &requests);
+        figures.absorb(&member);
+    }
+    figures
+}
+
+/// A scrub is served only once its figures count every group placed, each once: figures that
+/// count one group twice and miss another are not served, though they count as many groups as are
+/// placed and none is pending (item 491)
+#[test]
+fn a_scrub_is_served_only_once_every_placed_group_is_counted_once() {
+    // three stripe groups placed, as the control leader's map names them
+    let (a, b, c) = (GroupId(0x35c4_0564_5a09_c514), GroupId(0xb2b9_2ff6_5265_6338), GroupId(0xf00d_0000_0000_0001));
+    let mut placed = GroupTally::default();
+    for group in [a, b, c] {
+        placed.add(group);
+    }
+    // every group counted once, each finished: served
+    assert!(noted(&[a, b, c]).served(ScrubKind::Light, 1, &placed));
+    assert!(noted(&[c, a, b]).served(ScrubKind::Light, 1, &placed), "the same groups counted in another order were not served");
+    // a group counted twice where another is missed, as a lead moved between two reports leaves
+    // them: the count is right and nothing is pending, and still it is not served
+    let doubled = noted(&[a, a, b]);
+    assert_eq!(doubled.counted.count, placed.count);
+    assert_eq!(doubled.light_pending, 0);
+    assert!(!doubled.served(ScrubKind::Light, 1, &placed), "{doubled:?}");
+    // a group no report counts, as through a member that leads only its own: not served
+    let missed = noted(&[a, b]);
+    assert_eq!(missed.light_pending, 0);
+    assert!(!missed.served(ScrubKind::Light, 1, &placed), "{missed:?}");
+    // a group counted twice beside every other: not served
+    assert!(!noted(&[a, b, c, c]).served(ScrubKind::Light, 1, &placed));
+    // none counted at all: not served
+    assert!(!ScrubFigures::default().served(ScrubKind::Light, 1, &placed));
+    // a later request than the one the groups were judged against: not served
+    assert!(!noted(&[a, b, c]).served(ScrubKind::Light, 2, &placed));
+    // an answer from a node before item 491 counts none and places none, and is judged by its
+    // pending groups alone, as it was
+    let mut older = noted(&[a, b, c]);
+    older.counted = GroupTally::default();
+    assert!(older.served(ScrubKind::Light, 1, &GroupTally::default()));
+}
+
+/// A tally's sum wraps, and tallies add up to the tally of every group they counted, whichever
+/// way they are grouped (item 491)
+#[test]
+fn group_tallies_add_up_wrapping() {
+    // two groups whose ids overflow a sum
+    let mut whole = GroupTally::default();
+    whole.add(GroupId(u64::MAX));
+    whole.add(GroupId(2));
+    assert_eq!(whole, GroupTally { count: 2, sum: 1 });
+    // the same groups counted by two members and added up
+    let (mut one, mut two) = (GroupTally::default(), GroupTally::default());
+    one.add(GroupId(u64::MAX));
+    two.add(GroupId(2));
+    one.absorb(&two);
+    assert_eq!(one, whole);
+    // nothing counted is empty, and anything counted is not
+    assert!(GroupTally::default().is_empty());
+    assert!(!whole.is_empty());
+    // figures with no group noted still serialize as they did, and a tally round trips
+    assert!(!serde_json::to_string(&ScrubFigures::default()).unwrap().contains("counted"));
+    let figures = ScrubFigures {
+        counted: whole,
+        ..ScrubFigures::default()
+    };
+    let written = serde_json::to_string(&figures).unwrap();
+    assert_eq!(serde_json::from_str::<ScrubFigures>(&written).unwrap(), figures);
+}
+
+/// Taking where the cursors stand from other figures replaces every gauge and the groups counted,
+/// and keeps every counter (item 491)
+#[test]
+fn taking_cursors_keeps_the_counters() {
+    // every member's counters, with a stale member's gauges among them
+    let mut figures = ScrubFigures {
+        light_passes: 4,
+        scrubbed: 90,
+        corrupt: 2,
+        ..noted(&[GroupId(1), GroupId(2)])
+    };
+    figures.light_pending = 3;
+    // the gauges of the members heard from lately
+    let fresh = noted(&[GroupId(5)]);
+    figures.take_cursors(&fresh);
+    assert_eq!((figures.light_passes, figures.scrubbed, figures.corrupt), (4, 90, 2));
+    assert_eq!(figures.light_pending, fresh.light_pending);
+    assert_eq!(figures.deep_pending, fresh.deep_pending);
+    assert_eq!((figures.light_last_ms, figures.deep_last_ms), (fresh.light_last_ms, fresh.deep_last_ms));
+    assert_eq!((figures.light_against, figures.deep_against), (fresh.light_against, fresh.deep_against));
+    assert_eq!(figures.counted, GroupTally { count: 1, sum: 5 });
 }
 
 /// A kind reads as an operator writes it and crosses as its byte

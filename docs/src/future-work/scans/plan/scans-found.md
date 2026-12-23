@@ -3509,14 +3509,17 @@ nodes:
       - performance: { text: "A resident scan by 5, 10 and 20 titles alone, of the rows' lengths and of lengths they lack, costs its shard no more a page looked up than searched in a line, the ranges overlapping or lower" }
   - id: "I491"
     title: "Item 491: a scrub is called served from the groups one member counts"
-    docs: ["../../../appendix/known-issues.md#491-a-scrub-is-called-served-from-the-groups-one-member-counts"]
+    status: done
+    docs: ["../../../appendix/resolved/scrub-served-by-every-group.md"]
     description:
       why: "A `PoolStatus` answer sums each member's scrub gauges over the groups it leads, so a read through a non-leader of the control group, or a lead moved between reports, says served early."
       what: "A scrub is called served only once every stripe group the map places has finished it, whichever member answers."
-      details: "Filed on `known-issues.md` as item 491 while working I475 (2026-12-13). Reproduced through a member that does not lead the control group, with the control leader's scrub drivers paused; the reproduction row's text is on Resolved #475's page. The lead-move case failed item 475's row once in 40 after its detector cause was fixed (two of three groups counted, the copy gone 752 ms after the scrub read served), so that row and its sibling wait for every group's cursor (`wait_every_group_scrubbed`) until this is fixed; the other seven callers of `wait_scrubbed` do not. `shoaladm`'s scrub wait reads the same `served`."
+      details: "Filed on `known-issues.md` as item 491 while working I475 (2026-12-13). Reproduced through a member that does not lead the control group, with the control leader's scrub drivers paused; the reproduction row's text is on Resolved #475's page. The lead-move case failed item 475's row once in 40 after its detector cause was fixed (two of three groups counted, the copy gone 752 ms after the scrub read served), so that row and its sibling wait for every group's cursor (`wait_every_group_scrubbed`) until this is fixed; the other seven callers of `wait_scrubbed` do not. `shoaladm`'s scrub wait reads the same `served`. Fixed 2026-12-23 (Resolved #491): every report carries a tally of the groups its gauges were read from (a count and a wrapping sum of their ids), a pool's answer the tally of the stripe groups the map places, and a scrub is served only once the two agree and none is pending, its gauges read from the members heard from lately; a `local` answer names the control leader. The reproduction row failed against the unfixed tree and passes since; item 475's two rows check every group's cursor once `PoolStatus` reads served (`assert_every_group_scrubbed`)."
     acceptance:
-      - integration: "A `PoolStatus` read through any member never calls a light scrub served while groups the control leader leads have not begun it (the reproduction row, kept in the suite)"
-      - unit: "Scrub figures that count one group twice and miss another are not served"
+      - integration: { text: "A `PoolStatus` read through any member never calls a light scrub served while groups the control leader leads have not begun it (the reproduction row, kept in the suite)", test: "shoal/tests/cluster_fixture.rs::a_scrubs_end_is_not_read_from_one_members_groups" }
+        status: met
+      - unit: { text: "Scrub figures that count one group twice and miss another are not served", test: "shoal-proto/src/shared/scrub/tests.rs::a_scrub_is_served_only_once_every_placed_group_is_counted_once" }
+        status: met
   - id: "scrub-passed-over-figure"
     title: "A scrub's figures say what its passes passed over"
     optional: true
@@ -3525,7 +3528,18 @@ nodes:
     description:
       why: "A pass judges a placement group without a holder its map has down and steps it as done, and its served state reads the same as a pass that reached every holder."
       what: "An operator's scrub wait can tell a pass served short of a holder from one that reached them all."
-      details: "Left out of Resolved #475 on purpose, filed in `todos.md` (*A scrub's figures say what its passes passed over*). Only the pass's INFO line counts them now (`passed_over`, `unlisted`). Its shape waits on item 491, which changes what the gauges count."
+      details: "Left out of Resolved #475 on purpose, filed in `todos.md` (*A scrub's figures say what its passes passed over*). Only the pass's INFO line counts them now (`passed_over`, `unlisted`). Its shape waited on item 491, which changed what the gauges count: since Resolved #491 every report counts the groups its gauges were read from (`counted`), and a figure of groups passed over would add up beside it."
+  - id: "scrub-follow-asks-leader"
+    title: "A scrub follow reads through the leader a local answer names"
+    optional: true
+    needs: ["I491"]
+    docs: ["../../../appendix/todos.md#a-scrub-follow-reads-through-the-leader-a-local-answer-names"]
+    description:
+      why: "Since item 491 a `PoolStatus` answer from a member that does not lead the control group counts only its own groups, so a scrub followed through it names the leader but never reads done."
+      what: "`shoaladm`'s and `shoalctl`'s scrub follow, answered `local`, dials the leader the answer names and reads through it, as the stats tab does, so a follow through any member ends once the scrub is served."
+      details: "Left out of Resolved #491 on purpose, filed in `todos.md` (*A scrub follow reads through the leader a local answer names*). `leader_stats` in `shoaladm/src/cluster/stats.rs` is the shape: the caller's dial, the leader's client cached by its address."
+    acceptance:
+      - unit: "A follow answered `local` reads the scrub's end through the leader the answer names, and keeps the member's answer with a note when the leader cannot be reached"
   - id: "lone-walk-overlay-since-i453"
     title: "bounded_records' lone-row walk tests no overlay since item 453"
     description:

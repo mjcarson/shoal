@@ -28,6 +28,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::shared::identity::GroupId;
 use crate::shared::placement_state::PgKey;
 
 /// A span of time written as a person writes one: `90s`, `30m`, `12h`, `7d`
@@ -699,10 +700,59 @@ pub const fn stagger_ms(group: u64, interval_ms: u64) -> u64 {
     interval_ms / 997 * (1 + group % 996)
 }
 
+/// A tally of tablet groups: how many were counted, and their ids summed, wrapping
+///
+/// Two tallies of the same groups agree. A tally that misses a group, or counts one twice, has a
+/// sum off by the ids it got wrong, so it disagrees with the groups' own unless those ids happen
+/// to cancel, which hashed ids make vanishingly unlikely. It is `Copy`, and adds up as the gauges
+/// beside it do, so every shard's, node's and member's tallies sum to the groups all of them
+/// counted ([item 491](../../../docs/src/appendix/resolved/scrub-served-by-every-group.md)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct GroupTally {
+    /// The groups counted
+    #[serde(default)]
+    pub count: u64,
+    /// Their ids summed, wrapping
+    #[serde(default)]
+    pub sum: u64,
+}
+
+impl GroupTally {
+    /// Count one group
+    ///
+    /// # Arguments
+    ///
+    /// * `group` - The group
+    pub fn add(&mut self, group: GroupId) {
+        // one more group, and its id in the sum
+        self.count += 1;
+        self.sum = self.sum.wrapping_add(group.0);
+    }
+
+    /// Add another tally's groups to these
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The tally added
+    pub fn absorb(&mut self, other: &GroupTally) {
+        // the counts add, and the sums wrap as each one's did
+        self.count += other.count;
+        self.sum = self.sum.wrapping_add(other.sum);
+    }
+
+    /// Whether no group was counted
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == GroupTally::default()
+    }
+}
+
 /// What one pool's scrubs found and did on a node ([F89](../../../docs/src/features/scrub-and-repair.md))
 ///
 /// The counters are what the node's drivers did since it started. The gauges are read from the
-/// cursors of the tablet groups the node leads, so each group is counted on one member.
+/// cursors of the tablet groups the node leads, so each group is counted on one member, and
+/// `counted` says which groups they were read from
+/// ([item 491](../../../docs/src/appendix/resolved/scrub-served-by-every-group.md)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ScrubFigures {
     /// Light passes finished
@@ -772,6 +822,11 @@ pub struct ScrubFigures {
     /// and no group is pending
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deep_against: Option<u64>,
+    /// The tablet groups the gauges were read from, which a pool's answer holds against the
+    /// groups its map places: a scrub is served only once every one is counted once
+    /// ([item 491](../../../docs/src/appendix/resolved/scrub-served-by-every-group.md))
+    #[serde(default, skip_serializing_if = "GroupTally::is_empty")]
+    pub counted: GroupTally,
 }
 
 impl ScrubFigures {
@@ -801,30 +856,65 @@ impl ScrubFigures {
         self.deep_last_ms = oldest(self.deep_last_ms, other.deep_last_ms);
         self.light_against = oldest(self.light_against, other.light_against);
         self.deep_against = oldest(self.deep_against, other.deep_against);
+        self.counted.absorb(&other.counted);
     }
 
-    /// Whether every group the figures cover has finished a pass of a kind that serves a count of
-    /// requests, judged against that count or a later one
+    /// Take where the groups' cursors stand from other figures, keeping these counters
+    ///
+    /// A pool's answer sums the counters of every member it holds figures of, and reads where each
+    /// group's passes are from the members heard from lately alone: a member gone quiet still
+    /// counts the groups it led, which another leads now
+    /// ([item 491](../../../docs/src/appendix/resolved/scrub-served-by-every-group.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `cursors` - The figures the gauges are taken from
+    pub fn take_cursors(&mut self, cursors: &ScrubFigures) {
+        // every gauge a group's cursors give, and the groups they were read from
+        self.light_pending = cursors.light_pending;
+        self.deep_pending = cursors.deep_pending;
+        self.light_last_ms = cursors.light_last_ms;
+        self.deep_last_ms = cursors.deep_last_ms;
+        self.light_against = cursors.light_against;
+        self.deep_against = cursors.deep_against;
+        self.counted = cursors.counted;
+    }
+
+    /// Whether every group placed has finished a pass of a kind that serves a count of requests,
+    /// judged against that count or a later one
+    ///
+    /// The figures must count every group placed, each once: a group no member's figures count is
+    /// as unfinished as one they count pending, and a lead that moved between two members' reports
+    /// leaves a group counted twice or not at all
+    /// ([item 491](../../../docs/src/appendix/resolved/scrub-served-by-every-group.md)).
     ///
     /// # Arguments
     ///
     /// * `kind` - The kind
     /// * `requested` - The count of requests
+    /// * `placed` - The groups the map places for the pool
     #[must_use]
-    pub fn served(&self, kind: ScrubKind, requested: u64) -> bool {
-        match kind {
+    pub fn served(&self, kind: ScrubKind, requested: u64, placed: &GroupTally) -> bool {
+        // every group placed counted, each once
+        let covered = self.counted == *placed;
+        // and none of them pending, judged against the request or a later one
+        let finished = match kind {
             ScrubKind::Light => self.light_against.is_some_and(|against| against >= requested) && self.light_pending == 0,
             ScrubKind::Deep => self.deep_against.is_some_and(|against| against >= requested) && self.deep_pending == 0,
-        }
+        };
+        covered && finished
     }
 
     /// Note a tablet group's cursors: its pending passes and when each kind last finished
     ///
     /// # Arguments
     ///
+    /// * `group` - The group
     /// * `state` - The group's cursors
     /// * `requests` - The pool's counts of requests
-    pub fn note_group(&mut self, state: &ScrubState, requests: &ScrubRequests) {
+    pub fn note_group(&mut self, group: GroupId, state: &ScrubState, requests: &ScrubRequests) {
+        // the group counted, so a pool's answer can tell it from one no member counts
+        self.counted.add(group);
         for kind in ScrubKind::ALL {
             let cursor = state.cursor(kind);
             // pending until a finished pass serves the latest request
