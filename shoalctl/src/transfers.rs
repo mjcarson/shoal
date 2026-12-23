@@ -1,14 +1,16 @@
-//! Objects on their way between a bucket and files: the downloads and uploads the UI is running, whichever tab they were
-//! started from
+//! Objects on their way between a bucket and files, or out of it: the downloads, uploads and deletes the UI is running,
+//! whichever tab they were started from
 //!
-//! What a download does is in [`crate::downloads`], and what an upload does in [`crate::uploads`]. This is what both are
-//! once they run: a task, how far it has got, how it ended, and the panel that says so.
+//! What a download does is in [`crate::downloads`], an upload in [`crate::uploads`] and a delete in [`crate::deletes`]. This is
+//! what each is once it runs: a task, how far it has got, how it ended, and the panel that says so.
 //!
 //! # Invariants
 //!
 //! **An upload's task is never dropped to cancel it.** What it was sending may land after anything that is done next, so it is
-//! asked to stop, and it stops once that is answered and what it wrote of an object is deleted. A download's is dropped
-//! where it waits, since a file is all it leaves.
+//! asked to stop, and it stops once that is answered and what it wrote of an object is deleted. A delete's is asked too, so that
+//! what it sent is known. A download's is dropped where it waits, since a file is all it leaves.
+//!
+//! **Quitting waits for uploads alone.** A delete leaves nothing half written, so it ends with the UI as a download does.
 
 use ratatui::{
     Frame,
@@ -21,7 +23,7 @@ use shoal::client::ListedObject;
 use shoal::shared::identity::BucketId;
 use shoaladm::wizard::view::human_bytes;
 use std::collections::{BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, watch};
@@ -29,8 +31,8 @@ use tokio::task::AbortHandle;
 use tracing::{Level, event};
 use uuid::Uuid;
 
-use crate::components::{counted, cut_start, spinner, time_taken};
-use crate::{downloads, uploads};
+use crate::components::{PickedObject, counted, cut_start, spinner, time_taken};
+use crate::{deletes, downloads, uploads};
 
 /// How long back a transfer's rate is measured over
 const RATE_OVER: Duration = Duration::from_secs(5);
@@ -51,6 +53,8 @@ pub enum Way {
     Download,
     /// From files to a bucket
     Upload,
+    /// Out of a bucket, to nowhere
+    Delete,
 }
 
 impl Way {
@@ -59,6 +63,24 @@ impl Way {
         match self {
             Way::Download => "download",
             Way::Upload => "upload",
+            Way::Delete => "delete",
+        }
+    }
+
+    /// What is said of the objects it is done with
+    fn past(self) -> &'static str {
+        match self {
+            Way::Download => "downloaded",
+            Way::Upload => "uploaded",
+            Way::Delete => "deleted",
+        }
+    }
+
+    /// What is said of the objects that needed nothing done
+    fn already(self) -> &'static str {
+        match self {
+            Way::Download | Way::Upload => "there already",
+            Way::Delete => "gone already",
         }
     }
 
@@ -67,11 +89,12 @@ impl Way {
         match self {
             Way::Download => "read",
             Way::Upload => "sent",
+            Way::Delete => "freed",
         }
     }
 }
 
-/// What an upload changed of its bucket, for the trees that show it
+/// What an upload or a delete changed of its bucket, for the trees that show it
 #[derive(Debug, Clone)]
 pub enum Change {
     /// An object was put, in place of any that was at its path
@@ -85,9 +108,15 @@ pub enum Change {
 pub(crate) struct Progress {
     /// Which way it goes
     way: Way,
-    /// How many objects were moved
+    /// How many objects it is of, of those found so far
+    objects: AtomicU64,
+    /// How many bytes those hold
+    bytes: AtomicU64,
+    /// Whether every object it is of was found, a bucket still being listed for them if not
+    whole: AtomicBool,
+    /// How many objects were moved, or deleted
     pub landed: AtomicU64,
-    /// How many were there already
+    /// How many were there already, or gone already where they were to be deleted
     pub same: AtomicU64,
     /// How many could not be moved
     refused: AtomicU64,
@@ -97,7 +126,7 @@ pub(crate) struct Progress {
     pub settled: AtomicU64,
     /// The first objects that could not be moved, and why
     named: Mutex<Vec<(String, String)>>,
-    /// What an upload changed since it was last asked
+    /// What it changed of its bucket since it was last asked
     changes: Mutex<Vec<Change>>,
     /// The objects an upload has written a part of and no more
     partial: Mutex<BTreeSet<String>>,
@@ -113,14 +142,33 @@ fn taken<T>(lock: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Progress {
-    /// The progress of a transfer that has moved nothing
+    /// The progress of a transfer of some objects that has moved nothing
     ///
     /// # Arguments
     ///
     /// * `way` - Which way it goes
-    pub fn new(way: Way) -> Self {
+    /// * `known` - The objects of it that are known
+    /// * `whole` - Whether those are all of them
+    pub fn new(way: Way, known: &[PickedObject], whole: bool) -> Self {
+        let mut progress = Progress::of(way, 0, 0);
+        progress.found(known);
+        *progress.whole.get_mut() = whole;
+        progress
+    }
+
+    /// The progress of a transfer that has moved nothing, its size known
+    ///
+    /// # Arguments
+    ///
+    /// * `way` - Which way it goes
+    /// * `objects` - How many objects it is of
+    /// * `bytes` - How many bytes those hold
+    pub fn of(way: Way, objects: u64, bytes: u64) -> Self {
         Progress {
             way,
+            objects: AtomicU64::new(objects),
+            bytes: AtomicU64::new(bytes),
+            whole: AtomicBool::new(true),
             landed: AtomicU64::new(0),
             same: AtomicU64::new(0),
             refused: AtomicU64::new(0),
@@ -129,6 +177,43 @@ impl Progress {
             named: Mutex::default(),
             changes: Mutex::default(),
             partial: Mutex::default(),
+        }
+    }
+
+    /// Count objects that were found to be of it
+    ///
+    /// # Arguments
+    ///
+    /// * `found` - The objects
+    pub fn found(&self, found: &[PickedObject]) {
+        // sizes are what a node said, so their sum is never trusted to fit
+        let bytes = found.iter().fold(self.bytes.load(Ordering::Relaxed), |bytes, it| bytes.saturating_add(it.size));
+        self.bytes.store(bytes, Ordering::Relaxed);
+        self.objects.fetch_add(found.len() as u64, Ordering::Relaxed);
+    }
+
+    /// Note that every object of it was found
+    pub fn found_all(&self) {
+        self.whole.store(true, Ordering::Relaxed);
+    }
+
+    /// Count the bytes of an object that was deleted
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - How many it held
+    pub fn freed(&self, bytes: u64) {
+        self.moved.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// How much of it is done with and how much there is: bytes, or objects where it moves none
+    fn share(&self) -> (u64, u64) {
+        match self.way {
+            Way::Delete => (self.done(), self.objects.load(Ordering::Relaxed)),
+            Way::Download | Way::Upload => {
+                let bytes = self.bytes.load(Ordering::Relaxed);
+                (self.settled.load(Ordering::Relaxed).min(bytes), bytes)
+            }
         }
     }
 
@@ -255,10 +340,6 @@ pub(crate) struct Started {
     pub bucket: BucketId,
     /// Where it goes, as it is shown
     pub target: String,
-    /// How many objects it is of
-    pub objects: u64,
-    /// How many bytes those hold
-    pub bytes: u64,
     /// How far it has got
     pub progress: Arc<Progress>,
     /// What stops its task
@@ -273,7 +354,8 @@ struct Transfer {
     since: Instant,
     /// Whether it was asked to stop
     stopping: bool,
-    /// How many bytes had been moved at moments of the last few seconds, the earliest first
+    /// How many bytes had been moved at moments of the last few seconds, or how many objects were done with where it moves
+    /// none, the earliest first
     samples: VecDeque<(Instant, u64)>,
     /// How it ended and how long it took, once it has
     ended: Option<(Ended, Duration)>,
@@ -321,14 +403,19 @@ impl Transfer {
         if self.ended.is_some() || self.samples.back().is_some_and(|(at, _)| now - *at < SAMPLE_EVERY) {
             return;
         }
-        self.samples.push_back((now, self.of.progress.moved.load(Ordering::Relaxed)));
+        let progress = &self.of.progress;
+        let moved = match progress.way {
+            Way::Delete => progress.done(),
+            Way::Download | Way::Upload => progress.moved.load(Ordering::Relaxed),
+        };
+        self.samples.push_back((now, moved));
         // one from before what the rate is of is kept, to measure it from
         while self.samples.get(1).is_some_and(|(at, _)| now - *at >= RATE_OVER) {
             self.samples.pop_front();
         }
     }
 
-    /// How many bytes a second are being moved, once there is enough to tell by
+    /// How many bytes a second are being moved, or objects deleted, once there is enough to tell by
     fn rate(&self) -> Option<u64> {
         let ((from, first), (to, last)) = (self.samples.front()?, self.samples.back()?);
         let millis = u64::try_from((*to - *from).as_millis()).ok().filter(|millis| *millis > 0)?;
@@ -346,35 +433,41 @@ impl Transfer {
         let (landed, same, refused) = (load(&progress.landed), load(&progress.same), load(&progress.refused));
         let (mark, said, colour) = match &self.ended {
             None if self.stopping => {
-                let said = "cancelling: what was being sent is waited for, then deleted".to_owned();
-                (spinner(self.since.elapsed()), said, Color::Yellow)
+                let said = match way {
+                    Way::Delete => "cancelling: the deletes that were sent are waited for",
+                    Way::Download | Way::Upload => "cancelling: what was being sent is waited for, then deleted",
+                };
+                (spinner(self.since.elapsed()), said.to_owned(), Color::Yellow)
             }
             None => {
-                let settled = load(&progress.settled).min(self.of.bytes);
-                let mut said = format!(
-                    "{} of {}, {} of {}",
-                    progress.done(),
-                    counted(self.of.objects),
-                    human_bytes(settled),
-                    human_bytes(self.of.bytes)
-                );
+                // what is still being looked for has no end to be a part of yet
+                let whole = progress.whole.load(Ordering::Relaxed);
+                let so_far = if whole { "" } else { " found so far" };
+                let (settled, all) = progress.share();
+                let mut said = format!("{} of {}{so_far}", progress.done(), counted(load(&progress.objects)));
+                if way != Way::Delete {
+                    said += &format!(", {} of {}", human_bytes(settled), human_bytes(all));
+                }
                 if let Some(rate) = self.rate() {
-                    said += &format!(", {}/s", human_bytes(rate));
-                    if let Some(seconds) = (self.of.bytes - settled).checked_div(rate) {
+                    said += &match way {
+                        Way::Delete => format!(", {rate}/s"),
+                        Way::Download | Way::Upload => format!(", {}/s", human_bytes(rate)),
+                    };
+                    if whole && let Some(seconds) = all.saturating_sub(settled).checked_div(rate) {
                         said += &format!(", {} left", time_taken(Duration::from_secs(seconds)));
                     }
                 }
                 (spinner(self.since.elapsed()), said, Color::White)
             }
             Some((ended, took)) => {
-                let done = format!("{} {}ed", counted(landed), way.name());
+                let done = format!("{} {}", counted(landed), way.past());
                 let mut said = match ended {
                     Ended::Done => done,
                     Ended::Cancelled => format!("cancelled with {done}"),
                     Ended::Failed(why) => format!("{why}, with {done}"),
                 };
                 if same > 0 {
-                    said += &format!(", {same} there already");
+                    said += &format!(", {same} {}", way.already());
                 }
                 if refused > 0 {
                     said += &format!(", {refused} refused");
@@ -406,7 +499,7 @@ impl Transfer {
     }
 }
 
-/// Every download and upload of the UI, the latest last
+/// Every download, upload and delete of the UI, the latest last
 pub struct Transfers {
     /// The transfers, those that ended among them until they are cleared
     all: Vec<Transfer>,
@@ -414,6 +507,8 @@ pub struct Transfers {
     pub(crate) reads: Arc<Semaphore>,
     /// A turn for each file that may be sent at once
     pub(crate) sends: Arc<Semaphore>,
+    /// A turn for each object that may be deleted at once
+    pub(crate) deletes: Arc<Semaphore>,
 }
 
 impl Default for Transfers {
@@ -423,6 +518,7 @@ impl Default for Transfers {
             all: Vec::new(),
             reads: Arc::new(Semaphore::new(downloads::AT_ONCE)),
             sends: Arc::new(Semaphore::new(uploads::AT_ONCE)),
+            deletes: Arc::new(Semaphore::new(deletes::AT_ONCE)),
         }
     }
 }
@@ -476,8 +572,8 @@ impl Transfers {
         self.all.iter_mut().rev().any(Transfer::cancel)
     }
 
-    /// Ask every upload to stop, returning whether any has yet to
-    pub fn stop_uploads(&mut self) -> bool {
+    /// Ask every upload and delete to stop, returning whether any upload has yet to
+    pub fn stop_writes(&mut self) -> bool {
         self.all.iter_mut().filter(|transfer| matches!(transfer.of.stop, Stop::Ask(..))).for_each(|transfer| {
             transfer.cancel();
         });
@@ -507,7 +603,7 @@ impl Transfers {
         self.all.iter().flat_map(|transfer| taken(&transfer.of.progress.partial).iter().cloned().collect::<Vec<_>>()).collect()
     }
 
-    /// Take what the uploads changed since this was last asked, each with its bucket and in the order it did
+    /// Take what the uploads and deletes changed since this was last asked, each with its bucket and in the order it did
     pub(crate) fn changes(&mut self) -> Vec<(BucketId, Vec<Change>)> {
         let changes = self.all.iter().map(|it| (it.of.bucket, std::mem::take(&mut *taken(&it.of.progress.changes))));
         changes.filter(|(_, changes)| !changes.is_empty()).collect()
@@ -517,17 +613,19 @@ impl Transfers {
     #[must_use]
     pub fn summary(&self) -> Option<String> {
         let mut said = Vec::new();
-        for way in [Way::Download, Way::Upload] {
-            let (mut count, mut settled, mut bytes) = (0u32, 0u128, 0u128);
+        for way in [Way::Download, Way::Upload, Way::Delete] {
+            let (mut count, mut settled, mut all, mut whole) = (0u32, 0u128, 0u128, true);
             for transfer in self.all.iter().filter(|it| it.running() && it.of.progress.way == way) {
                 count += 1;
-                settled += u128::from(transfer.of.progress.settled.load(Ordering::Relaxed).min(transfer.of.bytes));
-                bytes += u128::from(transfer.of.bytes);
+                let share = transfer.of.progress.share();
+                settled += u128::from(share.0);
+                all += u128::from(share.1);
+                whole &= transfer.of.progress.whole.load(Ordering::Relaxed);
             }
             if count > 0 {
                 let many = if count == 1 { "" } else { "s" };
-                // empty objects hold nothing to be a part of
-                let share = (settled * 100).checked_div(bytes).map_or_else(String::new, |share| format!(", {share}%"));
+                // empty objects hold nothing to be a part of, nor is there a part of what is still being looked for
+                let share = (settled * 100).checked_div(all).filter(|_| whole).map_or_else(String::new, |share| format!(", {share}%"));
                 said.push(format!("{count} {}{many}{share}", way.name()));
             }
         }

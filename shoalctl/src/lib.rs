@@ -57,6 +57,7 @@
 pub mod app;
 pub mod cli;
 pub mod components;
+pub mod deletes;
 pub mod downloads;
 pub mod guard;
 pub mod images;
@@ -64,6 +65,7 @@ pub mod keymap;
 pub mod log;
 mod same;
 pub mod settings;
+mod source;
 pub mod tasks;
 pub mod transfers;
 pub mod uploads;

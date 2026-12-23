@@ -49,12 +49,14 @@ mod query_bar;
 mod round;
 mod running;
 mod typed;
+mod delete_objects;
 mod upload;
 mod value;
 
 pub use browser::{BUCKET_PAUSE, Browser, Chosen, ListingState, SortBy};
 pub use completion::{CompletionMenu, CompletionState};
 pub use content::TabContent;
+pub use delete_objects::{DeleteKeys, DeletePreview};
 pub use deletes::{DeleteState, Deletes};
 pub use download::{DownloadPrompt, Picked, PickedObject, PromptKeys};
 pub use edits::{CellEditor, Edit, EditOutcome, EditState, EditedRow, Edits, read_debug, select_row};
@@ -1310,6 +1312,55 @@ impl<S: QuerySupport> Tab<S> {
             }
             Err(refused) => {
                 browser.upload_preview = None;
+                self.error = Some(QueryError::plain(refused.to_string()));
+                None
+            }
+        }
+    }
+
+    /// Whether objects to be deleted are previewed, for the next `Enter` to send
+    #[must_use]
+    pub fn previewing_delete(&self) -> bool {
+        self.browser.as_ref().is_some_and(|browser| browser.delete_preview.is_some())
+    }
+
+    /// Preview deleting what is marked in the tree, or what its cursor is on, if the session may write
+    ///
+    /// # Arguments
+    ///
+    /// * `access` - Whether the session may write
+    /// * `keys` - The keys the preview names
+    pub fn ask_delete(&mut self, access: &Access, keys: DeleteKeys) {
+        let Some(browser) = &mut self.browser else { return };
+        let Some(picked) = browser.picked() else { return };
+        // an object by its own path, and several by the directory that has them all
+        let path = picked.objects.first().map_or("", |object| match picked.one {
+            true => object.path.as_str(),
+            false => &object.path[..picked.base],
+        });
+        let target = format!("{}/{path}", browser.name());
+        match DeletePreview::new(access, picked, target, keys) {
+            Ok(preview) => browser.delete_preview = Some(preview),
+            Err(refused) => self.error = Some(QueryError::plain(refused.to_string())),
+        }
+    }
+
+    /// Enter the delete that is previewed, handing it back to be sent with what it is of, its marks dropped
+    ///
+    /// # Arguments
+    ///
+    /// * `access` - Whether the session may write
+    pub(crate) fn enter_delete(&mut self, access: &Access) -> Option<(Picked, String)> {
+        let browser = self.browser.as_mut()?;
+        match browser.delete_preview.as_mut()?.enter(access) {
+            Ok(None) => None,
+            Ok(Some(sent)) => {
+                browser.delete_preview = None;
+                browser.act(Action::DropMarks);
+                Some(sent)
+            }
+            Err(refused) => {
+                browser.delete_preview = None;
                 self.error = Some(QueryError::plain(refused.to_string()));
                 None
             }
@@ -3195,6 +3246,7 @@ where
                     tab.rows_preview = None;
                     if let Some(browser) = &mut tab.browser {
                         browser.upload_preview = None;
+                        browser.delete_preview = None;
                     }
                     if tab.cluster.pending.take().is_some() {
                         tab.redraw_cluster();
@@ -3254,6 +3306,11 @@ where
         }
         // and so are the files about to be uploaded
         if let Some(preview) = tab.browser.as_mut().and_then(|browser| browser.upload_preview.as_mut()) {
+            preview.scroll(isize::from(dy));
+            return;
+        }
+        // or deleted
+        if let Some(preview) = tab.browser.as_mut().and_then(|browser| browser.delete_preview.as_mut()) {
             preview.scroll(isize::from(dy));
             return;
         }

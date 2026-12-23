@@ -126,6 +126,8 @@ pub struct Node {
     pub written: usize,
     /// What each write is refused with, if it is
     pub refuses_writes: Option<ObjectOutcome>,
+    /// The paths each write of is refused, and what with
+    pub refuses_paths: HashMap<String, ObjectOutcome>,
     /// How many writes it was sent and has not answered
     pub writing: usize,
     /// The most of those there were at once
@@ -147,11 +149,11 @@ impl Node {
         let refuse = |outcome, why: &str| {
             ObjectAnswer::refused(op.id, op.kind, outcome, why.to_owned()).encode(max).expect("a refusal's frame")
         };
-        if let Some(outcome) = self.refuses_writes {
+        if let Some(outcome) = self.refuses_writes.or_else(|| self.refuses_paths.get(&op.path).copied()) {
             return refuse(outcome, "it takes no write");
         }
         assert_eq!(crc64(body), op.checksum, "the bytes are not those the head named");
-        let mut offset = 0;
+        let (mut offset, mut removed) = (0, None);
         match op.kind {
             ObjectOpKind::Put => {
                 let attributes = op.attributes.clone().unwrap_or_default();
@@ -167,13 +169,17 @@ impl Node {
                 held.size += body.len() as u64;
                 held.version += 1;
             }
-            // a delete of nothing is done too
+            // a delete of nothing is done too, and says that nothing was there
             kind => {
                 assert_eq!(kind, ObjectOpKind::Delete, "no other write is sent");
-                self.objects.remove(&op.path);
+                removed = self.objects.remove(&op.path);
             }
         }
-        let held = self.objects.get(&op.path).cloned().unwrap_or_default();
+        // a delete is answered with what it removed
+        let held = match removed {
+            Some(held) => Held { object: if held.object == 0 { 7 } else { held.object }, ..held },
+            None => self.objects.get(&op.path).cloned().unwrap_or_default(),
+        };
         let answer = ObjectAnswer {
             id: op.id,
             outcome: ObjectOutcome::Done,

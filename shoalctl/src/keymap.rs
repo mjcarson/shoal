@@ -119,6 +119,7 @@ actions! {
     Upload, "upload", "Upload a file or a directory here";
     StartUpload, "start_upload", "Preview the upload";
     CloseUpload, "close_upload", "Put the upload's path away";
+    DeleteObjects, "delete_objects", "Preview deleting what is marked, or the entry";
     ScrollDown, "scroll_down", "Scroll down";
     ScrollUp, "scroll_up", "Scroll up";
     ScrollLeft, "scroll_left", "Scroll left";
@@ -171,6 +172,8 @@ pub enum Context {
     Upload,
     /// The files about to be uploaded are previewed
     UploadPreview,
+    /// The objects about to be deleted are previewed
+    DeletePreview,
     /// The edits staged on an answer's rows, their deletes or a filled in row's insert are previewed
     EditPreview,
     /// Insert mode, outside the query box
@@ -199,6 +202,7 @@ impl Context {
         Context::Download,
         Context::Upload,
         Context::UploadPreview,
+        Context::DeletePreview,
         Context::EditPreview,
         Context::Insert,
         Context::Grid,
@@ -220,6 +224,7 @@ impl Context {
             Context::Download => "download",
             Context::Upload => "upload",
             Context::UploadPreview => "upload_preview",
+            Context::DeletePreview => "delete_preview",
             Context::EditPreview => "edit_preview",
             Context::Insert => "insert",
             Context::Grid => "grid",
@@ -542,6 +547,8 @@ const SHARED: &[PresetBinding] = &[
     (Context::UploadPreview, Action::SendPreviewed, &["enter"]),
     (Context::UploadPreview, Action::ForgetPreview, &["esc", "ctrl-c"]),
     (Context::UploadPreview, Action::ToggleReplace, &["ctrl-r"]),
+    (Context::DeletePreview, Action::SendPreviewed, &["enter"]),
+    (Context::DeletePreview, Action::ForgetPreview, &["esc", "ctrl-c"]),
     (Context::EditPreview, Action::SendPreviewed, &["enter"]),
     (Context::EditPreview, Action::ForgetPreview, &["esc"]),
     (Context::Insert, Action::LeaveInsert, &["esc"]),
@@ -592,6 +599,7 @@ const VIM: &[PresetBinding] = &[
     (Context::Bucket, Action::DropMarks, &["X"]),
     (Context::Bucket, Action::Download, &["D"]),
     (Context::Bucket, Action::Upload, &["U"]),
+    (Context::Bucket, Action::DeleteObjects, &["d"]),
     (Context::Normal, Action::InsertRow, &["o"]),
     (Context::Normal, Action::ScrollDown, &["j", "down"]),
     (Context::Normal, Action::ScrollUp, &["k", "up"]),
@@ -637,6 +645,7 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Bucket, Action::DropMarks, &["space X"]),
     (Context::Bucket, Action::Download, &["ctrl-d"]),
     (Context::Bucket, Action::Upload, &["ctrl-u"]),
+    (Context::Bucket, Action::DeleteObjects, &["delete"]),
     (Context::Normal, Action::InsertRow, &["ctrl-n"]),
     (Context::Normal, Action::ScrollDown, &["down"]),
     (Context::Normal, Action::ScrollUp, &["up"]),

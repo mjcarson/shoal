@@ -172,7 +172,7 @@ Terminal input, query results and the cluster tab's frames and outcomes arrive o
 Queries run as background tokio tasks and post results back tagged with the tab's `Uuid`, and with the query's own
 flag, so an answer to a query the tab has since replaced is dropped. While one runs, the rows before it stay up under
 ~~`Results (reading Movie...)`~~ `Results (reading Movie... ⠙ 3.2s)`. `Tick` is sent only while something runs, to
-[draw that time again](#what-a-tab-is-running) or the progress of a [download](#downloading-objects) or an [upload](#uploading-objects), while [the log](#the-log) is on screen, whose lines come with no event, or until kitty has [painted an image](#images). A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
+[draw that time again](#what-a-tab-is-running) or the progress of a [download](#downloading-objects), an [upload](#uploading-objects) or a [delete of objects](#deleting-objects), while [the log](#the-log) is on screen, whose lines come with no event, or until kitty has [painted an image](#images). A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
 (`shoalctl/src/tasks.rs`).
 
 Panes are managed by `ratatui-hypertile`, giving a tiling layout with multiple independent
@@ -261,7 +261,7 @@ runs nothing it cancels the latest [download](#downloading-objects), or does not
 - **A scan waiting for you is not running.** One whose next page has not been asked for shows no spinner, and the time is of
   the page being waited for, not of the whole scan. `Ctrl-c` still ends it.
 - **An object being read is cancelled first**, ~~and the listing of its bucket by the next `Ctrl-c`~~ then the latest
-  [download](#downloading-objects), then the listing of its bucket, a `Ctrl-c` each
+  [download](#downloading-objects), [upload](#uploading-objects) or [delete](#deleting-objects), then the listing of its bucket, a `Ctrl-c` each
   ([Previewing an object](#previewing-an-object)).
 - **A cluster tab's operation is not cancelled.** It is a write, and a cancel never stops a write.
 - **Nor is an `INSERT`, `UPDATE` or `DELETE`.** `Ctrl-c` stops waiting for it and says it may still be applied. A write
@@ -316,7 +316,8 @@ this session is read-only, so the operation was not sent: `read_only` is set in 
 What the UI writes ~~today is a cluster tab's operations~~ is a cluster tab's operations and, since
 [F172](../features/shql-writes.md), the query box's [`INSERT`, `UPDATE` and `DELETE`](#writing-rows), a [cell's
 edits](#editing-a-cell), whose cells do not open in a read-only session, and [a row's insert and
-deletes](#inserting-and-deleting-rows), whose form does not open in one either. Every operation that is previewed is refused, `backup` and
+deletes](#inserting-and-deleting-rows), whose form does not open in one either, and the [upload](#uploading-objects) and
+[delete](#deleting-objects) of a bucket's objects. Every operation that is previewed is refused, `backup` and
 `repair <table> verify` among them. `status`, `grants`, `pools`, `devices`, `buckets` and `help` still answer.
 
 **Every write is previewed on the first `Enter` and sent on the second.** One edited since is another write, and is
@@ -337,6 +338,7 @@ the only file that names a key.
 - while a row to insert is filled in, outside the query box: `form`;
 - while the path of a [download](#downloading-objects) is typed: `download`, and of an [upload](#uploading-objects): `upload`;
 - while the files of an upload are previewed: `upload_preview`, then `normal`;
+- while the objects of a [delete](#deleting-objects) are previewed: `delete_preview`, then `normal`;
 - while the edits, the deletes or the insert of a tab's rows are previewed: `edit_preview`, then `normal`;
 - in insert mode, outside the query box: `insert`;
 - anywhere else: `grid` where the tab shows rows, `bucket` where it shows [a bucket's tree](#browsing-a-bucket), `cluster_tab` where it shows a cluster, then `normal`;
@@ -952,11 +954,12 @@ genre-3/shelf-1/film-05713.png
 | `m` | `Space m` | Read more of a paused listing |
 | `J` / `K` / `PageDown` / `PageUp` | `PageDown` / `PageUp` | Scroll the object that is open by half its pane, or swap [an image](#images) for its metadata and back |
 | `f` | `Space f` | Read 64 KiB further into it |
-| `Esc` | `Esc` | Close it, or with none open clear the downloads and uploads that ended |
-| `x` | `Space x` | Mark what is under the cursor to [download](#downloading-objects), or unmark it, and move down |
+| `Esc` | `Esc` | Close it, or with none open clear the downloads, uploads and deletes that ended |
+| `x` | `Space x` | Mark what is under the cursor to [download](#downloading-objects) or [delete](#deleting-objects), or unmark it, and move down |
 | `X` | `Space X` | Drop every mark |
 | `D` | `Ctrl-d` | Download what is marked, or else what is under the cursor |
 | `U` | `Ctrl-u` | [Upload](#uploading-objects) a file or a directory to the directory shown |
+| `d` | `Delete` | Preview [deleting](#deleting-objects) what is marked, or else what is under the cursor |
 
 - **One directory is shown at a time.** The first line says where it is, and how many objects are under it at any depth
   and their bytes. The last is the whole path under the cursor.
@@ -968,6 +971,7 @@ genre-3/shelf-1/film-05713.png
 - **It pauses each 1,000,000 objects** ([`BUCKET_PAUSE`](code:shoalctl/src/components/tab/browser.rs::BUCKET_PAUSE)), since every object read is held in memory, until the key it
   names reads the next million.
 - **The cursor stays on its entry** as more are read before it, and as the sort changes.
+- **A directory whose last object is [deleted](#deleting-objects) leaves the tree**, and comes back if another lands in it.
 - **Every path is itself.** `a//b`, `/a`, `a/` and `a` are four objects: an empty name is drawn `(no name)`, and the last line
   has the path as it is.
 
@@ -1057,7 +1061,10 @@ While the path is typed, in both presets:
 - **One object goes to the path itself**, or into it where it is a directory or ends in `/`. A directory's objects go under the
   path by what follows the directory's own, and marked ones by what follows the deepest directory that holds them all.
 - **Only the path's last directory is made if it is missing**, so a path mistyped higher up is told. `~/` is your home.
-- **A tree still being read downloads what was read of it**, and the prompt says so.
+- ~~**A tree still being read downloads what was read of it**, and the prompt says so.~~ **A directory is downloaded whole, though
+  the tree was not read whole** (since 2026-12-23). The bucket is listed again for it, a page at a time as the files are written
+  ([`source`](code:shoalctl/src/source.rs::source)), and the panel counts the objects `found so far`. The prompt says so. An
+  object marked by itself needs no listing.
 - **A file that is there and the same is skipped**: its length, then its CRC-64/NVME, are the object's. So a download run
   again ~~reads~~ writes only what is missing. A node knows no checksum of an object too long for its row (16 KiB unless its pool
   says otherwise), so one of those is read to compare it. A file that differs is refused, unless `Ctrl-r` said to replace it.
@@ -1125,6 +1132,49 @@ uploaded. A paste where text is typed, such as the query box, is typed there wit
 
 A gigabyte took 2.3 s, and the UI's process held 18 MB more at its most (jove, 2026-12-23, one run of a test, the node in a process of its own on
 the same disk, both debug builds).
+
+### Deleting objects
+
+Since 2026-12-23 `d` (`Delete` in the plain preset) over a bucket's tree deletes what is marked, or else what is under the cursor
+([`Transfers::delete`](code:shoalctl/src/deletes.rs::Transfers::delete)). It previews every path with its bytes, and deletes them on
+the next `Enter`:
+
+```text
+┌Delete (1 to 3 of 3)──────────────────────────────────────────────────────────────┐
+│--- preview: enter deletes, esc forgets ---                                       │
+│3 objects, 9 B, of Posters/in/                                                    │
+│whatever is at a path by then is deleted, and nothing brings it back              │
+│                                                                                  │
+│       3 B  in/a                                                                  │
+│       3 B  in/b                                                                  │
+│       3 B  in/c                                                                  │
+└──────────────────────────────────────────────────────────────────────────────────┘
+```
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Delete them |
+| `Esc` / `Ctrl-c` | Close it, and delete nothing |
+| `j` / `k` / `Down` / `Up` | Scroll over the paths (`Down` / `Up` in the plain preset) |
+
+- **A delete names a path and not an object.** One that another writer put there since the bucket was listed is deleted too. It is
+  not looked at first, which would take twice the round trips and still leave a gap.
+- **A directory is deleted whole, though the tree was not read whole.** The preview has the paths read so far, and says in yellow
+  that everything under the directory goes. The bucket is then listed again for the rest, a page at a time, so objects the
+  preview never named are deleted, and so are any put there meanwhile that the listing comes to.
+- **An object that is gone already is no failure.** It is counted `gone already`, apart from those deleted.
+- **The trees let go of each as it is answered**, with no listing read again, and of a directory with its last object. An object
+  that was open beside the tree is closed.
+- **64 are deleted at once** ([`AT_ONCE`](code:shoalctl/src/deletes.rs::AT_ONCE)), over all deletes together.
+- **`Ctrl-c` begins no more, and waits for those that were sent.** What was deleted by then stays deleted. Quitting ends a delete
+  without waiting, so those that were sent may still be deleted.
+- **One that is refused does not stop the others**, and stays in the tree. A bucket that takes no write ends the whole delete, and
+  so does a listing that is refused.
+- **`freed` is what the deleted objects held.** Their node gives back an object's space later, as it reclaims it.
+- **It is a write**, so a [session that may not write](#a-session-that-may-not-write) refuses it before it is previewed. It takes
+  the bucket's `write` grant, and `scan` where the bucket has to be listed for the rest.
+
+4,381 posters, 4.6 MiB in all, took 0.6 s (jove, 2026-12-23, one run by hand, the node and the UI in one debug build).
 
 ### Images
 

@@ -312,8 +312,8 @@ impl Transfers {
         S::ResponseKinds: Send,
         <S::ResponseKinds as rkyv::Archive>::Archived: Send,
     {
-        let (id, progress) = (Uuid::new_v4(), Arc::new(Progress::new(Way::Upload)));
-        let (bucket, objects, bytes) = (upload.bucket, upload.files.len() as u64, upload.bytes());
+        let (id, bucket) = (Uuid::new_v4(), upload.bucket);
+        let progress = Arc::new(Progress::of(Way::Upload, upload.files.len() as u64, upload.bytes()));
         let ask = Arc::new(watch::Sender::new(false));
         let app_tx = app_tx.clone();
         let post = move |outcome| async move {
@@ -323,7 +323,7 @@ impl Transfers {
         let running = run(shoal.clone(), upload, progress.clone(), self.sends.clone(), ask.clone());
         let answered = post.clone();
         let task = tasks::spawn(async move { answered(running.await).await }, move |said| post(Err(said)));
-        self.begin(Started { id, bucket, target, objects, bytes, progress, stop: Stop::Ask(ask, task) });
+        self.begin(Started { id, bucket, target, progress, stop: Stop::Ask(ask, task) });
     }
 }
 
@@ -347,6 +347,21 @@ enum Sent {
     Same,
 }
 
+/// Whether what a write of an object came to is what a write of any other in its bucket would
+///
+/// # Arguments
+///
+/// * `error` - What came back
+pub(crate) fn ends_all(error: &Errors) -> bool {
+    match error {
+        Errors::Object { outcome, .. } => {
+            matches!(outcome, ObjectOutcome::UnknownBucket | ObjectOutcome::NotReady | ObjectOutcome::Unsupported)
+        }
+        // the client tried for as long as it does, so the next would wait as long
+        _ => true,
+    }
+}
+
 /// Say why an operation came to nothing, one that would come to nothing for every file being the end of the upload
 ///
 /// # Arguments
@@ -354,14 +369,9 @@ enum Sent {
 /// * `error` - What came back
 fn failed(error: &Errors) -> Refused {
     let said = refusal(error);
-    match error {
-        Errors::Object {
-            outcome: ObjectOutcome::UnknownBucket | ObjectOutcome::NotReady | ObjectOutcome::Unsupported,
-            ..
-        } => Refused::Upload(said),
-        Errors::Object { .. } => Refused::File(said),
-        // the client tried for as long as it does, so the next file would wait as long
-        _ => Refused::Upload(said),
+    match ends_all(error) {
+        true => Refused::Upload(said),
+        false => Refused::File(said),
     }
 }
 

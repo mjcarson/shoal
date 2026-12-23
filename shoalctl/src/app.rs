@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::AppEvent;
 use crate::components::{
-    CompletionMenu, ErrorBar, HelpOverlay, ListingState, Preview, PreviewKeys, PromptKeys, QueryError, StatusBar, Tab, TabContent, TabKind,
+    CompletionMenu, DeleteKeys, ErrorBar, HelpOverlay, ListingState, Preview, PreviewKeys, PromptKeys, QueryError, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState, UploadKeys,
 };
 use crate::guard::{Access, WriteKind};
@@ -163,7 +163,7 @@ pub struct App<S: QuerySupport + Send + Sync> {
     log: LogLines,
     /// How images are drawn in the terminal
     images: Images,
-    /// The objects being downloaded and the files being uploaded, which are no tab's
+    /// The objects being downloaded or deleted and the files being uploaded, which are no tab's
     pub transfers: Transfers,
     /// What takes the answers the terminal still owes out of the keys, if it owes any
     late: Option<Late>,
@@ -479,6 +479,9 @@ where
         } else if tab.is_some_and(Tab::previewing_upload) {
             // the tree is under the files previewed, so nothing is done to it
             contexts.extend([Context::UploadPreview, Context::Normal]);
+        } else if tab.is_some_and(Tab::previewing_delete) {
+            // and so it is under the objects about to be deleted
+            contexts.extend([Context::DeletePreview, Context::Normal]);
         } else if tab.is_some_and(|tab| tab.rows_preview.is_some()) {
             // the rows are under the preview, so nothing is done to them
             contexts.extend([Context::EditPreview, Context::Normal]);
@@ -566,6 +569,17 @@ where
                 }
             }
             Action::SendPreviewed if self.previewing_upload() => self.start_upload(),
+            // preview deleting what is marked or under the cursor, then delete it
+            Action::DeleteObjects => {
+                let keys = DeleteKeys {
+                    send: self.key_of(Context::DeletePreview, Action::SendPreviewed),
+                    forget: self.key_of(Context::DeletePreview, Action::ForgetPreview),
+                };
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.ask_delete(&self.access, keys);
+                }
+            }
+            Action::SendPreviewed if self.previewing_delete() => self.start_delete(),
             // with no object open to close, the transfers that ended are what is put away
             Action::ClosePreview if self.tabs.get_active_mut().is_some_and(|tab| tab.preview_mut().is_none()) => {
                 self.transfers.clear_ended();
@@ -676,7 +690,7 @@ where
         }
     }
 
-    /// Stop what was asked for last: what the active tab is running, or the latest download or upload
+    /// Stop what was asked for last: what the active tab is running, or the latest download, upload or delete
     ///
     /// Over a bucket's tree a transfer was asked for after the listing it is from, so it is stopped before that, and an
     /// object being read before either. No other tab shows the transfers, so what it runs itself is stopped first.
@@ -697,7 +711,7 @@ where
     ///
     /// Asked for again, it is not waited for.
     fn quit(&mut self) {
-        self.should_quit = self.leaving || !self.transfers.stop_uploads();
+        self.should_quit = self.leaving || !self.transfers.stop_writes();
         self.leaving = true;
     }
 
@@ -715,8 +729,22 @@ where
         }
     }
 
-    /// Bring every tree in step with what the uploads have changed
-    fn follow_uploads(&mut self) {
+    /// Whether objects to be deleted have the keys, being previewed over the active tab's tree
+    fn previewing_delete(&self) -> bool {
+        !self.query_focused && self.tabs.get_active().is_some_and(Tab::previewing_delete)
+    }
+
+    /// Delete the objects that are previewed, if they still may be
+    fn start_delete(&mut self) {
+        let entered = self.tabs.get_active_mut().and_then(|tab| tab.enter_delete(&self.access));
+        // nothing is begun on the way out, which would only cut it short
+        if let Some((picked, target)) = entered.filter(|_| !self.leaving) {
+            self.transfers.delete(&self.shoal, &self.app_tx, picked, target);
+        }
+    }
+
+    /// Bring every tree in step with what the uploads and the deletes have changed
+    fn follow_writes(&mut self) {
         for (bucket, changes) in self.transfers.changes() {
             let browsers = self.tabs.tabs.iter_mut().filter_map(|tab| tab.browser.as_mut());
             for browser in browsers.filter(|browser| browser.bucket() == bucket) {
@@ -789,6 +817,7 @@ where
                 browser.prompt = None;
                 browser.upload_prompt = None;
                 browser.upload_preview = None;
+                browser.delete_preview = None;
             }
             if let Some(grid) = &mut tab.grid {
                 grid.editor = None;
@@ -1290,8 +1319,8 @@ where
                 follow,
             } => self.handle_admin_outcome(tab_id, outcome, follow),
         }
-        // the trees show what the uploads have done by now, an end's last among it
-        self.follow_uploads();
+        // the trees show what the uploads and the deletes have done by now, an end's last among it
+        self.follow_writes();
         // and what was waited for on the way out may be over
         self.should_quit |= self.leaving && self.transfers.uploading() == 0;
         // Redraw after handling any event

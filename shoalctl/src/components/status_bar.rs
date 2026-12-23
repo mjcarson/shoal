@@ -47,7 +47,7 @@ impl StatusBar {
     /// * `frame` - The frame to render to
     /// * `area` - The area to render the status bar in
     /// * `mode` - The current application mode
-    /// * `transfers` - What to say of the downloads and uploads that are running, if any is
+    /// * `transfers` - What to say of the downloads, uploads and deletes that are running, if any is
     pub fn render(&self, frame: &mut Frame, area: Rect, mode: Mode, transfers: Option<String>) {
         // determine the mode text and color
         let (mode_text, mode_color) = match mode {

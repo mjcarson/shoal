@@ -18,6 +18,7 @@ use futures::stream::FuturesUnordered;
 use kanal::AsyncSender;
 use shoal::client::{ObjectInfo, Objects, Shoal};
 use shoal::shared::checksum::Crc64;
+use shoal::shared::identity::BucketId;
 use shoal::traits::QuerySupport;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -30,6 +31,7 @@ use uuid::Uuid;
 use crate::AppEvent;
 use crate::components::{Picked, PickedObject, refusal};
 use crate::same::{Untold, holds_the_same, known_checksum, range_of};
+use crate::source::{Wanted, source};
 use crate::tasks;
 use crate::transfers::{Moving, Progress, Started, Stop, Transfers, Way};
 
@@ -77,19 +79,35 @@ impl Transfers {
         S::ResponseKinds: Send,
         <S::ResponseKinds as rkyv::Archive>::Archived: Send,
     {
-        let (id, progress) = (Uuid::new_v4(), Arc::new(Progress::new(Way::Download)));
-        let (bucket, objects, bytes) = (picked.bucket, picked.objects.len() as u64, picked.bytes());
+        let (id, bucket) = (Uuid::new_v4(), picked.bucket);
+        let (one, base) = (picked.one, picked.base);
+        let wanted = picked.wanted();
+        let progress = Arc::new(Progress::new(Way::Download, &wanted.objects, wanted.directories.is_empty()));
         let shown = target.display().to_string();
         let app_tx = app_tx.clone();
         let post = move |outcome| async move {
             // with the UI gone there is nobody to tell
             let _ = app_tx.send(AppEvent::Transferred { id, outcome }).await;
         };
-        let running = run(shoal.clone(), picked, target, replace, progress.clone(), self.reads.clone());
+        let to = To { target, one, base, replace };
+        let running = run(shoal.clone(), bucket, wanted, to, progress.clone(), self.reads.clone());
         let answered = post.clone();
         let task = tasks::spawn(async move { answered(running.await).await }, move |said| post(Err(said)));
-        self.begin(Started { id, bucket, target: shown, objects, bytes, progress, stop: Stop::Drop(task) });
+        self.begin(Started { id, bucket, target: shown, progress, stop: Stop::Drop(task) });
     }
+}
+
+/// Where a download goes, as it was asked for
+#[derive(Debug)]
+struct To {
+    /// The path the user typed
+    target: PathBuf,
+    /// Whether it is one object by itself, which the path may name the file of
+    one: bool,
+    /// How much of each object's path, in bytes, is left out of where it goes under the path
+    base: usize,
+    /// Whether a file that is there already and differs is replaced
+    replace: bool,
 }
 
 /// Where the objects of a download go
@@ -150,9 +168,9 @@ async fn make_directory(path: &Path) -> std::io::Result<()> {
 ///
 /// # Arguments
 ///
-/// * `picked` - What is downloaded
+/// * `one` - Whether it is of one object by itself
 /// * `target` - The path the user typed
-async fn place(picked: &Picked, target: PathBuf) -> Result<Place, String> {
+async fn place(one: bool, target: PathBuf) -> Result<Place, String> {
     let said = |path: &Path, error: std::io::Error| format!("{}: {error}", path.display());
     let there = match tokio::fs::metadata(&target).await {
         Ok(there) => Some(there),
@@ -162,7 +180,7 @@ async fn place(picked: &Picked, target: PathBuf) -> Result<Place, String> {
     let is_directory = there.as_ref().is_some_and(std::fs::Metadata::is_dir);
     // a path that ends in a separator names a directory, whether or not it is there
     let named_so = target.as_os_str().to_string_lossy().ends_with(std::path::is_separator);
-    if picked.one && !is_directory && !named_so {
+    if one && !is_directory && !named_so {
         return Ok(Place::File(target));
     }
     match there {
@@ -338,16 +356,16 @@ where
 /// # Arguments
 ///
 /// * `shoal` - The client to read through
-/// * `picked` - What to download
-/// * `target` - Where to
-/// * `replace` - Whether a file that is there already and differs is replaced
+/// * `bucket` - The bucket they are in
+/// * `wanted` - What to download
+/// * `to` - Where to
 /// * `progress` - Where what came of each is counted
 /// * `turns` - A turn for each object that may be read at once
 async fn run<S>(
     shoal: Arc<Shoal<S>>,
-    picked: Picked,
-    target: PathBuf,
-    replace: bool,
+    bucket: BucketId,
+    wanted: Wanted,
+    to: To,
     progress: Arc<Progress>,
     turns: Arc<Semaphore>,
 ) -> Result<(), String>
@@ -357,29 +375,45 @@ where
     S::ResponseKinds: Send,
     <S::ResponseKinds as rkyv::Archive>::Archived: Send,
 {
-    let place = place(&picked, target).await?;
-    let objects = shoal.objects(picked.bucket);
-    let one = async |object: &PickedObject| {
+    let To { target, one, base, replace } = to;
+    let place = place(one, target).await?;
+    let objects = shoal.objects(bucket);
+    let fetched = async |object: &PickedObject| {
         // the turn is another download's to take as well, and is given back however this ends
         let _turn = turns.acquire().await.map_err(|_| Refused::Download("the UI is gone".to_owned()))?;
         let path = match &place {
             Place::File(path) => path.clone(),
-            Place::Under(root) => file_under(root, &object.path[picked.base..]).await?,
+            Place::Under(root) => file_under(root, &object.path[base..]).await?,
         };
         fetch(objects, object, &path, replace, &progress).await
     };
-    let mut left = picked.objects.iter();
+    // one downloaded, and handed back with what came of it
+    let fetched = &fetched;
+    let one = |object: PickedObject| async move {
+        let came = fetched(&object).await;
+        (object, came)
+    };
+    let mut found = std::pin::pin!(source(objects, wanted, &progress));
     let mut running = FuturesUnordered::new();
+    let (mut found_all, mut ended) = (false, Ok(()));
     loop {
-        // no more are begun than could all have a turn
-        while running.len() < AT_ONCE
-            && let Some(object) = left.next()
-        {
-            let fetching = one(object);
-            running.push(async move { (object, fetching.await) });
-        }
-        let Some((object, fetched)) = running.next().await else {
-            return Ok(());
+        let (object, fetched) = tokio::select! {
+            biased;
+            Some(done) = running.next(), if !running.is_empty() => done,
+            // no more are begun than could all have a turn
+            next = found.next(), if !found_all && running.len() < AT_ONCE => {
+                match next {
+                    Some(Ok(object)) => running.push(one(object)),
+                    // what was found is downloaded before this says so
+                    Some(Err(why)) => {
+                        found_all = true;
+                        ended = Err(why);
+                    }
+                    None => found_all = true,
+                }
+                continue;
+            }
+            else => return ended,
         };
         match fetched {
             Ok(Fetched::Landed) => progress.landed.fetch_add(1, Ordering::Relaxed),

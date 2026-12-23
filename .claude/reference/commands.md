@@ -2432,6 +2432,11 @@ cargo test -p tmdb-dataset --test shoalctl_downloads
 # under `target/tmp`, removed after). By hand, `U` in the example above, or a file dropped on it
 cargo test -p shoalctl --test uploads
 cargo test -p tmdb-dataset --test shoalctl_uploads
+# objects deleted from a bucket (2026-12-23): over the same stub node, its writes held back to look at one part way or to cancel
+# it; and on a standalone node a genre downloaded, then deleted, from a tree paused part way. By hand, `d` in the example above
+cargo test -p shoalctl --test deletes
+cargo test -p shoalctl --lib browser
+cargo test -p tmdb-dataset --test shoalctl_deletes
 cargo test -p shoal-proto --features shql-complete,chrono --lib time::types
 # O177's A/B: the commit before (3504e64e) against O177 (0ac92531), both built as one codegen unit
 # (CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_TARGET_DIR=target-cgu1 in each worktree, one after the other) in

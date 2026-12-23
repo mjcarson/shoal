@@ -16,8 +16,9 @@ use super::grid::{cut, dim, draw_typed};
 use super::typed::{TypedText, path_typed};
 use crate::downloads::is_a_name;
 use crate::keymap::Action;
+use crate::source::Wanted;
 
-/// An object to be downloaded
+/// An object to be downloaded or deleted
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickedObject {
     /// Its whole path
@@ -26,13 +27,17 @@ pub struct PickedObject {
     pub size: u64,
 }
 
-/// The objects a download is of, and where each goes under its target
+/// The objects a download or a delete is of, and where each goes under a download's target
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Picked {
     /// The bucket they are in
     pub bucket: BucketId,
-    /// Each of them, once
+    /// Each of them, once, those that were picked by themselves first
     pub objects: Vec<PickedObject>,
+    /// How many were picked by themselves, every one after them being in a directory that was
+    pub alone: usize,
+    /// The directories that were picked, each ending in its `/`, in the order of their bytes and none in another
+    pub directories: Vec<String>,
     /// How much of each path, in bytes, is left out of where it goes under the target
     pub base: usize,
     /// The name of what was picked, or nothing where that is several entries
@@ -48,6 +53,22 @@ impl Picked {
     #[must_use]
     pub fn bytes(&self) -> u64 {
         self.objects.iter().fold(0, |bytes: u64, object| bytes.saturating_add(object.size))
+    }
+
+    /// Whether there may be more in its directories than was read of them, which the bucket is listed for once this is started
+    #[must_use]
+    pub fn pages(&self) -> bool {
+        self.incomplete && !self.directories.is_empty()
+    }
+
+    /// What a transfer of this is of: every object, or those picked by themselves and the directories to list the bucket for
+    pub(crate) fn wanted(mut self) -> Wanted {
+        if !self.pages() {
+            return Wanted { objects: self.objects, directories: Vec::new() };
+        }
+        // the listing hands out what was read of the directories again, so none is moved twice
+        self.objects.truncate(self.alone);
+        Wanted { objects: self.objects, directories: self.directories }
     }
 
     /// The target to offer: what was picked by its own name, in the working directory
@@ -165,8 +186,8 @@ impl DownloadPrompt {
         // what is wrong goes before what is only not known yet
         let (last, style) = match &self.problem {
             Some(problem) => (problem.clone(), Style::default().fg(Color::Red)),
-            None if self.picked.incomplete => (
-                "the listing is incomplete, so this is only what was read of it".to_owned(),
+            None if self.picked.pages() => (
+                "the listing is incomplete, so the rest is listed as it downloads".to_owned(),
                 Style::default().fg(Color::Yellow),
             ),
             None => (
@@ -184,7 +205,8 @@ impl DownloadPrompt {
             Line::styled(cut(&last, false, width), style),
         ];
         let objects = counted(self.picked.objects.len() as u64);
-        let title = format!("Download {objects}, {}, to", human_bytes(self.picked.bytes()));
+        let so_far = if self.picked.pages() { " read so far and the rest" } else { "" };
+        let title = format!("Download {objects}, {}{so_far}, to", human_bytes(self.picked.bytes()));
         let block = Block::default()
             .borders(Borders::ALL)
             .title(Line::styled(title, Style::default().add_modifier(Modifier::BOLD)))

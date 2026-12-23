@@ -55,7 +55,7 @@ pub struct UploadKeys {
 ///
 /// * `key` - The key
 /// * `action` - The action's name
-fn named(key: Option<&String>, action: &str) -> String {
+pub(super) fn named(key: Option<&String>, action: &str) -> String {
     key.cloned().unwrap_or_else(|| action.to_owned())
 }
 

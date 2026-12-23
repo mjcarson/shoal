@@ -14,7 +14,10 @@
 //! the cursor is of the entry it was put on.
 //!
 //! **A mark is on an entry too, whichever directory is shown.** One inside a marked directory adds nothing to it, so what is
-//! marked is counted, and downloaded, once.
+//! marked is counted, and downloaded or deleted, once.
+//!
+//! **A directory is listed in the one it is in only while it holds something.** One whose last object is deleted leaves the tree,
+//! and comes back if another lands in it, at the place it had.
 
 use ratatui::{
     Frame,
@@ -28,12 +31,13 @@ use shoal::shared::identity::BucketId;
 use shoaladm::bench::provenance::rfc3339;
 use shoaladm::wizard::view::human_bytes;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::grid::{CellKind, cell_style, cut, dim, pad};
+use super::delete_objects::DeletePreview;
 use super::download::{DownloadPrompt, Picked, PickedObject};
 use super::preview::Preview;
 use super::upload::{UploadPreview, UploadPrompt};
@@ -95,9 +99,9 @@ struct Directory {
     parent: usize,
     /// Its part of the path, with no `/`
     name: Box<str>,
-    /// The place of each directory in it, in the order they were first seen
+    /// The place of each directory in it that holds something, in the order they first did
     directories: Vec<usize>,
-    /// The same by their names
+    /// The place of each there ever was in it, by its name
     named: HashMap<Box<str>, usize>,
     /// The objects in it and in no directory of it, in the order they were read
     objects: Vec<Object>,
@@ -141,7 +145,12 @@ impl Tree {
         let mut at = ROOT;
         self.count(at, &listed);
         for part in directories.into_iter().flat_map(|directories| directories.split('/')) {
-            at = self.within(at, part);
+            let parent = at;
+            at = self.within(parent, part);
+            // it is in the other's from its first object on
+            if self.directories[at].count == 0 {
+                self.directories[parent].directories.push(at);
+            }
             self.count(at, &listed);
         }
         // most of a bucket is of a few types, so each is held once
@@ -179,29 +188,53 @@ impl Tree {
         Some((at, name))
     }
 
-    /// Take an object out of a directory, each directory it was under counting it no more
+    /// Take objects out of a directory, returning the place each of its objects has now, if any was taken
+    ///
+    /// The directories it is in count them still, until [`Tree::recount`].
     ///
     /// # Arguments
     ///
     /// * `within` - The directory's place
-    /// * `at` - The object's place in it, which the one after it takes
-    fn remove(&mut self, within: usize, at: usize) {
-        let gone = self.directories[within].objects.remove(at);
-        let mut up = within;
-        loop {
-            // the latest change may have been its, so that is looked for again
-            let directory = &self.directories[up];
-            let objects = directory.objects.iter().map(|object| object.modified_ms);
-            let inner = directory.directories.iter().map(|at| self.directories[*at].modified_ms);
-            let modified_ms = objects.chain(inner).max().unwrap_or(0);
-            let directory = &mut self.directories[up];
-            directory.count -= 1;
-            directory.bytes = directory.bytes.saturating_sub(gone.size);
-            directory.modified_ms = modified_ms;
-            if up == ROOT {
-                return;
+    /// * `names` - The objects' names in it, those of no object among them
+    fn take(&mut self, within: usize, names: &HashSet<&str>) -> Option<Vec<Option<usize>>> {
+        let objects = &mut self.directories[within].objects;
+        let mut places = Vec::with_capacity(objects.len());
+        let mut left = 0;
+        // one pass over them, however many of them go
+        objects.retain(|object| {
+            let stays = !names.contains(&*object.name);
+            places.push(stays.then_some(left));
+            left += usize::from(stays);
+            stays
+        });
+        (left < places.len()).then_some(places)
+    }
+
+    /// Count again what some directories hold, and every directory those are in, dropping any that hold nothing now
+    ///
+    /// # Arguments
+    ///
+    /// * `changed` - The places of the directories objects were taken out of
+    fn recount(&mut self, changed: impl Iterator<Item = usize>) {
+        let mut places = BTreeSet::new();
+        for mut at in changed {
+            // one that is there already has every directory it is in there too
+            while places.insert(at) && at != ROOT {
+                at = self.directories[at].parent;
             }
-            up = directory.parent;
+        }
+        // a directory is made after the one it is in, so from the last each is counted after all that are in it
+        for at in places.into_iter().rev() {
+            let mut inner = std::mem::take(&mut self.directories[at].directories);
+            inner.retain(|at| self.directories[*at].count > 0);
+            let objects = self.directories[at].objects.iter().map(|object| (1, object.size, object.modified_ms));
+            let directories = inner.iter().map(|at| &self.directories[*at]).map(|it| (it.count, it.bytes, it.modified_ms));
+            let (count, bytes, modified_ms) = objects.chain(directories).fold((0, 0, 0), |sum: (u64, u64, u64), of| {
+                (sum.0 + of.0, sum.1.saturating_add(of.1), sum.2.max(of.2))
+            });
+            let directory = &mut self.directories[at];
+            (directory.count, directory.bytes, directory.modified_ms) = (count, bytes, modified_ms);
+            directory.directories = inner;
         }
     }
 
@@ -231,9 +264,7 @@ impl Tree {
         }
         let at = self.directories.len();
         self.directories.push(Directory { parent, name: name.into(), ..Directory::default() });
-        let parent = &mut self.directories[parent];
-        parent.directories.push(at);
-        parent.named.insert(name.into(), at);
+        self.directories[parent].named.insert(name.into(), at);
         at
     }
 
@@ -392,7 +423,9 @@ pub struct Browser {
     pub upload_prompt: Option<UploadPrompt>,
     /// The files about to be uploaded, while they are previewed
     pub upload_preview: Option<UploadPreview>,
-    /// The paths an upload has changed, which a listing begun before it may still say otherwise of
+    /// The objects about to be deleted, while they are previewed
+    pub delete_preview: Option<DeletePreview>,
+    /// The paths an upload or a delete has changed, which a listing begun before it may still say otherwise of
     changed: HashSet<String>,
 }
 
@@ -424,6 +457,7 @@ impl Browser {
             prompt: None,
             upload_prompt: None,
             upload_preview: None,
+            delete_preview: None,
             changed: HashSet::new(),
         }
     }
@@ -467,7 +501,7 @@ impl Browser {
     pub fn add(&mut self, objects: Vec<ListedObject>) {
         let mut changed = false;
         for object in objects {
-            // what an upload left there is known better than by a listing that may have read it before
+            // what an upload or a delete left there is known better than by a listing that may have read it before
             if self.changed.contains(&object.path) {
                 continue;
             }
@@ -481,73 +515,76 @@ impl Browser {
         }
     }
 
-    /// Bring the tree in step with what an upload changed of its bucket
+    /// Bring the tree in step with what an upload or a delete changed of its bucket
+    ///
+    /// However many objects changed, each directory they are in is gone over once.
     ///
     /// # Arguments
     ///
     /// * `changes` - What it did, in the order it did
     pub fn change(&mut self, changes: Vec<Change>) {
-        // the names of a directory's objects are looked at once for all that changed in it, and not once for each
-        let mut named: HashMap<usize, HashMap<Box<str>, usize>> = HashMap::new();
+        if changes.is_empty() {
+            return;
+        }
+        // what was done last at a path is what is so of it now
+        let mut now: HashMap<String, Option<ListedObject>> = HashMap::with_capacity(changes.len());
         for change in changes {
-            let path = match &change {
-                Change::Landed(listed) => &listed.path,
-                Change::Gone(path) => path,
+            match change {
+                Change::Landed(listed) => now.insert(listed.path.clone(), Some(listed)),
+                Change::Gone(path) => now.insert(path, None),
             };
-            let within = self.tree.directory_of(path);
-            let held = within.and_then(|(within, name)| {
-                let objects = &self.tree.directories[within].objects;
-                let names = named.entry(within).or_insert_with(|| {
-                    objects.iter().enumerate().map(|(at, object)| (object.name.clone(), at)).collect()
-                });
-                names.get(name).map(|at| (within, *at))
-            });
+        }
+        // one that landed took the place of any that was there, so that goes too
+        let mut gone: HashMap<usize, HashSet<&str>> = HashMap::new();
+        for path in now.keys() {
             self.changed.insert(path.clone());
-            if let Some((within, at)) = held {
-                self.take_out(within, at);
-                // every object after it has another place now
-                named.remove(&within);
+            if let Some((within, name)) = self.tree.directory_of(path) {
+                gone.entry(within).or_default().insert(name);
             }
-            if let Change::Landed(listed) = change {
-                let name: Box<str> = listed.path.rsplit_once('/').map_or(listed.path.as_str(), |(_, name)| name).into();
-                let within = self.tree.add(listed);
-                if let Some(names) = named.get_mut(&within) {
-                    names.insert(name, self.tree.directories[within].objects.len() - 1);
-                }
-            }
+        }
+        self.take_out(gone);
+        // an object that is no more is not left open beside the tree
+        if self.preview.as_ref().is_some_and(|preview| matches!(now.get(preview.path()), Some(None))) {
+            self.preview = None;
+        }
+        for listed in now.into_values().flatten() {
+            self.tree.add(listed);
         }
         self.settle();
     }
 
-    /// Take an object out of the tree, and its mark with it, what is after it keeping its own
+    /// Take objects out of the tree, and their marks with them, what is left keeping its own
     ///
     /// # Arguments
     ///
-    /// * `within` - The place of the directory it is in
-    /// * `at` - Its place in that
-    fn take_out(&mut self, within: usize, at: usize) {
-        self.tree.remove(within, at);
-        // an entry names an object by its place, and those after it have each moved up one
-        let moved = |entry: Entry| match entry {
-            Entry::Object(place) if place == at => None,
-            Entry::Object(place) if place > at => Some(Entry::Object(place - 1)),
-            entry => Some(entry),
-        };
-        let marks = std::mem::take(&mut self.marks);
-        let marks = marks.into_iter().filter_map(|(directory, entry)| {
-            let entry = if directory == within { moved(entry) } else { Some(entry) };
-            entry.map(|entry| (directory, entry))
-        });
-        self.marks = marks.collect();
-        if self.shown != within {
+    /// * `gone` - The names of the objects, by the place of the directory they are in
+    fn take_out(&mut self, gone: HashMap<usize, HashSet<&str>>) {
+        let taken = gone.into_iter().filter_map(|(within, names)| Some((within, self.tree.take(within, &names)?)));
+        let places: HashMap<usize, Vec<Option<usize>>> = taken.collect();
+        if places.is_empty() {
             return;
         }
+        self.tree.recount(places.keys().copied());
+        // an entry names an object by its place, which those before it that went have moved, and a directory that holds
+        // nothing any more is no entry
+        let tree = &self.tree;
+        let moved = |within: usize, entry: Entry| match entry {
+            Entry::Directory(at) => (tree.directories[at].count > 0).then_some(entry),
+            Entry::Object(at) => match places.get(&within) {
+                Some(places) => places[at].map(Entry::Object),
+                None => Some(entry),
+            },
+        };
+        let marks = std::mem::take(&mut self.marks);
+        let marks = marks.into_iter().filter_map(|(within, entry)| Some((within, moved(within, entry)?)));
+        self.marks = marks.collect();
         // the cursor stays on its entry, or goes to the one that took its line
-        if let Some(line) = self.order.iter().position(|entry| *entry == Entry::Object(at)) {
-            self.cursor -= usize::from(line < self.cursor);
-        }
-        self.order = self.order.iter().filter_map(|entry| moved(*entry)).collect();
-        self.cursor = self.cursor.min(self.order.len().saturating_sub(1));
+        let shown = self.shown;
+        let before = self.order.iter().take(self.cursor).filter(|entry| moved(shown, **entry).is_some()).count();
+        self.order = self.order.iter().filter_map(|entry| moved(shown, *entry)).collect();
+        self.cursor = before.min(self.order.len().saturating_sub(1));
+        // the window goes no further down than the entries that are left
+        self.top = self.top.min(self.order.len().saturating_sub(self.height.max(1)));
     }
 
     /// Which files of an upload are to go where the tree has an object, by their places among them
@@ -797,7 +834,7 @@ impl Browser {
         }))
     }
 
-    /// Every object a download started now is of, each once: those marked, or else what the cursor is on
+    /// Every object a download or a delete started now is of, each once: those marked, or else what the cursor is on
     ///
     /// They are of the objects read so far, which [`Picked::incomplete`] says if there may be more.
     #[must_use]
@@ -828,9 +865,13 @@ impl Browser {
         };
         let mut objects = Vec::new();
         let mut within = Vec::new();
+        let mut directories = Vec::new();
         for (directory, entry) in entries {
             match entry {
-                Entry::Directory(at) => within.push(at),
+                Entry::Directory(at) => {
+                    directories.push(self.tree.prefix(at));
+                    within.push(at);
+                }
                 Entry::Object(at) => {
                     let object = &self.tree.directories[directory].objects[at];
                     let path = self.tree.prefix(directory) + &object.name;
@@ -838,6 +879,8 @@ impl Browser {
                 }
             }
         }
+        directories.sort_unstable();
+        let alone = objects.len();
         // every directory under those, without recursion, as a path may be of any depth
         while let Some(at) = within.pop() {
             let directory = &self.tree.directories[at];
@@ -850,10 +893,14 @@ impl Browser {
             );
             within.extend(&directory.directories);
         }
+        // in the order a preview is read in, a listing having none
+        objects[alone..].sort_unstable_by(|a, b| a.path.cmp(&b.path));
         Some(Picked {
             bucket: self.bucket,
             base: self.tree.prefix(base).len(),
             objects,
+            alone,
+            directories,
             name,
             one,
             incomplete: self.state != ListingState::Done,
@@ -935,6 +982,11 @@ impl Browser {
         }
         // what is about to be uploaded is over the tree, which comes back once it is sent or forgotten
         if let Some(preview) = &mut self.upload_preview {
+            preview.draw(frame, area, border);
+            return;
+        }
+        // and so is what is about to be deleted
+        if let Some(preview) = &mut self.delete_preview {
             preview.draw(frame, area, border);
             return;
         }
@@ -1091,4 +1143,121 @@ pub(crate) fn cut_start(path: &str, width: usize) -> String {
         from = at;
     }
     format!("…{}", &path[from..])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An object as a listing describes it
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Its path
+    /// * `size` - Its length, and when it was last changed
+    fn listed(path: &str, size: u64) -> ListedObject {
+        ListedObject {
+            path: path.to_owned(),
+            object: 7,
+            content_version: 1,
+            size,
+            created_ms: 1,
+            modified_ms: size,
+            content_type: String::new(),
+        }
+    }
+
+    /// The names of the entries shown, in the order they are drawn
+    ///
+    /// # Arguments
+    ///
+    /// * `browser` - The tree
+    fn names(browser: &Browser) -> Vec<String> {
+        browser.order.iter().map(|entry| browser.text(*entry, SortBy::Name).0).collect()
+    }
+
+    /// A tree is what a listing of what is left would have made it, whatever went and landed at once
+    #[test]
+    fn a_batch_of_changes_leaves_the_tree_a_listing_would() {
+        let mut browser = Browser::new(BucketId(1), "Posters");
+        let objects = [("a", 1), ("b", 2), ("c", 3), ("d", 4), ("in/x", 50), ("in/y", 60), ("in/deep/z", 70), ("out/w", 9)];
+        browser.add(objects.map(|(path, size)| listed(path, size)).into());
+        assert_eq!(names(&browser), ["in/", "out/", "a", "b", "c", "d"]);
+        // `out/`, `b` and `d` are marked, and the cursor is on `c`
+        for (line, marked) in [(1, true), (3, true), (5, true), (4, false)] {
+            browser.cursor = line;
+            browser.placed = true;
+            if marked {
+                browser.act(Action::ToggleMark);
+            }
+        }
+        browser.cursor = 4;
+        assert_eq!(browser.marked(), Some((3, 15)));
+        let gone = |path: &str| Change::Gone(path.to_owned());
+        browser.change(vec![
+            gone("a"),
+            gone("b"),
+            gone("in/x"),
+            gone("in/deep/z"),
+            // gone, then there again
+            gone("out/w"),
+            Change::Landed(listed("out/w", 5)),
+            // there, then gone again
+            Change::Landed(listed("e", 100)),
+            gone("e"),
+            // and what the tree never had
+            gone("never/there"),
+        ]);
+        assert_eq!(names(&browser), ["in/", "out/", "c", "d"]);
+        assert_eq!(browser.under_cursor(), Some(Chosen::Object { path: "c".to_owned(), size: 3 }));
+        assert_eq!(browser.totals(), (4, 72));
+        // the latest change is of what is left
+        assert_eq!(browser.tree.directories[ROOT].modified_ms, 60);
+        assert_eq!(browser.marked().map(|(objects, _)| objects), Some(1), "`d` alone is marked still");
+        // the entry the cursor is on goes, so it is on the one that took its line, and then on the last there is
+        browser.change(vec![gone("c")]);
+        assert_eq!(browser.under_cursor(), Some(Chosen::Object { path: "d".to_owned(), size: 4 }));
+        browser.change(vec![gone("d")]);
+        assert!(matches!(browser.under_cursor(), Some(Chosen::Directory { path, .. }) if path == "out/"));
+    }
+
+    /// A directory leaves the tree with its last object, though it is the one shown, and comes back with its next
+    #[test]
+    fn an_emptied_directory_leaves_the_tree() {
+        let mut browser = Browser::new(BucketId(1), "Posters");
+        browser.add(vec![listed("a/b/c", 1), listed("a/b/d", 2), listed("e", 3)]);
+        browser.act(Action::OpenDirectory);
+        browser.act(Action::OpenDirectory);
+        assert_eq!(browser.directory(), "a/b/");
+        browser.change(vec![Change::Gone("a/b/c".to_owned()), Change::Gone("a/b/d".to_owned())]);
+        assert_eq!((browser.directory().as_str(), browser.under_cursor()), ("a/b/", None));
+        browser.act(Action::LeaveDirectory);
+        browser.act(Action::LeaveDirectory);
+        assert_eq!(names(&browser), ["e"]);
+        browser.change(vec![Change::Landed(listed("a/b/f", 9))]);
+        assert_eq!(names(&browser), ["a/", "e"]);
+        assert_eq!(browser.totals(), (2, 12));
+    }
+
+    /// What is picked from a tree that was not read whole is its own objects, and the directories to list for the rest
+    #[test]
+    fn a_directory_of_an_incomplete_tree_is_listed_for() {
+        let mut browser = Browser::new(BucketId(1), "Posters");
+        browser.add(vec![listed("a/b", 1), listed("c", 2)]);
+        browser.act(Action::ToggleMark);
+        browser.act(Action::ToggleMark);
+        let picked = browser.picked().expect("both are marked");
+        assert!(picked.pages() && picked.objects.len() == 2);
+        let wanted = picked.wanted();
+        assert_eq!(wanted.objects, [PickedObject { path: "c".to_owned(), size: 2 }]);
+        assert_eq!(wanted.directories, ["a/"]);
+        // with every object known there is nothing to list for
+        browser.state = ListingState::Done;
+        let wanted = browser.picked().expect("both are marked").wanted();
+        assert_eq!((wanted.objects.len(), wanted.directories.len()), (2, 0));
+        // nor is there for an object alone
+        browser.state = ListingState::Paused;
+        browser.act(Action::DropMarks);
+        assert!(browser.picked().is_some_and(|picked| picked.one && !picked.pages()));
+    }
 }
