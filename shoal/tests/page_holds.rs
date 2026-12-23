@@ -18,7 +18,8 @@
 //! of one's merges of one-line updates to such a partition one after another, each side `PAGE_HOLD_MERGE_SIDES`
 //! names in turn, `whole` rewriting every piece and `pieces` only the one the update lands in, O167's, and `overlay`,
 //! the `get` path's partitions with a line written over each one's archive unread before its get, so every get
-//! merges its pieces under that line, O201's), `PAGE_HOLD_KEEP` (a
+//! merges its pieces under that line, O201's, and `insert`, the `get` path's partitions each got one line of, which
+//! holds it in place in pieces, then inserted one line, which deserializes it, O227's), `PAGE_HOLD_KEEP` (a
 //! walk's pages' bytes kept until the gets end), `PAGE_HOLD_PIN` (every thread but the node's own
 //! moved off the shard's cpu), `PAGE_HOLD_POLL_BUDGETS` (the scans' poll budgets in µs, each arm but
 //! `cut` and `merge` run at each in turn, `0` for the scan queue's timer alone, the node's default
@@ -1143,7 +1144,8 @@ struct Arms {
     bounds: Vec<usize>,
     /// The ways the pages are asked: `walk` or `client`, or `get` for a get's loads in their place (O165),
     /// or `cut` for a cluster's snapshot cuts (O166), or `merge` for a cluster's merges of one-line updates
-    /// (O167)
+    /// (O167), or `overlay` for gets merging a line written over their partition unread (O201), or `insert` for
+    /// one-line inserts into partitions held in place (O227)
     paths: Vec<String>,
     /// The wire versions a `cut` arm's cluster activates, an arm each in turn (O166)
     cut_wires: Vec<u8>,
@@ -1386,7 +1388,7 @@ async fn arm(
     // a get's loads take large partitions in turn, so none is still resident when it is got again
     // (O165), and so do an overlay's merges (O201); a page reads its one
     let docs: Vec<String> = match path {
-        "get" | "overlay" => (0..LOADED_PARTITIONS).map(|at| format!("big{at}")).collect(),
+        "get" | "overlay" | "insert" => (0..LOADED_PARTITIONS).map(|at| format!("big{at}")).collect(),
         _ => vec!["big".to_owned()],
     };
     // the large partitions, archived by the next start, and a small one beside them
@@ -1412,8 +1414,9 @@ async fn arm(
         // an overlay's merged partition is held deserialized, and evicted only once the line written over
         // it is merged into its archive: every line ends its log, which rotates it at the shard's next
         // sweep, and a merge takes it into the one piece it lands in, never a fragment over the pieces,
-        // which a get would read folded whole (O201)
-        "overlay" => {
+        // which a get would read folded whole (O201); an insert's partition is held deserialized and evicted so
+        // too (O227)
+        "overlay" | "insert" => {
             let mut conf = conf;
             conf.resources.memory = (mebibytes << 20) * 3;
             let filesystem = &mut conf.storage.default.filesystem;
@@ -1449,7 +1452,8 @@ async fn arm(
     if path == "overlay" {
         faults::blind_sorted_inserts(TableId::of("Line").0, true);
     }
-    // the gets of an overlay's partitions that took long enough to have merged it, past 5 ms
+    // the gets of an overlay's partitions that took long enough to have merged it, or the inserts that took long
+    // enough to have deserialized theirs, past 5 ms
     let mut merged = 0u64;
     faults::record_long_polls(true);
     let beside_from = now_ns();
@@ -1501,6 +1505,23 @@ async fn arm(
                 }
                 let found = response.access::<Line>()?.map_or(0, |rows| rows.iter().count());
                 assert_eq!(found, 1, "a get of one line of {doc}");
+                1
+            }
+            // a get of one archived line of the next large partition while it is evicted, which holds it in place in
+            // pieces, then an insert of one line into it, which deserializes every piece (O227)
+            "insert" => {
+                let round = usize::try_from(cost.pages).unwrap_or(0);
+                let doc = &docs[round % docs.len()];
+                let get = LineGet::new(vec![doc.clone()]).sort_keys(vec![format!("{:06}", lines / 2)]);
+                let response = client.send_one(get).await?;
+                let found = response.access::<Line>()?.map_or(0, |rows| rows.iter().count());
+                assert_eq!(found, 1, "a get of one line of {doc}");
+                let asked = std::time::Instant::now();
+                write_lines(&client, vec![line(doc, lines + round, &body("late"))]).await?;
+                // an insert that found its partition still loaded deserialized nothing, so it is not counted
+                if asked.elapsed() > Duration::from_millis(5) {
+                    merged += 1;
+                }
                 1
             }
             // a client's scan of the whole table, a page at a time
@@ -1572,6 +1593,9 @@ async fn arm(
     println!("\n{label}, partitions its shard's budget evicted beside the cell: {}", evicted_after - evicted_before);
     if path == "overlay" {
         println!("\n{label}, gets that merged their partition, past 5 ms: {merged} of {}", cost.pages);
+    }
+    if path == "insert" {
+        println!("\n{label}, inserts that deserialized their partition, past 5 ms: {merged} of {}", cost.pages);
     }
     print_slow(&format!("{label}, alone"), &samples, cpu, &alone, &waits);
     print_foreign(&format!("{label}, alone"), &samples, cpu, alone_from, alone_to);
