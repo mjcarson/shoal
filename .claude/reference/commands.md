@@ -891,6 +891,20 @@ target/lab/x5/znver1/release/shoal-spike-checksum --quick --core 8          # pr
 target/lab/x5/znver1/release/shoal-spike-checksum all --core 2 --out titan-znver1.json   # on the host
 target/lab/x5/znver1/release/shoal-spike-checksum report *.json            # the page's summaries
 
+# the X45 spike: an image drawn by ratatui-image in seven terminals, plain, in tmux and zellij and over
+# ssh, a screenshot a stage. NOT a workspace member, for X4's reason. Its record is reef's page
+# future-work/shoalctl/images.md. The matrix needs docker and the host's zellij, builds a 2 GB image
+# the first time, and runs two containers a terminal at two cpus each; judge it by the sheets it draws
+# in target/matrix/<terminal>/sheet.png, never by the protocol it prints
+cd shoal-spike-images && cargo test --release
+cd shoal-spike-images && cargo build --release && target/release/shoal-spike-images gen target/images
+shoal-spike-images/target/release/shoal-spike-images show shoal-spike-images/target/images/photo.png --named   # here, a key a stage
+shoal-spike-images/target/release/shoal-spike-images time shoal-spike-images/target/images/photo.png           # the page's costs
+shoal-spike-images/lab/matrix.sh                                             # the crate's own detection
+ARGS=--named OUT=target/named TERMS="kitty wezterm xterm-ops" WAYS="ssh ssh-tmux zellij-ssh" \
+    shoal-spike-images/lab/matrix.sh                                         # by the terminal's name
+shoal-spike-images/lab/matrix.sh clean                                       # removes the lab's image
+
 # the X2 spike: S5's placement candidates simulated over generated pool maps, from the lab's three
 # hosts to fifty of twenty-four, for fill, movement, feasibility and exceptions. Pure and seeded, so
 # `placement` prints the same tables on every host (75 seconds on europa's 32 threads); `lookups`
