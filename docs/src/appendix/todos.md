@@ -4140,7 +4140,12 @@ Left out of [F156](../features/shard-aggregates.md) (2026-11-17), which answers 
 greatests of a scan's rows as one total. `GROUP BY` would answer a total a group, a page's partial a map of groups
 that a client folds by key, bounded by the groups a page may carry before it ends; a distinct count needs a sketch a
 page (HyperLogLog's registers fold by their greatest); and `COUNT(field)`, the rows that had a value for an optional
-field, is already each term's `counted`, which SHQL has no spelling for. None is asked for yet.
+field, is already each term's `counted`, which SHQL has no spelling for. ~~None is asked for yet.~~
+
+All three are planned for shoalctl (`group-counts` in reef's `shoalctl` plan), and the user decided their shape on 2026-12-23 (Q65).
+Groups are folded on the shards as above. Only a page's map is bounded: the client holds every group, with no limit, so grouping a
+large table by a unique field can exhaust its memory. A distinct count is offered both ways, `COUNT(DISTINCT f)` exact, its pages
+answering their distinct values, and `APPROX_COUNT_DISTINCT(f)` estimated from the sketch.
 
 ## A partition's totals, folded on its shard
 
