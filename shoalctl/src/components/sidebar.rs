@@ -98,7 +98,7 @@ fn places(columns: &[ColumnInfo]) -> Vec<&'static str> {
 /// # Arguments
 ///
 /// * `info` - The column
-fn described(info: &ColumnInfo) -> String {
+pub(crate) fn described(info: &ColumnInfo) -> String {
     let roles: Vec<String> = info.roles.iter().map(ToString::to_string).collect();
     let optional = if info.optional { "?" } else { "" };
     // a column with no role ends at its type

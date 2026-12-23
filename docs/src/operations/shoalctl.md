@@ -377,12 +377,14 @@ Outside the query box:
 | `Space l` | `Space l` | Go to [the log](#the-log), opening its tab if there is none |
 | `Space b` | `Space b` | Show [the schema's sidebar](#the-schemas-sidebar) and go to it, or hide it |
 
-Over an answer's rows, these move the cursor further than a cell:
+Over an answer's rows, these move the cursor further than a cell, or show a row whole:
 
 | Vim | Plain | Action |
 | --- | --- | --- |
 | `Ctrl-f` / `PageDown` | `PageDown` | Down a screen |
 | `Ctrl-b` / `PageUp` | `PageUp` | Up a screen |
+| `r` / `R` | `Space i` / `Space x` | [Show the row whole](#a-row-shown-whole) beside the rows, or every row so |
+| `J` / `K` | `Alt-Down` / `Alt-Up` | Scroll what those show by half a screen |
 | `G` / `g e` | `Ctrl-End` | To the last row held, asking a running scan for [its next page](#paging-a-scan) and going on to the end of that |
 | `g g` | `Ctrl-Home` | To the first row held |
 
@@ -397,7 +399,7 @@ And these select. Vim's are Helix's ([`Grid::select`](code:shoalctl/src/componen
 | `%` | `Ctrl-a` | Select every row held |
 | `;` | `Space d` | Drop the selection to the cursor |
 | `Alt-;` | `Space e` | Swap the end of the selection that moves |
-| `Esc` | `Esc` | Leave select mode and drop the selection |
+| `Esc` | `Esc` | Leave select mode and drop the selection, or with none go back to [the cells alone](#a-row-shown-whole) |
 
 Over a bucket's tree the keys are [its own](#browsing-a-bucket), and so are those of [a download's path](#downloading-objects)
 and of [the schema's sidebar](#the-schemas-sidebar).
@@ -936,7 +938,7 @@ answer with no rows in it, is still scrolled by its lines.
   is a dimmed `NULL`, which a string reading `NULL` or `None` is told from by its colour. A control character is
   drawn as its picture (`␊`).
 - **A column is at most 40 wide** ([`COLUMN_CAP`](code:shoalctl/src/components/tab/grid.rs::COLUMN_CAP)), and a wider value is cut with an ellipsis. The whole
-  value is still held, and nothing shows it yet.
+  value is still held, ~~and nothing shows it yet~~ and [a key shows the row whole](#a-row-shown-whole) since 2026-12-23.
 - **A row knows its key**: the values of its partition and sort fields, or an object's path. A
   projection that leaves one out has no key, and neither has an aggregate.
 - **An edit is drawn over its cell**, yellow while it is staged and red once refused, and the line under the rows counts them
@@ -945,6 +947,44 @@ answer with no rows in it, is still scrolled by its lines.
   rows](#inserting-and-deleting-rows)).
 - **A scan's next page is asked for once**, however often the cursor is sent past the last row before it
   comes. The rows of the query before stay up, the title saying what is being read, until its first page.
+
+### A row shown whole
+
+Since 2026-12-23 a row can be read without scrolling sideways, each field on lines of its own with its whole value, as psql's `\x` and
+MariaDB's `\G` do it ([`RowsAs`](code:shoalctl/src/components/tab/detail.rs::RowsAs)):
+
+| Vim | Plain | Action |
+| --- | --- | --- |
+| `r` | `Space i` | Show the row under the cursor beside the rows, or put it away |
+| `R` | `Space x` | Show every row so, in place of the cells, or go back to them |
+| `J` / `K` | `Alt-Down` / `Alt-Up` | Scroll either by half a screen |
+| `Esc` | `Esc` | Drop the selection, or with none go back to the cells |
+
+```text
+┌Row 1───────────────────────────────────────────────┐
+│id        550                         u64  partition│
+│title     Fight "Club"        String  filter, update│
+│overview  A clerk who cannot sleep            String│
+│          meets a man who sells soap.               │
+│genres    ["Drama", "Thriller"]          Vec<String>│
+│6 lines                                             │
+└────────────────────────────────────────────────────┘
+```
+
+- **The pane follows the cursor.** It is on the right half of results 100 columns wide or more, and on the lower half of any narrower. Another
+  row is read from its start, and moving to a column brings its field into view. The wheel scrolls it while it is over it.
+- **Each field says its type and its roles**, a `?` after a type that may hold no value. A projection's fields are its table's. An aggregate's total
+  and a listing are no table's, so theirs say nothing.
+- **A value is all there**, however long. Text keeps its own line ends and is folded after a word. A string that is a JSON object or list is laid out a
+  value a line in colour. A list or a map is on one line if that has room, else an item a line. What cannot be read back, such
+  as a struct, is drawn as it arrived.
+- **In the expanded rows up and down go over the fields**, then into the next row, and left and right go to the same field of the row before or
+  after. They start at the cursor's row. A selection, an edit, a copy and a delete are of the same cells and rows as in the grid.
+- **What is typed, staged or deleted is seen in both**, as it is in the cells. A value is typed in the expanded rows where it is, on one
+  line, and in its cell while the pane is up.
+- **A tab keeps the way it shows rows** from one query to the next, and a new tab starts with the cells.
+- **Only the rows on screen are laid out**, and a scan's [next page](#paging-a-scan) is asked for as it is from the cells: by a move or a scroll
+  down to within a screen of the last row.
 
 ### Paging a scan
 
@@ -1337,8 +1377,8 @@ of its own since 2026-12-23, and the query bar is edited by focusing it.
 
 There are two doctests — the crate-level example (`lib.rs`), which is compile-only (`no_run`),
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
-~~34~~ 35 tests, `grid.rs`, 11, and `scan_view.rs`, 2, that drive a tab the way the key handler does and
-render into a `TestBackend`, and `keymap.rs`, ~~12~~ 13, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
+~~34~~ 35 tests, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ 7, that drive a tab the way the key handler does and
+render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ 14, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
 event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `preview.rs`, ~~8~~ 17, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 

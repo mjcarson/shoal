@@ -21,7 +21,6 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 use ratatui_image::Image;
-use serde::de::IgnoredAny;
 use shoal::client::{Errors, ObjectInfo, Shoal};
 use shoal::shared::identity::BucketId;
 use shoal::traits::QuerySupport;
@@ -29,11 +28,11 @@ use shoaladm::wizard::view::human_bytes;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::task::AbortHandle;
-use unicode_width::UnicodeWidthChar;
 use uuid::Uuid;
 
 use super::browser::{cut_start, time};
 use super::grid::{dim, drawn_chars};
+use super::laid::{Tokens, coloured, drawn_lines, fold, is_json, json};
 use crate::images::{Drawn, Kind};
 
 /// The most bytes of an object one key reads
@@ -45,39 +44,11 @@ const READ_TRIES: usize = 3;
 /// How long after an image's cells were written one is written again, so the terminal has had time to take them first
 const NUDGE_AFTER: Duration = Duration::from_millis(80);
 
-/// How deep JSON is indented, so an indent never outgrows the document it is of
-const INDENT_DEPTH: usize = 32;
-
 /// The narrowest a pane has room for sixteen bytes a row of hex
 const WIDE_HEX: usize = 76;
 
 /// How wide the names of what `stat` answers are drawn
 const LABEL_WIDTH: usize = 15;
-
-/// What a part of a JSON document is, which its colour says
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Token {
-    /// A field's name
-    Key,
-    /// A string
-    Text,
-    /// A number
-    Number,
-    /// `true`, `false` or `null`
-    Literal,
-}
-
-impl Token {
-    /// The colour this is drawn in
-    fn colour(self) -> Color {
-        match self {
-            Token::Key => Color::Cyan,
-            Token::Text => Color::Green,
-            Token::Number => Color::Yellow,
-            Token::Literal => Color::Magenta,
-        }
-    }
-}
 
 /// What an object's bytes were judged to be, as it is drawn
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,7 +58,7 @@ enum Content {
         /// The document, a value a line
         text: String,
         /// Where each part with a colour begins and ends, in order
-        tokens: Vec<(usize, usize, Token)>,
+        tokens: Tokens,
     },
     /// Text
     Text(String),
@@ -122,87 +93,10 @@ impl Content {
         // a document is what parses as one, and is only tried where it may be one
         let may_be = says_json(content_type) || text.trim_start().starts_with(['{', '[']);
         if may_be && is_json(text, whole) {
-            return Content::json(text);
+            let (text, tokens) = json(text);
+            return Content::Json { text, tokens };
         }
-        // what would move the terminal's cursor is drawn as its picture, a line at a time
-        let mut drawn = String::with_capacity(text.len());
-        for (at, line) in text.split('\n').enumerate() {
-            if at > 0 {
-                drawn.push('\n');
-            }
-            let line = line.strip_suffix('\r').unwrap_or(line).replace('\t', "    ");
-            drawn.extend(drawn_chars(&line, false));
-        }
-        Content::Text(drawn)
-    }
-
-    /// Lay out a JSON document a value a line, each part as it was written
-    ///
-    /// It goes over the tokens and builds no value, so a number keeps its digits, a repeated key is there twice, and a
-    /// document cut short is laid out as far as it goes.
-    ///
-    /// # Arguments
-    ///
-    /// * `raw` - The document, or the start of one
-    fn json(raw: &str) -> Self {
-        let mut text = String::with_capacity(raw.len() * 2);
-        let mut tokens = Vec::new();
-        // whether each container that is open is an object
-        let mut open: Vec<bool> = Vec::new();
-        // whether a string here would be a field's name
-        let mut key = false;
-        let mut rest = raw.trim_start();
-        while let Some(next) = rest.chars().next() {
-            let mut taken = next.len_utf8();
-            match next {
-                '{' | '[' => {
-                    text.push(next);
-                    let inside = rest[taken..].trim_start();
-                    // one with nothing in it stays on its line
-                    if inside.starts_with(['}', ']']) {
-                        text.push(if next == '{' { '}' } else { ']' });
-                        taken = rest.len() - inside.len() + 1;
-                    } else {
-                        open.push(next == '{');
-                        key = next == '{';
-                        indent(&mut text, open.len());
-                    }
-                }
-                '}' | ']' => {
-                    open.pop();
-                    indent(&mut text, open.len());
-                    text.push(next);
-                }
-                ',' => {
-                    text.push(',');
-                    key = open.last().copied().unwrap_or(false);
-                    indent(&mut text, open.len());
-                }
-                ':' => {
-                    text.push_str(": ");
-                    key = false;
-                }
-                _ => {
-                    // a string goes on to its quote, and anything else to what ends a value
-                    taken = if next == '"' {
-                        string_end(rest)
-                    } else {
-                        rest.find([',', ':', '}', ']', ' ', '\t', '\r', '\n']).unwrap_or(rest.len())
-                    };
-                    let token = match next {
-                        '"' if key => Token::Key,
-                        '"' => Token::Text,
-                        '-' | '0'..='9' => Token::Number,
-                        _ => Token::Literal,
-                    };
-                    let from = text.len();
-                    text.extend(drawn_chars(&rest[..taken], false));
-                    tokens.push((from, text.len(), token));
-                }
-            }
-            rest = rest[taken..].trim_start();
-        }
-        Content::Json { text, tokens }
+        Content::Text(drawn_lines(text))
     }
 
     /// What this is called
@@ -216,17 +110,6 @@ impl Content {
     }
 }
 
-/// Start a line of a JSON document at a depth
-///
-/// # Arguments
-///
-/// * `text` - The document so far
-/// * `depth` - How many containers the line is in
-fn indent(text: &mut String, depth: usize) {
-    text.push('\n');
-    text.extend(std::iter::repeat_n("  ", depth.min(INDENT_DEPTH)));
-}
-
 /// Whether a media type is JSON's, or that of something written in it
 ///
 /// # Arguments
@@ -235,42 +118,6 @@ fn indent(text: &mut String, depth: usize) {
 fn says_json(content_type: &str) -> bool {
     let named = content_type.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
     named == "application/json" || named == "text/json" || named.ends_with("+json")
-}
-
-/// Whether text is a JSON document, or may be the start of one where there is more of it
-///
-/// # Arguments
-///
-/// * `text` - The text
-/// * `whole` - Whether it is all there is
-fn is_json(text: &str, whole: bool) -> bool {
-    if whole {
-        return serde_json::from_str::<IgnoredAny>(text).is_ok();
-    }
-    // a number cut short is no number, so the last one is left out of what is parsed
-    let cut = text.trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, '-' | '+' | '.' | 'e' | 'E'));
-    match serde_json::from_str::<IgnoredAny>(cut) {
-        Ok(_) => true,
-        Err(error) => error.is_eof(),
-    }
-}
-
-/// Where a JSON string ends, its last quote among it, or the end of the text if it was cut
-///
-/// # Arguments
-///
-/// * `text` - Text that begins with the string's first quote
-fn string_end(text: &str) -> usize {
-    let mut escaped = false;
-    for (at, next) in text.char_indices().skip(1) {
-        match next {
-            _ if escaped => escaped = false,
-            '\\' => escaped = true,
-            '"' => return at + 1,
-            _ => {}
-        }
-    }
-    text.len()
 }
 
 /// What was read of an object
@@ -515,51 +362,11 @@ impl Laid {
                 Line::from(text[from..to].to_owned())
             }
             Content::Json { text, tokens } => {
-                let (mut from, to) = self.folds[row];
-                let mut spans = Vec::new();
-                // from the first part that reaches this line, which may have begun on one before it
-                let first = tokens.partition_point(|(_, ends, _)| *ends <= from);
-                for (begins, ends, token) in tokens[first..].iter().take_while(|(begins, _, _)| *begins < to) {
-                    let (begins, ends) = ((*begins).max(from), (*ends).min(to));
-                    spans.push(Span::raw(text[from..begins].to_owned()));
-                    spans.push(Span::styled(text[begins..ends].to_owned(), Style::default().fg(token.colour())));
-                    from = ends;
-                }
-                spans.push(Span::raw(text[from..to].to_owned()));
-                Line::from(spans)
+                let (from, to) = self.folds[row];
+                Line::from(coloured(text, tokens, from, to))
             }
         }
     }
-}
-
-/// Where each line of a text begins and ends once it is folded to a width
-///
-/// # Arguments
-///
-/// * `text` - The text
-/// * `width` - The width, of one column at least
-fn fold(text: &str, width: usize) -> Vec<(usize, usize)> {
-    let mut folds = Vec::new();
-    let (mut from, mut used) = (0, 0);
-    for (at, next) in text.char_indices() {
-        if next == '\n' {
-            folds.push((from, at));
-            (from, used) = (at + 1, 0);
-            continue;
-        }
-        let wide = next.width().unwrap_or(0);
-        // a character wider than the pane still gets a line of its own
-        if used + wide > width && at > from {
-            folds.push((from, at));
-            (from, used) = (at, 0);
-        }
-        used += wide;
-    }
-    // a text that ends its last line has no other after it
-    if from < text.len() || folds.is_empty() {
-        folds.push((from, text.len()));
-    }
-    folds
 }
 
 /// A row of hex: where it is, its bytes, and those of them that are characters
@@ -985,6 +792,7 @@ impl Preview {
 
 #[cfg(test)]
 mod tests {
+    use super::super::laid::{INDENT_DEPTH, Token};
     use super::*;
 
     /// The text a JSON document is laid out as, if it is judged one
@@ -1019,7 +827,7 @@ mod tests {
         ];
         assert_eq!(laid_out(raw, true), Some(expected.join("\n")));
         // each part's colour is of that part, a name told from a string
-        let Content::Json { text, tokens } = Content::json(raw) else { panic!("not JSON") };
+        let (text, tokens) = json(raw);
         let parts: Vec<_> = tokens.iter().take(2).map(|(from, to, token)| (&text[*from..*to], *token)).collect();
         assert_eq!(parts, [(r#""a""#, Token::Key), ("1.10e5", Token::Number)]);
     }

@@ -91,7 +91,11 @@ actions! {
     SelectAll, "select_all", "Select every row";
     DropSelection, "drop_selection", "Drop the selection to the cursor";
     SwapEnds, "swap_ends", "Swap which end of the selection moves";
-    ClearSelection, "clear_selection", "Leave select mode and drop the selection";
+    ClearSelection, "clear_selection", "Drop the selection, or go back to the cells";
+    ToggleDetail, "toggle_detail", "Show the row whole beside the rows, or put it away";
+    ToggleExpanded, "toggle_expanded", "Show every row a field a line, or as cells";
+    DetailDown, "detail_down", "Scroll the row shown whole down";
+    DetailUp, "detail_up", "Scroll the row shown whole up";
     EditCell, "edit_cell", "Edit the cell";
     StageEdit, "stage_edit", "Stage the value typed";
     DropEdit, "drop_edit", "Drop the value typed";
@@ -607,6 +611,10 @@ const VIM: &[PresetBinding] = &[
     (Context::Grid, Action::SelectAll, &["%"]),
     (Context::Grid, Action::DropSelection, &[";"]),
     (Context::Grid, Action::SwapEnds, &["alt-;"]),
+    (Context::Grid, Action::ToggleDetail, &["r"]),
+    (Context::Grid, Action::ToggleExpanded, &["R"]),
+    (Context::Grid, Action::DetailDown, &["J"]),
+    (Context::Grid, Action::DetailUp, &["K"]),
     (Context::Grid, Action::EditCell, &["i", "enter"]),
     (Context::Grid, Action::UndoEdit, &["u"]),
     (Context::Grid, Action::CommitEdits, &["w"]),
@@ -657,6 +665,10 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Grid, Action::SelectAll, &["ctrl-a"]),
     (Context::Grid, Action::DropSelection, &["space d"]),
     (Context::Grid, Action::SwapEnds, &["space e"]),
+    (Context::Grid, Action::ToggleDetail, &["space i"]),
+    (Context::Grid, Action::ToggleExpanded, &["space x"]),
+    (Context::Grid, Action::DetailDown, &["alt-down"]),
+    (Context::Grid, Action::DetailUp, &["alt-up"]),
     (Context::Grid, Action::EditCell, &["enter", "f2"]),
     (Context::Grid, Action::UndoEdit, &["ctrl-z"]),
     (Context::Grid, Action::CommitEdits, &["ctrl-s"]),

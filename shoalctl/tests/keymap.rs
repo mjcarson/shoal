@@ -16,7 +16,7 @@ use shoal::shared::protocol::handshake::{self, HelloAck, RefusalReason};
 use shoal::traits::QuerySupport;
 use shoaladm::cluster::ClusterAction;
 use shoalctl::app::{App, Mode};
-use shoalctl::components::{Grid, Shape, TabKind};
+use shoalctl::components::{Grid, RowsAs, Shape, TabKind};
 use shoalctl::keymap::{Action, Chord, Context, Keymap, KeymapError, KeysConfig, Preset, Resolved};
 use std::collections::HashSet;
 use std::path::Path;
@@ -357,6 +357,11 @@ fn every_key_handled_today_reaches_its_action() {
         (Context::Grid, Char(';'), none, Action::DropSelection),
         (Context::Grid, Char(';'), alt, Action::SwapEnds),
         (Context::Grid, Esc, none, Action::ClearSelection),
+        // a row's shown whole, beside the cells or in their place
+        (Context::Grid, Char('r'), none, Action::ToggleDetail),
+        (Context::Grid, Char('R'), KeyModifiers::SHIFT, Action::ToggleExpanded),
+        (Context::Grid, Char('J'), KeyModifiers::SHIFT, Action::DetailDown),
+        (Context::Grid, Char('K'), KeyModifiers::SHIFT, Action::DetailUp),
         // anywhere outside the query box
         (Context::Normal, Char('j'), none, Action::ScrollDown),
         (Context::Normal, Down, none, Action::ScrollDown),
@@ -670,6 +675,12 @@ async fn esc_leaves_one_thing_at_a_time() {
     assert_eq!(shape(&app), Shape::Block);
     press(&mut app, KeyCode::Esc, none).await;
     assert_eq!(shape(&app), Shape::Cell);
+    // then the row shown whole, back to the cells alone
+    keys(&mut app, "r").await;
+    let shown = |app: &App<KeyDbClient>| app.tabs.tabs[0].grid.as_ref().unwrap().rows_as;
+    assert_eq!(shown(&app), RowsAs::Detail);
+    press(&mut app, KeyCode::Esc, none).await;
+    assert_eq!(shown(&app), RowsAs::Grid);
     // insert mode, which `i` enters where there is no cell to edit
     app.tabs.tabs[0].grid = None;
     keys(&mut app, "i").await;
@@ -867,6 +878,8 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                             .shape
                             == Shape::Cell
                     }
+                    "Show the row whole beside the rows, or put it away" => grid.rows_as == RowsAs::Detail,
+                    "Show every row a field a line, or as cells" => grid.rows_as == RowsAs::Expanded,
                     // the cursor was on the second row, and is on the one the selection began on
                     "Swap which end of the selection moves" => grid.cursor() == (1, 0),
                     // the one table on offer is selected again, the menu wrapping around to it

@@ -2381,6 +2381,10 @@ cargo test -p shoalctl --test scan_view -- --exact a_view_past_65535_lines_scrol
 # shoalctl's grid of cells (2026-12-22): its cursor, selections and keys, what a frame formats, and each kind of
 # answer drawn, with no server
 cargo test -p shoalctl --test grid
+# a row shown whole beside the grid, and every row so (2026-12-23): each field's roles and type, a value of 64 KiB read to its
+# end, what a frame lays out, and edits and deletes seen in both, the last over `shoalctl/tests/films/mod.rs`
+cargo test -p shoalctl --test detail
+cargo test -p shoalctl --lib laid
 # shoalctl's keymap (2026-12-22): what each key does where, a user's own bindings, what the overlay lists, and that no
 # source but `keymap.rs` names a key; item 497's two rows, closing the first tab
 cargo test -p shoalctl --test keymap

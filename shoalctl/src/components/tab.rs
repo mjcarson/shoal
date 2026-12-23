@@ -40,11 +40,13 @@ mod browser;
 mod completion;
 mod content;
 mod deletes;
+mod detail;
 mod download;
 mod edits;
 mod error;
 mod form;
 mod grid;
+mod laid;
 mod log_view;
 mod preview;
 mod progress;
@@ -61,6 +63,7 @@ pub use completion::{CompletionMenu, CompletionState};
 pub use content::TabContent;
 pub use delete_objects::{DeleteKeys, DeletePreview};
 pub use deletes::{DeleteState, Deletes};
+pub use detail::RowsAs;
 pub use download::{DownloadPrompt, Picked, PickedObject, PromptKeys};
 pub use edits::{CellEditor, Edit, EditOutcome, EditState, EditedRow, Edits, read_debug, select_row};
 pub use error::{ErrorBar, QueryError};
@@ -822,6 +825,8 @@ pub struct Tab<S: QuerySupport> {
     pub label: String,
     /// The rows to display, which are drawn in place of `content` while there are any
     pub grid: Option<Grid>,
+    /// How rows are shown here, whichever query they are of
+    rows_as: RowsAs,
     /// The bucket being browsed, which is never shown beside rows
     pub browser: Option<Browser>,
     /// How many objects of a bucket are read before a key is waited for to read as many more
@@ -873,9 +878,9 @@ impl<S: QuerySupport> Tab<S> {
     /// * `rows` - The rows, a value a column
     pub fn show_rows(&mut self, table: &str, headers: &[&str], rows: Vec<Vec<String>>) {
         // the table's fields say which columns are a row's key
-        let mut grid = Grid::of_table(headers, S::table_fields(table)).named(table);
+        let mut grid = Grid::of_table(headers, S::table_fields(table)).named(table).described(S::table_columns(table));
         grid.push(rows);
-        self.grid = Some(grid);
+        self.put_up(grid);
         self.browser = None;
         // no scan's page may be added to these
         self.opening = None;
@@ -884,6 +889,36 @@ impl<S: QuerySupport> Tab<S> {
         self.cancelled = None;
         self.scan = ScanView::default();
         self.error = None;
+    }
+
+    /// Show a grid in place of whatever rows this tab showed, the way it shows them
+    ///
+    /// # Arguments
+    ///
+    /// * `grid` - The grid
+    fn put_up(&mut self, mut grid: Grid) {
+        grid.show_as(self.rows_as);
+        self.grid = Some(grid);
+    }
+
+    /// Show rows some way here, or as cells alone where they are shown that way already
+    ///
+    /// # Arguments
+    ///
+    /// * `rows_as` - The way to show them
+    pub fn toggle_rows_as(&mut self, rows_as: RowsAs) {
+        self.rows_as = if self.rows_as == rows_as { RowsAs::Grid } else { rows_as };
+        if let Some(grid) = &mut self.grid {
+            grid.show_as(self.rows_as);
+        }
+    }
+
+    /// Where the row shown whole beside the cells is drawn, if it is on screen
+    #[must_use]
+    pub fn detail_area(&self) -> Option<Rect> {
+        // a preview or a row being filled in is over both
+        let covered = self.preview.is_some() || self.rows_preview.is_some() || self.form.is_some();
+        self.grid.as_ref().filter(|_| !covered)?.detail_area()
     }
 
     /// Show text in place of whatever this tab showed
@@ -915,7 +950,9 @@ impl<S: QuerySupport> Tab<S> {
         // an aggregate's columns are its statement's, a scan's of rows its table's fields
         let grid = match &scan.aggregate {
             Some(aggregate) => Grid::of_aggregate(&aggregate.headings),
-            None => Grid::of_table(&scan.headers, S::table_fields(scan.table_name)).named(scan.table_name),
+            None => Grid::of_table(&scan.headers, S::table_fields(scan.table_name))
+                .named(scan.table_name)
+                .described(S::table_columns(scan.table_name)),
         };
         self.open(grid, format!("scanning {}...", scan.table_name), scan.limit);
         // it reads every tablet, so what is left of it can be told
@@ -1145,7 +1182,9 @@ impl<S: QuerySupport> Tab<S> {
     ///
     /// * `ordered` - The scan, as SHQL bound it
     pub fn open_ordered(&mut self, ordered: &shoal::shared::queries::ShqlOrdered) {
-        let grid = Grid::of_table(&ordered.headers, S::table_fields(ordered.table_name)).named(ordered.table_name);
+        let grid = Grid::of_table(&ordered.headers, S::table_fields(ordered.table_name))
+            .named(ordered.table_name)
+            .described(S::table_columns(ordered.table_name));
         self.open(grid, format!("reading {} in order...", ordered.table_name), ordered.limit);
     }
 
@@ -1526,7 +1565,7 @@ impl<S: QuerySupport> Tab<S> {
             Ok(rows) => {
                 // the first page puts its scan's grid in place of whatever was shown before
                 if let Some(Opening::Grid(opened)) = self.opening.take() {
-                    self.grid = Some(opened);
+                    self.put_up(opened);
                     self.browser = None;
                 }
                 self.waiting = false;
@@ -1910,6 +1949,7 @@ where
             scan: ScanView::default(),
             label: label.into(),
             grid: None,
+            rows_as: RowsAs::default(),
             browser: None,
             bucket_pause: BUCKET_PAUSE,
             opening: None,
@@ -3300,6 +3340,23 @@ where
             Action::MoveLeft => self.move_cursor(0, -1),
             Action::MoveRight => self.move_cursor(0, 1),
             Action::PageDown | Action::PageUp => self.jump(|grid| grid.page(action == Action::PageDown)),
+            // show the row under the cursor whole beside the cells, or every row so
+            Action::ToggleDetail | Action::ToggleExpanded => {
+                let rows_as = if action == Action::ToggleDetail { RowsAs::Detail } else { RowsAs::Expanded };
+                if let Some(tab) = self.get_active_mut() {
+                    tab.toggle_rows_as(rows_as);
+                }
+            }
+            Action::DetailDown | Action::DetailUp => self.jump(|grid| grid.scroll_half(action == Action::DetailDown)),
+            // drop the selection, and with none to drop go back to the cells
+            Action::ClearSelection => {
+                if let Some(tab) = self.get_active_mut()
+                    && tab.grid.as_mut().is_some_and(|grid| !grid.clear_selection())
+                    && tab.rows_as != RowsAs::Grid
+                {
+                    tab.toggle_rows_as(tab.rows_as);
+                }
+            }
             Action::GoToStart => self.jump(|grid| {
                 grid.go_to_start();
                 false

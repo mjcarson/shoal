@@ -381,6 +381,8 @@ where
                 // the wheel moves what is under it
                 MouseEventKind::ScrollUp if self.over_sidebar(mouse.column, mouse.row) => self.sidebar.move_cursor(-3),
                 MouseEventKind::ScrollDown if self.over_sidebar(mouse.column, mouse.row) => self.sidebar.move_cursor(3),
+                MouseEventKind::ScrollUp if self.over_detail(mouse.column, mouse.row) => self.scroll_detail(-3),
+                MouseEventKind::ScrollDown if self.over_detail(mouse.column, mouse.row) => self.scroll_detail(3),
                 MouseEventKind::ScrollUp => self.tabs.scroll(-3, 0),
                 MouseEventKind::ScrollDown => self.tabs.scroll(3, 0),
                 MouseEventKind::ScrollLeft => self.tabs.scroll(0, -3),
@@ -852,6 +854,28 @@ where
     /// * `y` - The row
     fn over_sidebar(&self, x: u16, y: u16) -> bool {
         self.sidebar_area().is_some_and(|area| area.contains(Position::new(x, y)))
+    }
+
+    /// Whether a place on the screen is in the row shown whole beside the active tab's rows
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - The column
+    /// * `y` - The row
+    fn over_detail(&self, x: u16, y: u16) -> bool {
+        let area = self.tabs.get_active().and_then(Tab::detail_area);
+        area.is_some_and(|area| area.contains(Position::new(x, y)))
+    }
+
+    /// Scroll the row shown whole beside the active tab's rows
+    ///
+    /// # Arguments
+    ///
+    /// * `down` - The lines to scroll down by, or up if negative
+    fn scroll_detail(&mut self, down: isize) {
+        if let Some(grid) = self.tabs.get_active_mut().and_then(|tab| tab.grid.as_mut()) {
+            grid.scroll_detail(down);
+        }
     }
 
     /// Where the schema's sidebar was drawn last, while it is shown
