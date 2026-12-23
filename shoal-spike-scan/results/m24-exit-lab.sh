@@ -378,7 +378,7 @@ cmd_build() {
         git -C "$REPO" worktree add -q --detach "$BUILD" "$bd_head" || die "no worktree at $BUILD"
     fi
     # the forks beside the repository, which the worktree names by the same relative paths
-    for bd_fork in glommio openraft base2histogram; do
+    for bd_fork in glommio openraft base2histogram libmimalloc-sys; do
         [ -e "$LAB/$bd_fork" ] || ln -s "$(dirname "$REPO")/$bd_fork" "$LAB/$bd_fork"
     done
     # the target cpu, and any flag a run names beside it (O230's frame pointers)
