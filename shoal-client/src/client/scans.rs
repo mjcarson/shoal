@@ -745,7 +745,7 @@ pub struct PageFacts {
     pub slot: Option<u16>,
     /// When the scan asked it
     pub asked: Instant,
-    /// When its whole answer was in
+    /// When its whole answer was in, however long after that its scan's reader came for it
     pub answered: Instant,
     /// The floors it carried
     pub floors: Vec<ScanFloor>,
@@ -791,6 +791,19 @@ struct ReadyPage<T> {
     facts: PageFacts,
 }
 
+/// A page's whole answer
+struct Answered {
+    /// Its head
+    answer: ScanAnswer,
+    /// Its body
+    body: AlignedVec,
+    /// The longest data frame the body came in
+    longest: u32,
+    /// When the last of it came, whenever the scan is next read
+    /// ([Resolved #502](../../../../docs/src/appendix/resolved/a-pages-answer-timed-when-read.md))
+    at: Instant,
+}
+
 /// What one ask of a page came to, with where it was asked
 struct Asked {
     /// Where it was asked
@@ -799,8 +812,8 @@ struct Asked {
     page: ScanPage,
     /// When it was asked
     at: Instant,
-    /// Its answer, its body and the longest data frame the body came in
-    outcome: Result<(ScanAnswer, AlignedVec, u32), Errors>,
+    /// Its whole answer, or its failure
+    outcome: Result<Answered, Errors>,
 }
 
 /// A page being asked, which the scan waits on beside the others
@@ -939,7 +952,7 @@ impl<S: QuerySupport> Shoal<S> {
     /// The page's refusal by name, or a connection that failed.
     #[doc(hidden)]
     pub async fn ask_scan_page(&self, page: &ScanPage) -> Result<(ScanAnswer, AlignedVec), Errors> {
-        let (answer, body, _) = ask(self, page).await?;
+        let Answered { answer, body, .. } = ask(self, page).await?;
         Ok((answer, body))
     }
 
@@ -2207,7 +2220,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
     ///
     /// * `ask` - What the scan's state asked, and when, its floors held then
     /// * `page` - The page
-    /// * `outcome` - Its answer, its body and the longest data frame the body came in, or its failure
+    /// * `outcome` - Its whole answer, or its failure
     ///
     /// # Errors
     ///
@@ -2218,11 +2231,11 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
         &mut self,
         ask: &ClusterAsk,
         page: ScanPage,
-        outcome: Result<(ScanAnswer, AlignedVec, u32), Errors>,
+        outcome: Result<Answered, Errors>,
     ) -> Result<(), Errors> {
         let now = Instant::now();
         let state = self.cluster.as_mut().expect("a cluster's page is settled by its scan's state");
-        let (answer, body, longest) = match outcome {
+        let Answered { answer, body, longest, at: answered } = match outcome {
             Ok(answered) => answered,
             // shed, unanswered, cut off part way or refused whole: nothing of it was handed on, so
             // its tablets are asked again where its failure sends them, under a fresh id
@@ -2264,7 +2277,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             self.cursors.remove(&tablet);
         }
         // asked when its floors were held, which an oracle reads its floor by (Resolved #411)
-        let facts = facts_of(&page, &answer, ask.asked, now, Some((ask.node, ask.slot)), ask.taken, |tablet| {
+        let facts = facts_of(&page, &answer, ask.asked, answered, Some((ask.node, ask.slot)), ask.taken, |tablet| {
             groups.get(&tablet).copied()
         });
         if let Some(cursor) = cursor {
@@ -2323,7 +2336,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
     /// * `stream` - The stream that asked it
     /// * `page` - The page
     /// * `at` - When it was asked
-    /// * `outcome` - Its answer, its body and the longest data frame the body came in, or its failure
+    /// * `outcome` - Its whole answer, or its failure
     ///
     /// # Errors
     ///
@@ -2334,9 +2347,9 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
         mut stream: ScanStream,
         page: ScanPage,
         at: Instant,
-        outcome: Result<(ScanAnswer, AlignedVec, u32), Errors>,
+        outcome: Result<Answered, Errors>,
     ) -> Result<(), Errors> {
-        let (answer, body, longest) = match outcome {
+        let Answered { answer, body, longest, at: answered } = match outcome {
             Ok(answered) => answered,
             // shed, unanswered or cut off part way: asked again from where the page began, under
             // a fresh id, since none of its rows were handed on
@@ -2379,7 +2392,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
         let moved = !finished.is_empty()
             || elsewhere > 0
             || cursor.as_ref() != cursor.as_ref().and_then(|at| self.cursors.get(&at.tablet()));
-        let facts = facts_of(&page, &answer, at, Instant::now(), None, 0, |_| None);
+        let facts = facts_of(&page, &answer, at, answered, None, 0, |_| None);
         for tablet in finished.iter() {
             stream.tablets.remove(tablet);
             self.cursors.remove(&tablet);
@@ -2580,7 +2593,7 @@ fn page_body_reserve(page: &ScanPage) -> u64 {
 ///
 /// A page that could not be sent, was refused whole, or was not answered within its wait, which
 /// is cancelled on the connection that owes it.
-async fn ask<S: QuerySupport>(client: &Shoal<S>, page: &ScanPage) -> Result<(ScanAnswer, AlignedVec, u32), Errors> {
+async fn ask<S: QuerySupport>(client: &Shoal<S>, page: &ScanPage) -> Result<Answered, Errors> {
     ask_on(client, page, None, PAGE_WAIT).await
 }
 
@@ -2606,7 +2619,7 @@ async fn ask_on<S: QuerySupport>(
     page: &ScanPage,
     node: Option<NodeId>,
     wait: Duration,
-) -> Result<(ScanAnswer, AlignedVec, u32), Errors> {
+) -> Result<Answered, Errors> {
     // the connections the page goes on: the endpoints', or the node's own
     let front = match (node, client.router.as_ref()) {
         (Some(node), Some(router)) => match router.pools(node).await {
@@ -2656,7 +2669,7 @@ async fn ask_on<S: QuerySupport>(
         return Err(stalled("waiting for its answer"));
     };
     let outcome = match received.map_err(receive_failed)? {
-        ClientMsg::Scan(answer, body, longest) => Ok((*answer, body, longest)),
+        ClientMsg::Scan(answer, body, longest, at) => Ok(Answered { answer: *answer, body, longest, at }),
         ClientMsg::ServerError(code, msg, _) => Err(Errors::Server {
             query_id: Some(id),
             index: None,

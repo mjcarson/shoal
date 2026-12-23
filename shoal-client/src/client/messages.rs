@@ -349,10 +349,14 @@ pub enum ClientMsg {
     ),
     /// The answer to a page of a scan, and its body once all of it is in, in a buffer aligned as
     /// its chunks' roots need ([F145](../../../../docs/src/features/scan-driver.md))
+    ///
+    /// When the last of it came travels with it, since a scan's reader may take it long after
+    /// ([Resolved #502](../../../../docs/src/appendix/resolved/a-pages-answer-timed-when-read.md)).
     Scan(
         Box<shoal_proto::shared::protocol::scan::ScanAnswer>,
         AlignedVec,
         u32,
+        std::time::Instant,
     ),
     /// A client side message to mark the end of a stream
     End(usize),

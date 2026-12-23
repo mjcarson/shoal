@@ -4299,9 +4299,10 @@ impl TcpProxy {
                 Frame::Object(query_id, answer, bytes) => {
                     (query_id, ClientMsg::Object(answer, bytes))
                 }
-                // a page's answer goes to the scan waiting on its id (F145)
+                // a page's answer goes to the scan waiting on its id (F145), with when it came, since the
+                // scan may be read again only after a pause (Resolved #502)
                 Frame::Scan(query_id, answer, body, longest) => {
-                    (query_id, ClientMsg::Scan(answer, body, longest))
+                    (query_id, ClientMsg::Scan(answer, body, longest, Instant::now()))
                 }
             };
             // get the channel for this query
