@@ -39,6 +39,9 @@ it:
 
 The read-back had slowed. Its load of an archived partition takes 2.2 times as long in a debug build as at #338,
 and about 15% longer in release ([O226](../optimizations.md#o226-a-get-of-archived-partitions-loads-22-times-slower-in-a-debug-build-than-at-resolved-338-about-15-in-release)).
+O226 has since named it (2026-12-22): item 453's narrowing of a get's names to each partition it parked read every
+name of the get, a million names a get of 1,000. A narrowing now searches, and a debug get of 1,000 archived
+partitions takes about 41 ms again, against 37 at #338.
 
 ## Evidence
 
@@ -126,7 +129,7 @@ its 3,799 tests, the row among them, the first workspace run it passed since #37
 - **Raising the bound to every row.** It holds however the checks fall, and catches nothing.
 - **Making the read-back fast again** ([O226](../optimizations.md#o226-a-get-of-archived-partitions-loads-22-times-slower-in-a-debug-build-than-at-resolved-338-about-15-in-release)).
   A debug read-back of 222 ms already risked a check after its fourth get, so the row would still rest on the
-  phase of a 250 ms clock.
+  phase of a 250 ms clock. O226 has since made it fast again, and the row keeps its bound for this reason.
 
 ## Invariants to uphold
 
@@ -142,8 +145,10 @@ its 3,799 tests, the row among them, the first workspace run it passed since #37
 - **A sequential read of more rows than a shard keeps past its floor loads every one of them from disk.** That is a
   least recently used list's nature past a reserve, not #338's defect. A policy that resists scans would be an
   optimization of its own. None is filed, since a node past its floor is one an operator is told to give more memory.
-- **Why the read-back slowed since #338** is not attributed:
-  [O226](../optimizations.md#o226-a-get-of-archived-partitions-loads-22-times-slower-in-a-debug-build-than-at-resolved-338-about-15-in-release).
+- ~~**Why the read-back slowed since #338** is not attributed~~ **Attributed and taken back** by
+  [O226](../optimizations.md#o226-a-get-of-archived-partitions-loads-22-times-slower-in-a-debug-build-than-at-resolved-338-about-15-in-release) (2026-12-22):
+  item 453's narrowing. What is left over #338, about 0.3 µs a partition in release on europa, is item 453's names
+  themselves, kept.
 
 ## Tests
 
@@ -156,6 +161,6 @@ its 3,799 tests, the row among them, the first workspace run it passed since #37
 - [Resolved #338](resident-floor-reserve.md), the reserve this row checks.
 - [Resolved #149](node-memory-budget.md), which judged a node's budget on its resident set.
 - [O226](../optimizations.md#o226-a-get-of-archived-partitions-loads-22-times-slower-in-a-debug-build-than-at-resolved-338-about-15-in-release),
-  the read-back's slowdown since #338.
+  the read-back's slowdown since #338, item 453's narrowing, taken back.
 - [Tests That Fail Under Load](../flaky-tests.md#left-the-page), where the row's runs are kept.
 - [Memory and eviction](../../tables/memory-and-eviction.md).

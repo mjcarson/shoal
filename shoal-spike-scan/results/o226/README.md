@@ -263,8 +263,8 @@ its parent `44a486ae` reads cold at 7.78 ms [7.78, 7.88] and it at 9.02 [8.95, 9
 ## The cause
 
 A table parks each partition a get must read from disk under a get of that partition alone
-(`UnsortedGet::to_blocked`, `SortedGet::to_blocked`), which narrows the get's names to the partition's identity
-(`KeyEncodings::narrowed`). Since `fb0da259` that narrowing read every name of the get, testing each against the
+([`UnsortedGet::to_blocked`](code:shoal-proto/src/shared/queries/unsorted.rs::UnsortedGet::to_blocked), [`SortedGet::to_blocked`](code:shoal-proto/src/shared/queries/sorted.rs::SortedGet::to_blocked)), which narrows the get's names to the partition's identity
+([`KeyEncodings::narrowed`](code:shoal-proto/src/shared/key_names.rs::KeyEncodings::narrowed)). Since `fb0da259` that narrowing read every name of the get, testing each against the
 identities kept: a get of 1,000 archived keys read 1,000 names for each of its 1,000 partitions, a million names a get.
 That is 40 µs a partition in debug, 40 ns a name, and 1.2 µs in release, about 1.2 ns a name, both as measured. The
 names hold together only in order of their identities (`covers`, `in_order`), so the fix finds each kept identity's
@@ -274,6 +274,116 @@ than all n.
 
 O217 (Resolved #453's lab A/B on titan) put a fanout of 64 evicted keys at about 0.3 µs a key; 64 parked partitions
 reading 64 names each is that order of cost, so it is likely the same narrowing. It is not measured here.
+
+## The fix, before and after
+
+Two commits. `57b73769` makes a narrowing find each kept identity's names by a search of the ordered identities, so
+a parked partition reads its own name alone. `c12896de` searches forward from the identity before, so a get split to
+one shard, narrowed to all 1,000 of its keys, walks the names once where it searched for each; the profile below put
+`narrowed` at a third of what a get still had over #338 after the first commit.
+
+### europa (2026-12-22)
+
+Release and debug, HEAD (`7828ae37`) against the first commit and #338, four rounds alternating:
+
+| binary | phase | runs | median of medians (ms) | range (ms) |
+| --- | --- | --- | --- | --- |
+| 57b73769-release | cold | 4 | 8.09 | 7.26 to 8.16 |
+| 57b73769-release | first | 4 | 8.22 | 8.14 to 8.34 |
+| 7828ae37-release | cold | 4 | 8.85 | 8.42 to 9.37 |
+| 7828ae37-release | first | 4 | 9.35 | 9.32 to 10.20 |
+| 9a5fd046-release | cold | 4 | 7.68 | 6.87 to 7.83 |
+| 9a5fd046-release | first | 4 | 7.67 | 7.60 to 7.76 |
+
+| binary | phase | runs | median of medians (ms) | range (ms) |
+| --- | --- | --- | --- | --- |
+| 57b73769-debug | cold | 4 | 40.50 | 39.72 to 41.09 |
+| 57b73769-debug | first | 4 | 41.28 | 40.88 to 41.54 |
+| 7828ae37-debug | cold | 4 | 76.84 | 76.79 to 77.50 |
+| 7828ae37-debug | first | 4 | 77.90 | 77.80 to 77.93 |
+| 9a5fd046-debug | cold | 4 | 36.39 | 36.13 to 36.65 |
+| 9a5fd046-debug | first | 4 | 36.37 | 35.93 to 36.96 |
+
+Then against the second commit, four rounds (debug three):
+
+| binary | phase | runs | median of medians (ms) | range (ms) |
+| --- | --- | --- | --- | --- |
+| 57b73769-release | cold | 4 | 8.03 | 7.20 to 8.18 |
+| 57b73769-release | first | 4 | 8.33 | 8.27 to 9.04 |
+| 7828ae37-release | cold | 4 | 9.42 | 9.33 to 9.53 |
+| 7828ae37-release | first | 4 | 9.38 | 9.38 to 10.03 |
+| 9a5fd046-release | cold | 4 | 7.78 | 7.78 to 7.80 |
+| 9a5fd046-release | first | 4 | 7.85 | 7.71 to 8.20 |
+| c12896de-release | cold | 4 | 8.10 | 8.06 to 8.13 |
+| c12896de-release | first | 4 | 8.21 | 8.12 to 8.26 |
+
+| binary | phase | runs | median of medians (ms) | range (ms) |
+| --- | --- | --- | --- | --- |
+| 57b73769-debug | cold | 3 | 40.17 | 40.04 to 40.25 |
+| 57b73769-debug | first | 3 | 41.08 | 41.03 to 41.28 |
+| 9a5fd046-debug | cold | 3 | 36.58 | 36.57 to 36.62 |
+| 9a5fd046-debug | first | 3 | 37.13 | 37.07 to 37.15 |
+| c12896de-debug | cold | 3 | 40.42 | 40.21 to 40.81 |
+| c12896de-debug | first | 3 | 40.72 | 40.43 to 41.36 |
+
+**HEAD to the fix:** release 9.38 to 8.21 ms (phase first) and 9.42 to 8.10 (cold), disjoint, about 1.2 µs a partition;
+debug 77.9 to 40.7, 37 µs a partition. The second commit moved neither figure past the noise: it takes a third of what
+`narrowed` still held in the profile, a small part of a get.
+
+### What is left: item 453's names
+
+The fix's release get is still about 0.3 ms above #338's: 8.21 against 7.85 in phase first, the ranges overlapping by 0.08 ms, and 8.10 against 7.78 after a second restart, disjoint. Item 453 alone,
+with the fix applied to it (`fb0da259` with `c12896de`'s `key_names.rs`, which no commit between changed), against its
+parent, four rounds:
+
+| binary | phase | runs | median of medians (ms) | range (ms) |
+| --- | --- | --- | --- | --- |
+| 44a486ae-release | cold | 4 | 7.80 | 7.40 to 7.91 |
+| 44a486ae-release | first | 4 | 8.04 | 7.96 to 8.08 |
+| 9a5fd046-release | cold | 4 | 7.51 | 6.79 to 7.77 |
+| 9a5fd046-release | first | 4 | 7.73 | 6.78 to 7.94 |
+| c12896de-release | cold | 4 | 8.10 | 7.25 to 8.12 |
+| c12896de-release | first | 4 | 8.20 | 8.10 to 8.26 |
+| fb0da259-release | cold | 4 | 9.06 | 8.52 to 9.18 |
+| fb0da259-release | first | 4 | 9.04 | 8.97 to 9.07 |
+| fb0da259fix-release | cold | 4 | 8.25 | 8.23 to 8.30 |
+| fb0da259fix-release | first | 4 | 8.36 | 8.30 to 8.42 |
+
+`fb0da259` with the fix is 0.3 to 0.45 ms above its parent, disjoint, and HEAD with the fix a little below it: the
+whole of what is left is item 453's per-key cost, nothing a later commit added. A profile of the four read phases
+(`perf record -e cycles:u -c 50000`, two runs a side, the shard's thread) puts the fix about 600 samples over
+`44a486ae`: [`KeyEncodings::narrowed`](code:shoal-proto/src/shared/key_names.rs::KeyEncodings::narrowed) about 210 (a parked get's three small buffers and its search, and a share's
+sort and walk), the name check where a partition is read (`is_named`, [`with_scratch`](code:shoal-proto/src/shared/order.rs::with_scratch)) about 60, and more copying and
+freeing; on the client the names' encoding and sort (`in_order`) about 70. **Kept on purpose**, decided with the user
+(2026-12-22): it is what naming every key costs, and taking more back would change how a parked get carries its names.
+
+### titan (2026-12-23)
+
+Zen1, `performance`, the binaries built for znver1 with one codegen unit, the shard on cpu 4 and the client on 6 and 7,
+data on `/xfs`, shoal-tmdb and the timers held (`host.sh`), four rounds, the order reversed on even rounds:
+
+| binary | phase | runs | median of medians (ms) | range (ms) |
+| --- | --- | --- | --- | --- |
+| fix | cold | 4 | 23.69 | 23.67 to 23.82 |
+| fix | first | 4 | 24.74 | 24.03 to 25.13 |
+| head | cold | 4 | 25.80 | 25.77 to 25.83 |
+| head | first | 4 | 26.85 | 25.67 to 27.22 |
+| r338 | cold | 4 | 21.63 | 21.54 to 21.77 |
+| r338 | first | 4 | 22.67 | 21.84 to 22.85 |
+
+**HEAD to the fix:** 26.85 to 24.74 ms (first) and 25.80 to 23.69 (cold), disjoint, 2.1 µs a partition, half of titan's
+gap to #338 (21.63 cold). The rest, 2.1 ms, 9.5%, is larger than europa's 0.3 ms.
+
+### Against the predictions
+
+| Side | Predicted | Measured | |
+| --- | --- | --- | --- |
+| HEAD, europa, debug | 76 to 79 ms | 77.9 and 76.8 (first, cold) | held |
+| the fix, europa, debug | 36 to 40 ms | 40.7 and 40.4 | missed, just above: what is left of item 453's names is about 4 µs a partition in debug, more than *a few at most* meant |
+| HEAD, europa, release | 8.9 to 9.2 ms | 9.38 and 9.42 | missed, a little above |
+| the fix, europa, release | within #338's 7.2 to 8.1, below HEAD's, disjoint | 8.21 and 8.10, below HEAD's and disjoint | below HEAD's held; within #338's held for the cold phase alone, where the fix is still disjoint above #338's own runs in this session (its range in phase first overlaps theirs) |
+| #338, europa | debug 35 to 38, release 7.2 to 8.1 | debug 37.1 and 36.6, release 7.85 and 7.78 | held |
+| the fix against #338, titan, release | within a tenth of #338's, below HEAD's | 9.1% and 9.5% above #338's, below HEAD's, disjoint | held, at the edge: HEAD's gap was wider there (4.2 ms) and the fix took half of it |
 
 ## Predictions
 

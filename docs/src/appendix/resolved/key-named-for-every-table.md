@@ -157,6 +157,10 @@ their bytes, a key is named by its fields' `OrderedKey` encodings, and a sorted 
 - **A get pays for its names**: a resident get's run 8.9% longer and a get of 64 evicted keys' 8.1%, both disjoint, about
   1.5 µs a get of one key and 0.3 µs a key of 64; an archived get's 5% is within its ranges. Unattributed, filed as
   [O217](../optimizations.md#o217-a-get-pays-about-15-µs-on-a-zen1-host-for-its-keys-names).
+- **A get of many evicted keys paid for its names over again** (found 2026-12-22 by
+  [O226](../optimizations.md#o226-a-get-of-archived-partitions-loads-22-times-slower-in-a-debug-build-than-at-resolved-338-about-15-in-release)): a table parked each partition under the get's names narrowed to its
+  identity by reading every name, so a get of n evicted keys read n² names, 1.2 µs a partition at 1,000 in release on
+  europa and 40 µs in debug. A narrowing now searches. What is left, about 0.3 µs a key there, is the names' own cost.
 - **Writes moved nothing**: the grids' reads and writes and the inserts, an insert's probe of the archive map among
   them, are within their ranges. No arm inserts into an evicted partition, so the read that asks (O216) is not measured.
 
@@ -211,7 +215,9 @@ their bytes, a key is named by its fields' `OrderedKey` encodings, and a sorted 
 - **Two colliding inserts in flight at once on a standalone node** are each judged before the other lands, F164's
   window, on every table now.
 - **A get pays for its names**, about 1.5 µs a get on a Zen1 host, below; filed as
-  [O217](../optimizations.md#o217-a-get-pays-about-15-µs-on-a-zen1-host-for-its-keys-names).
+  [O217](../optimizations.md#o217-a-get-pays-about-15-µs-on-a-zen1-host-for-its-keys-names). Its n² part, a parked
+  partition's narrowing reading every name of its get, was taken back by
+  [O226](../optimizations.md#o226-a-get-of-archived-partitions-loads-22-times-slower-in-a-debug-build-than-at-resolved-338-about-15-in-release).
 
 ## Tests
 

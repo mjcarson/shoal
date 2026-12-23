@@ -3290,14 +3290,52 @@ nodes:
       - perf: "In page_holds' client path on a Zen1 host, O224's budget at 40 µs, no merge poll held most by `fit` passes 100 µs in a run (zen1-fit-long-polls)"
   - id: "O226"
     title: "O226 A get of archived partitions loads 2.2 times slower in a debug build than at Resolved #338, about 15% in release"
+    status: "done"
     optional: true
     docs: ["../../../appendix/optimizations.md#o226-a-get-of-archived-partitions-loads-22-times-slower-in-a-debug-build-than-at-resolved-338-about-15-in-release"]
     description:
       why: "A get of 1,000 archived partitions on one shard took 35 to 40 ms in a debug build at Resolved #338's commit and 76 to 81 ms on 2026-12-12, and 7.2 to 8.1 ms in release against 8.9 to 9.1; nothing says which change slowed it."
-      what: "The change that slowed a get's load of an archived partition since Resolved #338 is named, and its cost taken back or kept with a reason."
-      details: "Found by I473's attribution (2026-12-12): `resident_floor`'s first `read_all`, after a restart, timed a get at a time at `9a5fd046` and `8cb6ec87` on the Optane, three rounds a side alternating, europa's tmdb node running. In debug about 40 µs more a partition, which took item 473's read-back past the 250 ms memory check every run; in release about 1.2 µs. Not bisected; a sibling worktree's debug build of the row takes about a minute."
+      what: "~~The change that slowed a get's load of an archived partition since Resolved #338 is named, and its cost taken back or kept with a reason.~~ The change that slowed a get's load of an archived partition since Resolved #338 is named (item 453's `fb0da259`, whose narrowing of a parked partition's names read every name of its get), the narrowing made a search, and what is left over #338, item 453's names themselves, kept with a reason."
+      details: "Found by I473's attribution (2026-12-12): `resident_floor`'s first `read_all`, after a restart, timed a get at a time at `9a5fd046` and `8cb6ec87` on the Optane, three rounds a side alternating, europa's tmdb node running. In debug about 40 µs more a partition, which took item 473's read-back past the 250 ms memory check every run; in release about 1.2 µs. ~~Not bisected; a sibling worktree's debug build of the row takes about a minute.~~ Bisected 2026-12-22 in debug (`git bisect run`, nine steps, a harness `archived_gets_timed` built in a sibling worktree, [the record](../../../../../shoal-spike-scan/results/o226/README.md)): `fb0da259` (Resolved #453), 38.8 ms at its parent and 78.2 at it; in release 7.78 against 9.02. A table parks each partition a get reads from disk as a get of that partition alone (`to_blocked`), whose names `KeyEncodings::narrowed` narrowed by reading every name of the get: a million names a get of 1,000. Applied at `57b73769` (a search for each kept identity) and `c12896de` (each search forward from the last, so a share of many keys is one walk), with `narrowing_reads_only_the_names_of_the_identities_kept` counting the names read and `narrowing_keeps_what_a_scan_of_every_name_kept` holding it to the old scan's result. What is left over #338, 0.3 to 0.4 ms a get on europa (about 4%) and 2.1 ms on titan (about 9.5%), is item 453's per-key cost: `fb0da259` with the fix is 8.36 ms against 8.04 at its parent, disjoint, and no later commit adds to it; a profile puts it in a parked get's narrowing (three small buffers and a search), the name check where a partition is read and the client's sort of its names. Kept on purpose, decided with the user (2026-12-22). O217's fanout of 64 evicted keys likely paid the same n² narrowing, argued and not measured."
     acceptance:
-      - perf: "A get of 1,000 archived partitions in release takes no longer than at Resolved #338's commit, or the cost is attributed and kept on purpose (archived-get-ms)"
+      - kind: "performance"
+        text: "A get of 1,000 archived partitions in release takes no longer than at Resolved #338's commit, or the cost is attributed and kept on purpose (archived-get-ms)"
+        status: "met"
+        test: "shoal-proto/src/shared/key_names.rs::narrowing_reads_only_the_names_of_the_identities_kept"
+    performance:
+      labels: ["7828ae37 (HEAD before)", "c12896de (the fix)"]
+      note: "`archived_gets_timed` ([the record](../../../../../shoal-spike-scan/results/o226/README.md)'s harness): a standalone node of one shard, 10,000 rows of 1 KiB written, restarted, ten gets of 1,000 one-row partitions timed a get at a time (phase first), then three more restarts and the same (cold); each run's figure is the median of gets 2 to 10, and each figure here [median, lo, hi] of four runs a side, the sides alternating, the order reversed on even rounds, release with one codegen unit. europa (2026-12-22): the shard on cpu 8, the client under `taskset -c 9-11`, the Optane, its tmdb node running; #338 (`9a5fd046`) beside, 7.85 [7.71, 8.20] first and 7.78 [7.78, 7.80] cold. titan (Zen1, 2026-12-23): `host.sh`, built for znver1, the shard on cpu 4, the client on cpus 6 and 7, data on /xfs, its tmdb node, timers and governor held (performance) and put back; #338 beside, 22.67 [21.84, 22.85] first and 21.63 [21.54, 21.77] cold. Debug on europa: HEAD from the first A/B's four runs, the fix from the second's three; #338 37.13 [37.07, 37.15]. Runs in ../shoal-benchmarks/shoal-spike-scan/results/o226/."
+      metrics:
+        - name: "europa, release: a get of 1,000 archived partitions, after the restart that merged them"
+          key: "archived-get-ms"
+          unit: "ms"
+          better: "lower"
+          before: [9.38, 9.38, 10.03]
+          after: [8.21, 8.12, 8.26]
+        - name: "europa, release: the same after restarts that merged nothing"
+          key: "archived-get-cold-ms"
+          unit: "ms"
+          better: "lower"
+          before: [9.42, 9.33, 9.53]
+          after: [8.10, 8.06, 8.13]
+        - name: "titan, release: a get of 1,000 archived partitions, after the restart that merged them"
+          key: "zen1-archived-get-ms"
+          unit: "ms"
+          better: "lower"
+          before: [26.85, 25.67, 27.22]
+          after: [24.74, 24.03, 25.13]
+        - name: "titan, release: the same after restarts that merged nothing"
+          key: "zen1-archived-get-cold-ms"
+          unit: "ms"
+          better: "lower"
+          before: [25.80, 25.77, 25.83]
+          after: [23.69, 23.67, 23.82]
+        - name: "europa, debug: a get of 1,000 archived partitions, after the restart that merged them"
+          key: "archived-get-debug-ms"
+          unit: "ms"
+          better: "lower"
+          before: [77.90, 77.80, 77.93]
+          after: [40.72, 40.43, 41.36]
   - id: "O227"
     title: "O227 A write into a partition held in place deserializes every piece"
     optional: true

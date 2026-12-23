@@ -1,6 +1,6 @@
 # O226: predictions, written before the before-and-after runs
 
-Written 2026-12-22, after the bisect and before any run of the fix. The fix: `KeyEncodings::narrowed` finds each
+Written 2026-12-22, after the bisect and before any run of the fix. The fix: [`KeyEncodings::narrowed`](code:shoal-proto/src/shared/key_names.rs::KeyEncodings::narrowed) finds each
 identity it keeps by a search of the names' ordered identities, so a get's partition parked on a disk read, narrowed
 to its own identity, reads its own names alone where it read every name of the get (`fb0da259`, item 453).
 
