@@ -285,7 +285,9 @@ table, below. See [F89](../features/scrub-and-repair.md#the-scrubs).
 
 **Scrub cursor** — Where one kind of object scrub is in a tablet group's passes: the pass, the last
 placement group it finished and how many, kept in the group's placement state and moved only by a
-committed step from where it was read, so a new leader resumes the pass. See
+committed step from where it was read, so a new leader resumes the pass. Since
+[F172](../features/scrub-shortfall.md) each kind holds a **scrub shortfall** too: the placement groups its last finished
+pass judged without a holder that was down or did not list them, or none if a step of that pass could not say. See
 [F89](../features/scrub-and-repair.md#the-scrubs).
 
 **Owner** (chunk) — The key a chunk's consumer records its owner under, `path_key(path)` for a

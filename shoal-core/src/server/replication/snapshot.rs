@@ -18,7 +18,8 @@
 //! [record]*  : [key u64][len u32][rkyv partition bytes]     - the archive's own record shape
 //! [trailer]  : [len u32][retries postcard: Vec<(RequestId, Remembered)>]
 //! version 3's trailer goes on: [sections u8] then ([tag u8][len u32][bytes])*, tag 1 being the
-//! placement state as of the boundary in postcard, which every version 3 file carries
+//! placement state as of the boundary in postcard, which every version 3 file carries, and tag 2
+//! its scrub cursors' shortfalls (F172), carried when they hold anything
 //! version 4 (O166, written once the cluster has activated wire version 24): version 3's header and
 //! trailer, its records able to carry a partition in pieces as several records of one key, in a row,
 //! its base first and each piece after it in sort order; `records` counts the records
@@ -54,6 +55,7 @@ use crate::server::wal::{Vote, WalLogId};
 use crate::shared::identity::{ClusterId, GroupId, NodeId, TableId};
 use crate::shared::placement_state::PlacementState;
 use crate::shared::protocol::peer::RequestId;
+use crate::shared::scrub::ScrubShortfall;
 
 /// The first eight bytes of every snapshot file
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"SHOALSNP";
@@ -95,6 +97,13 @@ pub const SNAPSHOT_V4_FROM_WIRE: u8 = crate::shared::protocol::SNAPSHOT_PIECES_W
 
 /// The trailer section that holds the placement state
 const SECTION_PLACEMENT: u8 = 1;
+
+/// The trailer section that holds the scrub cursors' shortfalls, light then deep, which the placement
+/// state's postcard never writes ([F172](../../../../docs/src/features/scrub-shortfall.md))
+///
+/// A section of its own, so a build before F172 passes over it as a section it does not know and
+/// reads the placement section as it always has. Written only when either shortfall holds anything.
+const SECTION_SCRUB_SHORTFALL: u8 = 2;
 
 /// How many bytes the version 1 header takes
 pub const SNAPSHOT_HEADER_LEN: usize = 8 + 1 + 8 + 8 + 8 + 8;
@@ -772,10 +781,23 @@ impl SnapshotWriter {
             let len = u32::try_from(section.len()).map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "the placement state is past 4 GiB")
             })?;
-            self.put(&[1u8]).await?;
+            // and its scrub cursors' shortfalls in a section of their own, if they hold anything (F172)
+            let shortfalls = (placement.scrub.light.shortfall, placement.scrub.deep.shortfall);
+            let carried = shortfalls != Default::default();
+            self.put(&[1u8 + u8::from(carried)]).await?;
             self.put(&[SECTION_PLACEMENT]).await?;
             self.put(&len.to_le_bytes()).await?;
             self.put(&section).await?;
+            if carried {
+                let section = postcard::to_allocvec(&shortfalls)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+                // a pair of small structs, never near a length's bound
+                #[allow(clippy::cast_possible_truncation)]
+                let len = section.len() as u32;
+                self.put(&[SECTION_SCRUB_SHORTFALL]).await?;
+                self.put(&len.to_le_bytes()).await?;
+                self.put(&section).await?;
+            }
         }
         self.flush().await?;
         self.file.fdatasync().await.map_err(to_io)?;
@@ -956,6 +978,7 @@ impl SnapshotReader {
         }
         // the sections, each by its tag; one this build does not know is passed over
         let count = self.take(1).await?[0];
+        let mut shortfalls: Option<(ScrubShortfall, ScrubShortfall)> = None;
         for _ in 0..count {
             let tag = self.take(1).await?[0];
             let len = self.take(4).await?;
@@ -966,7 +989,18 @@ impl SnapshotReader {
                     postcard::from_bytes(&bytes)
                         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
                 );
+            } else if tag == SECTION_SCRUB_SHORTFALL {
+                // the scrub cursors' shortfalls, put on the placement state once it is read (F172)
+                shortfalls = Some(
+                    postcard::from_bytes(&bytes)
+                        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
+                );
             }
+        }
+        // the shortfalls back on the cursors they were taken from, whichever section came first
+        if let (Some(placement), Some((light, deep))) = (trailer.placement.as_mut(), shortfalls) {
+            placement.scrub.light.shortfall = light;
+            placement.scrub.deep.shortfall = deep;
         }
         // a version 3 file without the placement state cannot say what its boundary's was
         if trailer.placement.is_none() {
@@ -1332,6 +1366,67 @@ mod tests {
                 assert_eq!(read.placement, carried, "wire {wire}");
                 reader.close().await.expect("closes");
             }
+        });
+    }
+
+    /// A file's trailer carries its placement state's scrub shortfalls in a section of their own, read
+    /// back onto the cursors; the file is the one a state with no shortfall writes, its section count
+    /// one more and that section after the placement section, so a build before F172, which passes
+    /// over a section it does not know, reads the placement section it always has
+    /// ([F172](../../../../docs/src/features/scrub-shortfall.md))
+    #[test]
+    fn a_snapshot_carries_the_scrub_shortfall_in_a_section_of_its_own() {
+        use crate::shared::placement_state::PlacementState;
+        use crate::shared::scrub::ScrubShortfall;
+        let mut runtime = GlommioRuntime::new(1);
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().expect("failed to build a temp dir");
+            // a state whose light pass judged five placement groups short, and one with nothing
+            let light = ScrubShortfall {
+                short: 0,
+                counted: true,
+                last: Some(5),
+            };
+            let deep = ScrubShortfall {
+                short: 1,
+                counted: false,
+                last: Some(0),
+            };
+            let mut placement = PlacementState::default();
+            placement.scrub.light.shortfall = light;
+            placement.scrub.deep.shortfall = deep;
+            for (name, state) in [("short", placement.clone()), ("none", PlacementState::default())] {
+                let path = dir.path().join(format!("g-{name}.snap"));
+                let provenance = SnapshotProvenance::at(ClusterId::default(), NodeId::default(), SNAPSHOT_V4_FROM_WIRE);
+                let header = provenance.header(TableId::of("Note"), GroupId(1), 4, 1, 7);
+                let mut writer = SnapshotWriter::create(&path, header).await.expect("creates");
+                writer.record(1, &[1, 2, 3]).await.expect("writes");
+                writer
+                    .finish(&SnapshotTrailer::new(Vec::new(), state.clone()))
+                    .await
+                    .expect("finishes");
+                // read back with its shortfalls on its cursors
+                let mut reader = SnapshotReader::open(&path).await.expect("opens");
+                while reader.next_record().await.expect("reads").is_some() {}
+                let read = reader.trailer().await.expect("reads the trailer");
+                assert_eq!(read.placement, Some(state), "{name}");
+                reader.close().await.expect("closes");
+            }
+            // the short file ends in the shortfalls' section
+            let short = std::fs::read(dir.path().join("g-short.snap")).expect("reads the file");
+            let none = std::fs::read(dir.path().join("g-none.snap")).expect("reads the file");
+            let section = postcard::to_allocvec(&(light, deep)).expect("the shortfalls encode");
+            let mut suffix = vec![super::SECTION_SCRUB_SHORTFALL];
+            suffix.extend_from_slice(&u32::try_from(section.len()).expect("a small section").to_le_bytes());
+            suffix.extend_from_slice(&section);
+            assert!(short.ends_with(&suffix));
+            // and without it is the file a state with no shortfall writes, but for its section count,
+            // past the header, whose creation times are each file's own
+            let cut = &short[..short.len() - suffix.len()];
+            assert_eq!(cut.len(), none.len());
+            let differ: Vec<usize> = (SNAPSHOT_HEADER_LEN_V2..cut.len()).filter(|at| cut[*at] != none[*at]).collect();
+            assert_eq!(differ.len(), 1, "{differ:?}");
+            assert_eq!((cut[differ[0]], none[differ[0]]), (2, 1));
         });
     }
 

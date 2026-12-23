@@ -173,8 +173,10 @@ After the fix the row passed 40 runs alone in a row and its sibling 20, with no 
 
 ## Still open
 
-- **A pass's served state does not say it passed over a holder.** Only its INFO line does. A figure beside
-  `light_pending` is filed in [the todos](../todos.md#a-scrubs-figures-say-what-its-passes-passed-over).
+- ~~**A pass's served state does not say it passed over a holder.** Only its INFO line does. A figure beside
+  `light_pending` is filed in [the todos](../todos.md#a-scrubs-figures-say-what-its-passes-passed-over).~~ ✅
+  [F172](../../features/scrub-shortfall.md): every step past wire 29 says what its placement group was judged without,
+  and a pool's figures count the groups judged short (`light_short`, `deep_short`) until a later pass reaches them.
 - ~~**Item 491.**~~ **[Resolved #491](scrub-served-by-every-group.md).** A scrub ~~is~~ was
   called served from the groups each report counts. A read through a member that does not lead the control group
   counts that member's alone, and a group whose lead moves between reports counts nowhere. It was found on the way

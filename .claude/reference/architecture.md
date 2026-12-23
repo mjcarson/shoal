@@ -838,6 +838,16 @@ go through `shoal`.**
   what it wrote out of the delta 64 entries a step**, each only while the delta still holds that change: a reader sees
   a change in the delta, the run or both, never in neither, and a lookup or scan takes the delta and the run set
   together before it awaits. `faults::hold_map_commit_steps` runs the commit as before. No frame moved. Wire 28
+- Since [F172](docs/src/features/scrub-shortfall.md) a scrub step past wire 29 (`SCRUB_SHORTFALL_WIRE_VERSION`) is
+  tag 9, carrying in one byte the holders its placement group was judged without (passed over or unlisted). A step that
+  does not say keeps tag 6's bytes. **No driver proposes tag 9 before 29 is activated**, since a build before it refuses
+  a placement command it cannot decode while every other copy applies it. Each cursor kind's `ScrubShortfall` (`short`,
+  `counted`, `last`) moves only past a step's checks. A begin counts from nothing, and an end makes the count the last
+  pass's, none unless every step said. **The cursor's serde never writes it**: the retry sidecar carries each group's
+  pair past its payload (both encoders, inside the checksum, read by `decode_payload` through `take_from_bytes`), and
+  a snapshot carries it in trailer section 2. Each is written only when a shortfall holds anything, so a cluster that
+  never counted writes the bytes it always did. The figures `light_short`, `deep_short` and `*_uncounted` are gauges
+  `take_cursors` takes, and `served()` is unchanged. No frame moved. Wire 29
 - Since [F97](docs/src/features/disk-reads-by-queue.md) a read from a pool of copies on disks
   (`PoolSpec::is_rotational`) asks the current holder with the fewest reads queued first
   (`ObjectStore::queue_of`: a local slice's foreground in flight and never fewer than the reads this

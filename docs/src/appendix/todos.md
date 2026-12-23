@@ -634,7 +634,12 @@ on purpose:
   the chunk is set aside and the next light pass marks it again. A condition on the position's label
   in the commit would close it.
 
-#### A scrub's figures say what its passes passed over
+#### ~~A scrub's figures say what its passes passed over~~
+
+**Done in [F172](../features/scrub-shortfall.md)**: past wire 29 every scrub step says what its placement group was
+judged without, every copy's cursor counts the groups a pass judged short, and a pool's figures (`light_short`,
+`deep_short`) and `shoaladm`'s scrub follow say a scrub was served short of a holder. What follows is the todo as it
+was filed.
 
 [Resolved #475](resolved/restarted-member-judged-by-its-last-run.md) left this out on purpose. A pass judges a
 placement group without a holder its driving shard's map has down, or one that did not list the group, and steps the
@@ -645,6 +650,13 @@ a pass was served short of a holder: the groups judged without one, counted unti
 shape waits on item 491, which changes what the gauges count.~~ Since [Resolved #491](resolved/scrub-served-by-every-group.md) every report
 counts the groups its gauges were read from (`counted`), and a count of groups judged short of a holder would add up
 beside it the same way.
+
+#### A scrub's shortfall in the stats tab
+
+[F172](../features/scrub-shortfall.md) left this out on purpose. The stats tab's `pools` group draws a member's
+`scrub pending` and `scrub findings`, not the placement groups its groups' last passes judged without a holder
+(`light_short`, `deep_short`). `pools` and a scrub's follow say it, which is where an operator waits on a scrub. A
+metric beside `scrub pending` (`shoaladm/src/cluster/stats/metrics.rs`) would let a member's be watched over a run.
 
 #### A scrub follow reads through the leader a local answer names
 

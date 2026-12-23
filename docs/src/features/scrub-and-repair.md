@@ -295,8 +295,11 @@ chunks set aside, bytes scrubbed and the most scrub requests a slice served at o
   [Resolved #475](../appendix/resolved/restarted-member-judged-by-its-last-run.md) the pass's *a scrub
   pass finished* line counts the holders it passed over (`passed_over`) and those that did not list a
   group (`unlisted`), and a restarted member is no longer called down again for its last run's silence,
-  which made a scrub asked as it rejoined pass it over. The pass's served state does not say so
-  ([todos](../appendix/todos.md#a-scrubs-figures-say-what-its-passes-passed-over)).
+  which made a scrub asked as it rejoined pass it over. ~~The pass's served state does not say so
+  ([todos](../appendix/todos.md#a-scrubs-figures-say-what-its-passes-passed-over)).~~ Since
+  [F172](scrub-shortfall.md) every step past wire 29 says what its group was judged without, a pool's figures count
+  the placement groups its last passes judged short (`light_short`, `deep_short`), and a follow says a scrub was
+  served short of a holder. It is served all the same.
 - ~~**A scrub is called served from the groups the members' reports count**
   (item 491): read through a member that does not lead the control group, it says served once that member's own groups
   have finished.~~ Since [Resolved #491](../appendix/resolved/scrub-served-by-every-group.md) a scrub is served only once every stripe group the
@@ -447,11 +450,13 @@ rate leg left an empty device directory it had made on titan, removed by hand
 | `placement_state` `a_scrub_cursor_moves_only_forward_and_from_where_it_was_read`, `a_command_round_trips_its_bytes` | A step skips or repeats a placement group, a scrub moves an epoch, or a command does not read back |
 | `scrub` `a_span_reads_as_it_is_written`, `a_window_holds_its_hours`, `a_policy_reads_from_a_pool`, `a_pass_is_due_by_its_schedule`, `an_operators_request_runs_at_once`, `a_stagger_spreads_groups_over_the_interval`, `figures_count_pending_groups_and_the_oldest_finish`, `a_kind_reads_and_crosses` | The schedule begins a pass early, late, outside its window or never, or the figures say a pool is scrubbed when a group is pending |
 | `scrub` `a_scrub_is_served_only_once_every_placed_group_is_counted_once`, `group_tallies_add_up_wrapping`, `taking_cursors_keeps_the_counters` | Figures that count a group twice and miss another, or miss one, are served, or a quiet member's counters drop out of the sums (Resolved #491) |
+| `placement_state` `a_scrubs_steps_count_what_they_passed_over`, `a_step_that_counts_is_a_tag_of_its_own`; `scrub` `figures_count_groups_judged_short_and_passes_that_did_not_count` | A pass's count of placement groups judged without a holder is wrong, or the figures do not add it up ([F172](scrub-shortfall.md)) |
+| `cluster_fixture` `a_scrub_served_short_of_a_holder_says_so_until_a_pass_reaches_it`, `a_scrub_pass_before_wire_29_does_not_count_what_it_passed_over` | A scrub served with a holder down does not say so, on every copy, until a later pass reaches it, or a step before wire 29 says it (F172) |
 | `cluster_fixture` `a_scrubs_end_is_not_read_from_one_members_groups` | A member that does not lead the control group calls a scrub served while the leader's groups have not begun it, or names no leader (Resolved #491) |
 | `chunk` `a_verification_and_its_verdicts_round_trip`, `a_listing_and_a_background_request_round_trip` | A verification, its verdicts, the scrub flag or a listing's quarantined and staged chunks do not read back |
 | `slice` `a_placement_group_is_listed_in_pages` | A staged chunk is listed as one in place |
 | `admin` `admin_bodies_round_trip` | A scrub is not a mutation, so a principal who is not an admin may send one |
-| `actions` `a_scrub_parses_and_is_followed_until_no_group_is_pending`, `pools_are_read_and_drawn` | `scrub` sends another request, is called done while a group is pending or its figures do not count each placed group once, a `local` answer names no leader, or `pools` loses its scrub line |
+| `actions` `a_scrub_parses_and_is_followed_until_no_group_is_pending`, `pools_are_read_and_drawn`, `a_scrub_served_short_of_a_holder_is_followed_as_served_and_says_so` | `scrub` sends another request, is called done while a group is pending or its figures do not count each placed group once, a `local` answer names no leader, or `pools` loses its scrub line |
 | `spec` `object_arms_carry_device_and_node_events` | An object arm loses its deep scrub event, or an attached cluster is refused one |
 
 ## Related

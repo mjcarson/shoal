@@ -56,7 +56,7 @@ use crate::shared::placement_state::{PgKey, PlacementCommand};
 use crate::shared::poolmap::PlacementGroup;
 use crate::shared::pools::PoolSpec;
 use crate::shared::protocol::peer::chunk::{ChunkReply, ChunkRequest, ListedChunk, SealScope};
-use crate::shared::protocol::SCRUB_WIRE_VERSION;
+use crate::shared::protocol::{SCRUB_SHORTFALL_WIRE_VERSION, SCRUB_WIRE_VERSION};
 use crate::shared::scrub::{due, stagger_ms, Due, ScrubCursor, ScrubFigures, ScrubKind};
 use crate::shared::stripes::{ChunkId, StripeRow};
 use crate::shared::traits::QuerySupport;
@@ -81,7 +81,8 @@ struct Found {
 }
 
 /// The holders a pass's placement groups were judged without, by why: what each judged nothing
-/// of, so a chunk only it holds waits for a later pass (item 475)
+/// of, so a chunk only it holds waits for a later pass (item 475). A step says one group's total
+/// once wire 29 is activated, so every copy counts the groups a pass judged short (F172)
 #[derive(Debug, Default, Clone, Copy)]
 struct Unreached {
     /// Holders passed over unasked, their node down or their device serving nothing, as the
@@ -358,6 +359,10 @@ where
                 .await
                 .map_err(|error| format!("{error}; this run judged its groups without {unreached:?}"))?;
             unreached.absorb(missed);
+            // the holders the group was judged without, said by its step once every member reads a
+            // step that says, read at each step since a build before it refuses one (F172)
+            let says = self.map.get().activated_wire >= SCRUB_SHORTFALL_WIRE_VERSION;
+            let holders = u8::try_from(missed.passed_over.saturating_add(missed.unlisted)).unwrap_or(u8::MAX);
             // the cursor past it, from where it was read: refused if another driver moved it
             self.propose(
                 group.table,
@@ -367,6 +372,7 @@ where
                     kind,
                     pass,
                     after,
+                    unreached: says.then_some(holders),
                 },
             )
             .await?;

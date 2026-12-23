@@ -526,6 +526,7 @@ standalone node always has it.
 | | | 26 | every table's writes named by their key (item 453) |
 | | | 27 | a sorted partition's live rows in its map (O203) |
 | | | 28 | an archive map's runs paged, a block a step (O214) |
+| | | 29 | a scrub's steps count what they passed over (F172) |
 
 ### Wire protocol
 

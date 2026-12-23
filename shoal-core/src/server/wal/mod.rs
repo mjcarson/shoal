@@ -76,6 +76,7 @@ use crate::server::replication::{DataConfig, Remembered};
 use crate::shared::identity::{GroupId, ShardAddr};
 use crate::shared::placement_state::PlacementState;
 use crate::shared::protocol::peer::RequestId;
+use crate::shared::scrub::ScrubShortfall;
 pub use frame::{Entry, LeaderId, Vote, WalLogId};
 pub use memory::MemoryWal;
 
@@ -1057,8 +1058,36 @@ impl Retries {
                 format!("{} does not hash to its checksum: expected {expected:016x}, found {found:016x}", path.display()),
             ));
         }
-        postcard::from_bytes(&rest[8..])
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        Self::decode_payload(&rest[8..])
+    }
+
+    /// Read a checksummed sidecar's payload: its groups, then each group's scrub shortfalls if any
+    /// follow them ([F172](../../../../docs/src/features/scrub-shortfall.md))
+    ///
+    /// A build before F172 reads the groups alone and stops there, since postcard's reader leaves
+    /// what follows a value unread, so the shortfalls ride past it to any build that reads them.
+    ///
+    /// # Arguments
+    ///
+    /// * `payload` - The bytes after the magic and the checksum
+    pub(crate) fn decode_payload(payload: &[u8]) -> io::Result<Self> {
+        // the groups, as every build since F44 writes and reads them
+        let (mut retries, rest): (Retries, &[u8]) = postcard::take_from_bytes(payload)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        // nothing past them: a sidecar a build before F172 wrote, or one with no shortfall to keep
+        if rest.is_empty() {
+            return Ok(retries);
+        }
+        // each group's shortfalls, back on its cursors
+        let shortfalls: Shortfalls =
+            postcard::from_bytes(rest).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        for (group, (light, deep)) in shortfalls {
+            if let Some(kept) = retries.groups.get_mut(&group) {
+                kept.placement.scrub.light.shortfall = light;
+                kept.placement.scrub.deep.shortfall = deep;
+            }
+        }
+        Ok(retries)
     }
 
     /// Read the retry sidecar that describes the checkpoint on disk, and settle it as `retries.bin`
@@ -1100,10 +1129,13 @@ impl Retries {
         Ok(retries)
     }
 
-    /// The bytes of a sidecar file: the magic, a checksum, then the entries
+    /// The bytes of a sidecar file: the magic, a checksum, then the entries, and each group's scrub
+    /// shortfalls past them ([F172](../../../../docs/src/features/scrub-shortfall.md))
     pub(crate) fn encode(&self) -> io::Result<Vec<u8>> {
-        let payload = postcard::to_allocvec(self)
+        let mut payload = postcard::to_allocvec(self)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        // the shortfalls past the groups, which a build before F172 leaves unread
+        payload.extend_from_slice(&shortfall_trailer(self)?);
         // the magic says a checksum follows, and the checksum says what the payload has to be
         let mut bytes = Vec::with_capacity(16 + payload.len());
         bytes.extend_from_slice(RETRIES_MAGIC);
@@ -1226,6 +1258,38 @@ impl Retries {
     }
 }
 
+/// Each group's scrub shortfalls, light then deep, by its identity as the sidecar names it
+/// ([F172](../../../../docs/src/features/scrub-shortfall.md))
+type Shortfalls = BTreeMap<String, (ScrubShortfall, ScrubShortfall)>;
+
+/// The bytes a sidecar carries past its payload: the scrub shortfalls of each group with any, or
+/// nothing if no group has one, so such a sidecar's bytes are the ones a build before F172 writes
+/// ([F172](../../../../docs/src/features/scrub-shortfall.md))
+///
+/// A cursor's serde never writes its shortfall, since the sidecar is postcard, which names no field:
+/// a field of the cursor's own would be read as the next one's bytes by a build before it. Past the
+/// payload such a build reads nothing, as postcard's reader leaves what follows a value.
+///
+/// # Arguments
+///
+/// * `retries` - The sidecar
+fn shortfall_trailer(retries: &Retries) -> io::Result<Vec<u8>> {
+    // the groups with a shortfall to keep; one at the default knows nothing to keep
+    let shortfalls: Shortfalls = retries
+        .groups
+        .iter()
+        .map(|(group, kept)| {
+            (group.clone(), (kept.placement.scrub.light.shortfall, kept.placement.scrub.deep.shortfall))
+        })
+        .filter(|(_, pair)| *pair != (ScrubShortfall::default(), ScrubShortfall::default()))
+        .collect();
+    // nothing to keep writes nothing at all
+    if shortfalls.is_empty() {
+        return Ok(Vec::new());
+    }
+    postcard::to_allocvec(&shortfalls).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
 /// A retry sidecar file's bytes, encoded a group at a time
 ///
 /// A sidecar holds up to 4,096 identities for every persistent group of its shard, about 2.4 MB a
@@ -1235,6 +1299,8 @@ impl Retries {
 /// bytes [`Retries`]'s own encoding does, which `the_sidecar_encoded_in_steps_is_the_sidecar_encoded_whole`
 /// holds; the payload is written after room for its checksum, so it is never copied to make the file.
 pub struct RetriesEncoder<'a> {
+    /// The sidecar, whose groups' scrub shortfalls follow its payload (F172)
+    retries: &'a Retries,
     /// The groups still to encode, in the map's order
     groups: std::collections::btree_map::Iter<'a, String, GroupRetries>,
     /// The file so far: the magic, room for the checksum, then the payload
@@ -1261,6 +1327,7 @@ impl<'a> RetriesEncoder<'a> {
         let bytes = postcard::to_extend(&retries.groups.len(), bytes)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         Ok(RetriesEncoder {
+            retries,
             groups: retries.groups.iter(),
             bytes,
         })
@@ -1291,6 +1358,9 @@ impl<'a> RetriesEncoder<'a> {
     pub fn finish(mut self) -> io::Result<Vec<u8>> {
         // any group not encoded yet
         while self.step()? {}
+        // the groups' scrub shortfalls past them, as the whole sidecar's encoding writes them (F172)
+        let trailer = shortfall_trailer(self.retries)?;
+        self.bytes.extend_from_slice(&trailer);
         // the checksum over the payload, in the room left for it
         let checksum = checksum_of(&self.bytes[16..]);
         self.bytes[8..16].copy_from_slice(&checksum.to_le_bytes());

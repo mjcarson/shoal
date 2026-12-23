@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::shared::objects::{ChangedUnits, Label};
-use crate::shared::scrub::ScrubKind;
+use crate::shared::scrub::{ScrubKind, ScrubShortfall};
 use crate::shared::stripes::{StripeRow, Touch, WriteCommit};
 
 /// The placement group every test here is about
@@ -313,6 +313,7 @@ fn a_command_round_trips_its_bytes() {
             kind: ScrubKind::Light,
             pass: 4,
             after: Some((7, PlacementGroup { tablet: 2, sub: 9 })),
+            unreached: None,
         },
         PlacementCommand::ScrubStep {
             consumer: 7,
@@ -320,6 +321,15 @@ fn a_command_round_trips_its_bytes() {
             kind: ScrubKind::Light,
             pass: 1,
             after: None,
+            unreached: None,
+        },
+        PlacementCommand::ScrubStep {
+            consumer: 7,
+            pg,
+            kind: ScrubKind::Deep,
+            pass: 2,
+            after: Some((7, PlacementGroup { tablet: 2, sub: 9 })),
+            unreached: Some(2),
         },
         PlacementCommand::ScrubEnd {
             consumer: 7,
@@ -361,6 +371,7 @@ fn a_scrub_cursor_moves_only_forward_and_from_where_it_was_read() {
         kind: ScrubKind::Deep,
         pass,
         after,
+        unreached: None,
     };
     // a pass begins one past the cursor and nowhere else
     assert_eq!(state.apply(&begin(2, 0)), Err(PlacementRefusal::ScrubCursor));
@@ -399,7 +410,130 @@ fn a_scrub_cursor_moves_only_forward_and_from_where_it_was_read() {
     assert_eq!((state.scrub.deep.after, state.scrub.deep.done, state.scrub.deep.request), (None, 0, 2));
     // the last finished pass is kept until another finishes
     assert_eq!((state.scrub.deep.served, state.scrub.deep.last_ms), (Some(0), 900));
-    // and the cursor rides the state's serde, as the checkpoint's sidecar writes it
+    // and the cursor rides the state's serde, as the checkpoint's sidecar writes it, all but what
+    // its passes judged short, which the sidecar carries past its payload (F172)
     let back: PlacementState = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
-    assert_eq!(back, state);
+    let mut unshort = state.clone();
+    unshort.scrub.light.shortfall = ScrubShortfall::default();
+    unshort.scrub.deep.shortfall = ScrubShortfall::default();
+    assert_eq!(back, unshort);
+}
+
+/// A pass counts the placement groups its steps say were judged without a holder: a step that says
+/// counts its group short if it missed any holder, a step that does not say leaves its pass
+/// unknown, a refused step counts nothing, and the last finished pass's count holds until another
+/// pass ends ([F172](../../../../docs/src/features/scrub-shortfall.md))
+#[test]
+fn a_scrubs_steps_count_what_they_passed_over() {
+    let mut state = PlacementState::default();
+    let group = |sub: u16| (7, PlacementGroup { tablet: 3, sub });
+    let begin = |pass: u64| PlacementCommand::ScrubBegin {
+        consumer: 7,
+        pg: group(0).1,
+        kind: ScrubKind::Light,
+        pass,
+        request: 0,
+        asked: false,
+        began_ms: 100,
+    };
+    let step = |pass: u64, after: Option<PgKey>, sub: u16, unreached: Option<u8>| PlacementCommand::ScrubStep {
+        consumer: 7,
+        pg: group(sub).1,
+        kind: ScrubKind::Light,
+        pass,
+        after,
+        unreached,
+    };
+    let end = |pass: u64| PlacementCommand::ScrubEnd {
+        consumer: 7,
+        pg: group(0).1,
+        kind: ScrubKind::Light,
+        pass,
+        finished_ms: 900,
+    };
+    // before any pass, nothing is known
+    assert_eq!(state.scrub.light.shortfall, ScrubShortfall::default());
+    // a pass of three groups, two of them judged without a holder
+    state.apply(&begin(1)).expect("begins");
+    state.apply(&step(1, None, 0, Some(1))).expect("steps");
+    state.apply(&step(1, Some(group(0)), 1, Some(0))).expect("steps");
+    // a refused step counts nothing
+    let before = state.clone();
+    assert_eq!(state.apply(&step(1, Some(group(0)), 2, Some(3))), Err(PlacementRefusal::ScrubCursor));
+    assert_eq!(state, before);
+    state.apply(&step(1, Some(group(1)), 2, Some(2))).expect("steps");
+    assert_eq!(state.scrub.light.shortfall.last, None, "a pass under way moved the last count");
+    state.apply(&end(1)).expect("ends");
+    assert_eq!(state.scrub.light.shortfall.last, Some(2));
+    // a pass that reaches every holder counts none, and the last count holds until it ends
+    state.apply(&begin(2)).expect("begins");
+    state.apply(&step(2, None, 0, Some(0))).expect("steps");
+    assert_eq!(state.scrub.light.shortfall.last, Some(2));
+    state.apply(&end(2)).expect("ends");
+    assert_eq!(state.scrub.light.shortfall.last, Some(0));
+    // a pass with a step that does not say is unknown, whatever its other steps said
+    state.apply(&begin(3)).expect("begins");
+    state.apply(&step(3, None, 0, Some(1))).expect("steps");
+    state.apply(&step(3, Some(group(0)), 1, None)).expect("steps");
+    state.apply(&end(3)).expect("ends");
+    assert_eq!(state.scrub.light.shortfall.last, None);
+    // the next pass whose every step says is counted again
+    state.apply(&begin(4)).expect("begins");
+    state.apply(&step(4, None, 0, Some(4))).expect("steps");
+    state.apply(&end(4)).expect("ends");
+    assert_eq!(state.scrub.light.shortfall.last, Some(1));
+    // the deep cursor counted nothing
+    assert_eq!(state.scrub.deep.shortfall, ScrubShortfall::default());
+    // a pass already under way when its state was read from a build before wire 29, which knows
+    // nothing of it, ends unknown though every step after says
+    let mut seeded = PlacementState::default();
+    seeded.apply(&begin(1)).expect("begins");
+    seeded.scrub.light.shortfall = ScrubShortfall::default();
+    seeded.apply(&step(1, None, 0, Some(0))).expect("steps");
+    seeded.apply(&end(1)).expect("ends");
+    assert_eq!(seeded.scrub.light.shortfall.last, None);
+}
+
+/// A step that says what its group was judged without is a tag of its own, one byte longer, and a
+/// step that does not keeps the bytes every build before wire 29 reads, so neither reads as the
+/// other ([F172](../../../../docs/src/features/scrub-shortfall.md))
+#[test]
+fn a_step_that_counts_is_a_tag_of_its_own() {
+    let pg = PlacementGroup { tablet: 2, sub: 9 };
+    let step = |unreached: Option<u8>| PlacementCommand::ScrubStep {
+        consumer: 7,
+        pg,
+        kind: ScrubKind::Light,
+        pass: 4,
+        after: Some((7, PlacementGroup { tablet: 2, sub: 8 })),
+        unreached,
+    };
+    // tag 6, the group, then the kind, the pass and the place the cursor was past, as before
+    let old = step(None).encode();
+    let mut expected = vec![6u8];
+    expected.extend_from_slice(&7u64.to_le_bytes());
+    expected.extend_from_slice(&2u16.to_le_bytes());
+    expected.extend_from_slice(&9u16.to_le_bytes());
+    expected.push(ScrubKind::Light.byte());
+    expected.extend_from_slice(&4u64.to_le_bytes());
+    expected.push(1);
+    expected.extend_from_slice(&7u64.to_le_bytes());
+    expected.extend_from_slice(&2u16.to_le_bytes());
+    expected.extend_from_slice(&8u16.to_le_bytes());
+    assert_eq!(old, expected);
+    // tag 9 is the same fields and the holders the group was judged without
+    let new = step(Some(3)).encode();
+    assert_eq!(new[0], 9);
+    assert_eq!(&new[1..new.len() - 1], &old[1..]);
+    assert_eq!(new[new.len() - 1], 3);
+    assert_eq!(PlacementCommand::decode(&new), Some(step(Some(3))));
+    // a tag 9 short of its byte is no command
+    assert_eq!(PlacementCommand::decode(&new[..new.len() - 1]), None);
+    // and a tag 6 with the byte, or a tag 9 without it, is none either
+    let mut padded = old.clone();
+    padded.push(3);
+    assert_eq!(PlacementCommand::decode(&padded), None);
+    let mut retagged = new.clone();
+    retagged[0] = 6;
+    assert_eq!(PlacementCommand::decode(&retagged), None);
 }

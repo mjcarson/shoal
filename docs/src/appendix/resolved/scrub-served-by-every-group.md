@@ -119,8 +119,10 @@ passed 10 runs of 10 (65 to 66 s), and item 475's two rows 20 of 20 each (`unexp
 - **A follow through a non-leader does not ask the leader by itself.** It names it, and the operator reads through it;
   the stats tab's dial (`shoaladm/src/cluster/stats.rs`) is the shape a follow would take
   ([todos](../todos.md#a-scrub-follow-reads-through-the-leader-a-local-answer-names)).
-- **A pass's served state does not say what it passed over.** Unchanged by this; its figure can now sit beside
-  `counted` ([todos](../todos.md#a-scrubs-figures-say-what-its-passes-passed-over)).
+- ~~**A pass's served state does not say what it passed over.** Unchanged by this; its figure can now sit beside
+  `counted` ([todos](../todos.md#a-scrubs-figures-say-what-its-passes-passed-over)).~~ ✅
+  [F172](../../features/scrub-shortfall.md): a pool's figures count the placement groups its last passes judged without
+  a holder (`light_short`, `deep_short`) beside `counted`, and a follow says a scrub was served short of one.
 
 ## Tests
 

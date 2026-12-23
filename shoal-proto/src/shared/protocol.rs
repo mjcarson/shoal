@@ -259,7 +259,13 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// ([O214](../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll)).
 /// No frame moved: what moved is each node's own archive maps' runs, which a build before it refuses at its next
 /// start, so no node of a cluster writes a paged run until [`PAGED_FOOTER_WIRE_VERSION`] is activated.
-pub const PROTOCOL_VERSION: u8 = 28;
+///
+/// Went to 29 when a scrub's step came to say how many holders its placement group was judged without, so every
+/// copy counts what a pass passed over ([F172](../../../docs/src/features/scrub-shortfall.md)). No frame moved: what
+/// moved is a placement command's bytes in a tablet group's log, a step of a tag of its own, which a build before it
+/// reads as no command and refuses while every other copy applies it, so no driver proposes one until
+/// [`SCRUB_SHORTFALL_WIRE_VERSION`] is activated.
+pub const PROTOCOL_VERSION: u8 = 29;
 
 /// The wire version a cluster has to have activated before it accepts a conditional write
 ///
@@ -389,6 +395,14 @@ pub const ROW_COUNTS_WIRE_VERSION: u8 = 27;
 /// ([O214](../../../docs/src/appendix/optimizations.md#o214-a-map-commit-writes-and-opens-a-large-runs-footer-in-one-poll)).
 /// A standalone node pages every run it writes from its start.
 pub const PAGED_FOOTER_WIRE_VERSION: u8 = 28;
+
+/// The wire version a cluster's scrub drivers say what each placement group was judged without at: below it a step
+/// is the tag 6 a build before it reads, and its pass's count of groups judged short is unknown; past it each step
+/// is tag 9, carrying the holders its group was passed over or unlisted by, so every copy counts the groups a pass
+/// judged short and a pool's figures say a scrub was served short of a holder
+/// ([F172](../../../docs/src/features/scrub-shortfall.md)). A build before it reads tag 9 as no command and refuses
+/// it while every other copy applies it, so a driver reads the activated version at every step.
+pub const SCRUB_SHORTFALL_WIRE_VERSION: u8 = 29;
 
 /// The oldest wire version a peer of this build is spoken to
 ///

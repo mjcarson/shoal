@@ -3522,13 +3522,23 @@ nodes:
         status: met
   - id: "scrub-passed-over-figure"
     title: "A scrub's figures say what its passes passed over"
+    status: done
     optional: true
     needs: ["I491"]
-    docs: ["../../../appendix/todos.md#a-scrubs-figures-say-what-its-passes-passed-over"]
+    docs: ["../../../features/scrub-shortfall.md", "../../../appendix/todos.md#a-scrubs-figures-say-what-its-passes-passed-over"]
     description:
       why: "A pass judges a placement group without a holder its map has down and steps it as done, and its served state reads the same as a pass that reached every holder."
       what: "An operator's scrub wait can tell a pass served short of a holder from one that reached them all."
-      details: "Left out of Resolved #475 on purpose, filed in `todos.md` (*A scrub's figures say what its passes passed over*). Only the pass's INFO line counts them now (`passed_over`, `unlisted`). Its shape waited on item 491, which changed what the gauges count: since Resolved #491 every report counts the groups its gauges were read from (`counted`), and a figure of groups passed over would add up beside it."
+      details: "Left out of Resolved #475 on purpose, filed in `todos.md` (*A scrub's figures say what its passes passed over*). Only the pass's INFO line counts them now (`passed_over`, `unlisted`). Its shape waited on item 491, which changed what the gauges count: since Resolved #491 every report counts the groups its gauges were read from (`counted`), and a figure of groups passed over would add up beside it. Built 2026-12-23 as F172, replicated (decided with the user): past wire 29 each `ScrubStep` is tag 9, carrying the holders its placement group was judged without, and every copy's cursor counts the groups each pass judged short (`ScrubShortfall`), carried past the retry sidecar's payload and in a snapshot's section 2, which a build before it reads past. A pool's figures say `light_short`, `deep_short` and `*_uncounted`; a scrub short of a holder is still served, and `shoaladm`'s follow and `pools` say so."
+    acceptance:
+      - unit: { text: "A step past wire 29 carries the holders its placement group was judged without; every copy keeps the pass's count of placement groups judged short, the retry sidecar and a snapshot's section 2 carry it and a build before them still reads both, and a pass with a step that counted nothing reads uncounted", test: "shoal-proto/src/shared/placement_state/tests.rs::a_scrubs_steps_count_what_they_passed_over" }
+        status: met
+      - integration: { text: "With a holder's node down, a light scrub is served with every placement group it stepped judged short, in PoolStatus and on every copy including the rejoined node's, and the next pass with every node up reads none short", test: "shoal/tests/cluster_fixture.rs::a_scrub_served_short_of_a_holder_says_so_until_a_pass_reaches_it" }
+        status: met
+      - integration: { text: "Below wire 29 a pass's steps count nothing and its groups read uncounted; once 29 is activated the next pass counts what it passed over", test: "shoal/tests/cluster_fixture.rs::a_scrub_pass_before_wire_29_does_not_count_what_it_passed_over" }
+        status: met
+      - unit: { text: "shoaladm's scrub follow and pools line say a served scrub was short of a holder, and how many placement groups, and leave it served", test: "shoaladm/src/cluster/actions.rs::a_scrub_served_short_of_a_holder_is_followed_as_served_and_says_so" }
+        status: met
   - id: "scrub-follow-asks-leader"
     title: "A scrub follow reads through the leader a local answer names"
     optional: true

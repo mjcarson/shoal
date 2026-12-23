@@ -381,6 +381,15 @@ pub enum PlacementCommand {
         pass: u64,
         /// The placement group the cursor was past when the driver read it
         after: Option<PgKey>,
+        /// The holders the placement group was judged without, passed over or unlisted, which a
+        /// step says once its cluster has activated wire 29; none from a step that does not say
+        /// ([F172](../../../docs/src/features/scrub-shortfall.md))
+        ///
+        /// A step that says is a tag of its own, so a step that does not keeps the bytes every
+        /// build before it reads: such a build reads the new tag as no command and refuses it while
+        /// every other copy applies it, so no driver proposes one before the activation.
+        #[serde(default)]
+        unreached: Option<u8>,
     },
     /// A pass finished every placement group of its tablet group
     ScrubEnd {
@@ -410,7 +419,10 @@ impl PlacementCommand {
             PlacementCommand::MoveAbort { .. } => 3,
             PlacementCommand::BackfillDone { .. } => 4,
             PlacementCommand::ScrubBegin { .. } => 5,
-            PlacementCommand::ScrubStep { .. } => 6,
+            PlacementCommand::ScrubStep { unreached: None, .. } => 6,
+            // a step that says what its group was judged without, which a build before wire 29
+            // cannot read (F172)
+            PlacementCommand::ScrubStep { unreached: Some(_), .. } => 9,
             PlacementCommand::ScrubEnd { .. } => 7,
             PlacementCommand::ReleaseDone { .. } => 8,
         };
@@ -465,7 +477,11 @@ impl PlacementCommand {
                 out.extend_from_slice(&began_ms.to_le_bytes());
             }
             PlacementCommand::ScrubStep {
-                kind, pass, after, ..
+                kind,
+                pass,
+                after,
+                unreached,
+                ..
             } => {
                 out.push(kind.byte());
                 out.extend_from_slice(&pass.to_le_bytes());
@@ -475,6 +491,10 @@ impl PlacementCommand {
                 out.extend_from_slice(&consumer.to_le_bytes());
                 out.extend_from_slice(&pg.tablet.to_le_bytes());
                 out.extend_from_slice(&pg.sub.to_le_bytes());
+                // and the holders its group was judged without, behind tag 9 alone (F172)
+                if let Some(holders) = unreached {
+                    out.push(*holders);
+                }
             }
             PlacementCommand::ScrubEnd {
                 kind,
@@ -565,7 +585,7 @@ impl PlacementCommand {
                     began_ms: word(take(8)?),
                 }
             }
-            6 => {
+            6 | 9 => {
                 let kind = ScrubKind::from_byte(take(1)?[0])?;
                 let pass = word(take(8)?);
                 let some = take(1)?[0] != 0;
@@ -574,12 +594,15 @@ impl PlacementCommand {
                     tablet: half(take(2)?),
                     sub: half(take(2)?),
                 };
+                // a step of tag 9 says what its group was judged without, in one byte more (F172)
+                let unreached = if tag == 9 { Some(take(1)?[0]) } else { None };
                 PlacementCommand::ScrubStep {
                     consumer,
                     pg,
                     kind,
                     pass,
                     after: some.then_some((after_consumer, after_pg)),
+                    unreached,
                 }
             }
             7 => PlacementCommand::ScrubEnd {
@@ -931,10 +954,16 @@ impl PlacementState {
                 cursor.request = *request;
                 cursor.asked = *asked;
                 cursor.began_ms = *began_ms;
+                // what the pass judges short is counted from nothing (F172)
+                cursor.shortfall.begin();
                 Ok(())
             }
             PlacementCommand::ScrubStep {
-                kind, pass, after, ..
+                kind,
+                pass,
+                after,
+                unreached,
+                ..
             } => {
                 // the cursor moves past the group the step finished, forward and from where its
                 // driver read it, so no group is skipped and none counted twice
@@ -944,6 +973,8 @@ impl PlacementState {
                 }
                 cursor.after = Some(key);
                 cursor.done += 1;
+                // and the group counted short if it was judged without a holder (F172)
+                cursor.shortfall.step(*unreached);
                 Ok(())
             }
             PlacementCommand::ScrubEnd {
@@ -959,6 +990,8 @@ impl PlacementState {
                 cursor.finished = true;
                 cursor.served = Some(cursor.request);
                 cursor.last_ms = *finished_ms;
+                // what it judged short is the last finished pass's, if every step said (F172)
+                cursor.shortfall.end();
                 Ok(())
             }
             PlacementCommand::BackfillDone {

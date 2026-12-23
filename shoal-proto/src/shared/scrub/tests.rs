@@ -2,7 +2,8 @@
 
 use super::{
     due, stagger_ms, Due, GroupTally, ScrubCursor, ScrubFigures, ScrubKind, ScrubPolicy,
-    ScrubRequests, ScrubState, ScrubWindow, Span, DEFAULT_DEEP_INTERVAL, DEFAULT_LIGHT_INTERVAL,
+    ScrubRequests, ScrubShortfall, ScrubState, ScrubWindow, Span, DEFAULT_DEEP_INTERVAL,
+    DEFAULT_LIGHT_INTERVAL,
 };
 use crate::shared::identity::GroupId;
 
@@ -405,4 +406,71 @@ fn a_narrowed_request_widens_over_an_unserved_one() {
     assert_eq!(requests.target_for(ScrubKind::Deep, Some(4)), Some(other));
     // the other kind is its own
     assert_eq!(requests.target_for(ScrubKind::Light, None), None);
+}
+
+/// A group's figures count the placement groups its last finished pass of each kind judged without
+/// a holder, and a finished pass whose count is unknown; they add up as the other gauges do, are
+/// taken with the cursors, leave a served scrub served, and figures with nothing short serialize as
+/// they did ([F172](../../../../docs/src/features/scrub-shortfall.md))
+#[test]
+fn figures_count_groups_judged_short_and_passes_that_did_not_count() {
+    let requests = ScrubRequests {
+        light: 1,
+        deep: 1,
+        ..ScrubRequests::default()
+    };
+    // a group whose light pass judged three placement groups short, and whose deep pass finished
+    // with its count unknown
+    let mut short = finished_light();
+    short.light.shortfall = ScrubShortfall {
+        short: 0,
+        counted: true,
+        last: Some(3),
+    };
+    short.deep = ScrubCursor {
+        pass: 1,
+        finished: true,
+        request: 1,
+        served: Some(1),
+        last_ms: 400,
+        ..ScrubCursor::default()
+    };
+    // a group whose light pass reached every holder, and whose deep pass never ran
+    let mut whole = finished_light();
+    whole.light.shortfall.last = Some(0);
+    let mut one = ScrubFigures::default();
+    one.note_group(GroupId(1), &short, &requests);
+    assert_eq!((one.light_short, one.light_uncounted, one.deep_short, one.deep_uncounted), (3, 0, 0, 1));
+    assert_eq!((one.short(ScrubKind::Light), one.uncounted(ScrubKind::Deep)), (3, 1));
+    // a cursor that never finished a pass is pending, never uncounted
+    let mut two = ScrubFigures::default();
+    two.note_group(GroupId(2), &whole, &requests);
+    assert_eq!((two.light_short, two.light_uncounted, two.deep_short, two.deep_uncounted), (0, 0, 0, 0));
+    assert_eq!(two.deep_pending, 1);
+    // members' figures add up
+    one.absorb(&two);
+    assert_eq!((one.light_short, one.light_uncounted, one.deep_short, one.deep_uncounted), (3, 0, 0, 1));
+    // a quiet member's are replaced by the members' heard from lately, and its counters kept
+    let mut answer = ScrubFigures {
+        light_short: 9,
+        deep_uncounted: 9,
+        corrupt: 4,
+        ..ScrubFigures::default()
+    };
+    answer.take_cursors(&one);
+    assert_eq!((answer.light_short, answer.light_uncounted, answer.deep_short, answer.deep_uncounted), (3, 0, 0, 1));
+    assert_eq!(answer.corrupt, 4);
+    // a light scrub served short of a holder is still served
+    let mut placed = GroupTally::default();
+    placed.add(GroupId(1));
+    placed.add(GroupId(2));
+    assert!(one.served(ScrubKind::Light, 1, &placed));
+    // figures with nothing short write none of these, as a build before them does, and any are read
+    // back
+    let written = serde_json::to_string(&two).unwrap();
+    for field in ["light_short", "deep_short", "light_uncounted", "deep_uncounted"] {
+        assert!(!written.contains(field), "{written}");
+    }
+    let written = serde_json::to_string(&one).unwrap();
+    assert_eq!(serde_json::from_str::<ScrubFigures>(&written).unwrap(), one);
 }

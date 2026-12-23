@@ -26716,14 +26716,25 @@ async fn a_copy_moved_in_after_a_restore_holds_the_restored_rows() -> Result<(),
 /// * `cluster` - The cluster, every node of which speaks the newest version
 fn activate_newest(cluster: &mut Cluster) -> Result<(), FixtureError> {
     use shoal::shared::protocol::PROTOCOL_VERSION;
-    // the activation is committed through the control group
-    let activated = cluster
-        .node_mut(0)
-        .command(&format!("ACTIVATE {PROTOCOL_VERSION}"))?;
+    activate_wire(cluster, PROTOCOL_VERSION)
+}
+
+/// Activate a wire version and wait for every running node to install it
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster, every node of which speaks the version
+/// * `version` - The version
+fn activate_wire(cluster: &mut Cluster, version: u8) -> Result<(), FixtureError> {
+    // the activation is committed through the control group, asked of the first running node
+    let via = (0..cluster.len()).find(|node| cluster.is_started(*node)).expect("a running node");
+    let activated = cluster.node_mut(via).command(&format!("ACTIVATE {version}"))?;
     assert!(activated["ok"]["version"].is_number(), "{activated}");
-    // and every node's map carries it before a write is judged against it
+    // and every running node's map carries it before a write is judged against it
     for node in 0..cluster.len() {
-        wait_activated(cluster, node, PROTOCOL_VERSION, Duration::from_secs(30))?;
+        if cluster.is_started(node) {
+            wait_activated(cluster, node, version, Duration::from_secs(30))?;
+        }
     }
     Ok(())
 }
@@ -29221,6 +29232,41 @@ async fn replicated_cluster_on(
     devices: &[(&str, &str, u16)],
     extra: impl FnOnce(cluster::ClusterBuilder) -> cluster::ClusterBuilder,
 ) -> Result<Cluster, FixtureError> {
+    use shoal::shared::protocol::PROTOCOL_VERSION;
+    replicated_cluster_on_at(pool, devices, PROTOCOL_VERSION, extra).await
+}
+
+/// A cluster of three nodes on three hosts, a device each, whose pool binds the object schema's
+/// bucket, with a wire version activated short of the newest, as a rolling upgrade leaves it (F172)
+///
+/// # Arguments
+///
+/// * `pool` - The pool the bucket is bound to
+/// * `wire` - The wire version activated
+/// * `extra` - Anything else the test asks of the cluster
+async fn replicated_cluster_at(
+    pool: shoal::shared::pools::PoolSpec,
+    wire: u8,
+    extra: impl FnOnce(cluster::ClusterBuilder) -> cluster::ClusterBuilder,
+) -> Result<Cluster, FixtureError> {
+    replicated_cluster_on_at(pool, &[("d0", "ssd", 1)], wire, extra).await
+}
+
+/// A cluster of three nodes on three hosts, each with the devices named, whose pool binds the
+/// object schema's bucket, with a wire version activated (F86, F88)
+///
+/// # Arguments
+///
+/// * `pool` - The pool the bucket is bound to
+/// * `devices` - Each node's devices: a name, a class and its slices
+/// * `wire` - The wire version activated
+/// * `extra` - Anything else the test asks of the cluster
+async fn replicated_cluster_on_at(
+    pool: shoal::shared::pools::PoolSpec,
+    devices: &[(&str, &str, u16)],
+    wire: u8,
+    extra: impl FnOnce(cluster::ClusterBuilder) -> cluster::ClusterBuilder,
+) -> Result<Cluster, FixtureError> {
     use shoal::shared::pools::{BindingSpec, PoolsConf};
     // the pool, the bucket bound to it
     let mut pools = PoolsConf::default();
@@ -29240,7 +29286,7 @@ async fn replicated_cluster_on(
     }
     let mut cluster = extra(builder).start().await?;
     cluster.wait_voters(0, 3)?;
-    activate_newest(&mut cluster)?;
+    activate_wire(&mut cluster, wire)?;
     Ok(cluster)
 }
 
@@ -32296,6 +32342,218 @@ async fn a_scrubs_end_is_not_read_from_one_members_groups() -> Result<(), Fixtur
     wait_scrubbed(&mut cluster, leader, "light", Duration::from_secs(300))?;
     assert_every_group_scrubbed(&mut cluster, "light").await?;
     Ok(())
+}
+
+/// A scrub served while a holder's node is down says so until a pass reaches it
+/// ([F172](../../docs/src/features/scrub-shortfall.md))
+///
+/// Node two is killed and called down, and a light scrub asked. Every placement group has a copy on
+/// node two, so the pass judges each one without it and steps it, and the scrub is served. Each stripe
+/// group's leader counts every placement group its pass finished as judged short, and the pool's
+/// figures add them up. Node two's copies hold the same counts once it rejoins and catches up, since
+/// each step carries its count to every copy. A pass with every node up counts none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scrub_served_short_of_a_holder_says_so_until_a_pass_reaches_it() -> Result<(), FixtureError> {
+    let mut cluster =
+        replicated_cluster(three_copies(), |builder| builder.decide_after(Duration::from_secs(2))).await?;
+    // an object, so its bucket's stripe groups hold placement state, as every scrub row's do
+    let client = objects_client(cluster.node(0).endpoints.client.to_string()).await?;
+    put_when_ready(&client, "short.bin", &object_bytes(1 << 20, 660), Duration::from_secs(60)).await?;
+    drop(client);
+    // node two away and called down in both other maps, so a pass passes its holders over
+    cluster.kill(2)?;
+    wait_called(&mut cluster, &[0, 1], 2, "down", Duration::from_secs(60))?;
+    // a light scrub, served without node two
+    scrub_now(&mut cluster, 0, "light")?;
+    let leader = control_leader(&mut cluster, 0)?.expect("a control leader");
+    wait_scrubbed(&mut cluster, leader, "light", Duration::from_secs(300))?;
+    // every group's leader counted every placement group its pass finished as judged short
+    let led = led_light_shortfalls(&mut cluster, &[0, 1])?;
+    assert!(!led.is_empty(), "no stripe group's leader finished a light pass");
+    for (id, (last, done)) in &led {
+        assert!(*done > 0, "group {id}'s pass finished no placement group");
+        assert_eq!(
+            *last,
+            Some(*done),
+            "group {id}'s leader counted {last:?} of the {done} placement groups its pass judged without node two"
+        );
+    }
+    let stepped: u64 = led.values().map(|(_, done)| *done).sum();
+    // and the pool's figures say so, the scrub served all the same
+    let leader = control_leader(&mut cluster, 0)?.expect("a control leader");
+    let status = wait_read(&mut cluster, leader, "PoolStatus", Duration::from_secs(15), "every placement group judged short", |status| {
+        pool_scrub(status)["light_short"].as_u64() == Some(stepped)
+    })?;
+    assert_eq!(pool_scrub(&status)["light_uncounted"].as_u64().unwrap_or(0), 0, "{}", pool_scrub(&status));
+    assert!(scrub_served(&status, "light"), "{}", pool_scrub(&status));
+    // node two back: once it has caught up, its copy of every group holds its leader's count
+    cluster.restart(2, NodeKind::Server)?;
+    cluster.wait_joined(&[2])?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let copies = light_shortfalls(&mut cluster, 2)?;
+        let behind: Vec<(&String, Option<u64>, Option<u64>)> = led
+            .iter()
+            .map(|(id, (last, _))| (id, *last, copies.get(id).and_then(|(copy, ..)| *copy)))
+            .filter(|(_, last, copy)| last != copy)
+            .collect();
+        if behind.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "node two's copies never held their leaders' counts: {behind:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // with node two up in every map and its device serving, the next pass reaches every holder
+    wait_called(&mut cluster, &[0, 1, 2], 2, "up", Duration::from_secs(60))?;
+    let leader = control_leader(&mut cluster, 0)?.expect("a control leader");
+    wait_read(&mut cluster, leader, "PoolStatus", Duration::from_secs(60), "node two's device serving", |status| {
+        status.as_array().into_iter().flatten().any(|pool| pool["pool"] == "fast" && pool["serving"] == 3)
+    })?;
+    scrub_now(&mut cluster, 0, "light")?;
+    let leader = control_leader(&mut cluster, 0)?.expect("a control leader");
+    wait_scrubbed(&mut cluster, leader, "light", Duration::from_secs(300))?;
+    let led = led_light_shortfalls(&mut cluster, &[0, 1, 2])?;
+    let short: Vec<(&String, &(Option<u64>, u64))> = led.iter().filter(|(_, (last, _))| *last != Some(0)).collect();
+    assert!(short.is_empty(), "a pass with every node up judged groups short: {short:?}");
+    let leader = control_leader(&mut cluster, 0)?.expect("a control leader");
+    wait_read(&mut cluster, leader, "PoolStatus", Duration::from_secs(15), "no placement group judged short", |status| {
+        pool_scrub(status)["light_short"].as_u64().unwrap_or(0) == 0 && scrub_served(status, "light")
+    })?;
+    Ok(())
+}
+
+/// A pass before wire 29 does not count what it passed over, and says so; once 29 is activated the
+/// next pass counts it ([F172](../../docs/src/features/scrub-shortfall.md))
+///
+/// The cluster activates wire 28 alone, so every scrub step is the tag 6 a build before F172 reads.
+/// With node two down a light pass is served short of it, and the pool's figures cannot say how
+/// short: every stripe group's last pass is uncounted and none is counted short. Once wire 29 is
+/// activated, the next pass says how many placement groups it judged short, and none is uncounted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scrub_pass_before_wire_29_does_not_count_what_it_passed_over() -> Result<(), FixtureError> {
+    use shoal::shared::protocol::SCRUB_SHORTFALL_WIRE_VERSION;
+    let mut cluster = replicated_cluster_at(three_copies(), SCRUB_SHORTFALL_WIRE_VERSION - 1, |builder| {
+        builder.decide_after(Duration::from_secs(2))
+    })
+    .await?;
+    let client = objects_client(cluster.node(0).endpoints.client.to_string()).await?;
+    put_when_ready(&client, "uncounted.bin", &object_bytes(1 << 20, 670), Duration::from_secs(60)).await?;
+    drop(client);
+    // node two away and called down, and a light pass served without it
+    cluster.kill(2)?;
+    wait_called(&mut cluster, &[0, 1], 2, "down", Duration::from_secs(60))?;
+    scrub_now(&mut cluster, 0, "light")?;
+    let leader = control_leader(&mut cluster, 0)?.expect("a control leader");
+    wait_scrubbed(&mut cluster, leader, "light", Duration::from_secs(300))?;
+    // no step said what it was judged without, so every group's last pass is uncounted
+    let led = led_light_shortfalls(&mut cluster, &[0, 1])?;
+    assert!(!led.is_empty(), "no stripe group's leader finished a light pass");
+    assert!(led.values().all(|(last, _)| last.is_none()), "a step at wire 28 counted: {led:?}");
+    let groups = led.len() as u64;
+    let leader = control_leader(&mut cluster, 0)?.expect("a control leader");
+    let status = wait_read(&mut cluster, leader, "PoolStatus", Duration::from_secs(15), "every group's pass uncounted", |status| {
+        pool_scrub(status)["light_uncounted"].as_u64() == Some(groups)
+    })?;
+    assert_eq!(pool_scrub(&status)["light_short"].as_u64().unwrap_or(0), 0, "{}", pool_scrub(&status));
+    // wire 29 activated, and the next pass, node two still down, counts what it passed over
+    activate_wire(&mut cluster, SCRUB_SHORTFALL_WIRE_VERSION)?;
+    scrub_now(&mut cluster, 0, "light")?;
+    let leader = control_leader(&mut cluster, 0)?.expect("a control leader");
+    wait_scrubbed(&mut cluster, leader, "light", Duration::from_secs(300))?;
+    let led = led_light_shortfalls(&mut cluster, &[0, 1])?;
+    for (id, (last, done)) in &led {
+        assert_eq!(*last, Some(*done), "group {id}'s pass past wire 29 counted {last:?} of {done} placement groups");
+    }
+    let stepped: u64 = led.values().map(|(_, done)| *done).sum();
+    let leader = control_leader(&mut cluster, 0)?.expect("a control leader");
+    wait_read(&mut cluster, leader, "PoolStatus", Duration::from_secs(15), "every placement group counted short", |status| {
+        let scrub = pool_scrub(status);
+        scrub["light_short"].as_u64() == Some(stepped) && scrub["light_uncounted"].as_u64().unwrap_or(0) == 0
+    })?;
+    Ok(())
+}
+
+/// Wait until each named node's map gives a member a health
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `at` - The nodes whose maps to read
+/// * `member` - The member
+/// * `health` - `up`, `down` or `joining`
+/// * `within` - How long it may take
+fn wait_called(cluster: &mut Cluster, at: &[usize], member: usize, health: &str, within: Duration) -> Result<(), FixtureError> {
+    let deadline = Instant::now() + within;
+    loop {
+        // every node named gives the member the health asked
+        let mut seen = Vec::new();
+        for node in at {
+            seen.push((*node, health_of(cluster, *node, member)?));
+        }
+        if seen.iter().all(|(_, given)| given == health) {
+            return Ok(());
+        }
+        assert!(Instant::now() < deadline, "member {member} was never {health} in every map: {seen:?}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Every stripe group's light scrub shortfall on a node, by group, for a group a pass has begun on:
+/// what its last finished pass judged without a holder, none if unknown; how many placement groups
+/// its pass finished; whether that pass finished; and whether this node leads the group
+/// ([F172](../../docs/src/features/scrub-shortfall.md))
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `node` - The node
+fn light_shortfalls(
+    cluster: &mut Cluster,
+    node: usize,
+) -> Result<std::collections::BTreeMap<String, (Option<u64>, u64, bool, bool)>, FixtureError> {
+    let groups = cluster.node_mut(node).command("PLACEMENT")?;
+    let mut shortfalls = std::collections::BTreeMap::new();
+    for (id, group) in groups["ok"].as_object().into_iter().flatten() {
+        // only a stripe group has a pass, and a pass a cursor past zero
+        let light = &group["placement"]["scrub"]["light"];
+        if light["pass"].as_u64().unwrap_or(0) == 0 {
+            continue;
+        }
+        shortfalls.insert(
+            id.clone(),
+            (
+                group["placement"]["shortfall"]["light"]["last"].as_u64(),
+                light["done"].as_u64().unwrap_or(0),
+                light["finished"].as_bool().unwrap_or(false),
+                group["leads"].as_bool().unwrap_or(false),
+            ),
+        );
+    }
+    Ok(shortfalls)
+}
+
+/// What each stripe group's leader among the nodes named holds of its last finished light pass, by
+/// group: what the pass judged without a holder, none if unknown, and how many placement groups it
+/// finished ([F172](../../docs/src/features/scrub-shortfall.md))
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `nodes` - The nodes whose copies to read
+fn led_light_shortfalls(
+    cluster: &mut Cluster,
+    nodes: &[usize],
+) -> Result<std::collections::BTreeMap<String, (Option<u64>, u64)>, FixtureError> {
+    let mut led = std::collections::BTreeMap::new();
+    for node in nodes {
+        // the copies this node leads whose pass finished
+        for (id, (last, done, finished, leads)) in light_shortfalls(cluster, *node)? {
+            if leads && finished {
+                led.insert(id, (last, done));
+            }
+        }
+    }
+    Ok(led)
 }
 
 /// Check that every stripe group of the bucket `Reels` has finished a pass of a kind of scrub that

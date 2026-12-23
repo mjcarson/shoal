@@ -405,6 +405,15 @@ pub struct ScrubCursor {
     pub served: Option<u64>,
     /// When the last pass that finished finished, by its driver's clock; zero before one has
     pub last_ms: u64,
+    /// What the pass under way and the last finished one judged without a holder
+    /// ([F172](../../../docs/src/features/scrub-shortfall.md))
+    ///
+    /// Never written by the cursor's serde: the retry sidecar and a snapshot's placement section are
+    /// postcard, which names no field, so a field of the cursor's own would be read as the next
+    /// one's bytes. The sidecar carries it in bytes past its payload and a snapshot in a section of
+    /// its own, both of which a build before it reads past.
+    #[serde(skip)]
+    pub shortfall: ScrubShortfall,
 }
 
 impl ScrubCursor {
@@ -423,6 +432,59 @@ impl ScrubCursor {
     #[must_use]
     pub fn pending(&self, requested: u64) -> bool {
         self.served.is_none_or(|served| served < requested)
+    }
+}
+
+/// What one kind of scrub's passes of a tablet group judged without a holder
+/// ([F172](../../../docs/src/features/scrub-shortfall.md))
+///
+/// A pass judges a placement group without a holder its driving shard's map has down, or one that
+/// did not list the group, and steps it as done, since it cannot wait for a node that may stay down
+/// for days ([item 475](../../../docs/src/appendix/resolved/restarted-member-judged-by-its-last-run.md)).
+/// Each step past [`SCRUB_SHORTFALL_WIRE_VERSION`](crate::shared::protocol::SCRUB_SHORTFALL_WIRE_VERSION)
+/// says how many holders its placement group was judged without, so every copy counts the groups a
+/// pass judged short, and a new leader reads the same count. A step before it says nothing, and
+/// leaves its pass's count unknown. The default is unknown too, which is what a state a build
+/// before it wrote is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ScrubShortfall {
+    /// Placement groups the pass under way has judged without a holder so far
+    pub short: u64,
+    /// Whether every step of the pass under way said what its placement group was judged without
+    pub counted: bool,
+    /// Placement groups the last finished pass judged without a holder; none if one of its steps
+    /// did not say, or if no pass finished since its cursor was first counted
+    pub last: Option<u64>,
+}
+
+impl ScrubShortfall {
+    /// Begin counting a pass: nothing judged short yet, and every step so far said
+    pub fn begin(&mut self) {
+        // a pass begins with nothing judged short, counted
+        self.short = 0;
+        self.counted = true;
+    }
+
+    /// Count a step of the pass under way
+    ///
+    /// # Arguments
+    ///
+    /// * `unreached` - The holders its placement group was judged without, or none from a step that
+    ///   did not say
+    pub fn step(&mut self, unreached: Option<u8>) {
+        match unreached {
+            // a placement group judged without any holder is short
+            Some(holders) => self.short += u64::from(holders > 0),
+            // a step that did not say leaves the pass's count unknown
+            None => self.counted = false,
+        }
+    }
+
+    /// End the pass under way: what it judged short becomes the last finished pass's count, if
+    /// every step said
+    pub fn end(&mut self) {
+        // unknown unless every step was counted
+        self.last = self.counted.then_some(self.short);
     }
 }
 
@@ -827,6 +889,23 @@ pub struct ScrubFigures {
     /// ([item 491](../../../docs/src/appendix/resolved/scrub-served-by-every-group.md))
     #[serde(default, skip_serializing_if = "GroupTally::is_empty")]
     pub counted: GroupTally,
+    /// Placement groups the last finished light pass of each tablet group led here judged without a
+    /// holder, one its driver's map had down or one that did not list the group: served, but short
+    /// of that holder until a later pass reaches it
+    /// ([F172](../../../docs/src/features/scrub-shortfall.md))
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub light_short: u64,
+    /// The same for deep passes
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub deep_short: u64,
+    /// Tablet groups led here whose last finished light pass did not count what it was judged
+    /// without: one with a step taken before wire 29 was activated, or whose cursor a build before
+    /// it wrote ([F172](../../../docs/src/features/scrub-shortfall.md))
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub light_uncounted: u64,
+    /// The same for deep passes
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub deep_uncounted: u64,
 }
 
 impl ScrubFigures {
@@ -857,6 +936,10 @@ impl ScrubFigures {
         self.light_against = oldest(self.light_against, other.light_against);
         self.deep_against = oldest(self.deep_against, other.deep_against);
         self.counted.absorb(&other.counted);
+        self.light_short += other.light_short;
+        self.deep_short += other.deep_short;
+        self.light_uncounted += other.light_uncounted;
+        self.deep_uncounted += other.deep_uncounted;
     }
 
     /// Take where the groups' cursors stand from other figures, keeping these counters
@@ -878,6 +961,39 @@ impl ScrubFigures {
         self.light_against = cursors.light_against;
         self.deep_against = cursors.deep_against;
         self.counted = cursors.counted;
+        // and what the groups' last passes judged short, which their cursors give too (F172)
+        self.light_short = cursors.light_short;
+        self.deep_short = cursors.deep_short;
+        self.light_uncounted = cursors.light_uncounted;
+        self.deep_uncounted = cursors.deep_uncounted;
+    }
+
+    /// Placement groups the last finished passes of a kind judged without a holder
+    /// ([F172](../../../docs/src/features/scrub-shortfall.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - The kind
+    #[must_use]
+    pub const fn short(&self, kind: ScrubKind) -> u64 {
+        match kind {
+            ScrubKind::Light => self.light_short,
+            ScrubKind::Deep => self.deep_short,
+        }
+    }
+
+    /// Tablet groups whose last finished pass of a kind did not count what it was judged without
+    /// ([F172](../../../docs/src/features/scrub-shortfall.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - The kind
+    #[must_use]
+    pub const fn uncounted(&self, kind: ScrubKind) -> u64 {
+        match kind {
+            ScrubKind::Light => self.light_uncounted,
+            ScrubKind::Deep => self.deep_uncounted,
+        }
     }
 
     /// Whether every group placed has finished a pass of a kind that serves a count of requests,
@@ -919,16 +1035,23 @@ impl ScrubFigures {
             let cursor = state.cursor(kind);
             // pending until a finished pass serves the latest request
             let pending = u64::from(cursor.pending(requests.of(kind)));
+            // what the last finished pass judged short, or whether it could not say (F172)
+            let short = cursor.shortfall.last.unwrap_or(0);
+            let uncounted = u64::from(cursor.served.is_some() && cursor.shortfall.last.is_none());
             match kind {
                 ScrubKind::Light => {
                     self.light_pending += pending;
                     self.light_last_ms = oldest(self.light_last_ms, Some(cursor.last_ms));
                     self.light_against = oldest(self.light_against, Some(requests.light));
+                    self.light_short += short;
+                    self.light_uncounted += uncounted;
                 }
                 ScrubKind::Deep => {
                     self.deep_pending += pending;
                     self.deep_last_ms = oldest(self.deep_last_ms, Some(cursor.last_ms));
                     self.deep_against = oldest(self.deep_against, Some(requests.deep));
+                    self.deep_short += short;
+                    self.deep_uncounted += uncounted;
                 }
             }
         }

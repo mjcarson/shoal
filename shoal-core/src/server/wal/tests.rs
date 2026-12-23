@@ -2290,6 +2290,67 @@ fn the_sidecar_encoded_in_steps_is_the_sidecar_encoded_whole() {
     );
 }
 
+/// A sidecar carries each group's scrub shortfalls past its payload, written whole or a group at a
+/// time alike; a build before F172, reading the groups alone, still reads the file, and a sidecar
+/// with nothing past its groups, as such a build writes, reads every shortfall as unknown
+/// ([F172](../../../../docs/src/features/scrub-shortfall.md))
+#[test]
+fn the_sidecar_carries_each_groups_scrub_shortfall() {
+    use crate::shared::scrub::ScrubShortfall;
+    // two groups, one whose light pass judged four placement groups short and whose deep pass is
+    // under way, and one with nothing to keep
+    let mut retries = Retries::default();
+    for (group, count) in [(7_u64, 3_u64), (9, 0)] {
+        retries.groups.insert(
+            GroupId(group).to_string(),
+            GroupRetries {
+                retries_at: count,
+                entries: (1..=count).map(|applied| sidecar_entry(group as u8, applied)).collect(),
+                placement: Default::default(),
+            },
+        );
+    }
+    let short = GroupId(7).to_string();
+    let light = ScrubShortfall {
+        short: 0,
+        counted: true,
+        last: Some(4),
+    };
+    let deep = ScrubShortfall {
+        short: 2,
+        counted: true,
+        last: None,
+    };
+    let kept = retries.groups.get_mut(&short).expect("the group");
+    kept.placement.scrub.light.shortfall = light;
+    kept.placement.scrub.deep.shortfall = deep;
+    // whole or a group at a time, the same bytes
+    let whole = retries.encode().expect("a sidecar encodes");
+    let stepped = RetriesEncoder::new(&retries, 0)
+        .and_then(RetriesEncoder::finish)
+        .expect("a sidecar encodes in steps");
+    assert_eq!(stepped, whole);
+    // read back, every shortfall where it was
+    assert!(whole.starts_with(RETRIES_MAGIC));
+    let payload = &whole[16..];
+    assert_eq!(Retries::decode_payload(payload).expect("the sidecar reads"), retries);
+    // a build before F172 reads its groups and stops, every shortfall left at its default
+    let older: Retries = postcard::from_bytes(payload).expect("a build before F172 reads the sidecar");
+    assert_eq!(older.groups.len(), 2);
+    assert_eq!(older.groups[&short].entries, retries.groups[&short].entries);
+    assert_eq!(older.groups[&short].placement.scrub.light.shortfall, ScrubShortfall::default());
+    // the sidecar such a build writes, nothing past its groups, reads every shortfall as unknown
+    let written_before = postcard::to_allocvec(&retries).expect("the groups encode");
+    assert_eq!(Retries::decode_payload(&written_before).expect("an older sidecar reads"), older);
+    // and a sidecar with no shortfall to keep is the bytes a build before F172 writes
+    let mut nothing = retries.clone();
+    for kept in nothing.groups.values_mut() {
+        kept.placement = Default::default();
+    }
+    let encoded = nothing.encode().expect("a sidecar encodes");
+    assert_eq!(&encoded[16..], postcard::to_allocvec(&nothing).expect("the groups encode").as_slice());
+}
+
 /// One walk of a retry table takes the entries through a checkpoint and the floor two walks took
 ///
 /// A duplicate's apply promotes its identity in the table, so the walk's order is not the

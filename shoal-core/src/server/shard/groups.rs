@@ -6029,10 +6029,15 @@ fn placement_json(placement: &PlacementState) -> serde_json::Value {
             ])
         })
         .collect();
-    // and where each kind of scrub is in the group's passes (F89)
+    // and where each kind of scrub is in the group's passes (F89), and what its passes judged
+    // without a holder, which the cursor's serde leaves out for the sidecar's postcard (F172)
     serde_json::json!({
         "groups": groups,
         "scrub": serde_json::to_value(placement.scrub).unwrap_or_default(),
+        "shortfall": {
+            "light": serde_json::to_value(placement.scrub.light.shortfall).unwrap_or_default(),
+            "deep": serde_json::to_value(placement.scrub.deep.shortfall).unwrap_or_default(),
+        },
     })
 }
 

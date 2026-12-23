@@ -984,7 +984,7 @@ pub fn render_pools(status: &Value) -> Vec<String> {
         // where its scrubs are and what they found (F89)
         let scrub = &figures.scrub;
         lines.push(format!(
-            "  scrub: light {} pending {}  deep {} pending {}  verified {} chunks, {}  stale {}  corrupt {}  unexplained {}  disagreed {}  lost {}{}",
+            "  scrub: light {} pending {}  deep {} pending {}  verified {} chunks, {}  stale {}  corrupt {}  unexplained {}  disagreed {}  lost {}{}{}",
             finished(scrub.light_last_ms),
             scrub.light_pending,
             finished(scrub.deep_last_ms),
@@ -999,6 +999,12 @@ pub fn render_pools(status: &Value) -> Vec<String> {
             // an erasure coded pool's parity checked by summaries, and what disagreed (F90)
             if scrub.parity_checked > 0 || scrub.parity_mismatch > 0 {
                 format!("  parity checked {} mismatched {}", scrub.parity_checked, scrub.parity_mismatch)
+            } else {
+                String::new()
+            },
+            // the placement groups its last passes judged without a holder, by kind (F172)
+            if scrub.light_short > 0 || scrub.deep_short > 0 {
+                format!("  short of a holder light {} deep {}", scrub.light_short, scrub.deep_short)
             } else {
                 String::new()
             },
@@ -1279,6 +1285,28 @@ impl Follow {
         }
     }
 
+    /// Whether a scrub's record says a pool it was asked of was served short of a holder: its last
+    /// passes judged a placement group without one ([F172](../../../docs/src/features/scrub-shortfall.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `record` - The record read
+    #[must_use]
+    pub fn served_short(self, record: &Value) -> bool {
+        // only a scrub's record says what its passes passed over
+        let Follow::Scrub(kind) = self else {
+            return false;
+        };
+        let Ok(pools) = shoal::serde_json::from_value::<Vec<PoolReadiness>>(record.clone()) else {
+            return false;
+        };
+        // any pool the scrub was asked of whose last passes judged a group short
+        pools
+            .iter()
+            .filter(|pool| pool.scrub_requests.of(kind) > 0)
+            .any(|pool| pool.recovery.scrub.short(kind) > 0)
+    }
+
     /// A record as the lines the tab draws while following it
     ///
     /// # Arguments
@@ -1287,14 +1315,15 @@ impl Follow {
     /// * `record` - The record read
     #[must_use]
     pub fn render(self, op: Uuid, record: &Value) -> Vec<String> {
-        let mut lines = vec![format!(
-            "following {op}: {}",
-            if self.is_done(record) {
-                "done"
-            } else {
-                "running"
-            }
-        )];
+        // a scrub served short of a holder is done, and says it was short (F172)
+        let state = if !self.is_done(record) {
+            "running"
+        } else if self.served_short(record) {
+            "done, short of a holder"
+        } else {
+            "done"
+        };
+        let mut lines = vec![format!("following {op}: {state}")];
         match self {
             Follow::Plan => {
                 lines.push(format!(
@@ -1345,6 +1374,22 @@ impl Follow {
                         lines.push(format!(
                             "  (the figures count {} tablet groups, not each of the {} placed once)",
                             scrub.counted.count, pool.scrub_groups.count
+                        ));
+                    }
+                    // what the pool's last passes judged without a holder, served all the same until a
+                    // later pass reaches it, and the groups whose last pass could not say (F172)
+                    if scrub.short(kind) > 0 {
+                        lines.push(format!(
+                            "  ({} placement groups were judged without a holder that was down or did not list them; \
+                             a later pass reaches them)",
+                            scrub.short(kind)
+                        ));
+                    }
+                    if scrub.uncounted(kind) > 0 {
+                        lines.push(format!(
+                            "  ({} tablet groups' last passes did not count what they passed over: a step before wire \
+                             29, or a cursor a build before it wrote)",
+                            scrub.uncounted(kind)
                         ));
                     }
                     // an answer from a member holding only its own figures names the leader to ask
@@ -1984,6 +2029,56 @@ mod tests {
         let local = follow.render(Uuid::nil(), &counted(2, 3, "local"));
         assert!(local.iter().any(|line| line.contains("read through the leader at 10.0.0.9:12000")), "{local:?}");
         assert!(!follow.render(Uuid::nil(), &counted(3, 6, "leader")).iter().any(|line| line.contains("read through")));
+    }
+
+    /// A scrub served short of a holder is followed as served and says so: in its first line, in a
+    /// line a pool naming how many placement groups, and for the groups whose last pass could not
+    /// say; the pools line says it too ([F172](../../../docs/src/features/scrub-shortfall.md))
+    #[test]
+    fn a_scrub_served_short_of_a_holder_is_followed_as_served_and_says_so() {
+        use shoal::shared::scrub::ScrubKind;
+        use uuid::Uuid;
+        let follow = Follow::Scrub(ScrubKind::Light);
+        // a light scrub served, every group counted once, with what its last passes judged short
+        let pools = |short: u64, uncounted: u64| {
+            json!([{
+                "pool": "fast", "class": "ssd", "level": "host", "width": 3, "needed": 2,
+                "devices": 3, "serving": 2, "domains": 3, "serving_domains": 2, "free_bytes": 0,
+                "scrub_requests": {"deep": 0, "light": 1},
+                "scrub_groups": {"count": 2, "sum": 3},
+                "source": "leader",
+                "recovery": {"scrub": {
+                    "light_against": 1, "light_pending": 0, "counted": {"count": 2, "sum": 3},
+                    "light_short": short, "light_uncounted": uncounted
+                }}
+            }])
+        };
+        // served short of a holder is served, and says so first
+        let short = pools(12, 0);
+        assert!(follow.is_done(&short));
+        assert!(follow.served_short(&short));
+        let lines = follow.render(Uuid::nil(), &short);
+        assert_eq!(lines[0], format!("following {}: done, short of a holder", Uuid::nil()));
+        assert!(lines.iter().any(|line| line.contains("12 placement groups were judged without a holder")), "{lines:?}");
+        // one that reached every holder says nothing of it
+        let whole = pools(0, 0);
+        assert!(follow.is_done(&whole) && !follow.served_short(&whole));
+        let lines = follow.render(Uuid::nil(), &whole);
+        assert_eq!(lines[0], format!("following {}: done", Uuid::nil()));
+        assert!(!lines.iter().any(|line| line.contains("without a holder") || line.contains("did not count")), "{lines:?}");
+        // groups whose last pass could not say are named, and leave the scrub served
+        let uncounted = pools(0, 2);
+        assert!(follow.is_done(&uncounted) && !follow.served_short(&uncounted));
+        assert!(follow
+            .render(Uuid::nil(), &uncounted)
+            .iter()
+            .any(|line| line.contains("2 tablet groups' last passes did not count")));
+        // a deep follow reads the deep figures alone
+        assert!(!Follow::Scrub(ScrubKind::Deep).served_short(&short));
+        // and the pools line says what the last passes judged short, by kind
+        let lines = super::render_pools(&short);
+        assert!(lines[2].ends_with("  short of a holder light 12 deep 0"), "{}", lines[2]);
+        assert!(!super::render_pools(&whole)[2].contains("short of a holder"));
     }
 
     /// A grant and a revoke parse from a principal, a name and privileges, refuse a privilege
