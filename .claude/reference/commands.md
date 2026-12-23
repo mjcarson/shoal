@@ -2479,6 +2479,9 @@ cargo test -p shoalctl --test histogram
 # the queries run (2026-12-23): kept over a restart, stepped through and searched, and their file shared by sessions
 cargo test -p shoalctl --test history
 cargo test --release -p shoalctl --test history the_time -- --ignored --nocapture   # a search's time over 10,000
+# a query edited (2026-12-23): in a stub editor and taken back, over several lines, by word, and undone. No test has a real
+# terminal, so after a change to what reads or gives up the terminal, drive `EDITOR=vim` by hand in tmux and type fast in it
+cargo test -p shoalctl --test editor
 # saved queries (2026-12-23): a user's own and a project's, run, saved and deleted, those that no longer parse, and their files
 cargo test -p shoalctl --test saved
 cargo test -p shoal-proto --features shql-complete,chrono --lib time::types

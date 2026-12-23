@@ -68,6 +68,7 @@ mod saved_list;
 mod statement;
 mod summary;
 mod typed;
+mod undo;
 mod delete_objects;
 mod upload;
 mod value;
@@ -101,6 +102,8 @@ pub(crate) use browser::{counted, cut_start};
 pub(crate) use preview::refusal;
 pub(crate) use running::{spinner, time as time_taken};
 pub(crate) use typed::path_typed;
+use typed::{word_after, word_before};
+use undo::{Held, Undo};
 
 /// What a tab is for
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1127,6 +1130,8 @@ pub struct Tab<S: QuerySupport> {
     pub query: String,
     /// The cursor position within the query text
     pub query_cursor: usize,
+    /// What the query box held before each edit
+    undo: Undo,
     /// The completions on offer for the query as it currently stands
     pub completion: CompletionState,
     /// Vertical scroll offset for the content area, in lines: any number of them, since the pane draws only the
@@ -1597,6 +1602,7 @@ impl<S: QuerySupport> Tab<S> {
     /// * `id` - Which it is
     /// * `query` - Its text
     pub(crate) fn recall(&mut self, id: Uuid, query: String) {
+        self.undo.record_recall(&self.query, self.query_cursor);
         // what was typed is kept from before the first, however many are looked at after it
         let shown = std::mem::replace(&mut self.query, query);
         let draft = self.recalled.take().map_or(shown, |recalled| recalled.draft);
@@ -1639,6 +1645,7 @@ impl<S: QuerySupport> Tab<S> {
             // the oldest stays where there is none before it
             None if older => return from.is_some(),
             None => {
+                self.undo.record_recall(&self.query, self.query_cursor);
                 self.query = self.recalled.take().map(|recalled| recalled.draft).unwrap_or_default();
                 self.query_cursor = self.query.len();
                 self.clear_error();
@@ -2502,6 +2509,7 @@ where
             error: None,
             query: String::new(),
             query_cursor: 0,
+            undo: Undo::default(),
             completion: CompletionState::default(),
             scroll_y: 0,
             scroll_x: 0,
@@ -2534,6 +2542,7 @@ where
     ///
     /// * `c` - The character to insert
     pub fn insert_char(&mut self, c: char) {
+        self.undo.record_typed(&self.query, self.query_cursor, c);
         self.query.insert(self.query_cursor, c);
         self.query_cursor += c.len_utf8();
         // the query this error was about has just been edited
@@ -2544,21 +2553,122 @@ where
     pub fn delete_char_before(&mut self) {
         // find the character behind the cursor, if there is one
         if let Some(start) = self.prev_boundary() {
-            self.query.remove(start);
-            self.query_cursor = start;
-            // the query this error was about has just been edited
-            self.clear_error();
+            self.delete(start, self.query_cursor);
         }
     }
 
     /// Delete the character at the cursor (delete)
     pub fn delete_char_at(&mut self) {
         // there is only a character to delete if the cursor isn't at the end
-        if self.query_cursor < self.query.len() {
-            self.query.remove(self.query_cursor);
+        if let Some(end) = self.next_boundary() {
+            self.delete(self.query_cursor, end);
+        }
+    }
+
+    /// Delete part of the query, leaving the cursor where it was, unless there is nothing in it
+    ///
+    /// # Arguments
+    ///
+    /// * `start` - Where it starts, in bytes
+    /// * `end` - Where it ends
+    fn delete(&mut self, start: usize, end: usize) {
+        if start < end {
+            self.undo.record(&self.query, self.query_cursor);
+            self.query.replace_range(start..end, "");
+            self.query_cursor = start;
             // the query this error was about has just been edited
             self.clear_error();
         }
+    }
+
+    /// Put text that was pasted at the cursor, its line breaks kept where the box takes them
+    ///
+    /// It runs nothing, whatever is in it.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - The text
+    pub(crate) fn paste(&mut self, text: &str) {
+        // a terminal may send a line's end as any of three
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        // a cluster tab's line is one operation
+        let breaks = self.kind == TabKind::Query;
+        let kept = |c: char| if c.is_control() && !(breaks && c == '\n') { ' ' } else { c };
+        let text: String = text.trim_end_matches('\n').chars().map(kept).collect();
+        if text.is_empty() {
+            return;
+        }
+        // all of it is one edit
+        self.undo.record(&self.query, self.query_cursor);
+        self.query.insert_str(self.query_cursor, &text);
+        self.query_cursor += text.len();
+        self.clear_error();
+        self.completion.undismiss();
+        self.refresh_completions(false);
+    }
+
+    /// Put another query in the box, which is only shown and never run
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The query
+    pub(crate) fn replace_query(&mut self, query: String) {
+        // one that is as it was keeps what is shown of it
+        if query == self.query {
+            return;
+        }
+        self.undo.record(&self.query, self.query_cursor);
+        self.query = query;
+        self.query_cursor = self.query.len();
+        self.clear_error();
+        // nothing is offered over a whole query, so the next Enter is the query's
+        self.completion.close();
+    }
+
+    /// Undo the last edit to the query, or do the one undone last again
+    ///
+    /// # Arguments
+    ///
+    /// * `redo` - Whether to do it again
+    fn step_undo(&mut self, redo: bool) {
+        let now = Held { query: self.query.clone(), cursor: self.query_cursor };
+        let held = if redo { self.undo.redo(now) } else { self.undo.undo(now) };
+        if let Some(Held { query, cursor }) = held {
+            self.query = query;
+            self.query_cursor = cursor;
+            // it is another query, so a write that was previewed is not the one that would be sent
+            self.clear_error();
+        }
+    }
+
+    /// The start and the end of the line the cursor is in, in bytes
+    fn line(&self) -> (usize, usize) {
+        let (before, after) = self.query.split_at(self.query_cursor);
+        let start = before.rfind('\n').map_or(0, |at| at + 1);
+        (start, self.query_cursor + after.find('\n').unwrap_or(after.len()))
+    }
+
+    /// Move the cursor to the line above or below, returning whether there is one
+    ///
+    /// # Arguments
+    ///
+    /// * `up` - Whether to move up
+    pub(crate) fn move_line(&mut self, up: bool) -> bool {
+        let (start, end) = self.line();
+        let column = self.query[start..self.query_cursor].chars().count();
+        // the first character of the line to move to
+        let to = match up {
+            true if start == 0 => return false,
+            true => self.query[..start - 1].rfind('\n').map_or(0, |at| at + 1),
+            false if end == self.query.len() => return false,
+            false => end + 1,
+        };
+        // as far into it as the cursor was, or its end if it is shorter
+        let line = self.query[to..].split('\n').next().unwrap_or_default();
+        self.query_cursor = to + line.char_indices().nth(column).map_or(line.len(), |(at, _)| at);
+        // a menu opened by the move would take the next arrow
+        self.completion.close();
+        true
     }
 
     /// Move the cursor left
@@ -2643,10 +2753,21 @@ where
             Action::CursorLeft => self.move_cursor_left(),
             // move cursor right
             Action::CursorRight => self.move_cursor_right(),
-            // move cursor to start
-            Action::CursorStart => self.query_cursor = 0,
-            // move cursor to end
-            Action::CursorEnd => self.query_cursor = self.query.len(),
+            // move cursor to the start of its line
+            Action::CursorStart => self.query_cursor = self.line().0,
+            // move cursor to the end of its line
+            Action::CursorEnd => self.query_cursor = self.line().1,
+            // move over a word, or delete it
+            Action::WordLeft => self.query_cursor = word_before(&self.query, self.query_cursor),
+            Action::WordRight => self.query_cursor = word_after(&self.query, self.query_cursor),
+            Action::DeleteWordBefore => self.delete(word_before(&self.query, self.query_cursor), self.query_cursor),
+            Action::DeleteWordAt => self.delete(self.query_cursor, word_after(&self.query, self.query_cursor)),
+            // a cluster tab's line is one operation, and stays one line
+            Action::NewLine if self.kind == TabKind::Query => {
+                self.type_char('\n');
+                return true;
+            }
+            Action::UndoQuery | Action::RedoQuery => self.step_undo(action == Action::RedoQuery),
             // this action is not of the query
             _ => return false,
         }
@@ -2667,6 +2788,7 @@ where
         };
         // replace the word the menu was built for with the completed one
         let (start, end) = self.completion.word_span();
+        self.undo.record(&self.query, self.query_cursor);
         self.query.replace_range(start..end, &text);
         self.query_cursor = start + text.len();
         // the query this error was about has just been edited
@@ -3285,6 +3407,7 @@ where
     {
         let line = self.query.trim().to_string();
         if line == "help" {
+            self.undo.record(&self.query, self.query_cursor);
             self.cluster.pending = None;
             self.cluster.outcome = ClusterAction::help();
             self.query.clear();
@@ -3319,6 +3442,7 @@ where
             self.cluster.pending = None;
             action
         };
+        self.undo.record(&self.query, self.query_cursor);
         self.query.clear();
         self.query_cursor = 0;
         // a node that cannot decode a kind closes the connection, so a kind the model says the
@@ -4010,6 +4134,10 @@ where
     pub fn clear_query(&mut self) {
         // get our currently active tab
         if let Some(active_tab) = self.get_active_mut() {
+            // it can be undone
+            if !active_tab.query.is_empty() {
+                active_tab.undo.record(&active_tab.query, active_tab.query_cursor);
+            }
             // clear our query string
             active_tab.query.clear();
             // reset our cursor to 0

@@ -295,6 +295,18 @@ fn every_key_handled_today_reaches_its_action() {
         (Context::QueryBox, Home, none, Action::CursorStart),
         (Context::QueryBox, End, none, Action::CursorEnd),
         (Context::QueryBox, Enter, none, Action::RunQuery),
+        (Context::QueryBox, Enter, alt, Action::NewLine),
+        (Context::QueryBox, Char('j'), control, Action::NewLine),
+        (Context::QueryBox, Left, control, Action::WordLeft),
+        (Context::QueryBox, Char('b'), alt, Action::WordLeft),
+        (Context::QueryBox, Right, control, Action::WordRight),
+        (Context::QueryBox, Char('f'), alt, Action::WordRight),
+        (Context::QueryBox, Char('w'), control, Action::DeleteWordBefore),
+        (Context::QueryBox, Backspace, alt, Action::DeleteWordBefore),
+        (Context::QueryBox, Char('d'), alt, Action::DeleteWordAt),
+        (Context::QueryBox, Char('z'), control, Action::UndoQuery),
+        (Context::QueryBox, Char('y'), control, Action::RedoQuery),
+        (Context::QueryBox, Char('g'), control, Action::EditQuery),
         // a previewed write's, sent or forgotten
         (Context::Preview, Enter, none, Action::SendPreviewed),
         (Context::Preview, Esc, none, Action::ForgetPreview),
@@ -426,7 +438,7 @@ fn every_key_handled_today_reaches_its_action() {
         Resolved::Typed('@')
     );
     assert_eq!(
-        means(&keymap, Context::QueryBox, Char('j'), control),
+        means(&keymap, Context::QueryBox, Char('k'), control),
         Resolved::Unbound
     );
 }

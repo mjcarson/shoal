@@ -59,6 +59,7 @@ pub mod cli;
 pub mod components;
 pub mod deletes;
 pub mod downloads;
+pub mod editor;
 pub mod figures;
 mod files;
 pub mod guard;
@@ -89,6 +90,7 @@ use std::io::stdout;
 use uuid::Uuid;
 
 use app::{App, QueryResult};
+use editor::{Editor, Tty};
 use history::History;
 use images::Images;
 use log::{Log, LogLines};
@@ -316,7 +318,12 @@ where
         >,
 {
     // Create our app with the request channel and the user's own settings
-    let mut app = App::with_settings(shoal, settings).logged(log).drawing(images).remembering(history).saving(files);
+    let mut app = App::with_settings(shoal, settings)
+        .logged(log)
+        .drawing(images)
+        .remembering(history)
+        .saving(files)
+        .editing_with(Editor::from_env(), Box::new(Tty));
     // start handling events in shoalctl
     app.start(terminal).await?;
     Ok(app.transfers.left_in_part())

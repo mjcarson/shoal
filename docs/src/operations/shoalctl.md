@@ -141,7 +141,7 @@ The cluster tab below is still here, and is the same model those commands wait o
 
 The tab bar, query bar, error box, and status bar are fixed chrome laid out by `App::render`;
 hypertile only tiles the content panes. The query bar is *not* one of those panes — it is sized
-to its query, one row of text until the query is long enough to wrap, and hypertile splits
+to its query, one row of text until the query has a second line or is long enough to wrap, and hypertile splits
 proportionally rather than to content. It sits directly under the tab bar so the completion menu
 has room to drop down under the cursor. The error box sits under the query bar and is sized to
 its message, which is **zero rows** whenever there is no error, so the layout on the ordinary
@@ -303,6 +303,34 @@ a query that hung. `Space l` opens the latest of it in a tab:
 
 A panic in a task is logged as it happens, as well as printed once the UI exits. `shoalctl/src/log.rs`
 
+## Editing a query
+
+Since 2026-12-23 the query box holds a query of several lines, moves and deletes by word, undoes an edit, and hands the query to the
+user's own editor:
+
+- **`Ctrl-g` opens the query in an editor**, `$VISUAL`, or else `$EDITOR`, or else `vi`
+  ([`Editor`](code:shoalctl/src/editor.rs::Editor)). It is run by a shell, so `code --wait` works, and one that does not wait hands the query
+  back unchanged. What it saves is put in the box as it exits, with the menu closed, and **is never run**: `Enter` is still the user's
+  to press. An editor that fails, as `:cq` has vim do, leaves the query as it was and says so under it.
+- **The query is in a file only its user can read**, in the temporary directory, for as long as the editor runs.
+- **shoalctl draws nothing while the editor runs.** What its tabs run goes on, and is shown after. A `Ctrl-c` there is the editor's alone.
+- **`Alt-Enter` or `Ctrl-j` starts a line, and `Enter` runs the query** wherever the cursor is. `Shift-Enter` is not bound, since most
+  terminals send it as `Enter`. SHQL reads a line break as it does a space. The box grows to ten rows, then scrolls with the cursor.
+- **`Up` and `Down` move between lines first**, and are [the history's](#the-query-history) from the first and the last. An open menu
+  takes them before either, so close it with `Esc` to move. `Home` and `End` go to the ends of the line.
+- **A paste keeps its line breaks**, and runs nothing.
+- **A word is letters, digits and `_`**, and what is between two is moved over, or deleted, with the word past it.
+- **`Ctrl-z` undoes and `Ctrl-y` does it again**, up to 200 steps for each tab
+  ([`Undo`](code:shoalctl/src/components/tab/undo.rs::Undo)). A word typed is one step. So is a paste, a suggestion taken, what an editor left,
+  clearing the box, and any run of steps through the history. Either forgets a previewed write, as any edit does.
+
+A cluster tab's line is one operation: it takes no line break and opens no editor. The other places text is typed, such as a cell or a
+search, have none of these keys.
+
+**What reads the terminal is stopped before the editor starts** ([`App::hand_over`](code:shoalctl/src/app.rs::App::hand_over)): it reads
+on a thread of its own, which would take the editor's keys. It was driven by hand on jove on 2026-12-23 in tmux, with vim, nano, no
+editor named and a script that was interrupted. It has not been driven outside tmux, nor with an editor that opens a window of its own.
+
 ## The query history
 
 Since 2026-12-23 every query run is kept, for each inventory, with when it ran and how it ended
@@ -320,7 +348,7 @@ Since 2026-12-23 every query run is kept, for each inventory, with when it ran a
   [a cell](#from-a-value-to-a-query) wrote it there. A statement that did not parse is not, nor is a write that was only previewed or
   that a read-only session refused. A cluster tab's operations are not, nor is a write made in the grid or the form, which has no text.
 - **`Up` and `Down` are the history's when the box is empty, holds a query of it that was not edited, or has no menu open.** While a
-  query is typed under an open menu they are the menu's, as before. `Down` past the newest puts back what the box held. Queries that
+  query is typed under an open menu they are the menu's, as before. In a query of several lines they [move between them](#editing-a-query) first. `Down` past the newest puts back what the box held. Queries that
   read the same are stepped over as one.
 - **`Ctrl-r` matches as the completion menu does**: the letters in order and not together, a lowercase one in either case, the best
   match first and then the newest. No character is an operator, so a quote finds a quote. Each query is listed once, as it ran last.
@@ -547,10 +575,18 @@ In the query box, in both presets:
 | Key | Action |
 | --- | --- |
 | `Enter` | Run the query, or preview a write or a cluster tab's operation, then send it |
-| `Left` / `Right` / `Home` / `End` | Move in the query |
+| `Alt-Enter` / `Ctrl-j` | [Start a new line](#editing-a-query) |
+| `Ctrl-g` | [Edit the query in your own editor](#editing-a-query) |
+| `Left` / `Right` | Move in the query |
+| `Home` / `End` | To the start or the end of the line |
+| `Ctrl-Left` / `Alt-Left` / `Alt-b` | To the start of the word before |
+| `Ctrl-Right` / `Alt-Right` / `Alt-f` | To the end of the word after |
 | `Backspace` / `Delete` | Delete the character before or at the cursor |
+| `Ctrl-w` / `Alt-Backspace` / `Ctrl-Backspace` | Delete back to the start of a word |
+| `Alt-d` / `Alt-Delete` / `Ctrl-Delete` | Delete to the end of a word |
+| `Ctrl-z` / `Ctrl-y` | Undo the last edit, or do it again |
 | `Ctrl-Space` | Open the completion menu even with nothing typed |
-| `Up` / `Down` | The [query run](#the-query-history) before or after, unless a query is being typed under an open menu |
+| `Up` / `Down` | The line above or below, then the [query run](#the-query-history) before or after, unless a query is being typed under an open menu |
 | `Ctrl-r` | [Search the queries run](#the-query-history) |
 | `Ctrl-o` | List [the saved queries](#saved-queries) |
 | `Ctrl-s` | [Save the query](#saved-queries) under a name |
@@ -601,7 +637,7 @@ While a query is given its name:
 
 ~~The query box has to be out of focus for any of the results' keys: click the results to leave it.~~ Since 2026-12-22 `Esc`
 leaves it too, once the menu is closed. Since then a letter pressed with `Ctrl` or `Alt` is no longer taken as the letter
-alone: `Ctrl-j` types no `j`, and moves nothing.
+alone: ~~`Ctrl-j` types no `j`, and moves nothing~~ `Ctrl-k` types no `k`, and moves nothing. `Ctrl-j` starts a line.
 
 `Enter` only submits the query when the menu is closed, so how a query gets run depends on where
 it ends. `SELECT * FROM Movie WHERE id = 550` ends on a value that could be anything, which puts
@@ -1571,7 +1607,8 @@ Since 2026-12-23 `U` (`Ctrl-u` in the plain preset) over a bucket's tree uploads
 
 **A file dropped on the terminal uploads too.** A terminal pastes a dropped file's path, and a paste over the tree previews
 it: one path or several, quoted or escaped as a shell would, or as `file://` URLs. If one of them names nothing, none is
-uploaded. A paste where text is typed, such as the query box, is typed there with its line breaks as spaces, and never runs anything.
+uploaded. A paste where text is typed, such as the query box, is typed there ~~with its line breaks as spaces~~, and never runs anything. Its line breaks are spaces, but for the query box, which
+[keeps them](#editing-a-query) since 2026-12-23.
 
 - **A directory keeps its name and its paths** under the directory shown. Links in it, and what is no file, are left out and counted.
 - **A path too long for a bucket refuses the whole upload** before anything is sent, and so does a name that is not UTF-8.
@@ -1709,7 +1746,7 @@ of its own since 2026-12-23, and the query bar is edited by focusing it.
 
 There are two doctests — the crate-level example (`lib.rs`), which is compile-only (`no_run`),
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
-~~34~~ 35 tests, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
+~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ 14, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
 event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).

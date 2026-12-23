@@ -69,10 +69,18 @@ actions! {
     DeleteAt, "delete_at", "Delete the character at the cursor";
     CursorLeft, "cursor_left", "Move left in the query";
     CursorRight, "cursor_right", "Move right in the query";
-    CursorStart, "cursor_start", "Move to the start of the query";
-    CursorEnd, "cursor_end", "Move to the end of the query";
-    PreviousQuery, "previous_query", "Put the query run before in the query box";
-    NextQuery, "next_query", "Put the query run after in the query box";
+    CursorStart, "cursor_start", "Move to the start of the line";
+    CursorEnd, "cursor_end", "Move to the end of the line";
+    WordLeft, "word_left", "Move to the start of the word before";
+    WordRight, "word_right", "Move to the end of the word after";
+    DeleteWordBefore, "delete_word_before", "Delete back to the start of a word";
+    DeleteWordAt, "delete_word_at", "Delete to the end of a word";
+    NewLine, "new_line", "Start a new line in the query";
+    UndoQuery, "undo_query", "Undo the last edit to the query";
+    RedoQuery, "redo_query", "Do the edit undone last again";
+    EditQuery, "edit_query", "Edit the query in your own editor";
+    PreviousQuery, "previous_query", "Move up a line, or to the query run before";
+    NextQuery, "next_query", "Move down a line, or to the query run after";
     SearchHistory, "search_history", "Search the queries run, then go to the next found";
     UseQuery, "use_query", "Put the query found in the query box";
     CloseSearch, "close_search", "Close the search";
@@ -593,6 +601,15 @@ const SHARED: &[PresetBinding] = &[
     (Context::QueryBox, Action::CursorRight, &["right"]),
     (Context::QueryBox, Action::CursorStart, &["home"]),
     (Context::QueryBox, Action::CursorEnd, &["end"]),
+    (Context::QueryBox, Action::WordLeft, &["ctrl-left", "alt-left", "alt-b"]),
+    (Context::QueryBox, Action::WordRight, &["ctrl-right", "alt-right", "alt-f"]),
+    (Context::QueryBox, Action::DeleteWordBefore, &["ctrl-w", "alt-backspace", "ctrl-backspace"]),
+    (Context::QueryBox, Action::DeleteWordAt, &["alt-d", "ctrl-delete", "alt-delete"]),
+    // most terminals send shift and enter as enter alone, so it is not one of these
+    (Context::QueryBox, Action::NewLine, &["alt-enter", "ctrl-j"]),
+    (Context::QueryBox, Action::UndoQuery, &["ctrl-z"]),
+    (Context::QueryBox, Action::RedoQuery, &["ctrl-y"]),
+    (Context::QueryBox, Action::EditQuery, &["ctrl-g"]),
     (Context::QueryBox, Action::ShowCompletions, &["ctrl-space"]),
     (Context::QueryBox, Action::Cancel, &["ctrl-c"]),
     (Context::QueryBox, Action::PreviousQuery, &["up"]),

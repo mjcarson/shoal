@@ -21,6 +21,8 @@ use shoal::traits::QuerySupport;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::AppEvent;
@@ -30,6 +32,7 @@ use crate::components::{
 };
 use crate::guard::{Access, WriteKind};
 use crate::keymap::{Action, Chord, Context, Keymap, Late, Resolved, written};
+use crate::editor::{Editor, Stage, Tty};
 use crate::figures;
 use crate::history::History;
 use crate::images::Images;
@@ -222,6 +225,14 @@ pub struct App<S: QuerySupport + Send + Sync> {
     sidebar_border: Color,
     /// Tells what reads the figures the sidebar shows whether it is shown, once it has been
     figures_shown: Option<tokio::sync::watch::Sender<bool>>,
+    /// The editor a query is handed to
+    editor: Editor,
+    /// Gives the terminal up for it, and takes it back
+    stage: Box<dyn Stage>,
+    /// Whether the active tab's query is to be handed to it once the event that asked is handled
+    editing: bool,
+    /// What reads the terminal's events, while something does
+    input: Option<JoinHandle<()>>,
 }
 
 impl<S: QuerySupport + Sync + Send> App<S>
@@ -340,7 +351,24 @@ where
             sidebar_focused: false,
             sidebar_border,
             figures_shown: None,
+            editor: Editor::default(),
+            stage: Box::new(Tty),
+            editing: false,
+            input: None,
         }
+    }
+
+    /// Hand queries to an editor, and the terminal with them
+    ///
+    /// # Arguments
+    ///
+    /// * `editor` - The editor
+    /// * `stage` - Gives the terminal up for it, and takes it back
+    #[must_use]
+    pub fn editing_with(mut self, editor: Editor, stage: Box<dyn Stage>) -> Self {
+        self.editor = editor;
+        self.stage = stage;
+        self
     }
 
     /// Show a log in this app's log tab
@@ -566,13 +594,17 @@ where
         }
     }
 
-    /// Step through the queries run, or through the menu where there is none to step to
+    /// Move between the query's lines, or step through the queries run from the first or the last of them, or through the
+    /// menu where there is none to step to
     ///
     /// # Arguments
     ///
     /// * `older` - Whether to go to the query run before
     fn step_history(&mut self, older: bool) {
         let Some(tab) = self.tabs.get_active_mut() else { return };
+        if tab.move_line(older) {
+            return;
+        }
         if !tab.step_history(&self.history, older) && tab.completion.is_open() {
             tab.edit(if older { Action::PreviousCompletion } else { Action::NextCompletion });
         }
@@ -662,7 +694,15 @@ where
         self.put_saved_away();
         // a binding half pressed is not finished by it
         self.pending.clear();
-        if self.contexts().iter().any(|context| context.types()) {
+        let contexts = self.contexts();
+        // the query box has lines of its own, and takes it whole
+        if contexts.contains(&Context::QueryBox) {
+            if let Some(tab) = self.tabs.get_active_mut() {
+                tab.paste(text);
+            }
+            return;
+        }
+        if contexts.iter().any(|context| context.types()) {
             // a line's end is no key here, so that nothing pasted is sent before it is seen
             for c in text.trim_end_matches(['\r', '\n']).replace("\r\n", " ").chars() {
                 self.type_char(if c.is_control() { ' ' } else { c });
@@ -840,6 +880,10 @@ where
             // list the saved queries, or save the one in the box
             Action::OpenSaved => self.list_saved(),
             Action::SaveQuery if self.query_focused => self.ask_name(),
+            // hand the query to the user's editor, which the event loop does once this is handled
+            Action::EditQuery => {
+                self.editing = self.query_focused && self.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Query);
+            }
             // the keys were forgotten as this was resolved
             Action::CancelKeys => {}
             // quit the application
@@ -1820,8 +1864,63 @@ where
     /// Start handling events and updating our tui
     pub async fn start(&mut self, terminal: &mut DefaultTerminal) -> std::io::Result<()> {
         // Spawn the terminal event forwarder (sends terminal events to event channel)
-        tokio::spawn(terminal_event_forwarder::<S>(self.app_tx.clone()));
+        self.listen();
         self.drive(terminal).await
+    }
+
+    /// Start reading the terminal's events
+    fn listen(&mut self) {
+        self.input = Some(tokio::spawn(terminal_event_forwarder::<S>(self.app_tx.clone())));
+    }
+
+    /// Hand the active tab's query to the user's editor and wait for it, then take the terminal and the query back
+    ///
+    /// The query is only put in the box, and never run.
+    ///
+    /// # Arguments
+    ///
+    /// * `terminal` - The terminal, which the editor has meanwhile
+    async fn hand_over<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<(), B::Error> {
+        let Some(query) = self.tabs.get_active().map(|tab| tab.query.clone()) else { return Ok(()) };
+        // what reads the terminal would take the editor's keys, and stops once it is dropped, which its task's end waits for
+        let input = self.input.take();
+        let listening = input.is_some();
+        if let Some(input) = input {
+            input.abort();
+            let _ = input.await;
+        }
+        // a key that interrupts an editor is sent to this program too, which would end with it
+        let _held = [SignalKind::interrupt(), SignalKind::quit()].map(signal);
+        let edited = match self.stage.leave() {
+            Ok(()) => {
+                let editor = self.editor.clone();
+                let edited = tokio::task::spawn_blocking(move || editor.edit(&query)).await;
+                edited.unwrap_or_else(|error| Err(format!("the editor was lost: {error}")))
+            }
+            Err(error) => Err(format!("the terminal could not be given to an editor: {error}")),
+        };
+        // the terminal is taken back whatever came of the editor
+        let taken = self.stage.enter();
+        terminal.clear()?;
+        self.tabs.tabs.iter_mut().filter_map(Tab::preview_mut).for_each(Preview::cleared);
+        self.pending.clear();
+        if listening {
+            self.listen();
+        }
+        let edited = edited.and_then(|query| match taken {
+            Ok(()) => Ok(query),
+            Err(error) => Err(format!("the terminal could not be taken back whole: {error}")),
+        });
+        if let Some(tab) = self.tabs.get_active_mut() {
+            match edited {
+                Ok(query) => tab.replace_query(query),
+                Err(why) => {
+                    tab.error = Some(QueryError::plain(why));
+                    tab.completion.close();
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Where the events this handles are sent
@@ -1831,7 +1930,7 @@ where
 
     /// Handle events and draw after each, until the user has asked to exit
     ///
-    /// The only thing this awaits is the next event.
+    /// The only thing this awaits is the next event, and the user's editor while a query is in it.
     ///
     /// # Arguments
     ///
@@ -1926,6 +2025,10 @@ where
                 outcome,
                 follow,
             } => self.handle_admin_outcome(tab_id, outcome, follow),
+        }
+        // the editor has the terminal to itself, so nothing is drawn until it exits, and what is sent meanwhile waits
+        if std::mem::take(&mut self.editing) {
+            self.hand_over(terminal).await?;
         }
         // what an answer ended is kept
         self.remember();

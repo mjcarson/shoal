@@ -790,7 +790,34 @@ fn the_query_box_grows_with_its_query() {
     assert_eq!(TabQueryBar::height(Some(&tab), 22), 4);
     assert_eq!(TabQueryBar::height(Some(&tab), 12), 6);
     // but only so far, so a pasted monster cannot take over the screen
-    assert_eq!(TabQueryBar::height(Some(&tab), 8), 7);
+    assert_eq!(TabQueryBar::height(Some(&tab), 8), 8);
+    assert_eq!(TabQueryBar::height(Some(&tab), 4), 12);
+}
+
+#[test]
+/// A line break ends its row, drawn on neither, and a tab is a space, so each row still says where it starts
+fn a_query_of_several_lines_is_drawn_a_line_a_row() {
+    let query = "SCAN Movie\n\n\tLIMIT 1";
+    let layout = layout_query(query, "", query.len(), 20);
+    let rows: Vec<_> = layout.rows.iter().map(|row| (row.text.as_str(), row.start)).collect();
+    assert_eq!(rows, [("SCAN Movie", 0), ("", 11), (" LIMIT 1", 12)]);
+    assert_eq!((layout.cursor_row, layout.cursor_col), (2, 8));
+    // the end of a line is on its own row, and the start of the next on the next
+    let at = |cursor| (layout_query(query, "", cursor, 20).cursor_row, layout_query(query, "", cursor, 20).cursor_col);
+    assert_eq!([at(10), at(11), at(12)], [(0, 10), (1, 0), (2, 0)]);
+    // a break at the end leaves an empty row to type on
+    assert_eq!(layout_query("SCAN\n", "", 5, 20).cursor_row, 1);
+}
+
+#[test]
+/// An underline lands under what it is of on a later line
+fn an_underline_follows_a_query_onto_its_next_line() {
+    let tab = errored("SELECT * FROM Movie\nWHERE bogus = 1");
+    let height = TabQueryBar::height(Some(&tab), 60);
+    assert_eq!(height, 4);
+    let underlined = underlined_query(&tab, (60, height), Rect::new(0, 0, 60, height));
+    assert_eq!(underlined[1], "");
+    assert_eq!(underlined[2], format!("{}~~~~~", " ".repeat(7)));
 }
 
 #[test]

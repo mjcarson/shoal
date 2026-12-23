@@ -288,7 +288,7 @@ async fn a_paste_is_typed_where_text_is() {
     screen.app.query_focused = true;
     screen.app.tabs.clear_query();
     paste(&mut screen, "SELECT * FROM Film\r\nWHERE id = 1\n");
-    assert_eq!(screen.app.tabs.tabs[0].query, "SELECT * FROM Film WHERE id = 1");
+    assert_eq!(screen.app.tabs.tabs[0].query, "SELECT * FROM Film\nWHERE id = 1");
     assert!(screen.app.tabs.tabs[0].browser.is_some(), "it was run");
 }
 
