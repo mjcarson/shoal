@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::AppEvent;
 use crate::components::{
-    CompletionMenu, DeleteKeys, ErrorBar, HelpOverlay, ListingState, Preview, PreviewKeys, PromptKeys, QueryError, ScanRead, Sidebar, SidebarKeys, StatusBar, Tab, TabContent, TabKind,
+    CompletionMenu, DeleteKeys, Drill, ErrorBar, HelpOverlay, ListingState, Opened, Preview, PreviewKeys, PromptKeys, QueryError, ScanRead, Sidebar, SidebarKeys, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState, UploadKeys,
 };
 use crate::guard::{Access, WriteKind};
@@ -632,6 +632,13 @@ where
             Action::ClosePreview if self.tabs.get_active_mut().is_some_and(|tab| tab.preview_mut().is_none()) => {
                 self.transfers.clear_ended();
             }
+            // ask the query the cell under the cursor implies, in a tab of its own
+            Action::FilterByValue | Action::ReadPartition | Action::ReadNextRows | Action::ReadInOrder => {
+                let opened = self.tabs.get_active_mut().zip(Drill::of(action)).and_then(|(tab, drill)| tab.drill(drill));
+                if let Some(opened) = opened {
+                    self.open_statement(opened);
+                }
+            }
             // edit the cell under the cursor, if the session may write
             Action::EditCell => {
                 if let Some(tab) = self.tabs.get_active_mut() {
@@ -935,11 +942,21 @@ where
         self.sidebar_focused = true;
     }
 
-    /// Open what the sidebar's cursor is on: in the active tab if nothing was done there yet, or else in one of its own
+    /// Open what the sidebar's cursor is on
+    fn open_entry(&mut self) {
+        if let Some(opened) = self.sidebar.under_cursor() {
+            self.open_statement(opened);
+        }
+    }
+
+    /// Open a statement: in the active tab if nothing was done there yet, or else in one of its own
     ///
     /// A statement that lacks a value is left in the query box for it to be typed.
-    fn open_entry(&mut self) {
-        let Some(opened) = self.sidebar.under_cursor() else { return };
+    ///
+    /// # Arguments
+    ///
+    /// * `opened` - The statement
+    fn open_statement(&mut self, opened: Opened) {
         // no result, edit or running query is lost to it
         if !self.tabs.get_active().is_some_and(Tab::untouched) {
             self.tabs.add_tab();
@@ -1413,7 +1430,9 @@ where
 
         // list what could be pressed next while a binding waits for it, and the menu's keys under them
         if !self.pending.is_empty() {
-            let next = self.keymap.continuations(&self.contexts(), &self.pending);
+            let mut next = self.keymap.continuations(&self.contexts(), &self.pending);
+            // a query the cell under the cursor cannot be asked is not offered
+            next.retain(|(action, _)| self.tabs.get_active().is_none_or(|tab| tab.offers(*action)));
             let completion = self.keymap.bindings(Context::Completion);
             let cancel = self.keymap.bindings(Context::Sequence);
             self.help_overlay

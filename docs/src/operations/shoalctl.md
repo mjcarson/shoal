@@ -404,6 +404,15 @@ And these select. Vim's are Helix's ([`Grid::select`](code:shoalctl/src/componen
 Over a bucket's tree the keys are [its own](#browsing-a-bucket), and so are those of [a download's path](#downloading-objects)
 and of [the schema's sidebar](#the-schemas-sidebar).
 
+And these ask [the query a value implies](#from-a-value-to-a-query), in a tab of its own:
+
+| Vim | Plain | Action |
+| --- | --- | --- |
+| `f f` | `Space f f` | Scan for the rows with this value of a filter field |
+| `f p` | `Space f p` | Read the partition with this key |
+| `f n` | `Space f n` | Read the partition's rows after this one |
+| `f o` | `Space f o` | Read on from this row in its table's declared order |
+
 And these [edit](#editing-a-cell), [copy and delete](#inserting-and-deleting-rows):
 
 | Vim | Plain | Action |
@@ -1060,6 +1069,31 @@ The keys are the same in both presets. A click goes to a line, and the wheel mov
 - **The filter looks in the names** of tables, buckets, columns and projections, in any case. What is found by its own name
   comes first, and a table found by a name under it shows only the lines found, unless it was unfolded.
 
+### From a value to a query
+
+The cell under the cursor can be asked what it implies, with no key or `WHERE` typed
+([`Drill`](code:shoalctl/src/components/tab/drill.rs::Drill)). `f` (`Space f` in the plain preset) waits for a second key, and
+the overlay lists the queries that this cell can be asked. For a row of `Credit`, partitioned by `person` and sorted by `title`:
+
+| Key | On | What it runs |
+| --- | --- | --- |
+| `f f` | a filter field | `SCAN Credit WHERE job = 'Director'` |
+| `f p` | the partition key | `SELECT * FROM Credit WHERE person = 'Peter O''Toole'` |
+| `f n` | the sort key | `SELECT * FROM Credit WHERE person = 'Peter O''Toole' AND title > 'Movie 016' LIMIT 4` |
+| `f o` | a field that places or orders a [declared order](../features/declared-order.md) | `SCAN Rating UNDER movie = 1 FROM day = 5` |
+
+- **It runs in a tab of its own**, named after the table, with the statement in its query box to be read, changed and run
+  again. The tab it was asked from keeps its rows, its staged edits and its scan.
+- **`f n` reads as many rows as the statement its row came from**: the `LIMIT` that ran, whatever the query box has said since,
+  and none where there was none, which reads the rest of the partition.
+- **`f o` starts at the row itself**, since `FROM` includes it, and hands out the order's entries: its placement, order and
+  covered fields. `ROWS` added to the statement reads whole rows.
+- **The value is the one the row was shown with**, not one staged over it.
+- **What does not fit is not listed**, and pressed anyway it says why on the line under the rows and opens nothing. That is a
+  field of another role, a field the query needs that the answer does not show, and what SHQL has no words for: a partition
+  key of several fields ([item 41](../appendix/known-issues.md#41-shql-cannot-express-a-composite-partition-key)), the rows
+  past a sort key of several, and a list or a map in a `WHERE`.
+
 ### Browsing a bucket
 
 Since 2026-12-23 a `LIST` with no `LIMIT` opens its bucket as a tree of its objects' paths, split on `/`, in place of
@@ -1379,7 +1413,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ 35 tests, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ 7, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ 14, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `preview.rs`, ~~8~~ 17, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `drill.rs`, 8, `preview.rs`, ~~8~~ 17, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes

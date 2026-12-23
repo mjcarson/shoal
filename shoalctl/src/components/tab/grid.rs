@@ -214,6 +214,8 @@ pub struct Grid {
     pub formatted: u64,
     /// The table the rows are of, if they are a table's
     pub table: Option<String>,
+    /// The `LIMIT` of the statement the rows answer, if it had one
+    pub limit: Option<u64>,
     /// The edits staged on the rows, drawn over them
     pub edits: Edits,
     /// What became of the deletes sent for the rows
@@ -253,6 +255,7 @@ impl Grid {
             expanded: Expanded::default(),
             formatted: 0,
             table: None,
+            limit: None,
             edits: Edits::default(),
             deletes: Deletes::default(),
             editor: None,

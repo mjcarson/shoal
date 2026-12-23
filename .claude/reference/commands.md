@@ -2445,6 +2445,9 @@ cargo test -p tmdb-dataset --test shoalctl_deletes
 # `space b` in the example above
 cargo test -p shoalctl --test sidebar
 cargo test -p tmdb-dataset --test shoalctl_sidebar
+# the queries a cell implies (2026-12-23): what each writes and binds to, its `LIMIT`, the tab it runs in, and which cells the
+# overlay offers it on, over a listener that answers nothing
+cargo test -p shoalctl --test drill
 # a scan's pages over a stub node that answers each with no rows (2026-12-23): when each says it came (item 502), and a
 # tab counting them
 cargo test -p shoalctl --test scan_pages

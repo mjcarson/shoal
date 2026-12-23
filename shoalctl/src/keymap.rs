@@ -96,6 +96,10 @@ actions! {
     ToggleExpanded, "toggle_expanded", "Show every row a field a line, or as cells";
     DetailDown, "detail_down", "Scroll the row shown whole down";
     DetailUp, "detail_up", "Scroll the row shown whole up";
+    FilterByValue, "filter_by_value", "Scan for the rows with this value";
+    ReadPartition, "read_partition", "Read the partition with this key";
+    ReadNextRows, "read_next_rows", "Read the partition's rows after this one";
+    ReadInOrder, "read_in_order", "Read on from this row in its table's order";
     EditCell, "edit_cell", "Edit the cell";
     StageEdit, "stage_edit", "Stage the value typed";
     DropEdit, "drop_edit", "Drop the value typed";
@@ -615,6 +619,10 @@ const VIM: &[PresetBinding] = &[
     (Context::Grid, Action::ToggleExpanded, &["R"]),
     (Context::Grid, Action::DetailDown, &["J"]),
     (Context::Grid, Action::DetailUp, &["K"]),
+    (Context::Grid, Action::FilterByValue, &["f f"]),
+    (Context::Grid, Action::ReadPartition, &["f p"]),
+    (Context::Grid, Action::ReadNextRows, &["f n"]),
+    (Context::Grid, Action::ReadInOrder, &["f o"]),
     (Context::Grid, Action::EditCell, &["i", "enter"]),
     (Context::Grid, Action::UndoEdit, &["u"]),
     (Context::Grid, Action::CommitEdits, &["w"]),
@@ -669,6 +677,10 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Grid, Action::ToggleExpanded, &["space x"]),
     (Context::Grid, Action::DetailDown, &["alt-down"]),
     (Context::Grid, Action::DetailUp, &["alt-up"]),
+    (Context::Grid, Action::FilterByValue, &["space f f"]),
+    (Context::Grid, Action::ReadPartition, &["space f p"]),
+    (Context::Grid, Action::ReadNextRows, &["space f n"]),
+    (Context::Grid, Action::ReadInOrder, &["space f o"]),
     (Context::Grid, Action::EditCell, &["enter", "f2"]),
     (Context::Grid, Action::UndoEdit, &["ctrl-z"]),
     (Context::Grid, Action::CommitEdits, &["ctrl-s"]),

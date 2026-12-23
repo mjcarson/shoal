@@ -15,7 +15,7 @@ use shoal::client::scans::{PageFacts, Scan};
 use shoal::client::{Errors, ListedObject, SendOptions, Shoal};
 use shoal::shared::identity::{BucketId, NodeId};
 use shoal::shared::protocol::read::ReadLevel;
-use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole, ParsedWrite, TypeValidator, WriteField};
+use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole, ParsedSelect, ParsedWrite, TypeValidator, WriteField};
 use shoal::traits::QuerySupport;
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 use crate::AppEvent;
 use crate::app::{QueryResult, write_failure};
+use crate::components::sidebar::Opened;
 use crate::guard::{self, Access, Step, WriteKind};
 use crate::images::{Drawn, Images};
 use crate::keymap::Action;
@@ -42,6 +43,7 @@ mod content;
 mod deletes;
 mod detail;
 mod download;
+mod drill;
 mod edits;
 mod error;
 mod form;
@@ -65,6 +67,7 @@ pub use delete_objects::{DeleteKeys, DeletePreview};
 pub use deletes::{DeleteState, Deletes};
 pub use detail::RowsAs;
 pub use download::{DownloadPrompt, Picked, PickedObject, PromptKeys};
+pub use drill::Drill;
 pub use edits::{CellEditor, Edit, EditOutcome, EditState, EditedRow, Edits, read_debug, select_row};
 pub use error::{ErrorBar, QueryError};
 pub use form::{Form, FormField};
@@ -880,6 +883,8 @@ impl<S: QuerySupport> Tab<S> {
         // the table's fields say which columns are a row's key
         let mut grid = Grid::of_table(headers, S::table_fields(table)).named(table).described(S::table_columns(table));
         grid.push(rows);
+        // the rows after these are read as many at a time
+        grid.limit = self.scan.limit;
         self.put_up(grid);
         self.browser = None;
         // no scan's page may be added to these
@@ -1195,8 +1200,9 @@ impl<S: QuerySupport> Tab<S> {
     /// * `grid` - The grid its pages go in
     /// * `waiting` - What to say until the first comes
     /// * `limit` - The rows its statement's `LIMIT` holds it to, if it has one
-    fn open(&mut self, grid: Grid, waiting: String, limit: Option<u64>) {
+    fn open(&mut self, mut grid: Grid, waiting: String, limit: Option<u64>) {
         self.wait(waiting);
+        grid.limit = limit;
         self.scan.limit = limit;
         self.opening = Some(Opening::Grid(grid.capped()));
     }
@@ -1696,6 +1702,36 @@ impl<S: QuerySupport> Tab<S> {
         }
     }
 
+    /// Whether an action can be done to the cell under the cursor, which only one that asks a query of it may not be
+    ///
+    /// # Arguments
+    ///
+    /// * `action` - The action
+    #[must_use]
+    pub fn offers(&self, action: Action) -> bool {
+        // any other action says for itself what it cannot do
+        let Some(drill) = Drill::of(action) else { return true };
+        self.grid.as_ref().is_some_and(|grid| drill.offered::<S>(grid))
+    }
+
+    /// The statement a query of the cell under the cursor is, or none once why there is none is said under the rows
+    ///
+    /// # Arguments
+    ///
+    /// * `drill` - What is asked of the cell
+    pub fn drill(&mut self, drill: Drill) -> Option<Opened> {
+        let grid = self.grid.as_mut()?;
+        // whatever was said there was of what was done before this
+        grid.note = None;
+        match drill.statement::<S>(grid) {
+            Ok(opened) => Some(opened),
+            Err(why) => {
+                grid.say(why, true);
+                None
+            }
+        }
+    }
+
     /// Open a form filled in from the row under the cursor
     ///
     /// # Arguments
@@ -1780,6 +1816,8 @@ impl<S: QuerySupport> Tab<S> {
         self.form = None;
         // what is still being read is of the rows this one takes the place of
         self.halt();
+        // and so is the limit they were held to
+        self.scan.limit = None;
         match outcome {
             EditOutcome::Read { headers, values } => {
                 let headers: Vec<&str> = headers.iter().map(String::as_str).collect();
@@ -2285,6 +2323,8 @@ where
         // run it off the loop, which draws and takes keys meanwhile
         let table = S::query_table_name(&query).to_string();
         self.start_query(table, query_bar::run::<S>(shoal.clone(), query), app_tx);
+        // its rows are held to the limit that ran, whatever is typed in the box by the time they come
+        self.scan.limit = ParsedSelect::new(&self.query).ok().and_then(|select| select.limit).map(|limit| limit as u64);
     }
 
     /// Take a SHQL write: preview it, or send the one previewed

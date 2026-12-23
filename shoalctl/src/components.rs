@@ -12,7 +12,7 @@ pub use help_overlay::HelpOverlay;
 pub use sidebar::{Opened, Sidebar, SidebarKeys};
 pub use status_bar::StatusBar;
 pub use tab::{
-    BUCKET_PAUSE, Browser, COLUMN_CAP, CellEditor, CellKind, Chosen, ClusterState, Column, CompletionMenu, CompletionState, DeleteKeys, DeletePreview, DeleteState, Deletes, DownloadPrompt, Edit, EditOutcome, EditState,
+    BUCKET_PAUSE, Browser, COLUMN_CAP, CellEditor, CellKind, Chosen, ClusterState, Column, CompletionMenu, CompletionState, DeleteKeys, DeletePreview, DeleteState, Deletes, DownloadPrompt, Drill, Edit, EditOutcome, EditState,
     EditedRow, Edits, End, ErrorBar, Form, FormField, Grid, ListingState, LogView, Note, PREVIEW_BOUND, PageRead, Paging, Picked, PickedObject, Preview, PreviewKeys, Previewed, Progress, PromptKeys, QueryError, QueryLayout, QueryRow, RowsAs, SCAN_VIEW_ROWS, ScanRead, ScanView,
     SelectedRow, Selection, Shape, SortBy, Tab, TabContent, TabKind, TabQueryBar, TabSelector, TabState, TypedText, UploadKeys, UploadPreview, UploadPrompt, ValueEditor, Written,
     layout_query, read_debug, select_row,
