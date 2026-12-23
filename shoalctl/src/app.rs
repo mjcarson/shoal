@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::AppEvent;
 use crate::components::{
-    CompletionMenu, DeleteKeys, ErrorBar, HelpOverlay, ListingState, Preview, PreviewKeys, PromptKeys, QueryError, Sidebar, SidebarKeys, StatusBar, Tab, TabContent, TabKind,
+    CompletionMenu, DeleteKeys, ErrorBar, HelpOverlay, ListingState, Preview, PreviewKeys, PromptKeys, QueryError, ScanRead, Sidebar, SidebarKeys, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState, UploadKeys,
 };
 use crate::guard::{Access, WriteKind};
@@ -1028,12 +1028,14 @@ where
     /// * `tab_id` - The tab
     /// * `alive` - The flag of the scan the page is of
     /// * `rows` - The page's rows, or the refusal that ended the scan
+    /// * `read` - What its node's pages were, and what the scan was refused as
     /// * `done` - Whether the scan has ended
     pub fn handle_scan_page(
         &mut self,
         tab_id: Uuid,
         alive: &std::sync::Arc<std::sync::atomic::AtomicBool>,
         rows: Result<Vec<Vec<String>>, String>,
+        read: ScanRead,
         done: bool,
     ) {
         let Some(tab) = self.tabs.tabs.iter_mut().find(|t| t.id == tab_id) else {
@@ -1044,7 +1046,27 @@ where
             return;
         }
         // its rows under the rows before them, the grid kept to its cap (O177)
+        tab.scan.take(read);
         tab.show_scan_page(rows, done);
+    }
+
+    /// Count pages of a tab's scan that handed out no row
+    ///
+    /// # Arguments
+    ///
+    /// * `tab_id` - The tab
+    /// * `alive` - The flag of the scan the pages are of
+    /// * `read` - What they were
+    pub fn handle_scan_progress(
+        &mut self,
+        tab_id: Uuid,
+        alive: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+        read: ScanRead,
+    ) {
+        // pages of a scan the tab has since replaced or stopped are not this view's
+        if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id && tab.runs(alive)) {
+            tab.scan.take(read);
+        }
     }
 
     /// The first key bound to an action over a bucket's tree, as its keymap writes it
@@ -1430,8 +1452,10 @@ where
                 tab_id,
                 alive,
                 rows,
+                read,
                 done,
-            } => self.handle_scan_page(tab_id, &alive, rows, done),
+            } => self.handle_scan_page(tab_id, &alive, rows, read, done),
+            AppEvent::ScanProgress { tab_id, alive, read } => self.handle_scan_progress(tab_id, &alive, read),
             AppEvent::BucketPage {
                 tab_id,
                 alive,

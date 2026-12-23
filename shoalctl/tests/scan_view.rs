@@ -9,8 +9,12 @@ use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::ShoalUnsortedTable;
-use shoalctl::components::{Grid, SCAN_VIEW_ROWS, ScanView, TabContent, TabState};
+use shoal::shared::placement::TABLET_COUNT;
+use shoal::traits::QuerySupport;
+use shoalctl::components::{End, Grid, PageRead, Paging, SCAN_VIEW_ROWS, ScanRead, ScanView, TabContent, TabState};
+use shoalctl::keymap::Action;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 /// An unsorted table, so the tabs have a schema to complete against
 #[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf)]
@@ -129,7 +133,7 @@ fn opened(capped: bool) -> TabState<ViewDbClient> {
 }
 
 /// Scroll a grid down a step at a time until it draws its last row, holding that the view never moves back and
-/// that its scan's next page is not asked for before its end
+/// that its scan's next page is asked for within a screen of its end and no sooner
 ///
 /// # Arguments
 ///
@@ -149,13 +153,13 @@ fn scroll_to_end(state: &mut TabState<ViewDbClient>, last: u64) {
             assert!(wanted > asked, "the view reached its end and asked for no page");
             return;
         }
-        assert_eq!(wanted, asked, "a page was asked for at row {before} of {last}, before the view's end");
+        assert_eq!(wanted, asked, "a page was asked for at row {before} of {last}, more than a screen before the view's end");
     }
     panic!("the view never reached its end: it stopped at row {before} of {last}");
 }
 
 /// A view of more rows than a u16 counts scrolls through them all to its last, never moving back, and asks its
-/// scan's next page only at its end, before and after a page takes it past 65,535; and text of as many lines
+/// scan's next page only near its end, before and after a page takes it past 65,535; and text of as many lines
 /// scrolls to its last too
 /// ([item 480](../../docs/src/appendix/resolved/long-views-scroll-to-their-end.md))
 #[test]
@@ -202,8 +206,9 @@ fn a_long_scroll_keeps_its_cap_and_its_place() {
     // the line under the rows says how many were let go, and the first held is numbered after them
     let dropped = pages * 100 - SCAN_VIEW_ROWS as u64;
     let shown = drawn(&mut state);
-    let says = format!("20000 rows so far, move down past the last for the next page (the first {dropped} are");
-    assert!(shown.iter().any(|line| says.starts_with(line.as_str()) && line.starts_with("20000")), "{shown:#?}");
+    assert_eq!(dropped, 10_000);
+    let says = "20,000 rows so far, more as you move down (10,000 earlier rows no longer kept)";
+    assert!(shown.iter().any(|line| says.starts_with(line.as_str()) && line.starts_with("20,000")), "{shown:#?}");
     assert_eq!(state.tabs[0].grid.as_ref().unwrap().first(), dropped + 1);
     // a cursor on a row let go is moved to the first there is, which is as far up as it goes
     state.scroll(i16::MIN, 0);
@@ -211,4 +216,204 @@ fn a_long_scroll_keeps_its_cap_and_its_place() {
     state.tabs[0].show_scan_page(Ok(rows(pages * 100 + 1, 100)), true);
     assert_eq!(state.tabs[0].grid.as_ref().unwrap().cursor().0, dropped + 101);
     assert_eq!(rows_drawn(&mut state)[0], dropped + 101);
+}
+
+/// How many pages the active tab's view has asked its scan for past the first
+///
+/// # Arguments
+///
+/// * `state` - The tabs
+fn asked(state: &TabState<ViewDbClient>) -> u64 {
+    state.tabs[0].scan.wanted.load(Ordering::SeqCst)
+}
+
+/// The number of the row the active tab's cursor is on
+///
+/// # Arguments
+///
+/// * `state` - The tabs
+fn at(state: &TabState<ViewDbClient>) -> u64 {
+    state.tabs[0].grid.as_ref().expect("a tab of rows").cursor().0
+}
+
+/// Sending the cursor to the end of a running scan's rows asks for its next page and goes on to the new end once it
+/// comes, which asks for no page itself
+#[test]
+fn jumping_to_the_end_asks_and_moves_to_the_new_end() {
+    let mut state = opened(true);
+    state.tabs[0].show_scan_page(Ok(rows(1, 1_000)), false);
+    drawn(&mut state);
+    assert_eq!((at(&state), asked(&state)), (1, 0));
+    state.act(Action::GoToEnd);
+    assert_eq!((at(&state), asked(&state)), (1_000, 1));
+    // pressed again before it comes, it asks for no more
+    state.act(Action::GoToEnd);
+    assert_eq!(asked(&state), 1);
+    state.tabs[0].show_scan_page(Ok(rows(1_001, 1_000)), false);
+    assert_eq!((at(&state), asked(&state)), (2_000, 1));
+    assert_eq!(rows_drawn(&mut state).last(), Some(&2_000));
+    // so a page more is left where the cursor was, until the end is asked for again
+    state.tabs[0].show_scan_page(Ok(rows(2_001, 1_000)), false);
+    assert_eq!((at(&state), asked(&state)), (2_000, 1));
+    // a move made while the page is waited for says the cursor is not to be taken from there
+    state.act(Action::GoToEnd);
+    state.act(Action::MoveUp);
+    state.tabs[0].show_scan_page(Ok(rows(3_001, 1_000)), false);
+    assert_eq!(at(&state), 2_999);
+    state.act(Action::GoToEnd);
+    state.scroll(-1, 0);
+    let before = at(&state);
+    state.tabs[0].show_scan_page(Ok(rows(4_001, 1_000)), false);
+    assert_eq!(at(&state), before);
+    // a scan that has ended has no page to ask for, and its last row is its last
+    state.tabs[0].show_scan_page(Ok(Vec::new()), true);
+    let wanted = asked(&state);
+    state.act(Action::GoToEnd);
+    assert_eq!((at(&state), asked(&state)), (5_000, wanted));
+    // and the first row is a key away
+    state.act(Action::GoToStart);
+    assert_eq!(at(&state), 1);
+    assert_eq!(rows_drawn(&mut state)[0], 1);
+}
+
+/// The next page is asked for as the cursor comes within a screen of the last row, moved down a row or a screen at a
+/// time, and never as it moves up
+#[test]
+fn a_page_is_asked_for_within_a_screen_of_the_end() {
+    let mut state = opened(true);
+    state.tabs[0].show_scan_page(Ok(rows(1, 100)), false);
+    // eighteen rows are on the screen beside its header and the line under them
+    let screen = rows_drawn(&mut state).len() as u64;
+    assert_eq!(screen, u64::from(SHOWN) - 2);
+    while at(&state) < 100 - screen {
+        assert_eq!(asked(&state), 0, "a page was asked for at row {}", at(&state));
+        state.act(Action::MoveDown);
+    }
+    assert_eq!(asked(&state), 0);
+    state.act(Action::MoveDown);
+    assert_eq!(asked(&state), 1);
+    // up from there asks for nothing, however near the end it is
+    state.tabs[0].show_scan_page(Ok(rows(101, 10)), false);
+    state.act(Action::MoveUp);
+    assert_eq!(asked(&state), 1);
+    // a screen at a time from the top, the window moves with the cursor
+    state.act(Action::GoToStart);
+    drawn(&mut state);
+    state.act(Action::PageDown);
+    assert_eq!((at(&state), rows_drawn(&mut state)[0]), (1 + screen, 1 + screen));
+    assert_eq!(asked(&state), 1);
+    for _ in 0..8 {
+        state.act(Action::PageDown);
+    }
+    assert_eq!((at(&state), asked(&state)), (110, 2));
+    state.act(Action::PageUp);
+    assert_eq!((at(&state), asked(&state)), (110 - screen, 2));
+}
+
+/// Tabs whose active one runs a scan of every movie, as its statement opened it
+///
+/// # Arguments
+///
+/// * `query` - The statement
+fn scanning(query: &str) -> TabState<ViewDbClient> {
+    let mut state = TabState::<ViewDbClient>::default();
+    let scan = ViewDbClient::parse_scan(query).expect("the scan binds");
+    state.tabs[0].open_scan(&scan);
+    state
+}
+
+/// A page read from one time to another, in milliseconds, which finished some tablets
+///
+/// # Arguments
+///
+/// * `start` - What the times are from
+/// * `times` - When it was sent and when it was answered
+/// * `node` - The node it came from
+/// * `rows` - The rows it handed out
+/// * `finished` - The tablets it finished
+fn page(start: Instant, times: (u64, u64), node: &str, rows: u64, finished: std::ops::Range<u16>) -> PageRead {
+    PageRead {
+        node: node.to_owned(),
+        sent: start + Duration::from_millis(times.0),
+        answered: start + Duration::from_millis(times.1),
+        rows,
+        finished: finished.collect(),
+    }
+}
+
+/// The line under a scan's rows counts its rows and pages, and its rows a second over the time its pages were being
+/// read: two read at once counted once, and its reader's pauses not at all
+#[test]
+fn the_progress_line_counts_a_scan_of_10000_rows() {
+    let start = Instant::now();
+    let mut state = scanning("SCAN Movie");
+    let tablets = u16::try_from(TABLET_COUNT).expect("tablets are counted in sixteen bits");
+    for at in 0..10u16 {
+        // each two pages are read at once, 10 ms for the pair, the reader taking a second between pairs
+        let from = u64::from(at / 2) * 1_010;
+        let times = (from + u64::from(at % 2) * 2, from + 8 + u64::from(at % 2) * 2);
+        let node = if at % 5 == 0 { "10.0.0.2:12000" } else { "10.0.0.1:12000" };
+        let finished = tablets / 10 * at..tablets / 10 * (at + 1);
+        let read = ScanRead { pages: vec![page(start, times, node, 1_000, finished)], refused: None };
+        state.tabs[0].scan.take(read);
+        state.tabs[0].show_scan_page(Ok(rows(u64::from(at) * 1_000 + 1, 1_000)), false);
+    }
+    // 10,000 rows in five pairs of 10 ms; 4,090 of the 4,096 tablets read
+    let progress = &state.tabs[0].scan.progress;
+    assert_eq!((progress.rows, progress.pages, progress.rate()), (10_000, 10, Some(200_000)));
+    let line = "99% · 10,000 rows · 10 pages · 200,000 rows/s · 10.0.0.2:12000 ×2, 10.0.0.1:12000 ×8";
+    assert_eq!(progress.line(100).as_deref(), Some(line));
+    // it is drawn under how many rows there are, in a line of its own that takes one row's place
+    let shown = drawn(&mut state);
+    assert_eq!(shown[SHOWN as usize - 2], "10,000 rows so far, more as you move down");
+    assert_eq!(shown[SHOWN as usize - 1], "99% · 10,000 rows · 10 pages · 200,000 rows/s · 2 nodes");
+    assert_eq!(rows_drawn(&mut state).len(), SHOWN as usize - 3);
+}
+
+/// Pages that hand out no row are counted while the first row is waited for, and are no page to scroll for
+#[test]
+fn pages_of_no_rows_are_counted_and_not_shown() {
+    let start = Instant::now();
+    let mut state = scanning("SCAN Movie WHERE title = 'none'");
+    let pages = (0..3).map(|at| page(start, (at, at + 1), "this node", 0, 0..1_024)).collect();
+    state.tabs[0].scan.take(ScanRead { pages, refused: None });
+    let title = state.tabs[0].title();
+    assert!(title.starts_with("Results (scanning Movie... 3 pages read "), "{title}");
+    assert_eq!((state.tabs[0].scan.pages, state.tabs[0].paging()), (0, Paging::Whole));
+    // then its end, with nothing found, says how much was read for it
+    state.tabs[0].show_scan_page(Ok(Vec::new()), true);
+    let shown = drawn(&mut state);
+    assert!(shown.contains(&"0 rows, everything was read".to_owned()), "{shown:#?}");
+    assert!(shown.contains(&"25% · 0 rows · 3 pages · 0 rows/s · this node ×3".to_owned()), "{shown:#?}");
+}
+
+/// A scan that ends says why: it read everything, met its `LIMIT`, was cancelled, or was refused, by name
+#[test]
+fn a_scan_says_why_it_ended() {
+    // what the line under its rows says of an end
+    let says = |state: &mut TabState<ViewDbClient>, said: &str| {
+        let shown = drawn(state);
+        assert!(shown.contains(&said.to_owned()), "{said}: {shown:#?}");
+    };
+    let mut state = scanning("SCAN Movie LIMIT 30");
+    state.tabs[0].show_scan_page(Ok(rows(1, 20)), false);
+    assert_eq!(state.tabs[0].paging(), Paging::Running);
+    state.tabs[0].show_scan_page(Ok(rows(21, 10)), true);
+    assert_eq!(state.tabs[0].paging(), Paging::Ended(End::Limit));
+    says(&mut state, "30 rows, its LIMIT was reached");
+    // one that found fewer than its limit read everything
+    let mut state = scanning("SCAN Movie LIMIT 30");
+    state.tabs[0].show_scan_page(Ok(rows(1, 20)), true);
+    says(&mut state, "20 rows, everything was read");
+    let mut state = scanning("SCAN Movie");
+    state.tabs[0].show_scan_page(Ok(rows(1, 20)), false);
+    assert!(state.tabs[0].cancel());
+    says(&mut state, "20 rows, then cancelled");
+    // its rows stay under a refusal, whose whole error is beside the query
+    let mut state = scanning("SCAN Movie");
+    state.tabs[0].show_scan_page(Ok(rows(1, 20)), false);
+    state.tabs[0].scan.take(ScanRead { pages: Vec::new(), refused: Some("Unauthorized".to_owned()) });
+    state.tabs[0].show_scan_page(Err("Server { code: Unauthorized }".to_owned()), true);
+    says(&mut state, "20 rows, then refused: Unauthorized");
+    assert!(state.tabs[0].error.is_some());
 }

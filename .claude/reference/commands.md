@@ -2441,8 +2441,13 @@ cargo test -p tmdb-dataset --test shoalctl_deletes
 # `space b` in the example above
 cargo test -p shoalctl --test sidebar
 cargo test -p tmdb-dataset --test shoalctl_sidebar
-# a scan's pages over a stub node that answers each with no rows (2026-12-23): when each says it came (item 502)
+# a scan's pages over a stub node that answers each with no rows (2026-12-23): when each says it came (item 502), and a
+# tab counting them
 cargo test -p shoalctl --test scan_pages
+# paging a scan in the grid (2026-12-23): when its next page is asked for, `G`, how it ended, and its progress line, whose
+# parts are unit tests
+cargo test -p shoalctl --test scan_view
+cargo test -p shoalctl --lib progress
 cargo test -p shoal-proto --features shql-complete,chrono --lib time::types
 # O177's A/B: the commit before (3504e64e) against O177 (0ac92531), both built as one codegen unit
 # (CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_TARGET_DIR=target-cgu1 in each worktree, one after the other) in

@@ -44,7 +44,13 @@ zero there. It has them now, the last as the longest of any of its tablets' scan
 
 ## Still open
 
-Nothing. A capture taken by a reader that never pauses reads the same as before, to within what the scan took to be polled.
+~~Nothing.~~ On a cluster `asked` is when the page's floors were held, which can be several of its reader's pauses before the page is
+sent, so `answered - asked` still held them there. Found the same day, by hand on three nodes. `asked` stays as it is, since an
+oracle reads its floors by it ([Resolved #411](cluster-scan-facts-and-streams.md)), and [`PageFacts`](code:shoal-client/src/client/scans.rs::PageFacts)
+has `sent` beside it, which a rate is made of. That the page waits to be sent at all is
+[O243](../optimizations.md#o243-a-page-a-scan-asks-ahead-is-not-sent-while-its-reader-is-paused).
+
+A capture taken by a reader that never pauses reads the same as before, to within what the scan took to be polled.
 
 ## Tests
 

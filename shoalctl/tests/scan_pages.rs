@@ -4,7 +4,10 @@
 //! The node answers every page of a scan with no rows, having read half of the tablets it was asked, so a scan is as many
 //! pages as its tablets halve into and reads the same on any machine.
 
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use deepsize2::DeepSizeOf;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::ShoalUnsortedTable;
 use shoal::client::Shoal;
@@ -17,6 +20,9 @@ use shoal::shared::protocol::scan::{CLIENT_CAP_SCANS, ScanAnswer, ScanEnded, Sca
 use shoal::shared::protocol::stream::CLIENT_CAP_STREAMS;
 use shoal::shared::protocol::{self, Flags, Header, MessageType};
 use shoal::traits::QuerySupport;
+use shoalctl::app::App;
+use shoalctl::components::{End, Paging};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -158,4 +164,29 @@ async fn a_page_answered_during_a_pause_says_when_it_came() {
         tokio::time::sleep(PAUSE).await;
     }
     assert!(longest < PAUSE / 2, "a page says it took {longest:?}, its reader's pause of {PAUSE:?} in it");
+}
+
+/// A scan a tab runs counts every page its node read, none of which has a row, and ends having read every tablet
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tab_counts_the_pages_its_node_read() {
+    let mut app = App::new(Arc::new(client().await));
+    let mut terminal = Terminal::new(TestBackend::new(100, 20)).expect("a terminal in memory");
+    let tab = &mut app.tabs.tabs[0];
+    tab.query = "SCAN Movie".to_owned();
+    tab.query_cursor = tab.query.len();
+    tab.completion.close();
+    app.handle_event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+    let ended = async {
+        while !app.tabs.tabs[0].scan.done {
+            app.step(&mut terminal).await.expect("failed to draw");
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), ended).await.expect("the scan never ended");
+    let tab = &app.tabs.tabs[0];
+    assert_eq!((tab.paging(), tab.error.as_ref()), (Paging::Ended(End::Done), None));
+    // one stream's 4,096 tablets halve into thirteen pages
+    let progress = &tab.scan.progress;
+    assert_eq!((progress.rows, progress.pages, progress.percent()), (0, 13, Some(100)));
+    let line = progress.line(100).expect("pages were read");
+    assert!(line.starts_with("100% · 0 rows · 13 pages · 0 rows/s · this node ×13"), "{line}");
 }

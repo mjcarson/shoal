@@ -21,6 +21,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::deletes::{DeleteState, Deletes};
 use super::edits::{CellEditor, Edit, EditState, Edits};
+use super::progress::{Progress, count};
 use super::value::ValueEditor;
 use crate::keymap::Action;
 
@@ -124,17 +125,28 @@ pub struct SelectedRow<'a> {
     pub values: Vec<(&'a str, &'a str)>,
 }
 
+/// Why a scan ended by itself
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum End {
+    /// It read everything it was asked to
+    Done,
+    /// It handed out as many rows as its `LIMIT`
+    Limit,
+    /// It was refused, as what this says
+    Refused(String),
+}
+
 /// Where the rows of a grid come from, and whether more will
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Paging {
     /// The rows are the whole of an answer
     Whole,
     /// A scan is running, and has another page to hand out
     Running,
-    /// A scan handed out its last row, or was refused
-    Ended,
-    /// A scan was stopped before its end
-    Stopped,
+    /// A scan ended, and why
+    Ended(End),
+    /// A scan was cancelled before its end
+    Cancelled,
 }
 
 /// Something said under a grid's rows, until the next thing is done to them
@@ -499,7 +511,17 @@ impl Grid {
         self.shape = Shape::Cell;
     }
 
-    /// Move the cursor, returning whether it was sent past the last row held
+    /// Whether the last row held is within a screen under a row, or above it
+    ///
+    /// # Arguments
+    ///
+    /// * `row` - The row's number
+    fn near_end(&self, row: u64) -> bool {
+        row > self.last() || self.last() - row < self.height as u64
+    }
+
+    /// Move the cursor, returning whether it was moved down to within a screen of the last row held, or was sent
+    /// past it
     ///
     /// # Arguments
     ///
@@ -509,27 +531,53 @@ impl Grid {
         // where the cursor would land were there rows and columns enough
         let row = self.cursor.row.saturating_add_signed(down);
         let column = self.cursor.column.saturating_add_signed(right);
-        let past = row > self.last();
+        let near = down > 0 && self.near_end(row);
         // held to the cells there are
         self.move_to(Spot {
             row: row.min(self.last()).max(self.first()),
             column: column.min(self.columns.len().saturating_sub(1)),
         });
-        past
+        near
     }
 
-    /// Move the rows on screen, carrying the cursor along at the edge, and return whether the last
-    /// row held is on screen
+    /// Move the cursor and the window by whole screens, returning what [`Grid::move_cursor`] does
+    ///
+    /// # Arguments
+    ///
+    /// * `down` - Whether they move down, rather than up
+    pub fn page(&mut self, down: bool) -> bool {
+        // the window goes as far as the cursor, so the cursor stays where it is on the screen
+        let screen = i64::try_from(self.height.max(1)).unwrap_or(i64::MAX);
+        let by = if down { screen } else { -screen };
+        self.top = self.top.saturating_add_signed(by).clamp(self.first(), self.furthest());
+        self.move_cursor(by, 0)
+    }
+
+    /// Move the cursor to the last row held
+    pub fn go_to_end(&mut self) {
+        self.move_to(Spot { row: self.last().max(self.first()), ..self.cursor });
+    }
+
+    /// Move the cursor to the first row held
+    pub fn go_to_start(&mut self) {
+        self.move_to(Spot { row: self.first(), ..self.cursor });
+    }
+
+    /// The furthest down the window goes, which has the last row at its foot
+    fn furthest(&self) -> u64 {
+        (self.last() + 1).saturating_sub(self.height.max(1) as u64).max(self.first())
+    }
+
+    /// Move the rows on screen, carrying the cursor along at the edge, and return whether they were moved down to
+    /// within a screen of the last row held
     ///
     /// # Arguments
     ///
     /// * `down` - The rows to move down by, or up if negative
     /// * `right` - The columns to move the cursor right by, or left if negative
     pub fn scroll(&mut self, down: i64, right: isize) -> bool {
-        // the furthest down the window goes is the last row at its foot
         let height = self.height.max(1) as u64;
-        let furthest = (self.last() + 1).saturating_sub(height).max(self.first());
-        self.top = self.top.saturating_add_signed(down).clamp(self.first(), furthest);
+        self.top = self.top.saturating_add_signed(down).clamp(self.first(), self.furthest());
         // the cursor stays where it is unless its row went off the screen
         let foot = (self.top + height - 1).min(self.last()).max(self.top);
         let row = self.cursor.row.clamp(self.top, foot);
@@ -538,7 +586,7 @@ impl Grid {
         if spot != self.cursor {
             self.move_to(spot);
         }
-        self.top >= furthest
+        down > 0 && self.near_end(foot)
     }
 
     /// Select whole rows: those the selection touches, or one more if it is of whole rows already
@@ -642,12 +690,22 @@ impl Grid {
     /// * `frame` - The frame to draw to
     /// * `area` - The pane to draw in
     /// * `title` - The pane's title
-    /// * `paging` - Whether more rows will come, which the last line says
+    /// * `paging` - Whether more rows will come, which the line under them says
+    /// * `progress` - How far the scan they come from has got, drawn under that where there is any
     /// * `border` - The colour of the pane's border
-    pub fn draw(&mut self, frame: &mut Frame, area: Rect, title: &str, paging: Paging, border: Color) {
-        // the border takes a line a side, and the header and the last line one each
-        let height = usize::from(area.height.saturating_sub(4));
+    pub fn draw(
+        &mut self,
+        frame: &mut Frame,
+        area: Rect,
+        title: &str,
+        paging: &Paging,
+        progress: &Progress,
+        border: Color,
+    ) {
         let inner = usize::from(area.width.saturating_sub(2));
+        let progress = progress.line(inner);
+        // the border takes a line a side, the header and the line under the rows one each, and progress one more
+        let height = usize::from(area.height.saturating_sub(4)).saturating_sub(usize::from(progress.is_some()));
         // the row numbers' column is as wide as the last number
         let gutter = self.last().to_string().len();
         let width = inner.saturating_sub(gutter);
@@ -714,6 +772,7 @@ impl Grid {
         let mut lines = vec![Line::from(head)];
         lines.append(&mut body);
         lines.push(self.last_line(paging));
+        lines.extend(progress.map(|progress| Line::styled(progress, dim())));
         let block = Block::default()
             .borders(Borders::ALL)
             .title(title.to_owned())
@@ -726,7 +785,7 @@ impl Grid {
     /// # Arguments
     ///
     /// * `paging` - Whether more rows will come
-    fn last_line(&self, paging: Paging) -> Line<'static> {
+    fn last_line(&self, paging: &Paging) -> Line<'static> {
         let problem = Style::default().fg(Color::Red);
         // a cell being edited says what its field takes, and what is wrong with what was typed
         if let Some(editor) = &self.editor {
@@ -767,21 +826,20 @@ impl Grid {
     /// # Arguments
     ///
     /// * `paging` - Whether more rows will come
-    fn footer(&self, paging: Paging) -> String {
+    fn footer(&self, paging: &Paging) -> String {
         // every row handed out is counted, held or not
-        let total = match self.last() {
-            1 => "1 row".to_owned(),
-            total => format!("{total} rows"),
-        };
+        let total = count(self.last(), "row");
         let mut footer = match paging {
             Paging::Whole => total,
-            Paging::Running => format!("{total} so far, move down past the last for the next page"),
-            Paging::Ended => format!("{total}, the scan has ended"),
-            Paging::Stopped => format!("{total}, the scan was stopped"),
+            Paging::Running => format!("{total} so far, more as you move down"),
+            Paging::Ended(End::Done) => format!("{total}, everything was read"),
+            Paging::Ended(End::Limit) => format!("{total}, its LIMIT was reached"),
+            Paging::Ended(End::Refused(name)) => format!("{total}, then refused: {name}"),
+            Paging::Cancelled => format!("{total}, then cancelled"),
         };
         // and those let go are said, since the first row drawn is no longer the first
         if self.dropped > 0 {
-            footer.push_str(&format!(" (the first {} are no longer kept)", self.dropped));
+            footer.push_str(&format!(" ({} no longer kept)", count(self.dropped, "earlier row")));
         }
         footer
     }

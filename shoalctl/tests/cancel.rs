@@ -19,7 +19,7 @@ use shoal::shared::protocol::stream::CLIENT_CAP_STREAMS;
 use shoal::shared::protocol::{self, Flags, Header, MessageType};
 use shoal::traits::QuerySupport;
 use shoalctl::app::{App, QueryResult};
-use shoalctl::components::Grid;
+use shoalctl::components::{Grid, ScanRead};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -348,7 +348,7 @@ async fn a_cancelled_aggregate_stops_its_fold_and_shows_no_total() {
     assert!(drawn(&mut app).contains("scanning Movie was cancelled after"));
     // a total sent as the key was pressed is dropped
     let id = app.tabs.tabs[0].id;
-    app.handle_scan_page(id, &flag, Ok(vec![vec!["42".to_owned()]]), true);
+    app.handle_scan_page(id, &flag, Ok(vec![vec!["42".to_owned()]]), ScanRead::default(), true);
     assert!(app.tabs.tabs[0].grid.is_none());
     assert!(drawn(&mut app).contains("scanning Movie was cancelled after"));
 }
@@ -558,7 +558,7 @@ async fn an_idle_ui_is_sent_no_tick() {
         "{screen}"
     );
     assert!(
-        screen.contains("Alien") && screen.contains("1 row, the scan was stopped"),
+        screen.contains("Alien") && screen.contains("1 row, then cancelled"),
         "{screen}"
     );
 }

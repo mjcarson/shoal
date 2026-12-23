@@ -11,11 +11,13 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
+use shoal::client::scans::{PageFacts, Scan};
 use shoal::client::{Errors, ListedObject, SendOptions, Shoal};
-use shoal::shared::identity::BucketId;
+use shoal::shared::identity::{BucketId, NodeId};
 use shoal::shared::protocol::read::ReadLevel;
 use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole, ParsedWrite, TypeValidator, WriteField};
 use shoal::traits::QuerySupport;
+use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -45,6 +47,7 @@ mod form;
 mod grid;
 mod log_view;
 mod preview;
+mod progress;
 mod query_bar;
 mod round;
 mod running;
@@ -62,9 +65,10 @@ pub use download::{DownloadPrompt, Picked, PickedObject, PromptKeys};
 pub use edits::{CellEditor, Edit, EditOutcome, EditState, EditedRow, Edits, read_debug, select_row};
 pub use error::{ErrorBar, QueryError};
 pub use form::{Form, FormField};
-pub use grid::{COLUMN_CAP, CellKind, Column, Grid, Note, Paging, SCAN_VIEW_ROWS, SelectedRow, Selection, Shape, Written};
+pub use grid::{COLUMN_CAP, CellKind, Column, End, Grid, Note, Paging, SCAN_VIEW_ROWS, SelectedRow, Selection, Shape, Written};
 pub use log_view::LogView;
 pub use preview::{PREVIEW_BOUND, Preview, PreviewKeys, Previewed};
+pub use progress::{PageRead, Progress};
 pub use query_bar::{QueryLayout, QueryRow, TabQueryBar, layout_query};
 pub use typed::TypedText;
 pub use upload::{UploadKeys, UploadPreview, UploadPrompt};
@@ -127,6 +131,23 @@ pub struct ScanView {
     pub task: Option<AbortHandle>,
     /// When what is being waited for was asked: an answer, a total or a page. None while nothing is
     pub since: Option<Instant>,
+    /// How far it has got
+    pub progress: Progress,
+    /// The rows its statement's `LIMIT` holds it to, if it has one
+    limit: Option<u64>,
+    /// What it was refused as, once it is
+    refused: Option<String>,
+    /// Whether the cursor goes to the new last row once the next page is in, since it was sent to the last there was
+    following: bool,
+}
+
+/// What a scan's task read since it last said so
+#[derive(Debug, Clone, Default)]
+pub struct ScanRead {
+    /// Each page
+    pub pages: Vec<PageRead>,
+    /// What the scan was refused as, if that is how it ended
+    pub refused: Option<String>,
 }
 
 impl ScanView {
@@ -148,6 +169,7 @@ impl ScanView {
         // whatever it already sent is dropped by this
         self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
         self.since = None;
+        self.following = false;
         // a task that has ended is left as it is
         if let Some(task) = self.task.take() {
             task.abort();
@@ -165,6 +187,27 @@ impl ScanView {
         }
     }
 
+    /// Take in what the scan's task read
+    ///
+    /// # Arguments
+    ///
+    /// * `read` - What it read
+    pub fn take(&mut self, read: ScanRead) {
+        read.pages.into_iter().for_each(|page| self.progress.take(page));
+        if read.refused.is_some() {
+            self.refused = read.refused;
+        }
+    }
+
+    /// Why the scan ended by itself, once it has
+    fn end(&self) -> End {
+        match (&self.refused, self.limit) {
+            (Some(name), _) => End::Refused(name.clone()),
+            (None, Some(limit)) if self.progress.rows >= limit => End::Limit,
+            (None, _) => End::Done,
+        }
+    }
+
     /// Whether a scan is running and has more to hand out
     pub fn running(&self) -> bool {
         !self.done && self.alive.load(std::sync::atomic::Ordering::SeqCst)
@@ -174,59 +217,176 @@ impl ScanView {
 /// How long a scan's task waits between looks at whether its view wants another page
 const SCAN_VIEW_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// How long pages that hand out no row are gathered for between two posts of how far their scan has got
+const PROGRESS_POST: Duration = Duration::from_millis(100);
+
+/// What a tab's scan is sent to its app through, a page at a time
+struct Pager<S: QuerySupport> {
+    /// The client it reads through, which knows its nodes' addresses
+    shoal: Arc<Shoal<S>>,
+    /// The tab the pages are shown in
+    tab_id: Uuid,
+    /// The tab's view of the scan: whether it is still wanted, and how many pages are
+    view: ScanView,
+    /// Where the pages go
+    app_tx: AsyncSender<AppEvent<S>>,
+    /// The address of each node a page came from
+    nodes: HashMap<NodeId, String>,
+    /// What was read and not sent yet
+    read: ScanRead,
+    /// When any of it last was
+    posted: Instant,
+}
+
+impl<S: QuerySupport> Pager<S> {
+    /// What sends a scan's pages to a tab
+    ///
+    /// # Arguments
+    ///
+    /// * `shoal` - The client it reads through
+    /// * `tab_id` - The tab
+    /// * `view` - The tab's view of the scan
+    /// * `app_tx` - Where the pages go
+    fn new(shoal: Arc<Shoal<S>>, tab_id: Uuid, view: ScanView, app_tx: AsyncSender<AppEvent<S>>) -> Self {
+        let (nodes, read, posted) = (HashMap::new(), ScanRead::default(), Instant::now());
+        Pager { shoal, tab_id, view, app_tx, nodes, read, posted }
+    }
+
+    /// Count a page its scan read
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - The rows it handed the scan
+    /// * `facts` - What it was
+    fn count(&mut self, rows: u64, facts: &PageFacts) {
+        let node = match facts.node {
+            // a standalone node's pages name none
+            None => "this node".to_owned(),
+            Some(node) => self.nodes.entry(node).or_insert_with(|| address_of(&self.shoal, node)).clone(),
+        };
+        self.read.pages.push(PageRead::of(node, rows, facts));
+    }
+
+    /// Send a page of the scan, or what ended it, with what was read since the last, false once nobody takes it
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - The page's rows, or why the scan was refused
+    /// * `done` - Whether the scan has ended
+    async fn send(&mut self, rows: Result<Vec<Vec<String>>, Errors>, done: bool) -> bool {
+        let rows = rows.map_err(|error| {
+            self.read.refused = Some(progress::named(&error));
+            format!("{error:?}")
+        });
+        let (tab_id, alive, read) = (self.tab_id, self.view.alive.clone(), std::mem::take(&mut self.read));
+        self.posted = Instant::now();
+        self.app_tx.send(AppEvent::ScanPage { tab_id, alive, rows, read, done }).await.is_ok()
+    }
+
+    /// Say how far the scan has got where its pages hand out no row, as often as is worth a draw
+    async fn progress(&mut self) {
+        if self.posted.elapsed() < PROGRESS_POST {
+            return;
+        }
+        let (tab_id, alive, read) = (self.tab_id, self.view.alive.clone(), std::mem::take(&mut self.read));
+        self.posted = Instant::now();
+        // a tab that is gone ends this task, so nobody has to be told
+        let _ = self.app_tx.send(AppEvent::ScanProgress { tab_id, alive, read }).await;
+    }
+
+    /// Wait until the view asks for a page past those it was sent, false once it wants none
+    ///
+    /// # Arguments
+    ///
+    /// * `served` - How many pages it was sent
+    async fn wanted(&self, served: u64) -> bool {
+        loop {
+            if !self.view.alive.load(std::sync::atomic::Ordering::SeqCst) {
+                return false;
+            }
+            // the first page is asked for by the query itself
+            if served == 0 || self.view.wanted.load(std::sync::atomic::Ordering::SeqCst) >= served {
+                return true;
+            }
+            tokio::time::sleep(SCAN_VIEW_POLL).await;
+        }
+    }
+
+    /// Show a running scan's or listing's pages: one, then another each time the view asks, until it ends
+    /// or is stopped; a stopped one is dropped here, which cancels the pages it has in flight
+    ///
+    /// # Arguments
+    ///
+    /// * `running` - The scan, started
+    async fn show(&mut self, mut running: Scan<'_, S, Vec<String>>)
+    where
+        S: Send + Sync + 'static,
+    {
+        let mut served = 0u64;
+        while self.wanted(served).await {
+            match running.next_page_with_facts().await {
+                None => {
+                    self.send(Ok(Vec::new()), true).await;
+                    return;
+                }
+                Some(Err(error)) => {
+                    self.send(Err(error), true).await;
+                    return;
+                }
+                Some(Ok((rows, facts))) => {
+                    self.count(rows.len() as u64, &facts);
+                    // a page of no rows is not worth a scroll: the next is asked for at once
+                    if rows.is_empty() {
+                        self.progress().await;
+                        continue;
+                    }
+                    // a scan whose limit this page met has nothing more to ask
+                    let done = running.is_done();
+                    if !self.send(Ok(rows), done).await || done {
+                        return;
+                    }
+                    served += 1;
+                }
+            }
+        }
+    }
+}
+
+/// The address clients reach a node at, or its id where the topology does not have it
+///
+/// # Arguments
+///
+/// * `shoal` - The client, which holds the topology
+/// * `node` - The node
+fn address_of<S: QuerySupport>(shoal: &Shoal<S>, node: NodeId) -> String {
+    let members = shoal.topology().map(|topology| topology.members).unwrap_or_default();
+    members.into_iter().find(|member| member.node == node).map_or_else(|| node.to_string(), |member| member.client)
+}
+
 /// Run a tab's scan: a page, then another each time the view asks, until it ends or is stopped
 ///
 /// # Arguments
 ///
-/// * `shoal` - The client to scan through
-/// * `tab_id` - The tab the pages are shown in
+/// * `pager` - What sends its pages to the tab
 /// * `scan` - The scan, as SHQL parsed it
-/// * `view` - The tab's view of it: whether it is still wanted, and how many pages are
-/// * `app_tx` - Where the pages go
-async fn run_scan<S>(
-    shoal: Arc<Shoal<S>>,
-    tab_id: Uuid,
-    scan: shoal::shared::queries::ShqlScan,
-    view: ScanView,
-    app_tx: AsyncSender<AppEvent<S>>,
-) where
+async fn run_scan<S>(mut pager: Pager<S>, scan: shoal::shared::queries::ShqlScan)
+where
     S: QuerySupport + Send + Sync + 'static,
 {
-    // one page of the scan sent to the app
-    let send = |rows: Result<Vec<Vec<String>>, String>, done: bool| {
-        let (app_tx, alive) = (app_tx.clone(), view.alive.clone());
-        async move {
-            app_tx
-                .send(AppEvent::ScanPage {
-                    tab_id,
-                    alive,
-                    rows,
-                    done,
-                })
-                .await
-                .is_ok()
-        }
-    };
+    let shoal = pager.shoal.clone();
     // an aggregate is folded whole and drawn as one row of its total (F156)
     if let Some(aggregate) = scan.aggregate.clone() {
         let total = match shoal.aggregate_shql(scan).start().await {
             Ok(mut running) => running.total().await,
             Err(error) => Err(error),
         };
-        match total {
-            Ok(total) => send(Ok(vec![aggregate.row(&total)]), true).await,
-            Err(error) => send(Err(format!("{error:?}")), true).await,
-        };
+        pager.send(total.map(|total| vec![aggregate.row(&total)]), true).await;
         return;
     }
-    let running = match shoal.scan_shql(scan).start().await {
-        Ok(running) => running,
-        Err(error) => {
-            send(Err(format!("{error:?}")), true).await;
-            return;
-        }
-    };
-    show_pages(running, &view, send).await;
+    match shoal.scan_shql(scan).start().await {
+        Ok(running) => pager.show(running).await,
+        Err(error) => drop(pager.send(Err(error), true).await),
+    }
 }
 
 /// Run a tab's listing of a bucket: a page of its objects, then another each time the view asks,
@@ -234,43 +394,17 @@ async fn run_scan<S>(
 ///
 /// # Arguments
 ///
-/// * `shoal` - The client to list through
-/// * `tab_id` - The tab the pages are shown in
+/// * `pager` - What sends its pages to the tab
 /// * `list` - The listing, as SHQL parsed it
-/// * `view` - The tab's view of it: whether it is still wanted, and how many pages are
-/// * `app_tx` - Where the pages go
-async fn run_list<S>(
-    shoal: Arc<Shoal<S>>,
-    tab_id: Uuid,
-    list: shoal::shared::queries::ShqlList,
-    view: ScanView,
-    app_tx: AsyncSender<AppEvent<S>>,
-) where
+async fn run_list<S>(mut pager: Pager<S>, list: shoal::shared::queries::ShqlList)
+where
     S: QuerySupport + Send + Sync + 'static,
 {
-    // one page of the listing sent to the app, as a scan's is
-    let send = |rows: Result<Vec<Vec<String>>, String>, done: bool| {
-        let (app_tx, alive) = (app_tx.clone(), view.alive.clone());
-        async move {
-            app_tx
-                .send(AppEvent::ScanPage {
-                    tab_id,
-                    alive,
-                    rows,
-                    done,
-                })
-                .await
-                .is_ok()
-        }
-    };
-    let running = match shoal.list_shql(list).start().await {
-        Ok(running) => running,
-        Err(error) => {
-            send(Err(format!("{error:?}")), true).await;
-            return;
-        }
-    };
-    show_pages(running, &view, send).await;
+    let shoal = pager.shoal.clone();
+    match shoal.list_shql(list).start().await {
+        Ok(running) => pager.show(running).await,
+        Err(error) => drop(pager.send(Err(error), true).await),
+    }
 }
 
 /// How long a listing being browsed gathers objects for between two posts of them to its tree
@@ -363,30 +497,13 @@ const ORDERED_VIEW_PAGE: usize = 200;
 ///
 /// # Arguments
 ///
-/// * `shoal` - The client
-/// * `tab_id` - The tab
+/// * `pager` - What sends its pages to the tab
 /// * `query` - The statement, bound again on this task
-/// * `view` - The tab's view of it
-/// * `app_tx` - Where its pages go
-async fn run_ordered<S>(shoal: Arc<Shoal<S>>, tab_id: Uuid, query: String, view: ScanView, app_tx: AsyncSender<AppEvent<S>>)
+async fn run_ordered<S>(mut pager: Pager<S>, query: String)
 where
     S: QuerySupport + Send + Sync + 'static,
 {
-    // one page of the scan sent to the app, as a scan's is
-    let send = |rows: Result<Vec<Vec<String>>, String>, done: bool| {
-        let (app_tx, alive) = (app_tx.clone(), view.alive.clone());
-        async move {
-            app_tx
-                .send(AppEvent::ScanPage {
-                    tab_id,
-                    alive,
-                    rows,
-                    done,
-                })
-                .await
-                .is_ok()
-        }
-    };
+    let shoal = pager.shoal.clone();
     let started = match shoal.ordered_text(&query) {
         Ok((ordered, _)) => ordered.start().await,
         Err(error) => Err(error),
@@ -394,91 +511,33 @@ where
     let mut running = match started {
         Ok(running) => running,
         Err(error) => {
-            send(Err(format!("{error:?}")), true).await;
+            pager.send(Err(error), true).await;
             return;
         }
     };
-    // a page, then another each time the view asks, until it ends or is stopped
+    // what it shows is merged from its tablets' own pages, which are what its progress counts
+    running.keep_page_facts();
     let mut served = 0u64;
-    loop {
-        match running.next_page(ORDERED_VIEW_PAGE).await {
+    while pager.wanted(served).await {
+        let page = running.next_page(ORDERED_VIEW_PAGE).await;
+        for read in running.take_page_facts() {
+            pager.count(read.rows, &read.facts);
+        }
+        match page {
             None => {
-                send(Ok(Vec::new()), true).await;
+                pager.send(Ok(Vec::new()), true).await;
                 return;
             }
             Some(Err(error)) => {
-                send(Err(format!("{error:?}")), true).await;
+                pager.send(Err(error), true).await;
                 return;
             }
             Some(Ok(rows)) => {
-                if !send(Ok(rows), false).await {
+                if !pager.send(Ok(rows), false).await {
                     return;
                 }
                 served += 1;
             }
-        }
-        loop {
-            if !view.alive.load(std::sync::atomic::Ordering::SeqCst) {
-                return;
-            }
-            if view.wanted.load(std::sync::atomic::Ordering::SeqCst) >= served {
-                break;
-            }
-            tokio::time::sleep(SCAN_VIEW_POLL).await;
-        }
-    }
-}
-
-/// Show a running scan's or listing's pages: one, then another each time the view asks, until it ends
-/// or is stopped; a stopped one is dropped here, which cancels the pages it has in flight
-///
-/// # Arguments
-///
-/// * `running` - The scan, started
-/// * `view` - The tab's view of it
-/// * `send` - What sends a page to the app, false once nobody takes them
-async fn show_pages<S, F, Fut>(
-    mut running: shoal::client::scans::Scan<'_, S, Vec<String>>,
-    view: &ScanView,
-    send: F,
-) where
-    S: QuerySupport + Send + Sync + 'static,
-    F: Fn(Result<Vec<Vec<String>>, String>, bool) -> Fut,
-    Fut: std::future::Future<Output = bool>,
-{
-    // the first page is asked for by the query itself
-    let mut served = 0u64;
-    loop {
-        match running.next_page().await {
-            None => {
-                send(Ok(Vec::new()), true).await;
-                return;
-            }
-            Some(Err(error)) => {
-                send(Err(format!("{error:?}")), true).await;
-                return;
-            }
-            Some(Ok(rows)) => {
-                // a page of no rows is not worth a scroll: the next is asked for at once
-                let empty = rows.is_empty();
-                if !empty {
-                    if !send(Ok(rows), false).await {
-                        return;
-                    }
-                    served += 1;
-                }
-            }
-        }
-        // wait until the view asks for more; a stopped scan is dropped here, which cancels the
-        // pages it has in flight
-        loop {
-            if !view.alive.load(std::sync::atomic::Ordering::SeqCst) {
-                return;
-            }
-            if served == 0 || view.wanted.load(std::sync::atomic::Ordering::SeqCst) >= served {
-                break;
-            }
-            tokio::time::sleep(SCAN_VIEW_POLL).await;
         }
     }
 }
@@ -858,7 +917,9 @@ impl<S: QuerySupport> Tab<S> {
             Some(aggregate) => Grid::of_aggregate(&aggregate.headings),
             None => Grid::of_table(&scan.headers, S::table_fields(scan.table_name)).named(scan.table_name),
         };
-        self.open(grid, format!("scanning {}...", scan.table_name));
+        self.open(grid, format!("scanning {}...", scan.table_name), scan.limit);
+        // it reads every tablet, so what is left of it can be told
+        self.scan.progress = Progress::of_every_tablet();
     }
 
     /// Start showing a listing of a bucket ([F160](../../../docs/src/features/shql-list.md))
@@ -867,7 +928,8 @@ impl<S: QuerySupport> Tab<S> {
     ///
     /// * `list` - The listing, as SHQL bound it
     pub fn open_list(&mut self, list: &shoal::shared::queries::ShqlList) {
-        self.open(Grid::of_listing(), format!("listing {}...", list.bucket_name));
+        self.open(Grid::of_listing(), format!("listing {}...", list.bucket_name), list.limit);
+        self.scan.progress = Progress::of_every_tablet();
     }
 
     /// Start browsing a bucket as a tree of its objects' paths
@@ -1084,7 +1146,7 @@ impl<S: QuerySupport> Tab<S> {
     /// * `ordered` - The scan, as SHQL bound it
     pub fn open_ordered(&mut self, ordered: &shoal::shared::queries::ShqlOrdered) {
         let grid = Grid::of_table(&ordered.headers, S::table_fields(ordered.table_name)).named(ordered.table_name);
-        self.open(grid, format!("reading {} in order...", ordered.table_name));
+        self.open(grid, format!("reading {} in order...", ordered.table_name), ordered.limit);
     }
 
     /// Start showing a scan, the rows before it left up until its first page
@@ -1093,8 +1155,10 @@ impl<S: QuerySupport> Tab<S> {
     ///
     /// * `grid` - The grid its pages go in
     /// * `waiting` - What to say until the first comes
-    fn open(&mut self, grid: Grid, waiting: String) {
+    /// * `limit` - The rows its statement's `LIMIT` holds it to, if it has one
+    fn open(&mut self, grid: Grid, waiting: String, limit: Option<u64>) {
         self.wait(waiting);
+        self.scan.limit = limit;
         self.opening = Some(Opening::Grid(grid.capped()));
     }
 
@@ -1415,7 +1479,12 @@ impl<S: QuerySupport> Tab<S> {
                 let sending = self.sending().filter(|_| self.scan.since.is_none()).map(|(_, said)| said);
                 let paging = if self.browser.is_some() { "reading the listing..." } else { "reading the next page..." };
                 let what = self.waiting().or(sending.as_deref()).unwrap_or(paging);
-                format!("Results ({what} {} {})", running::spinner(ran), running::time(ran))
+                // pages that hand out no row are all there is to say of a scan until one does
+                let read = match self.scan.progress.pages {
+                    pages if pages > 0 && self.scan.pages == 0 => format!(" {} read", progress::count(pages, "page")),
+                    _ => String::new(),
+                };
+                format!("Results ({what}{read} {} {})", running::spinner(ran), running::time(ran))
             }
             (None, None) => "Results".to_owned(),
         }
@@ -1461,8 +1530,15 @@ impl<S: QuerySupport> Tab<S> {
                     self.browser = None;
                 }
                 self.waiting = false;
+                self.scan.progress.rows += rows.len() as u64;
+                // a cursor sent to the end goes on to the new one, unless the keys are somewhere else by now
+                let follows = std::mem::take(&mut self.scan.following) && self.rows_preview.is_none() && self.form.is_none();
                 if let Some(grid) = &mut self.grid {
                     grid.push(rows);
+                    // which asks for no page itself, or the scan would be read to its end by nobody
+                    if follows && grid.editor.is_none() {
+                        grid.go_to_end();
+                    }
                 }
                 self.scan.pages += 1;
                 self.error = None;
@@ -1479,11 +1555,11 @@ impl<S: QuerySupport> Tab<S> {
         if self.scan.pages == 0 {
             Paging::Whole
         } else if self.scan.done {
-            Paging::Ended
+            Paging::Ended(self.scan.end())
         } else if self.scan.running() {
             Paging::Running
         } else {
-            Paging::Stopped
+            Paging::Cancelled
         }
     }
 
@@ -2121,13 +2197,8 @@ where
                 return;
             }
             self.open_list(&list);
-            let pages = run_list::<S>(
-                shoal.clone(),
-                self.id,
-                list,
-                self.scan.clone(),
-                app_tx.clone(),
-            );
+            let pager = Pager::new(shoal.clone(), self.id, self.scan.clone(), app_tx.clone());
+            let pages = run_list::<S>(pager, list);
             self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
             return;
         }
@@ -2141,13 +2212,8 @@ where
                 }
             };
             self.open_ordered(&ordered);
-            let pages = run_ordered::<S>(
-                shoal.clone(),
-                self.id,
-                self.query.clone(),
-                self.scan.clone(),
-                app_tx.clone(),
-            );
+            let pager = Pager::new(shoal.clone(), self.id, self.scan.clone(), app_tx.clone());
+            let pages = run_ordered::<S>(pager, self.query.clone());
             self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
             return;
         }
@@ -2161,13 +2227,8 @@ where
                 }
             };
             self.open_scan(&scan);
-            let pages = run_scan::<S>(
-                shoal.clone(),
-                self.id,
-                scan,
-                self.scan.clone(),
-                app_tx.clone(),
-            );
+            let pager = Pager::new(shoal.clone(), self.id, self.scan.clone(), app_tx.clone());
+            let pages = run_scan::<S>(pager, scan);
             self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
             return;
         }
@@ -2566,6 +2627,7 @@ where
                         tab_id,
                         alive,
                         rows: Err(said),
+                        read: ScanRead { refused: Some("shoalctl failed".to_owned()), ..ScanRead::default() },
                         done: true,
                     })
                     .await;
@@ -3222,6 +3284,8 @@ where
             if let Some(grid) = &mut tab.grid {
                 grid.note = None;
             }
+            // and so was sending the cursor to the end
+            tab.scan.following = false;
         }
         match action {
             // drop the last edit staged
@@ -3235,6 +3299,21 @@ where
             Action::MoveUp => self.move_cursor(-1, 0),
             Action::MoveLeft => self.move_cursor(0, -1),
             Action::MoveRight => self.move_cursor(0, 1),
+            Action::PageDown | Action::PageUp => self.jump(|grid| grid.page(action == Action::PageDown)),
+            Action::GoToStart => self.jump(|grid| {
+                grid.go_to_start();
+                false
+            }),
+            Action::GoToEnd => {
+                self.jump(|grid| {
+                    grid.go_to_end();
+                    true
+                });
+                // the last row there is now is not the last once the page this asked for is in
+                if let Some(tab) = self.get_active_mut() {
+                    tab.scan.following = tab.scan.running();
+                }
+            }
             // scroll whatever is shown
             Action::ScrollDown => self.scroll(1, 0),
             Action::ScrollUp => self.scroll(-1, 0),
@@ -3286,13 +3365,20 @@ where
             browser.move_cursor(isize::try_from(down).unwrap_or(isize::MAX));
             return;
         }
-        // text has no cells to move over
-        let Some((grid, scan)) = self.get_active_mut().and_then(|tab| Some((tab.grid.as_mut()?, &mut tab.scan))) else {
-            return;
-        };
-        // a scan's next page is asked for as the cursor is moved past the last row there is
-        if grid.move_cursor(down, right) {
-            scan.more();
+        // text has no cells to move over, and a scan's next page is asked for as the cursor nears the last row there is
+        self.jump(|grid| grid.move_cursor(down, right));
+    }
+
+    /// Move the cursor over the active tab's grid some way of its own, asking its scan for the next page if that
+    /// says it came near the end
+    ///
+    /// # Arguments
+    ///
+    /// * `go` - What moves it
+    fn jump(&mut self, go: impl FnOnce(&mut Grid) -> bool) {
+        let Some(tab) = self.get_active_mut() else { return };
+        if tab.grid.as_mut().is_some_and(go) {
+            tab.scan.more();
         }
     }
 
@@ -3337,9 +3423,10 @@ where
         }
         // a grid moves its window over its rows
         if let Some(grid) = &mut tab.grid {
-            let at_end = grid.scroll(i64::from(dy), isize::from(dx.signum()));
-            // a scan's next page is asked for as the window reaches the end of what there is
-            if dy > 0 && at_end {
+            // a cursor sent to the end was carried off it by this
+            tab.scan.following = false;
+            // a scan's next page is asked for as the window nears the end of what there is
+            if grid.scroll(i64::from(dy), isize::from(dx.signum())) {
                 tab.scan.more();
             }
             return;

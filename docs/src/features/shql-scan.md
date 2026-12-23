@@ -72,9 +72,11 @@ A query tab whose line begins with `SCAN` runs a scan instead of a query
 
 - The scan runs on a task of its own. It asks one page, sends it to the app, and waits.
 - The tab draws every row handed out so far as one table, with a last line saying how many rows
-  there are and whether the scan has ended.
-- Scrolling down to the end of what is drawn asks for the next page.
-- A page with no rows is not shown and not waited on: the next is asked at once.
+  there are and whether the scan has ended. ~~No more than that~~ Since 2026-12-23 it says why it ended, and [a line under
+  it](../operations/shoalctl.md#paging-a-scan) how far the scan has got and how fast.
+- ~~Scrolling down to the end of what is drawn asks for the next page.~~ Coming within a screen of its last row does, since
+  2026-12-23.
+- A page with no rows is not shown and not waited on: the next is asked at once, and it is counted.
 - Running another query in the tab, or closing it, stops the scan. Its task drops the scan, which
   cancels the pages it has in flight. ~~The task looked only between its pages, so a page in flight was
   waited for first.~~ Since 2026-12-22 the task is ended where it waits, and `Ctrl-c` stops it too

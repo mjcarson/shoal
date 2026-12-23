@@ -115,8 +115,19 @@ pub enum AppEvent<S: QuerySupport> {
         alive: std::sync::Arc<std::sync::atomic::AtomicBool>,
         /// The page's rows, each as its values, or the refusal that ended the scan
         rows: Result<Vec<Vec<String>>, String>,
+        /// What its node's pages were since the last of these, and what the scan was refused as
+        read: components::ScanRead,
         /// Whether the scan has ended
         done: bool,
+    },
+    /// Pages of a scan that handed out no row, so there is nothing of them to show but how far it has got
+    ScanProgress {
+        /// The tab
+        tab_id: Uuid,
+        /// The scan's own flag
+        alive: Arc<std::sync::atomic::AtomicBool>,
+        /// What the pages were
+        read: components::ScanRead,
     },
     /// Objects of a bucket a tab browses, or why its listing ended
     BucketPage {

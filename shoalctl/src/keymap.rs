@@ -80,6 +80,10 @@ actions! {
     MoveUp, "move_up", "Move up a row";
     MoveLeft, "move_left", "Move left a column";
     MoveRight, "move_right", "Move right a column";
+    PageDown, "page_down", "Move down a screen";
+    PageUp, "page_up", "Move up a screen";
+    GoToEnd, "go_to_end", "Go to the last row, and a scan's next page";
+    GoToStart, "go_to_start", "Go to the first row";
     ToggleSelecting, "toggle_selecting", "Enter or leave select mode";
     SelectRow, "select_row", "Select the row, then the next";
     WidenToRows, "widen_to_rows", "Widen the selection to whole rows";
@@ -592,6 +596,10 @@ const VIM: &[PresetBinding] = &[
     (Context::Grid, Action::MoveUp, &["k", "up"]),
     (Context::Grid, Action::MoveLeft, &["h", "left"]),
     (Context::Grid, Action::MoveRight, &["l", "right"]),
+    (Context::Grid, Action::PageDown, &["ctrl-f", "pagedown"]),
+    (Context::Grid, Action::PageUp, &["ctrl-b", "pageup"]),
+    (Context::Grid, Action::GoToEnd, &["G", "g e"]),
+    (Context::Grid, Action::GoToStart, &["g g"]),
     (Context::Grid, Action::ToggleSelecting, &["v"]),
     (Context::Grid, Action::SelectRow, &["x"]),
     (Context::Grid, Action::WidenToRows, &["X"]),
@@ -638,6 +646,10 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Grid, Action::MoveUp, &["up"]),
     (Context::Grid, Action::MoveLeft, &["left"]),
     (Context::Grid, Action::MoveRight, &["right"]),
+    (Context::Grid, Action::PageDown, &["pagedown"]),
+    (Context::Grid, Action::PageUp, &["pageup"]),
+    (Context::Grid, Action::GoToEnd, &["ctrl-end"]),
+    (Context::Grid, Action::GoToStart, &["ctrl-home"]),
     (Context::Grid, Action::ToggleSelecting, &["space v"]),
     (Context::Grid, Action::SelectRow, &["space r"]),
     (Context::Grid, Action::WidenToRows, &["space R"]),

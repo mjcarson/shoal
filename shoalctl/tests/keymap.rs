@@ -334,6 +334,11 @@ fn every_key_handled_today_reaches_its_action() {
         (Context::Grid, Left, none, Action::MoveLeft),
         (Context::Grid, Char('l'), none, Action::MoveRight),
         (Context::Grid, Right, none, Action::MoveRight),
+        (Context::Grid, Char('f'), control, Action::PageDown),
+        (Context::Grid, PageDown, none, Action::PageDown),
+        (Context::Grid, Char('b'), control, Action::PageUp),
+        (Context::Grid, PageUp, none, Action::PageUp),
+        (Context::Grid, Char('G'), KeyModifiers::SHIFT, Action::GoToEnd),
         (Context::Grid, Char('v'), none, Action::ToggleSelecting),
         (Context::Grid, Char('x'), none, Action::SelectRow),
         (
@@ -732,6 +737,34 @@ async fn gn_and_gp_move_between_tabs() {
     // and the key after that is read afresh
     keys(&mut app, "q").await;
     assert!(app.quitting());
+}
+
+/// Over rows, `g g` and `g e` go to the first and the last of them and `g n` still to the next tab, and the plain
+/// preset goes there and a screen at a time by keys of its own
+#[tokio::test]
+async fn the_ends_of_the_rows_are_a_key_away() {
+    let row = |app: &App<KeyDbClient>| app.tabs.tabs[0].grid.as_ref().expect("a tab of rows").cursor().0;
+    let mut app = over_rows(Keymap::default()).await;
+    let last = app.tabs.tabs[0].grid.as_ref().expect("a tab of rows").last();
+    assert!(last > 1);
+    keys(&mut app, "ge").await;
+    assert_eq!(row(&app), last);
+    keys(&mut app, "gg").await;
+    assert_eq!(row(&app), 1);
+    keys(&mut app, "ngp").await;
+    assert_eq!(app.tabs.active, 0);
+    keys(&mut app, "gn").await;
+    assert_eq!(app.tabs.active, 1);
+    let plain = Keymap::new(&KeysConfig { preset: Some(Preset::Plain), ..KeysConfig::default() }).expect("a preset");
+    let mut app = over_rows(plain).await;
+    press(&mut app, KeyCode::End, KeyModifiers::CONTROL).await;
+    assert_eq!(row(&app), last);
+    press(&mut app, KeyCode::Home, KeyModifiers::CONTROL).await;
+    assert_eq!(row(&app), 1);
+    press(&mut app, KeyCode::PageDown, KeyModifiers::NONE).await;
+    assert!(row(&app) > 1);
+    press(&mut app, KeyCode::PageUp, KeyModifiers::NONE).await;
+    assert_eq!(row(&app), 1);
 }
 
 /// The key press a listed key is, by the name the overlay gives it

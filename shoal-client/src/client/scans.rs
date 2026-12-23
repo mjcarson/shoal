@@ -743,8 +743,10 @@ pub struct PageFacts {
     pub node: Option<NodeId>,
     /// The slot whose copies it read, on a cluster
     pub slot: Option<u16>,
-    /// When the scan asked it
+    /// When the scan asked it: on a cluster as its floors were held, which may be a reader's pause before it was sent
     pub asked: Instant,
+    /// When it began to be sent, which waits for its scan to be polled past the pages already answered
+    pub sent: Instant,
     /// When its whole answer was in, however long after that its scan's reader came for it
     pub answered: Instant,
     /// The floors it carried
@@ -2151,7 +2153,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
         let Asked { origin, page, at, outcome } = asked;
         match origin {
             Origin::Stream(stream) => self.settle_stream(stream, page, at, outcome),
-            Origin::Cluster(ask) => self.settle_cluster(&ask, page, outcome),
+            Origin::Cluster(ask) => self.settle_cluster(&ask, page, at, outcome),
         }
     }
 
@@ -2220,6 +2222,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
     ///
     /// * `ask` - What the scan's state asked, and when, its floors held then
     /// * `page` - The page
+    /// * `sent` - When it began to be sent
     /// * `outcome` - Its whole answer, or its failure
     ///
     /// # Errors
@@ -2231,6 +2234,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
         &mut self,
         ask: &ClusterAsk,
         page: ScanPage,
+        sent: Instant,
         outcome: Result<Answered, Errors>,
     ) -> Result<(), Errors> {
         let now = Instant::now();
@@ -2277,7 +2281,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             self.cursors.remove(&tablet);
         }
         // asked when its floors were held, which an oracle reads its floor by (Resolved #411)
-        let facts = facts_of(&page, &answer, ask.asked, answered, Some((ask.node, ask.slot)), ask.taken, |tablet| {
+        let facts = facts_of(&page, &answer, (ask.asked, sent), answered, Some((ask.node, ask.slot)), ask.taken, |tablet| {
             groups.get(&tablet).copied()
         });
         if let Some(cursor) = cursor {
@@ -2392,7 +2396,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
         let moved = !finished.is_empty()
             || elsewhere > 0
             || cursor.as_ref() != cursor.as_ref().and_then(|at| self.cursors.get(&at.tablet()));
-        let facts = facts_of(&page, &answer, at, answered, None, 0, |_| None);
+        let facts = facts_of(&page, &answer, (at, at), answered, None, 0, |_| None);
         for tablet in finished.iter() {
             stream.tablets.remove(tablet);
             self.cursors.remove(&tablet);
@@ -2446,7 +2450,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
 ///
 /// * `page` - The page that was asked
 /// * `answer` - Its answer
-/// * `asked` - When it was asked
+/// * `asked` - When it was asked, and when it began to be sent
 /// * `answered` - When its whole answer was in
 /// * `place` - The node and slot it was asked of, on a cluster
 /// * `taken` - How many of its tablets its stream took from another member's lane
@@ -2454,7 +2458,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
 fn facts_of(
     page: &ScanPage,
     answer: &ScanAnswer,
-    asked: Instant,
+    (asked, sent): (Instant, Instant),
     answered: Instant,
     place: Option<(NodeId, u16)>,
     taken: usize,
@@ -2486,6 +2490,7 @@ fn facts_of(
         node: place.map(|(node, _)| node),
         slot: place.map(|(_, slot)| slot),
         asked,
+        sent,
         answered,
         floors: page.floors.clone(),
         groups: answer.groups.clone(),

@@ -377,7 +377,16 @@ Outside the query box:
 | `Space l` | `Space l` | Go to [the log](#the-log), opening its tab if there is none |
 | `Space b` | `Space b` | Show [the schema's sidebar](#the-schemas-sidebar) and go to it, or hide it |
 
-Over an answer's rows, these select. Vim's are Helix's ([`Grid::select`](code:shoalctl/src/components/tab/grid.rs::Grid::select)):
+Over an answer's rows, these move the cursor further than a cell:
+
+| Vim | Plain | Action |
+| --- | --- | --- |
+| `Ctrl-f` / `PageDown` | `PageDown` | Down a screen |
+| `Ctrl-b` / `PageUp` | `PageUp` | Up a screen |
+| `G` / `g e` | `Ctrl-End` | To the last row held, asking a running scan for [its next page](#paging-a-scan) and going on to the end of that |
+| `g g` | `Ctrl-Home` | To the first row held |
+
+And these select. Vim's are Helix's ([`Grid::select`](code:shoalctl/src/components/tab/grid.rs::Grid::select)):
 
 | Vim | Plain | Action |
 | --- | --- | --- |
@@ -762,7 +771,8 @@ identifier is not, so `from movie` fails while `from Movie` works.
 **`WHERE` is mandatory and must constrain a partition key** in a `SELECT`. Every get starts by
 locating a partition, so ~~there is no way to express a full scan~~ a `SELECT` cannot express a full
 scan; `SCAN Movie` does, as a statement of its own ([F146](../features/shql-scan.md)), shown a page
-at a time: move the cursor down past the last row, or scroll to it, for the next page. The tab keeps the latest
+at a time: ~~move the cursor down past the last row, or scroll to it, for the next page~~ the next page is asked for as the
+cursor or the view comes [within a screen of the last row](#paging-a-scan), since 2026-12-23. The tab keeps the latest
 10,000 rows, the line under them saying how many earlier ones it let go
 ([O177](../appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page)),
 and any view scrolls to its last line however long it is ([item 480](../appendix/resolved/long-views-scroll-to-their-end.md)). `SELECT * FROM Movie` and
@@ -935,6 +945,37 @@ answer with no rows in it, is still scrolled by its lines.
   rows](#inserting-and-deleting-rows)).
 - **A scan's next page is asked for once**, however often the cursor is sent past the last row before it
   comes. The rows of the query before stay up, the title saying what is being read, until its first page.
+
+### Paging a scan
+
+A `SCAN`, a `LIST` with a `LIMIT` and an ordered `SCAN` are read a page at a time, as far as they are looked at. Since 2026-12-23:
+
+- **The next page is asked for as the cursor or the view moves down to within a screen of the last row held.** Moving up asks for
+  nothing, and neither does a page coming in, so a tab left alone never reads its table to the end.
+- **`G` goes to the last row and on.** It asks for the next page, and the cursor goes to the new last row once that comes. Any
+  other key over the rows, or a scroll, leaves the cursor where it was put.
+
+Under the rows, a line says how many there are and whether more will come, and a second how far the scan has got
+([`Progress`](code:shoalctl/src/components/tab/progress.rs::Progress)):
+
+```text
+801 rows so far, more as you move down
+7% · 801 rows · 5 pages · 12,969 rows/s · 10.0.0.1:12000 ×2, 10.0.0.2:12000 ×2, 10.0.0.3:12000 ×1
+```
+
+- **The percent is of the 4,096 tablets read to their end.** They hold about as many keys each, so it is close to the share of the
+  rows, and not exactly it. An ordered scan has none, since it reads its tablets side by side.
+- **The rows a second are the nodes' and the network's, not yours.** They are the rows the pages handed out over the time any page was being
+  read: two read at once are counted once, and the time you took between pages not at all.
+- **Each node is named by the address clients reach it at**, with the pages that came from it: `this node` for a standalone one. Those there is
+  no room for are counted.
+- **An ordered scan's pages are its tablets' own**, often more rows each than the 200 the grid takes at a time, so it counts fewer pages than were asked for.
+- **Pages that hand out no row are counted too.** A filter that matches little reads many, and until its first row the title says how
+  many were read.
+
+The line above it says why a scan ended: `everything was read`, `its LIMIT was reached`, `then cancelled`, or `then refused:` and the
+refusal's name, whose whole text is by the query box. A page of a cluster holds the tablets one shard leads, so its pages are smaller than a standalone
+node's: 10,000 small rows were 66 pages on three nodes of two shards each and 11 on one of two.
 
 ### The schema's sidebar
 
@@ -1334,13 +1375,14 @@ rows.
   time since [F146](../features/shql-scan.md), on a standalone node. ~~Its paging has not been driven
   by hand yet.~~ Its paging was driven by hand on one on 2026-12-22, 6,000 rows to their last. An aggregate's `SCAN` is folded whole before its total is drawn, with no running total
   ([F156](../features/shard-aggregates.md)). ~~`LIST <bucket> [LIMIT n]` browses a bucket the same way since
-  [F160](../features/shql-list.md)~~ `LIST <bucket> LIMIT n` pages through a bucket the same way since [F160](../features/shql-list.md), its paging not
-  driven by hand, and `LIST <bucket>` opens [its tree](#browsing-a-bucket) since 2026-12-23, driven by hand on a standalone node over 10,000
+  [F160](../features/shql-list.md)~~ `LIST <bucket> LIMIT n` pages through a bucket the same way since [F160](../features/shql-list.md), ~~its paging not
+  driven by hand~~ paged by hand to its limit on 2026-12-23, and `LIST <bucket>` opens [its tree](#browsing-a-bucket) since 2026-12-23, driven by hand on a standalone node over 10,000
   objects. No `SCAN` or `LIST` is completed, though [the sidebar](#the-schemas-sidebar) writes both. An object is [previewed](#previewing-an-object) since the same day: one stored
   compressed is drawn as hex, not decompressed, text in no language but JSON is coloured, ~~images are not drawn,~~ and the
   wheel scrolls the tree and never the object. An
   ordered `SCAN <table> UNDER ..` pages a declared order's placement value the same way since
-  [F169](../features/shql-ordered-scan.md), 200 entries or rows a page, uncompleted and undriven by hand too.
+  [F169](../features/shql-ordered-scan.md), 200 entries or rows a page, uncompleted ~~and undriven by hand~~ too. All three were paged by hand
+  to their ends on 2026-12-23, on a standalone node and on a cluster of three on one machine (jove), whose `openraft` was the published one, without Shoal's patches.
 - [A download](#downloading-objects) is one task, so its checksums take one core at most. Its files are not synced to disk
   before it says they are done, and a shoalctl that is killed leaves its `.part` files. An object's content type, metadata and
   times are not kept with its file.
