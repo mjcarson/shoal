@@ -19,7 +19,9 @@
 //! names in turn, `whole` rewriting every piece and `pieces` only the one the update lands in, O167's, and `overlay`,
 //! the `get` path's partitions with a line written over each one's archive unread before its get, so every get
 //! merges its pieces under that line, O201's, and `insert`, the `get` path's partitions each got one line of, which
-//! holds it in place in pieces, then inserted one line, which deserializes it, O227's), `PAGE_HOLD_KEEP` (a
+//! holds it in place in pieces, then inserted one line, which deserializes it, O227's, and `chain`, the `get` path
+//! with a line merged as a fragment over each partition's pieces before the run, so every get reads its pieces and
+//! the fragment over them, O228's), `PAGE_HOLD_KEEP` (a
 //! walk's pages' bytes kept until the gets end), `PAGE_HOLD_PIN` (every thread but the node's own
 //! moved off the shard's cpu), `PAGE_HOLD_POLL_BUDGETS` (the scans' poll budgets in µs, each arm but
 //! `cut` and `merge` run at each in turn, `0` for the scan queue's timer alone, the node's default
@@ -1145,7 +1147,8 @@ struct Arms {
     /// The ways the pages are asked: `walk` or `client`, or `get` for a get's loads in their place (O165),
     /// or `cut` for a cluster's snapshot cuts (O166), or `merge` for a cluster's merges of one-line updates
     /// (O167), or `overlay` for gets merging a line written over their partition unread (O201), or `insert` for
-    /// one-line inserts into partitions held in place (O227)
+    /// one-line inserts into partitions held in place (O227), or `chain` for gets of partitions in pieces with a
+    /// fragment over each (O228)
     paths: Vec<String>,
     /// The wire versions a `cut` arm's cluster activates, an arm each in turn (O166)
     cut_wires: Vec<u8>,
@@ -1385,10 +1388,16 @@ async fn arm(
     let mut conf = conf(&temp_dir, kibibytes << 10, scan_memory, mebibytes);
     // its scans' polls ended past the budget, or at their queue's timer alone (O224)
     conf.scans = conf.scans.clone().poll_budget(budget);
+    // a chain's fragments kept over its pieces through the arm: no pass due while it runs, which would fold a chain
+    // whose records' archive it gathered (O228)
+    if path == "chain" {
+        let throughput = &mut conf.storage.default.filesystem.throughput_sensitive;
+        *throughput = throughput.clone().archive_pass_interval(Duration::from_secs(3600));
+    }
     // a get's loads take large partitions in turn, so none is still resident when it is got again
     // (O165), and so do an overlay's merges (O201); a page reads its one
     let docs: Vec<String> = match path {
-        "get" | "overlay" | "insert" => (0..LOADED_PARTITIONS).map(|at| format!("big{at}")).collect(),
+        "get" | "overlay" | "insert" | "chain" => (0..LOADED_PARTITIONS).map(|at| format!("big{at}")).collect(),
         _ => vec!["big".to_owned()],
     };
     // the large partitions, archived by the next start, and a small one beside them
@@ -1403,10 +1412,22 @@ async fn arm(
     write_lines(&client, (0..50).map(|seq| line("cell", seq, &body("cell"))).collect()).await?;
     stop(pool).await?;
     cycle(&conf).await?;
+    // a chain's line written over each large partition's pieces unread, as a log's replay writes one, and merged by
+    // the next start as a fragment over them, which every get of the arm then reads under it (O228)
+    if path == "chain" {
+        let (client, pool) = utils::start_with_conf::<HoldsDb>(conf.clone()).await?;
+        faults::blind_sorted_inserts(TableId::of("Line").0, true);
+        for doc in &docs {
+            write_lines(&client, vec![line(doc, lines, &body("late"))]).await?;
+        }
+        faults::blind_sorted_inserts(TableId::of("Line").0, false);
+        stop(pool).await?;
+        cycle(&conf).await?;
+    }
     // a get's loads beside the cell run on a shard whose rows hold one large partition and no more,
     // so every load evicts the one before it and the next get of it loads it again (O165)
     let conf = match path {
-        "get" => {
+        "get" | "chain" => {
             let mut conf = conf;
             conf.resources.memory = (mebibytes << 20) * 3 / 2;
             conf
@@ -1486,6 +1507,21 @@ async fn arm(
                 let doc = &docs[usize::try_from(cost.pages).unwrap_or(0) % docs.len()];
                 let get = LineGet::new(vec![doc.clone()]).sort_keys(vec![format!("{:06}", lines / 2)]);
                 let response = client.send_one(get).await?;
+                let found = response.access::<Line>()?.map_or(0, |rows| rows.iter().count());
+                assert_eq!(found, 1, "a get of one line of {doc}");
+                1
+            }
+            // a get of one line of the next large partition, which reads every piece of it and the fragment over
+            // them, since the load before it evicted it (O228)
+            "chain" => {
+                let doc = &docs[usize::try_from(cost.pages).unwrap_or(0) % docs.len()];
+                let get = LineGet::new(vec![doc.clone()]).sort_keys(vec![format!("{:06}", lines / 2)]);
+                let asked = std::time::Instant::now();
+                let response = client.send_one(get).await?;
+                // a get that found its partition still resident took no read, so it is not counted as one
+                if asked.elapsed() > Duration::from_millis(5) {
+                    merged += 1;
+                }
                 let found = response.access::<Line>()?.map_or(0, |rows| rows.iter().count());
                 assert_eq!(found, 1, "a get of one line of {doc}");
                 1
@@ -1597,13 +1633,58 @@ async fn arm(
     if path == "insert" {
         println!("\n{label}, inserts that deserialized their partition, past 5 ms: {merged} of {}", cost.pages);
     }
+    if path == "chain" {
+        println!("\n{label}, gets that read their partition, past 5 ms: {merged} of {}", cost.pages);
+    }
     print_slow(&format!("{label}, alone"), &samples, cpu, &alone, &waits);
     print_foreign(&format!("{label}, alone"), &samples, cpu, alone_from, alone_to);
     print_slow(&format!("{label}, beside"), &samples, cpu, &beside, &waits);
     print_foreign(&format!("{label}, beside"), &samples, cpu, beside_from, beside_to);
     print_waits(&label, &waits);
     stop(pool).await?;
+    // a chain's fragment still over every large partition's pieces, so no pass folded one and every get read one (O228)
+    if path == "chain" {
+        let under = under_fragments(temp_dir.path(), &docs);
+        println!("\n{label}, partitions in pieces under a fragment after the run: {under} of {}", docs.len());
+    }
     Ok(())
+}
+
+/// How many of a node's partitions its single shard's map holds as pieces with a fragment over them, read as a start
+/// opens the map, the node stopped
+/// ([O228](../../docs/src/appendix/optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each))
+///
+/// # Arguments
+///
+/// * `dir` - The node's storage directory
+/// * `docs` - The partitions, by document
+fn under_fragments(dir: &std::path::Path, docs: &[String]) -> usize {
+    use shoal::storage::fs::conf::{FileSystemLatencyWriterConf, FileSystemTableConf, FileSystemThroughputWriterConf};
+    use shoal::storage::fs::ArchiveMap;
+    let dir = dir.to_path_buf();
+    let keys: Vec<u64> = docs.iter().map(|doc| key_of(doc)).collect();
+    // the map is read through direct I/O, on an executor of its own
+    std::thread::spawn(move || {
+        shoal::glommio::LocalExecutor::default().run(async move {
+            let conf = FileSystemTableConf::default()
+                .latency_sensitive(FileSystemLatencyWriterConf::default().path(dir.as_path()))
+                .throughput_sensitive(FileSystemThroughputWriterConf::default().path(dir.as_path()));
+            // the single shard's map, opened as a start opens it
+            let map = ArchiveMap::new("Shard-0", "Line", &conf).await.expect("the table's map opens");
+            let mut under = 0;
+            for key in keys {
+                // a partition in pieces with a fragment over them
+                let chain = map.chain_of(key).await.expect("the map reads");
+                if chain.is_some_and(|chain| !chain.pieces.is_empty() && !chain.fragments.is_empty()) {
+                    under += 1;
+                }
+            }
+            map.close_all().await.expect("the map closes");
+            under
+        })
+    })
+    .join()
+    .expect("the map's reader")
 }
 
 /// The first of the ports a `cut` arm's cluster of one takes, two an arm, under 32768 so no client's
