@@ -30,7 +30,7 @@ use crate::server::stage_profile::{StageDurability, StageStamps};
 use crate::server::{Conf, ServerError};
 use crate::shared::responses::{Response, ResponseAction, ResponseError};
 use crate::shared::traits::{PartitionKeySupport, RkyvSupport, TableNameSupport};
-use crate::tables::partitions::{MaybeLoaded, PartitionSupport};
+use crate::tables::partitions::{CheckedRecord, MaybeLoaded, PartitionSupport};
 use crate::tables::ResidentPartitions;
 
 /// An unblocked response
@@ -1103,6 +1103,20 @@ pub enum LoaderMsg<N: TableNameSupport> {
         /// ([O201](../../../docs/src/appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call))
         merge: bool,
     },
+    /// A request to decode a partition its table holds in place in pieces, a step each, for a write that would
+    /// otherwise deserialize every piece in one call on the shard's loop: the pieces are the table's own buffers,
+    /// handed over by handle with the validation each had, and nothing is read from disk
+    /// ([O227](../../../docs/src/appendix/optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call))
+    Decode {
+        /// The table the partition belongs to
+        table_name: N,
+        /// The partition
+        partition_id: u64,
+        /// The span of the write that asked for the decode
+        span: Span,
+        /// Every piece the table holds, in sort order, each as its validation found it
+        pieces: Vec<CheckedRecord>,
+    },
     /// Shutdown this loader
     Shutdown,
 }
@@ -1377,6 +1391,33 @@ pub trait StorageSupport: Sized {
         merge: bool,
         loader_tx: &AsyncSender<LoaderMsg<N>>,
     ) -> Result<bool, ServerError>;
+
+    /// Have the loader decode a partition its table holds in place in pieces, a step each, for a write, saying
+    /// whether it will
+    /// ([O227](../../../docs/src/appendix/optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call))
+    ///
+    /// The decoded copy lands as a read does, a [`PartitionRead::Decoded`](crate::server::tables::PartitionRead).
+    /// An engine with no loader to decode with says no, and its table deserializes the pieces itself.
+    ///
+    /// # Arguments
+    ///
+    /// * `table_name` - The table the partition belongs to
+    /// * `partition_id` - The partition
+    /// * `span` - The span of the write asking for the decode, which the decode hangs off
+    /// * `pieces` - Every piece the table holds, as its validation found it
+    /// * `loader_tx` - The channel to send the request on
+    #[allow(async_fn_in_trait)]
+    async fn decode_resident<N: TableNameSupport>(
+        &self,
+        _table_name: N,
+        _partition_id: u64,
+        _span: &Span,
+        _pieces: Vec<CheckedRecord>,
+        _loader_tx: &AsyncSender<LoaderMsg<N>>,
+    ) -> Result<bool, ServerError> {
+        // nothing to decode with, so the table decodes them itself
+        Ok(false)
+    }
 
     /// Load a partition from disk if it exists directly
     ///

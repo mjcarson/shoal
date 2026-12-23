@@ -972,8 +972,34 @@ where
                 link_released(&unblocked, &read_span);
                 PartitionLoad::Loaded(unblocked, self.flushed_generation)
             }
-            None => PartitionLoad::Idle,
+            // no query replays to have it marked evictable after, as a released one's `MarkEvictable` does, so
+            // a read an apply asked for is listed here, where it lands, if nothing it holds is newer than its archive
+            // ([item 504](../../../../docs/src/appendix/resolved/apply-reads-left-unlisted.md))
+            None => {
+                self.list_if_evictable(partition_id);
+                PartitionLoad::Idle
+            }
         })
+    }
+
+    /// Put a resident partition on the eviction list if nothing it holds is newer than the archives
+    ///
+    /// For a read that lands with no query parked on it, which an apply asks for: its batch waits in its group,
+    /// not on this table, so no replay is followed by the `MarkEvictable` that lists a partition a get's read
+    /// landed for. A write the resumed apply makes takes it off again, as every write does
+    /// ([item 504](../../../../docs/src/appendix/resolved/apply-reads-left-unlisted.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `partition_id` - The partition whose read landed
+    fn list_if_evictable(&mut self, partition_id: u64) {
+        // a copy held in place, or one loaded at a generation already compacted
+        if let Some(partition) = self.partitions.get(&partition_id) {
+            if partition.is_evictable(self.flushed_generation) {
+                let size = partition.size();
+                self.lru.borrow_mut().put((self.table_name, partition_id), size);
+            }
+        }
     }
 
     /// Release the queries parked on a partition that could not be read

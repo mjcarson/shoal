@@ -197,9 +197,12 @@ whole first.
   check, joining them as they come (`SortedPartition::append_piece`), and the loop replays only its resident
   rows over the decoded copy (`merge_counted`). A read asked for before rows were written over the archive
   still lands as pieces and is merged whole on the loop.
-- **A write into a partition held in place in pieces deserializes every piece in one call**
-  (`deserialize_resident`) to hold it loaded
-  ([O227](../appendix/optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call)).
+- ~~**A write into a partition held in place in pieces deserializes every piece in one call**
+  (`deserialize_resident`) to hold it loaded.~~ Since
+  [O227](../appendix/optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call) a write that meets a copy held in place in more than one piece
+  parks while the loader decodes the held pieces a step each, handed over by handle with nothing read again, and
+  the decoded copy replaces the held one; a write that reads an evicted partition asks the read as a decode. A copy
+  held in one piece, and a write released by a failed decode, still deserialize on the loop.
 - **A merge keeps the pieces its batch does not touch where they lie** (O167), so a partition rewritten in
   some pieces lies over several archives until a pass moves them, and the small pieces deletes leave stay
   until its records pass twice what its bytes need, when it is rewritten whole.

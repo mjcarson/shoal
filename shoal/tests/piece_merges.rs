@@ -16,6 +16,7 @@ use shoal::server::conf::Conf;
 use shoal::server::faults;
 use shoal::shared::identity::TableId;
 use shoal::shared::protocol::error::ErrorCode;
+use shoal::shared::queries::{ConditionRefusal, ConditionalInsert};
 use shoal::shared::traits::PartitionKeySupport;
 use shoal::storage::fs::conf::{FileSystemLatencyWriterConf, FileSystemTableConf, FileSystemThroughputWriterConf};
 use shoal::storage::fs::{record_checksum, ArchiveMap, ChainEntry};
@@ -252,6 +253,465 @@ async fn a_gets_merge_of_a_partition_in_pieces_holds_its_shard_a_piece_at_a_time
         longest < total / 2,
         "a get of the cell waited {longest:?} beside a merge of {stretched} pieces decoded in {total:?}: the merge held its shard for all of them"
     );
+    Ok(())
+}
+
+/// Get the cell back to back until a task beside it ends, and say how long each get waited
+///
+/// # Arguments
+///
+/// * `client` - The client to read through
+/// * `beside` - The task the gets run beside
+async fn cell_waits_beside<T>(client: &Client, beside: &tokio::task::JoinHandle<T>) -> Result<Vec<Duration>, TestError> {
+    let mut waits = Vec::new();
+    while !beside.is_finished() {
+        let asked = Instant::now();
+        assert_eq!(
+            count(client, LineGet::new(vec!["cell".to_owned()])).await?,
+            CELL_LINES,
+            "the cell's lines beside the work"
+        );
+        waits.push(asked.elapsed());
+    }
+    Ok(waits)
+}
+
+/// Judge the cell's gets beside work its shard did a stretched piece at a time: the longest waited for a few pieces,
+/// one for each queue its path through the shard hops, and never for half of them
+///
+/// # Arguments
+///
+/// * `waits` - How long each get of the cell waited
+/// * `pieces` - How many stretched pieces the work took
+/// * `stretch` - How long each piece was stretched
+/// * `what` - The work, as the assertions name it
+fn assert_a_piece_at_a_time(waits: &[Duration], pieces: u64, stretch: Duration, what: &str) {
+    // the work's pieces together, and the longest get beside them
+    let total = stretch * u32::try_from(pieces).unwrap_or(u32::MAX);
+    let longest = waits.iter().max().copied().unwrap_or_default();
+    println!("{} gets of the cell beside {what} of {pieces} pieces in {total:?}, the longest {longest:?}", waits.len());
+    assert!(pieces >= 8, "{what} took {pieces} stretched pieces, fewer than the partition holds");
+    assert!(
+        longest < total / 2,
+        "a get of the cell waited {longest:?} beside {what} of {pieces} pieces in {total:?}: it held its shard for all of them"
+    );
+    assert!(waits.len() >= 3, "only {} gets of the cell landed beside {what} of {total:?}", waits.len());
+}
+
+/// A write into a partition held in place in pieces, every piece's decode stretched, leaves its shard answering a
+/// resident get between pieces: the longest such get waits for a few pieces and never for the whole decode; and the
+/// partition then answers every archived line and the one the write added
+/// ([O227](../../docs/src/appendix/optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_write_into_a_partition_held_in_place_holds_its_shard_a_piece_at_a_time() -> Result<(), TestError> {
+    let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp_dir = utils::test_dir();
+    let conf = conf(&temp_dir);
+    archived(&conf).await?;
+    // nothing resident after a start: the cell read once so it stays, and the large document read once, so it is
+    // held where it lies, in pieces
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf.clone()).await?;
+    let client = Arc::new(client);
+    assert_eq!(count(&client, LineGet::new(vec!["cell".to_owned()])).await?, CELL_LINES, "the cell's lines");
+    assert_eq!(count(&client, LineGet::new(vec!["big".to_owned()])).await?, BIG_LINES, "the large document's lines");
+    // every piece's decode held on the shard's cpu from here
+    faults::stretch_piece_decodes(Some(STRETCH));
+    let decoded_before = faults::piece_decodes_stretched();
+    // one line inserted into the large document, which decodes every piece held in place before it lands
+    let write = tokio::spawn({
+        let client = client.clone();
+        async move { write_lines(&client, vec![line("big", BIG_LINES)]).await }
+    });
+    // the cell got back to back while the write decodes
+    let waits = cell_waits_beside(&client, &write).await?;
+    write.await.expect("the write's task")?;
+    faults::stretch_piece_decodes(None);
+    let stretched = faults::piece_decodes_stretched() - decoded_before;
+    // the whole document reads after the write, its archived lines and the new one
+    let whole = count(&client, LineGet::new(vec!["big".to_owned()])).await?;
+    stop(pool).await?;
+    assert_eq!(whole, BIG_LINES + 1, "the written document's lines");
+    // the cell answered throughout, each get waiting for a piece or so and never for the whole decode
+    assert_a_piece_at_a_time(&waits, stretched, STRETCH, "a write's decode");
+    Ok(())
+}
+
+/// An insert into a partition in pieces that nothing holds reads it decoded, every piece checked and then decoded
+/// in the loader's task a step at a time, so its shard answers a resident get between pieces, and the partition
+/// then answers every archived line and the inserted one (O227)
+#[tokio::test(flavor = "multi_thread")]
+async fn an_insert_into_an_evicted_partition_in_pieces_is_decoded_by_its_read() -> Result<(), TestError> {
+    let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp_dir = utils::test_dir();
+    let conf = conf(&temp_dir);
+    archived(&conf).await?;
+    // nothing resident after a start but the cell, read once so it stays
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf.clone()).await?;
+    let client = Arc::new(client);
+    assert_eq!(count(&client, LineGet::new(vec!["cell".to_owned()])).await?, CELL_LINES, "the cell's lines");
+    // every piece's decode held on the shard's cpu from here
+    faults::stretch_piece_decodes(Some(STRETCH));
+    let decoded_before = faults::piece_decodes_stretched();
+    // one line inserted into the large document, which reads it first since item 453, decoded
+    let write = tokio::spawn({
+        let client = client.clone();
+        async move { write_lines(&client, vec![line("big", BIG_LINES)]).await }
+    });
+    // the cell got back to back while the read decodes
+    let waits = cell_waits_beside(&client, &write).await?;
+    write.await.expect("the write's task")?;
+    faults::stretch_piece_decodes(None);
+    let stretched = faults::piece_decodes_stretched() - decoded_before;
+    // the whole document reads after the write, its archived lines and the new one
+    let whole = count(&client, LineGet::new(vec!["big".to_owned()])).await?;
+    stop(pool).await?;
+    assert_eq!(whole, BIG_LINES + 1, "the written document's lines");
+    assert_a_piece_at_a_time(&waits, stretched, STRETCH, "a write's decoded read");
+    Ok(())
+}
+
+/// The body a line of a document holds, if it holds the line
+///
+/// # Arguments
+///
+/// * `client` - The client to read through
+/// * `doc` - The document
+/// * `seq` - Where the line falls
+async fn body_of(client: &Client, doc: &str, seq: usize) -> Result<Option<String>, TestError> {
+    // the one line asked by its sort key, through a stream, since a get that finds nothing fails `send_one`
+    let get = LineGet::new(vec![doc.to_owned()]).sort_keys(vec![format!("{seq:06}")]);
+    let mut stream = client.send(client.query().add(get)).await?;
+    let mut body = None;
+    while let Some(response) = stream.next().await? {
+        // a found line's body, and none where the get found nothing
+        if let Some(rows) = response.access::<Line>()? {
+            body = body.or_else(|| rows.iter().next().map(|row| row.body.as_str().to_owned()));
+        }
+    }
+    Ok(body)
+}
+
+/// Every write of one bundle into a partition held in place in pieces parks behind the first one's decode and
+/// replays over the decoded copy in the bundle's order: an insert and a delete of the same new line leave it
+/// absent, a delete and an update of archived lines land, an insert-if-absent of an archived line is refused and
+/// one of a new line applied, and a get after them in the bundle parks behind them and finds what they wrote
+/// rather than reading the held copy under them; and all of it is still so after a restart (O227)
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_into_a_partition_held_in_place_land_in_order_on_its_decoded_copy() -> Result<(), TestError> {
+    let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp_dir = utils::test_dir();
+    let conf = conf(&temp_dir);
+    archived(&conf).await?;
+    // the large document read once, so it is held where it lies, in pieces
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf.clone()).await?;
+    assert_eq!(count(&client, LineGet::new(vec!["big".to_owned()])).await?, BIG_LINES, "the large document's lines");
+    // one bundle of writes, every one of the large document
+    let mut bundle = client.query();
+    bundle.add_mut(line("big", BIG_LINES));
+    bundle.add_mut(LineDelete::new("big".to_owned(), format!("{BIG_LINES:06}")));
+    bundle.add_mut(LineDelete::new("big".to_owned(), format!("{:06}", 10)));
+    bundle.add_mut(LineUpdate {
+        partition_key: "big".to_owned(),
+        sort_key: format!("{:06}", 20),
+        body: Some("updated".to_owned()),
+    });
+    bundle.add_mut(line("big", 30).if_absent());
+    bundle.add_mut(line("big", BIG_LINES + 5).if_absent());
+    // and a get of what the writes before it made and changed
+    bundle.add_mut(LineGet::new(vec!["big".to_owned()]).sort_keys(vec![format!("{:06}", BIG_LINES + 5), format!("{:06}", 20)]));
+    let mut stream = client.send(bundle).await?;
+    // each write's refusal by its place in the bundle, and the get's rows
+    let mut refusals = vec![None; 6];
+    let mut got = Vec::new();
+    while let Some(response) = stream.next().await? {
+        match response.get_index() {
+            6 => got.extend(response.access::<Line>()?.into_iter().flat_map(|rows| {
+                rows.iter().map(|row| (row.seq.as_str().to_owned(), row.body.as_str().to_owned())).collect::<Vec<_>>()
+            })),
+            index => refusals[index] = Some(response.refusal()),
+        }
+    }
+    assert_eq!(
+        refusals,
+        vec![Some(None), Some(None), Some(None), Some(None), Some(Some(ConditionRefusal::RowExists)), Some(None)],
+        "each write's answer"
+    );
+    got.sort();
+    assert_eq!(
+        got,
+        vec![(format!("{:06}", 20), "updated".to_owned()), (format!("{:06}", BIG_LINES + 5), line("big", BIG_LINES + 5).body)],
+        "a get after the writes in their bundle read what they wrote"
+    );
+    // the document as the bundle's order left it, and still so after a restart
+    assert_ordered_writes(&client, "after its writes").await?;
+    stop(pool).await?;
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf).await?;
+    assert_ordered_writes(&client, "after a restart").await?;
+    stop(pool).await?;
+    Ok(())
+}
+
+/// Judge the large document as the ordered bundle's writes leave it
+///
+/// # Arguments
+///
+/// * `client` - The client to read through
+/// * `when` - When it is read, as the assertions name it
+async fn assert_ordered_writes(client: &Client, when: &str) -> Result<(), TestError> {
+    // each line the bundle wrote, as its order leaves it
+    assert_eq!(body_of(client, "big", BIG_LINES).await?, None, "the new line, inserted then deleted, {when}");
+    assert_eq!(body_of(client, "big", 10).await?, None, "the deleted line {when}");
+    assert_eq!(body_of(client, "big", 20).await?.as_deref(), Some("updated"), "the updated line {when}");
+    assert_eq!(body_of(client, "big", 30).await?, Some(line("big", 30).body), "the line an insert-if-absent met {when}");
+    assert_eq!(
+        body_of(client, "big", BIG_LINES + 5).await?,
+        Some(line("big", BIG_LINES + 5).body),
+        "the line an insert-if-absent made {when}"
+    );
+    // one line gone and one made, so as many as were archived
+    assert_eq!(count(client, LineGet::new(vec!["big".to_owned()])).await?, BIG_LINES, "the document's lines {when}");
+    Ok(())
+}
+
+/// The data and control ports of the cluster of one a row starts: fixed, and under 32768 so no client's ephemeral
+/// port can hold them
+const CLUSTER_PORTS: (u16, u16) = (23_891, 23_892);
+
+/// One shard in a cluster of one at the record bound, every partition merged into its pieces with nothing over them
+///
+/// # Arguments
+///
+/// * `temp_dir` - The node's storage directory
+fn cluster_conf(temp_dir: &TempDir) -> Conf {
+    use shoal::server::conf::Cluster as ClusterConf;
+    // a single shard at the bound, writing no fragments over the pieces
+    let mut conf = conf(temp_dir);
+    let throughput = &mut conf.storage.default.filesystem.throughput_sensitive;
+    *throughput = throughput.clone().fragment_max_chain(0);
+    // a cluster of one, its control thread sharing cpu 0
+    let cluster = ClusterConf::default()
+        .bootstrap(true)
+        .control_core(0)
+        .control_core_shared(true)
+        .replication_factor(1)
+        .port(CLUSTER_PORTS.0)
+        .control_port(CLUSTER_PORTS.1);
+    conf.cluster(cluster)
+}
+
+/// Ask a cluster node's control plane for an operation as the process, again under the same operation while it has
+/// no leader or its view is behind, as the cluster fixture's children ask
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `kind` - The operation
+fn admin(pool: &ShoalPool<MergesDb>, kind: shoal::server::AdminKind) {
+    use shoal::shared::protocol::admin::AdminOutcome;
+    let op = shoal::uuid::Uuid::new_v4();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        // asked at the version the node sees now
+        let version = pool.topology().expect("a topology").version;
+        let response = pool
+            .admin(shoal::server::AdminRequest {
+                op,
+                expected_version: version,
+                kind: kind.clone(),
+            })
+            .expect("an admin answer");
+        match response.outcome {
+            Ok(AdminOutcome::Applied { .. } | AdminOutcome::Repeated { .. }) => return,
+            other => {
+                assert!(Instant::now() < deadline, "{kind:?} was never applied: {other:?}");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
+/// Wait for a node's shards to route with a map that has a wire version activated
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `wire` - The wire version
+fn wait_activated(pool: &ShoalPool<MergesDb>, wire: u8) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while pool.map().expect("a map").activated_wire < wire {
+        assert!(Instant::now() < deadline, "wire {wire} was never activated on the node's map");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Seal the node's WAL segments and merge them until the table's map names a partition in more than eight records
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn merged_into_pieces(pool: &ShoalPool<MergesDb>) -> Result<(), TestError> {
+    use shoal::server::replication::ReplicationVerb;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        // every segment sealed and handed to its compactor, then a moment for the merge
+        pool.replication_verb(ReplicationVerb::Rotate)?;
+        pool.replication_verb(ReplicationVerb::Compact)?;
+        std::thread::sleep(Duration::from_millis(500));
+        let mut most = 0;
+        for answer in pool.replication_verb(ReplicationVerb::FieldsRecords { table: TableId::of("Line") })? {
+            let answer = answer.expect("a shard reads its map");
+            most = most.max(answer["most_records"].as_u64().unwrap_or(0));
+        }
+        if most > 8 {
+            return Ok(());
+        }
+        assert!(Instant::now() < deadline, "no partition passed eight records: {most}");
+    }
+}
+
+/// A cluster's write into a partition held in place in pieces is applied over the decoded copy, its pieces decoded
+/// by the loader a step each while the shard answers a resident get between them; and the writes applied through
+/// its group after it read back as written (O227)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cluster_applies_writes_into_a_partition_held_in_place_on_its_decoded_copy() -> Result<(), TestError> {
+    use shoal::server::AdminKind;
+    use shoal::shared::protocol::PAGED_FOOTER_WIRE_VERSION;
+    let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp_dir = utils::test_dir();
+    let conf = cluster_conf(&temp_dir);
+    // a cluster of one, its tablets placed on it, at the newest wire
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf.clone()).await?;
+    admin(&pool, AdminKind::Initialize { nodes: vec![pool.identity().node] });
+    admin(&pool, AdminKind::Activate { wire: PAGED_FOOTER_WIRE_VERSION });
+    wait_activated(&pool, PAGED_FOOTER_WIRE_VERSION);
+    // writes admitted once its map places the tablets, then the large document and the cell
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while let Err(error) = write_lines(&client, vec![line("cell", 0)]).await {
+        assert!(Instant::now() < deadline, "writes were never admitted: {error:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    write_lines(&client, (0..BIG_LINES).map(|seq| line("big", seq)).collect()).await?;
+    write_lines(&client, (1..CELL_LINES).map(|seq| line("cell", seq)).collect()).await?;
+    // merged into its pieces, then the node started again, so nothing is resident
+    tokio::task::block_in_place(|| merged_into_pieces(&pool))?;
+    drop(client);
+    stop(pool).await?;
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf).await?;
+    let client = Arc::new(client);
+    // the cell read once so it stays, once the node serves reads again, and the large document read once, so it
+    // is held where it lies, in pieces
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match count(&client, LineGet::new(vec!["cell".to_owned()])).await {
+            Ok(lines) if lines == CELL_LINES => break,
+            other => assert!(Instant::now() < deadline, "the cell never read back: {other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert_eq!(count(&client, LineGet::new(vec!["big".to_owned()])).await?, BIG_LINES, "the large document's lines");
+    // one line inserted through the group, every piece's decode held on the shard's cpu
+    faults::stretch_piece_decodes(Some(STRETCH));
+    let decoded_before = faults::piece_decodes_stretched();
+    let write = tokio::spawn({
+        let client = client.clone();
+        async move { write_lines(&client, vec![line("big", BIG_LINES)]).await }
+    });
+    let waits = cell_waits_beside(&client, &write).await?;
+    write.await.expect("the write's task")?;
+    faults::stretch_piece_decodes(None);
+    let stretched = faults::piece_decodes_stretched() - decoded_before;
+    // a delete and an update applied through the group after it, over the decoded copy
+    client.send_one(LineDelete::new("big".to_owned(), format!("{:06}", 10))).await?;
+    client
+        .send_one(LineUpdate {
+            partition_key: "big".to_owned(),
+            sort_key: format!("{:06}", 20),
+            body: Some("updated".to_owned()),
+        })
+        .await?;
+    // the document as the group's writes left it
+    let inserted = body_of(&client, "big", BIG_LINES).await?;
+    let deleted = body_of(&client, "big", 10).await?;
+    let updated = body_of(&client, "big", 20).await?;
+    let whole = count(&client, LineGet::new(vec!["big".to_owned()])).await?;
+    drop(client);
+    stop(pool).await?;
+    assert_eq!(inserted, Some(line("big", BIG_LINES).body), "the inserted line");
+    assert_eq!(deleted, None, "the deleted line");
+    assert_eq!(updated.as_deref(), Some("updated"), "the updated line");
+    assert_eq!(whole, BIG_LINES, "the document's lines");
+    assert_a_piece_at_a_time(&waits, stretched, STRETCH, "an applied write's decode");
+    Ok(())
+}
+
+/// The partitions the node's shards' eviction lists name, summed
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn evictable_partitions(pool: &ShoalPool<MergesDb>) -> u64 {
+    use shoal::server::replication::ReadVerb;
+    // every shard's figures in one ask
+    pool.read_verb(None, ReadVerb::Evictions)
+        .expect("the shards answered")
+        .into_iter()
+        .map(|answer| answer.expect("a shard's evictions")["evictable_partitions"].as_u64().unwrap_or(0))
+        .sum()
+}
+
+/// A partition a cluster's apply read for a write that wrote nothing is put back on its shard's eviction list where
+/// its read lands, as a get's read is once the get replays: a refused insert-if-absent into a partition in pieces no
+/// copy of which is resident leaves it resident and evictable, not resident until a write to it is compacted (item
+/// 504)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partition_an_apply_read_for_a_refused_write_stays_evictable() -> Result<(), TestError> {
+    use shoal::server::AdminKind;
+    use shoal::shared::protocol::PAGED_FOOTER_WIRE_VERSION;
+    let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp_dir = utils::test_dir();
+    let conf = cluster_conf(&temp_dir);
+    // a cluster of one, its tablets placed on it, at the newest wire
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf.clone()).await?;
+    admin(&pool, AdminKind::Initialize { nodes: vec![pool.identity().node] });
+    admin(&pool, AdminKind::Activate { wire: PAGED_FOOTER_WIRE_VERSION });
+    wait_activated(&pool, PAGED_FOOTER_WIRE_VERSION);
+    // writes admitted once its map places the tablets, then the large document
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while let Err(error) = write_lines(&client, vec![line("cell", 0)]).await {
+        assert!(Instant::now() < deadline, "writes were never admitted: {error:?}");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    write_lines(&client, (0..BIG_LINES).map(|seq| line("big", seq)).collect()).await?;
+    // merged into its pieces, then the node started again, so nothing is resident
+    tokio::task::block_in_place(|| merged_into_pieces(&pool))?;
+    drop(client);
+    stop(pool).await?;
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf).await?;
+    // the cell read once the node serves reads again, which its replay puts on the eviction list
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match count(&client, LineGet::new(vec!["cell".to_owned()])).await {
+            Ok(1) => break,
+            other => assert!(Instant::now() < deadline, "the cell never read back: {other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let before = evictable_partitions(&pool);
+    // an insert-if-absent of an archived line, which its apply reads the document for and refuses
+    let mut bundle = client.query();
+    bundle.add_mut(line("big", 30).if_absent());
+    let mut stream = client.send(bundle).await?;
+    let mut refusal = None;
+    while let Some(response) = stream.next().await? {
+        refusal = response.refusal();
+    }
+    assert_eq!(refusal, Some(ConditionRefusal::RowExists), "the insert-if-absent's answer");
+    // a moment for anything that would mark it later, of which there is none, since nothing was written
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after = evictable_partitions(&pool);
+    drop(client);
+    stop(pool).await?;
+    assert_eq!(after, before + 1, "the document the refused write read is evictable beside the {before} listed before");
     Ok(())
 }
 

@@ -1139,6 +1139,28 @@ impl<P: 'static, B: StableBytes> ValidatedArchive<P, B> {
             Check::Invalid(refused) => Err(rkyv::rancor::Error::new(refused)),
         }
     }
+
+    /// This archive's record again as its check found it, a handle to the very same bytes, so a task that knows no
+    /// partition type can hand it back to be made this archive with nothing validated again
+    /// ([O227](../../../../docs/src/appendix/optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call))
+    ///
+    /// Only for bytes whose clone is a handle to the very same bytes ([`SharedBytes`]): a copy is other bytes,
+    /// which no validation of these found anything of.
+    #[must_use]
+    pub fn checked_again(&self) -> CheckedRecord<B>
+    where
+        B: SharedBytes,
+    {
+        // this archive's validation, kept with a handle to the bytes it saw
+        CheckedRecord {
+            raw: self.raw.clone(),
+            check: Check::Valid {
+                kind: TypeId::of::<P>(),
+                len: self.len,
+                root_pos: self.root_pos,
+            },
+        }
+    }
 }
 
 /// Why a record's check refused it, kept as its message so a checked record can be cloned
@@ -1193,8 +1215,10 @@ enum Check {
 ///
 /// # Invariants
 ///
-/// **[`Self::check`] is the only constructor**, and the bytes are private and never handed out by
-/// `&mut`, so a record that says it validated as a type did, over the bytes it holds.
+/// **[`Self::check`] is the only constructor that validates**, and [`ValidatedArchive::checked_again`] the
+/// only other, which keeps an archive's own validation over a handle to its very bytes (O227). The bytes are
+/// private and never handed out by `&mut`, so a record that says it validated as a type did, over the bytes it
+/// holds.
 #[derive(Clone)]
 pub struct CheckedRecord<B = ReadResult> {
     /// The record's bytes, as its check saw them
@@ -7779,6 +7803,29 @@ mod tests {
         let checked = CheckedRecord::check::<SortedPartition<TestRow>>(broken);
         assert!(!checked.is_valid());
         assert!(ValidatedArchive::<SortedPartition<TestRow>, _>::from_checked(checked).is_err());
+    }
+
+    #[test]
+    /// A held archive made a checked record again is a handle to its very bytes, kept as its own type's validation,
+    /// so the loader can hand it back to be made the same archive with nothing validated again, and it is still no
+    /// archive of another type (O227)
+    fn a_held_archive_checked_again_is_the_same_archive() {
+        // a partition held where it lies, as a get's read leaves one
+        let raw = <SortedPartition<TestRow> as RkyvSupport>::serialize(&partition_of(&["a", "b", "c"])).unwrap();
+        let held =
+            ValidatedArchive::<SortedPartition<TestRow>, bytes::Bytes>::new(bytes::Bytes::from_owner(raw.clone())).unwrap();
+        // checked again, it is valid over the very same bytes
+        let checked = held.checked_again();
+        assert!(checked.is_valid());
+        assert_eq!(checked.as_bytes().as_ptr(), held.as_bytes().as_ptr(), "a handle to the same bytes, not a copy");
+        // made an archive again, it reads as the held one
+        let again = ValidatedArchive::<SortedPartition<TestRow>, _>::from_checked(checked.clone()).expect("an archive");
+        assert_eq!(again.root_pos, held.root_pos);
+        let read = <SortedPartition<TestRow> as RkyvSupport>::deserialize(again.archived()).unwrap();
+        assert_eq!(live(&read), live(&partition_of(&["a", "b", "c"])));
+        // and it is still no archive of another type
+        let refused = ValidatedArchive::<String, _>::from_checked(checked).expect_err("another type's archive");
+        assert!(refused.to_string().contains("another type"), "{refused}");
     }
 
     #[test]

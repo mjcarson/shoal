@@ -378,7 +378,8 @@ its merge archived it, so every scan of it read the archive and folded the copy 
 to `false` in three kinds of place, and the third of them is the newest:
 
 - once the full archive copy has been merged in (`SortedPartition::merge_from_disk`, or
-  `merge_counted` for a copy the loader decoded from its pieces, O201);
+  `merge_counted` for a copy the loader decoded from its pieces, O201), or a copy held in place is replaced by
+  the one the loader decoded from its pieces for a write (O227);
 - when a partition has been deserialized from an `Accessible` read, in `insert`, `update` and
   `delete` — an accessible partition **is** the copy from disk, so the loaded partition built out
   of it inherits nothing to check. `insert` and `update` did not do this until

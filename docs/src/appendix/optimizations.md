@@ -7112,7 +7112,8 @@ walks the whole partition. Each piece's bytes go once it is decoded. The loop ge
 (`PartitionRead::Decoded`) and replays only its resident rows over it (`merge_counted`), each changing the copy's
 count by its own delta, which leaves the rows and size `merge_from_disk`'s recount leaves. A decoded read that lands
 on a partition evicted since it was asked is held loaded, as a folded chain is. One that lands on a copy held in
-place is dropped, with no bytes to compare. A piece that fails its check is handed on alone, and the table refuses
+place is dropped, with no bytes to compare, unless a write asked it of that very copy, which it then replaces
+([O227](#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call)). A piece that fails its check is handed on alone, and the table refuses
 it as before; one that fails its decode is refused the same way, `CorruptArchive`.
 
 **Why the loader and not the loop.** A merge is a foreground read with queries parked on it. The loop's second inbox
@@ -7136,9 +7137,9 @@ between two steps.
 - **A dropped decoded copy is freed on the loop**, a whole partition's tree in one call, where one lands on a copy
   held in place. Two reads of one partition are rarely in flight, since `block_on_load` parks behind either.
 
-**Left.** The eviction of a loaded partition drops its tree in one call ([O229](#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop)), and a write into a
-partition held in place in pieces deserializes it whole
-([O227](#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call)). A get of
+**Left.** The eviction of a loaded partition drops its tree in one call ([O229](#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop)). ~~A write into a
+partition held in place in pieces deserializes it whole~~ ([O227](#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call), decoded off the loop since 2026-12-23).
+A get of
 pieces under a fragment folds the whole partition twice
 ([O228](#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each)).
 
@@ -7544,13 +7545,50 @@ each of which failed against the old order.
 
 | | |
 | --- | --- |
-| **Rank** | **optional**, not scheduled. Found building [O201](#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call) (2026-12-12), and filed apart as decided with the user: O201 took a get's merge alone. Nothing is built for it, and nothing waits on it |
-| **Impact** | **Argued from the source.** A sorted partition a get read is held where it lies (`MaybeLoaded::Accessible`), as its pieces' archives since [F133](../features/bounded-records.md). A write into it turns it into a loaded partition first: an insert, a delete, an update or a conditional write, standalone or applied through its group, deserializes every piece and joins them on the shard's loop in one call (`deserialize_resident`, `persistent/sorted.rs`). That is O201's hold on the write path. Since [Resolved #453](resolved/key-named-for-every-table.md) it is the more common of the two: an insert into an evicted partition reads it first ([O216](#o216-an-insert-into-an-evicted-partition-reads-it-back-whole-to-judge-one-key)), so it lands on the copy held in place and deserializes all of it, where it used to overlay the archive blind and leave the merge to a later get |
-| **Difficulty** | Moderate to high. A write that meets a partition held in place in more than one piece would park while its pieces are decoded a step each off the loop, with O201's decode (`DecodeFn`, `SortedPartition::append_piece`), and be released once the decoded copy replaces the one held in place. The held pieces' buffers would be handed to the loader's task by handle. It is a new reason for a write to park, and every write arm would take it |
-| **Depends on** | Nothing. It would reuse O201's decode |
+| **Rank** | ~~**optional**, not scheduled.~~ **Applied** (2026-12-23), with [O229](#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop) taken after it as decided with the user, so an eviction's drop does not hold its longest get as it held O201's. Found building [O201](#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call) (2026-12-12), and filed apart as decided with the user: O201 took a get's merge alone |
+| **Impact** | ~~**Argued from the source.**~~ **Reproduced** (`piece_merges`, each piece's decode stretched to 20 ms on the shard's cpu, a resident get of another document back to back beside it): before, that get waited 343.0 ms beside an insert into a copy held in place in 17 pieces, 343.0 ms beside an insert into one evicted, which reads it first, and 343.8 ms beside a cluster's applied insert, the whole of each partition's 340 ms of decodes; after, 81.0, 20.8 and 81.2 ms. As argued: a sorted partition a get read is held where it lies (`MaybeLoaded::Accessible`), as its pieces' archives since [F133](../features/bounded-records.md). A write into it turns it into a loaded partition first: an insert, a delete, an update or a conditional write, standalone or applied through its group, deserializes every piece and joins them on the shard's loop in one call (`deserialize_resident`, `persistent/sorted.rs`). That is O201's hold on the write path. Since [Resolved #453](resolved/key-named-for-every-table.md) it is the more common of the two: an insert into an evicted partition reads it first ([O216](#o216-an-insert-into-an-evicted-partition-reads-it-back-whole-to-judge-one-key)), so it lands on the copy held in place and deserializes all of it, where it used to overlay the archive blind and leave the merge to a later get |
+| **Difficulty** | Moderate to high, as argued: a write that meets a partition held in place in more than one piece parks while its pieces are decoded a step each off the loop, with O201's decode (`DecodeFn`, `SortedPartition::append_piece`), and is released once the decoded copy replaces the one held in place, the held pieces' buffers handed to the loader's task by handle. It is a new reason for a write to park, and every write arm, standalone and applied, takes it. What was taken is below |
+| **Depends on** | Nothing. It reuses O201's decode |
 | **Blocks** | Nothing |
-| **Tradeoff** | A write into a large partition held in place answers later by its decode's steps, and every query behind it on that partition waits as long. Today the write waits for the same work in one call, with the whole shard |
-| **Benchmark** | `page_holds` with a path that inserts one line into each large partition right after a get has read it in place, beside the cell: the cell's longest get before and after |
+| **Tradeoff** | A write into a large partition held in place answers later by its decode's steps, and every query behind it on that partition waits as long. Before, the write waited for the same work in one call, with the whole shard |
+| **Benchmark** | `page_holds` with `PAGE_HOLD_PATHS=insert`, which inserts one line into each large partition right after a get has read it in place, beside the cell: the cell's longest get before and after. `piece_merges::a_write_into_a_partition_held_in_place_holds_its_shard_a_piece_at_a_time`, `an_insert_into_an_evicted_partition_in_pieces_is_decoded_by_its_read` and `a_cluster_applies_writes_into_a_partition_held_in_place_on_its_decoded_copy` stretch each piece's decode, and fail before it |
+
+**What was taken.** A write meets a sorted partition in more than one piece in two ways, and both now decode it in
+the loader's task, a piece a step, as O201 decodes a merge:
+
+- **An evicted partition a write reads first** is asked for as a decode. `block_on_load` asks a write's read with
+  O201's `merge` flag set, and an apply's `request_load` always does, so the loader checks and decodes each piece in
+  turn, and the decoded copy lands on a `Vacant` entry, held loaded as O201 holds one.
+- **A copy already held in place** parks the write (`park_on_decode`, beside `block_on_load`, shed past
+  `max_parked_queries` as it is) and hands its held pieces' buffers to the loader by handle, with nothing read from
+  disk (`Storage::decode_resident`, `LoaderMsg::Decode`). Each goes as a `CheckedRecord` again
+  (`ValidatedArchive::checked_again`), its validation as its own type kept, so the decode makes it an archive with
+  nothing validated twice. The table marks the partition `decoding` and takes it off the eviction list, so the held
+  copy cannot be evicted under its decode. The decoded copy lands on that copy and replaces it: loaded, `check_disk`
+  cleared, the shard's memory moved by the difference, and the parked writes replayed over it in their order. An
+  apply returns `NeedsLoad` for such a copy, and its group parks the batch until the decoded copy lands, as for an
+  evicted one.
+
+**A held copy writes are parked on is read only behind them.** A get or an exists that meets one parks with them
+(`decoding`, `partition_needs_disk`), and nothing answers from it in place, so a get later in a bundle reads what the
+writes before it wrote, as it did when they applied in one call. Before that was so, such a get read the held copy
+under them (`writes_into_a_partition_held_in_place_land_in_order_on_its_decoded_copy` failed: it found line 20's
+archived body and not the new line). A walk or a scan reads the held copy as it is, since nothing parked on it is
+logged yet.
+
+A decode that fails releases its queries with `CorruptArchive` and `skip_disk`, and puts the held copy back on the
+eviction list as it was. A released write and a resumed apply (`skip_disk` set) never park on a decode again: each
+deserializes the held copy on the loop, as before, so no write parks on a decode twice.
+
+**Limitations.**
+
+- **A copy held in one piece is still deserialized on the loop**, a bounded record.
+- **A held copy's decode holds a get longer than a read's**: in the stretched rows a get waited 81 ms beside it, about
+  four of its 20 ms pieces, against 21 ms beside a read's decode, whose disk reads come between its pieces. It is
+  not attributed; the `insert` path's unstretched pieces of about 0.7 ms put it at a few milliseconds at most.
+- **A read asked before the write still lands as it was asked.** A write that joins a get's read in flight waits for
+  it, and a read asked as pieces lands as a copy held in place in pieces, which the write then parks on once more
+  while the loader decodes it: two waits where one would do, rare since the write has to arrive inside the read.
 
 ### O228. A get of a partition in pieces with a fragment over it folds and deserializes the whole partition, in one call each
 

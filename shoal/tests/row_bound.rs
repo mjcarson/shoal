@@ -615,6 +615,64 @@ async fn a_clusters_update_is_bounded_only_past_its_wire() -> Result<(), TestErr
     Ok(())
 }
 
+/// The data and control ports of the cluster of one the refused apply's row starts, a pair of its own under 32768
+const REFUSED_READ_PORTS: (u16, u16) = (24_813, 24_814);
+
+/// An unsorted partition a cluster's apply read for a write that wrote nothing is put back on its shard's eviction
+/// list where its read lands, as a get's read is once the get replays: a refused insert-if-absent of a row no copy of
+/// which is resident leaves it resident and evictable, not resident until a write to it is compacted (item 504)
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unsorted_partition_an_apply_read_for_a_refused_write_stays_evictable() -> Result<(), TestError> {
+    use shoal::server::replication::{ReadVerb, ReplicationVerb};
+    use shoal::shared::protocol::PAGED_FOOTER_WIRE_VERSION;
+    use shoal::shared::queries::ConditionalInsert;
+    let temp_dir = utils::test_dir();
+    let conf = cluster_conf(&temp_dir, REFUSED_READ_PORTS);
+    // a cluster of one at the newest wire, holding two notes
+    let (client, pool) = utils::start_with_conf::<BoundDb>(conf.clone()).await?;
+    admin(&pool, shoal::server::AdminKind::Initialize { nodes: vec![pool.identity().node] });
+    activate(&pool, PAGED_FOOTER_WIRE_VERSION);
+    let note = |id| Note { id, version: 0, head: String::new(), tail: String::new() };
+    insert_once_admitted(&client, note(7)).await?;
+    insert_once_admitted(&client, note(8)).await?;
+    // the log folded into archives, and the node started again, so neither is resident
+    tokio::task::block_in_place(|| -> Result<(), TestError> {
+        pool.replication_verb(ReplicationVerb::Rotate)?;
+        pool.replication_verb(ReplicationVerb::Compact)?;
+        std::thread::sleep(Duration::from_millis(500));
+        Ok(())
+    })?;
+    drop(client);
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let (client, pool) = utils::start_with_conf::<BoundDb>(conf).await?;
+    // the node's eviction lists, every shard's summed
+    let evictable = |pool: &ShoalPool<BoundDb>| -> u64 {
+        pool.read_verb(None, ReadVerb::Evictions)
+            .expect("the shards answered")
+            .into_iter()
+            .map(|answer| answer.expect("a shard's evictions")["evictable_partitions"].as_u64().unwrap_or(0))
+            .sum()
+    };
+    // one note read once the node serves reads again, which its replay lists
+    once_readable(|| async {
+        get_note(&client, 8)
+            .await?
+            .ok_or_else(|| TestError::from(std::io::Error::other("no note yet")))
+    })
+    .await?;
+    let before = evictable(&pool);
+    // an insert-if-absent of the other, which its apply reads and refuses
+    assert_eq!(refusal_of(&client, note(7).if_absent()).await?, Some(ConditionRefusal::RowExists));
+    // a moment for anything that would list it later, of which there is none, since nothing was written
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let after = evictable(&pool);
+    drop(client);
+    pool.exit()?;
+    assert_eq!(after, before + 1, "the note the refused write read is evictable beside the {before} listed before");
+    Ok(())
+}
+
 /// Time what an update's judgment costs: the row measured with the update's values swapped in and back
 /// out, as every update a bound holds is judged, beside the clone of its values an update's apply makes,
 /// for rows of a few fields at four widths and one of a hundred thousand short strings (item 378)

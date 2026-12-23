@@ -364,6 +364,15 @@ the read was asked, is held loaded as a folded chain is; one that lands on an `A
 with no bytes to compare. A read asked before any rows were written over the archive still lands as pieces,
 and a `Loaded` arm merges those whole on the loop, as before.
 
+**A write's partition in pieces is decoded off the loop too**
+([O227](../appendix/optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call)). A write's read is asked as a decode. A write that meets a copy
+held `Accessible` in more than one piece parks (`park_on_decode`) while the held pieces go to the loader by
+handle (`ValidatedArchive::checked_again`, `LoaderMsg::Decode`), and the table marks the partition `decoding`
+and takes it off the eviction list. The decoded read lands on that very copy in the `Accessible` arm and replaces
+it, `Loaded` with `check_disk` cleared, and the parked writes replay over it in order. A get or an exists that
+meets a copy marked `decoding` parks behind the writes rather than reading it in place. An apply returns
+`NeedsLoad` for such a copy and its group parks the batch, as for an evicted partition.
+
 ~~Note the `if let` covers only the `Loaded` case. An `Occupied` entry holding `Accessible` is
 left untouched and the freshly read data is dropped — correct, since both are copies of the
 same archive extent.~~ That was right about the outcome and silent about it, and the unsorted

@@ -626,6 +626,14 @@ where
     /// loop holds its batch, and this only stops the same read being asked for twice
     /// ([F40](../../../docs/src/features/replication.md)).
     loading: HashSet<u64>,
+    /// The partitions held in place whose pieces the loader is decoding for a write, which replace the held copy
+    /// when they land
+    /// ([O227](../../../../docs/src/appendix/optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call))
+    ///
+    /// Kept apart from `loading` and `blocked`, which say only that something is in flight: a decode landing on a
+    /// copy held in place replaces it only if it was asked of that copy, where any other read landing on one is
+    /// compared with it and dropped.
+    decoding: HashSet<u64>,
     /// The partitions whose in-flight read was made stale by a snapshot install
     ///
     /// A read asked for before an install lands after it with the old generation's bytes; one
@@ -1348,6 +1356,7 @@ where
             max_parked_queries: conf.networking.max_parked_queries,
             row_bound: conf.row_bound(),
             loading: HashSet::new(),
+            decoding: HashSet::new(),
             stale: HashSet::new(),
             memory_usage: memory_usage.clone(),
             lru: lru.clone(),
@@ -1436,8 +1445,10 @@ where
         // to answer without a read ([F43](../../../../docs/src/features/node-recovery.md))
         if self.stale.remove(&partition_id) {
             // asked again as a merge if rows are still held over the archive, which an install's eviction
-            // leaves none of (O201)
-            let merge = self.merges_on_load(partition_id);
+            // leaves none of (O201), and decoded for the writes waiting on a decode of a copy held in place the
+            // install evicted (O227)
+            let held = self.decoding.remove(&partition_id);
+            let merge = self.merges_on_load(partition_id) || held;
             if self
                 .storage
                 .load_partition(self.table_name, partition_id, &read_span, merge, &self.loader_tx)
@@ -1451,9 +1462,60 @@ where
                     .unwrap_or_default(),
             ));
         }
+        // whether this is the decode a write asked of a copy held in place, which replaces that copy (O227)
+        let held = self.decoding.remove(&partition_id);
         // overlay any existing loaded partition data on this newly loaded partition
         match self.partitions.entry(loaded.partition_id) {
             hash_map::Entry::Occupied(mut entry) => match entry.get_mut() {
+                // the decode a write asked of this very copy replaces it, held loaded, and releases the writes
+                // parked on it, which replay over the decoded rows
+                // ([O227](../../../../docs/src/appendix/optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call))
+                MaybeLoaded::Accessible(resident) if held => {
+                    // what the held copy was charged at
+                    let held_len = Resident::len(resident);
+                    // the loader's decoded copy taken back as this table's type, or the pieces as they came
+                    // deserialized here, where the map had no decode
+                    let partition = match decode_read::<R>(loaded.data) {
+                        Ok(partition) => partition,
+                        Err(error) => {
+                            event!(
+                                Level::ERROR,
+                                msg = "A held partition's decode could not be read back",
+                                table = %self.table_name,
+                                partition_id,
+                                error = ?error,
+                            );
+                            // the held copy stays as it was, evictable again, and the writes parked on it
+                            // answer with the failure
+                            self.lru.borrow_mut().put((self.table_name, partition_id), held_len);
+                            return Ok(PartitionLoad::Failed(
+                                self.fail_partition(
+                                    partition_id,
+                                    &read_span,
+                                    Some(&corrupt_archive(self.table_name, partition_id)),
+                                )
+                                .unwrap_or_default(),
+                            ));
+                        }
+                    };
+                    let mut partition = partition;
+                    // it is the whole partition from disk, so there is nothing more on disk to load
+                    partition.check_disk = false;
+                    let size = partition.size();
+                    // generation zero, since every row of it is on disk already: it can be evicted as soon as
+                    // nothing waits on it, as a folded chain can
+                    entry.insert(MaybeLoaded::Loaded {
+                        partition: Box::new(partition),
+                        generation: 0,
+                    });
+                    // the counter moves from the held copy's bytes to the decoded rows' size
+                    adjust_memory_usage(&self.memory_usage, size.cast_signed() - held_len.cast_signed());
+                    // off the eviction list until the writes parked on it have replayed
+                    self.lru
+                        .borrow_mut()
+                        .pop(&(self.table_name, loaded.partition_id));
+                    return Ok(self.release_loaded(partition_id, &read_span));
+                }
                 // an archive resident already is another copy of the extent we just read, from a
                 // second read that raced the first, so keep it and drop ours - both arms are
                 // named, since a pattern that quietly did not match is how this was once silent
@@ -1672,7 +1734,33 @@ where
                 link_released(&unblocked, read_span);
                 PartitionLoad::Loaded(unblocked, self.flushed_generation)
             }
-            None => PartitionLoad::Idle,
+            // no query replays to have it marked evictable after, as a released one's `MarkEvictable` does, so
+            // a read an apply asked for is listed here, where it lands, if nothing it holds is newer than its archive
+            // ([item 504](../../../../docs/src/appendix/resolved/apply-reads-left-unlisted.md))
+            None => {
+                self.list_if_evictable(partition_id);
+                PartitionLoad::Idle
+            }
+        }
+    }
+
+    /// Put a resident partition on the eviction list if nothing it holds is newer than the archives
+    ///
+    /// For a read that lands with no query parked on it, which an apply asks for: its batch waits in its group,
+    /// not on this table, so no replay is followed by the `MarkEvictable` that lists a partition a get's read
+    /// landed for. A write the resumed apply makes takes it off again, as every write does
+    /// ([item 504](../../../../docs/src/appendix/resolved/apply-reads-left-unlisted.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `partition_id` - The partition whose read landed
+    fn list_if_evictable(&mut self, partition_id: u64) {
+        // a copy held in place, or one loaded at a generation already compacted
+        if let Some(partition) = self.partitions.get(&partition_id) {
+            if partition.is_evictable(self.flushed_generation) {
+                let size = partition.size();
+                self.lru.borrow_mut().put((self.table_name, partition_id), size);
+            }
         }
     }
 
@@ -1700,6 +1788,14 @@ where
     ) -> Option<Vec<(QueryMetadata, SortedQuery<R>)>> {
         // a read an apply asked for gave up, whatever else was waiting on it
         self.loading.remove(&partition_id);
+        // and a decode a write asked of a copy held in place, which leaves that copy as it was, evictable
+        // again (O227)
+        if self.decoding.remove(&partition_id) {
+            if let Some(held @ MaybeLoaded::Accessible(_)) = self.partitions.get(&partition_id) {
+                let size = held.size();
+                self.lru.borrow_mut().put((self.table_name, partition_id), size);
+            }
+        }
         // a read that found the partition in no archive is the answer a lookup on the loop gives
         // for one it rules out, and is remembered the same way: since the map is paged, the
         // loader is what reads the index page that says so
@@ -1769,6 +1865,9 @@ where
         query: SortedQuery<R>,
         may_shed: bool,
     ) -> Parking {
+        // a write's read has its pieces decoded by the loader, a step each, since the write deserializes them
+        // whatever it finds (O227)
+        let decode = query.is_write();
         // a query released by a failed load answers without the read that just failed, since
         // asking for it again would only park this query on the same failure - unless another
         // read of it is already in flight, which it queues behind like any other query
@@ -1802,8 +1901,9 @@ where
                 partition_key,
                 // the read this asks for belongs in the trace of the query that parks on it
                 &meta.span,
-                // a merge under rows held over the archive has its pieces decoded by the loader (O201)
-                self.merges_on_load(partition_key),
+                // a merge under rows held over the archive has its pieces decoded by the loader (O201), and so
+                // does a write's read (O227)
+                self.merges_on_load(partition_key) || decode,
                 &self.loader_tx,
             )
             .await
@@ -1823,6 +1923,97 @@ where
         // park this query until its partition has been loaded from disk
         self.blocked.park(partition_key, meta, query);
         Parking::Parked
+    }
+
+    /// Whether a partition is held in place in more than one piece, which a write has the loader decode a step at a
+    /// time rather than deserializing it whole on the shard's loop
+    /// ([O227](../../../../docs/src/appendix/optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call))
+    ///
+    /// A partition of one record is one bounded deserialization, which a write takes on the loop as it always has.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition
+    fn held_in_pieces(&self, key: u64) -> bool {
+        // more than one record held where it lies
+        matches!(self.partitions.get(&key), Some(MaybeLoaded::Accessible(read)) if read.pieces().len() > 1)
+    }
+
+    /// Ask the loader to decode a partition held in place in pieces, a step each, saying whether it will (O227)
+    ///
+    /// Each piece goes by handle with what its validation found, so nothing is read or validated again. The decode
+    /// is recorded, so its landing replaces the held copy, and the partition leaves the eviction list until it lands,
+    /// so the copy decoded is the copy it replaces.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition
+    /// * `span` - The span of the write asking for it, which the decode hangs off
+    async fn ask_decode(&mut self, key: u64, span: &Span) -> Result<bool, ServerError> {
+        // each held piece by handle, as its validation found it
+        let pieces = match self.partitions.get(&key) {
+            Some(MaybeLoaded::Accessible(read)) => read.pieces().iter().map(ValidatedArchive::checked_again).collect(),
+            _ => return Ok(false),
+        };
+        // the loader decodes them, if this engine has one to
+        if !self
+            .storage
+            .decode_resident(self.table_name, key, span, pieces, &self.loader_tx)
+            .await?
+        {
+            return Ok(false);
+        }
+        // its landing replaces the held copy, which nothing evicts until then
+        self.decoding.insert(key);
+        self.lru.borrow_mut().pop(&(self.table_name, key));
+        Ok(true)
+    }
+
+    /// Park a write on the decode of a partition held in place in pieces, asking for it unless a read or decode of
+    /// the partition is in flight already, which the write waits on instead (O227)
+    ///
+    /// Says `Absent` where no loader could be asked, and the caller deserializes the pieces itself, as every write
+    /// did before O227. A write released by a failed decode carries `skip_disk` for its partition, which its caller
+    /// reads to deserialize them itself rather than park again.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition
+    /// * `meta` - The metadata for the write to park
+    /// * `query` - The write to replay once the decoded copy has replaced the held one
+    /// * `may_shed` - Whether this write has parked nothing yet, so it may still be shed
+    #[instrument(name = "PersistentTable::park_on_decode", skip_all)]
+    async fn park_on_decode(
+        &mut self,
+        key: u64,
+        meta: &QueryMetadata,
+        query: SortedQuery<R>,
+        may_shed: bool,
+    ) -> Parking {
+        // a table holding as many parked queries as it may sheds this one before it parks
+        if may_shed && self.blocked.len() >= self.max_parked_queries {
+            return Parking::Shed;
+        }
+        // a read or decode of this partition in flight already is waited on, which replays this write as it lands
+        let Err(query) = self.blocked.join(key, meta, query) else {
+            return Parking::Parked;
+        };
+        if self.loading.contains(&key) {
+            self.blocked.park(key, meta, query);
+            return Parking::Parked;
+        }
+        // the held pieces handed to the loader, decoded a step each
+        match self.ask_decode(key, &meta.span).await {
+            Ok(true) => {
+                // park this write until the decoded copy has replaced the held one
+                self.blocked.park(key, meta, query);
+                Parking::Parked
+            }
+            // no loader to decode with, so the caller deserializes them
+            Ok(false) => Parking::Absent,
+            // the loader could not take the request, so nothing was parked and nothing will land
+            Err(error) => read_not_asked(self.table_name, key, &error),
+        }
     }
 
     /// Shed a query that would have parked past this table's bound
@@ -2116,6 +2307,22 @@ where
                 }
             }
         }
+        // a partition held in place in pieces is decoded by the loader, a step each, before this row joins it, where it
+        // was deserialized whole below, on the loop; a write a failed decode released deserializes it below
+        // ([O227](../../../../docs/src/appendix/optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call))
+        if !skip_disk && self.held_in_pieces(key) {
+            let blocked = SortedQuery::Insert { key, row: row.clone() };
+            match self.park_on_decode(key, &meta, blocked, true).await {
+                // the write replays over the decoded copy
+                Parking::Parked => return None,
+                // too many queries are parked on this table to park another
+                Parking::Shed => return self.shed_parked_write(meta),
+                // the decode could not be asked for, so this write answers with why
+                Parking::Failed(error) => return refuse(meta, error),
+                // no loader to decode with, so the pieces are deserialized below, as before
+                Parking::Absent => (),
+            }
+        }
         // a partition this row starts is whole where nothing of it is anywhere, judged before its slot is held
         // ([O210](../../../../docs/src/appendix/optimizations.md#o210-a-sorted-partition-written-fresh-stays-an-overlay-after-its-merge-so-a-scan-reads-its-archive))
         let whole = self.starts_whole(absent);
@@ -2272,8 +2479,9 @@ where
             let (resident, check_disk) = match self.partitions.get(partition_key) {
                 // a loaded partition may still have rows in an archive we have not read yet
                 Some(MaybeLoaded::Loaded { partition, .. }) => (true, partition.check_disk),
-                // an accessible partition is already the copy from disk
-                Some(MaybeLoaded::Accessible(_)) => (true, false),
+                // an accessible partition is already the copy from disk, unless writes are parked on its decode,
+                // which this get parks behind so it reads what they write (O227)
+                Some(MaybeLoaded::Accessible(_)) => (true, self.decoding.contains(partition_key)),
                 // a partition we have never seen may still be on disk
                 None => (false, true),
             };
@@ -2399,8 +2607,9 @@ where
         match self.partitions.get(partition_key) {
             // a loaded partition may still have rows in an archive we have not read yet
             Some(MaybeLoaded::Loaded { partition, .. }) => partition.check_disk,
-            // an accessible partition is already the copy from disk
-            Some(MaybeLoaded::Accessible(_)) => false,
+            // an accessible partition is already the copy from disk, though one whose decode writes are parked on
+            // is answered only behind them (O227)
+            Some(MaybeLoaded::Accessible(_)) => self.decoding.contains(partition_key),
             // a partition we have never seen may still be on disk
             None => true,
         }
@@ -2531,8 +2740,9 @@ where
             let (resident, check_disk) = match self.partitions.get(partition_key) {
                 // a loaded partition may still have rows in an archive we have not read yet
                 Some(MaybeLoaded::Loaded { partition, .. }) => (true, partition.check_disk),
-                // an accessible partition is already the copy from disk
-                Some(MaybeLoaded::Accessible(_)) => (true, false),
+                // an accessible partition is already the copy from disk, unless writes are parked on its decode,
+                // which this exists parks behind so it answers about what they write (O227)
+                Some(MaybeLoaded::Accessible(_)) => (true, self.decoding.contains(partition_key)),
                 // a partition we have never seen may still be on disk
                 None => (false, true),
             };
@@ -2624,6 +2834,25 @@ where
             if !partition.is_named(&names) {
                 order::note_key_collision(self.table_name, key);
                 return refused_write(meta, ConditionRefusal::KeyCollision);
+            }
+        }
+        // a partition held in place in pieces is decoded by the loader, a step each, before this delete replays over
+        // it, where it was deserialized whole below, on the loop (O227)
+        if meta.skip_disk != Some(key) && self.held_in_pieces(key) {
+            let blocked = SortedQuery::Delete {
+                key,
+                sort_key: sort.clone(),
+                names: names.clone(),
+            };
+            match self.park_on_decode(key, &meta, blocked, true).await {
+                // the write replays over the decoded copy
+                Parking::Parked => return None,
+                // too many queries are parked on this table to park another
+                Parking::Shed => return self.shed_parked_write(meta),
+                // the decode could not be asked for, so this write answers with why
+                Parking::Failed(error) => return refuse(meta, error),
+                // no loader to decode with, so the pieces are deserialized below, as before
+                Parking::Absent => (),
             }
         }
         // get the partition we want to delete from
@@ -2833,6 +3062,21 @@ where
             order::note_key_collision(self.table_name, key);
             return refused_write(meta, ConditionRefusal::KeyCollision);
         }
+        // a partition held in place in pieces is decoded by the loader, a step each, before this write is judged
+        // against it, where it was deserialized whole below, on the loop (O227)
+        if meta.skip_disk != Some(key) && self.held_in_pieces(key) {
+            let blocked = SortedQuery::Conditional(conditional.clone());
+            match self.park_on_decode(key, &meta, blocked, true).await {
+                // the write replays over the decoded copy
+                Parking::Parked => return None,
+                // too many queries are parked on this table to park another
+                Parking::Shed => return self.shed_parked_write(meta),
+                // the decode could not be asked for, so this write answers with why
+                Parking::Failed(error) => return refuse(meta, error),
+                // no loader to decode with, so the pieces are deserialized below, as before
+                Parking::Absent => (),
+            }
+        }
         // judge the condition against the row as we hold it, if we can tell without a read
         let judged = match self.partitions.get(&key) {
             // a partition holding rows can tell unless it lacks the row and may have it on disk
@@ -2913,6 +3157,21 @@ where
             if !partition.is_named(&update.names) {
                 order::note_key_collision(self.table_name, update.partition_key);
                 return refused_write(meta, ConditionRefusal::KeyCollision);
+            }
+        }
+        // a partition held in place in pieces is decoded by the loader, a step each, before this update replays over
+        // it, where it was deserialized whole below, on the loop (O227)
+        if meta.skip_disk != Some(update.partition_key) && self.held_in_pieces(update.partition_key) {
+            let blocked = SortedQuery::Update(update.clone());
+            match self.park_on_decode(update.partition_key, &meta, blocked, true).await {
+                // the write replays over the decoded copy
+                Parking::Parked => return None,
+                // too many queries are parked on this table to park another
+                Parking::Shed => return self.shed_parked_write(meta),
+                // the decode could not be asked for, so this write answers with why
+                Parking::Failed(error) => return refuse(meta, error),
+                // no loader to decode with, so the pieces are deserialized below, as before
+                Parking::Absent => (),
             }
         }
         // get the partition we want to update
@@ -3387,6 +3646,11 @@ where
                 return refused;
             }
         }
+        // a partition held in place in pieces has the loader decode it, a step each, before the condition is judged against it, where it was
+        // deserialized whole below, on the loop; a resumed apply deserializes it below (O227)
+        if !skip_disk && self.held_in_pieces(key) {
+            return ApplyStep::NeedsLoad(key);
+        }
         // judge the condition against the state every earlier command left
         let judged = match self.partitions.get(&key) {
             // a partition holding rows judges the row where it lies, unless it does not
@@ -3464,6 +3728,11 @@ where
             }
             absent = ruled_out;
         }
+        // a partition held in place in pieces has the loader decode it, a step each, before this row joins it, where it was
+        // deserialized whole below, on the loop; a resumed apply deserializes it below (O227)
+        if !skip_disk && self.held_in_pieces(key) {
+            return ApplyStep::NeedsLoad(key);
+        }
         // a partition this row starts is whole where nothing of it is anywhere
         // ([O210](../../../../docs/src/appendix/optimizations.md#o210-a-sorted-partition-written-fresh-stays-an-overlay-after-its-merge-so-a-scan-reads-its-archive))
         let whole = self.starts_whole(absent);
@@ -3534,6 +3803,11 @@ where
         // archive: a compactor would fold it by its identity over the other key's row
         if let Some(refused) = names.and_then(|names| self.refuse_resident_unnamed(key, names)) {
             return refused;
+        }
+        // a partition held in place in pieces has the loader decode it, a step each, before this delete replays over it, where it was
+        // deserialized whole below, on the loop; a resumed apply deserializes it below (O227)
+        if !skip_disk && self.held_in_pieces(key) {
+            return ApplyStep::NeedsLoad(key);
         }
         let deleted = match self.partitions.get_mut(&key) {
             Some(MaybeLoaded::Loaded {
@@ -3611,6 +3885,11 @@ where
             if let Some(refused) = self.refuse_resident_unnamed(key, &update.names) {
                 return refused;
             }
+        }
+        // a partition held in place in pieces has the loader decode it, a step each, before this update replays over it, where it was
+        // deserialized whole below, on the loop; a resumed apply deserializes it below (O227)
+        if !skip_disk && self.held_in_pieces(key) {
+            return ApplyStep::NeedsLoad(key);
         }
         let updated = match self.partitions.get_mut(&key) {
             Some(MaybeLoaded::Loaded {
@@ -3693,11 +3972,17 @@ where
         if self.loading.contains(&partition_key) || self.blocked.contains_key(&partition_key) {
             return Ok(true);
         }
-        // a merge under rows held over the archive has its pieces decoded by the loader (O201)
-        let merge = self.merges_on_load(partition_key);
+        // a partition held in place in pieces has the loader decode the pieces it holds, a step each, with nothing
+        // read ([O227](../../../../docs/src/appendix/optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call))
+        if self.held_in_pieces(partition_key) && self.ask_decode(partition_key, span).await? {
+            self.loading.insert(partition_key);
+            return Ok(true);
+        }
+        // every apply writes, so its read has its pieces decoded by the loader, a step each, as a merge's are
+        // (O201, O227)
         let will_load = self
             .storage
-            .load_partition(self.table_name, partition_key, span, merge, &self.loader_tx)
+            .load_partition(self.table_name, partition_key, span, true, &self.loader_tx)
             .await?;
         if will_load {
             self.loading.insert(partition_key);
@@ -5233,6 +5518,8 @@ where
     // each record deserialized where it lies, then their rows joined
     let mut pieces = Vec::with_capacity(read.pieces().len());
     for piece in read.pieces() {
+        // a test may hold this piece's decode on the cpu, as a large deserialization would
+        crate::server::faults::stretch_piece_decode();
         pieces.push(SortedPartition::<R>::deserialize(piece.archived())?);
     }
     // never empty, since no held partition is; an empty one is an empty partition

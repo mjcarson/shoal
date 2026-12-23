@@ -1426,8 +1426,11 @@ runs, so a partition is cut within the bound up to 945 records, a cluster's once
 applied (2026-11-29): the loader checks a get's pieces in its own task, a sleep between two, and the loop only makes
 each an archive. Building it found
 [O201](../../appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call):
-a get that merges a partition's pieces under its resident rows deserializes every piece in one call. It is optional,
-any time. O166 is applied (2026-11-29): a snapshot, a backup and an export carry a partition in pieces as its records,
+a get that merges a partition's pieces under its resident rows deserializes every piece in one call. ~~It is optional,
+any time.~~ It is acted on (2026-12-12), and its runs found
+[O227](../../appendix/optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call) and
+[O229](../../appendix/optimizations.md#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop): a write into a partition held in place in pieces deserializes it in
+one call, and an eviction drops a loaded partition's tree in one. O227 is applied (2026-12-23). O166 is applied (2026-11-29): a snapshot, a backup and an export carry a partition in pieces as its records,
 file format 4, a cluster's once wire 24 is activated, and the install writes them as they came. O167 is applied
 (2026-11-29): a merge rewrites only the pieces its batch and its fragments land in, found by the pieces' first keys,
 and an archive pass moves only the pieces in the archives it empties.

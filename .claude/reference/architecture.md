@@ -91,6 +91,14 @@ go through `shoal`.**
     `ValidatedArchive` was validated as its own type, by `new` or by the `CheckedRecord::check::<P>` it was made
     from**, whose `TypeId` it holds to its own, and **the loader never checks two pieces in one poll**, nor yields
     between them by its queue alone, which leaves the reactor waiting for the queue's 100 ms preemption. Since
+    [O201](docs/src/appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call)
+    and [O227](docs/src/appendix/optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call)
+    a merge's and a write's pieces are decoded in the loader's task too (`set_decoder`, `decode_piece`), a step a piece:
+    a write that meets a copy held in place in more than one piece parks (`park_on_decode`) while the held pieces go to
+    the loader by handle (`checked_again`, `LoaderMsg::Decode`). **A held decode lands only on the copy it was asked
+    of** (`decoding`, which also keeps that copy off the eviction list), **a get or exists meeting a copy marked
+    `decoding` parks behind its writes**, never reading it in place, and **a write parks on a decode at most once** (a
+    released write carries `skip_disk`, a resumed apply `skip_disk = true`, and both deserialize on the loop). Since
     [O164](docs/src/appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones)
     bits 1-7 count runs where bit 14 of the slot's first-fragment index says its pieces are **packed**, each run a head
     cell and its records' sizes four a cell: **a packed run's records lie where `write_record` lays each after the one
@@ -846,6 +854,11 @@ go through `shoal`.**
   to a chunk drops its units** (`Slice::uncache`, beside `drop_previous` and `keep_previous`), and
   **a background or scrub request neither takes from it nor fills it** (`serve_as`, which `gate`
   hands it in its class since item 299: only a whole chunk's pieces are unwrapped)
+- Since [item 504](docs/src/appendix/resolved/apply-reads-left-unlisted.md) **a read's landing that releases no query
+  lists its partition there if it is evictable** (`list_if_evictable`, sorted and unsorted): an apply's read parks
+  nothing on the table, so no replay's `MarkEvictable` follows it, and a write it then makes takes the partition off
+  again. **A landing and the resumption of the apply batch that asked for it run in one handler**, with no eviction
+  between, and **every write takes its partition off the list before it changes it**.
 - Since [item 338](docs/src/appendix/resolved/resident-floor-reserve.md) a node's **floor**, what it holds resident
   that eviction cannot free, is judged: the eviction list keeps the charge of what it names summed (`EvictionList`,
   `server/memory.rs`; **change it only through its methods**), every shard publishes that and its rows at each memory

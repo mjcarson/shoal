@@ -11,7 +11,7 @@ use tracing::{event, instrument, Level, Span};
 
 use crate::server::database::ShoalDatabase;
 use crate::server::messages::{LoadedPartition, LoadedPartitionKinds, ServerMsg};
-use crate::server::tables::partitions::PartitionRead;
+use crate::server::tables::partitions::{CheckRefused, CheckedRecord, PartitionRead};
 use crate::server::{ServerError, ShoalError};
 use crate::shared::protocol::error::ErrorCode;
 use crate::shared::responses::ResponseError;
@@ -385,6 +385,87 @@ async fn read_partition<D: ShoalDatabase>(
     shard_local_tx
 }
 
+/// Deserialize the pieces of a partition its table holds in place, each in a poll of its own, through the decode
+/// the table gave the map, and join each onto those before it
+/// ([O227](../../../../../../docs/src/appendix/optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call))
+///
+/// Each piece was validated when it was read and comes with what its validation found, so nothing is validated
+/// again (O165), and each is decoded as a merge read's pieces are (O201). Before each the task sleeps for
+/// [`PIECE_PAUSE`], so the executor polls its reactor and the shard's loop runs between two pieces. A map with no
+/// decode hands the pieces back as they came, which the table deserializes itself.
+///
+/// # Arguments
+///
+/// * `table_map` - The archive map of the table the partition belongs to
+/// * `pieces` - The pieces, in sort order
+async fn decode_held(table_map: &ArchiveMap, pieces: Vec<CheckedRecord>) -> PartitionRead {
+    // a table that gave its map no decode deserializes its pieces itself
+    let Some(decode) = table_map.decoder() else {
+        return PartitionRead::Pieces(pieces);
+    };
+    let mut decoded = None;
+    for piece in pieces {
+        // the reactor polled and every other queue, the shard's loop's among them, run before each piece
+        glommio::timer::sleep(PIECE_PAUSE).await;
+        // the piece deserialized and joined onto those before it, its bytes going once it is decoded
+        match decode(decoded.take(), piece) {
+            Ok(joined) => decoded = Some(joined),
+            Err(refused) => return PartitionRead::Decoded(Err(refused)),
+        }
+    }
+    // a table asks this only of a partition of more than one piece, so none is no partition
+    PartitionRead::Decoded(decoded.ok_or_else(|| CheckRefused::of(&"a held partition's decode was handed no pieces")))
+}
+
+/// Decode a partition its table holds in place in pieces for a write, and tell the shard how it went
+/// ([O227](../../../../../../docs/src/appendix/optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call))
+///
+/// Always sends exactly one message, as a read does, since the write parked on it waits for nothing else: the
+/// decoded copy, why a piece would not decode, or the pieces as they came. The channel it borrowed is handed back
+/// so the next task can reuse it.
+///
+/// # Arguments
+///
+/// * `table` - The table the partition belongs to
+/// * `partition_id` - The partition
+/// * `table_map` - The archive map for that table
+/// * `span` - The span of the write that asked for this decode
+/// * `pieces` - The partition's pieces, by handle, as their validation found them
+/// * `shard_local_tx` - The channel to send the decode's outcome on
+#[instrument(name = "loader::decode_partition", parent = &span, skip_all)]
+async fn decode_partition<D: ShoalDatabase>(
+    table: D::TableNames,
+    partition_id: u64,
+    table_map: Arc<ArchiveMap>,
+    span: Span,
+    pieces: Vec<CheckedRecord>,
+    shard_local_tx: AsyncSender<ServerMsg<D>>,
+) -> AsyncSender<ServerMsg<D>> {
+    // each piece decoded a step at a time
+    let data = decode_held(&table_map, pieces).await;
+    // the decoded copy lands as a read does, linked to this decode's span
+    let msg = ServerMsg::Partition(LoadedPartitionKinds {
+        table,
+        loaded: LoadedPartition {
+            partition_id,
+            data,
+            span: Span::current(),
+        },
+    });
+    // tell our shard how this decode went, which can only fail if our shard is already gone
+    if let Err(error) = shard_local_tx.send(msg).await {
+        // log that the writes parked on this partition can no longer be released
+        event!(
+            Level::ERROR,
+            msg = "Could not report a held partition's decode",
+            partition_id,
+            error = ?error,
+        );
+    }
+    // hand our channel back for the next task to reuse
+    shard_local_tx
+}
+
 pub struct FsLoader<D: ShoalDatabase> {
     /// A task queue to schedule on
     medium_priority: TaskQueueHandle,
@@ -480,6 +561,52 @@ impl<D: ShoalDatabase> FsLoader<D> {
         Ok(())
     }
 
+    /// Spawn a task to decode the pieces of a partition its table holds in place, for a write
+    /// ([O227](../../../../../../docs/src/appendix/optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call))
+    ///
+    /// # Arguments
+    ///
+    /// * `table_name` - The table the partition belongs to
+    /// * `partition_id` - The partition
+    /// * `span` - The span of the write that asked for the decode
+    /// * `pieces` - The partition's pieces, by handle
+    #[instrument(name = "Fsloader::spawn_decode", parent = &span, skip_all, err(Debug))]
+    async fn spawn_decode(
+        &mut self,
+        table_name: D::TableNames,
+        partition_id: u64,
+        span: Span,
+        pieces: Vec<CheckedRecord>,
+    ) -> Result<(), ServerError> {
+        // get the archive map for this table, whose decode the task deserializes with
+        let table_map = self.table_map.get_table_map(table_name)?;
+        // reuse an existing sender or clone a new one
+        let shard_local_tx = self
+            .senders
+            .pop()
+            .unwrap_or_else(|| self.shard_local_tx.clone());
+        // the span the spawned task hangs off, since a spawn carries no ambient context
+        let decode_span = Span::current();
+        // spawn a task to decode this partition's pieces
+        let task = glommio::spawn_local_into(
+            async move {
+                decode_partition(
+                    table_name,
+                    partition_id,
+                    table_map,
+                    decode_span,
+                    pieces,
+                    shard_local_tx,
+                )
+                .await
+            },
+            self.medium_priority,
+        )?;
+        // add this task to our task set, which shutdown waits on as it waits on reads
+        self.tasks.push(task);
+        Ok(())
+    }
+
     /// Tell our shard that a partition could not be read
     ///
     /// A load completing is the only thing that drains a tables blocked map, so this is what
@@ -548,6 +675,32 @@ impl<D: ShoalDatabase> FsLoader<D> {
                         //
                         // a read that never started is not a partition that is missing, so
                         // this is always a failure the client hears about
+                        let failure = client_error(&error, &table_name, partition_id);
+                        self.report_failure(table_name, partition_id, span, failure)
+                            .await;
+                    }
+                }
+                // decode a partition its table holds in place, for a write (O227)
+                LoaderMsg::Decode {
+                    table_name,
+                    partition_id,
+                    span,
+                    pieces,
+                } => {
+                    // try to spawn this task, under the span of the write that asked for it
+                    if let Err(error) = self
+                        .spawn_decode(table_name, partition_id, span.clone(), pieces)
+                        .await
+                    {
+                        // this decode never started, so nothing else is going to tell our shard about
+                        // it and the writes parked on it would wait forever
+                        event!(
+                            Level::ERROR,
+                            msg = "Could not start a held partition's decode",
+                            partition_id,
+                            error = ?error,
+                        );
+                        // release the writes waiting on this partition, telling them why
                         let failure = client_error(&error, &table_name, partition_id);
                         self.report_failure(table_name, partition_id, span, failure)
                             .await;

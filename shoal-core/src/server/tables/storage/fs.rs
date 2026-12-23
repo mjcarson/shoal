@@ -1357,6 +1357,40 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         }
     }
 
+    /// Have the loader decode a partition its table holds in place in pieces, a step each, for a write
+    /// ([O227](../../../../docs/src/appendix/optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call))
+    ///
+    /// Always says it will: the loader decodes them through the decode the table gave the map, or hands them back
+    /// as they came where it gave none, and the table deserializes them itself.
+    ///
+    /// # Arguments
+    ///
+    /// * `table_name` - The table the partition belongs to
+    /// * `partition_id` - The partition
+    /// * `span` - The span of the write asking for the decode
+    /// * `pieces` - Every piece the table holds, as its validation found it
+    /// * `loader_tx` - The channel to send the request on
+    async fn decode_resident<N: TableNameSupport>(
+        &self,
+        table_name: N,
+        partition_id: u64,
+        span: &Span,
+        pieces: Vec<crate::tables::partitions::CheckedRecord>,
+        loader_tx: &AsyncSender<LoaderMsg<N>>,
+    ) -> Result<bool, ServerError> {
+        // the pieces go to the loader by handle, nothing read
+        loader_tx
+            .send(LoaderMsg::Decode {
+                table_name,
+                partition_id,
+                // the decode belongs in the trace of the write asking for it
+                span: span.clone(),
+                pieces,
+            })
+            .await?;
+        Ok(true)
+    }
+
     /// Load a partition from disk if it exists directly
     ///
     /// This doesn't use the loader channel and instead returns the Partition data.
