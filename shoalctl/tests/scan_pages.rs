@@ -3,7 +3,8 @@
 //!
 //! The node answers every page of a scan with no rows, having read half of the tablets it was asked, so a scan is as many
 //! pages as its tablets halve into and reads the same on any machine. A page of a count it answers with a thousand rows
-//! counted over a tenth of the tablets, once the test lets it.
+//! counted over a tenth of the tablets, once the test lets it, and one by title with some of the same titles on every
+//! page and some of its own.
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use deepsize2::DeepSizeOf;
@@ -12,14 +13,17 @@ use ratatui::backend::TestBackend;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::ShoalUnsortedTable;
 use shoal::client::Shoal;
+use shoal::shared::groups::{GroupEntry, GroupKey};
 use shoal::shared::identity::ClusterId;
 use shoal::shared::placement::{TABLET_COUNT, tablet_range};
 use shoal::shared::protocol::admin::{self, TopologyFrame};
 use shoal::shared::protocol::cancel::CLIENT_CAP_CANCEL;
 use shoal::shared::protocol::error::{ErrorCode, error_preamble};
 use shoal::shared::protocol::handshake::{self, HelloAck, RefusalReason};
-use shoal::shared::protocol::scan::{CLIENT_CAP_SCAN_AGGREGATES, CLIENT_CAP_SCANS, ScanAnswer, ScanBody, ScanEnded, ScanPage};
-use shoal::shared::protocol::stream::CLIENT_CAP_STREAMS;
+use shoal::shared::protocol::scan::{
+    CHUNK_ALIGN, CLIENT_CAP_SCAN_AGGREGATES, CLIENT_CAP_SCANS, ScanAnswer, ScanBody, ScanEnded, ScanPage, encode_groups,
+};
+use shoal::shared::protocol::stream::{self, CLIENT_CAP_STREAMS};
 use shoal::shared::protocol::{self, Flags, Header, MessageType};
 use shoal::traits::QuerySupport;
 use shoalctl::app::App;
@@ -149,6 +153,44 @@ fn tenth_counted(page: &ScanPage) -> ScanAnswer {
     }
 }
 
+/// The titles of its own each page of a count by title has a row of
+const TITLES_A_PAGE: u32 = 300;
+
+/// The frames that answer a page of a count by title: a tenth of the tablets read, and in them five hundred rows of a
+/// title every page has, two hundred of one that reads as a null, and a row each of titles no other page has
+///
+/// # Arguments
+///
+/// * `page` - The page
+/// * `at` - Which page of the count it is, from one
+fn tenth_grouped(page: &ScanPage, at: u64) -> Vec<u8> {
+    let of = |title: String, rows: u64| GroupEntry {
+        key: GroupKey::Text(title),
+        rows,
+        values: Vec::new(),
+        columns: Vec::new(),
+    };
+    let mut entries = vec![of("everywhere".to_owned(), 500), of("NULL".to_owned(), 200)];
+    entries.extend((0..TITLES_A_PAGE).map(|title| of(format!("page {at:02} title {title:03}"), 1)));
+    // one chunk of them behind its head, padded as every chunk is
+    let (head, root) = encode_groups(&entries).expect("the groups archive");
+    let mut body = head.encode().to_vec();
+    body.extend_from_slice(&root);
+    body.resize(body.len().next_multiple_of(CHUNK_ALIGN), 0);
+    let answer = ScanAnswer {
+        chunks: 1,
+        body_len: body.len() as u64,
+        partitions_out: 0,
+        ..tenth_counted(page)
+    };
+    // the answer opens the stream its body follows on, whole in one frame
+    let max = protocol::DEFAULT_MAX_FRAME_BYTES;
+    let mut frames = answer.encode(max).expect("an answer's frame");
+    frames.extend_from_slice(&stream::data_preamble(&page.page, 0, body.len(), true, max).expect("a data frame's head"));
+    frames.extend_from_slice(&body);
+    frames
+}
+
 /// Accept one connection's handshake, then answer its subscription and each page it asks: a count's once it may, and
 /// any other's at once
 ///
@@ -187,6 +229,10 @@ async fn serve(mut sock: TcpStream, counting: Counting) -> std::io::Result<()> {
                 let at = counting.asked.fetch_add(1, Ordering::SeqCst) + 1;
                 // each page is let once, by a permit that is never given back
                 counting.answers.acquire().await.expect("the permits are never closed").forget();
+                if page.is_grouped() && counting.refuses != Some(at) {
+                    sock.write_all(&tenth_grouped(&page, at)).await?;
+                    continue;
+                }
                 let answer = if counting.refuses == Some(at) {
                     error_preamble(&page.page, ErrorCode::Unauthorized, 0, max).expect("a refusal's frame").to_vec()
                 } else {
@@ -270,10 +316,20 @@ async fn a_tab_counts_the_pages_its_node_read() {
 ///
 /// * `counting` - What its node does with the count's pages
 async fn counted(counting: &Counting) -> (App<PagesDbClient>, Terminal<TestBackend>) {
+    asked(counting, "SCAN COUNT(*) FROM Movie").await
+}
+
+/// A UI whose first tab was just asked a statement
+///
+/// # Arguments
+///
+/// * `counting` - What its node does with the pages of a count
+/// * `statement` - The statement
+async fn asked(counting: &Counting, statement: &str) -> (App<PagesDbClient>, Terminal<TestBackend>) {
     let mut app = App::new(Arc::new(client(counting.clone()).await));
     let terminal = Terminal::new(TestBackend::new(100, 20)).expect("a terminal in memory");
     let tab = &mut app.tabs.tabs[0];
-    tab.query = "SCAN COUNT(*) FROM Movie".to_owned();
+    tab.query = statement.to_owned();
     tab.query_cursor = tab.query.len();
     tab.completion.close();
     app.handle_event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
@@ -402,4 +458,95 @@ async fn a_ui_that_is_behind_draws_the_newest_total() {
         drawn = next_total(&mut app, &mut terminal, Some(drawn)).await.0;
     }
     assert_eq!((drawn, app.tabs.tabs[0].scan.progress.pages), (10_000, COUNT_PAGES));
+}
+
+/// The lines on a terminal's screen, without the box around them
+///
+/// # Arguments
+///
+/// * `terminal` - The terminal
+fn lines(terminal: &Terminal<TestBackend>) -> Vec<String> {
+    let buffer = terminal.backend().buffer();
+    (0..buffer.area.height)
+        .map(|y| (1..buffer.area.width - 1).map(|x| buffer[(x, y)].symbol()).collect::<String>().trim().to_owned())
+        .collect()
+}
+
+/// Draw a UI until some line on its screen says something
+///
+/// # Arguments
+///
+/// * `app` - The UI
+/// * `terminal` - The terminal it draws on
+/// * `says` - What the line says
+async fn until_said(app: &mut App<PagesDbClient>, terminal: &mut Terminal<TestBackend>, says: &str) -> Vec<String> {
+    let said = async {
+        loop {
+            app.step(terminal).await.expect("failed to draw");
+            let drawn = lines(terminal);
+            if drawn.iter().any(|line| line.contains(says)) {
+                return drawn;
+            }
+        }
+    };
+    match tokio::time::timeout(PATIENCE, said).await {
+        Ok(drawn) => drawn,
+        Err(_) => panic!("{says:?} was never said: {:#?}", lines(terminal)),
+    }
+}
+
+/// The statement that counts movies by their title
+const BY_TITLE: &str = "SCAN COUNT(*) FROM Movie GROUP BY title";
+
+/// A count by group draws a group a row as its pages come, a title on every page one row whose count grows, the
+/// largest first and the largest alone until it is final, when every group is drawn
+#[tokio::test(flavor = "multi_thread")]
+async fn a_count_by_group_draws_its_largest_then_every_one() {
+    let counting = Counting::of(0);
+    let (mut app, mut terminal) = asked(&counting, BY_TITLE).await;
+    counting.answers.add_permits(1);
+    let drawn = until_said(&mut app, &mut terminal, "running total, 302 groups").await;
+    assert!(drawn.iter().any(|line| line.contains("title") && line.contains("COUNT(*)")), "{drawn:#?}");
+    let row = |drawn: &[String], number: u32| {
+        let line = drawn.iter().find(|line| line.starts_with(&format!("{number} "))).expect("the row is drawn");
+        line.split('│').map(|cell| cell.trim().to_owned()).collect::<Vec<_>>()
+    };
+    assert_eq!(row(&drawn, 1)[1..], ["everywhere", "500"]);
+    assert_eq!(row(&drawn, 2)[1..], ["NULL", "200"]);
+    // the cursor moved down stays where it is under the totals to come
+    app.handle_event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+    app.handle_event(Event::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)));
+    // four pages have 1,202 groups, a thousand of which are drawn
+    counting.answers.add_permits(3);
+    let drawn = until_said(&mut app, &mut terminal, "running total, the largest 1,000 of 1,202 groups").await;
+    assert_eq!(row(&drawn, 1)[1..], ["everywhere", "2000"]);
+    let grid = app.tabs.tabs[0].grid.as_ref().expect("a grid");
+    assert_eq!((grid.cursor().0, grid.last()), (2, 1_000));
+    // and every one once it is final
+    counting.answers.add_permits(COUNT_PAGES as usize);
+    let drawn = until_said(&mut app, &mut terminal, "final total, 3,002 groups").await;
+    assert_eq!(row(&drawn, 1)[1..], ["everywhere", "5000"]);
+    let tab = &app.tabs.tabs[0];
+    let grid = tab.grid.as_ref().expect("a grid");
+    assert_eq!((grid.cursor().0, grid.last(), tab.elapsed()), (2, 3_002, None));
+    let progress = &tab.scan.progress;
+    assert_eq!((progress.rows, progress.pages, progress.percent()), (10_000, COUNT_PAGES, Some(100)));
+}
+
+/// A count by group that is cancelled, or refused part way, keeps the groups it had got to and says it is partial
+#[tokio::test(flavor = "multi_thread")]
+async fn a_count_by_group_that_ends_early_keeps_its_groups() {
+    let counting = Counting::of(2);
+    let (mut app, mut terminal) = asked(&counting, BY_TITLE).await;
+    until_said(&mut app, &mut terminal, "running total, 602 groups").await;
+    app.handle_event(Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+    terminal.draw(|frame| app.render(frame)).expect("failed to draw");
+    let drawn = lines(&terminal);
+    assert!(drawn.iter().any(|line| line.contains("partial total, cancelled, 602 groups")), "{drawn:#?}");
+    assert!(drawn.iter().any(|line| line.contains("everywhere") && line.contains("1000")), "{drawn:#?}");
+    // refused at its third page, what the two before it came to is drawn under the refusal
+    let counting = Counting { refuses: Some(3), ..Counting::of(3) };
+    let (mut app, mut terminal) = asked(&counting, BY_TITLE).await;
+    let drawn = until_said(&mut app, &mut terminal, "partial total, refused: Unauthorized, 602 groups").await;
+    assert!(drawn.iter().any(|line| line.contains("everywhere") && line.contains("1000")), "{drawn:#?}");
 }

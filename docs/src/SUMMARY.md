@@ -239,6 +239,7 @@
   - [F172. SHQL's INSERT, UPDATE and DELETE](features/shql-writes.md)
   - [F173. Conditional writes in SHQL](features/shql-conditions.md)
   - [F174. A condition on any field of a row](features/conditions-on-any-field.md)
+  - [F175. Counts by group, distinct counts and a field's count](features/grouped-aggregates.md)
 
 # Direction
 

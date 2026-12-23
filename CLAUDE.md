@@ -525,6 +525,7 @@ standalone node always has it.
 | | | 26 | every table's writes named by their key (item 453) |
 | | | 27 | a sorted partition's live rows in its map (O203) |
 | | | 28 | a write held to any field of its row (F174) |
+| | | 29 | an aggregate by group (F175) |
 
 ### Wire protocol
 

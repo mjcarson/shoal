@@ -4136,6 +4136,8 @@ take the same pace as a scan's answer, read where `write_replies` turns a long a
 
 ## An aggregate's grouping, distinct count and count of a field
 
+**Built** by [F175](../features/grouped-aggregates.md) (2026-12-23), as below. What it left out follows.
+
 Left out of [F156](../features/shard-aggregates.md) (2026-11-17), which answers a count and sums, leasts and
 greatests of a scan's rows as one total. `GROUP BY` would answer a total a group, a page's partial a map of groups
 that a client folds by key, bounded by the groups a page may carry before it ends; a distinct count needs a sketch a
@@ -4146,6 +4148,23 @@ All three are planned for shoalctl (`group-counts` in reef's `shoalctl` plan), a
 Groups are folded on the shards as above. Only a page's map is bounded: the client holds every group, with no limit, so grouping a
 large table by a unique field can exhaust its memory. A distinct count is offered both ways, `COUNT(DISTINCT f)` exact, its pages
 answering their distinct values, and `APPROX_COUNT_DISTINCT(f)` estimated from the sketch.
+
+## A filter on whether a field has a value
+
+`WHERE f IS NOT NULL` and `WHERE f IS NULL`, in SHQL and the typed filter. A filter matches values, and only of fields marked
+`#[shoal(filter)]`. Asked for on 2026-12-23: how many rows have both of two fields is `COUNT(*)` of the rows where neither is null, which
+`COUNT(a, b)` does not answer ([F175](../features/grouped-aggregates.md)). The fields a caller counts are often not those it filters
+on, so it is wanted on any field, as a write's [condition](../features/conditions-on-any-field.md) is.
+
+## `GROUP BY` several fields
+
+Left out of [F175](../features/grouped-aggregates.md), which refuses a second field by name. A key would be a run of values and the
+ask would name each field. Its 80 bytes have no room for more than one, so it takes a wire of its own.
+
+## A shoalctl key that groups by a column
+
+A key on a grid's cell that writes `SCAN COUNT(*) FROM <table> GROUP BY <the cursor's field>` and runs it, as
+[`f c`](../operations/shoalctl.md#from-a-value-to-a-query) writes a count. Left out of [F175](../features/grouped-aggregates.md).
 
 ## A partition's totals, folded on its shard
 
@@ -4224,6 +4243,7 @@ F162 is kept at apply since F164 and read by every ordered scan since F166 to F1
 - **A projection of a declared table** hashes its whole key, as every projection's identity does; nothing reads one
   today.
 - **A second capability byte in the hello.** M27 spends bit 7, the last of the first byte, on ordered scans.
+  [F175](../features/grouped-aggregates.md) did without one, its page being one an older node already refuses by name.
 - **A memory control in M27's exit's harness.** The exit judges the step clause against both controls, the ALU
   control's and a memory control's longest stretch ([Resolved #434](resolved/memory-wide-stalls.md)). The memory control
   lives on the lab branch `m27-index-lab-i434` alone (`spike::mem_control`), so whatever harness the exit runs carries

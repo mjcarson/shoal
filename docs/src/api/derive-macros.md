@@ -280,6 +280,21 @@ let total = client
     .await?;
 ```
 
+Every row's derive also makes `{Row}Group`, a variant for each of its fields and no attribute asked, which a scan is
+grouped by and counts ([F175](../features/grouped-aggregates.md)):
+
+```rust
+let groups = client
+    .aggregate_groups(MovieScan::new(), Grouped::new().by(MovieGroup::Status).avg(MovieAggregate::VoteAverage))
+    .start()
+    .await?
+    .total()
+    .await?;
+```
+
+Whether a field's type is a key is asked of the compiler at the concrete type, so an alias works, and a field whose type
+is none compiles and is refused by name where it is grouped by. A type of a schema's own named `{Row}Group` collides with it.
+
 ### A declared order
 
 A persistent unsorted table that names placement and order fields and a spread

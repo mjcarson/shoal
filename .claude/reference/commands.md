@@ -2255,6 +2255,13 @@ cargo test -p shoal --test cluster_fixture -- --test-threads 6 an_aggregate aggr
 cargo test -p bench-dataset --test scans a_clients_scan_is_driven_and_recorded_a_page_at_a_time
 SHOAL_AGGREGATE_DIR=/optane/f156 taskset -c 12-14 cargo test --release -p shoal --test scan_aggregates -- --ignored \
     --nocapture what_an_aggregate_costs_beside_a_scan_of_rows
+# counts by group, distinct counts and a field's count (F175): the fold, the sketch and the ask's bytes in shoal-proto; a
+# standalone node's groups held to the test's own arithmetic; wire 29's gate; and shoalctl's running and final draws
+cargo test -p shoal-proto --lib -- groups frame_tests::a_grouped parser::tests::a_scan_counts_fields_and_groups_by_one
+cargo test -p shoal-core --lib a_grouped_walk_is_sized_by_what_its_rows_could_add
+cargo test -p shoal --test scan_groups
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 grouped_aggregate_refused_below_wire_29
+cargo test -p shoalctl --test scan_pages --test grid -- group
 # a tablet's walk that stops at its own bound reads on in the same page (Resolved #429), its progress moved first, so a
 # later walk's refusal ends the page at the last key it covered; and an answer with no body holds its connection's place
 # until it is written (Resolved #430)

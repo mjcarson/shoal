@@ -1146,9 +1146,9 @@ where
         let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id && tab.runs(alive)) else {
             return;
         };
-        if let Some(Folded { row, rows, read, done }) = folded.take() {
+        if let Some(Folded { drawn, groups, rows, read, done }) = folded.take() {
             tab.scan.take(read);
-            tab.show_total(row, rows, done);
+            tab.show_folded(drawn, groups, rows, done);
         }
     }
 

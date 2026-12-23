@@ -258,7 +258,12 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// ([F174](../../../docs/src/features/conditions-on-any-field.md)). No frame moved, and a write held by its table's
 /// filter keeps its bytes: no node of a cluster proposes the new kind of condition until [`HELD_WIRE_VERSION`] is
 /// activated, since a build before it cannot read one.
-pub const PROTOCOL_VERSION: u8 = 28;
+///
+/// Went to 29 when a scan's aggregate came to be grouped by a field, and to count a field's rows and its distinct
+/// values ([F175](../../../docs/src/features/grouped-aggregates.md)). No peer frame moved: a client asks such a
+/// page of a node directly, and no node of a cluster answers one until [`GROUP_WIRE_VERSION`] is activated, since a
+/// build before it refuses the page by name.
+pub const PROTOCOL_VERSION: u8 = 29;
 
 /// The wire version a cluster has to have activated before it accepts a conditional write
 ///
@@ -386,6 +391,11 @@ pub const ROW_COUNTS_WIRE_VERSION: u8 = 27;
 /// condition ([F174](../../../docs/src/features/conditions-on-any-field.md)). A write held by its table's filter
 /// alone needs [`CONDITIONAL_WIRE_VERSION`]. A standalone node takes either from its start.
 pub const HELD_WIRE_VERSION: u8 = 28;
+
+/// The wire version a cluster answers an aggregate by group at: below it a grouped page is refused by name, so no
+/// scan by group is answered by some of its nodes and refused by others
+/// ([F175](../../../docs/src/features/grouped-aggregates.md)). A standalone node answers one from its start.
+pub const GROUP_WIRE_VERSION: u8 = 29;
 
 /// The oldest wire version a peer of this build is spoken to
 ///

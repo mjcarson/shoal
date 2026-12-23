@@ -254,10 +254,13 @@ literal := value | "[" [literal {"," literal}] "]" | "{" [string ":" literal {",
   fields has a tuple `PartitionKey`, and no SHQL literal can produce one.~~ Each field is named by a clause of its
   own since [Resolved #41](../appendix/resolved/shql-composite-partition-key.md), [below](#composite-partition-keys).
   There is still no tuple literal, so a list of whole keys that is not every pairing of its fields' values takes a query a key.
-- **No `ORDER BY`, `GROUP BY` or `JOIN`~~, or aggregates~~.** Since [F156](../features/shard-aggregates.md) a
+- **No `ORDER BY`~~, `GROUP BY`~~ or `JOIN`~~, or aggregates~~.** Since [F156](../features/shard-aggregates.md) a
   `SCAN` names aggregates: `SCAN COUNT(*), SUM(f), MIN(f), MAX(f), AVG(f) FROM <table> [WHERE <filter fields>]`,
   each page counting and folding its rows where they are, every field one marked `#[shoal(aggregate)]`, with no
-  `LIMIT`. There is still no grouping, no `COUNT(field)` and no `DISTINCT`.
+  `LIMIT`. ~~There is still no grouping, no `COUNT(field)` and no `DISTINCT`.~~ Since [F175](../features/grouped-aggregates.md)
+  they take `GROUP BY <field>` after the `WHERE`, and `COUNT(a, b)`, `COUNT(DISTINCT f)` and `APPROX_COUNT_DISTINCT(f)`
+  beside the rest, of any field whose type fits and with no attribute. `GROUP BY` takes one field, and `COUNT(a, b)` counts
+  each field by itself, with the rows that have no value for it beside it. There is no `HAVING`, and no `SELECT` aggregates.
 - ~~**No `INSERT`, `UPDATE`, or `DELETE`.** Writes must be built as typed queries.~~ Each is a statement since
   [F172](../features/shql-writes.md), [above](#writes). A write names one row, and may end with a
   condition ([F173](../features/shql-conditions.md)).
@@ -291,7 +294,9 @@ literal := value | "[" [literal {"," literal}] "]" | "{" [string ":" literal {",
   `QuerySupport::parse_scan`, which leaves `SELECT`'s mandatory key as it is: `SCAN` refuses a key,
   and `parse` refuses a `SCAN`. A `SCAN` of aggregates is known by the parenthesis after its first name
   (`ParsedAggregate`), bound to the table's fields by the generated binder (`ShqlAggregate::bind`) and asked
-  by `aggregate_shql` or `aggregate_text`, never `scan_shql` ([F156](../features/shard-aggregates.md)).
+  by `aggregate_shql` or `aggregate_text`, never `scan_shql` ([F156](../features/shard-aggregates.md)). One with a
+  `GROUP BY`, or a count of anything but rows, is asked by `groups_shql` or `groups_text`, and each refuses the other's
+  by name ([F175](../features/grouped-aggregates.md)).
   Since [F160](../features/shql-list.md) a bucket is listed by a statement of its own too,
   `LIST <bucket> [LIMIT n]`, parsed by `ParsedList::new` and bound to a bucket the schema declares by
   `ShqlList::parse`, each object a row of `path`, `size`, `etag`, `modified_ms` and `content_type`, asked by

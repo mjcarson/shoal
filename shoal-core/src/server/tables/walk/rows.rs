@@ -224,6 +224,29 @@ impl RowsBody {
         super::body::range_of(gaps, self.heads.len(), roots, held)
     }
 
+    /// Push a chunk of a page's groups behind its head
+    /// ([F175](../../../../../docs/src/features/grouped-aggregates.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `head` - Its head
+    /// * `root` - Its root
+    pub(super) fn push_groups(&mut self, head: &ChunkHead, root: AlignedVec) {
+        // no row and no partition is handed out, so only its bytes are counted
+        self.len += CHUNK_HEAD_LEN as u64 + head.padded();
+        self.heads.push(head.encode());
+        self.roots.push(root);
+    }
+
+    /// Hold some draws until the body is written or dropped (F175)
+    ///
+    /// # Arguments
+    ///
+    /// * `drawn` - The draws
+    pub(crate) fn hold(&mut self, drawn: Vec<Permit>) {
+        self.drawn.extend(drawn);
+    }
+
     /// Where the body stands now
     ///
     /// # Arguments

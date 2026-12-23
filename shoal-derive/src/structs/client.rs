@@ -338,17 +338,12 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                         query,
                     ))?
                     .to_vec();
-                // the aggregate it asks instead of rows, its fields the table's own that aggregate (F156)
+                // the aggregate it asks instead of rows, its fields the table's own that aggregate (F156), or
+                // are counted or grouped by (F175)
                 let aggregate = if parsed.aggregates.is_empty() {
                     None
                 } else {
-                    Some(::shoal::shared::queries::ShqlAggregate::bind::<
-                        <#inner_type as ::shoal::shared::traits::ShoalTableSupport>::Aggregates,
-                    >(
-                        &parsed.aggregates,
-                        <#inner_type as ::shoal::shared::traits::ShoalTableSupport>::aggregate_kind,
-                        query,
-                    )?)
+                    Some(::shoal::shared::queries::ShqlAggregate::bind::<#inner_type>(&parsed, query)?)
                 };
                 Ok(::shoal::shared::queries::ShqlScan {
                     table: ::shoal::shared::identity::TableId::of(#table_name_str),

@@ -146,6 +146,44 @@ pub use shoal_proto::shared::dataset;
 /// }
 /// ```
 pub use shoal_proto::shared::aggregates;
+/// Counts by group, distinct counts and a field's count, folded on the shards as an aggregate is
+/// ([F175](../docs/src/features/grouped-aggregates.md))
+///
+/// The derive makes a table's `{Row}Group` of every field, with no attribute: any field's rows can be counted, and
+/// one whose values are integers, floats, booleans, strings, UUIDs or times, or an option or an alias of one, can be
+/// grouped by and its distinct values counted.
+///
+/// ```
+/// use deepsize2::DeepSizeOf;
+/// use rkyv::{Archive, Deserialize, Serialize};
+/// use shoal::groups::{GroupFields, GroupKind};
+/// use shoal::shared::traits::ShoalTableSupport;
+/// use shoal::tables::EphemeralUnsortedTable;
+/// use shoal::ShoalUnsortedTable;
+///
+/// /// A shop's name, which is a key though its name is not a string's
+/// pub type Shelf = Option<String>;
+///
+/// #[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, DeepSizeOf)]
+/// #[rkyv(derive(Debug))]
+/// #[shoal_table(db = "Shop")]
+/// pub struct Item {
+///     #[shoal(partition)]
+///     pub id: u64,
+///     pub shelf: Shelf,
+///     pub tags: Vec<String>,
+/// }
+///
+/// #[shoal::db]
+/// pub struct Shop {
+///     pub items: EphemeralUnsortedTable<Item>,
+/// }
+///
+/// assert_eq!(ItemGroup::Shelf.position(), 1);
+/// let kinds: Vec<_> = Item::group_fields().iter().map(|field| field.kind).collect();
+/// assert_eq!(kinds, [Some(GroupKind::Int(0, u64::MAX as i128)), Some(GroupKind::Text), None]);
+/// ```
+pub use shoal_proto::shared::groups;
 /// The traits a schema's tables and database implement
 ///
 /// A partition key is hashed from a row or from a key's values and from nothing else, so code

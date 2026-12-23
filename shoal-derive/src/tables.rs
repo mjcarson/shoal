@@ -200,6 +200,36 @@ pub(super) fn add(
             }
         })
         .collect();
+    // every field a scan may be grouped by or count, what kind of key each is, and each one's value (F175)
+    let groups = add_groups(stream, name, all_fields);
+    let group_infos: Vec<_> = all_fields
+        .iter()
+        .map(|(ident, ty)| {
+            let field = ident.unraw().to_string();
+            quote_spanned! {ty.span()=>
+                ::shoal::shared::groups::GroupFieldInfo {
+                    name: #field,
+                    kind: (&::shoal::shared::groups::Probe::<#ty>::new()).kind(),
+                },
+            }
+        })
+        .collect();
+    let group_keys: Vec<_> = (0u16..)
+        .zip(all_fields)
+        .map(|(position, (ident, ty))| {
+            quote_spanned! {ty.span()=>
+                #position => (&::shoal::shared::groups::Probe::<#ty>::new()).key_of(&row.#ident),
+            }
+        })
+        .collect();
+    let group_fills: Vec<_> = (0u16..)
+        .zip(all_fields)
+        .map(|(position, (ident, ty))| {
+            quote_spanned! {ty.span()=>
+                #position => Some((&::shoal::shared::groups::Probe::<#ty>::new()).is_filled(&row.#ident)),
+            }
+        })
+        .collect();
     // generate the ShoalTableSupport implementation
     stream.extend(quote! {
         #[automatically_derived]
@@ -232,6 +262,41 @@ pub(super) fn add(
             ) -> Option<Option<::shoal::shared::aggregates::Number>> {
                 match position {
                     #(#aggregate_values)*
+                    _ => None,
+                }
+            }
+
+            /// The fields a scan may be grouped by or count
+            type Groups = #groups;
+
+            /// Every field's name and what kind of key it is, which its own type says (F175)
+            #[allow(clippy::needless_borrow, unused_imports)]
+            fn group_fields() -> &'static [::shoal::shared::groups::GroupFieldInfo] {
+                use ::shoal::shared::groups::{Keyed as _, Unkeyed as _};
+                static FIELDS: ::std::sync::LazyLock<Vec<::shoal::shared::groups::GroupFieldInfo>> =
+                    ::std::sync::LazyLock::new(|| vec![#(#group_infos)*]);
+                &FIELDS
+            }
+
+            /// The value of the field at a position as a group's key, if its type's values are keys (F175)
+            #[allow(clippy::needless_borrow, unused_imports)]
+            fn group_key(
+                position: u16,
+                row: &<Self as ::shoal::rkyv::Archive>::Archived,
+            ) -> Option<::shoal::shared::groups::GroupKeyRef<'_>> {
+                use ::shoal::shared::groups::{Keyed as _, Unkeyed as _};
+                match position {
+                    #(#group_keys)*
+                    _ => None,
+                }
+            }
+
+            /// Whether the row has a value for the field at a position, which only an empty option has not (F175)
+            #[allow(clippy::needless_borrow, unused_imports)]
+            fn has_value(position: u16, row: &<Self as ::shoal::rkyv::Archive>::Archived) -> Option<bool> {
+                use ::shoal::shared::groups::{Emptied as _, Filled as _};
+                match position {
+                    #(#group_fills)*
                     _ => None,
                 }
             }
@@ -469,6 +534,80 @@ fn add_aggregates(
             }
 
             /// The field of a name, if it is one that aggregates
+            fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    #(#names => Some(Self::#variants),)*
+                    _ => None,
+                }
+            }
+        }
+    });
+    quote! { #enum_name }
+}
+
+/// Generate the enum of every field of a row, `{Row}Group`, which a scan is grouped by and counts, and return its
+/// name ([F175](../../../docs/src/features/grouped-aggregates.md))
+///
+/// Every field has a variant, since a count of a field's rows takes any type: whether a field's values can be a
+/// group's key is its type's to say, which the derive cannot see through an alias, so a scan that groups by one
+/// whose cannot is refused by name as it is asked.
+///
+/// # Arguments
+///
+/// * `stream` - The stream to extend
+/// * `name` - The row's name
+/// * `all_fields` - Every field of the row, in the order they were declared (ident, type)
+fn add_groups(
+    stream: &mut proc_macro2::TokenStream,
+    name: &Ident,
+    all_fields: &[(syn::Ident, syn::Type)],
+) -> proc_macro2::TokenStream {
+    let enum_name = format_ident!("{}Group", name);
+    // each field's variant, named in pascal case, its name as written and its position
+    let variants: Vec<Ident> = all_fields
+        .iter()
+        .map(|(ident, _)| {
+            format_ident!(
+                "{}",
+                crate::utils::snake_to_pascal_case(&ident.unraw().to_string()),
+                span = ident.span()
+            )
+        })
+        .collect();
+    let names: Vec<String> = all_fields
+        .iter()
+        .map(|(ident, _)| ident.unraw().to_string())
+        .collect();
+    let positions: Vec<u16> = (0u16..).take(all_fields.len()).collect();
+    let docs: Vec<String> = names.iter().map(|field| format!("The field `{field}`")).collect();
+    let enum_doc = format!("The fields of a `{name}` a scan may be grouped by or count");
+    stream.extend(quote! {
+        #[doc = #enum_doc]
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum #enum_name {
+            #(
+                #[doc = #docs]
+                #variants,
+            )*
+        }
+
+        #[automatically_derived]
+        impl ::shoal::shared::groups::GroupFields for #enum_name {
+            /// The field's position among its row's fields
+            fn position(self) -> u16 {
+                match self {
+                    #(Self::#variants => #positions,)*
+                }
+            }
+
+            /// The field's name
+            fn name(self) -> &'static str {
+                match self {
+                    #(Self::#variants => #names,)*
+                }
+            }
+
+            /// The field of a name
             fn from_name(name: &str) -> Option<Self> {
                 match name {
                     #(#names => Some(Self::#variants),)*

@@ -23,7 +23,7 @@ use super::deletes::{DeleteState, Deletes};
 use super::detail::{Detail, Expanded, RowsAs};
 use super::edits::{CellEditor, Edit, EditState, Edits};
 use super::laid::beside;
-use super::progress::{Progress, count};
+use super::progress::{Progress, count, grouped};
 use super::summary::{Holds, Loaded, Summary};
 use super::value::ValueEditor;
 use crate::components::sidebar::described;
@@ -204,8 +204,10 @@ pub struct Grid {
     cap: Option<usize>,
     /// The columns that are the row's key, if the answer holds all of it
     key: Option<Vec<usize>>,
-    /// Whether its one row is an aggregate's total, which the line under it says how far to trust
+    /// Whether its rows are an aggregate's total, which the line under it says how far to trust
     total: bool,
+    /// How many groups the total has, those not drawn yet among them, for one by group (F175)
+    groups: Option<u64>,
     /// The cell the cursor is on
     cursor: Spot,
     /// The cell a selection was started from
@@ -265,6 +267,7 @@ impl Grid {
             cap: None,
             key,
             total: false,
+            groups: None,
             cursor: start,
             anchor: start,
             shape: Shape::Cell,
@@ -348,6 +351,23 @@ impl Grid {
         Grid { total: true, ..Self::new(columns, None) }
     }
 
+    /// A grid of an aggregate's total by group, a group a row under its value
+    /// ([F175](../../../../docs/src/features/grouped-aggregates.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `headings` - The heading of each column, the field grouped by first
+    #[must_use]
+    pub fn of_groups(headings: &[String]) -> Self {
+        let mut grid = Self::of_aggregate(headings);
+        // a group's value is written as a row writes the field, so a text that reads `NULL` is not drawn as a null
+        if let Some(value) = grid.columns.first_mut() {
+            value.written = Written::Debug;
+        }
+        grid.groups = Some(0);
+        grid
+    }
+
     /// A grid of a bucket's objects, each keyed by its path
     #[must_use]
     pub fn of_listing() -> Self {
@@ -365,9 +385,11 @@ impl Grid {
     }
 
     /// Hold at most [`SCAN_VIEW_ROWS`] rows, letting the earliest go
+    ///
+    /// A total is held whole: its rows are not read on past, and its earliest are its largest groups.
     #[must_use]
     pub fn capped(mut self) -> Self {
-        self.cap = Some(SCAN_VIEW_ROWS);
+        self.cap = (!self.total).then_some(SCAN_VIEW_ROWS);
         self
     }
 
@@ -410,6 +432,20 @@ impl Grid {
         self.revision += 1;
         self.rows.clear();
         self.push(vec![row]);
+    }
+
+    /// Put a total by group in place of the one before it, or as the first, the cursor left where it is
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - The groups drawn, the largest first, a value a column
+    /// * `groups` - How many groups there are, those not drawn among them
+    pub fn set_groups(&mut self, rows: Vec<Vec<String>>, groups: u64) {
+        // what was laid out of the rows is of the total before
+        self.revision += 1;
+        self.rows.clear();
+        self.push(rows);
+        self.groups = Some(groups);
     }
 
     /// The number of the first row held
@@ -1107,14 +1143,21 @@ impl Grid {
     ///
     /// * `paging` - Whether more rows will come
     fn footer(&self, paging: &Paging) -> String {
-        // a total is always one row, so what is said is how much it is of
+        // what is said of a total is how much it is of, whatever rows it has
         if self.total {
-            return match paging {
+            let mut footer = match paging {
                 Paging::Running => "running total".to_owned(),
                 Paging::Whole | Paging::Ended(End::Done | End::Limit) => "final total".to_owned(),
                 Paging::Ended(End::Refused(name)) => format!("partial total, refused: {name}"),
                 Paging::Cancelled => "partial total, cancelled".to_owned(),
             };
+            // and of one by group how many there are, and that the largest alone are drawn until it is final
+            if let Some(groups) = self.groups {
+                let drawn = self.rows.len() as u64;
+                let of = if drawn < groups { format!("the largest {} of ", grouped(drawn)) } else { String::new() };
+                footer.push_str(&format!(", {of}{}", count(groups, "group")));
+            }
+            return footer;
         }
         // every row handed out is counted, held or not
         let total = count(self.last(), "row");

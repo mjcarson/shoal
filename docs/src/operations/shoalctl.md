@@ -1059,6 +1059,38 @@ long count looked like a hang.~~ Since 2026-12-23 the total is drawn again at ea
 
 The figures above are of one shard of a debug build on jove, over 1,500,000 small rows. They show the display and measure nothing.
 
+### A count by group
+
+A `SCAN` with a `GROUP BY` ([F175](../features/grouped-aggregates.md)) draws a group a row, its value first and the largest group at
+the top, and reads its table to the end by itself as any aggregate does
+([`run_groups`](code:shoalctl/src/components/tab.rs::run_groups)):
+
+```text
+┌Results (reading the table... ⠴ 0.5s)────────────────
+│# │ status   │ COUNT(*) │         AVG(score)
+│1 │ NULL     │    18570 │ 4.9731663974151745
+│2 │ Released │    18317 │  4.980608178195146
+│3 │ Rumored  │     6003 │  5.034649341995666
+│4 │ NULL     │     4793 │  4.426246609639057
+│running total, 4 groups
+│11% · 47,683 rows · 1 page · 112,148 rows/s · 0.4s · this node ×1
+```
+
+The first row's status is the text `NULL`, and the last's is no value, drawn faint. It was driven by hand on jove on 2026-12-23, over 400,000
+rows on a standalone node of a debug build: by a field of four values, by one with a value a row, cancelled, and with both
+distinct counts. The figures measure nothing.
+
+- **While it runs the 1,000 largest groups so far are drawn**, and the line under them says how many there are: `running total, the
+  largest 1,000 of 45,466 groups`. Every group is drawn once the total is final, however many there are.
+- **It is drawn at most ten times a second**, and less often as its groups grow, since finding the largest goes over them all.
+- **The cursor stays on its row's number**, not on its group: a group may move up as its count grows.
+- **The rows of no value are a group too**, drawn `NULL` as a null is. A text that reads `NULL` is drawn as text.
+- **`Ctrl-c` keeps the groups drawn last**, said to be partial, and so does a page that is refused.
+- **`COUNT(a, b)`, `COUNT(DISTINCT f)` and `APPROX_COUNT_DISTINCT(f)`** with no `GROUP BY` draw one row, as a total does. An estimate is
+  drawn `~1234`.
+- **A field with a value a row takes this terminal's memory for every one**, since the client holds every group. No key writes a
+  `GROUP BY` yet ([todos](../appendix/todos.md#a-shoalctl-key-that-groups-by-a-column)).
+
 ### A selected column's summary
 
 Since 2026-12-23 a selection of more than the cell under the cursor is summed in the status bar, as a spreadsheet sums one

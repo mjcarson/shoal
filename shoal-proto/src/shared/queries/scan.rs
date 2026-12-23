@@ -29,11 +29,14 @@ use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::client::{Errors, ShqlParseError};
 use crate::shared::aggregates::{
-    AggregateFields, AggregateKind, AggregateOp, AggregateTerm, Partial, MAX_AGGREGATE_TERMS,
+    AggregateFields, AggregateKind, AggregateOp, AggregateTerm, Partial, TermValue, MAX_AGGREGATE_TERMS,
+};
+use crate::shared::groups::{
+    Group, GroupAsk, GroupColumn, GroupFieldInfo, GroupFields, GroupKey, GroupOp, Groups, MAX_GROUP_COLUMNS,
 };
 use crate::shared::identity::TableId;
 use crate::shared::partitions::PartitionValidator;
-use crate::shared::queries::parser::{AggregateFunction, ParsedAggregate};
+use crate::shared::queries::parser::{AggregateFunction, ParsedAggregate, ParsedScan};
 use crate::shared::protocol::scan::{PageExpect, RowsPage, SCAN_MAX_SPEC_BYTES};
 use crate::shared::responses::ArchivedGetRows;
 use crate::shared::traits::{RkyvSupport, ShoalProjection, ShoalTableSupport, TableRowFormat};
@@ -286,6 +289,16 @@ pub enum AggregateColumn {
     Term(usize),
     /// `AVG(field)`: the sum at this index over the rows that had a value
     Average(usize),
+    /// The value a group is named by, a grouped statement's first column (F175)
+    Group,
+    /// `COUNT(field)`: the rows with a value, by the group column at this index
+    Counted(usize),
+    /// The rows with no value for the field the group column at this index counts
+    Nulls(usize),
+    /// `COUNT(DISTINCT field)`: the distinct values the group column at this index counted
+    Distinct(usize),
+    /// `APPROX_COUNT_DISTINCT(field)`: the estimate of the group column at this index, written `~1234`
+    Approx(usize),
 }
 
 /// An aggregate a SCAN statement asks, bound to its table: the terms each page asks, and what each column
@@ -300,6 +313,12 @@ pub struct ShqlAggregate {
     pub headings: Vec<String>,
     /// The kind of number the table's field at a position is, if an aggregate may name it
     pub kind_of: fn(u16) -> Option<AggregateKind>,
+    /// What its rows are grouped by and what is counted of a group, for a statement with a `GROUP BY`, a count of a
+    /// field or of its distinct values, whose total is [`Groups`]; none for one whose total is a [`Partial`]
+    /// ([F175](../../../../docs/src/features/grouped-aggregates.md))
+    pub group: Option<GroupAsk>,
+    /// The table's fields, by position
+    pub fields: &'static [GroupFieldInfo],
 }
 
 impl ShqlAggregate {
@@ -307,26 +326,48 @@ impl ShqlAggregate {
     ///
     /// # Arguments
     ///
-    /// * `parsed` - The aggregates the statement named, in its order
-    /// * `kind_of` - The kind of number the table's field at a position is, if an aggregate may name it
-    /// * `query` - The statement, for pointing at what cannot be bound
+    /// * `parsed` - The statement
+    /// * `query` - The statement's text, for pointing at what cannot be bound
     ///
     /// # Errors
     ///
-    /// A field the table does not aggregate, or more terms than a page carries, each pointing at the
-    /// aggregate that named it.
-    pub fn bind<F: AggregateFields>(
-        parsed: &[ParsedAggregate],
-        kind_of: fn(u16) -> Option<AggregateKind>,
-        query: &str,
-    ) -> Result<Self, ShqlParseError> {
+    /// A field the table does not aggregate, does not have or cannot group by, or more terms or columns than a
+    /// page carries, each pointing at what named it.
+    pub fn bind<R: ShoalTableSupport>(parsed: &ParsedScan, query: &str) -> Result<Self, ShqlParseError> {
         let mut terms: Vec<AggregateTerm> = Vec::new();
-        let mut columns = Vec::with_capacity(parsed.len());
-        for aggregate in parsed {
-            // a count is the page's own rows, and every other names a field the table aggregates
+        let mut columns = Vec::with_capacity(parsed.aggregates.len());
+        let mut headings = Vec::with_capacity(parsed.aggregates.len());
+        let mut ask = GroupAsk::default();
+        // the group's own value first, headed by its field (F175)
+        if let Some(by) = &parsed.group_by {
+            ask.by = Some(Self::key_field::<R>(&by.field, "grouped by", (by.start, by.end), query)?);
+            columns.push(AggregateColumn::Group);
+            headings.push(by.field.clone());
+        }
+        for aggregate in &parsed.aggregates {
+            headings.push(aggregate.heading());
+            // a count is the page's own rows, a count of a field a group's column (F175), and every other names a
+            // field the table aggregates
             let op = match aggregate.function {
                 AggregateFunction::Count => {
                     columns.push(AggregateColumn::Count);
+                    continue;
+                }
+                AggregateFunction::CountOf => {
+                    let index = Self::group_column::<R>(&mut ask, GroupOp::Counted, aggregate, query)?;
+                    // the rows with a value, and beside them those without
+                    columns.extend([AggregateColumn::Counted(index), AggregateColumn::Nulls(index)]);
+                    headings.push(format!("{} NULL", aggregate.field.as_deref().unwrap_or_default()));
+                    continue;
+                }
+                AggregateFunction::CountDistinct => {
+                    let index = Self::group_column::<R>(&mut ask, GroupOp::Distinct, aggregate, query)?;
+                    columns.push(AggregateColumn::Distinct(index));
+                    continue;
+                }
+                AggregateFunction::ApproxCountDistinct => {
+                    let index = Self::group_column::<R>(&mut ask, GroupOp::Approx, aggregate, query)?;
+                    columns.push(AggregateColumn::Approx(index));
                     continue;
                 }
                 AggregateFunction::Sum | AggregateFunction::Avg => AggregateOp::Sum,
@@ -334,7 +375,7 @@ impl ShqlAggregate {
                 AggregateFunction::Max => AggregateOp::Max,
             };
             let name = aggregate.field.as_deref().unwrap_or_default();
-            let field = F::from_name(name).ok_or_else(|| {
+            let field = <R::Aggregates as AggregateFields>::from_name(name).ok_or_else(|| {
                 ShqlParseError::new(
                     format!(
                         "'{name}' is no field of this table an aggregate may name: a field is marked \
@@ -374,9 +415,94 @@ impl ShqlAggregate {
         Ok(ShqlAggregate {
             terms,
             columns,
-            headings: parsed.iter().map(ParsedAggregate::heading).collect(),
-            kind_of,
+            headings,
+            kind_of: R::aggregate_kind,
+            // a statement that asks nothing of a group is answered as it was, its partials in their frames
+            group: (ask != GroupAsk::default()).then_some(ask),
+            fields: R::group_fields(),
         })
+    }
+
+    /// The position of a field whose values are to be keys (F175)
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The field, as written
+    /// * `used` - What its values are to be, for saying why they cannot
+    /// * `span` - Where it was named in the statement
+    /// * `query` - The statement
+    ///
+    /// # Errors
+    ///
+    /// A field the table does not have, or whose type's values are no keys.
+    fn key_field<R: ShoalTableSupport>(
+        name: &str,
+        used: &str,
+        span: (usize, usize),
+        query: &str,
+    ) -> Result<u16, ShqlParseError> {
+        let refused = |why: String| ShqlParseError::new(why, span.0, span.1, query);
+        let field = <R::Groups as GroupFields>::from_name(name)
+            .ok_or_else(|| refused(format!("'{name}' is no field of this table")))?;
+        let position = field.position();
+        // which types are keys is their own to say, whatever an alias calls them
+        let keyed = R::group_fields()
+            .get(usize::from(position))
+            .is_some_and(|field| field.kind.is_some());
+        if !keyed {
+            return Err(refused(format!(
+                "'{name}' cannot be {used}: a field can be if it is an integer, a float, a bool, a String, a Uuid, a \
+                 time, or an Option of one"
+            )));
+        }
+        Ok(position)
+    }
+
+    /// The place of a group's column among those a statement asks, asked once however often it is named (F175)
+    ///
+    /// # Arguments
+    ///
+    /// * `ask` - What the statement asks so far
+    /// * `op` - What the column counts
+    /// * `aggregate` - The aggregate that named it
+    /// * `query` - The statement
+    ///
+    /// # Errors
+    ///
+    /// A field the table does not have, one whose values cannot be told apart for a distinct count, or more columns
+    /// than a page carries.
+    fn group_column<R: ShoalTableSupport>(
+        ask: &mut GroupAsk,
+        op: GroupOp,
+        aggregate: &ParsedAggregate,
+        query: &str,
+    ) -> Result<usize, ShqlParseError> {
+        let name = aggregate.field.as_deref().unwrap_or_default();
+        let span = (aggregate.start, aggregate.end);
+        // a count of rows takes a field of any type
+        let field = if op == GroupOp::Counted {
+            <R::Groups as GroupFields>::from_name(name)
+                .ok_or_else(|| {
+                    ShqlParseError::new(format!("'{name}' is no field of this table"), span.0, span.1, query)
+                })?
+                .position()
+        } else {
+            Self::key_field::<R>(name, "counted by its distinct values", span, query)?
+        };
+        let column = GroupColumn { op, field };
+        if let Some(index) = ask.columns.iter().position(|asked| *asked == column) {
+            return Ok(index);
+        }
+        if ask.columns.len() == MAX_GROUP_COLUMNS {
+            return Err(ShqlParseError::new(
+                format!("A scan counts at most {MAX_GROUP_COLUMNS} fields"),
+                span.0,
+                span.1,
+                query,
+            ));
+        }
+        ask.columns.push(column);
+        Ok(ask.columns.len() - 1)
     }
 
     /// An aggregate's total as a row of a table of results, a column a heading, `NULL` where a term
@@ -387,26 +513,100 @@ impl ShqlAggregate {
     /// * `total` - The total
     #[must_use]
     pub fn row(&self, total: &Partial) -> Vec<String> {
-        let null = || "NULL".to_owned();
         self.columns
             .iter()
-            .map(|column| match column {
-                AggregateColumn::Count => total.rows.to_string(),
-                AggregateColumn::Term(index) => total
-                    .values
-                    .get(*index)
-                    .and_then(|value| value.value)
-                    .map_or_else(null, |value| value.to_string()),
-                AggregateColumn::Average(index) => match total.values.get(*index) {
-                    // an average over the rows that had a value, rounded as a float is
-                    #[allow(clippy::cast_precision_loss)]
-                    Some(value) if value.counted > 0 => value
-                        .value
-                        .map_or_else(null, |sum| (sum.as_f64() / value.counted as f64).to_string()),
-                    _ => null(),
-                },
-            })
+            .map(|column| Self::cell(*column, total.rows, &total.values, None))
             .collect()
+    }
+
+    /// A total by group as rows of a table of results, a group a row, the largest first and those of one size in
+    /// their values' order, a column a heading ([F175](../../../../docs/src/features/grouped-aggregates.md))
+    ///
+    /// A statement with no `GROUP BY` is one row, of zeros when its scan kept no row.
+    ///
+    /// # Arguments
+    ///
+    /// * `total` - The total
+    /// * `most` - The most groups to draw, none for every one
+    #[must_use]
+    pub fn rows(&self, total: &Groups, most: Option<usize>) -> Vec<Vec<String>> {
+        self.rows_keyed(total, most, GroupKey::to_string)
+    }
+
+    /// A total by group as [`rows`](Self::rows) draws it, each group's value written by the caller
+    ///
+    /// A string reading `NULL` and the group of no value are drawn alike by [`rows`](Self::rows), which a caller
+    /// that has to tell them apart writes itself.
+    ///
+    /// # Arguments
+    ///
+    /// * `total` - The total
+    /// * `most` - The most groups to draw, none for every one
+    /// * `written` - A group's value as its cell
+    #[must_use]
+    pub fn rows_keyed(
+        &self,
+        total: &Groups,
+        most: Option<usize>,
+        written: impl Fn(&GroupKey) -> String,
+    ) -> Vec<Vec<String>> {
+        let draw = |key: &GroupKey, group: &Group| -> Vec<String> {
+            self.columns
+                .iter()
+                .map(|column| match column {
+                    AggregateColumn::Group => written(key),
+                    column => Self::cell(*column, group.rows, &group.values, Some(group)),
+                })
+                .collect()
+        };
+        // one total of no row is still a total
+        if total.is_empty() && total.ask().by.is_none() {
+            return vec![draw(&GroupKey::Null, &Group::empty(total.ask(), total.terms()))];
+        }
+        total.largest(most).into_iter().map(|(key, group)| draw(key, group)).collect()
+    }
+
+    /// One cell of a total: `NULL` where a term counted no row
+    ///
+    /// # Arguments
+    ///
+    /// * `column` - What it reads
+    /// * `rows` - The rows the total, or its group, is of
+    /// * `values` - Its terms' values
+    /// * `group` - The group, for a total by group
+    fn cell(column: AggregateColumn, rows: u64, values: &[TermValue], group: Option<&Group>) -> String {
+        let null = || "NULL".to_owned();
+        // what a group's column counted, which a total of no groups has none of
+        let counted = |index: usize| {
+            group
+                .and_then(|group| group.columns.get(index))
+                .map(crate::shared::groups::ColumnValue::count)
+        };
+        match column {
+            AggregateColumn::Count => rows.to_string(),
+            AggregateColumn::Term(index) => values
+                .get(index)
+                .and_then(|value| value.value)
+                .map_or_else(null, |value| value.to_string()),
+            AggregateColumn::Average(index) => match values.get(index) {
+                // an average over the rows that had a value, rounded as a float is
+                #[allow(clippy::cast_precision_loss)]
+                Some(value) if value.counted > 0 => value
+                    .value
+                    .map_or_else(null, |sum| (sum.as_f64() / value.counted as f64).to_string()),
+                _ => null(),
+            },
+            // a group's value is written from its key, and a total of no groups has none
+            AggregateColumn::Group => null(),
+            AggregateColumn::Counted(index) | AggregateColumn::Distinct(index) => {
+                counted(index).map_or_else(null, |count| count.to_string())
+            }
+            AggregateColumn::Nulls(index) => {
+                counted(index).map_or_else(null, |count| rows.saturating_sub(count).to_string())
+            }
+            // an estimate says it is one
+            AggregateColumn::Approx(index) => counted(index).map_or_else(null, |count| format!("~{count}")),
+        }
     }
 }
 

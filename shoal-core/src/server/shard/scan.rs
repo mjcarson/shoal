@@ -68,11 +68,12 @@ use crate::server::faults;
 use crate::server::step_clock::{enter_poll_part, PolledCpu, StepPolls, StepTime};
 use crate::server::steps::Steps;
 use crate::shared::protocol::stats::{PollHolds, StepKind, WalkClassFigures, STEP_BOUNDS_US};
-use crate::server::tables::walk::aggregate::AggregateBody;
+use crate::server::tables::walk::aggregate::{encode_body, AggregateBody};
 use crate::server::tables::walk::rows::RowsBody;
 use crate::server::tables::walk::spec::ReadSpec;
 use crate::server::tables::walk::{KeptRecords, NamedKeys, PartitionBody, WalkKept, WalkedPartition, PACED_BOUND};
 use crate::shared::aggregates::{AggregateTerm, MAX_AGGREGATE_TERMS};
+use crate::shared::groups::{GroupAsk, GROUP_ASK_BYTES};
 use crate::server::ServerError;
 use crate::shared::identity::{BucketId, GroupId, NodeId, ShardAddr, TableId};
 use crate::shared::listing::listing_fingerprint;
@@ -156,6 +157,9 @@ pub struct ScanAsk {
     /// An aggregate's terms, for a page answered as its partial: each a sum, a least or a greatest of one
     /// field ([F156](../../../../docs/src/features/shard-aggregates.md))
     pub terms: Vec<AggregateTerm>,
+    /// What a page answered in groups groups by and counts, its rows folded by group in place of one partial
+    /// ([F175](../../../../docs/src/features/grouped-aggregates.md))
+    pub group: Option<GroupAsk>,
     /// Whether the page is a bucket's listing: its table the bucket's `ObjectMeta`, read for its fields
     /// alone and answered in entries ([F158](../../../../docs/src/features/bucket-listing-on-the-shard.md))
     pub listing: bool,
@@ -167,6 +171,9 @@ pub struct ScanAsk {
 /// The rows bound of a page answered as an aggregate's partial: none it can meet, since it hands out no
 /// row, and the count its answer carries never passes its field (F156)
 pub const AGGREGATE_ROWS: u32 = u32::MAX;
+
+/// The least a grouped page reads in one walk of a tablet (F175)
+pub const GROUPED_WALK_LEAST: u64 = 16 << 10;
 
 /// The bucket a listing names: its name, its place among the schema's buckets, and the `ObjectMeta`
 /// table its objects are listed from, or none for a bucket the schema does not declare
@@ -243,6 +250,7 @@ impl ScanAsk {
             level: None,
             floors: Vec::new(),
             terms: Vec::new(),
+            group: None,
             listing: false,
             ordered: None,
         }
@@ -321,6 +329,9 @@ impl ScanAsk {
             ScanTarget::Ordered => OrderedSpec::decode(&page.spec).ok(),
             _ => None,
         };
+        // a grouped page's ask opens its spec, which its table's own follows (F175); one that cannot be read is
+        // refused by the page's own judgment
+        let group = page.group_ask().ok().flatten();
         ScanAsk {
             table: TableId(page.target),
             tablets: page.tablets.clone(),
@@ -335,6 +346,7 @@ impl ScanAsk {
             spec: match &ordered {
                 Some(bounds) => bounds.rows.clone().map(Bytes::from).unwrap_or_default(),
                 None if page.kind == ScanTarget::Ordered => Bytes::new(),
+                None if group.is_some() => page.spec.slice(GROUP_ASK_BYTES..),
                 None => page.spec.clone(),
             },
             // read by the page's first admission
@@ -343,6 +355,7 @@ impl ScanAsk {
             level: page.level,
             floors: page.floors.clone(),
             terms: page.terms.clone(),
+            group,
             // a listing's, whose table its bucket's judgment names (F158)
             listing: page.kind == ScanTarget::Listing,
             // an ordered page's bounds (F166)
@@ -448,6 +461,28 @@ impl ScanAsk {
         }
     }
 
+    /// The bytes a page answered in groups reads in one walk of a tablet: what the walk's rows could at most add
+    /// to its groups is held to what the walk draws, [`ScanAsk::read_chunk`]
+    /// ([F175](../../../../docs/src/features/grouped-aggregates.md))
+    ///
+    /// Never under [`GROUPED_WALK_LEAST`], or its answer's bound or its work left if either is less, so a page near
+    /// a bound ends in a walk or two rather than in ever smaller ones.
+    ///
+    /// # Arguments
+    ///
+    /// * `held` - The bytes the page's groups hold so far
+    /// * `worked` - The bytes the page has read so far
+    /// * `growth` - The most a byte of its rows could add to its groups
+    #[must_use]
+    pub fn grouped_walk_bytes(&self, held: u64, worked: u64, growth: u64) -> u64 {
+        // the least a walk reads, which a bound below it still cuts
+        let least = GROUPED_WALK_LEAST
+            .min(self.answer_bytes)
+            .min(self.work.saturating_sub(worked))
+            .max(1);
+        (self.read_chunk(held, worked) / growth.max(1)).max(least)
+    }
+
     /// Why this page is one no node reads, if it is: a bound of nothing or past its most, no
     /// tablet, or two cursors in one tablet
     fn refusal(&self) -> Option<&'static str> {
@@ -472,6 +507,10 @@ impl ScanAsk {
         }
         if self.terms.len() > MAX_AGGREGATE_TERMS || (!self.terms.is_empty() && self.body != ScanBody::Aggregate) {
             return Some("the page's aggregate asks more terms than a page carries, or terms of a page that is no aggregate");
+        }
+        // groups are an aggregate's alone (F175)
+        if self.group.is_some() && self.body != ScanBody::Aggregate {
+            return Some("the page asks for groups, and is no aggregate");
         }
         if self.answer_bytes == 0 || self.answer_bytes > u64::from(SCAN_MAX_ANSWER_BYTES) {
             return Some("the page's answer bytes are none or past what a page may carry");
@@ -507,7 +546,10 @@ pub struct ScanRead {
     /// Its aggregate, for a page answered as one's partial
     /// ([F156](../../../../docs/src/features/shard-aggregates.md))
     pub aggregate: Option<AggregateBody>,
-    /// The bytes of what it hands out: its partitions', or its rows' chunks'
+    /// The body its groups were written into, for a page answered in them
+    /// ([F175](../../../../docs/src/features/grouped-aggregates.md))
+    pub groups_body: Option<RowsBody>,
+    /// The bytes of what it hands out: its partitions', or its rows' chunks', or its groups'
     pub bytes: u64,
     /// The rows it hands out
     pub rows: u64,
@@ -604,6 +646,7 @@ impl ScanRead {
             (None, Some(aggregate)) => {
                 answer.partitions_read = aggregate.partitions_read();
                 answer.rows_read = u32::try_from(aggregate.rows_read()).unwrap_or(u32::MAX);
+                // a grouped page's terms are its groups', in its body (F175)
                 answer.values = aggregate.partial().values.clone();
             }
             // in partitions nothing is filtered: what was read is what is handed out
@@ -1017,6 +1060,11 @@ struct PageTask<D: ShoalDatabase> {
     /// Whether a page answered as an aggregate counts its rows alone: its scan keeps every row and asks
     /// no term, so no row is read ([F156](../../../../docs/src/features/shard-aggregates.md))
     count_only: bool,
+    /// The most a byte of a grouped page's rows could add to its groups, which its walks are sized by
+    /// ([F175](../../../../docs/src/features/grouped-aggregates.md)); one for any other page
+    growth: u64,
+    /// Whether a grouped page's groups grew past what it drew with no room for the rest, which ends it (F175)
+    short: bool,
     /// The table's order index on this executor, for an ordered page
     /// ([F166](../../../../docs/src/features/ordered-pages.md))
     order: Option<std::rc::Rc<OrderIndex>>,
@@ -1411,7 +1459,12 @@ impl<D: ShoalDatabase> PageTask<D> {
             partitions: Vec::new(),
             rows_body: (self.ask.body == ScanBody::Rows).then(RowsBody::default),
             aggregate: (self.ask.body == ScanBody::Aggregate)
-                .then(|| AggregateBody::new(&self.ask.terms, self.count_only)),
+                .then(|| match &self.ask.group {
+                    // its rows folded by group (F175)
+                    Some(group) => AggregateBody::grouped(group, &self.ask.terms),
+                    None => AggregateBody::new(&self.ask.terms, self.count_only),
+                }),
+            groups_body: None,
             bytes: 0,
             rows: 0,
             ended: ScanEnded::Tablets,
@@ -1486,8 +1539,65 @@ impl<D: ShoalDatabase> PageTask<D> {
         }
         // the refusals a tablet's page added lie among admission's, in order
         page.refusals.sort_by_key(|refusal| refusal.tablet);
+        self.write_groups(&mut page).await?;
         page.on_shard = self.admitted.elapsed();
         Ok(page)
+    }
+
+    /// Write a grouped page's groups into its answer's body, holding what the page drew for them; nothing for a
+    /// page of no groups ([F175](../../../../docs/src/features/grouped-aggregates.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `page` - The page, read
+    ///
+    /// # Errors
+    ///
+    /// A page whose groups could not be written is refused: none of it was handed out, so its scan asks it again.
+    async fn write_groups(&mut self, page: &mut ScanRead) -> Result<(), WalkRefusal> {
+        let Some(aggregate) = page.aggregate.as_mut().filter(|aggregate| aggregate.is_grouped()) else {
+            return Ok(());
+        };
+        let mut body = encode_body(aggregate, &mut self.steps).await.map_err(|error| {
+            WalkRefusal::new(
+                ErrorCode::Internal,
+                format!("the page's groups could not be written: {error:?}"),
+            )
+        })?;
+        // what the page drew for its groups goes with their body, until it is written
+        body.hold(std::mem::take(&mut page.drawn));
+        page.bytes = body.len();
+        page.groups_body = Some(body);
+        Ok(())
+    }
+
+    /// Keep of a walk's draws what its rows added to a grouped page's groups, the rest let go with the walk
+    /// ([F175](../../../../docs/src/features/grouped-aggregates.md))
+    ///
+    /// Walks are sized so that their draws cover it, but for one whose row alone is past its share, or whose
+    /// page is near its bound: what is short is then drawn if there is room at once, and the page ends where it
+    /// stands if there is none, never waiting while it holds its groups.
+    ///
+    /// # Arguments
+    ///
+    /// * `page` - The page, its walk folded
+    /// * `drawn` - What the walk drew
+    /// * `grew` - The bytes its rows added
+    fn keep_draws(&mut self, page: &mut ScanRead, drawn: &mut [Permit], grew: u64) {
+        let mut short = grew;
+        for permit in drawn {
+            let part = permit.split_off(short);
+            short -= part.bytes();
+            if part.bytes() > 0 {
+                page.drawn.push(part);
+            }
+        }
+        if short > 0 {
+            match self.budget.try_draw(short) {
+                Some(more) => page.drawn.push(more),
+                None => self.short = true,
+            }
+        }
     }
 
     /// The bound a page has met, if it has met one
@@ -1499,6 +1609,10 @@ impl<D: ShoalDatabase> PageTask<D> {
     fn bound_met(&self, page: &ScanRead, deadline: Instant) -> Option<ScanEnded> {
         if page.rows >= u64::from(self.ask.rows) {
             return Some(ScanEnded::Rows);
+        }
+        // a grouped page that found no room for what its groups grew by (F175)
+        if self.short {
+            return Some(ScanEnded::Budget);
         }
         if page.bytes >= self.ask.answer_bytes {
             return Some(ScanEnded::AnswerBytes);
@@ -2275,7 +2389,11 @@ impl<D: ShoalDatabase> PageTask<D> {
         };
         // the bytes the walk reads: a page that counts its rows alone holds almost nothing of what it walks, so
         // its walk is sized by its work alone; any other's by the fewer of its answer and its work left (O204)
-        let bytes_left = self.ask.walk_bytes(page.bytes, page.work, self.count_only);
+        // and a grouped page's by what its rows could add to its groups too, which its draw then covers (F175)
+        let bytes_left = match self.ask.group.is_some() {
+            true => self.ask.grouped_walk_bytes(page.bytes, page.work, self.growth),
+            false => self.ask.walk_bytes(page.bytes, page.work, self.count_only),
+        };
         // and what it draws before it, always the fewer of its answer and its work left, so a count's walk draws
         // no more than it did, and what it holds past that is drawn as it is held (F118, O204)
         let draw = self.ask.read_chunk(page.bytes, page.work);
@@ -2565,6 +2683,7 @@ impl<D: ShoalDatabase> PageTask<D> {
             // drew are let go with the tablet's page, here (F156), the spec the one its admission read
             // (O176)
             let spec = Self::read_spec(&self.ask)?;
+            let held = aggregate.group_bytes();
             let folded = D::scan_aggregate(self.table, spec, &read.partitions, aggregate, &mut self.steps).await;
             if let Err(error) = folded {
                 // nothing of a page whose fold failed is answered: its scan asks it again from where it stood
@@ -2574,6 +2693,12 @@ impl<D: ShoalDatabase> PageTask<D> {
                 )));
             }
             page.rows = aggregate.rows();
+            if aggregate.is_grouped() {
+                // what its groups hold is what its answer's bound counts, and what it keeps drawn (F175)
+                page.bytes = aggregate.group_bytes();
+                let grew = page.bytes - held;
+                self.keep_draws(page, &mut read.drawn, grew);
+            }
             return Ok(read.next);
         }
         if let Some(body) = page.rows_body.as_mut() {
@@ -2808,11 +2933,25 @@ where
                 if let Some(why) = unaggregated::<D>(table, &call.ask.terms) {
                     return Err(WalkRefusal::new(ErrorCode::InvalidRequest, why));
                 }
+                // and each group's field one whose values are keys (F175)
+                let refused = call.ask.group.as_ref().and_then(|group| group.refusal(D::group_table(table).fields));
+                if let Some(why) = refused {
+                    return Err(WalkRefusal::new(ErrorCode::InvalidRequest, why));
+                }
             }
             _ => {}
         }
         // an aggregate of a scan that keeps every row and asks no term counts its rows alone (F156)
-        let count_only = call.ask.body == ScanBody::Aggregate && plain == Some(true) && call.ask.terms.is_empty();
+        let count_only = call.ask.body == ScanBody::Aggregate
+            && plain == Some(true)
+            && call.ask.terms.is_empty()
+            && call.ask.group.is_none();
+        // the most a byte of a grouped page's rows could add to its groups: a row's strings at most twice, and what
+        // a row of the least size could add besides (F175)
+        let growth = call.ask.group.as_ref().map_or(1, |group| {
+            let row = (D::group_table(table).row_bytes as u64).max(1);
+            2 + group.most_a_row(call.ask.terms.len()).div_ceil(row)
+        });
         // each tablet's host on this node: this executor's are read, the rest refused by name
         // the page belongs to the executor hosting the lowest of its tablets this node holds
         let lowest = call
@@ -2936,6 +3075,8 @@ where
             copies,
             groups,
             count_only,
+            growth,
+            short: false,
             order,
             cut_through: None,
             // where its index's steps run, which a long one names (item 450)
@@ -3618,8 +3759,12 @@ fn scan_reply(
     held: Arc<AtomicU64>,
 ) -> Reply {
     // the body first, since the answer's head says what it holds; an aggregate has none, its count and
-    // values in the answer's frame alone (F156)
+    // values in the answer's frame alone (F156), but one by group, whose groups are its body (F175)
     let (answer, range) = match read.rows_body.take() {
+        None if read.groups_body.is_some() => {
+            let body = read.groups_body.take().unwrap_or_default();
+            (read.answer(asked, body.chunks(), body.len()), body.into_range(Some(owed), Some(held)))
+        }
         None if read.aggregate.is_some() => {
             // its place among its connection's pages and its principal's count held until its frame is
             // written, as a body's last root holds them (item 430)
@@ -3819,6 +3964,26 @@ where
             }
             if let Some(why) = unaggregated::<D>(table, &page.terms) {
                 return Err((ErrorCode::InvalidRequest, format!("{name}: {why}")));
+            }
+            // one by group: its cluster past the wire version that answers them, and each field one whose values
+            // are keys (F175)
+            if let Ok(Some(group)) = page.group_ask() {
+                if self.local.is_some() {
+                    let activated = self.map.get().activated_wire;
+                    if activated < crate::shared::protocol::GROUP_WIRE_VERSION {
+                        return Err((
+                            ErrorCode::WireVersion,
+                            format!(
+                                "this cluster answers no aggregate by group until its groups' wire version, {}, is \
+                                 activated: it has activated {activated}",
+                                crate::shared::protocol::GROUP_WIRE_VERSION
+                            ),
+                        ));
+                    }
+                }
+                if let Some(why) = group.refusal(D::group_table(table).fields) {
+                    return Err((ErrorCode::InvalidRequest, format!("{name}: {why}")));
+                }
             }
         }
         Ok(table_id)
@@ -4224,7 +4389,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{hand_out, last_not_refused, HandedOut, ScanAsk, StepTally};
+    use super::{GROUPED_WALK_LEAST, hand_out, last_not_refused, HandedOut, ScanAsk, StepTally};
     use bytes::Bytes;
     use crate::server::alloc_count::allocations_of;
     use crate::server::tables::storage::fs::order_index::RangeRead;
@@ -4266,6 +4431,24 @@ mod tests {
         assert_eq!(rows.walk_bytes(0, 0, false), SCAN_MAX_BYTES);
         assert_eq!(rows.walk_bytes(mib, 0, false), rows.read_chunk(mib, 0));
         assert_eq!(rows.read_chunk(mib, 0), 3 * mib);
+    }
+
+    /// A grouped page's walk is held to what its rows could add to its groups, and never under its least but by a
+    /// bound that is less
+    #[test]
+    fn a_grouped_walk_is_sized_by_what_its_rows_could_add() {
+        let mib = 1u64 << 20;
+        let ask = ScanAsk::of(TableId(1), TabletSet::all()).in_aggregate(Vec::new(), Vec::new());
+        // a quarter of what it draws, for rows that could add four times what they take
+        assert_eq!(ask.grouped_walk_bytes(0, 0, 4), mib / 4);
+        assert_eq!(ask.grouped_walk_bytes(mib / 2, 0, 4), mib / 8);
+        // near its answer's bound, and near its work's, its least and then what its work has left
+        assert_eq!(ask.grouped_walk_bytes(mib - 1, 0, 4), GROUPED_WALK_LEAST);
+        assert_eq!(ask.grouped_walk_bytes(0, 4 * mib - 100, 4), 100);
+        // a bound under its least is its walk's most
+        let mut small = ask.clone();
+        small.answer_bytes = 1;
+        assert_eq!(small.grouped_walk_bytes(0, 0, 4), 1);
     }
 
     /// A step that read its range teaches its index what a key cost over every hold of the step, those before a wait

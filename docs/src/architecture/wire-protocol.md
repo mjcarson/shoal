@@ -556,6 +556,12 @@ which a standalone node grants only beside streams and cancels and a cluster nod
   positions and the spec. Its answer has no body and is never `STREAMED`: its count is the head's rows out, and
   each term's value is 32 bytes between the map and the position. A cluster grants the bit only once wire 20 is
   activated.
+- **An aggregate's page by group** ([F175](../features/grouped-aggregates.md)) is one that bounds its answer's bytes, which no
+  other aggregate's page may. Its spec section opens with an 80-byte ask: a head of 16 bytes, and sixteen slots of 4, each
+  an operation and a field's position. Its answer is `STREAMED` when it kept a row, its body chunks of kind 6
+  (`Vec<GroupEntry>`), with no values in its head. A cluster answers one only once wire 29 is activated, refusing
+  `WireVersion` before. A build before it refuses one `InvalidRequest` and keeps the connection, so it takes no
+  capability bit.
 - **An ordered page** ([F166](../features/ordered-pages.md)), target kind 3, on a connection granted
   `CLIENT_CAP_ORDERED_SCANS` (bit 7, the hello's last) too, names a table that declares an order and exactly one tablet,
   its spec section an `OrderedSpec`: `[flags][3 reserved][lower length u16][upper length u16][row spec length u32]`

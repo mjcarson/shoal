@@ -3972,6 +3972,7 @@ mod tests {
         type FilterSet = ();
         type Projection = TestProjectionKind;
         type Aggregates = crate::shared::aggregates::NoAggregates;
+        type Groups = crate::shared::groups::NoGroups;
 
         /// A test row's update sets its payload, so it swaps its payload with the update's (item 378)
         fn swap_update(&mut self, update: &mut Self::UpdateData) {
@@ -7052,6 +7053,7 @@ mod tests {
             type FilterSet = ();
             type Projection = BareProjection;
             type Aggregates = crate::shared::aggregates::NoAggregates;
+            type Groups = crate::shared::groups::NoGroups;
 
             /// This row's update sets its payload
             fn swap_update(&mut self, update: &mut Self::UpdateData) {

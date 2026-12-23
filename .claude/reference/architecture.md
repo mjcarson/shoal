@@ -747,6 +747,13 @@ go through `shoal`.**
   is activated (`AGGREGATE_WIRE_VERSION`): **a connection's grant of `CLIENT_CAP_SCAN_AGGREGATES` is judged once, at its
   accept, beside scans** (`ScanAnswers`), a standalone node granting it always, and the read relay ends a connection
   that sends an aggregate's page it was not granted, since a build before it ends one for that body. Wire 20
+- Since [F175](docs/src/features/grouped-aggregates.md) a cluster answers an aggregate's page by group only once wire 29 is
+  activated (`GROUP_WIRE_VERSION`), a standalone node always: **such a page is told by its bound on its answer's bytes**
+  (`ScanPage::is_grouped`), which no other aggregate's page may set, so a build before it refuses it by name and no
+  capability bit is spent. Its rows fold into `Groups` where they lie, its answer's body is chunks of kind 6, and **a
+  page ends only between walks, with every row it folded in its answer**, each walk sized by what its rows could add
+  (`grouped_walk_bytes`) and **what its groups hold kept drawn until the answer is written** (`keep_draws`). **The
+  sketch's hash and registers never change**, since a client folds every node's. Wire 29
 - Since [F158](docs/src/features/bucket-listing-on-the-shard.md) a cluster lists a bucket only once wire 21 is activated
   (`LISTING_WIRE_VERSION`), a standalone node always. A listing is a scan page of kind 2: **its target is the bucket's
   `BucketId`, never its generated table** (`judge_listing` maps it, a page of kind 1 naming the table still refused
@@ -969,7 +976,10 @@ go through `shoal`.**
   a scan whose pages answer partials, `aggregate_shql`/`aggregate_text` SHQL's `SCAN COUNT(*), SUM(f) ... FROM`: **each
   partial is held to its page's terms and its table's field kinds before anything is folded** (`Partial::from_answer`),
   **and handed out once, where a scan of rows hands a page out**, so a checkpoint covers exactly what was folded and a
-  caller that resumes keeps its total beside it; `Scan::total` folds every page left
+  caller that resumes keeps its total beside it; `Scan::total` folds every page left. Since
+  [F175](docs/src/features/grouped-aggregates.md) `client.aggregate_groups(MovieScan::new(), Grouped::new().by(..))` and
+  `groups_shql`/`groups_text` ask one by group: **`Groups::from_answer` holds a page's groups to its ask before anything is
+  folded**, the client holds every group with no limit, and `aggregate_shql` and `groups_shql` refuse each other's statements
 - Since [F167](docs/src/features/client-ordered-scan.md) `client.ordered(ReadingScan::under(placement).from(..).to(..))`
   reads one placement value of a declared table in its declared order (`client/scans/ordered.rs`), its entries or, by
   `ordered_rows`, its whole rows: **a scan of each tablet the value spreads over, one tablet a scan, through the scan

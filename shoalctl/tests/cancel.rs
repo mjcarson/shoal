@@ -349,7 +349,7 @@ async fn a_cancelled_aggregate_stops_its_fold_and_shows_no_total() {
     // a total sent as the key was pressed is dropped
     let id = app.tabs.tabs[0].id;
     let folded = FoldedSlot::default();
-    folded.put(Folded { row: vec!["42".to_owned()], rows: 42, read: ScanRead::default(), done: true });
+    folded.put(Folded { drawn: vec![vec!["42".to_owned()]], groups: None, rows: 42, read: ScanRead::default(), done: true });
     app.handle_scan_total(id, &flag, &folded);
     assert!(app.tabs.tabs[0].grid.is_none());
     assert!(drawn(&mut app).contains("scanning Movie was cancelled after"));

@@ -25,7 +25,7 @@
 
 use std::marker::PhantomData;
 
-use rkyv::Archive;
+use rkyv::{Archive, Deserialize, Serialize};
 
 use super::protocol::ProtocolError;
 
@@ -209,7 +209,7 @@ impl AggregateKind {
 ///
 /// Two values are equal when they are the same integer or the same float's bits, so a NaN equals itself and a
 /// value read back from the wire equals the one written.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize)]
 pub enum Number {
     /// An integer, or a sum of integers
     Int(i128),
@@ -324,7 +324,7 @@ impl std::fmt::Display for AggregateError {
 impl std::error::Error for AggregateError {}
 
 /// What one term came to over some rows: the value, and how many of the rows had a value for its field
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Archive, Serialize, Deserialize)]
 pub struct TermValue {
     /// The rows that had a value for the term's field, which an optional field's empty rows do not
     pub counted: u64,

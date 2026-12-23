@@ -14,6 +14,7 @@ use ratatui::{
 use shoal::client::scans::{PageFacts, Scan};
 use shoal::client::{Errors, ListedObject, SendOptions, Shoal};
 use shoal::shared::aggregates::Partial;
+use shoal::shared::groups::{GroupKey, Groups};
 use shoal::shared::identity::{BucketId, NodeId};
 use shoal::shared::placement::TABLET_COUNT;
 use shoal::shared::protocol::read::ReadLevel;
@@ -166,8 +167,10 @@ pub struct ScanRead {
 /// An aggregate's total over the pages folded so far
 #[derive(Debug, Clone)]
 pub struct Folded {
-    /// The total, a value a column
-    pub row: Vec<String>,
+    /// The total, a value a column: one row, or a row a group with the largest first
+    pub drawn: Vec<Vec<String>>,
+    /// How many groups it has, those not drawn among them, for one by group (F175)
+    pub groups: Option<u64>,
     /// The rows it counts
     pub rows: u64,
     /// What was read since the last total its tab took
@@ -350,11 +353,13 @@ impl<S: QuerySupport> Pager<S> {
     ///
     /// # Arguments
     ///
-    /// * `row` - The total, a value a column
+    /// * `drawn` - The total's rows, a value a column
+    /// * `groups` - How many groups it has, for one by group
     /// * `rows` - The rows it counts
     /// * `done` - Whether it is of the whole table
-    async fn total(&mut self, row: Vec<String>, rows: u64, done: bool) -> bool {
-        let folded = Folded { row, rows, read: std::mem::take(&mut self.read), done };
+    async fn total(&mut self, drawn: Vec<Vec<String>>, groups: Option<u64>, rows: u64, done: bool) -> bool {
+        self.posted = Instant::now();
+        let folded = Folded { drawn, groups, rows, read: std::mem::take(&mut self.read), done };
         // an app that has yet to take the total before this one takes this one in its place
         if !self.folded.put(folded) {
             return true;
@@ -456,9 +461,17 @@ where
     let shoal = pager.shoal.clone();
     // an aggregate is folded here and drawn as one row of its total so far (F156)
     if let Some(aggregate) = scan.aggregate.clone() {
-        let folded = match shoal.aggregate_shql(scan).start().await {
-            Ok(running) => run_total(&mut pager, &aggregate, running).await,
-            Err(error) => Err(error),
+        // one by group, or of a count that is not of rows, folds groups and is drawn a row a group (F175)
+        let folded = if aggregate.group.is_some() {
+            match shoal.groups_shql(scan).start().await {
+                Ok(running) => run_groups(&mut pager, &aggregate, running).await,
+                Err(error) => Err(error),
+            }
+        } else {
+            match shoal.aggregate_shql(scan).start().await {
+                Ok(running) => run_total(&mut pager, &aggregate, running).await,
+                Err(error) => Err(error),
+            }
         };
         if let Err(error) = folded {
             pager.send(Err(error), true).await;
@@ -505,13 +518,110 @@ where
         pager.count(partials.iter().map(|partial| partial.rows).sum(), &facts);
         facts.tablets.iter().filter(|tablet| tablet.next.is_none()).for_each(|tablet| finished.insert(tablet.tablet));
         let done = finished.len() == TABLET_COUNT;
-        if !pager.total(aggregate.row(&total), total.rows, done).await || done {
+        if !pager.total(vec![aggregate.row(&total)], None, total.rows, done).await || done {
             return Ok(());
         }
     }
     // ended by its scan's own word, with no page that finished the last tablet
-    pager.total(aggregate.row(&total), total.rows, true).await;
+    pager.total(vec![aggregate.row(&total)], None, total.rows, true).await;
     Ok(())
+}
+
+/// The most groups drawn while an aggregate by group runs: its largest so far, every one drawn once it is final
+const RUNNING_GROUPS: usize = 1_000;
+
+/// How many times as long as a running total took to draw is folded for before the next is drawn
+///
+/// Finding the largest of the groups goes over them all, so a total of millions is drawn less often than one of a few.
+const FOLD_PER_DRAW: u32 = 4;
+
+/// A group's value as a row's debug text writes its field, which tells a text of `NULL` from no value
+///
+/// # Arguments
+///
+/// * `key` - The group's value
+fn written_key(key: &GroupKey) -> String {
+    match key {
+        GroupKey::Null => "None".to_owned(),
+        GroupKey::Text(text) => format!("{text:?}"),
+        key => key.to_string(),
+    }
+}
+
+/// Fold a tab's aggregate by group to its end, showing the largest groups so far as it goes and every one at its end
+/// ([F175](../../../docs/src/features/grouped-aggregates.md))
+///
+/// # Arguments
+///
+/// * `pager` - What sends its totals to the tab
+/// * `aggregate` - The aggregate, which draws a total's groups as rows
+/// * `running` - The scan of its groups, started
+///
+/// # Errors
+///
+/// Whatever ended the scan, or groups that cannot be folded: an integer sum past 128 bits.
+async fn run_groups<S>(
+    pager: &mut Pager<S>,
+    aggregate: &shoal::shared::queries::ShqlAggregate,
+    mut running: Scan<'_, S, Groups>,
+) -> Result<(), Errors>
+where
+    S: QuerySupport + Send + Sync + 'static,
+{
+    let mut total = running.no_groups()?;
+    // a statement with no field to group by is one row, of no group
+    let by = aggregate.group.as_ref().is_some_and(|ask| ask.by.is_some());
+    let shown = |total: &Groups, most: Option<usize>| {
+        let groups = by.then_some(total.len() as u64);
+        (aggregate.rows_keyed(total, most, written_key), groups, total.rows())
+    };
+    // when the next running total is due, and whether anything was folded since the last
+    let mut due = Instant::now();
+    let mut folded = false;
+    loop {
+        // the page is never dropped while it is waited for, only looked away from to draw what it left waiting
+        let page = {
+            let mut next = std::pin::pin!(running.next_page_with_facts());
+            loop {
+                tokio::select! {
+                    page = &mut next => break page,
+                    () = tokio::time::sleep_until(due.into()), if folded => {
+                        let started = Instant::now();
+                        let (drawn, groups, rows) = shown(&total, Some(RUNNING_GROUPS));
+                        due = Instant::now() + PROGRESS_POST.max(started.elapsed() * FOLD_PER_DRAW);
+                        folded = false;
+                        if !pager.total(drawn, groups, rows, false).await {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        };
+        let (pages, facts) = match page {
+            Some(Ok(page)) => page,
+            Some(Err(error)) => {
+                // what was folded before the refusal is shown under it
+                if folded {
+                    let (drawn, groups, rows) = shown(&total, Some(RUNNING_GROUPS));
+                    pager.total(drawn, groups, rows, false).await;
+                }
+                return Err(error);
+            }
+            // its scan says it is over once every tablet was read, which is when its total is final
+            None => {
+                let (drawn, groups, rows) = shown(&total, None);
+                pager.total(drawn, groups, rows, true).await;
+                return Ok(());
+            }
+        };
+        pager.count(pages.iter().map(Groups::rows).sum(), &facts);
+        for groups in pages {
+            total
+                .fold(groups)
+                .map_err(|error| Errors::Config(format!("an aggregate's groups did not fold: {error}")))?;
+        }
+        folded = true;
+    }
 }
 
 /// Run a tab's listing of a bucket: a page of its objects, then another each time the view asks,
@@ -1073,6 +1183,10 @@ impl<S: QuerySupport> Tab<S> {
     pub fn open_scan(&mut self, scan: &shoal::shared::queries::ShqlScan) {
         // an aggregate's columns are its statement's, a scan's of rows its table's fields
         let grid = match &scan.aggregate {
+            // by group its rows are its groups', their value first
+            Some(aggregate) if aggregate.group.as_ref().is_some_and(|ask| ask.by.is_some()) => {
+                Grid::of_groups(&aggregate.headings)
+            }
             Some(aggregate) => Grid::of_aggregate(&aggregate.headings),
             None => Grid::of_table(&scan.headers, S::table_fields(scan.table_name))
                 .named(scan.table_name)
@@ -1726,6 +1840,18 @@ impl<S: QuerySupport> Tab<S> {
     /// * `rows` - The rows it counts
     /// * `done` - Whether it is of the whole table
     pub fn show_total(&mut self, row: Vec<String>, rows: u64, done: bool) {
+        self.show_folded(vec![row], None, rows, done);
+    }
+
+    /// Show an aggregate's total, one row or a row a group, in place of the one before it
+    ///
+    /// # Arguments
+    ///
+    /// * `drawn` - The total's rows, a value a column
+    /// * `groups` - How many groups it has, those not drawn among them, for one by group
+    /// * `rows` - The rows it counts
+    /// * `done` - Whether it is of the whole table
+    pub fn show_folded(&mut self, mut drawn: Vec<Vec<String>>, groups: Option<u64>, rows: u64, done: bool) {
         // the first total puts its grid in place of whatever was shown before
         if let Some(Opening::Grid(opened)) = self.opening.take() {
             self.put_up(opened);
@@ -1734,7 +1860,10 @@ impl<S: QuerySupport> Tab<S> {
         self.waiting = false;
         self.error = None;
         if let Some(grid) = &mut self.grid {
-            grid.set_total(row);
+            match groups {
+                Some(groups) => grid.set_groups(drawn, groups),
+                None => drawn.drain(..).for_each(|row| grid.set_total(row)),
+            }
         }
         self.scan.progress.rows = rows;
         self.scan.pages += 1;

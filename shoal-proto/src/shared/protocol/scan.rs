@@ -31,6 +31,7 @@
 //! a row out twice ([item 431](../../../../docs/src/appendix/resolved/scanned-keys-held-to-their-page.md)).
 
 pub mod frames;
+pub mod groups;
 pub mod listing;
 pub mod ordered;
 pub mod rows;
@@ -47,6 +48,7 @@ pub use frames::{
     SCAN_MAX_POSITION_BYTES, SCAN_MAX_ROWS, SCAN_MAX_SPEC_BYTES, SCAN_MAX_WORK_BYTES,
     SCAN_PAGES_A_CONNECTION, SCAN_PAGE_HEAD_LEN,
 };
+pub use groups::{encode_groups, read_groups};
 pub use listing::ListingPage;
 pub use ordered::OrderedPage;
 pub use rows::RowsPage;
@@ -107,6 +109,9 @@ pub enum ChunkKind {
     /// An ordered page's entries (`GetRows<OrderedEntry>`, a group an entry), only in an ordered page's
     /// answer of entries ([F166](../../../../docs/src/features/ordered-pages.md))
     OrderedEntries = 5,
+    /// The groups an aggregate's page met (`Vec<GroupEntry>`), its head's rows the groups in it, only in a
+    /// grouped page's answer ([F175](../../../../docs/src/features/grouped-aggregates.md))
+    Groups = 6,
 }
 
 impl ChunkKind {
@@ -122,6 +127,7 @@ impl ChunkKind {
             3 => Some(ChunkKind::Piece),
             4 => Some(ChunkKind::Entries),
             5 => Some(ChunkKind::OrderedEntries),
+            6 => Some(ChunkKind::Groups),
             _ => None,
         }
     }
@@ -706,7 +712,7 @@ impl<R: PartitionedRow> PartitionPage<R> {
                 return malformed(chunk, offset, "a chunk holds no rows");
             }
             match head.kind {
-                ChunkKind::Rows | ChunkKind::Entries | ChunkKind::OrderedEntries => {
+                ChunkKind::Rows | ChunkKind::Entries | ChunkKind::OrderedEntries | ChunkKind::Groups => {
                     return malformed(chunk, offset, "a chunk of rows in an answer in partitions");
                 }
                 ChunkKind::Partition => {
@@ -1166,9 +1172,10 @@ mod tests {
                 ChunkKind::Partition as u8,
                 ChunkKind::Piece as u8,
                 ChunkKind::Entries as u8,
-                ChunkKind::OrderedEntries as u8
+                ChunkKind::OrderedEntries as u8,
+                ChunkKind::Groups as u8
             ),
-            (1, 2, 3, 4, 5)
+            (1, 2, 3, 4, 5, 6)
         );
         assert_eq!((CHUNK_THROUGH, CHUNK_MORE), (1, 2));
         assert_eq!((CHUNK_HEAD_LEN, CHUNK_ALIGN, CHUNK_MIN_BYTES), (32, 16, 48));
@@ -1183,7 +1190,7 @@ mod tests {
         bad[9] = 1 << 2;
         assert!(ChunkHead::decode(&bad).is_err());
         let mut bad = raw;
-        bad[8] = 6;
+        bad[8] = 7;
         assert!(ChunkHead::decode(&bad).is_err());
     }
 

@@ -648,6 +648,11 @@ unsorted table's archived one from its index entry, its record never read
 the live rows its index slot keeps
 ([O203](optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)).
 
+**Group** (of an aggregate) — The rows of a scan that have one value for the field its `GROUP BY` names, or none, with
+their count, their terms and their counted columns ([F175](../features/grouped-aggregates.md)). A page answers the groups
+it met, and the client folds those of one *key*, the value, into one. A **sketch** is the fixed 16 KiB a distinct count is
+estimated from, whose registers fold by their greatest.
+
 **Scan class** — A table shard's third task queue, `ScanPriority:{shard}`, 100 shares at a 100 µs
 goal, below its high and medium queues, where a scan's page reads in *steps* of 64 KiB of work that
 offer the core up between them ([F117](../features/scan-class.md)); with it, the loop's *second inbox*,

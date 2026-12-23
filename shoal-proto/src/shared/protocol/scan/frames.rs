@@ -51,6 +51,7 @@ use crate::shared::aggregates::{
     terms_len, write_terms, AggregateTerm, TermValue, AGGREGATE_TERM_BYTES, AGGREGATE_VALUE_BYTES,
     MAX_AGGREGATE_TERMS,
 };
+use crate::shared::groups::GroupAsk;
 use crate::shared::partitions::PARTITION_LAYOUT;
 use crate::shared::placement::{tablet_of, tablet_range, TABLET_BITS, TABLET_COUNT};
 
@@ -804,8 +805,9 @@ impl ScanPage {
     /// [item 387](../../../../../docs/src/appendix/resolved/reached-never-in-a-refused-tablet.md)).
     #[must_use]
     pub const fn body_bound(&self) -> u64 {
-        // a page answered as an aggregate has no body: everything it answers is in its frame
-        if matches!(self.body, ScanBody::Aggregate) {
+        // a page answered as an aggregate has no body: everything it answers is in its frame, but the groups of
+        // one that asks for them (F175)
+        if matches!(self.body, ScanBody::Aggregate) && !self.is_grouped() {
             return 0;
         }
         // a row's 64 MiB past twice the answer, the most a node's frame admits of one
@@ -814,6 +816,30 @@ impl ScanPage {
             bound
         } else {
             SCAN_BODY_BOUND
+        }
+    }
+
+    /// Whether the page asks an aggregate by group: an aggregate's page that bounds its answer's bytes, whose
+    /// spec opens with its [`GroupAsk`] ([F175](../../../../../docs/src/features/grouped-aggregates.md))
+    ///
+    /// Every bit a client and a node grant each other a capability by is spent, so a grouped page is one a node of
+    /// a build before it refuses by name, before it reads the page's spec: that build refuses any aggregate's page
+    /// that bounds its answer's bytes. **An aggregate's page never bounds them for any other reason.**
+    #[must_use]
+    pub const fn is_grouped(&self) -> bool {
+        matches!(self.body, ScanBody::Aggregate) && self.answer_bytes != 0
+    }
+
+    /// What a grouped page groups by and counts, read from the front of its spec; none for any other page
+    ///
+    /// # Errors
+    ///
+    /// Why a node refuses the page: an ask it cannot read.
+    pub fn group_ask(&self) -> Result<Option<GroupAsk>, &'static str> {
+        if self.is_grouped() {
+            GroupAsk::read(&self.spec).map(Some)
+        } else {
+            Ok(None)
         }
     }
 
@@ -907,14 +933,17 @@ impl ScanPage {
                 "the scan asks a page for more rows than a page may hand out",
             ));
         }
-        // a page answered as an aggregate hands out no row and carries no answer bytes, so it bounds
-        // neither, and asks each term once
+        // a page answered as an aggregate hands out no row, so it bounds none, and asks each term once; one that
+        // bounds its answer's bytes asks for groups, whose ask opens its spec (F175)
         if self.body == ScanBody::Aggregate {
-            if self.rows != 0 || self.answer_bytes != 0 {
+            if self.rows != 0 {
                 return Some((
                     ErrorCode::InvalidRequest,
-                    "an aggregate's page bounds rows or answer bytes it never hands out",
+                    "an aggregate's page bounds rows it never hands out",
                 ));
+            }
+            if let Err(why) = self.group_ask() {
+                return Some((ErrorCode::InvalidRequest, why));
             }
             let twice = self
                 .terms
@@ -1620,11 +1649,11 @@ impl ScanAnswer {
                 "a scan's answer holds more than an answer may carry",
             ));
         }
-        // an aggregate's answer has no body, and only it holds values
+        // an aggregate's answer has a body or values and never both: a grouped one's values are its groups' (F175)
         if self.body == ScanBody::Aggregate {
-            if self.body_len != 0 || self.chunks != 0 {
+            if (self.body_len != 0 || self.chunks != 0) && !self.values.is_empty() {
                 return Err(ProtocolError::MalformedScan(
-                    "an aggregate's answer carries a body",
+                    "an aggregate's answer carries both values and a body",
                 ));
             }
         } else if !self.values.is_empty() {
@@ -1730,8 +1759,14 @@ impl ScanAnswer {
         if self.body_len > max_body {
             return Err("the answer's body is longer than the page allows");
         }
-        // an aggregate's answer holds a value for each term its page asked, and no more
-        if self.values.len() != asked.terms.len() {
+        // an aggregate's answer has a body only where its page asked for groups (F175)
+        if self.body == ScanBody::Aggregate && self.body_len != 0 && !asked.is_grouped() {
+            return Err("the answer carries a body its aggregate's page did not ask for");
+        }
+        // an aggregate's answer holds a value for each term its page asked, and no more; a grouped one's are in
+        // its groups
+        let values = if asked.is_grouped() { 0 } else { asked.terms.len() };
+        if self.values.len() != values {
             return Err("the answer holds another number of values than its page asked terms");
         }
         // every refused tablet is one the page asked
