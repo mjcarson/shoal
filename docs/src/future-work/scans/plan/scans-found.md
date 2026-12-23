@@ -2009,6 +2009,15 @@ nodes:
       details: "Found building O227 (2026-12-23), by asking what lists a copy the loader decoded for an apply. Reproduced on 8afc7fd8 by both rows (one partition listed where two). O227 would have made it costlier: an apply's read is decoded since O227 and lands loaded, and a copy held in place a get had listed is decoded for an apply and replaced off the list. Fixed in O227's change (`list_if_evictable`)."
     acceptance:
       - integration: { text: "A cluster's refused insert-if-absent into a partition no copy of which is resident leaves it on its shard's eviction list, sorted and unsorted", test: "shoal/tests/piece_merges.rs::a_partition_an_apply_read_for_a_refused_write_stays_evictable", status: met }
+  - id: "I505"
+    title: "Item 505: a write that deserializes a held copy where it stands leaves it counted at its held bytes"
+    docs: ["../../../appendix/known-issues.md#505-a-write-that-deserializes-a-held-copy-where-it-stands-leaves-the-copy-counted-at-its-held-bytes"]
+    description:
+      why: "A write that deserializes a sorted partition held in place where it stands replaces it with its loaded rows but moves the shard's counter only by its row, so the partition stays counted at its held bytes while its eviction takes its loaded size off, and the counter drifts from what the shard holds; in O227's insert arm on the tree before it the counter fell until the shard stopped evicting."
+      what: "Every write that replaces a sorted partition held in place with its loaded rows moves the shard's counter by the loaded size less the held bytes, as O227's landing does, so an eviction takes off what was put on."
+      details: "Found by O227's page_holds rounds (2026-12-23) and established by reading the insert, delete and update arms and their applies (`deserialize_resident` in each `MaybeLoaded::Accessible` arm). Since O227 only a copy held in one record and a write a failed decode released (`skip_disk`) still take the arm."
+    acceptance:
+      - integration: "An insert, a delete and an update into a sorted partition held in place in one record leave the shard's counted rows at the partition's loaded size, and its eviction brings them back to what they were before it was read"
   - id: "I490"
     title: "Item 490: a write with a move's old quorum short by one is answered Ok under the workspace's load"
     status: done
@@ -3298,6 +3307,16 @@ nodes:
       details: "Found by O225's before and after on titan (2026-12-22, `page_holds` in process, four runs a side, [the record](../../../../../shoal-spike-scan/results/o225/README.md#the-fix-before-and-after)), 0 to 2 a run before O225 and 1 to 4 with it; on europa a cut is about 60 µs and none passes 100 µs. Not attributed: a poll under 100 µs is not recorded, so which cuts are long is not known. If a cut's length follows the rows it passes, it can step by rows as a fold does (F127)."
     acceptance:
       - perf: "In page_holds' client path on a Zen1 host, O224's budget at 40 µs, no merge poll held most by `fit` passes 100 µs in a run (zen1-fit-long-polls)"
+  - id: "O246"
+    title: "O246 A get beside an evicted tree's freeing waits out several of its pieces"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o246-a-get-beside-an-evicted-trees-freeing-waits-out-several-of-its-pieces"]
+    description:
+      why: "With O229 a get beside the task freeing an evicted 64 MiB tree waits 2.1 to 3.5 ms, the shard's samples in its window the task's pieces, where a piece is about 0.1 ms."
+      what: "A get beside an evicted tree's freeing waits for at most a piece or two of it."
+      details: "Found by O229's runs (2026-12-23, `shoal-spike-scan/results/o227/README.md`). Not attributed - the task's medium queue may be picked again before the queues a get's hops wake, or the sampled runs may hold turns of the loop no sample saw."
+    acceptance:
+      - perf: "Beside page_holds' merges and inserts of 64 MiB partitions, the cell's longest get is under 1 ms, and the samples of its slowest gets are not mostly the freeing task's"
   - id: "O226"
     title: "O226 A get of archived partitions loads 2.2 times slower in a debug build than at Resolved #338, about 15% in release"
     status: "done"
@@ -3348,15 +3367,31 @@ nodes:
           after: [40.72, 40.43, 41.36]
   - id: "O227"
     title: "O227 A write into a partition held in place deserializes every piece"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call"]
     description:
       why: "A write into a sorted partition held in place in pieces deserializes every piece and joins them on the shard's loop in one call (`deserialize_resident`); since I453 every insert into an evicted large partition takes this path."
       what: "A write into a partition held in place in pieces holds the shard's loop for one piece at a time, its pieces decoded off the loop as O201's merge reads are."
-      details: "Found building O201 (2026-12-12) and filed apart as decided with the user. A write meeting such a partition would park while the loader decodes its pieces a step each (O201's `DecodeFn` and `SortedPartition::append_piece`), released once the decoded copy replaces the held one."
+      details: "Found building O201 (2026-12-12) and filed apart as decided with the user. Built (2026-12-23, `e50e6385`) as a write that meets a sorted partition held in place in more than one piece parking while the loader decodes the held pieces by handle, a step each (`park_on_decode`, `Storage::decode_resident`, `LoaderMsg::Decode`, `ValidatedArchive::checked_again`), the decoded copy replacing the held one at its loaded size; a write's read of an evicted partition is asked as a decode, and an apply returns `NeedsLoad` for a held copy. A get or exists behind such writes parks with them, so a bundle reads in order. Taken with O229 in the same change, as decided with the user. Found on the way, I504 (an apply's read left its partition off the eviction list, fixed in the change), I505 and O246. The record is `shoal-spike-scan/results/o227/README.md`."
     acceptance:
-      - integration: "A write into a partition held in place in pieces, each piece's decode stretched, leaves its shard answering a resident get between pieces, its longest wait under half the decode's stretched total"
-      - perf: "Beside one-line inserts into 64 MiB partitions held in place at the 1 MiB bound, the cell's longest get is at most half of before's"
+      - integration: { text: "A write into a partition held in place in pieces, each piece's decode stretched, leaves its shard answering a resident get between pieces, its longest wait under half the decode's stretched total", test: "shoal/tests/piece_merges.rs::a_write_into_a_partition_held_in_place_holds_its_shard_a_piece_at_a_time", status: met }
+      - perf: { text: "Beside one-line inserts into 64 MiB partitions held in place at the 1 MiB bound, the cell's longest get is at most half of before's", metric: longest-get-insert-us, at-most: 25258.25 }
+    performance:
+      note: "`page_holds` with `PAGE_HOLD_PATHS=insert`, in release, in process on europa, its tmdb node running: four 64 MiB partitions in records at the 1 MiB bound, each round a get of one archived line of the next, which holds it in place in pieces, then an insert of one line into it; beside a resident cell's gets on the same shard on cpu 8, mimalloc at a 100 ms purge delay, the governor at powersave; two rounds a side, before, o227, after, after, o227, before. Before is `8afc7fd8` with the after's harness; after is O227's commit `e50e6385`. Each figure is `[median, lo, hi]` of the two rounds. Before's arm deserialized at 9 of about 6,900 rounds, since its shard's count of its rows drifted (I505) and its partitions stayed loaded, so only its longest get, one deserialize on the loop, compares. O227's longest gets are an eviction's drop, which O229 took to 2.1 and 2.3 ms."
+      metrics:
+        - name: "64 MiB inserts into copies held in place, the cell's longest get beside them, µs"
+          key: longest-get-insert-us
+          unit: µs
+          better: lower
+          before: [50516.5, 48659.0, 52374.0]
+          after: [17727.5, 17574.0, 17881.0]
+        - name: "64 MiB inserts into copies held in place, the cell's p99 beside them, µs"
+          key: get-p99-beside-insert-us
+          unit: µs
+          better: lower
+          before: [1306.5, 1305.0, 1308.0]
+          after: [1156.5, 1151.0, 1162.0]
   - id: "O228"
     title: "O228 A get of pieces under a fragment folds the whole partition twice"
     optional: true
@@ -3369,14 +3404,46 @@ nodes:
       - perf: "Beside one-line gets of 64 MiB partitions in pieces with a fragment over each, the cell's longest get is at most half of before's"
   - id: "O229"
     title: "O229 An eviction drops a loaded partition's tree in one call"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop"]
     description:
       why: "An eviction of a loaded partition drops its whole tree on the shard's loop in one call; a deserialized 64 MiB partition held the loop about 30 ms in O201's runs."
       what: "An eviction of a loaded partition holds the shard's loop for a bounded part of its tree at a time."
-      details: "Found by O201's runs (2026-12-12). A perf profile of the shard's cpu put 95% of its samples inside the 20 slowest cell gets in dropping one `BTreeMap` (`IntoIter::dying_next`, `mi_free`), from `Shard::evict_data` through `PersistentSortedTable::evict`."
+      details: "Found by O201's runs (2026-12-12). A perf profile of the shard's cpu put 95% of its samples inside the 20 slowest cell gets in dropping one `BTreeMap` (`IntoIter::dying_next`, `mi_free`), from `Shard::evict_data` through `PersistentSortedTable::evict`. Built (2026-12-23, `3f8528f2`) as the eviction handing a loaded tree of more than 1,024 rows to its thread's queue (`free_evicted`, `memory::free_in_pieces`) and the shard freeing it at most 1,024 rows a poll on a task in its medium queue (`Shard::begin_freeing`, `memory::free_queued`), the counter lowered at the eviction as before; a check past the node's memory while a tree is queued puts its eviction off once (`freeing_deferrals`), under O219's rule. Taken with O227 in the same change, as decided with the user. Found on the way, O246. The record is `shoal-spike-scan/results/o227/README.md`."
     acceptance:
-      - perf: "In page_holds' overlay path, no cell get waits past 5 ms for an eviction's drop, the longest get beside merges at most half of O201's before"
+      - perf: { text: "In page_holds' overlay path, no cell get waits past 5 ms for an eviction's drop, the longest get beside merges at most half of O201's before", metric: longest-get-merge-us, at-most: 29880.0 }
+    performance:
+      note: "`page_holds` with `PAGE_HOLD_PATHS=insert,overlay`, in release, in process on europa, its tmdb node running: O201's overlay arm and O227's insert arm over four 64 MiB partitions in records at the 1 MiB bound, each evicted before it comes round again (192 MiB); beside a resident cell's gets on the same shard on cpu 8, mimalloc at a 100 ms purge delay, the governor at powersave; two rounds a side, before, o227, after, after, o227, before. Before is O227's commit `e50e6385` with the after's harness; after is O229's `3f8528f2`, built at `92da16c4`, which adds only page_holds' insert path. Each figure is `[median, lo, hi]` of the two rounds. No get of the after side passed 5 ms in either arm; under perf its 20 slowest beside each were the freeing task's pieces (O246), none a tree dropped whole."
+      metrics:
+        - name: "64 MiB merges, the cell's longest get beside them, µs"
+          key: longest-get-merge-us
+          unit: µs
+          better: lower
+          before: [18555.0, 18292.0, 18818.0]
+          after: [2786.5, 2745.0, 2828.0]
+        - name: "64 MiB merges, the cell's gets past 5 ms beside them in 8 s"
+          key: gets-past-5ms-merge
+          better: lower
+          before: [42.0, 42.0, 42.0]
+          after: [0.0, 0.0, 0.0]
+        - name: "64 MiB merges, the cell's p99 beside them, µs"
+          key: get-p99-beside-merge-us
+          unit: µs
+          better: lower
+          before: [575.5, 575.0, 576.0]
+          after: [603.0, 601.0, 605.0]
+        - name: "64 MiB inserts into copies held in place, the cell's longest get beside them, µs"
+          key: longest-get-insert-us
+          unit: µs
+          better: lower
+          before: [17727.5, 17574.0, 17881.0]
+          after: [2166.0, 2052.0, 2280.0]
+        - name: "64 MiB merges made in 8 s"
+          key: merges-in-8s
+          better: higher
+          before: [86.0, 86.0, 86.0]
+          after: [88.5, 88.0, 89.0]
   - id: "O230"
     title: "O230 A paced scan's shards still purge what its pages free"
     optional: true

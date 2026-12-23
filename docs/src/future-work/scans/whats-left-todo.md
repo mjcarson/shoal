@@ -1430,7 +1430,13 @@ a get that merges a partition's pieces under its resident rows deserializes ever
 any time.~~ It is acted on (2026-12-12), and its runs found
 [O227](../../appendix/optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call) and
 [O229](../../appendix/optimizations.md#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop): a write into a partition held in place in pieces deserializes it in
-one call, and an eviction drops a loaded partition's tree in one; both are applied (2026-12-23). O166 is applied (2026-11-29): a snapshot, a backup and an export carry a partition in pieces as its records,
+one call, and an eviction drops a loaded partition's tree in one; both are applied (2026-12-23). Their change fixed
+[item 504](../../appendix/resolved/apply-reads-left-unlisted.md) (a partition an apply read for a write that wrote
+nothing stayed off its eviction list), and their runs found
+[item 505](../../appendix/known-issues.md#505-a-write-that-deserializes-a-held-copy-where-it-stands-leaves-the-copy-counted-at-its-held-bytes)
+(a write that deserializes a held copy where it stands leaves it counted at its held bytes) and
+[O246](../../appendix/optimizations.md#o246-a-get-beside-an-evicted-trees-freeing-waits-out-several-of-its-pieces)
+(a get beside an evicted tree's freeing waits out several of its pieces), any time. O166 is applied (2026-11-29): a snapshot, a backup and an export carry a partition in pieces as its records,
 file format 4, a cluster's once wire 24 is activated, and the install writes them as they came. O167 is applied
 (2026-11-29): a merge rewrites only the pieces its batch and its fragments land in, found by the pieces' first keys,
 and an archive pass moves only the pieces in the archives it empties.

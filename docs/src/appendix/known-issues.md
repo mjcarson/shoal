@@ -899,6 +899,33 @@ failed two times in three (5.2 s each) and passed once (6.0 s).
 `integrity.quarantined` to stop rising, before it asserts, as item 485's row learned to; if it fails so, log the copy
 still quarantined, its reason and the map version that set it.
 
+### 505. A write that deserializes a held copy where it stands leaves the copy counted at its held bytes
+
+`shoal-core/src/server/tables/persistent/sorted.rs` (`insert`, `delete`, `update` and their applies, each
+`MaybeLoaded::Accessible` arm that calls `deserialize_resident`)
+
+**Medium before O227, low since: a shard's count of its rows drifts from what it holds, and it evicts by the count.** A
+sorted partition held in place is counted at its held bytes (`MaybeLoaded::size`, the archive's length). A write that
+deserializes it where it stands replaces it with its loaded rows but moves the shard's counter only by the row it
+writes, so the partition stays counted at its held bytes while it holds its rows. Its eviction then takes its loaded
+size off the counter (`partition.size()`). For page_holds' 64 MiB partitions the loaded rows are larger than the
+held bytes, so every such partition evicted took more off the counter than was put on it, the counter fell to the
+floor of its saturating subtraction, and the shard stopped evicting: in O227's `insert` arm on the tree before it
+(`8afc7fd8`) the shard's budget evicted 8 partitions where O227's build evicted 120, and all four 64 MiB partitions
+stayed loaded past a 192 MiB budget. A partition whose rows were smaller than its held bytes would drift the other way
+and evict too much. Since [O227](optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call)
+a copy held in more than one record is decoded by the loader and lands at its loaded size, the held bytes given back
+(`size - held_len`), so only a copy held in one record, and a write a failed decode released (`skip_disk`), still
+take the arm.
+
+**Seen running it** (2026-12-23, found by O227's page_holds rounds: `insert` beside `overlay` on the same build,
+`shoal-spike-scan/results/o227/README.md`) **and established by reading it**: the three arms' `occupied.insert` and
+`*maybe_loaded = MaybeLoaded::Loaded` take no account of the held length. Not reproduced by a test of its own.
+
+**Fix direction:** in each arm, add `partition.size()` and take the held copy's `len()` off the counter where the
+loaded rows replace it, as O227's landing does; a test reads the shard's counted rows (`ReadVerb::Evictions` or the
+table's `memory_usage`) before and after an insert into a copy held in one record, and after its eviction.
+
 ### 503. A standalone node never judges the row types its archives were written as
 
 `shoal-core/src/server/database.rs` (a standalone start), `shoal-core/src/server/tables/partitions.rs`
