@@ -860,6 +860,7 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                     "Open a new tab" => app.tabs.tabs.len() == 2 && !app.query_focused,
                     "Open a cluster tab" => app.tabs.tabs.len() == 2 && app.query_focused,
                     "Show or hide the schema" => app.sidebar_focused && !app.query_focused,
+                    "List the saved queries" => app.contexts() == [Context::Saved],
                     "Open the log" => {
                         app.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Log) && !app.query_focused
                     }

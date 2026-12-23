@@ -76,6 +76,15 @@ actions! {
     SearchHistory, "search_history", "Search the queries run, then go to the next found";
     UseQuery, "use_query", "Put the query found in the query box";
     CloseSearch, "close_search", "Close the search";
+    OpenSaved, "open_saved", "List the saved queries";
+    RunSaved, "run_saved", "Run the query, or preview it if it writes";
+    EditSaved, "edit_saved", "Put the query in the query box";
+    DeleteSaved, "delete_saved", "Delete the saved query, asked twice";
+    CloseSaved, "close_saved", "Close the saved queries";
+    SaveQuery, "save_query", "Save the query under a name";
+    KeepQuery, "keep_query", "Save it under this name";
+    SwitchWhose, "switch_whose", "Save to your own queries, or the project's";
+    CloseSave, "close_save", "Close without saving";
     LeaveQueryBox, "leave_query_box", "Leave the query box";
     FocusQuery, "focus_query", "Focus the query box";
     ClearQuery, "clear_query", "Clear the query box";
@@ -186,6 +195,10 @@ pub enum Context {
     Sequence,
     /// The queries run are being searched, from the query box
     HistorySearch,
+    /// The saved queries are listed
+    Saved,
+    /// The name to save a query under is being typed
+    SaveQuery,
     /// The query box is focused, and is empty or holds a query of the history as it was run
     History,
     /// The completion menu is open
@@ -227,6 +240,8 @@ impl Context {
     pub const ALL: &'static [Context] = &[
         Context::Sequence,
         Context::HistorySearch,
+        Context::Saved,
+        Context::SaveQuery,
         Context::History,
         Context::Completion,
         Context::Preview,
@@ -251,6 +266,8 @@ impl Context {
         match self {
             Context::Sequence => "sequence",
             Context::HistorySearch => "history_search",
+            Context::Saved => "saved",
+            Context::SaveQuery => "save_query",
             Context::History => "history",
             Context::Completion => "completion",
             Context::Preview => "preview",
@@ -283,11 +300,13 @@ impl Context {
             .find(|context| context.name() == name)
     }
 
-    /// Whether a character pressed here is typed, into the query, a search, a cell, a form, a path or a filter, unless it is bound
+    /// Whether a character pressed here is typed, into the query, a search, a name, a cell, a form, a path or a filter, unless it is bound
     pub(crate) fn types(self) -> bool {
         matches!(
             self,
             Context::HistorySearch
+                | Context::Saved
+                | Context::SaveQuery
                 | Context::History
                 | Context::Completion
                 | Context::Preview
@@ -542,6 +561,27 @@ const SHARED: &[PresetBinding] = &[
     (Context::HistorySearch, Action::CursorRight, &["right"]),
     (Context::HistorySearch, Action::CursorStart, &["home"]),
     (Context::HistorySearch, Action::CursorEnd, &["end"]),
+    (Context::Saved, Action::RunSaved, &["enter"]),
+    (Context::Saved, Action::EditSaved, &["tab"]),
+    (Context::Saved, Action::DeleteSaved, &["ctrl-d"]),
+    (Context::Saved, Action::CloseSaved, &["esc", "ctrl-c"]),
+    (Context::Saved, Action::MoveDown, &["down", "ctrl-n"]),
+    (Context::Saved, Action::MoveUp, &["up", "ctrl-p"]),
+    (Context::Saved, Action::DeleteBefore, &["backspace"]),
+    (Context::Saved, Action::DeleteAt, &["delete"]),
+    (Context::Saved, Action::CursorLeft, &["left"]),
+    (Context::Saved, Action::CursorRight, &["right"]),
+    (Context::Saved, Action::CursorStart, &["home"]),
+    (Context::Saved, Action::CursorEnd, &["end"]),
+    (Context::SaveQuery, Action::KeepQuery, &["enter"]),
+    (Context::SaveQuery, Action::SwitchWhose, &["tab"]),
+    (Context::SaveQuery, Action::CloseSave, &["esc", "ctrl-c"]),
+    (Context::SaveQuery, Action::DeleteBefore, &["backspace"]),
+    (Context::SaveQuery, Action::DeleteAt, &["delete"]),
+    (Context::SaveQuery, Action::CursorLeft, &["left"]),
+    (Context::SaveQuery, Action::CursorRight, &["right"]),
+    (Context::SaveQuery, Action::CursorStart, &["home"]),
+    (Context::SaveQuery, Action::CursorEnd, &["end"]),
     (Context::History, Action::PreviousQuery, &["up"]),
     (Context::History, Action::NextQuery, &["down"]),
     (Context::Preview, Action::SendPreviewed, &["enter"]),
@@ -558,6 +598,8 @@ const SHARED: &[PresetBinding] = &[
     (Context::QueryBox, Action::PreviousQuery, &["up"]),
     (Context::QueryBox, Action::NextQuery, &["down"]),
     (Context::QueryBox, Action::SearchHistory, &["ctrl-r"]),
+    (Context::QueryBox, Action::OpenSaved, &["ctrl-o"]),
+    (Context::QueryBox, Action::SaveQuery, &["ctrl-s"]),
     (Context::QueryBox, Action::LeaveQueryBox, &["esc"]),
     (Context::CellEdit, Action::StageEdit, &["enter"]),
     (Context::CellEdit, Action::DropEdit, &["esc", "ctrl-c"]),
@@ -627,6 +669,7 @@ const SHARED: &[PresetBinding] = &[
     (Context::Normal, Action::NewTab, &["space t"]),
     (Context::Normal, Action::CloseTab, &["space p"]),
     (Context::Normal, Action::OpenClusterTab, &["space c"]),
+    (Context::Normal, Action::OpenSaved, &["space g"]),
     (Context::Normal, Action::OpenLogTab, &["space l"]),
     (Context::Normal, Action::ToggleSidebar, &["space b"]),
     (Context::Normal, Action::FocusSidebar, &["tab"]),

@@ -15,14 +15,19 @@ use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
+use std::fs::{File, Permissions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
+
+use crate::files;
+
+/// Who may read and write a history's file: the operator alone
+const MODE: u32 = 0o600;
 
 /// How many of an inventory's queries are kept, the oldest let go of first
 ///
@@ -55,13 +60,23 @@ impl Place<'_> {
     /// * `state` - The state directory
     #[must_use]
     pub fn file(self, state: &Path) -> PathBuf {
+        self.under(&state.join("history"), "jsonl")
+    }
+
+    /// Where a file kept for it is, under a directory of such files
+    ///
+    /// # Arguments
+    ///
+    /// * `kept` - The directory
+    /// * `extension` - The file's extension, without its dot
+    pub(crate) fn under(self, kept: &Path, extension: &str) -> PathBuf {
         // a directory each, so a cluster that is named as an address is has a file of its own
         let (kind, name) = match self {
             Place::Cluster(name) => ("clusters", name),
             Place::Address(address) => ("addresses", address),
         };
         // anything a path could read as more than a name is written as its bytes
-        let mut file = String::with_capacity(name.len() + 6);
+        let mut file = String::with_capacity(name.len());
         for byte in name.bytes() {
             match byte {
                 b'.' | b'_' | b':' | b'-' => file.push(char::from(byte)),
@@ -69,7 +84,7 @@ impl Place<'_> {
                 _ => file.push_str(&format!("%{byte:02X}")),
             }
         }
-        state.join("history").join(kind).join(file + ".jsonl")
+        kept.join(kind).join(format!("{file}.{extension}"))
     }
 }
 
@@ -293,19 +308,32 @@ impl History {
     pub fn search(&self, typed: &str) -> Vec<Ran> {
         let mut seen = HashSet::new();
         let newest = self.ran.iter().rev().filter(|ran| seen.insert(ran.query.as_str()));
-        if typed.trim().is_empty() {
-            return newest.cloned().collect();
-        }
-        let pattern = pattern(typed);
-        let mut matcher = Matcher::new(Config::DEFAULT);
-        let mut buffer = Vec::new();
-        let mut found: Vec<(u32, &Ran)> = newest
-            .filter_map(|ran| Some((pattern.score(Utf32Str::new(&ran.query, &mut buffer), &mut matcher)?, ran)))
-            .collect();
-        // a stable sort, so those that match as well stay newest first
-        found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-        found.into_iter().map(|(_, ran)| ran.clone()).collect()
+        ranked(typed, newest, |ran| &ran.query).into_iter().cloned().collect()
     }
+}
+
+/// What has what was typed in it, its characters in order but not together, the best match first
+///
+/// Those that match as well stay in the order they came in. With nothing typed everything matches.
+///
+/// # Arguments
+///
+/// * `typed` - What was typed
+/// * `all` - What to search
+/// * `text` - The text of each that is matched
+pub(crate) fn ranked<T>(typed: &str, all: impl Iterator<Item = T>, text: impl Fn(&T) -> &str) -> Vec<T> {
+    if typed.trim().is_empty() {
+        return all.collect();
+    }
+    let pattern = pattern(typed);
+    let mut matcher = Matcher::new(Config::DEFAULT);
+    let mut buffer = Vec::new();
+    let mut found: Vec<(u32, T)> = all
+        .filter_map(|one| Some((pattern.score(Utf32Str::new(text(&one), &mut buffer), &mut matcher)?, one)))
+        .collect();
+    // a stable sort, so those that match as well stay as they came
+    found.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    found.into_iter().map(|(_, one)| one).collect()
 }
 
 /// The places in a query of the characters that match what was typed, counted in characters
@@ -366,24 +394,13 @@ fn line(event: &Event) -> io::Result<Vec<u8>> {
 
 /// Open a history's file and lock it, making it and its directory if they are not there
 ///
-/// It is locked until it is closed, and is readable by the operator alone, since a query holds the values it writes.
+/// It is readable by the operator alone, since a query holds the values it writes.
 ///
 /// # Arguments
 ///
 /// * `path` - Where the file is
 fn locked(path: &Path) -> io::Result<File> {
-    if let Some(parent) = path.parent() {
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
-    }
-    loop {
-        let file = File::options().read(true).append(true).create(true).mode(0o600).open(path)?;
-        file.lock()?;
-        // a session that opened while this waited may have put another file here, and this one is then nobody's
-        let ours = file.metadata()?;
-        if std::fs::metadata(path).is_ok_and(|named| (named.dev(), named.ino()) == (ours.dev(), ours.ino())) {
-            return Ok(file);
-        }
-    }
+    files::locked(path, MODE)
 }
 
 /// Read a history's file, leaving the newest queries alone in it if it has more than are kept
@@ -429,8 +446,6 @@ fn read(path: &Path, cap: usize) -> io::Result<Vec<Ran>> {
 /// * `path` - Where the file is
 /// * `ran` - The queries
 fn replace(path: &Path, ran: &[Ran]) -> io::Result<()> {
-    // beside it, so that it is renamed over it whole, and readable by the operator alone as every such file is
-    let mut shorter = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
     let mut lines = Vec::new();
     for ran in ran {
         let started = Event::Started { id: ran.id, at: ran.at, query: ran.query.clone() };
@@ -439,9 +454,7 @@ fn replace(path: &Path, ran: &[Ran]) -> io::Result<()> {
             lines.extend(line(&Event::Ended { id: ran.id, ended: ended.clone() })?);
         }
     }
-    shorter.write_all(&lines)?;
-    shorter.persist(path).map_err(|error| error.error)?;
-    Ok(())
+    files::replace(path, &lines, Permissions::from_mode(MODE))
 }
 
 /// The thread that writes a history's file

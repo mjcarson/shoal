@@ -20,15 +20,18 @@ use super::{TypedText, time_taken};
 use crate::history::{self, History, How, Ran};
 use crate::keymap::Action;
 
-/// The most queries shown at once
-const ROWS: usize = 10;
+/// The most queries a list over the query box shows at once
+pub(super) const ROWS: usize = 10;
 
 /// The rows the search takes beside those of its queries: its borders, what is typed, and what became of the query under
 /// the cursor
 const AROUND: usize = 4;
 
 /// The narrowest a query is drawn before what is said of it is left to the last line
-const NARROWEST: usize = 30;
+pub(super) const NARROWEST: usize = 30;
+
+/// How the entry under the cursor of a list over the query box is drawn
+pub(super) const CHOSEN: Style = Style::new().bg(Color::Rgb(90, 90, 120)).fg(Color::White);
 
 /// A search of the queries run, open over the query box
 #[derive(Debug, Clone)]
@@ -166,44 +169,57 @@ impl HistorySearch {
         let said = format!("  {:>8}  {}", ago(ran, now), pad(cut(&outcome(ran), false, 14), 14, false));
         let said = if width >= NARROWEST + said.width() { said } else { String::new() };
         let room = width - said.width();
-        let matched = match self.typed.text().trim().is_empty() {
-            true => HashSet::new(),
-            false => history::matched(self.typed.text(), &ran.query),
-        };
         let base = match chosen {
-            true => Style::default().bg(Color::Rgb(90, 90, 120)).fg(Color::White),
+            true => CHOSEN,
             false => Style::default(),
         };
-        let bold = base.fg(Color::Yellow).add_modifier(Modifier::BOLD);
-        // a match past the edge is brought into view, the start of its query left out
-        let last = matched.iter().max().map_or(0, |place| *place as usize);
-        let first = matched.iter().min().map_or(0, |place| *place as usize);
-        let from = if last < room { 0 } else { first };
-        let mut spans = Vec::new();
-        let mut used = 0;
-        if from > 0 {
-            spans.push(Span::styled("…", base));
-            used = 1;
-        }
-        let mut characters = ran.query.chars().enumerate().skip(from).peekable();
-        while let Some((place, c)) = characters.next() {
-            // a character with no width of its own is one the terminal would act on
-            let c = if c.is_control() { ' ' } else { c };
-            let wide = c.width().unwrap_or(0);
-            // the last column is an ellipsis' where there is more than fits
-            if used + wide > room || (used + wide == room && characters.peek().is_some()) {
-                spans.push(Span::styled("…", base));
-                used += 1;
-                break;
-            }
-            let hit = u32::try_from(place).is_ok_and(|place| matched.contains(&place));
-            spans.push(Span::styled(c.to_string(), if hit { bold } else { base }));
-            used += wide;
-        }
-        spans.push(Span::styled(" ".repeat(room.saturating_sub(used)), base));
+        let mut spans = fitted(self.typed.text(), &ran.query, room, base);
         spans.push(Span::styled(said, if chosen { base } else { base.fg(Color::DarkGray) }));
         Line::from(spans)
     }
+}
+
+/// Draw a text to a width, what matched what was typed in bold and brought into view
+///
+/// # Arguments
+///
+/// * `typed` - What was typed
+/// * `text` - The text
+/// * `room` - The width, which is filled
+/// * `base` - The style of what did not match
+pub(super) fn fitted(typed: &str, text: &str, room: usize, base: Style) -> Vec<Span<'static>> {
+    let matched = match typed.trim().is_empty() {
+        true => HashSet::new(),
+        false => history::matched(typed, text),
+    };
+    let bold = base.fg(Color::Yellow).add_modifier(Modifier::BOLD);
+    // a match past the edge is brought into view, the start of its text left out
+    let last = matched.iter().max().map_or(0, |place| *place as usize);
+    let first = matched.iter().min().map_or(0, |place| *place as usize);
+    let from = if last < room { 0 } else { first };
+    let mut spans = Vec::new();
+    let mut used = 0;
+    if from > 0 {
+        spans.push(Span::styled("…", base));
+        used = 1;
+    }
+    let mut characters = text.chars().enumerate().skip(from).peekable();
+    while let Some((place, c)) = characters.next() {
+        // a character with no width of its own is one the terminal would act on
+        let c = if c.is_control() { ' ' } else { c };
+        let wide = c.width().unwrap_or(0);
+        // the last column is an ellipsis' where there is more than fits
+        if used + wide > room || (used + wide == room && characters.peek().is_some()) {
+            spans.push(Span::styled("…", base));
+            used += 1;
+            break;
+        }
+        let hit = u32::try_from(place).is_ok_and(|place| matched.contains(&place));
+        spans.push(Span::styled(c.to_string(), if hit { bold } else { base }));
+        used += wide;
+    }
+    spans.push(Span::styled(" ".repeat(room.saturating_sub(used)), base));
+    spans
 }
 
 /// How long ago a query ran, in the largest unit it fills

@@ -236,12 +236,12 @@ Caused by:
 
 `shoaladm` carries the section without reading it, so a mistake there stops no command of its own. `shoalctl::run` reads
 no config either: a program with a client of its own passes [`Settings`](code:shoalctl/src/settings.rs::Settings), the log it started
-with [`log::start`](code:shoalctl/src/log.rs::start) and the [`History`](code:shoalctl/src/history.rs::History) it opened to
-`shoalctl::run_with`.
+with [`log::start`](code:shoalctl/src/log.rs::start), the [`History`](code:shoalctl/src/history.rs::History) it opened and the
+[`Files`](code:shoalctl/src/saved.rs::Files) of [its saved queries](#saved-queries) to `shoalctl::run_with`.
 
 What the UI keeps between runs is under `~/.local/state/shoal` (`$XDG_STATE_HOME/shoal` when that is set).
 ~~Nothing is written there yet, and the directory is not made until something is.~~ Since 2026-12-22 its [log](#the-log) is, and
-since 2026-12-23 [the queries run](#the-query-history).
+since 2026-12-23 [the queries run](#the-query-history) and [those you saved](#saved-queries).
 
 ## What a tab is running
 
@@ -343,6 +343,51 @@ Since 2026-12-23 every query run is kept, for each inventory, with when it ran a
 A key of a search over 10,000 queries took at most 3.3 ms, and opening their file 5.1 ms, in a release build on jove, one run each
 (`the_time_a_search_takes` in `shoalctl/tests/history.rs`).
 
+## Saved queries
+
+Since 2026-12-23 a query is saved under a name, to your own list or to the project's, and run from there
+([`Files`](code:shoalctl/src/saved.rs::Files)). `Ctrl-s` in the query box saves what it holds, and `Ctrl-o` lists every one, as
+`Space g` does outside the box:
+
+```text
+┌ Saved queries (3 found) ─────────────────────────────────────────────────────┐
+│search:                                                                       │
+│first five   SCAN Movie LIMIT 5                                        project│
+│by director  SCAN Movie WHERE director = 'Villeneuve'          broken  project│
+│drop one     DELETE FROM Movie WHERE id = 1                            project│
+│broken, and will not run: Unknown field 'director'. Valid fields are: ["title…│
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **`Enter` runs the one under the cursor**, in the tab that is open if nothing would be lost there and else in a new one, which has
+  the query's name. **A write is only previewed**, and takes a second `Enter`, as one typed does; a read-only session refuses it.
+  `Tab` puts the query in the box and runs nothing.
+- **One the schema can no longer be asked is `broken`**, with why on the last line, and `Enter` does not run it. It is judged by the
+  parse that the query box makes ([`Statement`](code:shoalctl/src/components/tab/statement.rs::Statement)), so what is broken is what the
+  box would refuse. `Tab` still puts it in the box, to be mended.
+- **The search is [the history's](#the-query-history)**, over the name and the query together.
+- **Your own are kept for each inventory**, as the history is, in `~/.local/state/shoal/queries/clusters/<name>.yml`, or under
+  `queries/addresses/` for a node named by its address. You alone may read them.
+- **The project's are in `queries.yml`, beside `inventory.yml`**: in the directory `--project` names, or else the current one. It is
+  one file for every cluster of the project, to be committed. `Tab` in the prompt switches to it. A directory with no `queries.yml`,
+  `inventory.yml` or `Cargo.toml` is not taken for a project, so nothing is saved there.
+- **Each entry is `name: query`**, and the file may be written by hand:
+
+  ```yaml
+  # what we look at first
+  dune: SCAN Movie WHERE title = 'Dune'
+  ```
+
+  Saving and deleting change that entry's lines alone, so comments and the order stay. A file laid out otherwise, as `{a: ..}` on one
+  line, is read, but is not changed: shoalctl says to edit it by hand. A name is one line of at most 120 bytes.
+- **What is lost is asked about first.** A name that is taken shows the query it has, and a second `Enter` replaces it. `Ctrl-d`
+  deletes on its second press. Neither touches an entry that somebody changed since you were shown it.
+- **A query that does not parse is not saved**, and the box says why. A read-only session may save, since nothing is sent to the
+  cluster.
+- **The files are read each time the list is opened**, so what a `git pull` brought is there. They are read and written off the UI's
+  loop. One that cannot be read is said in the list's title, and the other's queries are still listed.
+- `shoalctl::run`, which reads no config, has no saved queries.
+
 ## A session that may not write
 
 Since 2026-12-22 a session is read-only when `--read-only` is given, or when its [settings](#settings) say `read_only: true`
@@ -381,6 +426,7 @@ the only file that names a key.
 
 - in the query box: `history` while it is empty or holds [a query run before](#the-query-history), `completion` while its menu is open, `preview` while an operation waits to be sent, then `query_box`;
 - while the queries run are searched: `history_search` alone;
+- while [the saved queries](#saved-queries) are listed: `saved` alone, and while one is given its name: `save_query` alone;
 - while a cell is edited: `cell_edit`;
 - while a row to insert is filled in, outside the query box: `form`;
 - while the path of a [download](#downloading-objects) is typed: `download`, and of an [upload](#uploading-objects): `upload`;
@@ -421,6 +467,7 @@ Outside the query box:
 | `Space p` | `Space p` | Close the tab |
 | `Space c` | `Space c` | Open a cluster tab ([below](#the-cluster-tab)) |
 | `Space l` | `Space l` | Go to [the log](#the-log), opening its tab if there is none |
+| `Space g` | `Space g` | List [the saved queries](#saved-queries) |
 | `Space b` | `Space b` | Show [the schema's sidebar](#the-schemas-sidebar) and go to it, or hide it |
 
 Over an answer's rows, these move the cursor further than a cell, or show a row whole:
@@ -505,6 +552,8 @@ In the query box, in both presets:
 | `Ctrl-Space` | Open the completion menu even with nothing typed |
 | `Up` / `Down` | The [query run](#the-query-history) before or after, unless a query is being typed under an open menu |
 | `Ctrl-r` | [Search the queries run](#the-query-history) |
+| `Ctrl-o` | List [the saved queries](#saved-queries) |
+| `Ctrl-s` | [Save the query](#saved-queries) under a name |
 | `Ctrl-c` | Cancel [what the tab is running](#what-a-tab-is-running) |
 | `Esc` | Forget a previewed write or operation, or else leave the query box |
 
@@ -527,6 +576,27 @@ While the queries run are searched:
 | `Up` / `Ctrl-p` | Previous query found |
 | `Enter` | Put it in the query box, to be read and run from there |
 | `Esc` / `Ctrl-c` | Close the search |
+| `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
+
+While the saved queries are listed:
+
+| Key | Action |
+| --- | --- |
+| `Down` / `Ctrl-n` | Next query found |
+| `Up` / `Ctrl-p` | Previous query found |
+| `Enter` | Run it, or preview it if it is a write |
+| `Tab` | Put it in the query box |
+| `Ctrl-d` | Delete it, the second time in a row |
+| `Esc` / `Ctrl-c` | Close the list |
+| `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
+
+While a query is given its name:
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Save it, the second time in a row if the name is taken |
+| `Tab` | Switch between your own queries and the project's |
+| `Esc` / `Ctrl-c` | Save nothing |
 | `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
 
 ~~The query box has to be out of focus for any of the results' keys: click the results to leave it.~~ Since 2026-12-22 `Esc`

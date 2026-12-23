@@ -60,12 +60,14 @@ pub mod components;
 pub mod deletes;
 pub mod downloads;
 pub mod figures;
+mod files;
 pub mod guard;
 pub mod history;
 pub mod images;
 pub mod keymap;
 pub mod log;
 mod same;
+pub mod saved;
 pub mod settings;
 mod source;
 pub mod tasks;
@@ -90,6 +92,7 @@ use app::{App, QueryResult};
 use history::History;
 use images::Images;
 use log::{Log, LogLines};
+use saved::Files;
 use settings::Settings;
 
 /// Events that can be received by the main event loop
@@ -179,6 +182,20 @@ pub enum AppEvent<S: QuerySupport> {
         /// The files, or why there are none to send
         outcome: Result<uploads::Gathered, String>,
     },
+    /// The saved queries were read, or why none could be
+    SavedRead {
+        /// What they were asked for under, which tells them from those no longer waited for
+        sent: Uuid,
+        /// What was read
+        read: Result<saved::Read, String>,
+    },
+    /// What came of saving a query
+    SavedWritten {
+        /// What it was saved under, which tells it from one no longer waited for
+        sent: Uuid,
+        /// What came of it, or why it was not saved
+        outcome: Result<saved::Kept, String>,
+    },
     /// A download or an upload ended, whichever tab it was started from
     Transferred {
         /// The transfer
@@ -263,6 +280,7 @@ pub enum AppEvent<S: QuerySupport> {
 /// * `log` - The lines the log tab shows
 /// * `images` - How images are drawn in the terminal
 /// * `history` - The queries run before, which those run now are kept with
+/// * `files` - Where the saved queries are
 ///
 /// # Returns
 ///
@@ -275,6 +293,7 @@ async fn run_app<S>(
     log: LogLines,
     images: Images,
     history: History,
+    files: Files,
 ) -> std::io::Result<Vec<String>>
 where
     S: QuerySupport + Send + Sync + 'static,
@@ -297,7 +316,7 @@ where
         >,
 {
     // Create our app with the request channel and the user's own settings
-    let mut app = App::with_settings(shoal, settings).logged(log).drawing(images).remembering(history);
+    let mut app = App::with_settings(shoal, settings).logged(log).drawing(images).remembering(history).saving(files);
     // start handling events in shoalctl
     app.start(terminal).await?;
     Ok(app.transfers.left_in_part())
@@ -305,8 +324,9 @@ where
 
 /// Run the shoalctl TUI application
 ///
-/// Every setting is its default: nothing is read from the user's config, which [`cli::run`] does, and the queries run are
-/// forgotten as it exits. A program that installed no `tracing` subscriber has the UI's own log started for it.
+/// Every setting is its default: nothing is read from the user's config, which [`cli::run`] does, the queries run are
+/// forgotten as it exits, and none can be saved. A program that installed no `tracing` subscriber has the UI's own log
+/// started for it.
 ///
 /// # Arguments
 ///
@@ -339,7 +359,7 @@ where
 {
     let settings = Settings::default();
     let log = log::start(settings.log_level);
-    run_with(shoal, settings, &log, History::default()).await
+    run_with(shoal, settings, &log, History::default(), Files::default()).await
 }
 
 /// Run the shoalctl TUI application with a user's settings
@@ -353,12 +373,19 @@ where
 /// * `settings` - The user's settings
 /// * `log` - The log to show, which [`log::start`] starts, ideally before `shoal` was connected
 /// * `history` - The queries run before, which [`History::open`] reads, and which those run now are kept with
+/// * `files` - Where the saved queries are, which [`Files::open`] finds
 ///
 /// # Returns
 ///
 /// * `Ok(())` - The application ran and exited successfully
 /// * `Err(_)` - An error occurred during initialization or execution
-pub async fn run_with<S>(shoal: Arc<Shoal<S>>, settings: Settings, log: &Log, history: History) -> color_eyre::Result<()>
+pub async fn run_with<S>(
+    shoal: Arc<Shoal<S>>,
+    settings: Settings,
+    log: &Log,
+    history: History,
+    files: Files,
+) -> color_eyre::Result<()>
 where
     S: QuerySupport + Send + Sync + 'static,
     S::TableNames: Send,
@@ -391,7 +418,7 @@ where
     let captured = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste);
     // start our app
     let result = match captured {
-        Ok(()) => tasks::on_ui(run_app(&mut terminal, shoal, settings, log.lines(), images, history)).await,
+        Ok(()) => tasks::on_ui(run_app(&mut terminal, shoal, settings, log.lines(), images, history, files)).await,
         Err(error) => Err(error),
     };
     // restore the terminal to its original state

@@ -63,6 +63,9 @@ mod progress;
 mod query_bar;
 mod round;
 mod running;
+mod save_prompt;
+mod saved_list;
+mod statement;
 mod summary;
 mod typed;
 mod delete_objects;
@@ -87,6 +90,9 @@ pub use log_view::LogView;
 pub use preview::{PREVIEW_BOUND, Preview, PreviewKeys, Previewed};
 pub use progress::{PageRead, Progress};
 pub use query_bar::{QueryLayout, QueryRow, TabQueryBar, layout_query};
+pub use save_prompt::{SaveKeys, SavePrompt};
+pub use saved_list::{SavedKeys, SavedList};
+pub use statement::Statement;
 pub use summary::{Holds, Loaded, Number, Summary};
 pub use typed::TypedText;
 pub use upload::{UploadKeys, UploadPreview, UploadPrompt};
@@ -2723,26 +2729,26 @@ where
             self.error = Some(QueryError::plain(said.to_owned()));
             return;
         }
-        // an INSERT, UPDATE or DELETE is previewed once and sent on the second Enter (F172)
-        if parser::is_write(&self.query) {
-            self.submit_write(shoal, app_tx, access);
-            return;
+        // anything but a write ends what this tab was running, whether or not it parses
+        if !parser::is_write(&self.query) {
+            self.preview = None;
+            self.halt();
         }
-        self.preview = None;
-        // whatever this tab was running, it is running no longer
-        self.halt();
-        // a LIST is a statement of its own, a bucket's objects shown a page at a time as a scan's rows
-        // are (F160)
-        if parser::is_list(&self.query) {
-            let list = match shoal::shared::queries::ShqlList::parse::<S>(&self.query) {
-                Ok(list) => list,
-                Err(e) => {
-                    self.error = Some(QueryError::parse(&e));
-                    return;
-                }
-            };
-            // a whole bucket is browsed as a tree of its paths, and one held to a limit is its first objects as rows
-            if list.limit.is_none() {
+        let statement = match Statement::<S>::parse(&self.query) {
+            Ok(statement) => statement,
+            Err(error) => {
+                // show what was wrong and leave the query for the user to fix, with the span kept apart from the message
+                // so the query box can underline it
+                self.preview = None;
+                self.error = Some(QueryError::parse(&error));
+                return;
+            }
+        };
+        match statement {
+            // an INSERT, UPDATE or DELETE is previewed once and sent on the second Enter (F172)
+            Statement::Write(write, query) => self.submit_write(write, query, shoal, app_tx, access),
+            // a whole bucket is browsed as a tree of its paths, and one held to a limit is its first objects as rows (F160)
+            Statement::List(list) if list.limit.is_none() => {
                 self.open_bucket(&list);
                 self.begin_run();
                 let reading = run_browse::<S>(
@@ -2754,93 +2760,65 @@ where
                     app_tx.clone(),
                 );
                 self.scan.task = Some(tasks::spawn(reading, self.lost_listing(app_tx)));
-                return;
             }
-            self.open_list(&list);
-            self.begin_run();
-            let pager = Pager::new(shoal.clone(), self.id, self.scan.clone(), app_tx.clone());
-            let pages = run_list::<S>(pager, list);
-            self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
-            return;
-        }
-        // an ordered SCAN of a declared order, its entries or rows shown a page at a time as a scan's (F169)
-        if parser::is_ordered_scan(&self.query) {
-            let ordered = match S::parse_ordered(&self.query) {
-                Ok(ordered) => ordered,
-                Err(e) => {
-                    self.error = Some(QueryError::parse(&e));
-                    return;
-                }
-            };
-            self.open_ordered(&ordered);
-            self.begin_run();
-            let pager = Pager::new(shoal.clone(), self.id, self.scan.clone(), app_tx.clone());
-            let pages = run_ordered::<S>(pager, self.query.clone());
-            self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
-            return;
-        }
-        // a SCAN is a statement of its own, shown a page at a time
-        if parser::is_scan(&self.query) {
-            let scan = match S::parse_scan(&self.query) {
-                Ok(scan) => scan,
-                Err(e) => {
-                    self.error = Some(QueryError::parse(&e));
-                    return;
-                }
-            };
-            self.open_scan(&scan);
-            self.begin_run();
-            let pager = Pager::new(shoal.clone(), self.id, self.scan.clone(), app_tx.clone());
-            let pages = run_scan::<S>(pager, scan);
-            self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
-            return;
-        }
-        // try to parse our query
-        let query = match S::parse(&self.query) {
-            Ok(q) => q,
-            Err(e) => {
-                // show the parse error in the UI and leave the query for the user to fix, with
-                // the span kept apart from the message so the query box can underline it
-                self.error = Some(QueryError::parse(&e));
-                return;
+            Statement::List(list) => {
+                self.open_list(&list);
+                self.begin_run();
+                let pager = Pager::new(shoal.clone(), self.id, self.scan.clone(), app_tx.clone());
+                let pages = run_list::<S>(pager, list);
+                self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
             }
-        };
-        // run it off the loop, which draws and takes keys meanwhile
-        let table = S::query_table_name(&query).to_string();
-        self.start_query(table, query_bar::run::<S>(shoal.clone(), query), app_tx);
-        self.begin_run();
-        // its rows are held to the limit that ran, whatever is typed in the box by the time they come
-        self.scan.limit = ParsedSelect::new(&self.query).ok().and_then(|select| select.limit).map(|limit| limit as u64);
+            // an ordered SCAN of a declared order, its entries or rows shown a page at a time as a scan's (F169)
+            Statement::Ordered(ordered) => {
+                self.open_ordered(&ordered);
+                self.begin_run();
+                let pager = Pager::new(shoal.clone(), self.id, self.scan.clone(), app_tx.clone());
+                let pages = run_ordered::<S>(pager, self.query.clone());
+                self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
+            }
+            // a SCAN is shown a page at a time
+            Statement::Scan(scan) => {
+                self.open_scan(&scan);
+                self.begin_run();
+                let pager = Pager::new(shoal.clone(), self.id, self.scan.clone(), app_tx.clone());
+                let pages = run_scan::<S>(pager, scan);
+                self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
+            }
+            Statement::Get(query) => {
+                // run it off the loop, which draws and takes keys meanwhile
+                let table = S::query_table_name(&query).to_string();
+                self.start_query(table, query_bar::run::<S>(shoal.clone(), query), app_tx);
+                self.begin_run();
+                // its rows are held to the limit that ran, whatever is typed in the box by the time they come
+                let select = ParsedSelect::new(&self.query).ok();
+                self.scan.limit = select.and_then(|select| select.limit).map(|limit| limit as u64);
+            }
+        }
     }
 
     /// Take a SHQL write: preview it, or send the one previewed
     ///
-    /// It is bound before it is previewed, so one that could not be sent is refused by the first `Enter`.
+    /// It was bound already, so one that could not be sent was refused by the first `Enter`.
     ///
     /// # Arguments
     ///
+    /// * `write` - The write
+    /// * `query` - The query it was bound to
     /// * `shoal` - The client to send through
     /// * `app_tx` - Where the outcome goes
     /// * `access` - Whether the session may write
-    fn submit_write(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>, access: &Access)
-    where
+    fn submit_write(
+        &mut self,
+        write: ParsedWrite,
+        query: S::QueryKinds,
+        shoal: &Arc<Shoal<S>>,
+        app_tx: &AsyncSender<AppEvent<S>>,
+        access: &Access,
+    ) where
         S: 'static,
         S::QueryKinds: Send,
         S::ResponseKinds: Send,
     {
-        // parse the statement and bind it to the schema, pointing at whatever was wrong
-        let bound = ParsedWrite::new(&self.query).and_then(|write| {
-            let query = S::bind_write(&write).map_err(|error| error.into_parse_error(&self.query))?;
-            Ok((write, query))
-        });
-        let (write, query) = match bound {
-            Ok(bound) => bound,
-            Err(error) => {
-                self.preview = None;
-                self.error = Some(QueryError::parse(&error));
-                return;
-            }
-        };
         // say what is being done as it is waited for
         let table = write.table().name.clone();
         let (kind, waiting) = match &write {
