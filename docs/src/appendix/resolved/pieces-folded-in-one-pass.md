@@ -14,7 +14,9 @@ In that time its active archive grew to 67 GB, with no map intent logged after t
 Since [F133](../../features/bounded-records.md) a sorted partition past `max_record_bytes` is archived as a base
 and the pieces its rows continue in. A merge that rewrites such a partition reads every record and folds them over
 the base (`FileSystemCompactor`'s load, `compactor.rs`), and so does `fold_chain`, the map's `FoldFn` for a get's
-load, a snapshot cut, a scrub, an export and an archive pass of a chain with fragments. Both took the pieces as
+load, a snapshot cut, a scrub, an export and an archive pass of a chain with fragments (a get's load of a base in pieces
+under fragments ~~through it~~ decodes and folds them a record a step in its loader since
+[O228](../optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each)). Both took the pieces as
 F61's fragments, which F133 made sound: a piece holds only rows after the record before it, and no tombstone. But
 they folded them **one at a time**, through `IntentReadSupport::fold`. A sorted partition's
 `SortedPartition::fold_fragment` ends every fold with a `retain` over every row and a `recount`, which runs

@@ -1908,6 +1908,16 @@ cargo test -p shoal --test bounded_records -- a_merge_rewrites_only a_full_chain
     a_conditional_write_is_judged a_partition_over_several_archives a_pass_moves_only
 PAGE_HOLD_PATHS=merge PAGE_HOLD_EXCLUDE_CORES=0,1,2,3,4,5,6,7 SHOAL_PAGE_HOLD_DIR=/optane/o167 SHOAL_PAGE_HOLD_ALLOCATOR=mimalloc \
     MIMALLOC_PURGE_DELAY=100 taskset -c 9-14 cargo test --release -p shoal --test page_holds -- --ignored --nocapture
+# and a get of a partition in pieces with a fragment over it decodes each piece and then folds each fragment over the
+# decoded copy in the loader's task, a step a record (O228): `ArchiveMap::read_loadable` hands the chain on as its records
+# (`Loadable::Chain`) where the table gave the map its decode and its fold, and `SortedPartition::fold_counted` keeps the
+# copy's size by each row's delta. `piece_merges`' two rows stretch each record's decode (`fold_chain`'s too, so the tree
+# before fails them), and `PAGE_HOLD_PATHS=chain` times the `get` path's partitions, each with one line merged as a
+# fragment over its pieces before the run; `shoal-spike-scan/results/o228/run.sh` runs its two sides
+cargo test -p shoal-core --lib fragments_folded_one_at_a_time_count_what_a_fold_does
+cargo test -p shoal --test piece_merges -- --nocapture a_get_of_pieces_under_a_fragment a_gets_merge_of_pieces_under_a_fragment
+PAGE_HOLD_PATHS=chain PAGE_HOLD_SIZES=64 PAGE_HOLD_BOUNDS=1024 PAGE_HOLD_EXCLUDE_CORES=0,1,2,3,4,5,6,7 SHOAL_PAGE_HOLD_DIR=/optane/o228 \
+    SHOAL_PAGE_HOLD_ALLOCATOR=mimalloc MIMALLOC_PURGE_DELAY=100 taskset -c 9-14 cargo test --release -p shoal --test page_holds -- --ignored --nocapture
 # and a page's merge and task polls past 100 µs are recorded by their parts while a test records them (item 471):
 # `faults::record_long_polls` keeps each as a `LongPoll` (its kind, its start on the monotonic clock, its wall split by
 # `step_clock::enter_poll_part` into heads, answers, fit, resident, read, look, strip, fold, hand-out for a merge and walk,
