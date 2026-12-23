@@ -385,6 +385,7 @@ Over an answer's rows, these move the cursor further than a cell, or show a row 
 | `Ctrl-f` / `PageDown` | `PageDown` | Down a screen |
 | `Ctrl-b` / `PageUp` | `PageUp` | Up a screen |
 | `r` / `R` | `Space i` / `Space x` | [Show the row whole](#a-row-shown-whole) beside the rows, or every row so |
+| `H` | `Space h` | [Draw the column's values as a histogram](#a-columns-histogram) beside the rows |
 | `J` / `K` | `Alt-Down` / `Alt-Up` | Scroll what those show by half a screen |
 | `G` / `g e` | `Ctrl-End` | To the last row held, asking a running scan for [its next page](#paging-a-scan) and going on to the end of that |
 | `g g` | `Ctrl-Home` | To the first row held |
@@ -413,6 +414,7 @@ And these ask [the query a value implies](#from-a-value-to-a-query), in a tab of
 | --- | --- | --- |
 | `f f` | `Space f f` | Scan for the rows with this value of a filter field |
 | `f c` | `Space f c` | Count the rows with this value of a filter field |
+| `f h` | `Space f h` | Count the table's rows by this field's values, as [a histogram](#a-columns-histogram) |
 | `f p` | `Space f p` | Read the partition with this key |
 | `f n` | `Space f n` | Read the partition's rows after this one |
 | `f o` | `Space f o` | Read on from this row in its table's declared order |
@@ -997,7 +999,8 @@ MariaDB's `\G` do it ([`RowsAs`](code:shoalctl/src/components/tab/detail.rs::Row
   after. They start at the cursor's row. A selection, an edit, a copy and a delete are of the same cells and rows as in the grid.
 - **What is typed, staged or deleted is seen in both**, as it is in the cells. A value is typed in the expanded rows where it is, on one
   line, and in its cell while the pane is up.
-- **A tab keeps the way it shows rows** from one query to the next, and a new tab starts with the cells.
+- **A tab keeps the way it shows rows** from one query to the next, and a new tab starts with the cells. The pane, the expanded rows and
+  [the histogram](#a-columns-histogram) are one choice, so one at most is up.
 - **Only the rows on screen are laid out**, and a scan's [next page](#paging-a-scan) is asked for as it is from the cells: by a move or a scroll
   down to within a screen of the last row.
 
@@ -1115,6 +1118,45 @@ Since 2026-12-23 a selection of more than the cell under the cursor is summed in
   ([`Grid::summary`](code:shoalctl/src/components/tab/grid.rs::Grid::summary)). Folding a column of 10,000 rows, the most a scan's grid keeps, took
   0.42 to 0.64 ms by its type (the median of 201, a release build on jove, 2026-12-23).
 
+### A column's histogram
+
+Since 2026-12-23 `H` (`Space h`) draws how often each value of the cursor's column is held, in a pane beside the rows
+([`Histogram`](code:shoalctl/src/components/tab/histogram.rs::Histogram)). It follows the cursor to another column, and `H` or `Esc` puts it away.
+
+```text
+┌Histogram of runtime───────────────────────────────┐
+│60 – 69   ████▋                             25 2.5%│
+│70 – 79   ████████▌                         46 4.6%│
+│80 – 89   █████████████▌                    73 7.3%│
+│90 – 99   █████████████████████▍          115 11.5%│
+│100 – 109 ██████████████████████████▋     143 14.3%│
+│110 – 119 ██████████████████████████████  161 16.1%│
+│120 – 129 █████████████████████████████▎  157 15.7%│
+│130 – 139 █████████████████████▉          118 11.8%│
+│140 – 149 ██████████████▉                   80 8.0%│
+│150 – 159 ██████████▌                       57 5.7%│
+│160 – 169 ████▎                             23 2.3%│
+│170 – 179 ▎                                  2 0.2%│
+│                                                   │
+│runtime, all 1,000 rows loaded, more to read       │
+└───────────────────────────────────────────────────┘
+```
+
+- **Numbers are put in at most 20 buckets**, of the narrowest width that is 1, 2 or 5 times a power of ten. A whole number's
+  bucket is drawn by its first and last (`90 – 99`), or as the number alone where each has its own. A float's ends short of the
+  next (`0.5 to <1.0`). A bucket nothing is in is drawn too. A NaN and an infinity have bars of their own.
+- **Anything else is drawn by its 20 most common values**, ties by their text, and the others are counted on one line.
+- **Every row is counted once.** The nulls and the other values have a count and a share but no bar, so the bars are measured by the
+  longest among themselves. A bar of any row at all is a mark.
+- **It is of the rows loaded, and says so** as [a summary](#a-selected-columns-summary) does: every row held, or those of a selection of
+  more than the cell under the cursor. An edit counts once it is applied, and a deleted row no longer does.
+- **A whole table's is that of its groups.** `f h` runs `SCAN COUNT(*) FROM t GROUP BY f` and draws it so, and `H` draws any
+  [count by group](#a-count-by-group), whichever column the cursor is in. Each group weighs what its `COUNT(*)` says, and a statement
+  without one is asked to name it. While it runs the smallest groups past 1,000 are counted together as not drawn yet.
+- **A frame costs nothing for it** while the rows, the selection and the column are as they were
+  ([`Grid::histogram`](code:shoalctl/src/components/tab/grid.rs::Grid::histogram)). Folding a column of 10,000 rows took
+  0.20 to 0.65 ms by its type (the median of 201, a release build on jove, 2026-12-23).
+
 ### The schema's sidebar
 
 Since 2026-12-23 `Space b` shows every table and bucket of the schema beside the results
@@ -1195,6 +1237,7 @@ the overlay lists the queries that this cell can be asked. For a row of `Credit`
 | --- | --- | --- |
 | `f f` | a filter field | `SCAN Credit WHERE job = 'Director'` |
 | `f c` | a filter field | `SCAN COUNT(*) FROM Credit WHERE job = 'Director'` |
+| `f h` | any field that [can be grouped by](../features/grouped-aggregates.md) | `SCAN COUNT(*) FROM Credit GROUP BY job` |
 | `f p` | the partition key | `SELECT * FROM Credit WHERE person = 'Peter O''Toole'` |
 | `f n` | the sort key | `SELECT * FROM Credit WHERE person = 'Peter O''Toole' AND title > 'Movie 016' LIMIT 4` |
 | `f o` | a field that places or orders a [declared order](../features/declared-order.md) | `SCAN Rating UNDER movie = 1 FROM day = 5` |
@@ -1205,6 +1248,9 @@ the overlay lists the queries that this cell can be asked. For a row of `Credit`
   edited into a `SUM` or any other aggregate. How many of the rows already loaded have a value is
   [a selected column's summary](#a-selected-columns-summary). A partition's rows cannot be counted so yet, since aggregates
   [fold scans alone](../appendix/todos.md#a-partitions-totals-folded-on-its-shard).
+- **`f h` names no value**, so it is asked of a field whatever its role and whatever the cell holds. Its tab opens with
+  [the histogram](#a-columns-histogram) up beside the groups, over the whole table: a `WHERE` of the statement the row came from
+  is not carried over. A list, a map or an enum of the schema's own is refused by name.
 - **`f n` reads as many rows as the statement its row came from**: the `LIMIT` that ran, whatever the query box has said since,
   and none where there was none, which reads the rest of the partition.
 - **A partition key of several fields is named whole** by `f p` and `f n`, from any of its fields, with the row's own values:
@@ -1536,7 +1582,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ 35 tests, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ 14, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `summary.rs`, 7, `drill.rs`, 8, `preview.rs`, ~~8~~ 17, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `preview.rs`, ~~8~~ 17, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -1583,6 +1629,8 @@ rows.
   to their ends on 2026-12-23, on a standalone node and on a cluster of three on one machine (jove), whose `openraft` was the published one, without Shoal's patches.
 - [A selection's summary](#a-selected-columns-summary) has no least or greatest of a time or an enum, whose text need not sort as
   it does.
+- [A histogram](#a-columns-histogram) puts only numbers in buckets: a time is drawn by its most common values, as a string is. Its bars
+  are linear, with no logarithmic scale for a column whose values are mostly in one bucket.
 - [A download](#downloading-objects) is one task, so its checksums take one core at most. Its files are not synced to disk
   before it says they are done, and a shoalctl that is killed leaves its `.part` files. An object's content type, metadata and
   times are not kept with its file.

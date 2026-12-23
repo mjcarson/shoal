@@ -1,4 +1,5 @@
-//! The queries a cell of a grid implies: the rows that have its value or how many there are, its partition, or the rows after its own
+//! The queries a cell of a grid implies: the rows that have its value or how many there are, how many have each value of its
+//! field, its partition, or the rows after its own
 //!
 //! Nothing here draws or sends anything. An action on a cell is a statement written out of what its row shows, for the
 //! query box to hold and run. A value is read back out of its debug text by [`read_debug`], and one that cannot be is
@@ -22,6 +23,8 @@ pub enum Drill {
     Filter,
     /// How many rows have this value of a filter field, which the nodes count
     Count,
+    /// How many rows of the table have each value of this field, which the nodes count
+    Group,
     /// The partition with this row's key, every field of it
     Partition,
     /// The rows of this row's partition past its sort key
@@ -60,6 +63,7 @@ impl Drill {
         match action {
             Action::FilterByValue => Some(Drill::Filter),
             Action::CountByValue => Some(Drill::Count),
+            Action::GroupByColumn => Some(Drill::Group),
             Action::ReadPartition => Some(Drill::Partition),
             Action::ReadNextRows => Some(Drill::NextRows),
             Action::ReadInOrder => Some(Drill::Order),
@@ -82,6 +86,8 @@ impl Drill {
         let (has, needs) = match self {
             Drill::Filter => (info.has_role(ColumnRole::Filter), "only a filter field's value can be scanned for"),
             Drill::Count => (info.has_role(ColumnRole::Filter), "only a filter field's value can be counted by"),
+            // a field is grouped by for its type and not its role, which binding the statement judges
+            Drill::Group => (true, ""),
             Drill::Partition => (info.has_role(ColumnRole::Partition), "only a partition field's value names a partition"),
             Drill::NextRows => (info.has_role(ColumnRole::Sort), "only a sort field's value has rows after it"),
             Drill::Order => (
@@ -135,7 +141,11 @@ impl Drill {
     /// * `grid` - The grid
     #[must_use]
     pub fn offered<S: QuerySupport>(self, grid: &Grid) -> bool {
-        self.cell::<S>(grid).is_ok()
+        match self {
+            // its statement names no value, so what refuses it is the field's type alone
+            Drill::Group => self.statement::<S>(grid).is_ok(),
+            _ => self.cell::<S>(grid).is_ok(),
+        }
     }
 
     /// The statement that asks this of the cell under a grid's cursor
@@ -167,6 +177,7 @@ impl Drill {
         let query = match self {
             Drill::Filter => format!("SCAN {table} WHERE {}", compared(cell, "=")?),
             Drill::Count => format!("SCAN COUNT(*) FROM {table} WHERE {}", compared(cell, "=")?),
+            Drill::Group => format!("SCAN COUNT(*) FROM {table} GROUP BY {cell}"),
             Drill::Partition => format!("SELECT * FROM {table} WHERE {}", partition()?),
             Drill::NextRows => {
                 // the row's partition, then the end of what was read of it
@@ -180,7 +191,7 @@ impl Drill {
         };
         // whatever else SHQL cannot take of it is said here, over the rows, rather than in a tab opened for nothing
         let bound = match self {
-            Drill::Filter | Drill::Count => S::parse_scan(&query).map(drop),
+            Drill::Filter | Drill::Count | Drill::Group => S::parse_scan(&query).map(drop),
             Drill::Partition | Drill::NextRows => S::parse(&query).map(drop),
             Drill::Order => S::parse_ordered(&query).map(drop),
         };

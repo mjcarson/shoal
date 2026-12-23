@@ -19,6 +19,7 @@ use shoal::shared::identity::{BucketId, NodeId};
 use shoal::shared::placement::TABLET_COUNT;
 use shoal::shared::protocol::read::ReadLevel;
 use shoal::shared::protocol::scan::TabletSet;
+use shoal::shared::queries::AggregateColumn;
 use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole, ParsedSelect, ParsedWrite, TypeValidator, WriteField};
 use shoal::traits::QuerySupport;
 use std::collections::HashMap;
@@ -52,6 +53,7 @@ mod edits;
 mod error;
 mod form;
 mod grid;
+mod histogram;
 mod laid;
 mod log_view;
 mod preview;
@@ -77,6 +79,7 @@ pub use edits::{CellEditor, Edit, EditOutcome, EditState, EditedRow, Edits, read
 pub use error::{ErrorBar, QueryError};
 pub use form::{Form, FormField};
 pub use grid::{COLUMN_CAP, CellKind, Column, End, Grid, Note, Paging, SCAN_VIEW_ROWS, SelectedRow, Selection, Shape, Written};
+pub use histogram::{Bar, Histogram, Rest};
 pub use log_view::LogView;
 pub use preview::{PREVIEW_BOUND, Preview, PreviewKeys, Previewed};
 pub use progress::{PageRead, Progress};
@@ -1141,13 +1144,22 @@ impl<S: QuerySupport> Tab<S> {
     ///
     /// * `rows_as` - The way to show them
     pub fn toggle_rows_as(&mut self, rows_as: RowsAs) {
-        self.rows_as = if self.rows_as == rows_as { RowsAs::Grid } else { rows_as };
+        self.show_rows_as(if self.rows_as == rows_as { RowsAs::Grid } else { rows_as });
+    }
+
+    /// Show rows some way here, those shown now and those of whatever is run after
+    ///
+    /// # Arguments
+    ///
+    /// * `rows_as` - The way to show them
+    pub fn show_rows_as(&mut self, rows_as: RowsAs) {
+        self.rows_as = rows_as;
         if let Some(grid) = &mut self.grid {
-            grid.show_as(self.rows_as);
+            grid.show_as(rows_as);
         }
     }
 
-    /// Where the row shown whole beside the cells is drawn, if it is on screen
+    /// Where the row shown whole, or the histogram, beside the cells is drawn, if it is on screen
     #[must_use]
     pub fn detail_area(&self) -> Option<Rect> {
         // a preview or a row being filled in is over both
@@ -1185,7 +1197,12 @@ impl<S: QuerySupport> Tab<S> {
         let grid = match &scan.aggregate {
             // by group its rows are its groups', their value first
             Some(aggregate) if aggregate.group.as_ref().is_some_and(|ask| ask.by.is_some()) => {
-                Grid::of_groups(&aggregate.headings)
+                let counts = aggregate.columns.iter().position(|column| *column == AggregateColumn::Count);
+                // what the groups' values are goes by the type of the field they are of
+                let field = aggregate.headings.first();
+                let info = S::table_columns(scan.table_name)
+                    .and_then(|columns| columns.into_iter().find(|info| Some(info.name) == field.map(String::as_str)));
+                Grid::of_groups(&aggregate.headings).counted(counts, info.as_ref())
             }
             Some(aggregate) => Grid::of_aggregate(&aggregate.headings),
             None => Grid::of_table(&scan.headers, S::table_fields(scan.table_name))
@@ -3668,9 +3685,13 @@ where
             Action::MoveLeft => self.move_cursor(0, -1),
             Action::MoveRight => self.move_cursor(0, 1),
             Action::PageDown | Action::PageUp => self.jump(|grid| grid.page(action == Action::PageDown)),
-            // show the row under the cursor whole beside the cells, or every row so
-            Action::ToggleDetail | Action::ToggleExpanded => {
-                let rows_as = if action == Action::ToggleDetail { RowsAs::Detail } else { RowsAs::Expanded };
+            // show the row under the cursor whole beside the cells, every row so, or its column's values counted
+            Action::ToggleDetail | Action::ToggleExpanded | Action::ToggleHistogram => {
+                let rows_as = match action {
+                    Action::ToggleDetail => RowsAs::Detail,
+                    Action::ToggleExpanded => RowsAs::Expanded,
+                    _ => RowsAs::Histogram,
+                };
                 if let Some(tab) = self.get_active_mut() {
                     tab.toggle_rows_as(rows_as);
                 }

@@ -48,6 +48,8 @@ pub enum RowsAs {
     Detail,
     /// Every one whole, a field a line
     Expanded,
+    /// As a grid, with the values of the cursor's column counted in a pane beside it
+    Histogram,
 }
 
 /// The room a pane has for the parts of a field

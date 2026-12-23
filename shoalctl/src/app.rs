@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::AppEvent;
 use crate::components::{
-    CompletionMenu, DeleteKeys, Drill, ErrorBar, Folded, FoldedSlot, HelpOverlay, ListingState, Opened, Preview, PreviewKeys, PromptKeys, QueryError, ScanRead, Sidebar, SidebarKeys, StatusBar, Tab, TabContent, TabKind,
+    CompletionMenu, DeleteKeys, Drill, ErrorBar, Folded, FoldedSlot, HelpOverlay, ListingState, Opened, Preview, PreviewKeys, PromptKeys, QueryError, RowsAs, ScanRead, Sidebar, SidebarKeys, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState, UploadKeys,
 };
 use crate::guard::{Access, WriteKind};
@@ -640,12 +640,17 @@ where
             // ask the query the cell under the cursor implies, in a tab of its own
             Action::FilterByValue
             | Action::CountByValue
+            | Action::GroupByColumn
             | Action::ReadPartition
             | Action::ReadNextRows
             | Action::ReadInOrder => {
                 let opened = self.tabs.get_active_mut().zip(Drill::of(action)).and_then(|(tab, drill)| tab.drill(drill));
                 if let Some(opened) = opened {
                     self.open_statement(opened);
+                    // a field's values are counted to be compared, so their histogram is up as they come
+                    if let Some(tab) = self.tabs.get_active_mut().filter(|_| action == Action::GroupByColumn) {
+                        tab.show_rows_as(RowsAs::Histogram);
+                    }
                 }
             }
             // edit the cell under the cursor, if the session may write
@@ -872,7 +877,7 @@ where
         self.sidebar_area().is_some_and(|area| area.contains(Position::new(x, y)))
     }
 
-    /// Whether a place on the screen is in the row shown whole beside the active tab's rows
+    /// Whether a place on the screen is in the row shown whole, or the histogram, beside the active tab's rows
     ///
     /// # Arguments
     ///
@@ -883,7 +888,7 @@ where
         area.is_some_and(|area| area.contains(Position::new(x, y)))
     }
 
-    /// Scroll the row shown whole beside the active tab's rows
+    /// Scroll the row shown whole, or the histogram, beside the active tab's rows
     ///
     /// # Arguments
     ///

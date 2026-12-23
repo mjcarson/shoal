@@ -52,7 +52,8 @@ the shards, a page's groups bounded, and the client's not.
 - **A statement's groups are drawn largest first**, those of one size in their values' order, with the group's column first.
 - **A `WHERE` keeps rows as it does for any scan**, and there is no `LIMIT`, as for any aggregate.
 - **A grouped scan is split, checkpointed and resumed** as an aggregate is, with its caller keeping the groups beside the token.
-- **shoalctl draws a group a row [as the count runs](../operations/shoalctl.md#a-count-by-group)**.
+- **shoalctl draws a group a row [as the count runs](../operations/shoalctl.md#a-count-by-group)**, and since 2026-12-23
+  [a histogram of them](../operations/shoalctl.md#a-columns-histogram) beside those.
 
 ### On the wire
 

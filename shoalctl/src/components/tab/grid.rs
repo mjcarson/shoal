@@ -22,6 +22,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::deletes::{DeleteState, Deletes};
 use super::detail::{Detail, Expanded, RowsAs};
 use super::edits::{CellEditor, Edit, EditState, Edits};
+use super::histogram::{Chart, Histogram, Unheld};
 use super::laid::beside;
 use super::progress::{Progress, count, grouped};
 use super::summary::{Holds, Loaded, Summary};
@@ -175,7 +176,7 @@ struct Spot {
     column: usize,
 }
 
-/// What a summary was folded from, which it is kept for as long as nothing in this changes
+/// What a summary or a histogram was folded from, which it is kept for as long as nothing in this changes
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Folded {
     /// The rows selected, by their numbers
@@ -236,6 +237,14 @@ pub struct Grid {
     summary: Option<(Folded, Summary)>,
     /// How many times a selection has been folded into a summary, over every frame
     pub folded: u64,
+    /// The pane that draws the cursor's column as a histogram, while there is one
+    chart: Chart,
+    /// The histogram drawn last, and what it was folded from
+    histogram: Option<(Folded, Histogram)>,
+    /// How many times a column has been folded into a histogram, over every frame
+    pub charted: u64,
+    /// The column that counts each group's rows, for a total by group that has one
+    counts: Option<usize>,
     /// The table the rows are of, if they are a table's
     pub table: Option<String>,
     /// The `LIMIT` of the statement the rows answer, if it had one
@@ -282,6 +291,10 @@ impl Grid {
             formatted: 0,
             summary: None,
             folded: 0,
+            chart: Chart::default(),
+            histogram: None,
+            charted: 0,
+            counts: None,
             table: None,
             limit: None,
             edits: Edits::default(),
@@ -366,6 +379,21 @@ impl Grid {
         }
         grid.groups = Some(0);
         grid
+    }
+
+    /// Say which column counts a group's rows and what field the groups are of, which its histogram goes by
+    ///
+    /// # Arguments
+    ///
+    /// * `counts` - The place of the statement's `COUNT(*)`, if it has one
+    /// * `info` - The field grouped by, if the schema describes it
+    #[must_use]
+    pub fn counted(mut self, counts: Option<usize>, info: Option<&ColumnInfo>) -> Self {
+        self.counts = counts;
+        if let (Some(value), Some(info)) = (self.columns.first_mut(), info) {
+            value.holds = Holds::of(info);
+        }
+        self
     }
 
     /// A grid of a bucket's objects, each keyed by its path
@@ -628,6 +656,80 @@ impl Grid {
         self.summary.as_ref().map(|(_, summary)| summary)
     }
 
+    /// How often each value of the cursor's column is held: in the rows selected, or in every row where only the cell
+    /// under the cursor is
+    ///
+    /// A total by group is of the field it is grouped by, whichever column the cursor is in, each group as many rows as
+    /// its `COUNT(*)` says. It is folded again only when a summary would be.
+    ///
+    /// # Errors
+    ///
+    /// Why there is nothing to draw: a total of no groups, or one that does not count their rows.
+    pub fn histogram(&mut self) -> Result<&Histogram, &'static str> {
+        let counts = match (self.total, self.groups, self.counts) {
+            (false, _, _) => None,
+            (true, Some(_), Some(counts)) => Some(counts),
+            (true, Some(_), None) => return Err("name COUNT(*) in the statement to draw how many rows each group has"),
+            (true, None, _) => return Err("one total has no values to draw: end the statement with GROUP BY and a field"),
+        };
+        let from = Folded {
+            rows: match self.selection() {
+                Some(selection) if selection.shape != Shape::Cell => selection.rows,
+                _ => self.first()..=self.last(),
+            },
+            column: if counts.is_some() { 0 } else { self.cursor.column },
+            revision: self.revision,
+            gone: self.deletes.gone(self.first()),
+        };
+        if self.histogram.as_ref().is_none_or(|(of, _)| *of != from) {
+            let column = self.columns.get(from.column).ok_or("there is no column to draw")?;
+            // a deleted row is still drawn, and is no longer one of the table's
+            let cells = from.rows.clone().filter(|number| !self.deletes.deleted(*number)).filter_map(|number| {
+                let row = self.row(number)?;
+                // a row is one of itself, and a group as many as it counts
+                let weight = match counts {
+                    Some(at) => row.get(at)?.parse().ok()?,
+                    None => 1,
+                };
+                Some((row.get(from.column)?.as_str(), weight))
+            });
+            let histogram = Histogram::fold(column, cells);
+            self.charted += 1;
+            self.histogram = Some((from, histogram));
+        }
+        // it was put there just now if it was not already
+        self.histogram.as_ref().map(|(_, histogram)| histogram).ok_or("there is no column to draw")
+    }
+
+    /// Draw the pane of the cursor's column as a histogram
+    ///
+    /// # Arguments
+    ///
+    /// * `frame` - The frame to draw to
+    /// * `area` - The pane to draw in
+    /// * `paging` - Whether more rows will come
+    /// * `counted` - The rows its scan has counted, those of groups not held among them
+    /// * `border` - The colour of the pane's border
+    fn draw_histogram(&mut self, frame: &mut Frame, area: Rect, paging: &Paging, counted: u64, border: Color) {
+        let histogram = self.histogram().cloned();
+        let mut unheld = None;
+        let foot = match (&histogram, self.groups) {
+            (Err(_), _) => String::new(),
+            (Ok(histogram), None) => self.loaded(paging.clone()).of(histogram.rows),
+            (Ok(histogram), Some(groups)) => {
+                let whole = self.selection().is_none_or(|selection| selection.shape == Shape::Cell);
+                // the smallest groups of a running total are not held, and their rows are known only together
+                let left = groups.saturating_sub(self.rows.len() as u64);
+                if whole && left > 0 {
+                    unheld = Some(Unheld { groups: left, rows: counted.saturating_sub(histogram.rows) });
+                }
+                let of = if whole { "" } else { " in the groups selected" };
+                format!("{}{of}, {}", count(histogram.rows, "row"), self.footer(paging))
+            }
+        };
+        self.chart.draw(histogram.as_ref().map_err(|why| *why), unheld, &foot, frame, area, border);
+    }
+
     /// The rows held, as a summary of some of them says
     ///
     /// # Arguments
@@ -681,7 +783,7 @@ impl Grid {
         // a field a line, the cells are in another order
         let (down, right) = match self.rows_as {
             RowsAs::Expanded => self.over_fields(down, right),
-            RowsAs::Grid | RowsAs::Detail => (down, right),
+            RowsAs::Grid | RowsAs::Detail | RowsAs::Histogram => (down, right),
         };
         // where the cursor would land were there rows and columns enough
         let row = self.cursor.row.saturating_add_signed(down);
@@ -788,7 +890,7 @@ impl Grid {
         self.expanded.find_cursor();
     }
 
-    /// Scroll the row shown whole beside the cells, or the rows shown a field a line, by half a screen of it, returning
+    /// Scroll the row shown whole or the histogram beside the cells, or the rows shown a field a line, by half a screen of it, returning
     /// what [`Grid::scroll`] does
     ///
     /// Rows shown as cells alone have nothing to scroll by this.
@@ -807,23 +909,34 @@ impl Grid {
                 self.detail.scroll(signed(self.detail.half()));
                 false
             }
+            RowsAs::Histogram => {
+                self.chart.scroll(signed(self.chart.half()));
+                false
+            }
             RowsAs::Expanded => self.scroll(signed(self.expanded.half()) as i64, 0),
         }
     }
 
-    /// Where the row shown whole beside the cells was drawn last, while it is shown
+    /// Where the row shown whole, or the histogram, beside the cells was drawn last, while it is shown
     #[must_use]
     pub fn detail_area(&self) -> Option<Rect> {
-        (self.rows_as == RowsAs::Detail).then_some(self.detail.area)
+        match self.rows_as {
+            RowsAs::Detail => Some(self.detail.area),
+            RowsAs::Histogram => Some(self.chart.area),
+            RowsAs::Grid | RowsAs::Expanded => None,
+        }
     }
 
-    /// Scroll the row shown whole beside the cells
+    /// Scroll the row shown whole, or the histogram, beside the cells
     ///
     /// # Arguments
     ///
     /// * `down` - The lines to scroll down by, or up if negative
     pub fn scroll_detail(&mut self, down: isize) {
-        self.detail.scroll(down);
+        match self.rows_as {
+            RowsAs::Histogram => self.chart.scroll(down),
+            _ => self.detail.scroll(down),
+        }
     }
 
     /// Select whole rows: those the selection touches, or one more if it is of whole rows already
@@ -947,6 +1060,11 @@ impl Grid {
                 let mut detail = std::mem::take(&mut self.detail);
                 detail.draw(self, frame, whole, border);
                 self.detail = detail;
+                cells
+            }
+            RowsAs::Histogram => {
+                let [cells, chart] = beside(area);
+                self.draw_histogram(frame, chart, paging, progress.rows, border);
                 cells
             }
             RowsAs::Expanded => {

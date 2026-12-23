@@ -94,10 +94,12 @@ actions! {
     ClearSelection, "clear_selection", "Drop the selection, or go back to the cells";
     ToggleDetail, "toggle_detail", "Show the row whole beside the rows, or put it away";
     ToggleExpanded, "toggle_expanded", "Show every row a field a line, or as cells";
-    DetailDown, "detail_down", "Scroll the row shown whole down";
-    DetailUp, "detail_up", "Scroll the row shown whole up";
+    ToggleHistogram, "toggle_histogram", "Draw the column's values as a histogram, or put it away";
+    DetailDown, "detail_down", "Scroll the row shown whole, or the histogram, down";
+    DetailUp, "detail_up", "Scroll the row shown whole, or the histogram, up";
     FilterByValue, "filter_by_value", "Scan for the rows with this value";
     CountByValue, "count_by_value", "Count the rows with this value";
+    GroupByColumn, "group_by_column", "Count the table's rows by this field's values";
     ReadPartition, "read_partition", "Read the partition with this key";
     ReadNextRows, "read_next_rows", "Read the partition's rows after this one";
     ReadInOrder, "read_in_order", "Read on from this row in its table's order";
@@ -620,10 +622,12 @@ const VIM: &[PresetBinding] = &[
     (Context::Grid, Action::SwapEnds, &["alt-;"]),
     (Context::Grid, Action::ToggleDetail, &["r"]),
     (Context::Grid, Action::ToggleExpanded, &["R"]),
+    (Context::Grid, Action::ToggleHistogram, &["H"]),
     (Context::Grid, Action::DetailDown, &["J"]),
     (Context::Grid, Action::DetailUp, &["K"]),
     (Context::Grid, Action::FilterByValue, &["f f"]),
     (Context::Grid, Action::CountByValue, &["f c"]),
+    (Context::Grid, Action::GroupByColumn, &["f h"]),
     (Context::Grid, Action::ReadPartition, &["f p"]),
     (Context::Grid, Action::ReadNextRows, &["f n"]),
     (Context::Grid, Action::ReadInOrder, &["f o"]),
@@ -679,10 +683,12 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Grid, Action::SwapEnds, &["space e"]),
     (Context::Grid, Action::ToggleDetail, &["space i"]),
     (Context::Grid, Action::ToggleExpanded, &["space x"]),
+    (Context::Grid, Action::ToggleHistogram, &["space h"]),
     (Context::Grid, Action::DetailDown, &["alt-down"]),
     (Context::Grid, Action::DetailUp, &["alt-up"]),
     (Context::Grid, Action::FilterByValue, &["space f f"]),
     (Context::Grid, Action::CountByValue, &["space f c"]),
+    (Context::Grid, Action::GroupByColumn, &["space f h"]),
     (Context::Grid, Action::ReadPartition, &["space f p"]),
     (Context::Grid, Action::ReadNextRows, &["space f n"]),
     (Context::Grid, Action::ReadInOrder, &["space f o"]),

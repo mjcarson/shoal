@@ -71,7 +71,7 @@ impl Number {
     /// # Arguments
     ///
     /// * `text` - The text
-    fn read(text: &str) -> Option<Self> {
+    pub(super) fn read(text: &str) -> Option<Self> {
         text.parse().map(Number::Whole).or_else(|_| text.parse().map(Number::Float)).ok()
     }
 
@@ -183,6 +183,32 @@ pub struct Loaded {
     pub paging: Paging,
 }
 
+impl Loaded {
+    /// How many of which rows something folded from some of these is of
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - How many it was folded from
+    pub(super) fn of(&self, rows: u64) -> String {
+        let held = count(self.rows, "row");
+        let of = match rows == self.rows && rows > 1 {
+            true => format!("all {held}"),
+            false => format!("{} of {held}", grouped(rows)),
+        };
+        // rows no longer held, and those still to come, are in none of its figures
+        let dropped = match self.dropped {
+            0 => String::new(),
+            dropped => format!(", {} let go", grouped(dropped)),
+        };
+        let rest = match self.paging {
+            Paging::Running => ", more to read",
+            Paging::Cancelled | Paging::Ended(End::Refused(_)) => ", not all read",
+            Paging::Whole | Paging::Ended(End::Done | End::Limit) => "",
+        };
+        format!("{of} loaded{dropped}{rest}")
+    }
+}
+
 /// What the selected values of one column come to
 #[derive(Debug, Clone, PartialEq)]
 pub struct Summary {
@@ -270,22 +296,7 @@ impl Summary {
     ///
     /// * `loaded` - The rows held
     fn head(&self, loaded: &Loaded) -> String {
-        let held = count(loaded.rows, "row");
-        let rows = match self.rows == loaded.rows && self.rows > 1 {
-            true => format!("all {held}"),
-            false => format!("{} of {held}", grouped(self.rows)),
-        };
-        // rows no longer held, and those still to come, are in none of the figures
-        let dropped = match loaded.dropped {
-            0 => String::new(),
-            dropped => format!(", {} let go", grouped(dropped)),
-        };
-        let rest = match loaded.paging {
-            Paging::Running => ", more to read",
-            Paging::Cancelled | Paging::Ended(End::Refused(_)) => ", not all read",
-            Paging::Whole | Paging::Ended(End::Done | End::Limit) => "",
-        };
-        format!("{}, {rows} loaded{dropped}{rest}", cut(&self.column, false, PART_CAP))
+        format!("{}, {}", cut(&self.column, false, PART_CAP), loaded.of(self.rows))
     }
 
     /// The line drawn of this: which rows it is of, however narrow, then as many whole figures as there is room for
