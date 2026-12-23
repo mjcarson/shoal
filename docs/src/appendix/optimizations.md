@@ -7140,9 +7140,9 @@ between two steps.
 **Left.** ~~The eviction of a loaded partition drops its tree in one call~~ ([O229](#o229-an-eviction-drops-a-loaded-partitions-whole-tree-in-one-call-on-the-shards-loop), freed a piece a poll
 since 2026-12-23). ~~A write into a
 partition held in place in pieces deserializes it whole~~ ([O227](#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call), decoded off the loop since 2026-12-23).
-A get of
-pieces under a fragment folds the whole partition twice
-([O228](#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each)).
+~~A get of
+pieces under a fragment folds the whole partition twice~~
+([O228](#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each), decoded and folded a record a step since 2026-12-23).
 
 ### O202. An encode step's copies from room its shard keeps
 
@@ -7599,13 +7599,58 @@ deserializes the held copy on the loop, as before, so no write parks on a decode
 
 | | |
 | --- | --- |
-| **Rank** | **optional**, not scheduled. Found building [O201](#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call) (2026-12-12), whose `page_holds` `overlay` path keeps fragments off its partitions (`fragment_max_chain: 0`) so that its gets read pieces. Nothing is built for it, and nothing waits on it |
-| **Impact** | **Argued from the source.** A get's read of a partition is handed on as its pieces only when no fragment lies over them (`ArchiveMap::read_loadable`). Otherwise the loader folds the chain into one partition (`join`, `fold_records`, the table's `fold_chain`): every piece and fragment is validated, deserialized, folded and serialized again, in one poll of its task. The loop then holds the folded partition loaded, validating and deserializing it whole in one call (`PartitionRead::Whole(PartitionBytes::Folded)`). So such a get holds its shard for the whole partition twice, where one of pieces with nothing over them holds it a piece at a time ([O165](#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call), O201). How often a get meets such a partition is not counted: a fragment lies over a partition's pieces until a merge folds it into them ([O167](#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole)) |
-| **Difficulty** | Moderate. The loader could decode the pieces a step each, as O201's merge does, and fold the fragments over the decoded copy last, each a step, handing the loop one loaded partition as it gets today. Or it could cut each fragment at the pieces' first keys, as a merge's cut does (`split_at_places`), fold each part into its piece, and hand on pieces held in place |
+| **Rank** | ~~**optional**, not scheduled.~~ **Applied** (2026-12-23), the first way below. Found building [O201](#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call) (2026-12-12), whose `page_holds` `overlay` path keeps fragments off its partitions (`fragment_max_chain: 0`) so that its gets read pieces. ~~Nothing is built for it, and nothing waits on it~~ |
+| **Impact** | ~~**Argued from the source.**~~ **Reproduced** (`piece_merges::a_get_of_pieces_under_a_fragment_holds_its_shard_a_piece_at_a_time`, a partition in 17 records of at most 64 KiB under one fragment, each of its 18 records' decode stretched to 20 ms on the shard's cpu, a resident get of another document back to back beside it): before, that get waited 370.5 ms, the whole chain's 360 ms folded in one poll; after, 20.7 ms, one record's. A get that merges the same chain under a resident row (`a_gets_merge_of_pieces_under_a_fragment_holds_its_shard_a_piece_at_a_time`): 371.6 ms before, 20.6 ms after. Not yet measured beside the cell's gets of 64 MiB partitions (`page_holds`, `chain`). As argued: A get's read of a partition is handed on as its pieces only when no fragment lies over them (`ArchiveMap::read_loadable`). Otherwise the loader folds the chain into one partition (`join`, `fold_records`, the table's `fold_chain`): every piece and fragment is validated, deserialized, folded and serialized again, in one poll of its task. The loop then holds the folded partition loaded, validating and deserializing it whole in one call (`PartitionRead::Whole(PartitionBytes::Folded)`). So such a get holds its shard for the whole partition twice, where one of pieces with nothing over them holds it a piece at a time ([O165](#o165-a-gets-load-of-a-partition-in-pieces-validates-every-piece-in-one-handler-call), O201). How often a get meets such a partition is not counted: a fragment lies over a partition's pieces until a merge folds it into them ([O167](#o167-a-merge-rewrites-every-piece-of-a-large-partition-it-merges-whole)) |
+| **Difficulty** | Moderate. The loader could decode the pieces a step each, as O201's merge does, and fold the fragments over the decoded copy last, each a step, handing the loop one loaded partition as it gets today. Or it could cut each fragment at the pieces' first keys, as a merge's cut does (`split_at_places`), fold each part into its piece, and hand on pieces held in place. The first was taken, below |
 | **Depends on** | Nothing. The first way reuses O201's decode |
 | **Blocks** | Nothing |
-| **Tradeoff** | The first holds the partition loaded, as today, and answers no sooner; the second keeps it in place but makes the loader's read a fold of every piece a fragment touches |
-| **Benchmark** | `page_holds`' `get` path with `fragment_max_chain` above zero and one line merged over each partition between its gets, so each read finds a fragment over its pieces: the cell's longest get before and after |
+| **Tradeoff** | The first holds the partition loaded, as today, and answers no sooner; the second keeps it in place but makes the loader's read a fold of every piece a fragment touches. Taken: a get of such a partition answers after its records' steps, each behind a sleep, where it answered after one poll of the loader and one call on the loop that held the whole shard |
+| **Benchmark** | `page_holds` with `PAGE_HOLD_PATHS=chain`: the `get` path's four 64 MiB partitions, each with a line merged as a fragment over its pieces before the run, so each get reads its pieces and the fragment over them, beside the cell: the cell's longest get before and after. ~~One line merged over each partition between its gets~~: merged once before the run, since a line written between gets would make each get a merge of the line too. `piece_merges`' two O228 rows stretch each record's decode, and fail before it |
+
+**What was taken.** `ArchiveMap::read_loadable` hands a base in pieces with fragments over it on as its records
+(`Loadable::Chain`), where its table gave the map O201's decode of a piece (`set_decoder`, `decode_piece`) and a fold
+of a fragment (`set_fragment_folder`, `fold_fragment::<P, R>`, `storage/fs.rs`). The loader checks and decodes each
+piece in a poll of its own, as it decodes a merge's, whatever the read. It then checks each fragment as the table's
+partition type in a poll of its own and folds it over the decoded copy in another, oldest first, a `PIECE_PAUSE`
+sleep before each (`loader::fold_fragments`). The fold (`IntentReadSupport::fold_decoded`,
+`SortedPartition::fold_counted`) replaces or adds each of the fragment's rows and removes the row each of its
+tombstones names, counting the copy's size by each row's delta as `merge_counted` does, so no step walks the
+partition, and the size it leaves is what `fold_fragments`' recount leaves. Each record's bytes go once it is
+decoded or folded.
+
+The loop gets one decoded partition (`PartitionRead::Decoded`), which each arm took already. A `Vacant` entry holds
+it loaded at generation zero, as it held the folded bytes, now with nothing to validate or deserialize. A `Loaded`
+entry, a merge under resident rows, replays them over it with `merge_counted`, where it deserialized the fold whole and
+recounted. An `Accessible` entry drops it. A fragment that fails its check is handed on alone, and the table refuses it
+`CorruptArchive`, as it refuses a piece; one that fails its fold is refused the same way. A fragment that verified its
+checksum and did not validate used to fail the loader's read, which answered `Internal`.
+
+**Limitations.**
+
+- **A base of one record under fragments is still folded whole** by the read (`join`, `fold_chain`) and validated and
+  deserialized on the loop: one record of at most the bound, and at most `fragment_max_chain` fragments, each within
+  it. In steps, every get of a small chained partition, which F61's keyword table is made of, would pay a sleep a record.
+- **A dropped decoded copy is freed on the loop**, as O201's is, where the read lands on a copy held in place: a
+  partition under fragments is never held in place, so only two reads raced make one.
+- **Every other reader of a chain still folds it whole**: a snapshot cut, a scrub's cut, an export and an archive pass,
+  through `fold_chain` ([F61](../features/fragmented-partitions.md)).
+
+**Invariants to uphold.**
+
+- **No piece holds a tombstone**, as a merge's cut writes none ([F133](../features/bounded-records.md)), so a counted
+  fold leaves none, as `fold_fragments`' sweep would. A writer of pieces that kept one would leave it in a get's copy.
+- **No fragment is past a record's bound** (`split_fragments`), so no poll of the loader folds more than one bounded
+  record.
+- **`read_loadable` hands a `Chain` on only to a map with both the decode and the fold**, and the loader refuses one
+  without them rather than dropping its fragments.
+
+**Tests.**
+
+| Test | What breaks if reverted |
+| --- | --- |
+| `partitions::tests::fragments_folded_one_at_a_time_count_what_a_fold_does` | 59 seeds of a partition cut into pieces, joined a piece at a time, with three fragments of rows over its rows, rows past them and deletes of rows held and not, folded one at a time: the rows, tombstones and size `fold_fragments` leaves, the size its recount, and only the first piece walked |
+| `piece_merges::a_get_of_pieces_under_a_fragment_holds_its_shard_a_piece_at_a_time` | A get of a partition in 17 records under one fragment, each record's decode stretched to 20 ms: the cell's longest get beside it under half the 360 ms (370.5 ms before, 20.7 after), and the fragment's new line and its line over an archived one read back |
+| `piece_merges::a_gets_merge_of_pieces_under_a_fragment_holds_its_shard_a_piece_at_a_time` | The same chain merged under a resident row: under half (371.6 ms before, 20.6 after), and its archived lines, the fragment's and the resident one read back |
 
 ### O229. An eviction drops a loaded partition's whole tree in one call on the shard's loop
 

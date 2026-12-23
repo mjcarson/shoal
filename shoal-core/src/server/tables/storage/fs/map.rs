@@ -1109,6 +1109,12 @@ pub type CheckFn = fn(ReadResult) -> CheckedRecord;
 /// ([O201](../../../../../../docs/src/appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call))
 pub type DecodeFn = fn(Option<DecodedPieces>, CheckedRecord) -> Result<DecodedPieces, CheckRefused>;
 
+/// Deserialize one checked fragment of a chain of pieces as the table's partition type and fold it over the
+/// partition its pieces were decoded into, set by the table where that type is known, so the loader folds a
+/// get's chain of pieces in its own task, a step a fragment, and the shard's loop deserializes none of it
+/// ([O228](../../../../../../docs/src/appendix/optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each))
+pub type FragmentFoldFn = fn(DecodedPieces, CheckedRecord) -> Result<DecodedPieces, CheckRefused>;
+
 /// A partition a get's read found, before its pieces are checked
 /// ([F133](../../../../../../docs/src/features/bounded-records.md), O165)
 #[derive(Debug)]
@@ -1118,6 +1124,15 @@ pub enum Loadable {
     /// The records of a partition in pieces with no fragment over them, in sort order, each verified
     /// against its checksum and held as it lies, more than one, none checked yet
     Pieces(Vec<ReadResult>),
+    /// The records of a partition in pieces with fragments over them, each verified against its checksum and
+    /// held as it lies, none checked yet: the loader checks and decodes each piece, then checks each fragment
+    /// and folds it over them, a step each ([O228](../../../../../../docs/src/appendix/optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each))
+    Chain {
+        /// Its base and the pieces its rows continue in, in sort order, more than one
+        pieces: Vec<ReadResult>,
+        /// The fragments written over them, oldest first, at least one
+        fragments: Vec<ReadResult>,
+    },
 }
 
 /// How a declared table's archived record, a whole partition at its alignment, is made into its order
@@ -1358,6 +1373,9 @@ pub struct ArchiveMap {
     /// How this table's checked records are deserialized and joined, for the loader's decode of a get's
     /// merge (O201)
     decoder: Cell<Option<DecodeFn>>,
+    /// How this table's checked fragments are deserialized and folded over its decoded pieces, for the loader's
+    /// fold of a get's chain of pieces (O228)
+    fragment_folder: Cell<Option<FragmentFoldFn>>,
     /// This shard's order index of the table, when the table declares an order: kept beside the map
     /// so its compactor commits it with the archives and every reader of the map finds it
     /// ([F164](../../../../../../docs/src/features/order-index-at-apply.md))
@@ -1479,6 +1497,7 @@ impl ArchiveMap {
             folder: Cell::new(None),
             checker: Cell::new(None),
             decoder: Cell::new(None),
+            fragment_folder: Cell::new(None),
             order: RefCell::new(None),
             order_encoder: Cell::new(None),
             pace: OnceCell::new(),
@@ -2051,6 +2070,21 @@ impl ArchiveMap {
         self.decoder.get()
     }
 
+    /// Give this map the fold of its table's checked fragments over its decoded pieces (O228)
+    ///
+    /// # Arguments
+    ///
+    /// * `fragment_folder` - How a checked fragment is deserialized and folded over the pieces decoded before it
+    pub fn set_fragment_folder(&self, fragment_folder: FragmentFoldFn) {
+        self.fragment_folder.set(Some(fragment_folder));
+    }
+
+    /// The fold of this table's checked fragments over its decoded pieces, if its table gave it one (O228)
+    #[must_use]
+    pub fn fragment_folder(&self) -> Option<FragmentFoldFn> {
+        self.fragment_folder.get()
+    }
+
     /// Give this map its table's order index on this shard (F164)
     ///
     /// # Arguments
@@ -2608,6 +2642,10 @@ impl ArchiveMap {
     /// ([F133](../../../../../../docs/src/features/bounded-records.md)); the loader checks each piece
     /// as the table's type after, a step between each (O165)
     ///
+    /// Pieces with fragments over them are handed on as their records too, where the table gave this map
+    /// the decode and the fold the loader takes them through, a step a record, into one partition
+    /// ([O228](../../../../../../docs/src/appendix/optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each)); a base of one record with fragments over it is folded here, as it always was.
+    ///
     /// Returns nothing if the map no longer names the partition.
     ///
     /// # Arguments
@@ -2624,11 +2662,19 @@ impl ArchiveMap {
         let Some(read) = self.read_records_from(id, chain).await?.0 else {
             return Ok(None);
         };
-        // pieces with nothing over them are held as they are, each checked by the loader after; anything
-        // else is one partition
+        // pieces with nothing over them are held as they are, each checked by the loader after
         if read.fragments.is_empty() && read.base.len() > 1 {
             return Ok(Some(Loadable::Pieces(read.base)));
         }
+        // pieces with fragments over them are decoded and folded by the loader, a step a record, where the
+        // table gave this map the decode and the fold (O228)
+        if read.base.len() > 1 && self.decoder().is_some() && self.fragment_folder().is_some() {
+            return Ok(Some(Loadable::Chain {
+                pieces: read.base,
+                fragments: read.fragments,
+            }));
+        }
+        // anything else is one partition
         Ok(Some(Loadable::Whole(self.join(read)?)))
     }
 

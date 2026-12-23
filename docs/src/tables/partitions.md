@@ -313,7 +313,9 @@ discover there is nothing to sweep; `mark_evictable` can be handed a thousand ke
 It is never written to an archive (`#[rkyv(with = Skip)]`), because a partition read back from
 disk has no tombstones by construction. A fragment's tombstones are on disk, but a reader only
 ever sees a chain folded, and `fold_fragment` leaves none
-([F61](../features/fragmented-partitions.md)).
+([F61](../features/fragmented-partitions.md)), nor does `fold_counted`, which a get's loader folds a chain of pieces
+with a fragment a step, removing the row each tombstone names
+([O228](../appendix/optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each)).
 
 Dropping one early is the whole of
 [Resolved Issues #5](../appendix/resolved/resurrected-deletes.md): the row it was hiding comes

@@ -584,6 +584,28 @@ pub trait IntentReadSupport<T: RkyvSupport>: Sized + RkyvSupport + PartitionSupp
         ))
     }
 
+    /// Fold a fragment over a partition the loader joined from its pieces, its size counted from the fragment's
+    /// rows as it goes, as the loader folds a get's chain of pieces a fragment a step
+    /// ([O228](../../../docs/src/appendix/optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each))
+    ///
+    /// Only a sorted partition is ever written in pieces
+    /// ([F133](../../../docs/src/features/bounded-records.md)), so any other kind refuses.
+    ///
+    /// # Arguments
+    ///
+    /// * `joined` - The partition its pieces were joined into, and the fragments before this one folded over
+    /// * `fragment` - The next fragment, newer than all of it
+    ///
+    /// # Errors
+    ///
+    /// A kind never written in pieces refuses every fragment.
+    fn fold_decoded(_joined: Self, _fragment: Self) -> Result<Self, ServerError> {
+        // no partition of this kind is ever in pieces, so a chain of pieces of one was written by another table
+        Err(ServerError::GlommioGeneric(
+            "a partition of this kind is never written in pieces".to_owned(),
+        ))
+    }
+
     /// Build a fragment of a partition from its intents alone, without reading the partition
     ///
     /// A fragment holds the rows the intents wrote and a tombstone for each row they deleted,

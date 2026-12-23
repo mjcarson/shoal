@@ -364,6 +364,15 @@ the read was asked, is held loaded as a folded chain is; one that lands on an `A
 with no bytes to compare. A read asked before any rows were written over the archive still lands as pieces,
 and a `Loaded` arm merges those whole on the loop, as before.
 
+**A partition in pieces with a fragment over it is decoded and folded off the loop**
+([O228](../appendix/optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each)).
+Its read (`ArchiveMap::read_loadable`) once folded the whole chain in one poll of the loader's task, and the loop
+validated and deserialized the fold whole. Now the read hands its records on (`Loadable::Chain`) and the loader decodes
+each piece as it decodes a merge's, whatever the read, then checks each fragment and folds it over the decoded copy, a
+step each, the copy's size counted from each fragment's rows (`SortedPartition::fold_counted`). The loop gets one
+decoded partition: a `Vacant` arm holds it loaded at generation zero as it held the fold, and a `Loaded` arm replays
+its resident rows over it with `merge_counted`. A base of one record under fragments is still folded whole by the read.
+
 **A write's partition in pieces is decoded off the loop too**
 ([O227](../appendix/optimizations.md#o227-a-write-into-a-sorted-partition-held-in-place-in-pieces-deserializes-every-piece-in-one-call)). A write's read is asked as a decode. A write that meets a copy
 held `Accessible` in more than one piece parks (`park_on_decode`) while the held pieces go to the loader by

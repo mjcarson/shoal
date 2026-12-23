@@ -1522,8 +1522,8 @@ where
                 // ([Resolved #30](../../../../docs/src/appendix/resolved/resident-copy-collision.md))
                 MaybeLoaded::Accessible(resident) => {
                     // compare the two record by record, saying so if they disagree; nothing is
-                    // kept or charged. A merge's copy the loader decoded holds no bytes to compare, and
-                    // goes as it came (O201)
+                    // kept or charged. A merge's copy the loader decoded, or a chain's it folded, holds no
+                    // bytes to compare, and goes as it came (O201, O228)
                     if !matches!(loaded.data, PartitionRead::Decoded(_)) {
                         let held: Vec<&[u8]> = resident.pieces().iter().map(ValidatedArchive::as_bytes).collect();
                         settle_resident_read(self.table_name, partition_id, &held, &loaded.data.records());
@@ -1533,8 +1533,9 @@ where
                 MaybeLoaded::Loaded { partition, .. } => {
                     // get the current size of this partition
                     let old_size = partition.size();
-                    // a merge's pieces the loader decoded, a step each, come counted, so only our rows
-                    // are replayed over them; any other read is deserialized here and recounted (O201)
+                    // a merge's pieces the loader decoded, a step each, and a chain's it folded so, come
+                    // counted, so only our rows are replayed over them; any other read is deserialized here
+                    // and recounted (O201, O228)
                     let counted = matches!(loaded.data, PartitionRead::Decoded(_));
                     // access and deserialize our loaded partitions data
                     //
@@ -1605,7 +1606,9 @@ where
                         .map(ValidatedArchive::from_checked)
                         .collect::<Result<Vec<_>, _>>(),
                     // and a merge's pieces the loader decoded under rows evicted since its read was asked
-                    // are held loaded as they came, rather than thrown away and read again (O201)
+                    // are held loaded as they came, rather than thrown away and read again (O201), as is a
+                    // chain of pieces the loader decoded and folded a step a record, which the loop no longer
+                    // validates or deserializes whole (O228)
                     read @ (PartitionRead::Whole(PartitionBytes::Folded(_)) | PartitionRead::Decoded(_)) => {
                         let decoded = decode_read::<R>(read);
                         let mut partition = match decoded {
@@ -5559,7 +5562,9 @@ where
 /// archive from the loader's check of it, never validated again
 /// ([F133](../../../../docs/src/features/bounded-records.md), O165); or the partition the loader
 /// decoded a merge read's pieces into, a step each, taken back as this table's type
-/// ([O201](../../../../docs/src/appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call))
+/// ([O201](../../../../docs/src/appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call)),
+/// or a chain of pieces' pieces and fragments into, each fragment folded over the pieces
+/// ([O228](../../../../docs/src/appendix/optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each))
 ///
 /// Pieces handed on undecoded are deserialized in this one call, which a merge over resident rows
 /// holds its loop for only when its read was not asked for as a merge: rows written over the archive
@@ -5594,14 +5599,14 @@ where
                 pieces.push(SortedPartition::<R>::deserialize(archive.archived())?);
             }
         }
-        // a merge's pieces the loader decoded are this table's partition already, or why they are not
+        // a merge's pieces or a chain the loader decoded are this table's partition already, or why they are not
         PartitionRead::Decoded(decoded) => {
             return decoded
                 .map_err(<rkyv::rancor::Error as rkyv::rancor::Source>::new)?
                 .into_partition::<SortedPartition<R>>()
                 .ok_or_else(|| {
                     <rkyv::rancor::Error as rkyv::rancor::Source>::new(CheckRefused::of(
-                        &"a merge's pieces decoded as another partition type",
+                        &"pieces decoded as another partition type",
                     ))
                 });
         }
@@ -5663,6 +5668,20 @@ where
     fn join_piece(joined: Option<Self>, later: Self) -> Result<Self, ServerError> {
         // appended at the tree's right edge, never a walk of what came before
         Ok(SortedPartition::append_piece(joined, later))
+    }
+
+    /// Fold a fragment over a partition the loader joined from its pieces, its size counted from the fragment's
+    /// rows as it goes
+    /// ([O228](../../../../docs/src/appendix/optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each))
+    ///
+    /// # Arguments
+    ///
+    /// * `joined` - The partition its pieces were joined into, and the fragments before this one folded over
+    /// * `fragment` - The next fragment, newer than all of it
+    fn fold_decoded(mut joined: Self, fragment: Self) -> Result<Self, ServerError> {
+        // each of the fragment's rows folded in, never a walk of the copy
+        joined.fold_counted(fragment);
+        Ok(joined)
     }
 
     /// Build a fragment from inserts and deletes, handing back a batch holding an update, or one

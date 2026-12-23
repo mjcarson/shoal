@@ -99,6 +99,11 @@ go through `shoal`.**
     of** (`decoding`, which also keeps that copy off the eviction list), **a get or exists meeting a copy marked
     `decoding` parks behind its writes**, never reading it in place, and **a write parks on a decode at most once** (a
     released write carries `skip_disk`, a resumed apply `skip_disk = true`, and both deserialize on the loop). Since
+    [O228](docs/src/appendix/optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each)
+    a get's base in pieces under fragments is handed on unfolded (`Loadable::Chain`), its pieces decoded and then each
+    fragment checked and folded over them in the loader's task, a step a record (`set_fragment_folder`,
+    `fold_fragment`, `SortedPartition::fold_counted`): **no piece holds a tombstone**, so a counted fold leaves none,
+    and **a `Chain` reaches only a map with both the decode and the fold**. Since
     [O164](docs/src/appendix/optimizations.md#o164-a-partition-past-128-bounded-records-is-cut-into-128-larger-ones)
     bits 1-7 count runs where bit 14 of the slot's first-fragment index says its pieces are **packed**, each run a head
     cell and its records' sizes four a cell: **a packed run's records lie where `write_record` lays each after the one

@@ -40,7 +40,8 @@ mod tests;
 use compactor::FileSystemCompactor;
 use index::Probe;
 pub use map::{
-    record_checksum, ArchiveMap, ChainEntry, ChainRead, CheckFn, FoldFn, GroupUsage, Loadable, OpenArchive, RecordRead,
+    record_checksum, ArchiveMap, ChainEntry, ChainRead, CheckFn, FoldFn, FragmentFoldFn, GroupUsage, Loadable, OpenArchive,
+    RecordRead,
     TabletUsage, UsageVersion,
     MAX_BASE_RECORDS, UNPACKED_BASE_RECORDS,
 };
@@ -151,6 +152,46 @@ where
     // its rows joined onto theirs, its size counted from its own rows alone
     let joined = P::join_piece(joined, later).map_err(|error| CheckRefused::of(&error))?;
     Ok(DecodedPieces::of(joined))
+}
+
+/// Deserialize one checked fragment of a get's chain of pieces as a table's partition type and fold it over the
+/// partition its pieces were decoded into: what the loader folds a chain's fragments with, a step a fragment, in
+/// its own task, after it has decoded every piece as [`decode_piece`] decodes a merge's
+/// ([O228](../../../docs/src/appendix/optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each))
+///
+/// The fragment is made an archive from the loader's check of it, never validated again (O165), and its rows
+/// folded with [`IntentReadSupport::fold_decoded`], which counts their size as it goes, so this walks its one
+/// fragment and nothing of the partition under it.
+///
+/// # Arguments
+///
+/// * `joined` - The partition the pieces were decoded into, and the fragments before this one folded over
+/// * `fragment` - The next fragment, checked
+///
+/// # Errors
+///
+/// A fragment checked as another type or not at all, one that does not deserialize, a decoded partition of
+/// another type, or a kind never written in pieces, each as why.
+fn fold_fragment<P, R>(joined: DecodedPieces, fragment: CheckedRecord) -> Result<DecodedPieces, CheckRefused>
+where
+    P: IntentReadSupport<R> + 'static,
+    R: PartitionKeySupport + 'static,
+    <P as Archive>::Archived: rkyv::Deserialize<P, Strategy<Pool, rkyv::rancor::Error>>,
+{
+    // the fragment read where it lies as the check found it, and deserialized
+    let archive = ValidatedArchive::<P, _>::from_checked(fragment).map_err(|error| CheckRefused::of(&error))?;
+    // a test may hold this fragment's decode on the cpu, as a large deserialization would
+    crate::server::faults::stretch_piece_decode();
+    let later = hotpath::measure_block!("fold_fragment::deserialize", {
+        <P as RkyvSupport>::deserialize(archive.archived()).map_err(|error| CheckRefused::of(&error))?
+    });
+    // the decoded pieces taken back as the same type, which only a decode of this table made them
+    let joined = joined
+        .into_partition::<P>()
+        .ok_or_else(|| CheckRefused::of(&"pieces decoded as another partition type"))?;
+    // its rows folded over theirs, its size counted from its own rows alone
+    let folded = P::fold_decoded(joined, later).map_err(|error| CheckRefused::of(&error))?;
+    Ok(DecodedPieces::of(folded))
 }
 
 /// Store shoal data in an existing filesytem for persistence
@@ -662,6 +703,8 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         map.set_checker(CheckedRecord::check::<P>);
         // and a get's merge's pieces deserialized as it there too, a step each, joined as they come (O201)
         map.set_decoder(decode_piece::<P, R>);
+        // and a get's chain of pieces' fragments folded over them there too, a step each (O228)
+        map.set_fragment_folder(fold_fragment::<P, R>);
         // wrap a clone of our archive map in the filesystem kind
         let wrapped = ArchiveMapKinds::FileSystem(map.clone());
         // add our wrapped map to our shards full map

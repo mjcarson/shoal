@@ -9,6 +9,10 @@
 //! evicted partition before it lands, so these tests arm `faults::blind_sorted_inserts` to write the
 //! layout, and stretch every piece's decode through `faults::stretch_piece_decodes`. Both are process
 //! wide, so this is a binary of its own, and its tests take turns.
+//!
+//! A partition in pieces with a fragment over it is read decoded whatever the get, each piece decoded and then the
+//! fragment folded over them in the loader's task, a step a record
+//! ([O228](../../docs/src/appendix/optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each)).
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
@@ -1055,5 +1059,149 @@ async fn a_pass_holds_a_record_from_before_checksums_to_its_type() -> Result<(),
         assert_eq!(count(&client, LineGet::new(vec![doc.clone()])).await?, 5, "{doc}'s lines");
     }
     stop(pool).await?;
+    Ok(())
+}
+
+/// The archived line of the large document the fragment over its pieces writes again, with a body of its own (O228)
+const REWRITTEN: usize = 100;
+
+/// The body the fragment over the large document's pieces gives a line (O228)
+///
+/// # Arguments
+///
+/// * `doc` - The document
+fn late_body(doc: &str) -> String {
+    format!("{doc}:late")
+}
+
+/// One shard at the record bound, a merge writing a small batch over a partition as a fragment, and no archive pass
+/// due while a row runs, so a chain keeps its fragment until a merge folds it
+/// ([O228](../../docs/src/appendix/optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each))
+///
+/// # Arguments
+///
+/// * `temp_dir` - The server's storage directory
+fn chain_conf(temp_dir: &TempDir) -> Conf {
+    let mut conf = conf(temp_dir);
+    let throughput = &mut conf.storage.default.filesystem.throughput_sensitive;
+    *throughput = throughput.clone().fragment_max_chain(16).archive_pass_interval(Duration::from_secs(3600));
+    conf
+}
+
+/// Write the large document in pieces and the cell, archived, then a fragment over the large document's pieces: a
+/// line past every archived one and a line written again, written before anything read the document and merged by
+/// the next start; and judge that the document lies so (O228)
+///
+/// # Arguments
+///
+/// * `conf` - The server's settings, a small batch written as a fragment
+/// * `dir` - The server's storage directory
+async fn archived_under_a_fragment(conf: &Conf, dir: &Path) -> Result<(), TestError> {
+    // the large document in pieces and the cell, archived, nothing resident
+    archived(conf).await?;
+    // two lines written over the large document's pieces unread, as a log's replay writes them
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf.clone()).await?;
+    faults::blind_sorted_inserts(TableId::of("Line").0, true);
+    let rewritten = Line {
+        body: late_body("big"),
+        ..line("big", REWRITTEN)
+    };
+    let written = write_lines(&client, vec![line("big", BIG_LINES), rewritten]).await;
+    faults::blind_sorted_inserts(TableId::of("Line").0, false);
+    written?;
+    stop(pool).await?;
+    // merged by the next start as a fragment over the pieces
+    cycle(conf).await?;
+    // the large document is its pieces with one fragment over them
+    let chain = chains_on_disk(dir)[&line("big", 0).get_partition_key()].clone();
+    assert!(chain.pieces.len() >= 8, "the large document lies in too few pieces: {chain:?}");
+    assert_eq!(chain.fragments.len(), 1, "the lines over the large document were not one fragment: {chain:?}");
+    Ok(())
+}
+
+/// A get of a partition in pieces with a fragment over it, every piece's and the fragment's decode stretched, leaves
+/// its shard answering a resident get between them: the longest such get waits for a few records and never for the
+/// whole chain, which the loader once folded in one poll before the loop deserialized the fold whole; and the
+/// partition answers its archived lines, the fragment's new line, and the fragment's line over an archived one
+/// ([O228](../../docs/src/appendix/optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_get_of_pieces_under_a_fragment_holds_its_shard_a_piece_at_a_time() -> Result<(), TestError> {
+    let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp_dir = utils::test_dir();
+    let conf = chain_conf(&temp_dir);
+    archived_under_a_fragment(&conf, temp_dir.path()).await?;
+    // nothing resident after a start, the cell read once so it stays
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf.clone()).await?;
+    let client = Arc::new(client);
+    assert_eq!(count(&client, LineGet::new(vec!["cell".to_owned()])).await?, CELL_LINES, "the cell's lines");
+    // every record's decode held on the shard's cpu from here
+    faults::stretch_piece_decodes(Some(STRETCH));
+    let decoded_before = faults::piece_decodes_stretched();
+    // an archived line of the large document and the fragment's new one, whose get reads every piece and the fragment
+    let big = tokio::spawn({
+        let client = client.clone();
+        async move {
+            let keys = vec![format!("{:06}", 200), format!("{BIG_LINES:06}")];
+            count(&client, LineGet::new(vec!["big".to_owned()]).sort_keys(keys)).await
+        }
+    });
+    // the cell got back to back while the large get reads
+    let waits = cell_waits_beside(&client, &big).await?;
+    let big_lines = big.await.expect("the large get's task")?;
+    faults::stretch_piece_decodes(None);
+    let stretched = faults::piece_decodes_stretched() - decoded_before;
+    // the whole document reads after, and the line the fragment wrote again holds the fragment's body
+    let whole = count(&client, LineGet::new(vec!["big".to_owned()])).await?;
+    let rewritten = body_of(&client, "big", REWRITTEN).await?;
+    stop(pool).await?;
+    assert_eq!(big_lines, 2, "the large get's archived line and the fragment's");
+    assert_eq!(whole, BIG_LINES + 1, "the document's lines under its fragment");
+    assert_eq!(rewritten, Some(late_body("big")), "the line the fragment wrote over an archived one");
+    assert_a_piece_at_a_time(&waits, stretched, STRETCH, "a get's read of pieces under a fragment");
+    Ok(())
+}
+
+/// A get's merge of a partition in pieces with a fragment over it under a resident row, every piece's and the
+/// fragment's decode stretched, leaves its shard answering a resident get between them, and the merged partition
+/// answers its archived lines, the fragment's, and the resident one over all of them (O228)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_gets_merge_of_pieces_under_a_fragment_holds_its_shard_a_piece_at_a_time() -> Result<(), TestError> {
+    let _turn = TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp_dir = utils::test_dir();
+    let conf = chain_conf(&temp_dir);
+    archived_under_a_fragment(&conf, temp_dir.path()).await?;
+    // nothing resident after a start, the cell read once so it stays
+    let (client, pool) = utils::start_with_conf::<MergesDb>(conf.clone()).await?;
+    let client = Arc::new(client);
+    assert_eq!(count(&client, LineGet::new(vec!["cell".to_owned()])).await?, CELL_LINES, "the cell's lines");
+    // a line written over the chain before anything read it, held alone over it, so its get is a merge
+    faults::blind_sorted_inserts(TableId::of("Line").0, true);
+    let written = write_lines(&client, vec![line("big", BIG_LINES + 1)]).await;
+    faults::blind_sorted_inserts(TableId::of("Line").0, false);
+    written?;
+    // every record's decode held on the shard's cpu from here
+    faults::stretch_piece_decodes(Some(STRETCH));
+    let decoded_before = faults::piece_decodes_stretched();
+    // an archived line, the fragment's and the resident one, whose get merges the chain under the resident line
+    let big = tokio::spawn({
+        let client = client.clone();
+        async move {
+            let keys = vec![format!("{:06}", 200), format!("{BIG_LINES:06}"), format!("{:06}", BIG_LINES + 1)];
+            count(&client, LineGet::new(vec!["big".to_owned()]).sort_keys(keys)).await
+        }
+    });
+    // the cell got back to back while the large get merges
+    let waits = cell_waits_beside(&client, &big).await?;
+    let big_lines = big.await.expect("the large get's task")?;
+    faults::stretch_piece_decodes(None);
+    let stretched = faults::piece_decodes_stretched() - decoded_before;
+    // the whole document reads after the merge, the fragment's line over an archived one among it
+    let whole = count(&client, LineGet::new(vec!["big".to_owned()])).await?;
+    let rewritten = body_of(&client, "big", REWRITTEN).await?;
+    stop(pool).await?;
+    assert_eq!(big_lines, 3, "the large get's archived line, the fragment's and the resident one");
+    assert_eq!(whole, BIG_LINES + 2, "the merged document's lines");
+    assert_eq!(rewritten, Some(late_body("big")), "the line the fragment wrote over an archived one");
+    assert_a_piece_at_a_time(&waits, stretched, STRETCH, "a get's merge of pieces under a fragment");
     Ok(())
 }

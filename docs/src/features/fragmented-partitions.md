@@ -75,7 +75,7 @@ which its page's table says what each reader does with):
 
 | Reader | What it does with a chain |
 | --- | --- |
-| A get's load (`fs/loader.rs`) | Folds it. The table holds the folded partition `Loaded` at generation zero, check_disk off, rather than reading it in place |
+| A get's load (`fs/loader.rs`) | Folds it. The table holds the folded partition `Loaded` at generation zero, check_disk off, rather than reading it in place. ~~Folds a base in pieces with its fragments whole too~~ Since [O228](../appendix/optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each) a base in pieces under fragments is handed on as its records (`Loadable::Chain`): the loader decodes each piece and then folds each fragment over them, a step a record (`fold_fragment`, `SortedPartition::fold_counted`), and the table holds the decoded partition `Loaded` the same way, with nothing to validate or deserialize |
 | A standalone start's replay (`load_scanned`) | The same |
 | A merge | Deserializes the base and folds the fragments typed, then applies its batch |
 | A snapshot cut | Reads unchained records a run at a time (O78) and sends each chained partition folded, so the snapshot file and its install know no chains |

@@ -845,7 +845,11 @@ pub enum PartitionRead {
     /// The records of a partition in pieces read for a merge under its resident rows, each checked
     /// and then deserialized in the loader's task, a step each, and joined as they came into one
     /// partition of the table's type, its size counted; or why one could not be deserialized
-    /// ([O201](../../../../docs/src/appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call))
+    /// ([O201](../../../../docs/src/appendix/optimizations.md#o201-a-gets-merge-of-a-partition-in-pieces-under-its-resident-rows-deserializes-every-piece-in-one-call)).
+    /// Also the records of a partition in pieces with fragments over them, whatever the read: its pieces
+    /// decoded and joined so, then each fragment checked and folded over them, a step each, its size
+    /// counted from each fragment's rows
+    /// ([O228](../../../../docs/src/appendix/optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each))
     Decoded(Result<DecodedPieces, CheckRefused>),
 }
 
@@ -3014,6 +3018,51 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
         self.size = usize::try_from(size).unwrap_or(0);
         // we just merged in the full disk copy so there is nothing left to load
         self.check_disk = false;
+    }
+
+    /// Fold a fragment over a copy of this partition the loader joined from its pieces, the fragment being the
+    /// newer, its size kept by each of the fragment's rows' delta from the copy's count rather than recounted, as the
+    /// loader folds a get's chain of pieces a fragment a step
+    /// ([O228](../../../../docs/src/appendix/optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each))
+    ///
+    /// Leaves what [`Self::fold_fragments`] leaves, rows, tombstones and size alike, for a copy that holds no
+    /// tombstone and whose size is its recount, as one [`Self::append_piece`] joined from pieces is: no piece holds
+    /// a tombstone, and a fragment's row replaces ours and its tombstone removes ours outright, so none is left to
+    /// drop. Its cost is the fragment's rows, each folded into the copy, and never a walk of the copy, which
+    /// `fold_fragments`' sweep and recount are.
+    ///
+    /// # Arguments
+    ///
+    /// * `fragment` - The fragment, as `IntentReadSupport::fragment` built it
+    pub fn fold_counted(&mut self, fragment: Self) {
+        // the copy's entries' heap is its count less its nodes
+        let before = self.rows.len();
+        let nodes = (Self::nodes(before) * Self::NODE_BYTES).cast_signed();
+        let mut heap = self.size.cast_signed() - nodes;
+        // every row the fragment wrote replaces ours or adds its key, and every delete removes ours with its key
+        for (sort, row) in fragment.rows {
+            match row {
+                MaybeRow::Row(row) => {
+                    let row = MaybeRow::Row(row);
+                    let key = Self::key_heap(&sort).cast_signed();
+                    let part = Self::row_part(&row).cast_signed();
+                    // a key we hold keeps our copy of it, so only its row changes
+                    match self.rows.insert(sort, row) {
+                        Some(old) => heap += part - Self::row_part(&old).cast_signed(),
+                        None => heap += key + part,
+                    }
+                }
+                MaybeRow::Tombstone => {
+                    // the key we held goes with its row, counted as we held it
+                    if let Some((key, old)) = self.rows.remove_entry(&sort) {
+                        heap -= (Self::key_heap(&key) + Self::row_part(&old)).cast_signed();
+                    }
+                }
+            }
+        }
+        // the copy's entries and the nodes they take, as a recount would find them
+        let size = heap + (Self::nodes(self.rows.len()) * Self::NODE_BYTES).cast_signed();
+        self.size = usize::try_from(size).unwrap_or(0);
     }
 
     /// Fold a fragment of this partition over it, the fragment being the newer
@@ -7629,6 +7678,70 @@ mod tests {
             assert!(!counted.check_disk, "seed {seed}: a merged partition has nothing left on disk");
             // and nothing walked to count it
             assert_eq!(walked, 0, "seed {seed}: the merge walked {walked} rows");
+        }
+    }
+
+    #[test]
+    /// Fragments folded one at a time over a copy joined a piece at a time, as the loader folds a get's chain of
+    /// pieces, leave the rows, tombstones and size folding the pieces and fragments together leaves, and walk only
+    /// the first piece to count it: rows over a piece's row, rows at keys no piece holds, and deletes of rows held
+    /// and of keys none holds, each fragment over those before it
+    /// ([O228](../../../../docs/src/appendix/optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each))
+    fn fragments_folded_one_at_a_time_count_what_a_fold_does() {
+        for seed in 1..60u64 {
+            // a partition of many sizes of row and no tombstone, as an archive holds one, cut into pieces
+            let rows = 50 + (seed as usize % 7) * 40;
+            let state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let pieces = |mut state: u64| made_up_partition(&mut state, rows).split_records(16 << 10);
+            // the fragments written over it, oldest first, the same each time
+            let fragments = || {
+                (0..3usize)
+                    .map(|at| {
+                        let mut fragment = SortedPartition::<TestRow>::new(0);
+                        for row in 0..rows + 20 {
+                            match (row + at + seed as usize) % 7 {
+                                // a row over a piece's row, or past every one, of another size
+                                0 | 3 => {
+                                    fragment.insert(written(&format!("k{row:06}"), &"f".repeat((row + at) % 89)));
+                                }
+                                // a delete of a piece's row, or of a key no piece holds
+                                1 => {
+                                    fragment.tombstone(&format!("k{row:06}"));
+                                }
+                                // the row left as the pieces and the fragments before hold it
+                                _ => (),
+                            }
+                        }
+                        fragment
+                    })
+                    .collect::<Vec<_>>()
+            };
+            // folded together over the first piece, as a get's read of a chain folded it whole
+            let mut later = pieces(state);
+            assert!(later.len() > 2, "seed {seed}: {} records", later.len());
+            let mut whole = later.remove(0);
+            later.extend(fragments());
+            whole.fold_fragments(later);
+            // and joined a piece at a time, each fragment folded over the copy after, every walk to count them counted
+            let pieces = pieces(state);
+            let first = pieces[0].rows.len() as u64;
+            super::RECOUNTED_ROWS.with(|counted| counted.set(0));
+            let mut joined = None;
+            for piece in pieces {
+                joined = Some(SortedPartition::append_piece(joined, piece));
+            }
+            let mut counted = joined.expect("records");
+            for fragment in fragments() {
+                counted.fold_counted(fragment);
+            }
+            let walked = super::RECOUNTED_ROWS.with(std::cell::Cell::get);
+            // the same rows, tombstones and size, and the size a recount finds
+            assert_eq!(entries(&counted), entries(&whole), "seed {seed}: the folded rows");
+            assert_eq!(counted.tombstones, whole.tombstones, "seed {seed}: the folded tombstones");
+            assert_eq!(counted.size, whole.size, "seed {seed}: the size folded at once");
+            assert_eq!(counted.size, counted.recounted(), "seed {seed}: the size a recount finds");
+            // and only the first piece walked for it
+            assert_eq!(walked, first, "seed {seed}: folding walked {walked} rows");
         }
     }
 

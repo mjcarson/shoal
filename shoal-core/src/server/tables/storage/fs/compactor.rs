@@ -836,11 +836,15 @@ where
 {
     // the base, deserialized
     let mut partition = <T as RkyvSupport>::deserialize(<T as RkyvSupport>::access(base)?)?;
+    // a test may hold each record's decode on the cpu, as a large deserialization would, so a fold of a chain is
+    // stretched as the loader's decode of its records a step each is (O228)
+    crate::server::faults::stretch_piece_decode();
     // every piece and fragment folded over it in one pass, oldest last, so a partition in many
     // records is walked once (item 474)
     let mut later = Vec::with_capacity(fragments.len());
     for fragment in fragments {
         later.push(<T as RkyvSupport>::deserialize(<T as RkyvSupport>::access(fragment)?)?);
+        crate::server::faults::stretch_piece_decode();
     }
     partition.fold_all(later);
     // archived again as one partition

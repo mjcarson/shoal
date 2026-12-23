@@ -172,7 +172,11 @@ and the fragments merged over it since it was last written whole, oldest first, 
 Since F76 the fragments are in the entry itself, in the delta and in a page. The fragments are
 never read on their own: `read_partition`/`read_chain` read the base and each fragment, each
 verified, and fold them with the `FoldFn` into `PartitionBytes::Folded`; a partition with no chain
-comes back as `PartitionBytes::Record`, the read itself. `set_partition` ends a chain,
+comes back as `PartitionBytes::Record`, the read itself. Since
+[O228](../appendix/optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each)
+a get's read (`read_loadable`) hands a base in pieces with fragments over it on unfolded (`Loadable::Chain`), for the
+loader to decode and fold a record a step through the decode and the fold its table gave the map (`set_decoder`,
+`set_fragment_folder`); a base of one record under fragments is still folded here. `set_partition` ends a chain,
 `set_chain` sets one whole, `remove_partition` drops both, and ~~`entries_of`~~ `gather` leaves
 chained bases out of an archive's records so the archive pass never copies a base alone.
 `TabletUsage` counts fragments as bytes and each chain once in `chained`. Since

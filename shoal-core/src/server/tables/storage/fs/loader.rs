@@ -5,17 +5,18 @@ use std::time::Duration;
 
 use futures::select;
 use futures::stream::{FuturesUnordered, StreamExt};
+use glommio::io::ReadResult;
 use glommio::{Task, TaskQueueHandle};
 use kanal::{AsyncReceiver, AsyncSender};
 use tracing::{event, instrument, Level, Span};
 
 use crate::server::database::ShoalDatabase;
 use crate::server::messages::{LoadedPartition, LoadedPartitionKinds, ServerMsg};
-use crate::server::tables::partitions::{CheckRefused, CheckedRecord, PartitionRead};
+use crate::server::tables::partitions::{CheckRefused, CheckedRecord, DecodedPieces, PartitionRead};
 use crate::server::{ServerError, ShoalError};
 use crate::shared::protocol::error::ErrorCode;
 use crate::shared::responses::ResponseError;
-use crate::storage::fs::{ArchiveMap, Loadable};
+use crate::storage::fs::{ArchiveMap, CheckFn, FragmentFoldFn, Loadable};
 use crate::storage::{FilteredFullArchiveMap, LoaderMsg};
 
 /// How many times a partition read is attempted before it is given up on
@@ -224,6 +225,11 @@ async fn read_partition_once(
 /// Each piece's bytes are dropped once it is decoded. A piece that fails its check is handed on alone,
 /// so the table refuses it as it always has; one that fails its decode is handed on as why.
 ///
+/// A chain of pieces with fragments over them has its pieces decoded so whatever the read, and each fragment
+/// then checked and folded over them, a step each ([`fold_fragments`]), so the loop gets one decoded partition,
+/// where the read once folded the whole chain in one poll of this task and the loop deserialized the fold whole
+/// ([O228](../../../../../../docs/src/appendix/optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each)).
+///
 /// # Arguments
 ///
 /// * `table_map` - The archive map of the table the partition belongs to
@@ -231,10 +237,11 @@ async fn read_partition_once(
 /// * `merge` - Whether the read is for a merge under the table's resident rows
 #[instrument(name = "loader::checked", skip_all, err(Debug))]
 async fn checked(table_map: &ArchiveMap, read: Loadable, merge: bool) -> Result<PartitionRead, ServerError> {
-    // a whole partition needs no steps
-    let reads = match read {
+    // a whole partition needs no steps, and a chain's fragments are folded over its pieces after them (O228)
+    let (reads, fragments) = match read {
         Loadable::Whole(bytes) => return Ok(PartitionRead::Whole(bytes)),
-        Loadable::Pieces(reads) => reads,
+        Loadable::Pieces(reads) => (reads, Vec::new()),
+        Loadable::Chain { pieces, fragments } => (pieces, fragments),
     };
     // pieces this map has no check for were written by a table it was not opened for
     let Some(check) = table_map.checker() else {
@@ -243,8 +250,21 @@ async fn checked(table_map: &ArchiveMap, read: Loadable, merge: bool) -> Result<
             table_map.table_name()
         )));
     };
-    // a merge's pieces decoded too, where its table gave the map a decode (O201)
-    let decode = if merge { table_map.decoder() } else { None };
+    // a chain is folded by the decode and the fold its table gave the map, which its read found before handing it
+    // on, so a map without them was never handed one (O228)
+    let fold = match (fragments.is_empty(), table_map.decoder(), table_map.fragment_folder()) {
+        (true, _, _) => None,
+        (false, Some(_), Some(fold)) => Some(fold),
+        (false, _, _) => {
+            return Err(ServerError::GlommioGeneric(format!(
+                "a partition of {} is written in pieces under fragments and this map cannot fold them",
+                table_map.table_name()
+            )))
+        }
+    };
+    // a merge's pieces decoded too, where its table gave the map a decode (O201), and a chain's whatever its read
+    // (O228)
+    let decode = if merge || fold.is_some() { table_map.decoder() } else { None };
     let mut pieces = Vec::with_capacity(if decode.is_some() { 0 } else { reads.len() });
     let mut decoded = None;
     for (at, read) in reads.into_iter().enumerate() {
@@ -280,11 +300,68 @@ async fn checked(table_map: &ArchiveMap, read: Loadable, merge: bool) -> Result<
             }
         }
     }
+    // a chain's fragments each checked and folded over its decoded pieces, oldest first, a step each (O228)
+    if let Some(fold) = fold {
+        // a chain is more than one piece, so none decoded is no partition
+        let Some(decoded) = decoded else {
+            return Ok(PartitionRead::Decoded(Err(CheckRefused::of(&"a chain's decode was handed no pieces"))));
+        };
+        return Ok(fold_fragments(check, fold, decoded, fragments).await);
+    }
     // a merge's pieces as one decoded partition, or every piece as it was checked
     match decoded {
         Some(decoded) => Ok(PartitionRead::Decoded(Ok(decoded))),
         None => Ok(PartitionRead::Pieces(pieces)),
     }
+}
+
+/// Check each fragment of a get's chain of pieces as its table's partition type and fold it over the partition its
+/// pieces were decoded into, oldest first, a step each
+/// ([O228](../../../../../../docs/src/appendix/optimizations.md#o228-a-get-of-a-partition-in-pieces-with-a-fragment-over-it-folds-and-deserializes-the-whole-partition-in-one-call-each))
+///
+/// The read once folded a partition in pieces with a fragment over it whole, every record validated, deserialized,
+/// folded and archived again in one poll of this task, and the loop validated and deserialized the fold whole in one
+/// call. Here each fragment is checked in a poll of its own and folded in another, a [`PIECE_PAUSE`] sleep before
+/// each, as each piece was checked and decoded before it (O165, O201), so no poll of this task holds more than one
+/// bounded record: a merge writes no fragment past a record's bound. The fold counts the partition's size from each
+/// fragment's rows, never walking the partition under them.
+///
+/// A fragment that fails its check is handed on alone, which the table refuses as it refuses any record that does
+/// not validate; one that fails its fold is handed on as why.
+///
+/// # Arguments
+///
+/// * `check` - The check of the table's records its map was given
+/// * `fold` - The fold of the table's fragments its map was given
+/// * `decoded` - The partition the chain's pieces were decoded into
+/// * `fragments` - The chain's fragments, oldest first
+#[instrument(name = "loader::fold_fragments", skip_all)]
+async fn fold_fragments(
+    check: CheckFn,
+    fold: FragmentFoldFn,
+    mut decoded: DecodedPieces,
+    fragments: Vec<ReadResult>,
+) -> PartitionRead {
+    for read in fragments {
+        // the reactor polled and every other queue, the shard's loop's among them, run before each fragment's check
+        glommio::timer::sleep(PIECE_PAUSE).await;
+        // a test may hold this fragment's check on the cpu, as a large validation would
+        crate::server::faults::stretch_piece_check();
+        // the fragment validated once, here, as the table's partition type
+        let fragment = hotpath::measure_block!("CheckedRecord::check", check(read));
+        // one that fails is handed on alone, which the table refuses as it refuses any record that does not validate
+        if !fragment.is_valid() {
+            return PartitionRead::Pieces(vec![fragment]);
+        }
+        // and folded in a poll of its own, after its check's; its bytes go once it is folded
+        glommio::timer::sleep(PIECE_PAUSE).await;
+        decoded = match fold(decoded, fragment) {
+            Ok(folded) => folded,
+            Err(refused) => return PartitionRead::Decoded(Err(refused)),
+        };
+    }
+    // the chain as one partition, every fragment folded over its pieces
+    PartitionRead::Decoded(Ok(decoded))
 }
 
 /// Read a partition from disk and tell our shard how it went
@@ -323,8 +400,8 @@ async fn read_partition<D: ShoalDatabase>(
     // the read is done before its pieces are checked or its outcome sent: neither a check nor a full
     // inbox is a read of the device
     drop(foreground);
-    // each piece checked a step at a time, and a merge's decoded too, and the message built that says
-    // how it went (O165, O201)
+    // each piece checked a step at a time, and a merge's and a chain's decoded too, a chain's fragments folded
+    // over its pieces after, and the message built that says how it went (O165, O201, O228)
     let read = match read {
         Ok(read) => checked(&table_map, read, merge).await,
         Err(error) => Err(error),
