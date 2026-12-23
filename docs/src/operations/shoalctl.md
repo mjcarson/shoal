@@ -486,8 +486,10 @@ connection reached and takes the operations an operator runs on it (`shoaladm/sr
 It polls six admin reads a second - `Members`, `Readiness`, `Replication`, `Plans`, `Backups`,
 `Recoveries` - and draws one model from them. Since [F52](../features/cluster-stats.md) a node
 whose `Members` frame lists `stats` in `admin_reads` is asked for a seventh, `Stats`; when the
-node reached is not the control leader, the tab dials the leader's advertised client address
-as nobody (a read needs no principal) and asks there, and draws every member's figures and the
+node reached is not the control leader, ~~the tab dials the leader's advertised client address
+as nobody (a read needs no principal) and asks there~~ the leader is asked over the connections the
+tab's own client keeps to each node, signed in as it is
+([Resolved #507](../appendix/resolved/cluster-tab-leader-signed-in.md)), and the tab draws every member's figures and the
 open plans' pace under the model. Since [F64](../features/stats-tui.md) those figures name each
 member by the hostname it reports, or by its id when it reports none; the tab has no deployment
 record to name it by. A node from before F52 is never sent it, since it would close
@@ -1087,10 +1089,11 @@ Since 2026-12-23 `Space b` shows every table and bucket of the schema beside the
 ```text
 ┌Schema────────────────────────────┐
 │filter: keyw                      │
-│▸ MovieByKeyword                  │
-│▾ Movie                           │
+│▸ MovieByKeyword   48.1k  11.2 MiB│
+│▾ Movie             1.2M   3.4 GiB│
 │   keywords              Vec<Strin│
-│SCAN MovieByKeyword               │
+│48,102 partitions, 11.2 MiB       │
+│read 3s ago                       │
 │enter opens, right more, esc out  │
 └──────────────────────────────────┘
 ```
@@ -1108,7 +1111,7 @@ Since 2026-12-23 `Space b` shows every table and bucket of the schema beside the
 
 The keys are the same in both presets. A click goes to a line, and the wheel moves the cursor.
 
-- **It asks the server nothing.** It lists what the client was built with, so it cannot disagree with what a query is
+- **It asks the server nothing for the schema.** It lists what the client was built with, so it cannot disagree with what a query is
   bound to. The two tables [a bucket generates](../features/bucket-schema.md) are not listed, since no query reaches them.
 - **A table holds** a line for each column, with its type (`?` after it if it is optional) and every role it was declared
   with, then its projections, then its [declared order](../features/declared-order.md) if it has one. A line too wide for the
@@ -1121,6 +1124,27 @@ The keys are the same in both presets. A click goes to a line, and the wheel mov
   So no rows, staged edits or running query are lost to it. The tab keeps that name whatever is run in it next.
 - **The filter looks in the names** of tables, buckets, columns and projections, in any case. What is found by its own name
   comes first, and a table found by a name under it shows only the lines found, unless it was unfolded.
+
+#### What each table and bucket holds
+
+Since 2026-12-23 each table's line has its partitions and bytes at its right, and each bucket's its objects and bytes, from the
+cluster's own figures and with no scan ([`Read::of`](code:shoalctl/src/figures.rs::Read::of)). The foot has them whole for the
+line under the cursor, and under that when they were read.
+
+- **They are the `Stats` read's** ([F52](../features/cluster-stats.md)), summed over the members. Each member's *led* figures are
+  summed, so a partition is counted once and not once a replica.
+- **They are read every 5 s, and only while the sidebar is shown.** A read is one admin request, or two where the node reached does
+  not lead: only the control leader holds every member's figures.
+- **A partition is not a row.** A sorted table holds many rows a partition. `SCAN COUNT(*) FROM <table>` counts rows.
+- **They trail what was written.** A partition is counted once its table's archives hold it, so not until its writes are
+  compacted, and an object at its bucket's next reclamation pass.
+- **A member that cannot be read leaves the last figures of every member**, faint, and the foot says `stale`, how old they are and
+  why. A sum without that member would make a table look smaller than it is. With no read of every member yet, the foot says
+  `partial` over the sum of those that can be read. A member that stays down keeps the figures as they were.
+- **A zero is never drawn**, since a table just written says it as an empty one does. The line has its name alone, and the foot
+  `nothing counted yet`, or the statement that opens it where no member spoke of it.
+- **A standalone node has none**, since it answers no admin read, and the foot says so.
+- **A sidebar too narrow** for both drops the bytes, then the count, and never any of a name.
 
 ### From a value to a query
 
@@ -1468,7 +1492,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ 35 tests, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ 14, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `summary.rs`, 7, `drill.rs`, 8, `preview.rs`, ~~8~~ 17, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `summary.rs`, 7, `drill.rs`, 8, `preview.rs`, ~~8~~ 17, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes

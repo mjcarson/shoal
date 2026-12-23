@@ -1,7 +1,7 @@
 //! The schema's sidebar: every table and bucket the client was built with, and what each table holds
 //!
-//! All of it comes from [`QuerySupport`], so the server is asked nothing and it cannot disagree with the binder. A table a
-//! bucket generated is never listed, since no query reaches one.
+//! All of that comes from [`QuerySupport`], so the server is asked nothing and it cannot disagree with the binder. A table a
+//! bucket generated is never listed, since no query reaches one. How much each holds is the cluster's own [`Figures`].
 
 use ratatui::{
     Frame,
@@ -12,12 +12,15 @@ use ratatui::{
 };
 use shoal::shared::queries::parser::{ColumnInfo, ColumnRole};
 use shoal::traits::QuerySupport;
+use shoaladm::cluster::stats::rate;
+use shoaladm::wizard::view::human_bytes;
 
 use super::TypedText;
+use crate::figures::{Figures, Holding};
 use crate::keymap::Action;
 
 /// The lines the sidebar draws around its entries: its borders, its filter and its foot
-const CHROME: u16 = 5;
+const CHROME: u16 = 6;
 
 /// How far below the top of the sidebar its first entry is drawn, under its border and its filter
 const HEAD: u16 = 2;
@@ -123,7 +126,68 @@ fn order(columns: &[ColumnInfo]) -> String {
     format!("order: {} → {}", places(columns).join(", "), by.join(", "))
 }
 
+/// A count, its digits grouped in threes
+///
+/// # Arguments
+///
+/// * `count` - The count
+fn grouped(count: u64) -> String {
+    let digits = count.to_string();
+    let mut said = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        // a comma goes wherever a multiple of three digits is left
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            said.push(',');
+        }
+        said.push(digit);
+    }
+    said
+}
+
+/// A count in the few columns a line has for it: whole under a thousand, and to a decimal of its unit past it
+///
+/// # Arguments
+///
+/// * `count` - The count
+fn short(count: u64) -> String {
+    match count {
+        0..1000 => count.to_string(),
+        _ => rate(count as f64),
+    }
+}
+
+/// What goes on the right of an entry's line: its count and its bytes, or its count alone, or nothing, as there is room
+///
+/// # Arguments
+///
+/// * `holding` - What the entry holds
+/// * `room` - The columns its name leaves
+/// * `columns` - The widest count and the widest bytes of any entry, which line up under each other
+fn beside(holding: Holding, room: usize, (counts, bytes): (usize, usize)) -> String {
+    let count = short(holding.count);
+    // two columns are left between a name and its figures, and between them
+    if room >= counts + bytes + 4 {
+        format!("{count:>counts$}  {:>bytes$}", human_bytes(holding.bytes))
+    } else if room >= count.len() + 2 {
+        count
+    } else {
+        String::new()
+    }
+}
+
 impl Entry {
+    /// What this entry holds, if the figures say
+    ///
+    /// # Arguments
+    ///
+    /// * `figures` - The figures
+    fn holding(&self, figures: &Figures) -> Option<Holding> {
+        match self.kind {
+            Kind::Table { .. } => figures.table(self.name),
+            Kind::Bucket => figures.bucket(self.name),
+        }
+    }
+
     /// Whether the name on one of this entry's lines holds a filter
     ///
     /// # Arguments
@@ -190,6 +254,8 @@ pub struct Sidebar {
     top: usize,
     /// How many lines were drawn last
     height: usize,
+    /// What each table and bucket holds, as the cluster last said
+    pub figures: Figures,
 }
 
 impl Sidebar {
@@ -214,7 +280,7 @@ impl Sidebar {
             })
             .collect();
         entries.extend(S::bucket_names().iter().map(|name| Entry { name, kind: Kind::Bucket, unfolded: false }));
-        Self { entries, filter: TypedText::default(), cursor: 0, top: 0, height: 0 }
+        Self { entries, filter: TypedText::default(), cursor: 0, top: 0, height: 0, figures: Figures::default() }
     }
 
     /// The lines shown: each one's entry by its place, which line of it it is, and whether the entry is open
@@ -372,6 +438,20 @@ impl Sidebar {
         match (&self.entries[at].kind, part) {
             (Kind::Table { columns, .. }, Part::Column(column)) => described(&columns[column]),
             (Kind::Table { columns, .. }, Part::Order) => order(columns),
+            // the line has them short, or not at all where it is narrow
+            (kind, Part::Head) if let Some(holding) = self.entries[at].holding(&self.figures) => {
+                // what was written lately is counted later, so a zero is not said to be one
+                if !holding.is_counted() {
+                    return "nothing counted yet".to_owned();
+                }
+                let Holding { count, bytes } = holding;
+                let counted = match kind {
+                    Kind::Table { .. } => "partition",
+                    Kind::Bucket => "object",
+                };
+                let many = if count == 1 { "" } else { "s" };
+                format!("{} {counted}{many}, {}", grouped(count), human_bytes(bytes))
+            }
             // the statement says the rest
             _ => self.under_cursor().map(|opened| opened.query).unwrap_or_default(),
         }
@@ -402,6 +482,14 @@ impl Sidebar {
         }];
         // the lines in the window, a table's or a bucket's own standing out
         let shown = self.lines();
+        // the figures are drawn in columns, as wide as the widest of any entry
+        let counted = |entry: &Entry| entry.holding(&self.figures).filter(Holding::is_counted);
+        let held: Vec<Holding> = self.entries.iter().filter_map(counted).collect();
+        let columns = (
+            held.iter().map(|holding| short(holding.count).len()).max().unwrap_or(0),
+            held.iter().map(|holding| human_bytes(holding.bytes).len()).max().unwrap_or(0),
+        );
+        let width = usize::from(area.width.saturating_sub(2));
         for (row, (at, part, open)) in shown.iter().enumerate().skip(self.top).take(self.height) {
             let style = match part {
                 Part::Head => Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
@@ -414,11 +502,27 @@ impl Sidebar {
                 (true, false) => style.bg(Color::DarkGray),
                 (false, _) => style,
             };
-            lines.push(Line::styled(self.entries[*at].text(*part, *open), style));
+            let entry = &self.entries[*at];
+            let text = entry.text(*part, *open);
+            // an entry's own line has what it holds at its right, if any was counted
+            let Some(holding) = counted(entry).filter(|_| *part == Part::Head) else {
+                lines.push(Line::styled(text, style));
+                continue;
+            };
+            let room = width.saturating_sub(text.chars().count());
+            let figures = beside(holding, room, columns);
+            // figures that may not hold any more are faint, but for the cursor's, which would be lost on it
+            let faint = match (self.figures.current(), row == self.cursor) {
+                (_, true) => Style::default(),
+                (true, false) => Style::default().fg(Color::Gray).remove_modifier(Modifier::BOLD),
+                (false, false) => dim.remove_modifier(Modifier::BOLD),
+            };
+            lines.push(Line::from(vec![Span::raw(text), Span::styled(format!("{figures:>room$}"), faint)]).style(style));
         }
         // the foot is kept at the foot, however few lines there are
         lines.resize(self.height + 1, Line::default());
         lines.push(Line::raw(self.detail()));
+        lines.push(Line::styled(self.figures.standing(), dim));
         let named = [(&keys.open, "opens"), (&keys.unfold, "more"), (&keys.leave, "out")];
         let said: Vec<String> =
             named.iter().filter_map(|(key, does)| Some(format!("{} {does}", key.as_ref()?))).collect();

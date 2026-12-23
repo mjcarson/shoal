@@ -1061,7 +1061,7 @@ rather than from the diff:
   `AppendEntries` shows little stream, and a plan's current throughput reads low for it. The
   replication lane's own byte counters per group are the shape.
 - **A standalone node's figures.** A standalone node refuses admin requests, so it has no
-  `Stats`; the counters exist on its shards only when they host groups. Counting at
+  `Stats`, and shoalctl's [sidebar](../operations/shoalctl.md#what-each-table-and-bucket-holds) has nothing to say of its tables; the counters exist on its shards only when they host groups. Counting at
   `tables.handle` and answering a standalone read is the shape. Since
   [F65](../features/query-figures-home-tab.md) a standalone node's shards do count what its
   clients were answered, since the meter sits on every client connection; nothing reads it

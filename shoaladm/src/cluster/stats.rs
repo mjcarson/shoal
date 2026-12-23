@@ -23,7 +23,7 @@ pub mod view;
 
 use shoal::Shoal;
 use shoal::shared::identity::NodeId;
-use shoal::shared::protocol::admin::{AdminKind, AdminOutcome, AdminRequest};
+use shoal::shared::protocol::admin::{AdminKind, AdminOutcome, AdminRequest, AdminResponse};
 use shoal::shared::protocol::stats::{
     ClusterStatsView, MemberStats, NodeStats, PlanProgress, Rates, TableStats,
 };
@@ -790,21 +790,87 @@ where
 {
     // one read, answered as the json the node built for it
     let response = shoal
-        .admin(&AdminRequest {
-            op: Uuid::new_v4(),
-            expected_version: 0,
-            kind: AdminKind::Stats {
-                table: table.map(str::to_string),
-            },
-        })
+        .admin(&stats_request(table))
         .await
         .map_err(|error| format!("stats: {error:?}"))?;
+    decode_stats(response)
+}
+
+/// The admin request a `Stats` read is sent as
+///
+/// # Arguments
+///
+/// * `table` - The table to narrow the figures to, if one
+fn stats_request(table: Option<&str>) -> AdminRequest {
+    AdminRequest {
+        op: Uuid::new_v4(),
+        expected_version: 0,
+        kind: AdminKind::Stats {
+            table: table.map(str::to_string),
+        },
+    }
+}
+
+/// The view a node's answer to a `Stats` read holds
+///
+/// # Arguments
+///
+/// * `response` - The answer
+///
+/// # Errors
+///
+/// When the read was refused or its answer is no view, as the text to show.
+fn decode_stats(response: AdminResponse) -> Result<ClusterStatsView, String> {
     match response.outcome {
         Ok(AdminOutcome::Read(value)) => shoal::serde_json::from_value(value)
             .map_err(|error| format!("stats answered a frame this build cannot read: {error}")),
         Ok(other) => Err(format!("stats answered {other:?}")),
         Err(error) => Err(format!("stats: {} ({:?})", error.msg, error.code())),
     }
+}
+
+/// Read the leader's `Stats` answer over the connections a client keeps to each node
+///
+/// The node the client reached is asked first, and the leader it names after it if it does not lead. Those connections
+/// prove and encrypt what the client's own do, so nothing has to be known of how it signed in, which a client dialed
+/// for the leader alone would need ([Resolved #507](../../../docs/src/appendix/resolved/cluster-tab-leader-signed-in.md)).
+/// If the leader cannot be asked the answer is the reached node's own, with a note saying why.
+///
+/// # Arguments
+///
+/// * `shoal` - The client to read through, which routes by the topology
+///
+/// # Errors
+///
+/// When the node the client reached cannot be read at all.
+pub async fn routed_stats<S>(shoal: &Arc<Shoal<S>>) -> Result<StatsModel, String>
+where
+    S: QuerySupport + Send + Sync + 'static,
+{
+    // the node reached may be the leader
+    let view = read_stats(shoal, None).await?;
+    if view.is_leader_view() {
+        return Ok(StatsModel::new(view, None));
+    }
+    let Some(leader) = view.leader else {
+        return Ok(StatsModel::new(view, Some("no leader is known".to_string())));
+    };
+    // and if not, the leader is asked by its id
+    let answer = match shoal.admin_on(leader, &stats_request(None)).await {
+        Ok(response) => decode_stats(response),
+        Err(error) => Err(format!("{error:?}")),
+    };
+    Ok(match answer {
+        Ok(whole) if whole.is_leader_view() => StatsModel::new(whole, None),
+        Ok(_) => {
+            let note = format!("{} no longer leads; asking again next poll", short(&leader.0.to_string()));
+            StatsModel::new(view, Some(note))
+        }
+        Err(error) => {
+            let note = format!("the leader {} could not be read: {error}", short(&leader.0.to_string()));
+            StatsModel::new(view, Some(note))
+        }
+    })
 }
 
 /// Read the `Stats` answer that holds every member's figures: the leader's

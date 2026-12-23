@@ -59,6 +59,7 @@ pub mod cli;
 pub mod components;
 pub mod deletes;
 pub mod downloads;
+pub mod figures;
 pub mod guard;
 pub mod images;
 pub mod keymap;
@@ -213,6 +214,11 @@ pub enum AppEvent<S: QuerySupport> {
         row: u64,
         /// Whether it landed, or why it did not
         outcome: Result<(), String>,
+    },
+    /// What each table and bucket holds was read again, or why it could not be
+    Figures {
+        /// The sums, or why there are none
+        read: Result<figures::Read, String>,
     },
     /// A cluster tab's frames polled again, or why they could not be
     /// ([F50](../../docs/src/features/cluster-operations.md))

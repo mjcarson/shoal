@@ -2449,6 +2449,11 @@ cargo test -p tmdb-dataset --test shoalctl_deletes
 # `space b` in the example above
 cargo test -p shoalctl --test sidebar
 cargo test -p tmdb-dataset --test shoalctl_sidebar
+# what each table and bucket holds, as the sidebar shows it (2026-12-23): its sums are unit tests, and the rest is over stub nodes
+# that answer `Stats`. The fixture row holds that the leader is asked signed in (Resolved #507)
+cargo test -p shoalctl --lib figures
+cargo test -p shoalctl --test figures
+cargo test -p shoal --test cluster_fixture -- a_followers_client_reads_the_leaders_figures_signed_in
 # the queries a cell implies (2026-12-23): what each writes and binds to, its `LIMIT`, the tab it runs in, and which cells the
 # overlay offers it on, over a listener that answers nothing
 cargo test -p shoalctl --test drill

@@ -823,6 +823,7 @@
   - [500. A stale range of an open object](appendix/resolved/a-stale-range-of-an-open-object.md)
   - [501. An object with no checksum](appendix/resolved/an-object-with-no-checksum.md)
   - [502. A page's answer timed when it was read](appendix/resolved/a-pages-answer-timed-when-read.md)
+  - [507. The cluster tab signed in to the leader](appendix/resolved/cluster-tab-leader-signed-in.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)
 - [Review, August 2026](appendix/review-2026-08.md)
 - [Glossary](appendix/glossary.md)

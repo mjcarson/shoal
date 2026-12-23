@@ -2932,17 +2932,8 @@ where
             let _ = lost.send(AppEvent::ClusterFrame { tab_id: id, model: Err(said) }).await;
         };
         let polling = async move {
-            // the leader's client, once a poll has found it, for the figures only it holds
-            let mut leader = None;
             while alive.load(std::sync::atomic::Ordering::SeqCst) {
-                // a read needs no principal, so the leader is dialed as nobody
-                let dial = |addr: String| async move {
-                    Shoal::<S>::new(addr.as_str())
-                        .await
-                        .map(Arc::new)
-                        .map_err(|error| format!("{error:?}"))
-                };
-                let model = shoaladm::cluster::poll_with_stats::<S, _, _>(&shoal, &mut leader, dial).await;
+                let model = shoaladm::cluster::poll_with_stats(&shoal).await;
                 if app_tx
                     .send(AppEvent::ClusterFrame { tab_id: id, model })
                     .await

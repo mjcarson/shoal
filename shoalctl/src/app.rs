@@ -29,6 +29,7 @@ use crate::components::{
 };
 use crate::guard::{Access, WriteKind};
 use crate::keymap::{Action, Chord, Context, Keymap, Late, Resolved, written};
+use crate::figures;
 use crate::images::Images;
 use crate::log::LogLines;
 use crate::settings::Settings;
@@ -199,6 +200,8 @@ pub struct App<S: QuerySupport + Send + Sync> {
     pub sidebar_focused: bool,
     /// The colour of the sidebar's border while it is focused, which is the results'
     sidebar_border: Color,
+    /// Tells what reads the figures the sidebar shows whether it is shown, once it has been
+    figures_shown: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 impl<S: QuerySupport + Sync + Send> App<S>
@@ -313,6 +316,7 @@ where
             sidebar_ratio: SIDEBAR_RATIO,
             sidebar_focused: false,
             sidebar_border,
+            figures_shown: None,
         }
     }
 
@@ -920,12 +924,34 @@ where
             second: Box::new(self.hypertile.root().clone()),
         };
         self.lay_out(root);
+        self.read_figures();
+    }
+
+    /// Have what each table and bucket holds read while the sidebar is shown
+    fn read_figures(&mut self) {
+        // one task reads them for as long as the UI is up, idle while they are not shown
+        if let Some(shown) = &self.figures_shown {
+            shown.send_replace(true);
+            return;
+        }
+        let (shown, watching) = tokio::sync::watch::channel(true);
+        self.figures_shown = Some(shown);
+        // one that panicked reads no more, which the sidebar says over the last figures
+        let lost = self.app_tx.clone();
+        let panicked = move |said| async move {
+            let _ = lost.send(AppEvent::Figures { read: Err(said) }).await;
+        };
+        tasks::spawn(figures::poll(self.shoal.clone(), watching, self.app_tx.clone()), panicked);
     }
 
     /// Put the schema's sidebar away, keeping its filter, its width and what is unfolded
     fn hide_sidebar(&mut self) {
         self.sidebar_focused = false;
         let Some(pane) = self.sidebar_pane.take() else { return };
+        // its figures are kept, and read no more until it is shown again
+        if let Some(shown) = &self.figures_shown {
+            shown.send_replace(false);
+        }
         self.panes.remove(&pane);
         // it is always the first of the outermost split
         if let Node::Split { ratio, second, .. } = self.hypertile.root().clone() {
@@ -1516,6 +1542,7 @@ where
                 table,
                 result,
             } => self.handle_result(tab_id, &alive, &table, result),
+            AppEvent::Figures { read } => self.sidebar.figures.settle(read),
             AppEvent::ClusterFrame { tab_id, model } => self.handle_cluster_frame(tab_id, model),
             AppEvent::Followed { tab_id, op, record } => self.handle_followed(tab_id, op, record),
             AppEvent::ScanPage {
