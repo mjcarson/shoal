@@ -2423,6 +2423,10 @@ cargo test -p shoalctl --lib preview
 cargo test -p shoalctl --lib images
 cargo test -p shoalctl --test preview
 cargo test -p tmdb-dataset --test shoalctl_preview
+# objects downloaded to files (2026-12-23): over the same stub node, `shoalctl/tests/stub/mod.rs`, its reads held back to look at
+# one part way; and a genre and the samples from a standalone node, each file what was put. By hand, `D` in the example above
+cargo test -p shoalctl --test downloads
+cargo test -p tmdb-dataset --test shoalctl_downloads
 cargo test -p shoal-proto --features shql-complete,chrono --lib time::types
 # O177's A/B: the commit before (3504e64e) against O177 (0ac92531), both built as one codegen unit
 # (CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_TARGET_DIR=target-cgu1 in each worktree, one after the other) in

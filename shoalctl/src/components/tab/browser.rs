@@ -12,6 +12,9 @@
 //!
 //! **The cursor is on an entry, not on a row.** Entries come in between others as pages do, and an action taken from
 //! the cursor is of the entry it was put on.
+//!
+//! **A mark is on an entry too, whichever directory is shown.** One inside a marked directory adds nothing to it, so what is
+//! marked is counted, and downloaded, once.
 
 use ratatui::{
     Frame,
@@ -31,6 +34,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::grid::{CellKind, cell_style, cut, dim, pad};
+use super::download::{DownloadPrompt, Picked, PickedObject};
 use super::preview::Preview;
 use crate::keymap::Action;
 
@@ -43,6 +47,9 @@ const NAME_WIDTH: usize = 24;
 
 /// The narrowest a pane has an object beside its tree, rather than under it
 const BESIDE_WIDTH: u16 = 100;
+
+/// What is drawn before the name of an entry that is marked
+const MARK: &str = "* ";
 
 /// The columns of the screen between two columns
 const GAP: usize = 2;
@@ -217,7 +224,7 @@ impl Tree {
 }
 
 /// An entry of a directory, by its place, which no later page moves
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Entry {
     /// A directory, by its place in the tree
     Directory(usize),
@@ -332,6 +339,10 @@ pub struct Browser {
     height: usize,
     /// The object opened from it, drawn beside it until it is closed, wherever the cursor goes
     pub preview: Option<Preview>,
+    /// The entries marked, each with the place of the directory it is in
+    marks: HashSet<(usize, Entry)>,
+    /// The path a download goes to, while it is being typed
+    pub prompt: Option<DownloadPrompt>,
 }
 
 impl Browser {
@@ -358,6 +369,8 @@ impl Browser {
             top: 0,
             height: 0,
             preview: None,
+            marks: HashSet::new(),
+            prompt: None,
         }
     }
 
@@ -567,6 +580,17 @@ impl Browser {
                 }
             }
             Action::ClosePreview => self.preview = None,
+            // mark the entry or not, and go on to the next
+            Action::ToggleMark => {
+                if let Some(entry) = self.order.get(self.cursor) {
+                    let mark = (self.shown, *entry);
+                    if !self.marks.remove(&mark) {
+                        self.marks.insert(mark);
+                    }
+                    self.move_cursor(1);
+                }
+            }
+            Action::DropMarks => self.marks.clear(),
             // this action is not of a tree
             _ => return false,
         }
@@ -592,6 +616,101 @@ impl Browser {
                 Some(Chosen::Object { path: self.directory() + &object.name, size: object.size })
             }
         }
+    }
+
+    /// The marks that are in no other marked directory, each once
+    fn outermost(&self) -> impl Iterator<Item = (usize, Entry)> + '_ {
+        self.marks.iter().copied().filter(|(directory, _)| {
+            // go up from the directory it is in, looking for one that is marked
+            let mut at = *directory;
+            while at != ROOT {
+                let parent = self.tree.directories[at].parent;
+                if self.marks.contains(&(parent, Entry::Directory(at))) {
+                    return false;
+                }
+                at = parent;
+            }
+            true
+        })
+    }
+
+    /// How many objects are marked, those of a marked directory among them, and how many bytes they hold, if any entry is
+    /// marked
+    #[must_use]
+    pub fn marked(&self) -> Option<(u64, u64)> {
+        if self.marks.is_empty() {
+            return None;
+        }
+        Some(self.outermost().fold((0, 0), |(objects, bytes): (u64, u64), (directory, entry)| match entry {
+            Entry::Directory(at) => {
+                let marked = &self.tree.directories[at];
+                (objects + marked.count, bytes.saturating_add(marked.bytes))
+            }
+            Entry::Object(at) => (objects + 1, bytes.saturating_add(self.tree.directories[directory].objects[at].size)),
+        }))
+    }
+
+    /// Every object a download started now is of, each once: those marked, or else what the cursor is on
+    ///
+    /// They are of the objects read so far, which [`Picked::incomplete`] says if there may be more.
+    #[must_use]
+    pub fn picked(&self) -> Option<Picked> {
+        let mut entries: Vec<(usize, Entry)> = self.outermost().collect();
+        if entries.is_empty() {
+            entries.push((self.shown, *self.order.get(self.cursor)?));
+        }
+        // in the order of the tree rather than of a hash
+        entries.sort_by_key(|(directory, entry)| match entry {
+            Entry::Directory(at) => (*directory, 0, *at),
+            Entry::Object(at) => (*directory, 1, *at),
+        });
+        // an object alone is a file, a directory alone is the target itself, and several entries are put under it from the
+        // deepest directory that has them all
+        let (base, name, one) = match entries.as_slice() {
+            [(directory, Entry::Object(at))] => {
+                (*directory, self.tree.directories[*directory].objects[*at].name.to_string(), true)
+            }
+            [(_, Entry::Directory(at))] => (*at, self.tree.directories[*at].name.to_string(), false),
+            _ => {
+                let mut base = entries[0].0;
+                while !entries.iter().all(|(directory, _)| self.tree.under(*directory, base)) {
+                    base = self.tree.directories[base].parent;
+                }
+                (base, String::new(), false)
+            }
+        };
+        let mut objects = Vec::new();
+        let mut within = Vec::new();
+        for (directory, entry) in entries {
+            match entry {
+                Entry::Directory(at) => within.push(at),
+                Entry::Object(at) => {
+                    let object = &self.tree.directories[directory].objects[at];
+                    let path = self.tree.prefix(directory) + &object.name;
+                    objects.push(PickedObject { path, size: object.size });
+                }
+            }
+        }
+        // every directory under those, without recursion, as a path may be of any depth
+        while let Some(at) = within.pop() {
+            let directory = &self.tree.directories[at];
+            let prefix = self.tree.prefix(at);
+            objects.extend(
+                directory
+                    .objects
+                    .iter()
+                    .map(|object| PickedObject { path: format!("{prefix}{}", object.name), size: object.size }),
+            );
+            within.extend(&directory.directories);
+        }
+        Some(Picked {
+            bucket: self.bucket,
+            base: self.tree.prefix(base).len(),
+            objects,
+            name,
+            one,
+            incomplete: self.state != ListingState::Done,
+        })
     }
 
     /// What is not known yet of the tree, and why, unless all of it is
@@ -667,6 +786,13 @@ impl Browser {
             preview.draw(frame, object, border);
             area = tree;
         }
+        // where a download goes is typed under the tree
+        if let Some(prompt) = &self.prompt {
+            let [tree, under] =
+                Layout::vertical([Constraint::Fill(1), Constraint::Length(DownloadPrompt::HEIGHT)]).areas(area);
+            prompt.draw(frame, under);
+            area = tree;
+        }
         let width = usize::from(area.width.saturating_sub(2));
         // the border takes a line a side, and where this is, the headings and the last line one each
         self.height = usize::from(area.height.saturating_sub(5));
@@ -703,10 +829,16 @@ impl Browser {
             for (slot, column) in columns.iter().enumerate() {
                 let wide = width_of(*column);
                 let (text, marker) = self.text(*entry, *column);
+                // a mark is before the name, so it is seen however narrow the pane is
+                let marked = slot == 0 && self.marks.contains(&(self.shown, *entry));
+                let text = if marked { format!("{MARK}{text}") } else { text };
                 // the cursor is over the whole row, since the row is what an action is of
                 let mut style = cell_style(if marker { CellKind::Null } else { CellKind::Text }, at == self.cursor, false);
                 if at != self.cursor && !marker && slot == 0 && matches!(entry, Entry::Directory(_)) {
                     style = style.fg(Color::Blue).add_modifier(Modifier::BOLD);
+                }
+                if at != self.cursor && marked {
+                    style = style.fg(Color::Yellow);
                 }
                 spans.push(Span::styled(" ".repeat(if slot == 0 { 0 } else { GAP }), style));
                 spans.push(Span::styled(pad(cut(&text, false, wide), wide, column.right()), style));
@@ -739,11 +871,16 @@ impl Browser {
         let totals = format!("  {}, {}", counted(objects), human_bytes(bytes));
         let incomplete = self.incomplete().map_or_else(String::new, |why| format!("  {why}"));
         // the path gives way to what is said of it, its end being the part that tells it
-        let left = width.saturating_sub(totals.width() + incomplete.width());
+        // what is marked may be in another directory, so it is always said
+        let marked = self.marked().map_or_else(String::new, |(objects, bytes)| {
+            format!("  {} marked, {}", counted(objects), human_bytes(bytes))
+        });
+        let left = width.saturating_sub(totals.width() + marked.width() + incomplete.width());
         let path = cut_start(&format!("{}/{}", self.name, self.directory()), left);
         Line::from(vec![
             Span::styled(path, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
             Span::styled(totals, dim()),
+            Span::styled(marked, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
             Span::styled(incomplete, Style::default().fg(Color::Yellow)),
         ])
     }
@@ -754,7 +891,7 @@ impl Browser {
 /// # Arguments
 ///
 /// * `objects` - How many there are
-fn counted(objects: u64) -> String {
+pub(crate) fn counted(objects: u64) -> String {
     match objects {
         1 => "1 object".to_owned(),
         objects => format!("{objects} objects"),
@@ -780,7 +917,7 @@ pub(super) fn time(ms: u64) -> String {
 ///
 /// * `path` - The path
 /// * `width` - The width to cut it to
-pub(super) fn cut_start(path: &str, width: usize) -> String {
+pub(crate) fn cut_start(path: &str, width: usize) -> String {
     // its control characters are drawn as their pictures first, as a name's are
     let path = cut(path, false, usize::MAX);
     if path.width() <= width {

@@ -875,6 +875,19 @@ pub(super) fn value_text(value: &Value) -> (CellKind, String) {
 /// * `width` - The width it is drawn at
 pub(super) fn draw_editor(editor: &ValueEditor, width: usize) -> Vec<Span<'static>> {
     let (text, cursor) = editor.text();
+    // text that is no value its field can hold is seen to be none as it is typed
+    draw_typed(text, cursor, width, if editor.problem().is_some() { Color::Red } else { Color::Yellow })
+}
+
+/// Draw a line of text being typed: the part of it around the cursor, and the cursor
+///
+/// # Arguments
+///
+/// * `text` - The text
+/// * `cursor` - The cursor's place in it, in bytes
+/// * `width` - The width it is drawn at
+/// * `colour` - The colour it is drawn in
+pub(super) fn draw_typed(text: &str, cursor: usize, width: usize, colour: Color) -> Vec<Span<'static>> {
     // the characters either side of the cursor, as they are drawn
     let mut before: String = drawn_chars(&text[..cursor], false).collect();
     let mut after = drawn_chars(&text[cursor..], false);
@@ -893,8 +906,6 @@ pub(super) fn draw_editor(editor: &ValueEditor, width: usize) -> Vec<Span<'stati
         rest.push(next);
     }
     let rest = pad(rest, width.saturating_sub(before.width() + under.width()), false);
-    // text that is no value its field can hold is seen to be none as it is typed
-    let colour = if editor.problem().is_some() { Color::Red } else { Color::Yellow };
     let typed = Style::default().fg(colour).add_modifier(Modifier::UNDERLINED);
     vec![
         Span::styled(before, typed),

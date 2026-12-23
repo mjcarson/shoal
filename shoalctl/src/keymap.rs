@@ -110,7 +110,12 @@ actions! {
     PreviewDown, "preview_down", "Scroll the object down";
     PreviewUp, "preview_up", "Scroll the object up";
     ReadFurther, "read_further", "Read further into the object";
-    ClosePreview, "close_preview", "Close the object";
+    ClosePreview, "close_preview", "Close the object, or clear the downloads that ended";
+    ToggleMark, "toggle_mark", "Mark the entry, then the next";
+    DropMarks, "drop_marks", "Drop every mark";
+    Download, "download", "Download what is marked, or the entry";
+    StartDownload, "start_download", "Start the download";
+    CloseDownload, "close_download", "Put the download's path away";
     ScrollDown, "scroll_down", "Scroll down";
     ScrollUp, "scroll_up", "Scroll up";
     ScrollLeft, "scroll_left", "Scroll left";
@@ -157,6 +162,8 @@ pub enum Context {
     CellEdit,
     /// A row to insert is being filled in
     Form,
+    /// The path a download goes to is being typed
+    Download,
     /// The edits staged on an answer's rows, their deletes or a filled in row's insert are previewed
     EditPreview,
     /// Insert mode, outside the query box
@@ -182,6 +189,7 @@ impl Context {
         Context::QueryBox,
         Context::CellEdit,
         Context::Form,
+        Context::Download,
         Context::EditPreview,
         Context::Insert,
         Context::Grid,
@@ -200,6 +208,7 @@ impl Context {
             Context::QueryBox => "query_box",
             Context::CellEdit => "cell_edit",
             Context::Form => "form",
+            Context::Download => "download",
             Context::EditPreview => "edit_preview",
             Context::Insert => "insert",
             Context::Grid => "grid",
@@ -226,7 +235,7 @@ impl Context {
     fn types(self) -> bool {
         matches!(
             self,
-            Context::Completion | Context::Preview | Context::QueryBox | Context::CellEdit | Context::Form
+            Context::Completion | Context::Preview | Context::QueryBox | Context::CellEdit | Context::Form | Context::Download
         )
     }
 }
@@ -495,6 +504,15 @@ const SHARED: &[PresetBinding] = &[
     (Context::Form, Action::CursorRight, &["right"]),
     (Context::Form, Action::CursorStart, &["home"]),
     (Context::Form, Action::CursorEnd, &["end"]),
+    (Context::Download, Action::StartDownload, &["enter"]),
+    (Context::Download, Action::CloseDownload, &["esc", "ctrl-c"]),
+    (Context::Download, Action::ToggleReplace, &["ctrl-r"]),
+    (Context::Download, Action::DeleteBefore, &["backspace"]),
+    (Context::Download, Action::DeleteAt, &["delete"]),
+    (Context::Download, Action::CursorLeft, &["left"]),
+    (Context::Download, Action::CursorRight, &["right"]),
+    (Context::Download, Action::CursorStart, &["home"]),
+    (Context::Download, Action::CursorEnd, &["end"]),
     (Context::EditPreview, Action::SendPreviewed, &["enter"]),
     (Context::EditPreview, Action::ForgetPreview, &["esc"]),
     (Context::Insert, Action::LeaveInsert, &["esc"]),
@@ -541,6 +559,9 @@ const VIM: &[PresetBinding] = &[
     (Context::Bucket, Action::PreviewDown, &["J", "pagedown"]),
     (Context::Bucket, Action::PreviewUp, &["K", "pageup"]),
     (Context::Bucket, Action::ReadFurther, &["f"]),
+    (Context::Bucket, Action::ToggleMark, &["x"]),
+    (Context::Bucket, Action::DropMarks, &["X"]),
+    (Context::Bucket, Action::Download, &["D"]),
     (Context::Normal, Action::InsertRow, &["o"]),
     (Context::Normal, Action::ScrollDown, &["j", "down"]),
     (Context::Normal, Action::ScrollUp, &["k", "up"]),
@@ -582,6 +603,9 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Bucket, Action::PreviewDown, &["pagedown"]),
     (Context::Bucket, Action::PreviewUp, &["pageup"]),
     (Context::Bucket, Action::ReadFurther, &["space f"]),
+    (Context::Bucket, Action::ToggleMark, &["space x"]),
+    (Context::Bucket, Action::DropMarks, &["space X"]),
+    (Context::Bucket, Action::Download, &["ctrl-d"]),
     (Context::Normal, Action::InsertRow, &["ctrl-n"]),
     (Context::Normal, Action::ScrollDown, &["down"]),
     (Context::Normal, Action::ScrollUp, &["up"]),
@@ -856,6 +880,7 @@ impl Keymap {
                 let into = match context {
                     Context::CellEdit => "cell",
                     Context::Form => "form",
+                    Context::Download => "path",
                     _ => "query",
                 };
                 Err(refuse(format!("'{first}' is typed into the {into} there")))
@@ -947,7 +972,7 @@ impl Keymap {
         match (resolved, chord.types()) {
             (Some(resolved), _) => resolved,
             // a character nothing took is typed, but never one that failed to finish a sequence
-            (None, Some(c)) if !waiting && contexts.iter().any(|context| matches!(context, Context::QueryBox | Context::CellEdit | Context::Form)) => {
+            (None, Some(c)) if !waiting && contexts.iter().any(|context| context.types()) => {
                 Resolved::Typed(c)
             }
             (None, _) => Resolved::Unbound,

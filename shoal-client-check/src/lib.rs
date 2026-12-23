@@ -338,3 +338,15 @@ pub struct CheckDb {
     /// The movies' posters, whose metadata is two generated tables
     pub posters: Bucket<Posters>,
 }
+
+/// An object opened as a file, held by a task that may move between threads
+///
+/// It does not compile unless an open object is `Send` ([item 499](../../docs/src/appendix/resolved/an-open-object-on-a-task.md)):
+/// `tokio::spawn` takes no task that holds anything else across an await.
+///
+/// # Arguments
+///
+/// * `file` - The open object
+pub fn hold_an_open_object(file: shoal::client::ObjectFile<'_, CheckDbClient>) -> impl Send + '_ {
+    file
+}

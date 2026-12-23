@@ -21,9 +21,10 @@ use uuid::Uuid;
 
 use crate::AppEvent;
 use crate::components::{
-    CompletionMenu, ErrorBar, HelpOverlay, ListingState, Preview, PreviewKeys, QueryError, StatusBar, Tab, TabContent, TabKind,
+    CompletionMenu, ErrorBar, HelpOverlay, ListingState, Preview, PreviewKeys, PromptKeys, QueryError, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState,
 };
+use crate::downloads::Downloads;
 use crate::guard::{Access, WriteKind};
 use crate::keymap::{Action, Chord, Context, Keymap, Late, Resolved, written};
 use crate::images::Images;
@@ -162,6 +163,8 @@ pub struct App<S: QuerySupport + Send + Sync> {
     log: LogLines,
     /// How images are drawn in the terminal
     images: Images,
+    /// The objects being downloaded, which are no tab's
+    pub downloads: Downloads,
     /// What takes the answers the terminal still owes out of the keys, if it owes any
     late: Option<Late>,
     /// The keys pressed so far of a binding that takes more than one
@@ -275,6 +278,7 @@ where
             access,
             log: LogLines::default(),
             images: Images::default(),
+            downloads: Downloads::default(),
             late: None,
             pending: Vec::new(),
             should_quit: false,
@@ -381,6 +385,11 @@ where
                         form.type_char(c);
                         return;
                     }
+                    // or to the path of a download, which the query box's focus closes
+                    if let Some(prompt) = tab.prompt_mut() {
+                        prompt.type_char(c);
+                        return;
+                    }
                     // or to the cell being edited, which the query box's focus closes
                     match tab.grid.as_mut().and_then(|grid| grid.editor.as_mut()) {
                         Some(editor) => editor.typed_mut().type_char(c),
@@ -410,6 +419,9 @@ where
         } else if tab.is_some_and(Tab::editing) {
             // a cell being edited takes every key, as text is typed in it
             contexts.push(Context::CellEdit);
+        } else if tab.is_some_and(Tab::prompting) {
+            // and so does the path of a download
+            contexts.push(Context::Download);
         } else if tab.is_some_and(|tab| tab.rows_preview.is_some()) {
             // the rows are under the preview, so nothing is done to them
             contexts.extend([Context::EditPreview, Context::Normal]);
@@ -455,10 +467,27 @@ where
             // run the query, or preview the write or the operation, that the box holds
             Action::RunQuery => self.submit(),
             // stop what the tab is running, on its node too
-            Action::Cancel => {
+            Action::Cancel => self.cancel(),
+            // ask where to download what is marked or under the cursor, then download it
+            Action::Download => {
+                let keys = PromptKeys {
+                    start: self.key_of(Context::Download, Action::StartDownload),
+                    close: self.key_of(Context::Download, Action::CloseDownload),
+                    replace: self.key_of(Context::Download, Action::ToggleReplace),
+                };
                 if let Some(tab) = self.tabs.get_active_mut() {
-                    tab.cancel();
+                    tab.ask_target(keys);
                 }
+            }
+            Action::StartDownload => self.start_download(),
+            Action::CloseDownload => {
+                if let Some(browser) = self.tabs.get_active_mut().and_then(|tab| tab.browser.as_mut()) {
+                    browser.prompt = None;
+                }
+            }
+            // with no object open to close, the downloads that ended are what is put away
+            Action::ClosePreview if self.tabs.get_active_mut().is_some_and(|tab| tab.preview_mut().is_none()) => {
+                self.downloads.clear_ended();
             }
             // edit the cell under the cursor, if the session may write
             Action::EditCell => {
@@ -566,6 +595,36 @@ where
         }
     }
 
+    /// Stop what was asked for last: what the active tab is running, or the latest download
+    ///
+    /// Over a bucket's tree a download was asked for after the listing it is from, so it is stopped before that, and an
+    /// object being read before either. No other tab shows the downloads, so what it runs itself is stopped first.
+    fn cancel(&mut self) {
+        if let Some(tab) = self.tabs.get_active_mut() {
+            let browsing = tab.browser.is_some() && tab.form.is_none() && tab.waiting().is_none();
+            if browsing && (tab.stop_preview() || self.downloads.cancel_latest()) {
+                return;
+            }
+            if tab.cancel() {
+                return;
+            }
+        }
+        self.downloads.cancel_latest();
+    }
+
+    /// Start the download whose path was typed, its marks dropped, or say why it cannot be
+    fn start_download(&mut self) {
+        let Some(browser) = self.tabs.get_active_mut().and_then(|tab| tab.browser.as_mut()) else {
+            return;
+        };
+        let Some((picked, target, replace)) = browser.prompt.as_mut().and_then(|prompt| prompt.target()) else {
+            return;
+        };
+        browser.prompt = None;
+        browser.act(Action::DropMarks);
+        self.downloads.start(&self.shoal, &self.app_tx, picked, target, replace);
+    }
+
     /// Submit what the active tab's query box holds
     fn submit(&mut self) {
         if let Some(tab) = self.tabs.get_active_mut() {
@@ -610,9 +669,12 @@ where
             return;
         }
         self.query_focused = true;
-        // a cell half typed is closed, and a preview over the rows put away, since neither has the keys any more
+        // a cell or a download's path half typed is closed, and a preview over the rows put away, since neither has the keys any more
         if let Some(tab) = self.tabs.get_active_mut() {
             tab.rows_preview = None;
+            if let Some(browser) = &mut tab.browser {
+                browser.prompt = None;
+            }
             if let Some(grid) = &mut tab.grid {
                 grid.editor = None;
             }
@@ -706,7 +768,17 @@ where
     ///
     /// * `wanted` - The action
     fn bucket_key(&self, wanted: Action) -> Option<String> {
-        let bound = self.keymap.bindings(Context::Bucket).into_iter().find(|(action, _)| *action == wanted);
+        self.key_of(Context::Bucket, wanted)
+    }
+
+    /// The first key bound to an action in a context, as its keymap writes it
+    ///
+    /// # Arguments
+    ///
+    /// * `context` - The context
+    /// * `wanted` - The action
+    fn key_of(&self, context: Context, wanted: Action) -> Option<String> {
+        let bound = self.keymap.bindings(context).into_iter().find(|(action, _)| *action == wanted);
         bound.and_then(|(_, keys)| keys.into_iter().next())
     }
 
@@ -910,13 +982,14 @@ where
 
         // Render fixed chrome
         self.tabs_component.render(frame, chunks[0], &self.tabs);
-        // a cell being edited and a row being filled in are typed in as insert mode is
-        let typing = |tab: &Tab<S>| tab.editing() || (tab.form.is_some() && tab.rows_preview.is_none());
+        // a cell being edited, a download's path and a row being filled in are typed in as insert mode is
+        let typing = |tab: &Tab<S>| tab.editing() || tab.prompting() || (tab.form.is_some() && tab.rows_preview.is_none());
         let mode = match self.tabs.get_active().is_some_and(typing) {
             true => Mode::Insert,
             false => self.mode,
         };
-        self.status_bar.render(frame, chunks[4], mode);
+        self.downloads.sample();
+        self.status_bar.render(frame, chunks[4], mode, self.downloads.summary());
         // hang on to the query box's area so clicks on it can be spotted
         self.query_area = Some(chunks[1]);
         // draw the query box, which hands back where it put the cursor
@@ -955,8 +1028,22 @@ where
             match self.panes.get(&snap.id) {
                 Some(PaneKind::Content(tab_id)) => {
                     let tab_id = *tab_id;
+                    let mut area = snap.rect;
+                    // the downloads are under a bucket's tree, whichever tree they are from
+                    let browsing = |tab: &Tab<S>| tab.id == tab_id && tab.browser.is_some();
+                    if self.tabs.tabs.iter().any(browsing) {
+                        let height = self.downloads.height(area);
+                        let [tree, under] =
+                            Layout::vertical([Constraint::Fill(1), Constraint::Length(height)]).areas(area);
+                        if height > 0 {
+                            let cancel = self.key_of(Context::Normal, Action::Cancel);
+                            let clear = self.bucket_key(Action::ClosePreview);
+                            self.downloads.draw(frame, under, cancel.as_deref(), clear.as_deref());
+                        }
+                        area = tree;
+                    }
                     let tab = self.tabs.tabs.iter_mut().find(|t| t.id == tab_id);
-                    self.content_component.render(frame, snap.rect, tab);
+                    self.content_component.render(frame, area, tab);
                 }
                 None => {}
             }
@@ -1053,6 +1140,7 @@ where
                     tab.settle_drawn(sent, outcome);
                 }
             }
+            AppEvent::Downloaded { id, outcome } => self.downloads.settle(id, outcome),
             AppEvent::EditOutcome { tab_id, round, row, outcome } => {
                 // a tab closed since has nobody to tell
                 if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
@@ -1091,13 +1179,14 @@ where
         }
     }
 
-    /// Have the loop draw again shortly if any tab is running something, whose time moves with no event, the log is on
+    /// Have the loop draw again shortly if any tab is running something or a download is, whose time moves with no event, the log is on
     /// screen, whose lines come with none, or an image is, which the terminal may paint only once more is written
     ///
     /// It is an event like any other, so the loop waits on its channel alone, and an idle UI is sent none.
     fn tick(&mut self) {
         let unpainted = self.tabs.get_active_mut().and_then(|tab| tab.preview_mut()).is_some_and(|it| it.wants_a_frame());
-        let moving = unpainted || self.on_log() || self.tabs.tabs.iter().any(|tab| tab.elapsed().is_some());
+        let downloading = self.downloads.running() > 0;
+        let moving = unpainted || downloading || self.on_log() || self.tabs.tabs.iter().any(|tab| tab.elapsed().is_some());
         if self.ticking || !moving {
             return;
         }

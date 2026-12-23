@@ -369,7 +369,7 @@ impl Previewed {
 /// # Arguments
 ///
 /// * `error` - What it was refused with
-fn refusal(error: &Errors) -> String {
+pub(crate) fn refusal(error: &Errors) -> String {
     match error {
         Errors::Object { outcome, msg, .. } => format!("{outcome:?}: {msg}"),
         Errors::Server { code, msg, .. } => format!("{code:?}: {msg}"),

@@ -6,6 +6,7 @@
 use shoal::serde_json::Value;
 use shoal::shared::queries::parser::{self, ColumnInfo, TypeValidator};
 
+use super::typed::TypedText;
 use crate::keymap::Action;
 
 /// The value of a field as it is typed
@@ -17,10 +18,8 @@ pub struct ValueEditor {
     takes: String,
     /// What judges a value of the field's type
     validator: TypeValidator,
-    /// The text typed so far
-    text: String,
-    /// The cursor's place in it, in bytes
-    cursor: usize,
+    /// The text typed so far, and the cursor in it
+    typed: TypedText,
     /// Whether anything was typed, since text left alone changes nothing
     touched: bool,
     /// The value the text is, or why it is none the field's type can hold
@@ -51,8 +50,7 @@ impl ValueEditor {
                 false => info.type_name.clone(),
             },
             validator,
-            cursor: text.len(),
-            text,
+            typed: TypedText::new(text),
             touched: false,
             value: Ok(holds.unwrap_or(Value::Null)),
         }
@@ -73,7 +71,7 @@ impl ValueEditor {
     /// The text typed so far, and the cursor's place in it in bytes
     #[must_use]
     pub fn text(&self) -> (&str, usize) {
-        (&self.text, self.cursor)
+        (self.typed.text(), self.typed.cursor())
     }
 
     /// Whether anything was typed
@@ -109,8 +107,7 @@ impl ValueEditor {
     ///
     /// * `c` - The character
     pub fn type_char(&mut self, c: char) {
-        self.text.insert(self.cursor, c);
-        self.cursor += c.len_utf8();
+        self.typed.type_char(c);
         self.judge();
     }
 
@@ -120,26 +117,12 @@ impl ValueEditor {
     ///
     /// * `action` - The action to do
     pub fn edit(&mut self, action: Action) -> bool {
-        // the characters either side of the cursor
-        let before = self.text[..self.cursor].chars().next_back().map_or(0, char::len_utf8);
-        let after = self.text[self.cursor..].chars().next().map_or(0, char::len_utf8);
-        match action {
-            Action::CursorLeft => self.cursor -= before,
-            Action::CursorRight => self.cursor += after,
-            Action::CursorStart => self.cursor = 0,
-            Action::CursorEnd => self.cursor = self.text.len(),
-            Action::DeleteBefore if before > 0 => {
-                self.cursor -= before;
-                self.text.remove(self.cursor);
-                self.judge();
-            }
-            Action::DeleteAt if after > 0 => {
-                self.text.remove(self.cursor);
-                self.judge();
-            }
-            Action::DeleteBefore | Action::DeleteAt => {}
+        let Some(changed) = self.typed.edit(action) else {
             // this action is not of the text
-            _ => return false,
+            return false;
+        };
+        if changed {
+            self.judge();
         }
         true
     }
@@ -147,8 +130,8 @@ impl ValueEditor {
     /// Judge the text as it now stands, as something that was typed
     pub fn judge(&mut self) {
         self.touched = true;
-        self.value = typed_value(&self.text, self.validator)
-            .ok_or_else(|| format!("{} takes {}, which '{}' is not", self.field, self.takes, self.text));
+        self.value = typed_value(self.typed.text(), self.validator)
+            .ok_or_else(|| format!("{} takes {}, which '{}' is not", self.field, self.takes, self.typed.text()));
     }
 
     /// Give the field no value, in place of its text
@@ -167,8 +150,7 @@ impl ValueEditor {
 
     /// Drop the text, so what is typed next is not typed after what a null took the place of
     pub fn clear_text(&mut self) {
-        self.text.clear();
-        self.cursor = 0;
+        self.typed = TypedText::default();
     }
 }
 

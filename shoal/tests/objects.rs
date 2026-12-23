@@ -71,7 +71,9 @@ mod media {
 
 use media::{Media, MediaClient, Posters};
 
-/// Bytes that differ at every offset, so a byte read from the wrong place shows
+/// Bytes that differ from those any power of two away, so a range read from the wrong place shows
+///
+/// They repeated each 256 until item 500, whose stale range was the right one's twin.
 ///
 /// # Arguments
 ///
@@ -79,7 +81,7 @@ use media::{Media, MediaClient, Posters};
 /// * `seed` - What makes them this object's
 fn bytes(len: usize, seed: u8) -> Vec<u8> {
     (0..len)
-        .map(|at| (at as u8).wrapping_mul(31).wrapping_add(seed))
+        .map(|at| ((at as u32).wrapping_mul(0x9e37_79b1) >> 24) as u8 ^ seed)
         .collect()
 }
 

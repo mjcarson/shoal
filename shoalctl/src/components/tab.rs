@@ -37,6 +37,7 @@ mod browser;
 mod completion;
 mod content;
 mod deletes;
+mod download;
 mod edits;
 mod error;
 mod form;
@@ -46,12 +47,14 @@ mod preview;
 mod query_bar;
 mod round;
 mod running;
+mod typed;
 mod value;
 
 pub use browser::{BUCKET_PAUSE, Browser, Chosen, ListingState, SortBy};
 pub use completion::{CompletionMenu, CompletionState};
 pub use content::TabContent;
 pub use deletes::{DeleteState, Deletes};
+pub use download::{DownloadPrompt, Picked, PickedObject, PromptKeys};
 pub use edits::{CellEditor, Edit, EditOutcome, EditState, EditedRow, Edits, read_debug, select_row};
 pub use error::{ErrorBar, QueryError};
 pub use form::{Form, FormField};
@@ -59,7 +62,11 @@ pub use grid::{COLUMN_CAP, CellKind, Column, Grid, Note, Paging, SCAN_VIEW_ROWS,
 pub use log_view::LogView;
 pub use preview::{PREVIEW_BOUND, Preview, PreviewKeys, Previewed};
 pub use query_bar::{QueryLayout, QueryRow, TabQueryBar, layout_query};
+pub use typed::TypedText;
 pub use value::ValueEditor;
+pub(crate) use browser::{counted, cut_start};
+pub(crate) use preview::refusal;
+pub(crate) use running::{spinner, time as time_taken};
 
 /// What a tab is for
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1123,13 +1130,15 @@ impl<S: QuerySupport> Tab<S> {
     /// tab waiting for one only stops waiting, and says that it may still be applied. A cluster tab's operation
     /// is a write too, and is left as it is. Edits and deletes being sent are stopped waiting for before a scan is
     /// cancelled, and a row being filled in before either. An object being read is stopped before its bucket's listing.
-    pub fn cancel(&mut self) {
+    ///
+    /// Returns whether there was anything to stop.
+    pub fn cancel(&mut self) -> bool {
         // a row being filled in has the keys, so it is what is given up on: its preview, its insert, or itself
         if let Some(form) = &mut self.form {
             if self.rows_preview.take().is_none() && !form.stop_waiting() {
                 self.close_form();
             }
-            return;
+            return true;
         }
         // each edit nobody waits for any more is kept, saying so, and so is each row that may yet be deleted
         if let Some(grid) = &mut self.grid {
@@ -1137,18 +1146,15 @@ impl<S: QuerySupport> Tab<S> {
             if updates || grid.deletes.stop_waiting() {
                 let what = if updates { "updates" } else { "deletes" };
                 grid.say(format!("stopped waiting: the {what} may still be applied"), true);
-                return;
+                return true;
             }
         }
         // an object being read was asked for after the listing it is in, so it is given up on first
-        if !self.waiting
-            && let Some(preview) = self.browser.as_mut().and_then(|browser| browser.preview.as_mut())
-            && preview.stop()
-        {
-            return;
+        if self.stop_preview() {
+            return true;
         }
         if !self.waiting && !self.scan.running() {
-            return;
+            return false;
         }
         // how long it was waited for, which a scan waiting for its reader was not
         let after = self.elapsed().map_or_else(String::new, |ran| format!(" after {}", running::time(ran)));
@@ -1167,6 +1173,36 @@ impl<S: QuerySupport> Tab<S> {
             self.content.clone_from(&said);
         }
         self.cancelled = Some(said);
+        true
+    }
+
+    /// Stop the read of the object that is open, returning whether one was being read
+    ///
+    /// Nothing is stopped while the tab waits for another query, which was asked for after it.
+    pub fn stop_preview(&mut self) -> bool {
+        !self.waiting && self.preview_mut().is_some_and(Preview::stop)
+    }
+
+    /// The path of a download being typed over this tab's tree, if one is
+    pub(crate) fn prompt_mut(&mut self) -> Option<&mut DownloadPrompt> {
+        self.browser.as_mut()?.prompt.as_mut()
+    }
+
+    /// Whether the path of a download is being typed
+    #[must_use]
+    pub fn prompting(&self) -> bool {
+        self.browser.as_ref().is_some_and(|browser| browser.prompt.is_some())
+    }
+
+    /// Ask where to download what is marked in the tree, or what its cursor is on
+    ///
+    /// # Arguments
+    ///
+    /// * `keys` - The keys the prompt names
+    pub fn ask_target(&mut self, keys: PromptKeys) {
+        if let Some(browser) = &mut self.browser {
+            browser.prompt = browser.picked().map(|picked| DownloadPrompt::new(picked, keys));
+        }
     }
 
     /// How long this tab has waited for the answer, the total or the page it is running for, if it is
@@ -1522,12 +1558,16 @@ impl<S: QuerySupport> Tab<S> {
         }
     }
 
-    /// Do what an action does to the cell being edited, returning whether it does anything to it
+    /// Do what an action does to the cell or the path being edited, returning whether it does anything to it
     ///
     /// # Arguments
     ///
     /// * `action` - The action to do
     fn edit_text(&mut self, action: Action) -> bool {
+        // the path of a download is typed over a tree, which has no cells
+        if let Some(prompt) = self.prompt_mut() {
+            return prompt.edit(action);
+        }
         let Some(grid) = &mut self.grid else { return false };
         let Some(editor) = &mut grid.editor else { return false };
         // whatever was said of the text before is of other text

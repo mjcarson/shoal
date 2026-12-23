@@ -155,6 +155,7 @@ pub enum AppEvent<S: QuerySupport> {
     BucketPage { tab_id: Uuid, alive: Arc<AtomicBool>, objects: Result<Vec<ListedObject>, String>, state: ListingState },
     Previewed { tab_id: Uuid, sent: Uuid, outcome: Result<Previewed, String> },
     Drawn { tab_id: Uuid, sent: Uuid, outcome: Result<images::Drawn, String> },
+    Downloaded { id: Uuid, outcome: Result<(), String> },
     ClusterFrame { tab_id: Uuid, model: Result<cluster::ClusterModel, String> },
     Followed { tab_id: Uuid, op: Uuid, record: Result<(Vec<String>, bool), String> },
     EditOutcome { tab_id: Uuid, round: Uuid, row: u64, outcome: EditOutcome },
@@ -170,7 +171,7 @@ Terminal input, query results and the cluster tab's frames and outcomes arrive o
 Queries run as background tokio tasks and post results back tagged with the tab's `Uuid`, and with the query's own
 flag, so an answer to a query the tab has since replaced is dropped. While one runs, the rows before it stay up under
 ~~`Results (reading Movie...)`~~ `Results (reading Movie... ⠙ 3.2s)`. `Tick` is sent only while something runs, to
-[draw that time again](#what-a-tab-is-running), while [the log](#the-log) is on screen, whose lines come with no event, or until kitty has [painted an image](#images). A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
+[draw that time again](#what-a-tab-is-running) or a [download](#downloading-objects)'s progress, while [the log](#the-log) is on screen, whose lines come with no event, or until kitty has [painted an image](#images). A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
 (`shoalctl/src/tasks.rs`).
 
 Panes are managed by `ratatui-hypertile`, giving a tiling layout with multiple independent
@@ -247,7 +248,8 @@ background is seen:
 ```
 
 **`Ctrl-c` cancels it**, from the query box, the results or insert mode ([`Tab::cancel`](code:shoalctl/src/components/tab.rs::Tab::cancel)). An open
-completion menu takes the first `Ctrl-c` to close. It never quits, and does nothing in a tab that runs nothing.
+completion menu takes the first `Ctrl-c` to close. It never quits, and ~~does nothing in a tab that runs nothing~~ in a tab that
+runs nothing it cancels the latest [download](#downloading-objects), or does nothing if there is none.
 
 - **The node stops too.** The task that waits is ended where it is ([`ScanView::stop`](code:shoalctl/src/components/tab.rs::ScanView::stop)), which drops its query or its scan, and
   the client sends a `Cancel` for each query and page still owed ([F75](../features/client-cancel.md)). Closing the tab
@@ -257,7 +259,8 @@ completion menu takes the first `Ctrl-c` to close. It never quits, and does noth
   of the query before are said to be stale, and a cancelled aggregate shows no total.
 - **A scan waiting for you is not running.** One whose next page has not been asked for shows no spinner, and the time is of
   the page being waited for, not of the whole scan. `Ctrl-c` still ends it.
-- **An object being read is cancelled first**, and the listing of its bucket by the next `Ctrl-c`
+- **An object being read is cancelled first**, ~~and the listing of its bucket by the next `Ctrl-c`~~ then the latest
+  [download](#downloading-objects), then the listing of its bucket, a `Ctrl-c` each
   ([Previewing an object](#previewing-an-object)).
 - **A cluster tab's operation is not cancelled.** It is a write, and a cancel never stops a write.
 - **Nor is an `INSERT`, `UPDATE` or `DELETE`.** `Ctrl-c` stops waiting for it and says it may still be applied. A write
@@ -331,6 +334,7 @@ the only file that names a key.
 - in the query box: `completion` while its menu is open, `preview` while an operation waits to be sent, then `query_box`;
 - while a cell is edited: `cell_edit`;
 - while a row to insert is filled in, outside the query box: `form`;
+- while the path of a [download](#downloading-objects) is typed: `download`;
 - while the edits, the deletes or the insert of a tab's rows are previewed: `edit_preview`, then `normal`;
 - in insert mode, outside the query box: `insert`;
 - anywhere else: `grid` where the tab shows rows, `bucket` where it shows [a bucket's tree](#browsing-a-bucket), `cluster_tab` where it shows a cluster, then `normal`;
@@ -378,7 +382,7 @@ Over an answer's rows, these select. Vim's are Helix's ([`Grid::select`](code:sh
 | `Alt-;` | `Space e` | Swap the end of the selection that moves |
 | `Esc` | `Esc` | Leave select mode and drop the selection |
 
-Over a bucket's tree the keys are [its own](#browsing-a-bucket).
+Over a bucket's tree the keys are [its own](#browsing-a-bucket), and so are those of [a download's path](#downloading-objects).
 
 And these [edit](#editing-a-cell), [copy and delete](#inserting-and-deleting-rows):
 
@@ -946,7 +950,10 @@ genre-3/shelf-1/film-05713.png
 | `m` | `Space m` | Read more of a paused listing |
 | `J` / `K` / `PageDown` / `PageUp` | `PageDown` / `PageUp` | Scroll the object that is open by half its pane, or swap [an image](#images) for its metadata and back |
 | `f` | `Space f` | Read 64 KiB further into it |
-| `Esc` | `Esc` | Close it |
+| `Esc` | `Esc` | Close it, or with none open clear the downloads that ended |
+| `x` | `Space x` | Mark what is under the cursor to [download](#downloading-objects), or unmark it, and move down |
+| `X` | `Space X` | Drop every mark |
+| `D` | `Ctrl-d` | Download what is marked, or else what is under the cursor |
 
 - **One directory is shown at a time.** The first line says where it is, and how many objects are under it at any depth
   and their bytes. The last is the whole path under the cursor.
@@ -1015,6 +1022,55 @@ Since 2026-12-23 opening an object in the tree shows what `stat` answers of it a
 - **A refusal is shown by its name in the object's place**, such as `NotFound`, and the tree stays usable. Reading takes the
   `read` grant on the bucket, and listing it `scan`.
 - **`Ctrl-c` stops the read**, and closing the object does too.
+
+### Downloading objects
+
+Since 2026-12-23 `D` (`Ctrl-d` in the plain preset) over a bucket's tree downloads objects to files
+([`Downloads`](code:shoalctl/src/downloads.rs::Downloads)). It asks where to, under the tree, and what is running or has ended is listed there after:
+
+```text
+┌Download 102 objects, 111.4 KiB, to───────────────────────────────────────────────┐
+│./picked                                                                          │
+│a file there is skipped if it is the same and refused if not, ctrl-r replaces it  │
+│enter downloads, esc closes                                                       │
+└──────────────────────────────────────────────────────────────────────────────────┘
+┌Downloads (ctrl-c cancels the latest)─────────────────────────────────────────────┐
+│⠇ ./all  2634 of 10000 objects, 2.7 MiB of 10.4 MiB, 3.4 MiB/s, 2.0s left         │
+└──────────────────────────────────────────────────────────────────────────────────┘
+```
+
+While the path is typed, in both presets:
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Download |
+| `Ctrl-r` | Replace files that differ, or refuse to again |
+| `Esc` / `Ctrl-c` | Close it, and download nothing |
+| `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
+
+- **What is marked is downloaded, or else what is under the cursor.** A mark is on an object or a directory, and stays as you go
+  to other directories. The tree's first line says how many objects are marked and their bytes, one under a marked
+  directory counted once. Starting the download drops the marks.
+- **One object goes to the path itself**, or into it where it is a directory or ends in `/`. A directory's objects go under the
+  path by what follows the directory's own, and marked ones by what follows the deepest directory that holds them all.
+- **Only the path's last directory is made if it is missing**, so a path mistyped higher up is told. `~/` is your home.
+- **A tree still being read downloads what was read of it**, and the prompt says so.
+- **A file that is there and the same is skipped**: its length, then its CRC-64/NVME, are the object's. So a download run
+  again reads only what is missing. One that differs is refused, unless `Ctrl-r` said to replace it.
+- **A file is under its own name only once it is whole and its checksum is the object's.** Until then it is a
+  `.shoalctl-*.part` beside it. A cancel, a failure and quitting remove that, and leave the files already done.
+- **An object that changes while it is read is read again**, three times at most. One whose bytes do not match is refused.
+- **Nothing is written outside the path.** An object whose path has an empty part, a `.` or a `..` is refused by name
+  (`a//b`, `/a`, `a/`, `../a`), and so is one that would go through a link under the path. The rest are downloaded.
+- **One that is refused does not stop the others.** The first few are named under the download, and each is in
+  [the log](#the-log). A full disk ends the whole download.
+- **An object is never held whole.** It is read at most 4 MiB at a time ([`RANGE`](code:shoalctl/src/downloads.rs::RANGE)), and 8 objects at once
+  ([`AT_ONCE`](code:shoalctl/src/downloads.rs::AT_ONCE)), over all downloads together.
+- **A download outlives its tab and its query.** The status bar counts those running, in every tab. Quitting ends them.
+- **It is a read**, so a [session that may not write](#a-session-that-may-not-write) can do it, with the `read` grant on the bucket.
+
+A thousand posters, 1.0 MiB in all, took 0.3 s, and 0.1 s to be found there already (jove, 2026-12-23, one run by hand, the node
+and the UI in one debug build).
 
 ### Images
 
@@ -1133,6 +1189,9 @@ rows.
   wheel scrolls the tree and never the object. An
   ordered `SCAN <table> UNDER ..` pages a declared order's placement value the same way since
   [F169](../features/shql-ordered-scan.md), 200 entries or rows a page, uncompleted and undriven by hand too.
+- [A download](#downloading-objects) is one task, so its checksums take one core at most. Its files are not synced to disk
+  before it says they are done, and a shoalctl that is killed leaves its `.part` files. An object's content type, metadata and
+  times are not kept with its file.
 - [Images](#images) are PNG and JPEG alone. iTerm2 and Windows Terminal are untried. Inside tmux, asking the terminal what it
   draws turns `allow-passthrough` on for the pane, and it stays on after. Keys typed while the terminal is being asked, at most
   4 s, are lost.

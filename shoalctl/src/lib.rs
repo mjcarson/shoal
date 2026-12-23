@@ -57,6 +57,7 @@
 pub mod app;
 pub mod cli;
 pub mod components;
+pub mod downloads;
 pub mod guard;
 pub mod images;
 pub mod keymap;
@@ -140,6 +141,13 @@ pub enum AppEvent<S: QuerySupport> {
         sent: Uuid,
         /// The image, scaled to the pane it is for
         outcome: Result<images::Drawn, String>,
+    },
+    /// A download ended, whichever tab it was started from
+    Downloaded {
+        /// The download
+        id: Uuid,
+        /// Why it could not go on, if it could not
+        outcome: Result<(), String>,
     },
     /// What came of the update an edited row was sent
     EditOutcome {
