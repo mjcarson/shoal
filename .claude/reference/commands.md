@@ -280,6 +280,10 @@ cargo test -p shoal --test cluster_fixture -- --test-threads 6 stalled_copies_of
 # `shoal`'s tests take through a dev-dependency and `shoal-client-check` takes for a time key in a client-only build
 cargo test -p shoal --test sort_key_types --test sort_key_times --test shql
 cargo test -p shoal-proto --lib --features chrono -- sort_key time::
+# a composite partition key named by SHQL (Resolved #41): the parsed get held to the typed get's bytes with no engine, a key
+# in part refused by name, and the same rows off a live node of both table kinds
+cargo test -p shoal-client-check --no-default-features --test client_half -- composite
+cargo test -p shoal --test composite_partition_keys
 # a projection may leave its table's partition key out (Resolved #365): one of a payload alone and one of a sort key
 # alone answer gets in their partitions' order across shards, out of an archive and through SHQL. A projection that
 # marks its key is held to its row's by type, and `ShoalProjection` does not require `PartitionKeySupport`

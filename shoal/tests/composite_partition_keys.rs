@@ -12,7 +12,7 @@ use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::client::Errors;
 use shoal::shared::queries::{ConditionRefusal, ConditionalInsert};
-use shoal::shared::traits::RkyvSupport;
+use shoal::shared::traits::{QuerySupport, RkyvSupport};
 use shoal::storage::FileSystem;
 use shoal::tables::{
     EphemeralSortedTable, EphemeralUnsortedTable, PersistentSortedTable, PersistentUnsortedTable,
@@ -171,6 +171,15 @@ async fn answer_of<Q: Into<CompositeDbQueryKinds>>(
         panic!("the read failed: {}", error.msg());
     }
     Ok(response)
+}
+
+/// Bind a SHQL statement to the query it is, which the test means to be one
+///
+/// # Arguments
+///
+/// * `statement` - The statement
+fn parsed(statement: &str) -> CompositeDbQueryKinds {
+    CompositeDbClient::parse(statement).unwrap_or_else(|error| panic!("'{statement}' was refused: {}", error.message))
 }
 
 /// Read the rows a get finds, deserialized, in the order they were answered
@@ -407,6 +416,49 @@ macro_rules! sorted_round_trip {
             Ok(())
         }
     };
+}
+
+/// A `SELECT` naming every field of a composite key answers with the rows the typed get of the same
+/// keys does, on each kind of table and with sets crossed
+/// ([Resolved #41](../../docs/src/appendix/resolved/shql-composite-partition-key.md))
+#[tokio::test]
+async fn shql_reads_what_a_typed_get_reads() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (client, pool) = utils::start::<CompositeDb>(&temp_dir).await?;
+    // two consumers of two objects of two stripes, each a partition of its own
+    let mut stripes = Vec::new();
+    for (consumer, object, stripe) in [(1, 1, 1), (1, 1, 2), (1, 2, 1), (1, 2, 2), (2, 1, 1)] {
+        let row = Stripe { consumer, object, stripe, version: consumer * 100 + object * 10 + stripe, label: "x".into() };
+        client.send_one(row.clone()).await?;
+        stripes.push(row);
+    }
+    // a point on every field, in another order than they are declared in
+    let one = parsed("SELECT * FROM Stripe WHERE stripe = 2 AND consumer = 1 AND object = 1");
+    assert_eq!(rows_of!(&client, Stripe, one), vec![stripes[1].clone()]);
+    // sets crossed, one of whose keys, a stripe 3, no row has
+    let crossed = parsed("SELECT * FROM Stripe WHERE consumer = 1 AND object IN (2, 1) AND stripe IN (1, 2, 3)");
+    let keys = vec![(1, 2, 1), (1, 2, 2), (1, 2, 3), (1, 1, 1), (1, 1, 2), (1, 1, 3)];
+    let found = rows_of!(&client, Stripe, crossed);
+    assert_eq!(found.len(), 4);
+    assert_eq!(found, rows_of!(&client, Stripe, StripeGet::new(keys)));
+    // a filter beside the key still narrows what it reads
+    let held = parsed("SELECT * FROM Stripe WHERE consumer = 1 AND object IN (2, 1) AND stripe = 1 AND version = 121");
+    assert_eq!(rows_of!(&client, Stripe, held), vec![stripes[2].clone()]);
+    // and a sorted table's partitions, whole and past a sort key
+    for (aisle, item) in [(1, "bolts"), (1, "nuts"), (2, "bolts")] {
+        let row = Shelf { warehouse: "O'Hare".into(), aisle, item: item.into(), version: aisle };
+        client.send_one(row).await?;
+    }
+    let whole = parsed("SELECT * FROM Shelf WHERE aisle IN (1, 2) AND warehouse = 'O''Hare'");
+    let typed = ShelfGet::new(vec![("O'Hare".to_owned(), 1), ("O'Hare".to_owned(), 2)]);
+    let found = rows_of!(&client, Shelf, whole);
+    assert_eq!(found.len(), 3);
+    assert_eq!(found, rows_of!(&client, Shelf, typed));
+    let past = parsed("SELECT * FROM Shelf WHERE warehouse = 'O''Hare' AND aisle = 1 AND item > 'bolts'");
+    let past: Vec<String> = rows_of!(&client, Shelf, past).into_iter().map(|row: Shelf| row.item).collect();
+    assert_eq!(past, vec!["nuts".to_owned()]);
+    pool.exit()?;
+    Ok(())
 }
 
 unsorted_round_trip!(

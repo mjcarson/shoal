@@ -1,7 +1,9 @@
 //! Generate the traits and code for sorted tables
 
-use quote::{format_ident, quote};
+use quote::quote;
 use syn::Ident;
+
+use crate::composite_key;
 
 /// Extend a token stream with an update method for ShoalSortedTable
 ///
@@ -191,56 +193,14 @@ fn single_sort_select(field: &(syn::Ident, syn::Type)) -> proc_macro2::TokenStre
 ///
 /// * `fields` - The table's sort fields, in declaration order (ident, type)
 fn composite_sort_select(fields: &[(syn::Ident, syn::Type)]) -> proc_macro2::TokenStream {
-    // the fields' names, as a query types them and an error names them
-    let names: Vec<String> = fields.iter().map(|(ident, _)| ident.to_string()).collect();
-    // one list of points and one point for each field, in declaration order
-    let points: Vec<Ident> = (0..fields.len())
-        .map(|index| format_ident!("points_{}", index))
-        .collect();
-    let point: Vec<Ident> = (0..fields.len())
-        .map(|index| format_ident!("point_{}", index))
-        .collect();
-    // read each field's clause as points of its own type
-    let reads = fields.iter().enumerate().map(|(index, (_, ty))| {
-        let points = &points[index];
-        quote! {
-            let #points = ::shoal::shared::queries::parser::composite_sort_points::<#ty>(
-                clauses[#index],
-                FIELDS,
-                query,
-            )?;
-        }
-    });
-    // the innermost step pushes one key built from a point of every field
-    let mut cross = quote! {
-        keys.push((#(::std::clone::Clone::clone(#point)),*));
-    };
-    // and each field wraps it in a loop over its points, the last field innermost
-    for (points, point) in points.iter().zip(&point).rev() {
-        cross = quote! {
-            for #point in &#points {
-                #cross
-            }
-        };
-    }
+    // find each field's clause, and cross their points into every key they name together
+    let read = composite_key::read(composite_key::Kind::Sort, fields);
     quote! {
-        // the key's fields, in declaration order
-        const FIELDS: &[&str] = &[#(#names),*];
-        // find the clause naming each field; a query naming none of them wants every row
-        let Some(clauses) = ::shoal::shared::queries::parser::composite_sort_clauses(conditions, FIELDS, query)? else {
-            return Ok(::shoal::shared::queries::SortSelect::All);
-        };
-        // read each field's points, a range or a value its type cannot hold refused by name
-        #(#reads)*
-        // count the keys they name together, refused past the bound before any is built
-        let count = ::shoal::shared::queries::parser::check_sort_key_product(
-            &[#(#points.len()),*],
-            FIELDS,
-            query,
-        )?;
-        // and cross them into every key they name together
-        let mut keys = Vec::with_capacity(count);
-        #cross
-        Ok(::shoal::shared::queries::SortSelect::Keys(keys))
+        #read
+        // a query naming no field of the key wants every row
+        Ok(match keys {
+            Some(keys) => ::shoal::shared::queries::SortSelect::Keys(keys),
+            None => ::shoal::shared::queries::SortSelect::All,
+        })
     }
 }

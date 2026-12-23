@@ -95,6 +95,22 @@ pub struct Reading {
     pub level: u32,
 }
 
+/// A sorted table whose partitions are keyed by two fields
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalSortedTable, PartialEq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "DrillDb")]
+pub struct Shelf {
+    /// The warehouse
+    #[shoal(partition)]
+    pub warehouse: String,
+    /// The aisle in it
+    #[shoal(partition)]
+    pub aisle: u64,
+    /// The item, which orders an aisle's
+    #[shoal(sort)]
+    pub item: String,
+}
+
 /// The schema these tests open the UI for
 #[shoal::db(client)]
 pub struct DrillDb {
@@ -106,6 +122,8 @@ pub struct DrillDb {
     pub showing: PersistentSortedTable<Showing, FileSystem>,
     /// Readings, in the order they declare
     pub reading: PersistentUnsortedTable<Reading, FileSystem>,
+    /// What is on each aisle's shelves
+    pub shelf: PersistentSortedTable<Shelf, FileSystem>,
 }
 
 /// The columns of a film
@@ -305,6 +323,23 @@ async fn a_partition_key_is_selected() {
     ran(&app, "SELECT * FROM Credit WHERE person = 'O''Bannon'", "Credit");
 }
 
+/// A key of several fields is named whole from any of them, by the row's own values, for its partition and its next rows
+///
+/// SHQL could name no such key until [Resolved #41](../../docs/src/appendix/resolved/shql-composite-partition-key.md).
+#[tokio::test]
+async fn a_key_of_several_fields_is_named_whole() {
+    let query = "SELECT * FROM Reading WHERE site = 'north' AND sensor = 7 AND day = 20";
+    for on in ["site", "sensor", "day"] {
+        let mut app = over("Reading", &["day", "level", "site", "sensor"], &["20", "3", "\"north\"", "7"], on).await;
+        keys(&mut app, "fp");
+        ran(&app, query, "Reading");
+    }
+    // and beside a sort key, whose next rows are its partition's
+    let mut app = over("Shelf", &["warehouse", "aisle", "item"], &["\"O'Hare\"", "4", "\"bolts\""], "item").await;
+    keys(&mut app, "fn");
+    ran(&app, "SELECT * FROM Shelf WHERE warehouse = 'O''Hare' AND aisle = 4 AND item > 'bolts'", "Shelf");
+}
+
 /// The rows after a sorted row are its partition's past its sort key, as many as the statement it came from was held to
 #[tokio::test]
 async fn the_next_rows_are_past_the_sort_key_with_the_same_limit() {
@@ -361,8 +396,8 @@ async fn an_action_that_does_not_fit_is_not_offered() {
         ("Credit", &credit, &["\"a\"", "1"], "person", "p"),
         ("Credit", &credit, &["\"a\"", "1"], "year", "n"),
         ("Showing", &["cinema", "day", "screen"], &["\"a\"", "1", "2"], "day", ""),
-        ("Reading", &reading, &["\"a\"", "1", "2", "3"], "site", "o"),
-        ("Reading", &reading, &["\"a\"", "1", "2", "3"], "day", "o"),
+        ("Reading", &reading, &["\"a\"", "1", "2", "3"], "site", "po"),
+        ("Reading", &reading, &["\"a\"", "1", "2", "3"], "day", "po"),
         ("Reading", &reading, &["\"a\"", "1", "2", "3"], "level", ""),
     ];
     for (table, headers, row, on, fits) in cells {
@@ -401,8 +436,10 @@ async fn the_plain_preset_asks_the_same() {
 /// What SHQL has no words for, and what the answer does not show, is refused by name and opens nothing
 #[tokio::test]
 async fn what_shql_cannot_name_is_refused_by_name() {
-    let cells: [(&str, &[&str], &[&str], &str, &str, &str); 7] = [
-        ("Reading", &["site", "sensor", "day"], &["\"a\"", "1", "2"], "site", "fp", "keyed by several fields: site, sensor, day"),
+    let cells: [(&str, &[&str], &[&str], &str, &str, &str); 8] = [
+        // a key of several fields that the answer shows in part
+        ("Reading", &["site", "day"], &["\"a\"", "2"], "site", "fp", "does not show 'sensor'"),
+        ("Shelf", &["aisle", "item"], &["1", "\"a\""], "item", "fn", "does not show 'warehouse'"),
         ("Showing", &["cinema", "day", "screen"], &["\"a\"", "1", "2"], "day", "fn", "a sort key of several fields: day, screen"),
         // a projection of a sorted row without its partition, and of a declared order without all of it
         ("Credit", &["year"], &["1979"], "year", "fn", "does not show 'person'"),

@@ -1086,13 +1086,15 @@ the overlay lists the queries that this cell can be asked. For a row of `Credit`
   again. The tab it was asked from keeps its rows, its staged edits and its scan.
 - **`f n` reads as many rows as the statement its row came from**: the `LIMIT` that ran, whatever the query box has said since,
   and none where there was none, which reads the rest of the partition.
+- **A partition key of several fields is named whole** by `f p` and `f n`, from any of its fields, with the row's own values:
+  `SELECT * FROM MovieRelease WHERE year = 1999 AND month = 3 AND id = 603`. SHQL could name none until
+  [Resolved #41](../appendix/resolved/shql-composite-partition-key.md) (2026-12-23).
 - **`f o` starts at the row itself**, since `FROM` includes it, and hands out the order's entries: its placement, order and
   covered fields. `ROWS` added to the statement reads whole rows.
 - **The value is the one the row was shown with**, not one staged over it.
 - **What does not fit is not listed**, and pressed anyway it says why on the line under the rows and opens nothing. That is a
-  field of another role, a field the query needs that the answer does not show, and what SHQL has no words for: a partition
-  key of several fields ([item 41](../appendix/known-issues.md#41-shql-cannot-express-a-composite-partition-key)), the rows
-  past a sort key of several, and a list or a map in a `WHERE`.
+  field of another role, a field the query needs that the answer does not show, and what SHQL has no words for: ~~a partition
+  key of several fields,~~ the rows past a sort key of several, and a list or a map in a `WHERE`.
 
 ### Browsing a bucket
 

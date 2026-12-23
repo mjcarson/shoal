@@ -498,43 +498,10 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
         };
         // Build the partition key extraction every parse arm needs
         //
-        // a partition key is named by at most one condition, since the parser rejects a field
-        // constrained twice, so every partition this query reads comes from that one condition
+        // only the table's derive knows its partition fields' names and types, so it reads them, a
+        // composite key field by field (item 41)
         let partition_keys = quote! {
-            let partition_condition = parsed.conditions.iter()
-                .find(|c| {
-                    <#inner_type as ::shoal::shared::traits::TableSchemaSupport>::get_field_role(&c.field)
-                        == Some(::shoal::shared::queries::parser::FieldRole::Partition)
-                })
-                .ok_or_else(|| ::shoal::client::ShqlParseError::new(
-                    "Missing partition key in WHERE clause".to_string(),
-                    0,
-                    query.len(),
-                    query,
-                ))?;
-            // a partition is located by its exact key, so there is nothing to bound it with
-            let partition_values = partition_condition.as_values()
-                .ok_or_else(|| ::shoal::client::ShqlParseError::new(
-                    format!(
-                        "'{}' is a partition key and cannot be given a range. A partition is \
-                         located by its exact key, so name the ones to read with = or IN",
-                        partition_condition.field,
-                    ),
-                    partition_condition.field_start,
-                    partition_condition.field_end,
-                    query,
-                ))?;
-            let mut partition_keys = Vec::with_capacity(partition_values.len());
-            for found in partition_values {
-                let value = ::shoal::serde_json::from_value(found.value.clone())
-                    .map_err(|e| ::shoal::client::ShqlParseError::new(
-                        format!("Failed to deserialize partition key: {}", e),
-                        found.start,
-                        found.end,
-                        query,
-                    ))?;
-                partition_keys.push(value);
-            }
+            let partition_keys = <#inner_type>::shql_build_partition_keys(&parsed.conditions, query)?;
         };
 
         match table.kind {

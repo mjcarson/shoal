@@ -127,6 +127,29 @@ back as `>`, and ask for the same limit again — that is the next page, and it 
 its own rows rather than every row before it. That is what range predicates are for; see
 [F1](../features/sort-key-ranges.md).
 
+## Composite partition keys
+
+A table with several `#[shoal(partition)]` fields is read by naming every one of them, each with `=` or `IN`, in any
+order ([Resolved #41](../appendix/resolved/shql-composite-partition-key.md)):
+
+```sql
+SELECT * FROM MovieRelease WHERE year = 1999 AND month = 3 AND id = 603
+SELECT * FROM MovieRelease WHERE year = 1999 AND month IN (3, 4) AND id = 603
+```
+
+**`AND` across the fields of a key builds the key** rather than filtering what one named. Sets are crossed: the second
+query reads two partitions, and `IN` lists of three and four values on two fields read twelve. Their rows come back in the
+order the fields are declared, the last field's values changing first and each list in the order it was written.
+
+A key named in part is refused, naming the fields it lacks, since a partition is found by the hash of its whole key:
+
+```
+'month' is part of the composite partition key (year, month, id), which a query names by every one of its fields. A
+partition is located by its whole key: name 'month' too
+```
+
+So is a range on any of them, and more than `PARTITION_KEY_PRODUCT_LIMIT` (10,000) keys, counted before one is built.
+
 ## `AND`, `OR`, and `IN`
 
 One rule decides which connective is legal where: **`OR` and `IN` choose between values for a
@@ -227,11 +250,10 @@ literal := value | "[" [literal {"," literal}] "]" | "{" [string ":" literal {",
 - **`OR` only joins conditions on the same field,** cannot join a range at all, and **`AND`
   cannot constrain one field twice** unless the two conditions bound opposite ends of one range.
   See [`AND`, `OR`, and `IN`](#and-or-and-in) above.
-- **Composite partition keys are not reachable.** A table with several `#[shoal(partition)]`
-  fields has a tuple `PartitionKey`, and no SHQL literal can produce one. Such a table compiles
-  and every typed query reaches it
-  ([Resolved #92, #198](../appendix/resolved/composite-partition-key.md)); a SHQL query against it
-  is refused at the parse, though a [write](#writes) names every key field and reaches one ([item 41](../appendix/known-issues.md#41-shql-cannot-express-a-composite-partition-key)).
+- ~~**Composite partition keys are not reachable.** A table with several `#[shoal(partition)]`
+  fields has a tuple `PartitionKey`, and no SHQL literal can produce one.~~ Each field is named by a clause of its
+  own since [Resolved #41](../appendix/resolved/shql-composite-partition-key.md), [below](#composite-partition-keys).
+  There is still no tuple literal, so a list of whole keys that is not every pairing of its fields' values takes a query a key.
 - **No `ORDER BY`, `GROUP BY` or `JOIN`~~, or aggregates~~.** Since [F156](../features/shard-aggregates.md) a
   `SCAN` names aggregates: `SCAN COUNT(*), SUM(f), MIN(f), MAX(f), AVG(f) FROM <table> [WHERE <filter fields>]`,
   each page counting and folding its rows where they are, every field one marked `#[shoal(aggregate)]`, with no
@@ -558,7 +580,7 @@ of the last row of a page names where the next page starts. Across partitions th
 them in turn rather than globally, since rows are grouped by partition rather than interleaved.
 
 ~~A table with several `#[shoal(sort)]` fields cannot be narrowed this way at all — neither named
-nor bounded — for the same reason a composite partition key cannot be named: no SHQL literal is a
+nor bounded — for the same reason a composite partition key could not be named: no SHQL literal is a
 tuple (item 42).~~ A table with several `#[shoal(sort)]` fields is named by a point or a set of
 points on **every** one of them, in any order, and its key is built in the order the fields are
 declared ([Resolved #42](../appendix/resolved/sort-keys-of-any-type.md)): `WHERE movie = 1 AND
@@ -687,8 +709,9 @@ by `shoalctl/tests/completion.rs`.
 - A projection has to be a type the table declared. A name no table declared, or one belonging to
   another table, is a binding error rather than a query
   ([F2](../features/projections.md#what-it-does)).
-- Composite partition keys cannot be expressed, since no literal can produce a tuple. The table
-  itself works; only SHQL cannot name its key (item 41).
+- ~~Composite partition keys cannot be expressed, since no literal can produce a tuple.~~ A composite
+  partition key is named by points on every field, at most 10,000 keys a query
+  ([Resolved #41](../appendix/resolved/shql-composite-partition-key.md)).
 - ~~String literals have no escape syntax, so they cannot contain a single quote.~~ A quote is
   written twice inside a literal, so a row whose partition key holds an apostrophe is reachable
   ([Resolved #27](../appendix/resolved/shql-quote-escape.md)).
@@ -704,8 +727,8 @@ by `shoalctl/tests/completion.rs`.
 - ~~Composite sort keys cannot be expressed, for the same reason composite partition keys cannot
   (#42).~~ A composite sort key is named by points on every field
   ([Resolved #42](../appendix/resolved/sort-keys-of-any-type.md)), but not in part and not by a
-  range. Composite *partition* keys still cannot be named
-  ([#41](../appendix/known-issues.md#41-shql-cannot-express-a-composite-partition-key)).
+  range. ~~Composite *partition* keys still cannot be named.~~ So is a composite partition key
+  ([Resolved #41](../appendix/resolved/shql-composite-partition-key.md)).
 - ~~"Unknown field" can name a field that appears in the list of valid fields~~
   ([Resolved #28](../appendix/resolved/unknown-field-names-a-valid-one.md)).
 - Requires `serde::DeserializeOwned` on every field type.

@@ -455,6 +455,7 @@
   - [34. The request length prefix is unvalidated](appendix/resolved/unvalidated-length-prefix.md)
   - [36. A partial intent log buffer was written only when the shard's queue drained](appendix/resolved/staged-tail-deadline.md)
   - [38, 58, 88. The pool returned before its shards had bound](appendix/resolved/pool-readiness.md)
+  - [41. SHQL could not name a composite partition key](appendix/resolved/shql-composite-partition-key.md)
   - [42, 207. A sort key of any type but `String` did not compile, and SHQL could not name a composite one](appendix/resolved/sort-keys-of-any-type.md)
   - [43. The storage marker only guarded the default storage root](appendix/resolved/marker-every-root.md)
   - [44. A compaction discarded a damaged log's tail in silence](appendix/resolved/compaction-tail-loss.md)

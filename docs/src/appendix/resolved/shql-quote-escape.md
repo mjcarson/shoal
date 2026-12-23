@@ -88,8 +88,8 @@ adds two.
 
 ## Still open
 
-Nothing of this item. SHQL still cannot express a composite partition or sort key
-([Known Issues #41, #42](../known-issues.md#41-shql-cannot-express-a-composite-partition-key)).
+Nothing of this item. ~~SHQL still cannot express a composite partition or sort key.~~ It names both since
+[Resolved #41](shql-composite-partition-key.md) and [Resolved #42](sort-keys-of-any-type.md).
 
 ## Tests
 

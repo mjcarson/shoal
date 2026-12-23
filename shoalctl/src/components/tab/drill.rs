@@ -20,7 +20,7 @@ use crate::keymap::Action;
 pub enum Drill {
     /// Every row with this value of a filter field
     Filter,
-    /// The partition with this key
+    /// The partition with this row's key, every field of it
     Partition,
     /// The rows of this row's partition past its sort key
     NextRows,
@@ -90,11 +90,7 @@ impl Drill {
             let roles = if roles.is_empty() { "no role".to_owned() } else { format!("role {}", roles.join(" and ")) };
             return Err(format!("'{}' has {roles}: {needs}", info.name));
         }
-        // a SELECT names one partition field, and bounds one sort field
-        let keyed = names(columns, ColumnRole::Partition);
-        if matches!(self, Drill::Partition | Drill::NextRows) && keyed.len() > 1 {
-            return Err(format!("a SELECT cannot name a partition keyed by several fields: {}", keyed.join(", ")));
-        }
+        // a SELECT bounds one sort field
         let sorted = names(columns, ColumnRole::Sort);
         if self == Drill::NextRows && sorted.len() > 1 {
             return Err(format!("a SELECT cannot read past a sort key of several fields: {}", sorted.join(", ")));
@@ -156,24 +152,25 @@ impl Drill {
         let compared = |name: &str, by: &str| -> Result<String, String> {
             Ok(format!("{name} {by} {}", shown_literal::<S>(grid, number, table, name)?))
         };
-        let each = |wanted: &dyn Fn(&ColumnInfo) -> bool| -> Result<String, String> {
+        let each = |wanted: &dyn Fn(&ColumnInfo) -> bool, between: &str| -> Result<String, String> {
             let fields: Result<Vec<_>, _> =
                 columns.iter().filter(|info| wanted(info)).map(|info| compared(info.name, "=")).collect();
-            Ok(fields?.join(", "))
+            Ok(fields?.join(between))
         };
+        // a partition is named by every field of its key, whichever of them the cursor is on
+        let partition = || each(&|info| info.has_role(ColumnRole::Partition), " AND ");
         let cell = grid.columns[at].name.as_str();
         let query = match self {
             Drill::Filter => format!("SCAN {table} WHERE {}", compared(cell, "=")?),
-            Drill::Partition => format!("SELECT * FROM {table} WHERE {}", compared(cell, "=")?),
+            Drill::Partition => format!("SELECT * FROM {table} WHERE {}", partition()?),
             Drill::NextRows => {
-                // the one partition field there is, then the end of what was read of it
-                let partition = names(&columns, ColumnRole::Partition).concat();
+                // the row's partition, then the end of what was read of it
                 let limit = grid.limit.map_or_else(String::new, |limit| format!(" LIMIT {limit}"));
-                format!("SELECT * FROM {table} WHERE {} AND {}{limit}", compared(&partition, "=")?, compared(cell, ">")?)
+                format!("SELECT * FROM {table} WHERE {} AND {}{limit}", partition()?, compared(cell, ">")?)
             }
             Drill::Order => {
-                let under = each(&|info| info.has_role(ColumnRole::Place))?;
-                format!("SCAN {table} UNDER {under} FROM {}", each(&orders)?)
+                let under = each(&|info| info.has_role(ColumnRole::Place), ", ")?;
+                format!("SCAN {table} UNDER {under} FROM {}", each(&orders, ", ")?)
             }
         };
         // whatever else SHQL cannot take of it is said here, over the rows, rather than in a tab opened for nothing
