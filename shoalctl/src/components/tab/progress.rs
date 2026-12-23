@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthStr;
 use super::running;
 
 /// What stands between two figures of a line
-const BETWEEN: &str = " · ";
+pub(super) const BETWEEN: &str = " · ";
 
 /// What one page of a scan was, as its progress counts it
 #[derive(Debug, Clone)]
@@ -178,7 +178,7 @@ pub(super) fn count(many: u64, what: &str) -> String {
 /// # Arguments
 ///
 /// * `number` - The number
-fn grouped(number: u64) -> String {
+pub(super) fn grouped(number: u64) -> String {
     let digits = number.to_string();
     let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
     for (at, digit) in digits.chars().enumerate() {

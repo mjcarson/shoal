@@ -58,6 +58,7 @@ mod progress;
 mod query_bar;
 mod round;
 mod running;
+mod summary;
 mod typed;
 mod delete_objects;
 mod upload;
@@ -79,6 +80,7 @@ pub use log_view::LogView;
 pub use preview::{PREVIEW_BOUND, Preview, PreviewKeys, Previewed};
 pub use progress::{PageRead, Progress};
 pub use query_bar::{QueryLayout, QueryRow, TabQueryBar, layout_query};
+pub use summary::{Holds, Loaded, Number, Summary};
 pub use typed::TypedText;
 pub use upload::{UploadKeys, UploadPreview, UploadPrompt};
 pub use value::ValueEditor;
@@ -1756,6 +1758,22 @@ impl<S: QuerySupport> Tab<S> {
         } else {
             Paging::Cancelled
         }
+    }
+
+    /// What the selected rows come to in the cursor's column, while a selection of them is in view
+    ///
+    /// # Arguments
+    ///
+    /// * `width` - The columns there are to say it in, which only its figures are held to
+    pub fn summary_line(&mut self, width: usize) -> Option<String> {
+        // a row being filled in is drawn in place of the rows
+        if self.form.is_some() {
+            return None;
+        }
+        let paging = self.paging();
+        let grid = self.grid.as_mut()?;
+        let loaded = grid.loaded(paging);
+        Some(grid.summary()?.line(&loaded, width))
     }
 
     /// Whether nothing was typed or run here yet, so that a statement run here loses nothing

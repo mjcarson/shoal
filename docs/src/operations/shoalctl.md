@@ -402,6 +402,8 @@ And these select. Vim's are Helix's ([`Grid::select`](code:shoalctl/src/componen
 | `Alt-;` | `Space e` | Swap the end of the selection that moves |
 | `Esc` | `Esc` | Leave select mode and drop the selection, or with none go back to [the cells alone](#a-row-shown-whole) |
 
+What is selected is [summed](#a-selected-columns-summary) in the status bar.
+
 Over a bucket's tree the keys are [its own](#browsing-a-bucket), and so are those of [a download's path](#downloading-objects)
 and of [the schema's sidebar](#the-schemas-sidebar).
 
@@ -1053,6 +1055,30 @@ long count looked like a hang.~~ Since 2026-12-23 the total is drawn again at ea
 
 The figures above are of one shard of a debug build on jove, over 1,500,000 small rows. They show the display and measure nothing.
 
+### A selected column's summary
+
+Since 2026-12-23 a selection of more than the cell under the cursor is summed in the status bar, as a spreadsheet sums one
+([`Summary`](code:shoalctl/src/components/tab/summary.rs::Summary)). `C` selects a column, and `v`, `x` and `%` [the rest](#keys):
+
+```text
+ NORMAL   score, all 1,000 rows loaded, more to read · sum 4071.7 · mean 5.0706102 · least 0.1 · greatest 9.9 · 803 values · 197 nulls · 80 distinct
+ NORMAL   title, all 2,000 rows loaded, more to read · 2,000 values · 0 nulls · 2,000 distinct · least film 0 · greatest film 9995
+```
+
+- **It is of the rows loaded, and says so.** It reads nothing: `more to read` is a running scan's, and `not all read` one's that was
+  cancelled or refused. Rows [a long scan let go](#paging-a-scan) are in no figure and are counted as `let go`. A total of the whole
+  table is [an aggregate's](#an-aggregates-running-total).
+- **A selection over several columns is summed by the one the cursor is in**, which is named. Moving across a block reads each in turn.
+- **The figures go by the column's type.** A number has a sum, a mean, a least and a greatest, a string a least and a greatest,
+  and anything else, such as a time, an enum or a list, only its counts. A null is in none but its own count.
+- **A sum of whole numbers is exact.** One of floats is drawn to 12 digits and a mean to 8. A NaN makes a sum NaN and is neither end,
+  as in [a scan's aggregate](../features/shard-aggregates.md).
+- **It is of the values as they were read.** An edit counts once it is applied, and a deleted row no longer does.
+- **On a narrow terminal the last figures are left out whole**, an ellipsis in their place. Which rows it is of is never one of them.
+- **A frame costs nothing for it** while the selection and its rows are as they were
+  ([`Grid::summary`](code:shoalctl/src/components/tab/grid.rs::Grid::summary)). Folding a column of 10,000 rows, the most a scan's grid keeps, took
+  0.42 to 0.64 ms by its type (the median of 201, a release build on jove, 2026-12-23).
+
 ### The schema's sidebar
 
 Since 2026-12-23 `Space b` shows every table and bucket of the schema beside the results
@@ -1442,7 +1468,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ 35 tests, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ 14, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `drill.rs`, 8, `preview.rs`, ~~8~~ 17, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `summary.rs`, 7, `drill.rs`, 8, `preview.rs`, ~~8~~ 17, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -1487,6 +1513,8 @@ rows.
   ordered `SCAN <table> UNDER ..` pages a declared order's placement value the same way since
   [F169](../features/shql-ordered-scan.md), 200 entries or rows a page, uncompleted ~~and undriven by hand~~ too. All three were paged by hand
   to their ends on 2026-12-23, on a standalone node and on a cluster of three on one machine (jove), whose `openraft` was the published one, without Shoal's patches.
+- [A selection's summary](#a-selected-columns-summary) has no least or greatest of a time or an enum, whose text need not sort as
+  it does.
 - [A download](#downloading-objects) is one task, so its checksums take one core at most. Its files are not synced to disk
   before it says they are done, and a shoalctl that is killed leaves its `.part` files. An object's content type, metadata and
   times are not kept with its file.

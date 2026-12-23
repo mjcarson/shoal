@@ -24,6 +24,7 @@ use super::detail::{Detail, Expanded, RowsAs};
 use super::edits::{CellEditor, Edit, EditState, Edits};
 use super::laid::beside;
 use super::progress::{Progress, count};
+use super::summary::{Holds, Loaded, Summary};
 use super::value::ValueEditor;
 use crate::components::sidebar::described;
 use crate::keymap::Action;
@@ -78,6 +79,8 @@ pub struct Column {
     pub width: usize,
     /// Its type and its roles, empty for one that is no table's field
     pub described: String,
+    /// What its values are, by its type where a schema names it
+    pub holds: Holds,
 }
 
 impl Column {
@@ -91,7 +94,7 @@ impl Column {
         // a column starts as wide as its name, up to the cap
         let name = name.into();
         let width = width_of(&name, false).max(1);
-        Column { name, written, width, described: String::new() }
+        Column { name, written, width, described: String::new(), holds: Holds::Unknown }
     }
 }
 
@@ -172,6 +175,19 @@ struct Spot {
     column: usize,
 }
 
+/// What a summary was folded from, which it is kept for as long as nothing in this changes
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Folded {
+    /// The rows selected, by their numbers
+    rows: RangeInclusive<u64>,
+    /// The column's place
+    column: usize,
+    /// How many times the text of a row had changed
+    revision: u64,
+    /// How many of the rows held were deleted
+    gone: u64,
+}
+
 /// An answer's rows as cells under a cursor
 ///
 /// Rows are named by their number from the answer's first, let go or not, so a cursor, a selection
@@ -214,6 +230,10 @@ pub struct Grid {
     expanded: Expanded,
     /// How many times a row has been formatted, over every frame
     pub formatted: u64,
+    /// The summary of the selection, and what it was folded from
+    summary: Option<(Folded, Summary)>,
+    /// How many times a selection has been folded into a summary, over every frame
+    pub folded: u64,
     /// The table the rows are of, if they are a table's
     pub table: Option<String>,
     /// The `LIMIT` of the statement the rows answer, if it had one
@@ -257,6 +277,8 @@ impl Grid {
             detail: Detail::default(),
             expanded: Expanded::default(),
             formatted: 0,
+            summary: None,
+            folded: 0,
             table: None,
             limit: None,
             edits: Edits::default(),
@@ -288,6 +310,7 @@ impl Grid {
             // a projection has fewer columns than its table, so each is found by its name
             if let Some(column) = self.columns.iter_mut().find(|column| column.name == info.name) {
                 column.described = described(&info);
+                column.holds = Holds::of(&info);
             }
         }
         self
@@ -540,6 +563,44 @@ impl Grid {
                 Some(SelectedRow { number, key: self.row_key(number), values })
             })
         })
+    }
+
+    /// What the selected rows come to in the cursor's column, if more than the cell under the cursor is selected
+    ///
+    /// It is folded again only once the selection, a row in it or the rows deleted change, so a frame that changes none
+    /// of them costs nothing for it. An aggregate's total has none, since it is no column of a table's rows.
+    pub fn summary(&mut self) -> Option<&Summary> {
+        let selection = self.selection().filter(|selection| selection.shape != Shape::Cell && !self.total)?;
+        let from = Folded {
+            rows: selection.rows,
+            column: self.cursor.column,
+            revision: self.revision,
+            gone: self.deletes.gone(self.first()),
+        };
+        if self.summary.as_ref().is_none_or(|(of, _)| *of != from) {
+            let column = self.columns.get(from.column)?;
+            // a deleted row is still drawn, and is no longer one of the table's
+            let cells = from
+                .rows
+                .clone()
+                .filter(|number| !self.deletes.deleted(*number))
+                .filter_map(|number| self.row(number)?.get(from.column).map(String::as_str));
+            let summary = Summary::fold(column, cells);
+            self.folded += 1;
+            self.summary = Some((from, summary));
+        }
+        self.summary.as_ref().map(|(_, summary)| summary)
+    }
+
+    /// The rows held, as a summary of some of them says
+    ///
+    /// # Arguments
+    ///
+    /// * `paging` - Whether more rows will come
+    #[must_use]
+    pub fn loaded(&self, paging: Paging) -> Loaded {
+        let rows = (self.rows.len() as u64).saturating_sub(self.deletes.gone(self.first()));
+        Loaded { rows, dropped: self.dropped, paging }
     }
 
     /// Put the cursor on a cell, growing the selection in select mode and dropping it otherwise

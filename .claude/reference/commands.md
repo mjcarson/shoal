@@ -2460,6 +2460,8 @@ cargo test -p shoalctl --test scan_pages
 # parts are unit tests
 cargo test -p shoalctl --test scan_view
 cargo test -p shoalctl --lib progress
+# a selected column's summary (2026-12-23): its folds, and what the status bar says it is of, over the listener of `edits`
+cargo test -p shoalctl --test summary
 cargo test -p shoal-proto --features shql-complete,chrono --lib time::types
 # O177's A/B: the commit before (3504e64e) against O177 (0ac92531), both built as one codegen unit
 # (CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_TARGET_DIR=target-cgu1 in each worktree, one after the other) in

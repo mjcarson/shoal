@@ -50,6 +50,16 @@ impl Deletes {
         self.at(row) == Some(&DeleteState::Deleted)
     }
 
+    /// How many rows were deleted, from one on
+    ///
+    /// # Arguments
+    ///
+    /// * `first` - The number of the first row counted, those before it no longer held
+    #[must_use]
+    pub fn gone(&self, first: u64) -> u64 {
+        self.rows.range(first..).filter(|(_, state)| **state == DeleteState::Deleted).count() as u64
+    }
+
     /// Mark rows as sent, returning the round their outcomes come under
     ///
     /// # Arguments

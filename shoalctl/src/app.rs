@@ -1374,7 +1374,6 @@ where
             }
             false => self.transfers.summary(),
         };
-        self.status_bar.render(frame, chunks[4], mode, transfers);
         // hang on to the query box's area so clicks on it can be spotted
         self.query_area = Some(chunks[1]);
         // draw the query box, which hands back where it put the cursor
@@ -1384,6 +1383,11 @@ where
         // draw whatever went wrong with that query under it
         self.error_bar
             .render(frame, chunks[2], self.tabs.get_active());
+        // what is selected comes to is said beside the mode, in the room the transfers leave
+        let room = self.status_bar.room(chunks[4].width, mode, transfers.as_deref());
+        let active = self.tabs.active;
+        let summary = self.tabs.tabs.get_mut(active).and_then(|tab| tab.summary_line(room));
+        self.status_bar.render(frame, chunks[4], mode, summary, transfers);
 
         // Compute pane rectangles for the content section
         self.hypertile.compute_layout(chunks[3]);
