@@ -9,7 +9,10 @@ use crossterm::event::{
 use futures::StreamExt;
 use kanal::{AsyncReceiver, AsyncSender};
 use ratatui::backend::Backend;
+use ratatui::layout::{Direction, Position, Rect};
+use ratatui::style::Color;
 use ratatui::{DefaultTerminal, Frame, Terminal};
+use ratatui_hypertile::raw::Node;
 use ratatui_hypertile::{Hypertile, HypertileAction, PaneId};
 use shoal::client::{Errors, ListedObject, Shoal, ShoalResponse};
 use shoal::shared::protocol::error::ErrorCode;
@@ -21,7 +24,7 @@ use uuid::Uuid;
 
 use crate::AppEvent;
 use crate::components::{
-    CompletionMenu, DeleteKeys, ErrorBar, HelpOverlay, ListingState, Preview, PreviewKeys, PromptKeys, QueryError, StatusBar, Tab, TabContent, TabKind,
+    CompletionMenu, DeleteKeys, ErrorBar, HelpOverlay, ListingState, Preview, PreviewKeys, PromptKeys, QueryError, Sidebar, SidebarKeys, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState, UploadKeys,
 };
 use crate::guard::{Access, WriteKind};
@@ -35,6 +38,9 @@ use crate::transfers::Transfers;
 /// How long is left between two frames of what is running, whose spinner and time are drawn again each, and of the
 /// log, whose lines come with no event
 const TICK: Duration = Duration::from_millis(100);
+
+/// The share of the width the schema's sidebar has until it is resized
+const SIDEBAR_RATIO: f32 = 0.3;
 
 /// The result of a query execution
 pub enum QueryResult<S: QuerySupport> {
@@ -65,6 +71,8 @@ pub enum Mode {
 enum PaneKind {
     /// A results/content pane tied to a specific tab
     Content(Uuid),
+    /// The schema's sidebar, of which there is one at most
+    Sidebar,
 }
 
 /// Say what a write that worked did
@@ -181,6 +189,16 @@ pub struct App<S: QuerySupport + Send + Sync> {
     panes: HashMap<PaneId, PaneKind>,
     /// The hypertile pane ID for the currently focused content pane
     focused_content_pane: PaneId,
+    /// The schema, as its sidebar lists it
+    pub sidebar: Sidebar,
+    /// The pane the sidebar is in, while it is shown
+    sidebar_pane: Option<PaneId>,
+    /// The share of the width the sidebar has, or had when it was last hidden
+    sidebar_ratio: f32,
+    /// Whether the sidebar has the keys, which the query box then has not
+    pub sidebar_focused: bool,
+    /// The colour of the sidebar's border while it is focused, which is the results'
+    sidebar_border: Color,
 }
 
 impl<S: QuerySupport + Sync + Send> App<S>
@@ -256,6 +274,7 @@ where
         let mut panes = HashMap::new();
         panes.insert(content_pane, PaneKind::Content(first_tab_id));
         // the results are bordered in the accent where the session can write
+        let sidebar_border = access.accent().unwrap_or(Color::Cyan);
         let content_component = match access.accent() {
             Some(accent) => TabContent::new().bordered(accent),
             None => TabContent::new(),
@@ -289,6 +308,11 @@ where
             hypertile,
             panes,
             focused_content_pane: content_pane,
+            sidebar: Sidebar::of::<S>(),
+            sidebar_pane: None,
+            sidebar_ratio: SIDEBAR_RATIO,
+            sidebar_focused: false,
+            sidebar_border,
         }
     }
 
@@ -354,6 +378,9 @@ where
                 MouseEventKind::Down(MouseButton::Left) => {
                     self.handle_click(mouse.column, mouse.row);
                 }
+                // the wheel moves what is under it
+                MouseEventKind::ScrollUp if self.over_sidebar(mouse.column, mouse.row) => self.sidebar.move_cursor(-3),
+                MouseEventKind::ScrollDown if self.over_sidebar(mouse.column, mouse.row) => self.sidebar.move_cursor(3),
                 MouseEventKind::ScrollUp => self.tabs.scroll(-3, 0),
                 MouseEventKind::ScrollDown => self.tabs.scroll(3, 0),
                 MouseEventKind::ScrollLeft => self.tabs.scroll(0, -3),
@@ -430,6 +457,11 @@ where
     ///
     /// * `c` - The character
     fn type_char(&mut self, c: char) {
+        // the sidebar's filter, while it has the keys
+        if self.sidebar_focused {
+            self.sidebar.type_char(c);
+            return;
+        }
         let Some(tab) = self.tabs.get_active_mut() else { return };
         // the row being filled in, unless the query box has the focus
         if !self.query_focused
@@ -456,6 +488,10 @@ where
 
     /// Where a key pressed now would be pressed, innermost first
     pub fn contexts(&self) -> Vec<Context> {
+        // the sidebar takes every key, as text is typed in it
+        if self.sidebar_focused {
+            return vec![Context::Sidebar];
+        }
         let tab = self.tabs.get_active();
         let mut contexts = Vec::new();
         if self.query_focused {
@@ -513,6 +549,10 @@ where
     ///
     /// * `action` - The action to do
     pub fn perform(&mut self, action: Action) {
+        // the sidebar moves, folds and filters before any tab does
+        if self.sidebar_focused && self.sidebar.act(action) {
+            return;
+        }
         match action {
             // the keys were forgotten as this was resolved
             Action::CancelKeys => {}
@@ -521,6 +561,12 @@ where
             // move between the query box and what is under it
             Action::FocusQuery => self.focus_query(),
             Action::LeaveQueryBox => self.blur_query(),
+            // show the schema and go to it, or put it away
+            Action::ToggleSidebar if self.sidebar_pane.is_some() => self.hide_sidebar(),
+            Action::ToggleSidebar | Action::FocusSidebar => self.focus_sidebar(),
+            // back to the results, the filter having nothing left to clear
+            Action::LeaveSidebar | Action::ClearFilter => self.sidebar_focused = false,
+            Action::OpenEntry => self.open_entry(),
             // switch between modes
             Action::EnterInsert => self.mode = Mode::Insert,
             Action::LeaveInsert => self.mode = Mode::Normal,
@@ -787,8 +833,8 @@ where
 
     /// Resize the focused content pane by the given delta.
     ///
-    /// Positive delta grows the pane; negative shrinks it. This does nothing until a second
-    /// content pane exists to take the space from, since the query bar is no longer tiled.
+    /// Positive delta grows the pane; negative shrinks it. This does nothing until the schema's sidebar is
+    /// shown to take the space from, since the query bar is no longer tiled.
     ///
     /// # Arguments
     ///
@@ -796,6 +842,96 @@ where
     fn resize_focused_pane(&mut self, delta: f32) {
         self.hypertile
             .apply_action(HypertileAction::ResizeFocused { delta });
+    }
+
+    /// Whether a place on the screen is in the schema's sidebar
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - The column
+    /// * `y` - The row
+    fn over_sidebar(&self, x: u16, y: u16) -> bool {
+        self.sidebar_area().is_some_and(|area| area.contains(Position::new(x, y)))
+    }
+
+    /// Where the schema's sidebar was drawn last, while it is shown
+    fn sidebar_area(&self) -> Option<Rect> {
+        self.sidebar_pane.and_then(|pane| self.hypertile.pane_rect(pane))
+    }
+
+    /// Lay the panes out anew, the content pane still the one that is resized
+    ///
+    /// # Arguments
+    ///
+    /// * `root` - The panes
+    fn lay_out(&mut self, root: Node) {
+        // the tree holds the content pane and at most the sidebar's, so neither is refused
+        let laid = self.hypertile.set_root(root);
+        let focused = self.hypertile.focus_pane(self.focused_content_pane);
+        debug_assert!(laid.is_ok() && focused.is_ok(), "the panes could not be laid out");
+        // an image is drawn anew where its pane is now
+        self.tabs.tabs.iter_mut().filter_map(Tab::preview_mut).for_each(Preview::cleared);
+    }
+
+    /// Show the schema's sidebar beside the results, if it is not shown
+    fn show_sidebar(&mut self) {
+        if self.sidebar_pane.is_some() {
+            return;
+        }
+        let pane = self.hypertile.state_mut().allocate_pane_id();
+        self.panes.insert(pane, PaneKind::Sidebar);
+        self.sidebar_pane = Some(pane);
+        // on the left, everything there was on its right
+        let root = Node::Split {
+            direction: Direction::Horizontal,
+            ratio: self.sidebar_ratio,
+            first: Box::new(Node::Pane(pane)),
+            second: Box::new(self.hypertile.root().clone()),
+        };
+        self.lay_out(root);
+    }
+
+    /// Put the schema's sidebar away, keeping its filter, its width and what is unfolded
+    fn hide_sidebar(&mut self) {
+        self.sidebar_focused = false;
+        let Some(pane) = self.sidebar_pane.take() else { return };
+        self.panes.remove(&pane);
+        // it is always the first of the outermost split
+        if let Node::Split { ratio, second, .. } = self.hypertile.root().clone() {
+            self.sidebar_ratio = ratio;
+            self.lay_out(*second);
+        }
+    }
+
+    /// Go to the schema's sidebar, showing it if it is hidden
+    fn focus_sidebar(&mut self) {
+        self.show_sidebar();
+        self.blur_query();
+        self.put_away();
+        self.sidebar_focused = true;
+    }
+
+    /// Open what the sidebar's cursor is on: in the active tab if nothing was done there yet, or else in one of its own
+    ///
+    /// A statement that lacks a value is left in the query box for it to be typed.
+    fn open_entry(&mut self) {
+        let Some(opened) = self.sidebar.under_cursor() else { return };
+        // no result, edit or running query is lost to it
+        if !self.tabs.get_active().is_some_and(Tab::untouched) {
+            self.tabs.add_tab();
+        }
+        self.sync_focused_pane_tab();
+        let Some(tab) = self.tabs.get_active_mut() else { return };
+        tab.label = opened.label;
+        tab.query = opened.query;
+        tab.query_cursor = opened.cursor;
+        self.sidebar_focused = false;
+        if opened.runs {
+            self.blur_query();
+            self.submit();
+        } else {
+            self.focus_query();
+        }
     }
 
     /// Whether the active tab shows the log
@@ -810,7 +946,14 @@ where
             return;
         }
         self.query_focused = true;
-        // a cell or a transfer's path half typed is closed, and a preview over the rows put away, since neither has the keys any more
+        self.sidebar_focused = false;
+        self.put_away();
+        // show what could be typed at the cursor without waiting for a keystroke
+        self.tabs.refresh_completions();
+    }
+
+    /// Close a cell or a transfer's path half typed, and put a preview over the rows away, since neither has the keys any more
+    fn put_away(&mut self) {
         if let Some(tab) = self.tabs.get_active_mut() {
             tab.rows_preview = None;
             if let Some(browser) = &mut tab.browser {
@@ -823,8 +966,6 @@ where
                 grid.editor = None;
             }
         }
-        // show what could be typed at the cursor without waiting for a keystroke
-        self.tabs.refresh_completions();
     }
 
     /// Unfocus the query box, putting away any completions it was showing
@@ -1055,8 +1196,8 @@ where
 
     /// Handle a mouse click event
     ///
-    /// Checks if the click is on a tab, the add button, or the query box.
-    /// Clicking on the query box focuses it, clicking elsewhere unfocuses it.
+    /// Checks if the click is on a tab, the add button, the schema's sidebar or the query box.
+    /// Clicking on the query box or the sidebar focuses it, clicking elsewhere unfocuses it.
     /// Mouse clicks work in any mode.
     ///
     /// # Arguments
@@ -1077,7 +1218,14 @@ where
                 return;
             }
         }
-        // Click was outside the query box, unfocus it
+        // a click on the sidebar goes to it, and to the line clicked
+        if let Some(area) = self.sidebar_area().filter(|area| area.contains(Position::new(x, y))) {
+            self.focus_sidebar();
+            self.sidebar.click(area, y);
+            return;
+        }
+        // Click was outside the query box and the sidebar, unfocus them
+        self.sidebar_focused = false;
         self.blur_query();
 
         // check if the click was on the add button
@@ -1126,9 +1274,9 @@ where
 
         // Render fixed chrome
         self.tabs_component.render(frame, chunks[0], &self.tabs);
-        // a cell being edited, a transfer's path and a row being filled in are typed in as insert mode is
+        // a cell being edited, a transfer's path, a row being filled in and the sidebar's filter are typed in as insert mode is
         let typing = |tab: &Tab<S>| tab.editing() || tab.prompting() || tab.uploading_from() || (tab.form.is_some() && tab.rows_preview.is_none());
-        let mode = match self.tabs.get_active().is_some_and(typing) {
+        let mode = match self.sidebar_focused || self.tabs.get_active().is_some_and(typing) {
             true => Mode::Insert,
             false => self.mode,
         };
@@ -1195,6 +1343,15 @@ where
                     }
                     let tab = self.tabs.tabs.iter_mut().find(|t| t.id == tab_id);
                     self.content_component.render(frame, area, tab);
+                }
+                Some(PaneKind::Sidebar) => {
+                    // its foot names the keys as the user has them bound
+                    let keys = SidebarKeys {
+                        open: self.key_of(Context::Sidebar, Action::OpenEntry),
+                        unfold: self.key_of(Context::Sidebar, Action::UnfoldEntry),
+                        leave: self.key_of(Context::Sidebar, Action::ClearFilter),
+                    };
+                    self.sidebar.draw(frame, snap.rect, self.sidebar_border, self.sidebar_focused, &keys);
                 }
                 None => {}
             }

@@ -134,8 +134,9 @@ The cluster tab below is still here, and is the same model those commands wait o
                     ┌────────────┬───┴────────┬────────────────┐
                     ▼            ▼            ▼                ▼
                 tab bar      query bar    error box    ratatui-hypertile panes
-                          └── completion                └── TabState per pane
-                                 menu                       └── content
+                          └── completion                ├── TabState per pane
+                                 menu                       │      └── content
+                                                            └── the schema's sidebar
 ```
 
 The tab bar, query bar, error box, and status bar are fixed chrome laid out by `App::render`;
@@ -340,6 +341,7 @@ the only file that names a key.
 - while the files of an upload are previewed: `upload_preview`, then `normal`;
 - while the objects of a [delete](#deleting-objects) are previewed: `delete_preview`, then `normal`;
 - while the edits, the deletes or the insert of a tab's rows are previewed: `edit_preview`, then `normal`;
+- in [the schema's sidebar](#the-schemas-sidebar): `sidebar` alone, since every character is typed into its filter;
 - in insert mode, outside the query box: `insert`;
 - anywhere else: `grid` where the tab shows rows, `bucket` where it shows [a bucket's tree](#browsing-a-bucket), `cluster_tab` where it shows a cluster, then `normal`;
 - `sequence`, while a binding of more than one key waits for its next.
@@ -363,7 +365,8 @@ Outside the query box:
 | `-` | `Ctrl-w` | Close the tab, and shoalctl with its last |
 | `i` | `Insert` | Enter insert mode, where no key does anything yet but `Esc`. ~~Anywhere outside the query box~~ Where no rows are shown: over rows, `i` [edits a cell](#editing-a-cell) |
 | `o` | `Ctrl-n` | [Fill in a new row](#inserting-and-deleting-rows) |
-| `[` / `]` | `[` / `]` | Shrink or grow the focused content pane by 5% |
+| `[` / `]` | `[` / `]` | Shrink or grow the focused content pane by 5%, once [the sidebar](#the-schemas-sidebar) is beside it |
+| `Tab` | `Tab` | Go to [the schema's sidebar](#the-schemas-sidebar), showing it if it is hidden |
 | `Ctrl-c` | `Ctrl-c` | Cancel [what the tab is running](#what-a-tab-is-running), in insert mode too |
 | `q` | `Ctrl-q` | Quit, once any [upload](#uploading-objects) has cleaned up. Again, quit at once |
 | `Space q` | `Space q` | Focus the query box |
@@ -372,6 +375,7 @@ Outside the query box:
 | `Space p` | `Space p` | Close the tab |
 | `Space c` | `Space c` | Open a cluster tab ([below](#the-cluster-tab)) |
 | `Space l` | `Space l` | Go to [the log](#the-log), opening its tab if there is none |
+| `Space b` | `Space b` | Show [the schema's sidebar](#the-schemas-sidebar) and go to it, or hide it |
 
 Over an answer's rows, these select. Vim's are Helix's ([`Grid::select`](code:shoalctl/src/components/tab/grid.rs::Grid::select)):
 
@@ -386,7 +390,8 @@ Over an answer's rows, these select. Vim's are Helix's ([`Grid::select`](code:sh
 | `Alt-;` | `Space e` | Swap the end of the selection that moves |
 | `Esc` | `Esc` | Leave select mode and drop the selection |
 
-Over a bucket's tree the keys are [its own](#browsing-a-bucket), and so are those of [a download's path](#downloading-objects).
+Over a bucket's tree the keys are [its own](#browsing-a-bucket), and so are those of [a download's path](#downloading-objects)
+and of [the schema's sidebar](#the-schemas-sidebar).
 
 And these [edit](#editing-a-cell), [copy and delete](#inserting-and-deleting-rows):
 
@@ -931,6 +936,49 @@ answer with no rows in it, is still scrolled by its lines.
 - **A scan's next page is asked for once**, however often the cursor is sent past the last row before it
   comes. The rows of the query before stay up, the title saying what is being read, until its first page.
 
+### The schema's sidebar
+
+Since 2026-12-23 `Space b` shows every table and bucket of the schema beside the results
+([`Sidebar`](code:shoalctl/src/components/sidebar.rs::Sidebar)). It is hidden until then.
+
+```text
+┌Schema────────────────────────────┐
+│filter: keyw                      │
+│▸ MovieByKeyword                  │
+│▾ Movie                           │
+│   keywords              Vec<Strin│
+│SCAN MovieByKeyword               │
+│enter opens, right more, esc out  │
+└──────────────────────────────────┘
+```
+
+| Key | Action |
+| --- | --- |
+| Any character, or a paste | Filter by it |
+| `Up` / `Down` | Move to the previous or next line |
+| `Right` / `Left` | Show or hide what the table holds |
+| `Enter` | Open what is under the cursor |
+| `Backspace` | Delete the filter's last character |
+| `Esc` | Clear the filter, or with none leave the sidebar |
+| `Tab` | Leave the sidebar, its filter kept |
+| `Ctrl-c` | Cancel [what the tab is running](#what-a-tab-is-running) |
+
+The keys are the same in both presets. A click goes to a line, and the wheel moves the cursor.
+
+- **It asks the server nothing.** It lists what the client was built with, so it cannot disagree with what a query is
+  bound to. The two tables [a bucket generates](../features/bucket-schema.md) are not listed, since no query reaches them.
+- **A table holds** a line for each column, with its type (`?` after it if it is optional) and every role it was declared
+  with, then its projections, then its [declared order](../features/declared-order.md) if it has one. A line too wide for the
+  sidebar has its type and roles in the foot.
+- **Opening writes the statement into the query box and runs it**: `SCAN <table>` for a table, or a column or a projection
+  of it, and `LIST <bucket>` for a bucket, which opens [its tree](#browsing-a-bucket).
+- **A declared order's scan is written and not run**, since it needs a value for each field that places a partition:
+  `SCAN Reading UNDER sensor = `, the cursor where the first goes.
+- **It opens in a tab of its own**, named after the table or the bucket, unless nothing was typed or run in the active one yet.
+  So no rows, staged edits or running query are lost to it. The tab keeps that name whatever is run in it next.
+- **The filter looks in the names** of tables, buckets, columns and projections, in any case. What is found by its own name
+  comes first, and a table found by a name under it shows only the lines found, unless it was unfolded.
+
 ### Browsing a bucket
 
 Since 2026-12-23 a `LIST` with no `LIMIT` opens its bucket as a tree of its objects' paths, split on `/`, in place of
@@ -1250,7 +1298,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ 35 tests, `grid.rs`, 11, and `scan_view.rs`, 2, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ 13, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `preview.rs`, ~~8~~ 17, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `preview.rs`, ~~8~~ 17, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -1288,7 +1336,7 @@ rows.
   ([F156](../features/shard-aggregates.md)). ~~`LIST <bucket> [LIMIT n]` browses a bucket the same way since
   [F160](../features/shql-list.md)~~ `LIST <bucket> LIMIT n` pages through a bucket the same way since [F160](../features/shql-list.md), its paging not
   driven by hand, and `LIST <bucket>` opens [its tree](#browsing-a-bucket) since 2026-12-23, driven by hand on a standalone node over 10,000
-  objects. No `SCAN` or `LIST` is completed. An object is [previewed](#previewing-an-object) since the same day: one stored
+  objects. No `SCAN` or `LIST` is completed, though [the sidebar](#the-schemas-sidebar) writes both. An object is [previewed](#previewing-an-object) since the same day: one stored
   compressed is drawn as hex, not decompressed, text in no language but JSON is coloured, ~~images are not drawn,~~ and the
   wheel scrolls the tree and never the object. An
   ordered `SCAN <table> UNDER ..` pages a declared order's placement value the same way since

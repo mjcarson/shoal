@@ -1487,6 +1487,15 @@ impl<S: QuerySupport> Tab<S> {
         }
     }
 
+    /// Whether nothing was typed or run here yet, so that a statement run here loses nothing
+    #[must_use]
+    pub fn untouched(&self) -> bool {
+        // nothing was ever shown, and nothing that was run has yet to say so
+        let shows = self.grid.is_some() || self.browser.is_some() || self.form.is_some() || !self.content.is_empty();
+        let runs = self.opening.is_some() || self.waiting || self.writing.is_some() || self.scan.since.is_some();
+        self.kind == TabKind::Query && self.query.is_empty() && self.error.is_none() && !shows && !runs
+    }
+
     /// The write this tab waits for the outcome of, if it does
     #[must_use]
     pub fn writing(&self) -> Option<WriteKind> {

@@ -120,6 +120,13 @@ actions! {
     StartUpload, "start_upload", "Preview the upload";
     CloseUpload, "close_upload", "Put the upload's path away";
     DeleteObjects, "delete_objects", "Preview deleting what is marked, or the entry";
+    ToggleSidebar, "toggle_sidebar", "Show or hide the schema";
+    FocusSidebar, "focus_sidebar", "Go to the schema";
+    LeaveSidebar, "leave_sidebar", "Leave the schema";
+    OpenEntry, "open_entry", "Open the table or the bucket";
+    UnfoldEntry, "unfold_entry", "Show what the table holds";
+    FoldEntry, "fold_entry", "Hide what the table holds";
+    ClearFilter, "clear_filter", "Clear the filter, or leave the schema";
     ScrollDown, "scroll_down", "Scroll down";
     ScrollUp, "scroll_up", "Scroll up";
     ScrollLeft, "scroll_left", "Scroll left";
@@ -184,7 +191,7 @@ pub enum Context {
     Bucket,
     /// The tab shows a cluster
     ClusterTab,
-    /// The schema's sidebar is focused. There is no sidebar yet, so this is never active
+    /// The schema's sidebar is focused, where a character is typed into its filter
     Sidebar,
     /// Anywhere outside the query box and insert mode
     Normal,
@@ -247,7 +254,7 @@ impl Context {
             .find(|context| context.name() == name)
     }
 
-    /// Whether a character pressed here is typed, into the query, a cell or a form, unless it is bound
+    /// Whether a character pressed here is typed, into the query, a cell, a form, a path or a filter, unless it is bound
     pub(crate) fn types(self) -> bool {
         matches!(
             self,
@@ -258,6 +265,7 @@ impl Context {
                 | Context::Form
                 | Context::Download
                 | Context::Upload
+                | Context::Sidebar
         )
     }
 }
@@ -556,6 +564,15 @@ const SHARED: &[PresetBinding] = &[
     (Context::Grid, Action::ClearSelection, &["esc"]),
     (Context::Bucket, Action::ClosePreview, &["esc"]),
     (Context::ClusterTab, Action::ForgetPreview, &["esc"]),
+    (Context::Sidebar, Action::MoveDown, &["down"]),
+    (Context::Sidebar, Action::MoveUp, &["up"]),
+    (Context::Sidebar, Action::UnfoldEntry, &["right"]),
+    (Context::Sidebar, Action::FoldEntry, &["left"]),
+    (Context::Sidebar, Action::OpenEntry, &["enter"]),
+    (Context::Sidebar, Action::DeleteBefore, &["backspace"]),
+    (Context::Sidebar, Action::ClearFilter, &["esc"]),
+    (Context::Sidebar, Action::LeaveSidebar, &["tab"]),
+    (Context::Sidebar, Action::Cancel, &["ctrl-c"]),
     (Context::Normal, Action::Cancel, &["ctrl-c"]),
     (Context::Normal, Action::FocusQuery, &["space q"]),
     (Context::Normal, Action::ClearQuery, &["space w"]),
@@ -563,6 +580,8 @@ const SHARED: &[PresetBinding] = &[
     (Context::Normal, Action::CloseTab, &["space p"]),
     (Context::Normal, Action::OpenClusterTab, &["space c"]),
     (Context::Normal, Action::OpenLogTab, &["space l"]),
+    (Context::Normal, Action::ToggleSidebar, &["space b"]),
+    (Context::Normal, Action::FocusSidebar, &["tab"]),
     (Context::Normal, Action::GrowPane, &["]"]),
     (Context::Normal, Action::ShrinkPane, &["["]),
 ];
@@ -786,7 +805,7 @@ pub enum Resolved {
     Action(Action),
     /// The keys pressed so far begin a binding, so wait for the next
     Pending,
-    /// Type this character into the query box, the cell being edited or the row being filled in
+    /// Type this character into the query box, the cell being edited, the row being filled in or the sidebar's filter
     Typed(char),
     /// Nothing is bound to it
     Unbound,
@@ -921,6 +940,7 @@ impl Keymap {
                     Context::CellEdit => "cell",
                     Context::Form => "form",
                     Context::Download | Context::Upload => "path",
+                    Context::Sidebar => "filter",
                     _ => "query",
                 };
                 Err(refuse(format!("'{first}' is typed into the {into} there")))

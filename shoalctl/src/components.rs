@@ -4,10 +4,12 @@
 //! to the terminal frame.
 
 mod help_overlay;
+mod sidebar;
 mod status_bar;
 mod tab;
 
 pub use help_overlay::HelpOverlay;
+pub use sidebar::{Opened, Sidebar, SidebarKeys};
 pub use status_bar::StatusBar;
 pub use tab::{
     BUCKET_PAUSE, Browser, COLUMN_CAP, CellEditor, CellKind, Chosen, ClusterState, Column, CompletionMenu, CompletionState, DeleteKeys, DeletePreview, DeleteState, Deletes, DownloadPrompt, Edit, EditOutcome, EditState,

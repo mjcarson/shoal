@@ -315,6 +315,16 @@ fn every_key_handled_today_reaches_its_action() {
         (Context::Grid, Char('w'), none, Action::CommitEdits),
         // insert mode's
         (Context::Insert, Esc, none, Action::LeaveInsert),
+        // the schema's sidebar's
+        (Context::Normal, Tab, none, Action::FocusSidebar),
+        (Context::Sidebar, Down, none, Action::MoveDown),
+        (Context::Sidebar, Up, none, Action::MoveUp),
+        (Context::Sidebar, Right, none, Action::UnfoldEntry),
+        (Context::Sidebar, Left, none, Action::FoldEntry),
+        (Context::Sidebar, Enter, none, Action::OpenEntry),
+        (Context::Sidebar, Backspace, none, Action::DeleteBefore),
+        (Context::Sidebar, Esc, none, Action::ClearFilter),
+        (Context::Sidebar, Tab, none, Action::LeaveSidebar),
         // the grid's
         (Context::Grid, Char('j'), none, Action::MoveDown),
         (Context::Grid, Down, none, Action::MoveDown),
@@ -803,6 +813,7 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                     "Clear the query box" => tab.query.is_empty(),
                     "Open a new tab" => app.tabs.tabs.len() == 2 && !app.query_focused,
                     "Open a cluster tab" => app.tabs.tabs.len() == 2 && app.query_focused,
+                    "Show or hide the schema" => app.sidebar_focused && !app.query_focused,
                     "Open the log" => {
                         app.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Log) && !app.query_focused
                     }

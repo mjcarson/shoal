@@ -2437,6 +2437,10 @@ cargo test -p tmdb-dataset --test shoalctl_uploads
 cargo test -p shoalctl --test deletes
 cargo test -p shoalctl --lib browser
 cargo test -p tmdb-dataset --test shoalctl_deletes
+# the schema's sidebar (2026-12-23): over a listener that answers nothing, and the TMDB schema's, which needs no node. By hand,
+# `space b` in the example above
+cargo test -p shoalctl --test sidebar
+cargo test -p tmdb-dataset --test shoalctl_sidebar
 cargo test -p shoal-proto --features shql-complete,chrono --lib time::types
 # O177's A/B: the commit before (3504e64e) against O177 (0ac92531), both built as one codegen unit
 # (CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_TARGET_DIR=target-cgu1 in each worktree, one after the other) in
