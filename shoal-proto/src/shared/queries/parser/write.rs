@@ -842,6 +842,54 @@ impl ParsedWrite {
     }
 }
 
+/// Parse a literal on its own, as a write's `SET` or `VALUES` takes one
+///
+/// # Arguments
+///
+/// * `text` - The literal, with nothing but whitespace around it
+///
+/// # Errors
+///
+/// Text that is no literal, or that goes on past one, pointing at where it went wrong.
+pub fn parse_literal(text: &str) -> Result<Value, ShqlParseError> {
+    let mut reader = Reader {
+        original: text,
+        input: text,
+    };
+    let value = reader.literal("this field", 0)?;
+    // nothing may follow it
+    reader.skip();
+    if reader.input.is_empty() {
+        Ok(value)
+    } else {
+        Err(reader.error("Expected nothing after the value"))
+    }
+}
+
+/// Print a value as the literal [`parse_literal`] reads back as it
+///
+/// # Arguments
+///
+/// * `value` - The value to print
+#[must_use]
+pub fn literal(value: &Value) -> String {
+    Literal(value).to_string()
+}
+
+/// A value printed as a literal
+struct Literal<'a>(&'a Value);
+
+impl fmt::Display for Literal<'_> {
+    /// Write the value as a literal
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - The formatter to write to
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_literal(self.0, f)
+    }
+}
+
 /// Write a value as the literal that parses back to it
 ///
 /// # Arguments

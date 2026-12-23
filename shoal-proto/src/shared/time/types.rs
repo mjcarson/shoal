@@ -58,7 +58,7 @@ impl std::error::Error for UnrepresentableTime {}
 #[rkyv(
     archived = ArchivedUtcDateTime,
     compare(PartialEq),
-    derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)
+    derive(PartialEq, Eq, PartialOrd, Ord, Hash)
 )]
 pub struct UtcDateTimeParts {
     /// Whole seconds since the Unix epoch, negative before it
@@ -74,7 +74,7 @@ pub struct UtcDateTimeParts {
 #[rkyv(
     archived = ArchivedNaiveDateTime,
     compare(PartialEq),
-    derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)
+    derive(PartialEq, Eq, PartialOrd, Ord, Hash)
 )]
 pub struct NaiveDateTimeParts {
     /// Whole seconds since the Unix epoch, read as if the time were UTC, negative before it
@@ -90,7 +90,7 @@ pub struct NaiveDateTimeParts {
 #[rkyv(
     archived = ArchivedNaiveDate,
     compare(PartialEq),
-    derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)
+    derive(PartialEq, Eq, PartialOrd, Ord, Hash)
 )]
 pub struct NaiveDateParts {
     /// Days since 0001-01-01, which is day one, so negative before it
@@ -104,7 +104,7 @@ pub struct NaiveDateParts {
 #[rkyv(
     archived = ArchivedNaiveTime,
     compare(PartialEq),
-    derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)
+    derive(PartialEq, Eq, PartialOrd, Ord, Hash)
 )]
 pub struct NaiveTimeParts {
     /// Whole seconds since midnight
@@ -241,8 +241,8 @@ impl NaiveTime {
 /// form
 ///
 /// The conversions to and from chrono, `Display`, a `Hash` over its parts, its archive as its
-/// parts, a fallible decode, an archived comparison against it, a `DeepSizeOf` of nothing, and
-/// [`RkyvSupport`] and [`SortKey`].
+/// parts, a fallible decode, an archived comparison against it and `Debug` as it, a `DeepSizeOf` of
+/// nothing, and [`RkyvSupport`] and [`SortKey`].
 macro_rules! time_type {
     ($name:ident, $inner:ty, $parts:ident, $archived:ident, $kind:literal) => {
         impl $name {
@@ -376,6 +376,26 @@ macro_rules! time_type {
             }
         }
 
+        impl fmt::Debug for $archived {
+            /// Print as chrono's debug form of the time these parts name, which is the string serde reads it from
+            ///
+            /// A client shows a row's fields by their archived debug text, and reads an edited row's key back out
+            /// of it, so this names the time and not its parts.
+            ///
+            /// # Arguments
+            ///
+            /// * `f` - The formatter to write to
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                // read the integers as they are
+                let parts: $parts = rkyv::deserialize::<$parts, rkyv::rancor::Error>(self).map_err(|_| fmt::Error)?;
+                // parts no chrono value has are printed as they are, rather than as a guess at one
+                match $name::from_parts(parts) {
+                    Some(time) => fmt::Debug::fmt(&time.0, f),
+                    None => fmt::Debug::fmt(&parts, f),
+                }
+            }
+        }
+
         impl DeepSizeOf for $name {
             /// A time is integers held inline, and owns nothing on the heap
             fn deep_size_of_children(&self, _: &mut Context) -> usize {
@@ -478,7 +498,7 @@ ordered_time!(NaiveTime, NaiveTimeParts, "NaiveTime", secs: u32, nanos: u32);
 #[cfg(test)]
 mod tests {
     use super::{
-        NaiveDate, NaiveDateParts, NaiveDateTime, NaiveTime, NaiveTimeParts, UtcDateTime,
+        fmt, ArchivedNaiveTime, NaiveDate, NaiveDateParts, NaiveDateTime, NaiveTime, NaiveTimeParts, UtcDateTime,
         UtcDateTimeParts,
     };
     use crate::shared::traits::{check_sort_key_order, RkyvSupport};
@@ -721,5 +741,45 @@ mod tests {
         let mut by_time = DefaultHasher::new();
         time.hash(&mut by_time);
         assert_eq!(by_time.finish(), by_parts.finish());
+    }
+
+    /// Hold that an archived time prints as the string its own type is read back from
+    ///
+    /// # Arguments
+    ///
+    /// * `literal` - The time, as a SHQL literal writes it
+    fn prints_as<T>(literal: &str)
+    where
+        T: serde::de::DeserializeOwned + PartialEq + fmt::Debug,
+        T: for<'a> rkyv::Serialize<
+            rkyv::api::high::HighSerializer<rkyv::util::AlignedVec, rkyv::ser::allocator::ArenaHandle<'a>, rkyv::rancor::Error>,
+        >,
+        T::Archived: fmt::Debug + rkyv::Portable,
+    {
+        // archive the time a literal names
+        let time: T = serde_json::from_value(literal.into()).expect("a time");
+        let raw = rkyv::to_bytes::<rkyv::rancor::Error>(&time).expect("an archive");
+        // SAFETY: these are the bytes just archived from this type
+        let archived = unsafe { rkyv::access_unchecked::<T::Archived>(&raw) };
+        let printed = format!("{archived:?}");
+        // it reads as it was written, and is read back as the same time
+        assert_eq!(printed, literal);
+        assert_eq!(serde_json::from_value::<T>(printed.into()).expect("a time"), time);
+    }
+
+    /// An archived time prints as the literal that names it, where it once printed its parts
+    #[test]
+    fn an_archived_time_prints_as_its_literal() {
+        prints_as::<UtcDateTime>("2026-11-05T09:30:00Z");
+        prints_as::<UtcDateTime>("1969-07-20T20:17:40.000000001Z");
+        prints_as::<NaiveDateTime>("2026-11-05T09:30:00.250");
+        prints_as::<NaiveDate>("1999-12-31");
+        prints_as::<NaiveTime>("23:59:59.999999999");
+        // parts that name no time are printed as they are
+        let parts = NaiveTimeParts { secs: 90_000, nanos: 0 };
+        let raw = rkyv::to_bytes::<rkyv::rancor::Error>(&parts).expect("an archive");
+        // SAFETY: these are the bytes just archived from these parts
+        let archived = unsafe { rkyv::access_unchecked::<ArchivedNaiveTime>(&raw) };
+        assert_eq!(format!("{archived:?}"), format!("{parts:?}"));
     }
 }

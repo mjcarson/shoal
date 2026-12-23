@@ -1,0 +1,311 @@
+//! Values edited in their cells in shoalctl, applied by a node and read back from it
+//!
+//! What a cell takes and what its edits send is tested with no engine in shoalctl's own tests. This is the same
+//! edits against a node, over a table keyed by a time: a cluster of one, whose writes mint a session token, and a
+//! standalone node, whose writes mint none.
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use deepsize2::DeepSizeOf;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use rkyv::{Archive, Deserialize, Serialize};
+use shoal::client::Shoal;
+use shoal::server::conf::{Cluster, Conf, DefaultStorageSettings, Networking, Resources, Storage};
+use shoal::server::{AdminKind, AdminRequest};
+use shoal::shared::protocol::admin::AdminOutcome;
+use shoal::shared::queries::parser::ParsedWrite;
+use shoal::storage::fs::conf::{
+    FileSystemLatencyWriterConf, FileSystemTableConf, FileSystemThroughputWriterConf,
+};
+use shoal::traits::QuerySupport;
+use shoal::{FileSystem, PersistentSortedTable, ShoalPool, ShoalSortedTable};
+use shoalctl::app::App;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tempfile::TempDir;
+
+/// How long the node's start and each answer is waited for
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// The peer and control ports of the cluster of one, under 32768
+const CLUSTER_PORTS: (u16, u16) = (24_821, 24_822);
+
+/// A showing of a film, keyed by when it starts
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalSortedTable, PartialEq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "ShowDb")]
+pub struct Showing {
+    /// The cinema it is at
+    #[shoal(partition)]
+    pub cinema: u64,
+    /// When it starts
+    #[shoal(sort)]
+    pub starts: shoal::time::UtcDateTime,
+    /// The film showing, which an edit is held to
+    #[shoal(filter)]
+    pub film: String,
+    /// How many seats are left
+    #[shoal(update)]
+    pub seats: u32,
+    /// Anything else to know of it
+    #[shoal(update)]
+    pub note: String,
+}
+
+/// The schema these tests run a node of
+#[shoal::db]
+pub struct ShowDb {
+    /// The only table in this schema
+    pub showing: PersistentSortedTable<Showing, FileSystem>,
+}
+
+/// The config of a standalone node of one shard on whatever port is free
+///
+/// # Arguments
+///
+/// * `dir` - Where it keeps its files
+fn conf(dir: &TempDir) -> Conf {
+    // both of the table storage's paths under the test's own directory
+    let filesystem = FileSystemTableConf::default()
+        .latency_sensitive(FileSystemLatencyWriterConf::default().path(dir.path()))
+        .throughput_sensitive(FileSystemThroughputWriterConf::default().path(dir.path()));
+    let resources = Resources::default().cores(1).memory("100MiB").expect("a memory limit");
+    Conf::default()
+        .resources(resources)
+        .networking(Networking::default().port(0))
+        .storage(Storage::default().default_settings(DefaultStorageSettings::default().filesystem(filesystem)))
+}
+
+/// Ask a cluster node for an admin change until it is applied
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `kind` - The change
+fn admin(pool: &ShoalPool<ShowDb>, kind: AdminKind) {
+    let op = shoal::uuid::Uuid::new_v4();
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let version = pool.topology().expect("a topology").version;
+        let request = AdminRequest { op, expected_version: version, kind: kind.clone() };
+        match pool.admin(request).expect("an admin answer").outcome {
+            Ok(AdminOutcome::Applied { .. } | AdminOutcome::Repeated { .. }) => return,
+            other => {
+                assert!(Instant::now() < deadline, "{kind:?} was never applied: {other:?}");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
+/// Write a statement as another client would, until the node takes it
+///
+/// A cluster's node admits no write until its map places its tablets.
+///
+/// # Arguments
+///
+/// * `shoal` - The other client
+/// * `statement` - The write
+async fn write(shoal: &Shoal<ShowDbClient>, statement: &str) {
+    let parsed = ParsedWrite::new(statement).expect("a write");
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let bound = ShowDbClient::bind_write(&parsed).expect("the write binds");
+        match shoal.send_one(bound).await {
+            Ok(_) => return,
+            Err(error) => {
+                assert!(Instant::now() < deadline, "'{statement}' was never taken: {error:?}");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+}
+
+/// A UI typed into and drawn in memory
+struct Screen {
+    /// The UI
+    app: App<ShowDbClient>,
+    /// What it is drawn on
+    terminal: Terminal<TestBackend>,
+}
+
+impl Screen {
+    /// Open a UI
+    ///
+    /// # Arguments
+    ///
+    /// * `shoal` - Its client
+    fn new(shoal: Arc<Shoal<ShowDbClient>>) -> Self {
+        let terminal = Terminal::new(TestBackend::new(170, 30)).expect("a terminal in memory");
+        Screen { app: App::new(shoal), terminal }
+    }
+
+    /// Press a key
+    ///
+    /// # Arguments
+    ///
+    /// * `code` - The key
+    fn press(&mut self, code: KeyCode) {
+        self.app.handle_event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    /// Run the UI until what it runs has answered, and hand back what it then shows
+    async fn answered(&mut self) -> String {
+        tokio::time::timeout(PATIENCE, async {
+            loop {
+                let tab = &self.app.tabs.tabs[0];
+                let sending = tab.grid.as_ref().is_some_and(|grid| grid.edits.sending().is_some());
+                if tab.waiting().is_none() && !sending {
+                    break;
+                }
+                self.app.step(&mut self.terminal).await.expect("failed to draw");
+            }
+        })
+        .await
+        .expect("the node never answered");
+        self.drawn()
+    }
+
+    /// Draw the UI, and hand back its screen, a line a row
+    fn drawn(&mut self) -> String {
+        self.terminal.draw(|frame| self.app.render(frame)).expect("failed to draw");
+        let buffer = self.terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol()).collect::<String>() + "\n")
+            .collect()
+    }
+
+    /// Read every showing of the one cinema, and put the keys on its rows
+    async fn read(&mut self) -> String {
+        self.app.query_focused = true;
+        self.app.tabs.clear_query();
+        for c in "SELECT * FROM Showing WHERE cinema = 1".chars() {
+            self.press(KeyCode::Char(c));
+        }
+        self.app.tabs.tabs[0].completion.close();
+        self.press(KeyCode::Enter);
+        let shown = self.answered().await;
+        self.app.query_focused = false;
+        shown
+    }
+
+    /// Stage a value for the seats of the row under the cursor
+    ///
+    /// # Arguments
+    ///
+    /// * `seats` - What to type
+    fn edit_seats(&mut self, seats: &str) {
+        // the fourth column, whichever the cursor is on
+        (0..5).for_each(|_| self.press(KeyCode::Left));
+        (0..3).for_each(|_| self.press(KeyCode::Right));
+        self.press(KeyCode::Char('i'));
+        assert!(self.app.tabs.tabs[0].editing(), "{}", self.drawn());
+        (0..10).for_each(|_| self.press(KeyCode::Backspace));
+        seats.chars().for_each(|c| self.press(KeyCode::Char(c)));
+        self.press(KeyCode::Enter);
+    }
+
+    /// Preview the staged edits and send them, and hand back what is shown once each is answered
+    async fn commit(&mut self) -> String {
+        self.press(KeyCode::Char('w'));
+        assert!(self.app.tabs.tabs[0].edits_preview.is_some(), "{}", self.drawn());
+        self.press(KeyCode::Enter);
+        self.answered().await
+    }
+}
+
+/// The two showings each test edits, a fraction of a second in one's key
+const SHOWINGS: [&str; 2] = [
+    "INSERT INTO Showing (cinema, starts, film, seats, note) VALUES (1, '2026-11-05T09:30:00Z', 'Heat', 40, '')",
+    "INSERT INTO Showing (cinema, starts, film, seats, note) VALUES (1, '2026-11-05T21:00:00.25Z', 'Ronin', 50, '')",
+];
+
+/// An edited row of a cluster is read back as the node has it, another client's write to it and all
+#[test]
+fn an_edited_row_is_read_back() {
+    // a directory on a real filesystem, since direct IO is off on a tmpfs
+    let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("a directory for the node");
+    let cluster = Cluster::default()
+        .bootstrap(true)
+        .control_core(0)
+        .control_core_shared(true)
+        .replication_factor(1)
+        .port(CLUSTER_PORTS.0)
+        .control_port(CLUSTER_PORTS.1);
+    let mut pool = ShoalPool::<ShowDb>::start(conf(&dir).cluster(cluster)).expect("the node started");
+    let addr = pool.ready(PATIENCE).expect("the node is ready").to_string();
+    // a cluster of one, at the wire conditional writes are read at
+    admin(&pool, AdminKind::Initialize { nodes: vec![pool.identity().node] });
+    admin(&pool, AdminKind::Activate { wire: 7 });
+    let deadline = Instant::now() + PATIENCE;
+    while pool.map().expect("a map").activated_wire < 7 {
+        assert!(Instant::now() < deadline, "wire 7 was never activated");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime for the UI");
+    runtime.block_on(async {
+        let shoal = Arc::new(Shoal::<ShowDbClient>::new(&addr).await.expect("failed to connect"));
+        for showing in SHOWINGS {
+            write(&shoal, showing).await;
+        }
+        let mut screen = Screen::new(shoal.clone());
+        let shown = screen.read().await;
+        assert!(shown.contains("Heat") && shown.contains("Ronin"), "{shown}");
+        // both rows are edited, one of them written to by another client since it was shown
+        screen.edit_seats("39");
+        screen.press(KeyCode::Down);
+        screen.edit_seats("49");
+        let other = "UPDATE Showing SET note = 'sold in pairs' WHERE cinema = 1 AND starts = '2026-11-05T21:00:00.25Z'";
+        write(&shoal, other).await;
+        let shown = screen.commit().await;
+        assert!(shown.contains("updated 2 rows"), "{shown}");
+        // what the other client wrote was never typed here, so the row was read back
+        assert!(shown.contains("sold in pairs"), "{shown}");
+        let grid = screen.app.tabs.tabs[0].grid.as_ref().expect("rows");
+        assert_eq!((grid.shown(1, "seats"), grid.shown(2, "seats")), (Some("39"), Some("49")));
+        assert!(grid.edits.is_empty());
+        // and a read from the start finds the same
+        let shown = screen.read().await;
+        assert!(shown.contains("39") && shown.contains("49") && !shown.contains("50 "), "{shown}");
+    });
+    // the client goes before its node does
+    drop(runtime);
+    pool.exit().expect("the node stopped");
+}
+
+/// An edit of a row whose filter field changed since it was shown is refused by name and stays staged, beside one
+/// that lands, and changes nothing
+#[test]
+fn an_edit_of_a_changed_row_is_refused_and_kept() {
+    // a directory on a real filesystem, since direct IO is off on a tmpfs
+    let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("a directory for the node");
+    let mut pool = ShoalPool::<ShowDb>::start(conf(&dir)).expect("the node started");
+    let addr = pool.ready(PATIENCE).expect("the node is ready").to_string();
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime for the UI");
+    runtime.block_on(async {
+        let shoal = Arc::new(Shoal::<ShowDbClient>::new(&addr).await.expect("failed to connect"));
+        for showing in SHOWINGS {
+            write(&shoal, showing).await;
+        }
+        let mut screen = Screen::new(shoal.clone());
+        screen.read().await;
+        screen.edit_seats("39");
+        screen.press(KeyCode::Down);
+        screen.edit_seats("49");
+        // another film takes the first showing's place
+        write(&shoal, &SHOWINGS[0].replace("'Heat', 40", "'Alien', 60")).await;
+        let shown = screen.commit().await;
+        assert!(shown.contains("updated 1 of 2 rows; row 1:") && shown.contains("RowMismatch"), "{shown}");
+        // the one refused is kept, and the row it is of was not changed
+        let grid = screen.app.tabs.tabs[0].grid.as_ref().expect("rows");
+        assert_eq!((grid.edits.count(), grid.edits.updates().len()), ((1, 1), 1));
+        assert_eq!(grid.shown(2, "seats"), Some("49"));
+        // the edit is undone so that the query box runs again
+        screen.press(KeyCode::Char('u'));
+        let shown = screen.read().await;
+        assert!(shown.contains("Alien") && shown.contains("60") && !shown.contains("39"), "{shown}");
+    });
+    // the client goes before its node does
+    drop(runtime);
+    pool.exit().expect("the node stopped");
+}

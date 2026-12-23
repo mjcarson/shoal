@@ -88,7 +88,7 @@ fn outcome(kind: WriteKind, table: &str) -> String {
 /// * `kind` - What the write was
 /// * `table` - The table it was to
 /// * `error` - What came back
-fn write_failure(kind: WriteKind, table: &str, error: &Errors) -> String {
+pub(crate) fn write_failure(kind: WriteKind, table: &str, error: &Errors) -> String {
     let name = kind.name();
     match error {
         // the row was not as its condition expected, which is an answer and not a failure (F68)
@@ -348,7 +348,11 @@ where
             // text goes to the query
             Resolved::Typed(c) => {
                 if let Some(tab) = self.tabs.get_active_mut() {
-                    tab.type_char(c);
+                    // or to the cell being edited, which the query box's focus closes
+                    match tab.grid.as_mut().and_then(|grid| grid.editor.as_mut()) {
+                        Some(editor) => editor.type_char(c),
+                        None => tab.type_char(c),
+                    }
                 }
             }
             // the overlay is drawn while a binding waits for its next key
@@ -370,6 +374,12 @@ where
                 contexts.push(Context::Preview);
             }
             contexts.push(Context::QueryBox);
+        } else if tab.is_some_and(Tab::editing) {
+            // a cell being edited takes every key, as text is typed in it
+            contexts.push(Context::CellEdit);
+        } else if tab.is_some_and(|tab| tab.edits_preview.is_some()) {
+            // the rows are under the preview, so nothing is done to them
+            contexts.extend([Context::EditPreview, Context::Normal]);
         } else if self.mode == Mode::Insert {
             contexts.push(Context::Insert);
         } else {
@@ -408,6 +418,20 @@ where
             Action::Cancel => {
                 if let Some(tab) = self.tabs.get_active_mut() {
                     tab.cancel();
+                }
+            }
+            // edit the cell under the cursor, if the session may write
+            Action::EditCell => {
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.edit_cell(&self.access);
+                }
+            }
+            // preview the staged edits
+            Action::CommitEdits => self.commit_edits(),
+            // the edits previewed over the rows are sent from there, where no query box is
+            Action::SendPreviewed if !self.query_focused => {
+                if self.tabs.get_active().is_some_and(|tab| tab.edits_preview.is_some()) {
+                    self.commit_edits();
                 }
             }
             // a write or an operation is only sent if one was previewed
@@ -467,6 +491,13 @@ where
         }
     }
 
+    /// Preview the active tab's staged edits, or send those previewed
+    fn commit_edits(&mut self) {
+        if let Some(tab) = self.tabs.get_active_mut() {
+            tab.commit_edits(&self.shoal, &self.app_tx, &self.access);
+        }
+    }
+
     /// Whether the user has asked shoalctl to exit
     pub fn quitting(&self) -> bool {
         self.should_quit
@@ -497,6 +528,13 @@ where
             return;
         }
         self.query_focused = true;
+        // a cell half typed is closed, and a preview over the rows put away, since neither has the keys any more
+        if let Some(tab) = self.tabs.get_active_mut() {
+            tab.edits_preview = None;
+            if let Some(grid) = &mut tab.grid {
+                grid.editor = None;
+            }
+        }
         // show what could be typed at the cursor without waiting for a keystroke
         self.tabs.refresh_completions();
     }
@@ -753,7 +791,12 @@ where
 
         // Render fixed chrome
         self.tabs_component.render(frame, chunks[0], &self.tabs);
-        self.status_bar.render(frame, chunks[4], self.mode);
+        // a cell being edited is typed in as insert mode is
+        let mode = match self.tabs.get_active().is_some_and(Tab::editing) {
+            true => Mode::Insert,
+            false => self.mode,
+        };
+        self.status_bar.render(frame, chunks[4], mode);
         // hang on to the query box's area so clicks on it can be spotted
         self.query_area = Some(chunks[1]);
         // draw the query box, which hands back where it put the cursor
@@ -865,6 +908,12 @@ where
                 rows,
                 done,
             } => self.handle_scan_page(tab_id, &alive, rows, done),
+            AppEvent::EditOutcome { tab_id, round, row, outcome } => {
+                // a tab closed since has nobody to tell
+                if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                    tab.settle_edit(round, row, &outcome);
+                }
+            }
             AppEvent::AdminOutcome {
                 tab_id,
                 outcome,

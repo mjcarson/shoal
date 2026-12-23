@@ -6,7 +6,7 @@ use serde_json::json;
 
 use super::{
     LITERAL_NESTING_CAP, ParsedDelete, ParsedInsert, ParsedUpdate, ParsedWrite, WriteField,
-    is_write, nests_too_deep,
+    is_write, literal, nests_too_deep, parse_literal,
 };
 
 /// Parse a write, failing the test if it does not
@@ -168,6 +168,8 @@ fn a_printed_write_parses_back_to_itself() {
         json!({"it's": {"deep": [1, 2.0]}, "": false}),
     ];
     for value in values {
+        // on its own, as a cell being edited holds it
+        assert_eq!(parse_literal(&literal(&value)).expect("a literal"), value);
         // in each place a statement holds a value, with a condition and without one
         let conditions = [
             vec![],
@@ -439,5 +441,15 @@ fn a_malformed_write_is_refused_where_it_is_wrong() {
         let (message, blamed) = refused(statement);
         assert!(message.contains(says), "'{statement}' said: {message}");
         assert_eq!(blamed, points_at, "'{statement}' said: {message}");
+    }
+}
+
+/// A literal on its own is all of the text it is in
+#[test]
+fn a_literal_on_its_own_is_the_whole_text() {
+    assert_eq!(parse_literal(" ['a', 2] ").expect("a literal"), json!(["a", 2]));
+    for (text, blamed) in [("5 6", 2), ("", 0), ("-", 0), ("'a", 0), ("[1", 2)] {
+        let error = parse_literal(text).expect_err("text that is no literal");
+        assert_eq!(error.start, blamed, "'{text}': {error}");
     }
 }

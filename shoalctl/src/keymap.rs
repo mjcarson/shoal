@@ -75,6 +75,12 @@ actions! {
     DropSelection, "drop_selection", "Drop the selection to the cursor";
     SwapEnds, "swap_ends", "Swap which end of the selection moves";
     ClearSelection, "clear_selection", "Leave select mode and drop the selection";
+    EditCell, "edit_cell", "Edit the cell";
+    StageEdit, "stage_edit", "Stage the value typed";
+    DropEdit, "drop_edit", "Drop the value typed";
+    SetNull, "set_null", "Stage no value for the cell";
+    UndoEdit, "undo_edit", "Undo the last staged edit";
+    CommitEdits, "commit_edits", "Preview the staged edits";
     ScrollDown, "scroll_down", "Scroll down";
     ScrollUp, "scroll_up", "Scroll up";
     ScrollLeft, "scroll_left", "Scroll left";
@@ -117,6 +123,10 @@ pub enum Context {
     Preview,
     /// The query box is focused
     QueryBox,
+    /// A cell of an answer's rows is being edited
+    CellEdit,
+    /// The edits staged on an answer's rows are previewed
+    EditPreview,
     /// Insert mode, outside the query box
     Insert,
     /// The tab shows an answer's rows
@@ -136,6 +146,8 @@ impl Context {
         Context::Completion,
         Context::Preview,
         Context::QueryBox,
+        Context::CellEdit,
+        Context::EditPreview,
         Context::Insert,
         Context::Grid,
         Context::ClusterTab,
@@ -150,6 +162,8 @@ impl Context {
             Context::Completion => "completion",
             Context::Preview => "preview",
             Context::QueryBox => "query_box",
+            Context::CellEdit => "cell_edit",
+            Context::EditPreview => "edit_preview",
             Context::Insert => "insert",
             Context::Grid => "grid",
             Context::ClusterTab => "cluster_tab",
@@ -170,11 +184,11 @@ impl Context {
             .find(|context| context.name() == name)
     }
 
-    /// Whether a character pressed here is typed into the query unless it is bound
+    /// Whether a character pressed here is typed, into the query or a cell, unless it is bound
     fn types(self) -> bool {
         matches!(
             self,
-            Context::Completion | Context::Preview | Context::QueryBox
+            Context::Completion | Context::Preview | Context::QueryBox | Context::CellEdit
         )
     }
 }
@@ -421,6 +435,17 @@ const SHARED: &[PresetBinding] = &[
     (Context::QueryBox, Action::ShowCompletions, &["ctrl-space"]),
     (Context::QueryBox, Action::Cancel, &["ctrl-c"]),
     (Context::QueryBox, Action::LeaveQueryBox, &["esc"]),
+    (Context::CellEdit, Action::StageEdit, &["enter"]),
+    (Context::CellEdit, Action::DropEdit, &["esc", "ctrl-c"]),
+    (Context::CellEdit, Action::SetNull, &["ctrl-n"]),
+    (Context::CellEdit, Action::DeleteBefore, &["backspace"]),
+    (Context::CellEdit, Action::DeleteAt, &["delete"]),
+    (Context::CellEdit, Action::CursorLeft, &["left"]),
+    (Context::CellEdit, Action::CursorRight, &["right"]),
+    (Context::CellEdit, Action::CursorStart, &["home"]),
+    (Context::CellEdit, Action::CursorEnd, &["end"]),
+    (Context::EditPreview, Action::SendPreviewed, &["enter"]),
+    (Context::EditPreview, Action::ForgetPreview, &["esc"]),
     (Context::Insert, Action::LeaveInsert, &["esc"]),
     (Context::Insert, Action::Cancel, &["ctrl-c"]),
     (Context::Grid, Action::ClearSelection, &["esc"]),
@@ -449,6 +474,9 @@ const VIM: &[PresetBinding] = &[
     (Context::Grid, Action::SelectAll, &["%"]),
     (Context::Grid, Action::DropSelection, &[";"]),
     (Context::Grid, Action::SwapEnds, &["alt-;"]),
+    (Context::Grid, Action::EditCell, &["i", "enter"]),
+    (Context::Grid, Action::UndoEdit, &["u"]),
+    (Context::Grid, Action::CommitEdits, &["w"]),
     (Context::Normal, Action::ScrollDown, &["j", "down"]),
     (Context::Normal, Action::ScrollUp, &["k", "up"]),
     (Context::Normal, Action::ScrollLeft, &["h", "left"]),
@@ -474,6 +502,9 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Grid, Action::SelectAll, &["ctrl-a"]),
     (Context::Grid, Action::DropSelection, &["space d"]),
     (Context::Grid, Action::SwapEnds, &["space e"]),
+    (Context::Grid, Action::EditCell, &["enter", "f2"]),
+    (Context::Grid, Action::UndoEdit, &["ctrl-z"]),
+    (Context::Grid, Action::CommitEdits, &["ctrl-s"]),
     (Context::Normal, Action::ScrollDown, &["down"]),
     (Context::Normal, Action::ScrollUp, &["up"]),
     (Context::Normal, Action::ScrollLeft, &["left"]),
@@ -613,7 +644,7 @@ pub enum Resolved {
     Action(Action),
     /// The keys pressed so far begin a binding, so wait for the next
     Pending,
-    /// Type this character into the query box
+    /// Type this character into the query box, or the cell being edited
     Typed(char),
     /// Nothing is bound to it
     Unbound,
@@ -744,7 +775,8 @@ impl Keymap {
             None => Err(refuse("it names no key".to_owned())),
             // a character bound where text is typed could never be typed again
             Some(first) if context.types() && first.types().is_some() => {
-                Err(refuse(format!("'{first}' is typed into the query there")))
+                let into = if context == Context::CellEdit { "cell" } else { "query" };
+                Err(refuse(format!("'{first}' is typed into the {into} there")))
             }
             // a sequence is already waiting for its next key, and for no more than one
             Some(_) if context == Context::Sequence && keys.len() > 1 => {
@@ -833,7 +865,7 @@ impl Keymap {
         match (resolved, chord.types()) {
             (Some(resolved), _) => resolved,
             // a character nothing took is typed, but never one that failed to finish a sequence
-            (None, Some(c)) if !waiting && contexts.contains(&Context::QueryBox) => {
+            (None, Some(c)) if !waiting && contexts.iter().any(|context| matches!(context, Context::QueryBox | Context::CellEdit)) => {
                 Resolved::Typed(c)
             }
             (None, _) => Resolved::Unbound,

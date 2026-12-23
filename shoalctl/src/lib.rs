@@ -110,6 +110,17 @@ pub enum AppEvent<S: QuerySupport> {
         /// Whether the scan has ended
         done: bool,
     },
+    /// What came of the update an edited row was sent
+    EditOutcome {
+        /// The tab
+        tab_id: Uuid,
+        /// The round of updates it was sent in, which tells it from one no longer waited for
+        round: Uuid,
+        /// The row's number in the tab's grid
+        row: u64,
+        /// What came of it
+        outcome: components::EditOutcome,
+    },
     /// A cluster tab's frames polled again, or why they could not be
     /// ([F50](../../docs/src/features/cluster-operations.md))
     ClusterFrame {

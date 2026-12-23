@@ -12,8 +12,33 @@ use ratatui::{
 };
 use shoal::shared::queries::parser::ParsedWrite;
 use shoal::traits::QuerySupport;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::Tab;
+
+/// Fold a line to a width, after a space where there is one to fold after
+///
+/// # Arguments
+///
+/// * `line` - The line
+/// * `width` - The width, of one column at least
+fn fold(line: &str, width: usize) -> Vec<Line<'static>> {
+    let mut folded = Vec::new();
+    let mut row = String::new();
+    for next in line.chars() {
+        // a line that is full goes on after its last word, or mid-word where that word is all there is
+        if row.width() + next.width().unwrap_or(0) > width && !row.is_empty() {
+            let rest = match row.rfind(' ') {
+                Some(space) if next != ' ' => row.split_off(space + 1),
+                _ => String::new(),
+            };
+            folded.push(Line::from(std::mem::replace(&mut row, rest)));
+        }
+        row.push(next);
+    }
+    folded.push(Line::from(row));
+    folded
+}
 
 /// The content area component
 ///
@@ -78,6 +103,11 @@ impl TabContent {
                 self.render_preview(frame, area, write);
                 return;
             }
+            // and so are the updates its staged edits make
+            if let Some(writes) = &tab.edits_preview {
+                tab.preview_scroll = self.render_edits(frame, area, writes, tab.preview_scroll);
+                return;
+            }
             // the title says whose the rows are, and what the tab is waiting for
             let (title, paging) = (tab.title(), tab.paging());
             // an answer's rows are drawn as a grid of cells
@@ -124,6 +154,48 @@ impl TabContent {
             .wrap(Wrap { trim: false });
         // render the content widget
         frame.render_widget(content, area);
+    }
+
+    /// Draw the updates staged edits are about to make, returning how far down they are scrolled
+    ///
+    /// # Arguments
+    ///
+    /// * `frame` - The frame to render to
+    /// * `area` - The area to render the content in
+    /// * `writes` - The updates, one a row
+    /// * `scroll` - How far down to scroll them, held to their last line
+    fn render_edits(&self, frame: &mut Frame, area: Rect, writes: &[ParsedWrite], scroll: u16) -> u16 {
+        // how many there are goes first, since a long list of them does not fit
+        let count = match writes.len() {
+            1 => "1 row is updated".to_owned(),
+            rows => format!("{rows} rows are updated, each on its own: some may land where others are refused"),
+        };
+        // whether each is held to anything, and what it is never held to
+        let held = writes.iter().all(|write| matches!(write, ParsedWrite::Update(update) if !update.condition.is_empty()));
+        let said = match held {
+            true => "refused if a field its IF names has changed; any other field changed since it was shown is written over",
+            false => "no filter field is shown to hold a row to, so a change made since it was shown is written over",
+        };
+        let mut lines =
+            vec!["--- preview: Enter submits, Esc forgets ---".to_owned(), String::new(), count, said.to_owned()];
+        for write in writes {
+            lines.push(String::new());
+            // a string in a statement may hold lines of its own
+            lines.extend(write.to_string().lines().map(str::to_owned));
+        }
+        // fold each to the pane here, so how many lines that makes is known
+        let (width, height) = (area.width.saturating_sub(2).max(1), area.height.saturating_sub(2));
+        let lines: Vec<Line> = lines.iter().flat_map(|line| fold(line, usize::from(width))).collect();
+        // stop with the last line at the pane's foot
+        let furthest = lines.len().saturating_sub(usize::from(height));
+        let scroll = scroll.min(u16::try_from(furthest).unwrap_or(u16::MAX));
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title("Preview")
+            .border_style(Style::default().fg(self.border));
+        let content = Paragraph::new(lines).style(Style::default().fg(Color::White)).block(block).scroll((scroll, 0));
+        frame.render_widget(content, area);
+        scroll
     }
 
     /// Draw a tab's text, or a placeholder where it has none

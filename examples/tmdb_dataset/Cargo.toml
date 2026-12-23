@@ -64,3 +64,5 @@ serde_json = "1"
 crossterm = "0.29.0"
 ratatui = "0.30.0"
 tempfile = "3"
+# another edits a row keyed by a time, which the dataset's own tables have none of
+shoal = { version = "0.1.0", path = "../../shoal", features = ["chrono"] }

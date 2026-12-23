@@ -2387,6 +2387,12 @@ cargo test -p shoalctl --test log
 cargo test -p shoal-proto --features shql-complete --lib parser
 cargo test -p shoal-client-check --test client_half
 cargo test -p tmdb-dataset --test shoalctl_writes
+# a value edited in its cell (2026-12-23): what is locked, checked, staged, previewed and sent, over a listener that answers
+# updates and gets; the same against a cluster of one (ports 24821 and 24822) and a standalone node; and an archived time
+# printed as its literal, which only compiles with `chrono`
+cargo test -p shoalctl --test edits
+cargo test -p tmdb-dataset --test shoalctl_edits
+cargo test -p shoal-proto --features shql-complete,chrono --lib time::types
 # O177's A/B: the commit before (3504e64e) against O177 (0ac92531), both built as one codegen unit
 # (CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_TARGET_DIR=target-cgu1 in each worktree, one after the other) in
 # target/lab/o177-ab/wt-before and wt-after, four rounds a side by target/lab/o177-ab/inproc-cgu1.sh (kept beside its
