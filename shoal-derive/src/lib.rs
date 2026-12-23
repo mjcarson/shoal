@@ -203,6 +203,8 @@ pub fn derive_shoal_sorted_table(stream: TokenStream) -> TokenStream {
     //traits::from_query::add_sorted(&mut output, name, &query_name);
     // generate the Filter and Update structs
     structs::filter::add(&mut output, name, &filter_fields);
+    // and the struct a conditional write holds any of its row's fields to (F174)
+    structs::held::add(&mut output, name, &all_fields);
     structs::get::add_sorted(&mut output, name, &partition_fields, &sort_fields);
     structs::update::add_sorted(
         &mut output,
@@ -217,7 +219,7 @@ pub fn derive_shoal_sorted_table(stream: TokenStream) -> TokenStream {
     // and let a SHQL write be bound to each of the three (F172)
     traits::write_binder::add(&mut output, name, &all_fields, &partition_fields, &sort_fields, &update_fields, &filter_fields);
     // generate the ShoalTableSupport implementation
-    tables::add(&mut output, name, &filter_fields, &update_fields, &aggregate_fields);
+    tables::add(&mut output, name, &all_fields, &filter_fields, &update_fields, &aggregate_fields);
     // generate the ShoalUnsortedTable implementation
     tables::sorted::add(&mut output, name, &sort_fields, &update_fields);
     // and a refused declaration's error, if there was one
@@ -350,6 +352,8 @@ pub fn derive_shoal_unsorted_table(stream: TokenStream) -> TokenStream {
     );
     // generate the Filter and Update structs
     structs::filter::add(&mut output, name, &filter_fields);
+    // and the struct a conditional write holds any of its row's fields to (F174)
+    structs::held::add(&mut output, name, &all_fields);
     structs::get::add_unsorted(&mut output, name, &partition_fields);
     structs::update::add_unsorted(&mut output, name, &partition_fields, &update_fields);
     structs::delete::add_unsorted(&mut output, name, &partition_fields);
@@ -358,7 +362,7 @@ pub fn derive_shoal_unsorted_table(stream: TokenStream) -> TokenStream {
     // and let a SHQL write be bound to each of the three (F172)
     traits::write_binder::add(&mut output, name, &all_fields, &partition_fields, &[], &update_fields, &filter_fields);
     // generate the ShoalTableSupport implementation
-    tables::add(&mut output, name, &filter_fields, &update_fields, &aggregate_fields);
+    tables::add(&mut output, name, &all_fields, &filter_fields, &update_fields, &aggregate_fields);
     // a declared order's placement, order and entry types, and the items its table impl gains; a table
     // that declares none logs no names in its plain intents (items 441 and 453)
     let order_items = declared

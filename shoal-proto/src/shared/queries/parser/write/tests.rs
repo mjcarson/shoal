@@ -403,7 +403,7 @@ fn a_malformed_write_is_refused_where_it_is_wrong() {
         ),
         (
             "DELETE FROM Movie WHERE id = 1 IF",
-            "Expected a filter field",
+            "Expected a field to hold the row to",
             "",
         ),
         (

@@ -932,7 +932,7 @@ fn write_candidates<S: QuerySupport>(expecting: &ExpectingWrite, context: &Compl
     // the columns an update may set, those that find a row, and those a condition may hold it to
     let settable = |column: &ColumnInfo| column.has_role(ColumnRole::Update);
     let keyed = |column: &ColumnInfo| column.has_role(ColumnRole::Partition) || column.has_role(ColumnRole::Sort);
-    let filtered = |column: &ColumnInfo| column.has_role(ColumnRole::Filter);
+    let filtered = super::write::may_condition;
     match expecting {
         // the keywords and punctuation that hold a write together
         ExpectingWrite::Into => vec![keyword_suggestion("INTO", &context.word)],

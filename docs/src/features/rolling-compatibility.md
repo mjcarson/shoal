@@ -32,7 +32,11 @@ that was made before the page was written.
 ~~`PROTOCOL_VERSION` is 17 since~~ ~~`PROTOCOL_VERSION` is 18 since~~ ~~`PROTOCOL_VERSION` is 19 since~~
 ~~`PROTOCOL_VERSION` is 23 since~~ ~~`PROTOCOL_VERSION` is 24 since~~ ~~`PROTOCOL_VERSION` is 25 since~~
 ~~`PROTOCOL_VERSION` is 26 since [Resolved #453](../appendix/resolved/key-named-for-every-table.md), below~~
-`PROTOCOL_VERSION` is 27 since
+~~`PROTOCOL_VERSION` is 27 since [O203](../appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot), below~~
+`PROTOCOL_VERSION` is 28 since [F174](conditions-on-any-field.md), whose cluster nodes propose a write held to any field
+of its row only once 28 is activated (`HELD_WIRE_VERSION`): every copy judges a condition at apply, and a build before it
+cannot read one of that kind. No frame moved at 28, and a write held by its table's filter keeps its bytes, so a cluster on
+27 rolls onto it and can roll back until it activates. 27 came with
 [O203](../appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot), whose cluster nodes keep
 a sorted partition's live rows in its archive map, a `Counted` intent in its log and a counted slot in its pages, only
 once 27 is activated (`ROW_COUNTS_WIRE_VERSION`): a build before it ends its map's log at a counted chain's intent and

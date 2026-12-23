@@ -955,7 +955,7 @@ fn a_conditional_write_binds_to_the_typed_query() {
     use shoal::shared::queries::parser::{ParsedDelete, ParsedWrite, WriteField};
     use shoal::shared::queries::{ConditionalInsert, ConditionalWrite};
     use shoal_client_check::{
-        FilmDelete, FilmFilter, FilmUpdate, Seat, SeatDelete, SeatFilter, SeatUpdate, WriteCheckDbClient,
+        FilmDelete, FilmFilter, FilmHeld, FilmUpdate, Seat, SeatDelete, SeatFilter, SeatUpdate, WriteCheckDbClient,
         WriteCheckDbQueryKinds,
     };
     // bind a statement and check it against the typed query
@@ -998,6 +998,16 @@ fn a_conditional_write_binds_to_the_typed_query() {
     };
     let delete = || FilmDelete::new(1).if_matches(title()).into();
     check("DELETE FROM Film WHERE id = 1 IF title = 'x'", delete());
+    // one that names any other field holds the row to a value of each, its filter fields among them (F174)
+    let held = FilmHeld {
+        title: Some("x".to_owned()),
+        tagline: Some(None),
+        ..FilmHeld::default()
+    };
+    check(
+        "DELETE FROM Film WHERE id = 1 IF title = 'x' AND tagline = null",
+        FilmDelete::new(1).if_holds(held).into(),
+    );
     // a sorted table's, one held to a field having no value
     let free = || SeatFilter {
         taken_by: Some(vec![None]),
@@ -1035,7 +1045,7 @@ fn a_conditional_write_binds_to_the_typed_query() {
     assert_eq!((error.message.as_str(), error.span), ("'title' is named twice", None));
 }
 
-/// An `IF` names filter fields alone, and any other field is refused by its role
+/// An `IF` names any field but those of the key, which are refused by their role (F174)
 #[test]
 fn an_if_refuses_a_field_by_its_role() {
     use shoal_client_check::{OrderCheckDbClient, WriteCheckDbClient};
@@ -1045,18 +1055,19 @@ fn an_if_refuses_a_field_by_its_role() {
         "DELETE FROM Film WHERE id = 1 IF title = 'x' AND id = 1",
     ] {
         let (message, blamed) = write_refused::<WriteCheckDbClient>(statement);
-        assert!(message.contains("'id' is a partition field of Film, and IF names filter fields alone"), "{message}");
-        assert!(message.contains(r#"["title", "rating"]"#), "{message}");
+        assert!(message.contains("'id' is a partition field of Film, which the WHERE names, and IF names any other field"), "{message}");
+        assert!(message.contains(r#"["title", "rating", "genres", "titles", "tagline", "note"]"#), "{message}");
         assert_eq!(blamed, "id");
     }
-    // a sort field, an update field that is not a filter too, and one with no role
+    // a sort field
     let statement = "DELETE FROM Seat WHERE cinema = 1 AND screen = 2 AND row = 'c' AND number = 3 IF number = 3";
     let (message, _) = write_refused::<WriteCheckDbClient>(statement);
     assert!(message.contains("'number' is a sort field of Seat"), "{message}");
-    let (message, _) = write_refused::<WriteCheckDbClient>("DELETE FROM Film WHERE id = 1 IF tagline = 'x'");
-    assert!(message.contains("'tagline' is an update field of Film"), "{message}");
-    let (message, _) = write_refused::<WriteCheckDbClient>("DELETE FROM Film WHERE id = 1 IF note = 'x'");
-    assert!(message.contains("'note' is a field of Film with no role"), "{message}");
+    // while an update field that is not a filter too, one with no role and one that holds a list are each taken
+    for condition in ["tagline = 'x'", "note = 'x'", "genres = ['a', 'b']"] {
+        let statement = format!("DELETE FROM Film WHERE id = 1 IF {condition}");
+        WriteCheckDbClient::parse_write(&statement).unwrap_or_else(|error| panic!("'{statement}': {error}"));
+    }
     // a name that is no field, and a value its field cannot hold
     let (message, blamed) = write_refused::<WriteCheckDbClient>("DELETE FROM Film WHERE id = 1 IF nope = 'x'");
     assert!(message.contains("Unknown field 'nope'"), "{message}");
@@ -1064,13 +1075,9 @@ fn an_if_refuses_a_field_by_its_role() {
     let (message, blamed) = write_refused::<WriteCheckDbClient>("DELETE FROM Film WHERE id = 1 IF rating = 'x'");
     assert!(message.contains("Type mismatch for field 'rating'"), "{message}");
     assert_eq!(blamed, "'x'");
-    // and a table that filters on nothing takes no condition, though it takes the write
-    let write = "DELETE FROM Reading WHERE sensor = 1 AND day = 2";
-    OrderCheckDbClient::parse_write(write).expect("a write with no condition binds");
-    let statement = format!("{write} IF value = 1.0");
-    let (message, blamed) = write_refused::<OrderCheckDbClient>(&statement);
-    assert!(message.contains("Reading has no filter field"), "{message}");
-    assert_eq!(blamed, "value");
+    // and a table that filters on nothing takes one on its other fields
+    let statement = "DELETE FROM Reading WHERE sensor = 1 AND day = 2 IF value = 1.0";
+    OrderCheckDbClient::parse_write(statement).expect("a table with no filter field takes a condition");
 }
 
 /// A `SET` names update fields alone, and any other field is refused by its role

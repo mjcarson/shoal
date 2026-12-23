@@ -2244,8 +2244,10 @@ sequence, an epoch and a generation are each compared for equality), and
 [Q25](../object-storage/contract.md#questions-to-answer) is where more would be asked for.
 [X10](../object-storage/stripe-row-costs.md) drove both generated rows' commits on equality of one
 field each, and Q25 is recorded in part without asking for more. A
-`version < n` or a condition on a field that is not a filter would need its own predicate type
-beside `Filters`, judged in the same two functions.
+`version < n` ~~or a condition on a field that is not a filter~~ would need its own predicate type
+beside `Filters`, judged in the same two functions. **A field that is not a filter is built**, as
+[F174](../features/conditions-on-any-field.md) (2026-12-23), whose `{T}Held` is such a type and holds equality alone:
+a range is still open.
 
 ### An in-process client for a colocated application
 

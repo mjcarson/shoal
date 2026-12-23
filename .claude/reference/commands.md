@@ -792,9 +792,12 @@ cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_plan_move_that_
 ```bash
 # conditional writes on every table kind of a standalone server (F68); the replicated half - a
 # race through three nodes, a refused retry, a compaction and restart, the wire 7 gate - is four
-# `conditional` tests in the fixture. a cluster refuses one until `activate 7`
+# `conditional` tests in the fixture. a cluster refuses one until `activate 7`. one held to any field
+# (F174, `if_holds`) needs `activate 28`: `held_write` in the fixture, and `frozen_bytes` after any
+# change to `WriteCondition`
 cargo test -p shoal --test conditional_writes
-cargo test -p shoal --test cluster_fixture -- --test-threads 6 conditional
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 conditional held_write
+cargo test -p shoal-core --lib frozen_bytes
 
 # a client cancelling a bundle it stops reading (F75): raw sockets and the client against a held
 # shard, and the peer cancel through two nodes. the lab's run of it is `tmdb-dataset-loader

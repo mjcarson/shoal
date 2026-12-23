@@ -799,6 +799,13 @@ go through `shoal`.**
   `archived_len`, every write rounded up to 16 bytes, never rkyv's exact length**, which a hash map's iteration order
   can move between copies. **Every peer link refuses a peer naming another `max_frame_bytes`** (`judge_frame`,
   `PeerRefusal::FrameMismatch`), after the cluster and membership it names. No frame moved. Wire 25
+- Since [F174](docs/src/features/conditions-on-any-field.md) a write's condition may be `WriteCondition::Holds`, a value
+  in any field of its row (`{Row}Held`, `if_holds`): **a cluster proposes one only once wire 28 is activated**
+  (`HELD_WIRE_VERSION`, `WriteCondition::wire`, which names what each kind needs). `is_held` and `is_held_archived`
+  **compare by the field's own equality, the archived one deserializing the fields named**, so a resident copy and one on
+  disk judge alike. **A variant appended to `WriteCondition` is boxed**, so no earlier query or intent moves a byte
+  (`a_filterless_tables_conditions_archive_to_frozen_bytes`). SHQL binds an `IF` of filter fields alone to `Matches`,
+  which wire 7 takes. Wire 28
 - Since [O203](docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot) a sorted
   partition's chain keeps the live rows of its base and pieces (`ChainEntry::rows`), logged as a boxed
   `MapIntent::Counted` and paged in a counted slot, 32 bytes, its page's format word 1: **a cluster counts a chain only

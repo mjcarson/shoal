@@ -524,6 +524,7 @@ standalone node always has it.
 | | | 25 | updates bounded at apply (`RowTooLarge`) |
 | | | 26 | every table's writes named by their key (item 453) |
 | | | 27 | a sorted partition's live rows in its map (O203) |
+| | | 28 | a write held to any field of its row (F174) |
 
 ### Wire protocol
 

@@ -4,6 +4,9 @@
 //! debug text, so what an edit is held to, its row's key and its filter fields, is read back out of that text by
 //! [`read_debug`]. **What it cannot read is refused and never guessed at**, since a key read wrong is another row.
 //!
+//! An edit is held to the value it replaces beside its row's filter fields, so what another writer set in between is
+//! never written over unseen ([F174](../../../../docs/src/features/conditions-on-any-field.md)).
+//!
 //! An edit takes its row's key and filter fields as its cell is opened, so it does not need its row afterwards: a
 //! scan's grid may let it go.
 
@@ -337,6 +340,8 @@ pub struct Edit {
     column: usize,
     /// The field and the value it is to hold
     set: WriteField,
+    /// The value it was shown holding, which its update is held to, if that could be read
+    shown: Option<Value>,
     /// What has become of it
     state: EditState,
 }
@@ -427,6 +432,7 @@ impl Edits {
             row: editor.row,
             column,
             set: WriteField::new(editor.typed.field(), value),
+            shown: editor.shown,
             state: EditState::Staged,
         });
         Ok(())
@@ -437,7 +443,11 @@ impl Edits {
         self.stack.pop().is_some()
     }
 
-    /// The `UPDATE` of each edited row, in the order the rows were first edited
+    /// The `UPDATE` of each edited row, in the order the rows were first edited, held to its row's filter fields and to
+    /// the value each field it sets was shown holding
+    ///
+    /// A field whose shown value could not be read is set without being held to anything: its update's `SET` names it
+    /// and its `IF` does not, which is how the preview tells it.
     #[must_use]
     pub fn updates(&self) -> Vec<(EditedRow, ParsedWrite)> {
         let mut updates: Vec<(EditedRow, ParsedUpdate)> = Vec::new();
@@ -456,8 +466,15 @@ impl Edits {
                     updates.len() - 1
                 }
             };
+            let update = &mut updates[at].1;
+            // hold the field to what it was shown holding, once, whether it is a filter field already or edited twice
+            if let Some(shown) = &edit.shown
+                && update.condition.iter().all(|field| field.name != edit.set.name)
+            {
+                update.condition.push(WriteField::new(edit.set.name.as_str(), shown.clone()));
+            }
             // a later edit of a cell takes the place of an earlier
-            let set = &mut updates[at].1.set;
+            let set = &mut update.set;
             match set.iter_mut().find(|field| field.name == edit.set.name) {
                 Some(field) => *field = edit.set.clone(),
                 None => set.push(edit.set.clone()),

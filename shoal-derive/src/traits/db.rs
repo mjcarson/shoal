@@ -357,11 +357,11 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                 .map(|(key, payload)| (#table_names_ident::#variant_ident, key, payload))),
         }
     });
-    // build our conditional arms: whether each table's query is a conditional write
-    let is_conditional_arms = schema.tables.iter().map(|table| {
+    // build our conditional arms: the wire version each table's query's condition needs
+    let condition_wire_arms = schema.tables.iter().map(|table| {
         let row_ident = &table.row;
         quote! {
-            #query_ident::#row_ident(query) => query.is_conditional(),
+            #query_ident::#row_ident(query) => query.condition_wire(),
         }
     });
     // build our apply command arms
@@ -905,12 +905,12 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                 }
             }
 
-            /// Whether a query is a write applied only if its condition holds
-            fn is_conditional(
+            /// The wire version a query's condition needs, or none if it is not a conditional write
+            fn condition_wire(
                 query: &<Self::ClientType as ::shoal::shared::traits::QuerySupport>::QueryKinds,
-            ) -> bool {
+            ) -> Option<u8> {
                 match query {
-                    #(#is_conditional_arms)*
+                    #(#condition_wire_arms)*
                 }
             }
 

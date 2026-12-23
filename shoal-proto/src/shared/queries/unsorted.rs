@@ -62,12 +62,16 @@ impl<T: ShoalUnsortedTable + std::fmt::Debug> UnsortedQuery<T> {
         }
     }
 
-    /// Whether this is a write applied only if its condition holds
+    /// The wire version this write's condition needs, or none if it is held by none
     ///
-    /// A replicated one is refused until the cluster activates the wire version that carries
-    /// it ([F68](../../../../docs/src/features/conditional-writes.md)).
-    pub fn is_conditional(&self) -> bool {
-        matches!(self, UnsortedQuery::Conditional(_))
+    /// A replicated one is refused until the cluster activates it
+    /// ([F68](../../../../docs/src/features/conditional-writes.md),
+    /// [F174](../../../../docs/src/features/conditions-on-any-field.md)).
+    pub fn condition_wire(&self) -> Option<u8> {
+        match self {
+            UnsortedQuery::Conditional(conditional) => Some(conditional.condition.wire()),
+            _ => None,
+        }
     }
 
     /// Get the partitions this query named, in the order it named them

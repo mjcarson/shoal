@@ -3968,6 +3968,7 @@ mod tests {
         type Update = String;
         type UpdateData = String;
         type Filters = String;
+        type Held = String;
         type FilterSet = ();
         type Projection = TestProjectionKind;
         type Aggregates = crate::shared::aggregates::NoAggregates;
@@ -3997,6 +3998,19 @@ mod tests {
             row: &<Self as Archive>::Archived,
         ) -> bool {
             filter.as_str() == row.data.as_str()
+        }
+
+        /// A test row is held to its payload
+        fn is_held(held: &Self::Held, row: &Self) -> bool {
+            *held == row.data
+        }
+
+        /// A test row is held to its payload
+        fn is_held_archived(
+            held: &Self::Held,
+            row: &<Self as Archive>::Archived,
+        ) -> bool {
+            held.as_str() == row.data.as_str()
         }
     }
 
@@ -4380,6 +4394,13 @@ mod tests {
                     WriteCondition::Matches("four".to_owned()),
                     UnsortedWrite::Delete { partition_key: 0, names: Default::default() },
                 ),
+                // one held to any field's value folds only while the row holds it (F174)
+                conditional(WriteCondition::Holds(Box::new("one".to_owned())), update("five")),
+                conditional(WriteCondition::Holds(Box::new("three".to_owned())), update("six")),
+                conditional(
+                    WriteCondition::Holds(Box::new("three".to_owned())),
+                    UnsortedWrite::Delete { partition_key: 0, names: Default::default() },
+                ),
             ],
         );
         // the row holds the writes that held and nothing the refused ones carried
@@ -4387,7 +4408,7 @@ mod tests {
         let MaybeRow::Row(row) = &loaded[&0].row else {
             panic!("the row was deleted by a refused write");
         };
-        assert_eq!(row.data, "three");
+        assert_eq!(row.data, "six");
     }
 
     #[test]
@@ -4799,7 +4820,11 @@ mod tests {
                     names: fixture_names(&[0]),
                 },
             ),
-            conditional(WriteCondition::Absent, insert("five")),
+            // one held to any field's value is refused of a row that is gone, and once it holds another (F174)
+            conditional(WriteCondition::Holds(Box::new("three".to_owned())), insert("gone")),
+            conditional(WriteCondition::Absent, insert("four")),
+            conditional(WriteCondition::Holds(Box::new("three".to_owned())), insert("stale")),
+            conditional(WriteCondition::Holds(Box::new("four".to_owned())), insert("five")),
         ];
         let mut stats = RecoveryStats::default();
         SortedPartition::<TestRow>::apply_intents(&mut loaded, 0, intents, &mut stats);
@@ -6929,6 +6954,358 @@ mod tests {
         moved.extend(moved_from_frozen(&queries, &frozen_queries));
         moved.extend(moved_from_frozen(&named, &frozen_named));
         assert!(moved.is_empty(), "a table's queries or intents archive to other bytes:\n{}", moved.join("\n"));
+    }
+
+    /// A row of a table with no filter field, whose filter archives to nothing at all
+    ///
+    /// Its condition is the smallest there is: one byte before
+    /// [`WriteCondition::Holds`], and eight since, which the padding before the write it guards takes up
+    /// ([F174](../../../../docs/src/features/conditions-on-any-field.md)).
+    mod filterless {
+        use super::*;
+
+        /// The row
+        #[derive(Debug, Clone, Archive, Serialize, Deserialize, DeepSizeOf)]
+        pub struct Bare {
+            /// The partition this row belongs to, and the key it is sorted by
+            pub key: String,
+            /// This row's payload
+            pub data: String,
+        }
+
+        impl RkyvSupport for Bare {}
+
+        /// The filter of a table that filters on nothing, as the derive emits it
+        #[derive(Debug, Clone, Default, Archive, Serialize, Deserialize)]
+        pub struct BareFilter;
+
+        impl RkyvSupport for BareFilter {}
+
+        /// The one projection of the row
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Archive, Serialize, Deserialize)]
+        pub enum BareProjection {
+            /// The whole row
+            #[default]
+            Full,
+        }
+
+        impl RkyvSupport for BareProjection {}
+
+        impl crate::shared::key_names::KeyNaming for Bare {
+            fn encode_key(values: &String, _id: u64, out: &mut Vec<u8>) {
+                out.clear();
+                crate::shared::traits::OrderedKey::encode_ordered(values, out);
+            }
+
+            fn key_name(&self, id: u64, out: &mut Vec<u8>) {
+                Self::encode_key(&self.key, id, out);
+            }
+
+            fn key_name_archived(row: &ArchivedBare, _id: u64, out: &mut Vec<u8>) {
+                out.clear();
+                <String as crate::shared::traits::OrderedKey>::encode_archived(&row.key, out);
+            }
+        }
+
+        impl PartitionKeySupport for Bare {
+            type PartitionKey = String;
+
+            fn name() -> &'static str {
+                "Bare"
+            }
+
+            fn get_partition_key(&self) -> u64 {
+                7
+            }
+
+            fn get_partition_key_from_values(_key: &Self::PartitionKey) -> u64 {
+                7
+            }
+        }
+
+        impl TableSchemaSupport for Bare {
+            // this row is only ever used in process, so its fingerprint only has to be distinct
+            const SCHEMA_FINGERPRINT: u64 = 0x7e57_0004;
+
+            fn get_field_validator(_field_name: &str) -> Option<TypeValidator> {
+                None
+            }
+
+            fn get_field_role(_field_name: &str) -> Option<FieldRole> {
+                None
+            }
+
+            fn field_names() -> Vec<&'static str> {
+                vec!["key", "data"]
+            }
+
+            fn columns() -> Vec<ColumnInfo> {
+                Vec::new()
+            }
+        }
+
+        impl ShoalTableSupport for Bare {
+            type Update = String;
+            type UpdateData = String;
+            type Filters = BareFilter;
+            type Held = String;
+            type FilterSet = ();
+            type Projection = BareProjection;
+            type Aggregates = crate::shared::aggregates::NoAggregates;
+
+            /// This row's update sets its payload
+            fn swap_update(&mut self, update: &mut Self::UpdateData) {
+                std::mem::swap(&mut self.data, update);
+            }
+
+            /// What this row's archive measures
+            fn archived_len(&self) -> Result<usize, rkyv::rancor::Error> {
+                crate::shared::traits::archived_len(self)
+            }
+
+            /// A filter of nothing holds nothing for lookup
+            fn filter_set(_filter: &Self::Filters) -> Self::FilterSet {}
+
+            /// A filter of nothing passes any row
+            fn is_filtered_by(_filter: &Self::Filters, _set: &Self::FilterSet, _row: &Self) -> bool {
+                true
+            }
+
+            /// A filter of nothing passes any row
+            fn is_filtered_archived_by(
+                _filter: &Self::Filters,
+                _set: &Self::FilterSet,
+                _row: &<Self as Archive>::Archived,
+            ) -> bool {
+                true
+            }
+
+            /// This row is held to its payload
+            fn is_held(held: &Self::Held, row: &Self) -> bool {
+                *held == row.data
+            }
+
+            /// This row is held to its payload
+            fn is_held_archived(
+                held: &Self::Held,
+                row: &<Self as Archive>::Archived,
+            ) -> bool {
+                held.as_str() == row.data.as_str()
+            }
+        }
+
+        impl ShoalSortedTable for Bare {
+            type Sort = String;
+
+            fn get_sort(&self) -> Self::Sort {
+                self.key.clone()
+            }
+
+            fn update(&mut self, update: &SortedUpdate<Self>) {
+                self.data.clone_from(&update.update);
+            }
+        }
+
+        impl ShoalUnsortedTable for Bare {
+            type KeyNames = ();
+
+            fn update(&mut self, update: &UnsortedUpdate<Self>) {
+                self.data.clone_from(&update.update);
+            }
+        }
+
+        /// Record every conditional query and intent of an unsorted table
+        ///
+        /// # Arguments
+        ///
+        /// * `found` - Where to record each archive
+        pub fn record_unsorted(found: &mut Vec<(String, u64)>) {
+            use crate::server::tables::persistent::unsorted::{BoundedUnsortedConditional, NamedUnsortedIntent};
+            use crate::shared::queries::UnsortedQuery;
+            let names = || fixture_names(&[7]);
+            let row = || Bare { key: "partition".to_owned(), data: "only".to_owned() };
+            let update = || UnsortedUpdate::<Bare> { partition_key: 7, update: "updated".to_owned(), names: names() };
+            // the condition each write is most often held by, whatever its table filters on
+            let conditionals = [
+                (
+                    "insert",
+                    UnsortedConditional::<Bare> {
+                        condition: WriteCondition::Absent,
+                        write: UnsortedWrite::Insert { key: 7, row: row() },
+                    },
+                ),
+                (
+                    "delete",
+                    UnsortedConditional::<Bare> {
+                        condition: WriteCondition::Matches(BareFilter),
+                        write: UnsortedWrite::Delete { partition_key: 7, names: names() },
+                    },
+                ),
+                (
+                    "update",
+                    UnsortedConditional::<Bare> {
+                        condition: WriteCondition::Matches(BareFilter),
+                        write: UnsortedWrite::Update(update()),
+                    },
+                ),
+            ];
+            for (name, conditional) in conditionals {
+                record(found, &format!("{name} query"), &UnsortedQuery::Conditional(conditional.clone()));
+                let intent = || UnsortedConditionalIntent::of(conditional.clone());
+                record(found, &format!("{name} intent"), &UnsortedIntents::Conditional(intent()));
+                let bounded = BoundedUnsortedConditional { conditional: intent(), bound: 4096 };
+                record(found, &format!("{name} bounded"), &UnsortedIntents::BoundedConditional { bounded });
+                let named = NamedUnsortedIntent::Conditional { conditional: conditional.clone(), bound: 4096 };
+                record(found, &format!("{name} named"), &UnsortedIntents::Named { named });
+            }
+            found.push(("query size".to_owned(), size_of::<<UnsortedQuery<Bare> as Archive>::Archived>() as u64));
+            found.push(("intent size".to_owned(), size_of::<<UnsortedIntents<Bare> as Archive>::Archived>() as u64));
+        }
+
+        /// Record every conditional query and intent of a sorted table
+        ///
+        /// # Arguments
+        ///
+        /// * `found` - Where to record each archive
+        pub fn record_sorted(found: &mut Vec<(String, u64)>) {
+            use crate::server::tables::persistent::sorted::{BoundedSortedConditional, NamedSortedIntent};
+            use crate::shared::queries::SortedQuery;
+            let names = || fixture_names(&[7]);
+            let row = || Bare { key: "sort".to_owned(), data: "only".to_owned() };
+            let update = || SortedUpdate::<Bare> {
+                partition_key: 7,
+                sort_key: "sort".to_owned(),
+                update: "updated".to_owned(),
+                names: names(),
+            };
+            let conditionals = [
+                (
+                    "sorted insert",
+                    SortedConditional::<Bare> {
+                        condition: WriteCondition::Absent,
+                        write: SortedWrite::Insert { key: 7, row: row() },
+                    },
+                ),
+                (
+                    "sorted delete",
+                    SortedConditional::<Bare> {
+                        condition: WriteCondition::Matches(BareFilter),
+                        write: SortedWrite::Delete { partition_key: 7, sort_key: "sort".to_owned(), names: names() },
+                    },
+                ),
+                (
+                    "sorted update",
+                    SortedConditional::<Bare> {
+                        condition: WriteCondition::Matches(BareFilter),
+                        write: SortedWrite::Update(update()),
+                    },
+                ),
+            ];
+            for (name, conditional) in conditionals {
+                record(found, &format!("{name} query"), &SortedQuery::Conditional(conditional.clone()));
+                let intent = || SortedConditionalIntent::of(conditional.clone());
+                record(found, &format!("{name} intent"), &SortedIntents::Conditional(intent()));
+                let bounded = BoundedSortedConditional { conditional: intent(), bound: 4096 };
+                record(found, &format!("{name} bounded"), &SortedIntents::BoundedConditional { bounded });
+                let named = NamedSortedIntent::Conditional { conditional: conditional.clone(), bound: 4096 };
+                record(found, &format!("{name} named"), &SortedIntents::Named { named });
+            }
+            found.push(("sorted query size".to_owned(), size_of::<<SortedQuery<Bare> as Archive>::Archived>() as u64));
+            found.push(("sorted intent size".to_owned(), size_of::<<SortedIntents<Bare> as Archive>::Archived>() as u64));
+        }
+    }
+
+    /// Every conditional write of a table with no filter field archives to the bytes it did before a condition could
+    /// name any field ([F174](../../../../docs/src/features/conditions-on-any-field.md))
+    ///
+    /// Such a table's condition was one byte, and an appended kind of condition made it eight. Were the write beside it
+    /// to move, every one of its conditional writes in a log would read as another.
+    #[test]
+    fn a_filterless_tables_conditions_archive_to_frozen_bytes() {
+        let mut found: Vec<(String, u64)> = Vec::new();
+        filterless::record_unsorted(&mut found);
+        filterless::record_sorted(&mut found);
+        // frozen on the tree before the third kind of condition (2026-12-23)
+        let frozen: [(&str, u64); 52] = [
+            ("insert query length", 80),
+            ("insert query bytes", 14_514_050_956_582_962_345),
+            ("insert intent length", 64),
+            ("insert intent bytes", 13_801_035_232_306_581_403),
+            ("insert bounded length", 112),
+            ("insert bounded bytes", 236_326_092_328_289_526),
+            ("insert named length", 136),
+            ("insert named bytes", 7_823_271_817_490_465_778),
+            ("delete query length", 88),
+            ("delete query bytes", 9_095_877_212_786_517_144),
+            ("delete intent length", 48),
+            ("delete intent bytes", 13_948_851_661_390_419_425),
+            ("delete bounded length", 96),
+            ("delete bounded bytes", 15_495_241_848_871_053_424),
+            ("delete named length", 144),
+            ("delete named bytes", 11_422_821_538_544_688_727),
+            ("update query length", 88),
+            ("update query bytes", 8_281_887_572_889_737_415),
+            ("update intent length", 48),
+            ("update intent bytes", 6_716_992_526_151_009_558),
+            ("update bounded length", 96),
+            ("update bounded bytes", 12_589_437_318_022_869_755),
+            ("update named length", 144),
+            ("update named bytes", 12_487_204_535_704_554_308),
+            ("query size", 64),
+            ("intent size", 48),
+            ("sorted insert query length", 80),
+            ("sorted insert query bytes", 1_565_768_155_718_692_513),
+            ("sorted insert intent length", 48),
+            ("sorted insert intent bytes", 11_896_085_610_691_480_415),
+            ("sorted insert bounded length", 96),
+            ("sorted insert bounded bytes", 17_178_053_252_331_072_590),
+            ("sorted insert named length", 128),
+            ("sorted insert named bytes", 12_754_468_902_892_747_910),
+            ("sorted delete query length", 104),
+            ("sorted delete query bytes", 17_684_634_252_227_369_576),
+            ("sorted delete intent length", 48),
+            ("sorted delete intent bytes", 10_888_823_665_130_900_665),
+            ("sorted delete bounded length", 96),
+            ("sorted delete bounded bytes", 15_455_310_664_652_051_620),
+            ("sorted delete named length", 152),
+            ("sorted delete named bytes", 14_245_658_929_471_894_267),
+            ("sorted update query length", 104),
+            ("sorted update query bytes", 16_102_070_707_374_510_147),
+            ("sorted update intent length", 48),
+            ("sorted update intent bytes", 17_246_572_658_077_903_762),
+            ("sorted update bounded length", 96),
+            ("sorted update bounded bytes", 3_857_136_470_684_167_907),
+            ("sorted update named length", 152),
+            ("sorted update named bytes", 4_426_491_084_967_197_852),
+            ("sorted query size", 80),
+            ("sorted intent size", 48),
+        ];
+        let moved = moved_from_frozen(&found, &frozen);
+        assert!(moved.is_empty(), "a filterless table's conditional writes archive to other bytes:\n{}", moved.join("\n"));
+    }
+
+    /// A build from before a condition could name any field refuses the bytes of one that does, rather than reading
+    /// it as another or dropping it ([F174](../../../../docs/src/features/conditions-on-any-field.md))
+    #[test]
+    fn an_older_build_refuses_a_held_conditions_bytes() {
+        /// A condition as a build before F174 declares it
+        #[derive(Debug, Archive, Serialize, Deserialize)]
+        enum Older {
+            /// No row is stored
+            Absent,
+            /// A row is stored that passes this filter
+            Matches(String),
+        }
+        let archive = |condition: WriteCondition<TestRow>| {
+            rkyv::to_bytes::<rkyv::rancor::Error>(&condition).expect("a condition archives")
+        };
+        let read = |bytes: &[u8]| rkyv::from_bytes::<Older, rkyv::rancor::Error>(bytes);
+        // the two it knows read as they always did
+        assert!(matches!(read(&archive(WriteCondition::Absent)), Ok(Older::Absent)));
+        let matches = read(&archive(WriteCondition::Matches("x".to_owned()))).expect("a filter reads");
+        assert!(matches!(matches, Older::Matches(filter) if filter == "x"));
+        // and the one it does not is refused
+        assert!(read(&archive(WriteCondition::Holds(Box::new("x".to_owned())))).is_err());
     }
 
     /// A stripe commit's row is read from a named insert and a named conditional insert as it is from a plain one,

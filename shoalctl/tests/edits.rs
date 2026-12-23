@@ -66,6 +66,21 @@ async fn a_row_that_cannot_be_named_is_not_edited() {
     assert!(shown.contains("'title' holds a value that cannot be written as SHQL"), "{shown}");
 }
 
+/// A field shown holding what cannot be read back is edited all the same, and the preview says its change is held to
+/// nothing (F174)
+#[tokio::test]
+async fn a_value_that_cannot_be_read_is_named_as_written_over() {
+    let mut ui = Session::over(&[film(1, "Heat")], vec![], true).await;
+    let row = ["1", r#""Heat""#, "Score { of: 7 }"].map(str::to_owned).to_vec();
+    ui.app.tabs.tabs[0].show_rows("Film", &["id", "title", "score"], vec![row]);
+    ui.type_in(1, 2, "8");
+    ui.press(KeyCode::Enter);
+    assert_eq!(ui.updates(), ["UPDATE Film SET score = 8 WHERE id = 1 IF title = 'Heat'"]);
+    ui.press(KeyCode::Char('w'));
+    let shown = ui.drawn();
+    assert!(shown.contains("what score was shown holding could not be read"), "{shown}");
+}
+
 /// Text that is no value of its field says the type it takes as it is typed, and is not staged
 #[tokio::test]
 async fn a_value_of_the_wrong_type_is_refused_as_it_is_typed() {
@@ -98,14 +113,14 @@ async fn typed_text_is_the_value() {
     let key = film(1, "").id;
     for (typed, literal) in [("550", "'550'"), ("null", "'null'"), ("it's 'on'", "'it''s ''on'''"), ("", "''")] {
         ui.edit(1, TAGLINE, typed);
-        let update = format!("UPDATE Film SET tagline = {literal} WHERE id = {key} IF title = 'Heat'");
+        let update = format!("UPDATE Film SET tagline = {literal} WHERE id = {key} IF title = 'Heat' AND tagline = 'It''s \"on\"'");
         assert_eq!(ui.updates(), [update]);
     }
     // no value, which the field may hold
     ui.go(1, TAGLINE);
     ui.press(KeyCode::Char('i'));
     ui.control('n');
-    assert_eq!(ui.updates(), [format!("UPDATE Film SET tagline = null WHERE id = {key} IF title = 'Heat'")]);
+    assert_eq!(ui.updates(), [format!("UPDATE Film SET tagline = null WHERE id = {key} IF title = 'Heat' AND tagline = 'It''s \"on\"'")]);
     assert!(ui.drawn().contains("NULL"));
     // what it showed to begin with is no edit at all, quotes and all
     ui.edit(1, TAGLINE, "It's \"on\"");
@@ -140,14 +155,15 @@ async fn three_edits_of_two_rows_are_two_updates() {
     ui.edit(2, SCORE, "9");
     let (heat, ronin) = (films[0].id, films[1].id);
     let updates = [
-        format!("UPDATE Film SET overview = 'a car chase', score = 9 WHERE id = {ronin} IF title = 'Ronin'"),
-        format!("UPDATE Film SET score = 8 WHERE id = {heat} IF title = 'Heat'"),
+        format!("UPDATE Film SET overview = 'a car chase', score = 9 WHERE id = {ronin} IF title = 'Ronin' AND overview = 'overview 2' AND score = 7"),
+        format!("UPDATE Film SET score = 8 WHERE id = {heat} IF title = 'Heat' AND score = 7"),
     ];
     assert_eq!(ui.updates(), updates);
     // one preview holds both, and sends nothing
     ui.press(KeyCode::Char('w'));
     let shown = ui.drawn();
     assert!(shown.contains("2 rows are updated, each on its own"), "{shown}");
+    assert!(shown.contains("any other field is left as it is") && !shown.contains("written over"), "{shown}");
     assert!(updates.iter().all(|update| shown.contains(update)), "{shown}");
     tokio::time::sleep(QUIET).await;
     assert_eq!(ui.sent(), 0);

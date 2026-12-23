@@ -253,7 +253,12 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// No frame moved: what moved is each node's own archive maps, their intent logs and their pages, which a build
 /// before it cannot read, so no node of a cluster counts a chain's rows until [`ROW_COUNTS_WIRE_VERSION`] is
 /// activated.
-pub const PROTOCOL_VERSION: u8 = 27;
+///
+/// Went to 28 when a write's condition came to name any field of its row
+/// ([F174](../../../docs/src/features/conditions-on-any-field.md)). No frame moved, and a write held by its table's
+/// filter keeps its bytes: no node of a cluster proposes the new kind of condition until [`HELD_WIRE_VERSION`] is
+/// activated, since a build before it cannot read one.
+pub const PROTOCOL_VERSION: u8 = 28;
 
 /// The wire version a cluster has to have activated before it accepts a conditional write
 ///
@@ -375,6 +380,12 @@ pub const KEY_NAMED_WIRE_VERSION: u8 = 26;
 /// ([O203](../../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)).
 /// A standalone node counts every chain it writes from its start.
 pub const ROW_COUNTS_WIRE_VERSION: u8 = 27;
+
+/// The wire version a cluster takes a write held to any field of its row at: below it such a write is refused by name
+/// before it is proposed, since every replica judges a condition at apply and a build before it reads no such
+/// condition ([F174](../../../docs/src/features/conditions-on-any-field.md)). A write held by its table's filter
+/// alone needs [`CONDITIONAL_WIRE_VERSION`]. A standalone node takes either from its start.
+pub const HELD_WIRE_VERSION: u8 = 28;
 
 /// The oldest wire version a peer of this build is spoken to
 ///

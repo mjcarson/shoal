@@ -415,7 +415,7 @@ fn offers_each_writes_own_fields() {
 
 #[test]
 /// An `IF` is offered once it is begun and never before, so enter still runs a statement that is whole, and takes
-/// the table's filter fields alone
+/// the table's fields but those of its key
 fn offers_a_condition_once_it_is_begun() {
     let insert = "INSERT INTO Movie (title, id, data, watched) VALUES ('x', 1, 'y', true)";
     let update = "UPDATE Movie SET data = 'x' WHERE id = 1";
@@ -429,14 +429,14 @@ fn offers_a_condition_once_it_is_begun() {
     assert_eq!(offered(&typed(&format!("{insert} IF NOT "))), vec!["EXISTS"]);
     assert!(offered(&typed(&format!("{insert} IF NOT EXISTS "))).is_empty());
     assert_eq!(offered(&typed(&format!("{update} I"))), vec!["IF"]);
-    // an update's and a delete's take each filter field once, by equality
-    assert_eq!(offered(&typed(&format!("{update} IF "))), vec!["title", "watched"]);
+    // an update's and a delete's take each field that is not of the key once, by equality
+    assert_eq!(offered(&typed(&format!("{update} IF "))), vec!["title", "watched", "data"]);
     assert_eq!(offered(&typed("DELETE FROM Movie WHERE id = 1 IF title ")), vec!["="]);
     assert_eq!(offered(&typed(&format!("{update} IF watched = "))), vec!["true", "false"]);
     assert_eq!(offered(&typed(&format!("{update} IF watched = true A"))), vec!["AND"]);
-    assert_eq!(offered(&typed(&format!("{update} IF watched = true AND "))), vec!["title"]);
+    assert_eq!(offered(&typed(&format!("{update} IF watched = true AND "))), vec!["title", "data"]);
     // and no other once each is named
-    assert!(offered(&typed(&format!("{update} IF watched = true AND title = 'x' A"))).is_empty());
+    assert!(offered(&typed(&format!("{update} IF watched = true AND title = 'x' AND data = 'y' A"))).is_empty());
 }
 
 #[test]

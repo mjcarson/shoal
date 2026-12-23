@@ -40,7 +40,7 @@ fn read_key(fields: &[(Ident, Type)]) -> proc_macro2::TokenStream {
 /// * `partition_fields` - The fields of the partition key
 /// * `sort_fields` - The fields of the sort key, empty for an unsorted table
 /// * `update_fields` - The fields an update may set
-/// * `filter_fields` - The fields a condition may hold a row to
+/// * `filter_fields` - The fields the table's filter may name
 pub fn add(
     stream: &mut proc_macro2::TokenStream,
     name: &Ident,
@@ -50,7 +50,8 @@ pub fn add(
     update_fields: &[(Ident, Type)],
     filter_fields: &[(Ident, Type)],
 ) {
-    // build the names of this table's filter, update and delete structs
+    // build the names of this table's filter, held, update and delete structs
+    let held_name = format_ident!("{}Held", name);
     let filter_name = format_ident!("{}Filter", name);
     let update_name = format_ident!("{}Update", name);
     let delete_name = format_ident!("{}Delete", name);
@@ -64,7 +65,15 @@ pub fn add(
         let field = ident.to_string();
         quote! { #ident: ::shoal::shared::queries::parser::read_set_field::<#ty>(&update.set, #field)? }
     });
-    // read every field a condition may name, those it leaves out among them. a table that filters on nothing has a
+    // read every field of a row a condition holds to its value, those it leaves out among them (F174)
+    let any_fields: Vec<_> = all_fields
+        .iter()
+        .map(|(ident, ty)| {
+            let field = ident.to_string();
+            quote! { #ident: ::shoal::shared::queries::parser::read_set_field::<#ty>(condition, #field)? }
+        })
+        .collect();
+    // read every field a filter may name, those it leaves out among them. a table that filters on nothing has a
     // unit struct for a filter, which the same braces build
     let held_fields: Vec<_> = filter_fields
         .iter()
@@ -73,14 +82,20 @@ pub fn add(
             quote! { #ident: ::shoal::shared::queries::parser::read_condition_field::<#ty>(condition, #field)? }
         })
         .collect();
-    // hold an update or a delete to its row where its statement has an IF, whose fields are checked by then
+    // hold an update or a delete to its row where its statement has an IF, whose fields are checked by then. one that
+    // names filter fields alone is the table's filter, which a cluster takes from an earlier wire than any other
     let bound = quote! {
         if condition.is_empty() {
             Ok(::shoal::shared::queries::parser::BoundWrite::Plain(write))
-        } else {
+        } else if ::shoal::shared::queries::parser::names_filters_alone::<Self>(condition) {
             let filters = #filter_name { #(#held_fields),* };
             Ok(::shoal::shared::queries::parser::BoundWrite::Conditional(
                 ::shoal::shared::queries::ConditionalWrite::if_matches(write, filters),
+            ))
+        } else {
+            let held = #held_name { #(#any_fields),* };
+            Ok(::shoal::shared::queries::parser::BoundWrite::Conditional(
+                ::shoal::shared::queries::ConditionalWrite::if_holds(write, held),
             ))
         }
     };

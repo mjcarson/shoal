@@ -425,7 +425,7 @@ async fn a_write_that_does_not_bind_is_never_previewed() {
         ("DELETE FROM Movie WHERE title = 'x'", "'title' is a filter field of Movie"),
         ("INSERT INTO Movie (id) VALUES (1)", "lacks 'title'"),
         ("DELETE FROM Movie", "Expected WHERE"),
-        ("DELETE FROM Movie WHERE id = 1 IF overview = 'x'", "'overview' is an update field of Movie"),
+        ("DELETE FROM Movie WHERE id = 1 IF id = 1", "'id' is a partition field of Movie"),
     ] {
         app.tabs.clear_query();
         type_line(&mut app, statement).await;

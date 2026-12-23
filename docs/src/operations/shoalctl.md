@@ -633,9 +633,10 @@ back, as one [edited in its cell](#editing-a-cell) or [inserted from a form](#in
 `['a', 'b']` and a map `{'k': 1}`.
 
 **An `IF` holds a write to the row it was meant for** ([F173](../features/shql-conditions.md)). An update's or a delete's
-names `#[shoal(filter)]` fields, each with `=`, joined by `AND`. A write whose condition does not hold changes nothing and
-is told by what was found: `RowExists`, `RowMissing` or `RowMismatch`. A cluster takes conditions from wire 7, and one
-below it refuses them by that number.
+names any field that is not of the key, each with `=`, joined by `AND`. A write whose condition does not hold changes nothing and
+is told by what was found: `RowExists`, `RowMissing` or `RowMismatch`. A cluster takes conditions on filter fields
+from wire 7 and on any other from wire 28 ([F174](../features/conditions-on-any-field.md)), and one below either refuses
+them by that number.
 
 ### Editing a cell
 
@@ -647,11 +648,11 @@ make, one a row, and `Enter` sends them:
 --- preview: Enter submits, Esc forgets ---
 
 2 rows are updated, each on its own: some may land where others are refused
-refused if a field its IF names has changed; any other field changed since it was shown is written over
+refused if a field its IF names has changed; any other field is left as it is
 
-UPDATE Film SET overview = 'a car chase', score = 9 WHERE id = 2 IF title = 'Ronin'
+UPDATE Film SET overview = 'a car chase', score = 9 WHERE id = 2 IF title = 'Ronin' AND overview = 'overview 2' AND score = 7
 
-UPDATE Film SET score = 8 WHERE id = 1 IF title = 'Heat'
+UPDATE Film SET score = 8 WHERE id = 1 IF title = 'Heat' AND score = 7
 ```
 
 - **What you type is the value, with no quotes.** In a field that takes any text, `550` and `null` are those characters.
@@ -661,10 +662,12 @@ UPDATE Film SET score = 8 WHERE id = 1 IF title = 'Heat'
 - **Only an `#[shoal(update)]` field can be edited.** Any other cell is locked and says what it is, such as `'id' is
   locked: it is a partition field of Film`. So is a row whose whole key the answer does not show, a total, and a bucket's
   listing.
-- **An update is held to the row that was shown** by an `IF` of each filter field the answer has. A row whose filter field
-  has changed is refused `RowMismatch`, and one deleted `RowMissing`. **An update field changed by somebody else since it was
-  shown is written over**, since no condition can name one. An answer with no filter field holds the row to nothing, and the
-  preview says so.
+- **An update is held to the row that was shown** by an `IF` of each filter field the answer has, and of the value
+  each edited field was shown holding. A row where one of them has changed is refused `RowMismatch`, and one deleted
+  `RowMissing`, so **a value somebody else set since is never written over unseen**. A field you did not edit is not held,
+  nor changed. An edited field whose shown value cannot be read back is left out of the `IF`, and the preview names it.
+- **A cluster takes these from wire 28.** One below it refuses the update by that number and the edit stays staged:
+  activate the wire (`shoaladm upgrade --activate`) and press `w` again.
 - **They are not a transaction.** Each row's is sent and answered on its own, eight at once. A row that lands is read back
   and shown as the node now has it. One that does not keeps its edits, in red, with the reason on the line under the
   rows while the cursor is on it; `w` tries it again.
@@ -806,7 +809,8 @@ key, so it will tell you which fields can be paged.
 | `A write names one row of T by its whole key, and this WHERE lacks 'x'` | An `UPDATE` or a `DELETE` named part of the key |
 | `T has no update field, so no UPDATE can change its rows` | `INSERT` the whole row instead |
 | `no row of T has this key, so the update did nothing` | The write was sent and answered, and found no row |
-| `'x' is an update field of T, and IF names filter fields alone` | A condition named a field that is not marked `#[shoal(filter)]`; the message lists those that are |
+| `'x' is a partition field of T, which the WHERE names, and IF names any other field` | A condition named a field of the key; the message lists those it may name |
+| `a write held to a field that is not a filter needs wire version 28 activated ..` | The cluster is below the wire such a condition needs; activate it, or name filter fields alone |
 | `the insert was refused, RowExists: ..` | An `IF NOT EXISTS`, and a row has the key |
 | `the delete was refused, RowMismatch: ..` | The row holds other values than the `IF` names; read it again |
 | `the update was refused, RowMissing: ..` | The write has an `IF`, and no row has the key |

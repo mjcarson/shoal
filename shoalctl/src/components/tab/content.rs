@@ -188,10 +188,20 @@ impl TabContent {
             1 => format!("1 row is {done}"),
             rows => format!("{rows} rows are {done}, each on its own: some may land where others are refused"),
         };
-        // whether each is held to anything, and what it is never held to
+        // each field an update sets without being held to what it was shown holding
+        let mut unheld: Vec<&str> = Vec::new();
+        for write in writes {
+            let ParsedWrite::Update(update) = write else { continue };
+            for set in &update.set {
+                let held = update.condition.iter().any(|field| field.name == set.name);
+                if !held && !unheld.contains(&set.name.as_str()) {
+                    unheld.push(&set.name);
+                }
+            }
+        }
+        // whether each delete is held to anything, and what it is never held to
         let held = writes.iter().all(|write| match write {
-            ParsedWrite::Insert(_) => true,
-            ParsedWrite::Update(update) => !update.condition.is_empty(),
+            ParsedWrite::Insert(_) | ParsedWrite::Update(_) => true,
             ParsedWrite::Delete(delete) => !delete.condition.is_empty(),
         });
         let said = match (writes.first(), held) {
@@ -202,12 +212,14 @@ impl TabContent {
             (Some(ParsedWrite::Delete(_)), false) => {
                 "no filter field is shown to hold a row to, so one changed since it was shown is deleted".to_owned()
             }
-            (_, true) => {
-                "refused if a field its IF names has changed; any other field changed since it was shown is written over".to_owned()
+            _ if unheld.is_empty() => {
+                "refused if a field its IF names has changed; any other field is left as it is".to_owned()
             }
-            (_, false) => {
-                "no filter field is shown to hold a row to, so a change made since it was shown is written over".to_owned()
-            }
+            _ => format!(
+                "what {} was shown holding could not be read, so a change to it since is written over; refused if a field \
+                 its IF names has changed",
+                unheld.join(" and ")
+            ),
         };
         let mut lines =
             vec!["--- preview: Enter submits, Esc forgets ---".to_owned(), String::new(), count, said];

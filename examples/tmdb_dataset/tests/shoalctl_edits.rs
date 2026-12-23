@@ -13,6 +13,7 @@ use shoal::client::Shoal;
 use shoal::server::conf::{Cluster, Conf, DefaultStorageSettings, Networking, Resources, Storage};
 use shoal::server::{AdminKind, AdminRequest};
 use shoal::shared::protocol::admin::AdminOutcome;
+use shoal::shared::protocol::{CONDITIONAL_WIRE_VERSION, HELD_WIRE_VERSION};
 use shoal::shared::queries::parser::ParsedWrite;
 use shoal::storage::fs::conf::{
     FileSystemLatencyWriterConf, FileSystemTableConf, FileSystemThroughputWriterConf,
@@ -29,6 +30,9 @@ const PATIENCE: Duration = Duration::from_secs(60);
 
 /// The peer and control ports of the cluster of one, under 32768
 const CLUSTER_PORTS: (u16, u16) = (24_821, 24_822);
+
+/// The same of the cluster that starts before the wire a condition on any field needs
+const OLD_CLUSTER_PORTS: (u16, u16) = (24_823, 24_824);
 
 /// A showing of a film, keyed by when it starts
 #[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalSortedTable, PartialEq, DeepSizeOf)]
@@ -95,6 +99,21 @@ fn admin(pool: &ShoalPool<ShowDb>, kind: AdminKind) {
                 std::thread::sleep(Duration::from_millis(200));
             }
         }
+    }
+}
+
+/// Activate a wire version on a cluster of one, and wait until its map says so
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `wire` - The version
+fn activate(pool: &ShoalPool<ShowDb>, wire: u8) {
+    admin(pool, AdminKind::Activate { wire });
+    let deadline = Instant::now() + PATIENCE;
+    while pool.map().expect("a map").activated_wire < wire {
+        assert!(Instant::now() < deadline, "wire {wire} was never activated");
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
 
@@ -232,14 +251,9 @@ fn an_edited_row_is_read_back() {
         .control_port(CLUSTER_PORTS.1);
     let mut pool = ShoalPool::<ShowDb>::start(conf(&dir).cluster(cluster)).expect("the node started");
     let addr = pool.ready(PATIENCE).expect("the node is ready").to_string();
-    // a cluster of one, at the wire conditional writes are read at
+    // a cluster of one, at the wire a condition on any field is read at
     admin(&pool, AdminKind::Initialize { nodes: vec![pool.identity().node] });
-    admin(&pool, AdminKind::Activate { wire: 7 });
-    let deadline = Instant::now() + PATIENCE;
-    while pool.map().expect("a map").activated_wire < 7 {
-        assert!(Instant::now() < deadline, "wire 7 was never activated");
-        std::thread::sleep(Duration::from_millis(100));
-    }
+    activate(&pool, HELD_WIRE_VERSION);
     let runtime = tokio::runtime::Runtime::new().expect("a runtime for the UI");
     runtime.block_on(async {
         let shoal = Arc::new(Shoal::<ShowDbClient>::new(&addr).await.expect("failed to connect"));
@@ -302,6 +316,85 @@ fn an_edit_of_a_changed_row_is_refused_and_kept() {
         screen.press(KeyCode::Char('u'));
         let shown = screen.read().await;
         assert!(shown.contains("Alien") && shown.contains("60") && !shown.contains("39"), "{shown}");
+    });
+    // the client goes before its node does
+    drop(runtime);
+    pool.exit().expect("the node stopped");
+}
+
+/// Two operators edit one cell, and the second is refused by name rather than writing over the first unseen, then lands
+/// once it is made on the value the first left (F174)
+#[test]
+fn the_second_edit_of_one_cell_is_refused() {
+    // a directory on a real filesystem, since direct IO is off on a tmpfs
+    let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("a directory for the node");
+    let mut pool = ShoalPool::<ShowDb>::start(conf(&dir)).expect("the node started");
+    let addr = pool.ready(PATIENCE).expect("the node is ready").to_string();
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime for the UI");
+    runtime.block_on(async {
+        let shoal = Arc::new(Shoal::<ShowDbClient>::new(&addr).await.expect("failed to connect"));
+        write(&shoal, SHOWINGS[0]).await;
+        // both are shown the same 40 seats
+        let mut first = Screen::new(shoal.clone());
+        let mut second = Screen::new(shoal.clone());
+        first.read().await;
+        second.read().await;
+        first.edit_seats("38");
+        second.edit_seats("39");
+        assert!(first.commit().await.contains("updated 1 row"));
+        // no filter field changed, only the cell itself
+        let shown = second.commit().await;
+        assert!(shown.contains("updated 0 of 1 row; row 1:") && shown.contains("RowMismatch"), "{shown}");
+        let grid = second.app.tabs.tabs[0].grid.as_ref().expect("rows");
+        assert_eq!(grid.edits.count(), (1, 1));
+        // the first operator's edit is what the row holds
+        second.press(KeyCode::Char('u'));
+        let shown = second.read().await;
+        assert!(shown.contains("38") && !shown.contains("39"), "{shown}");
+        // and an edit made on it lands
+        second.edit_seats("37");
+        assert!(second.commit().await.contains("updated 1 row"));
+    });
+    // the client goes before its node does
+    drop(runtime);
+    pool.exit().expect("the node stopped");
+}
+
+/// An edit on a cluster that has not activated the wire its condition needs is refused naming it and kept, and lands
+/// once the wire is activated (F174)
+#[test]
+fn an_edit_below_wire_28_is_refused_and_kept() {
+    // a directory on a real filesystem, since direct IO is off on a tmpfs
+    let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("a directory for the node");
+    let cluster = Cluster::default()
+        .bootstrap(true)
+        .control_core(0)
+        .control_core_shared(true)
+        .replication_factor(1)
+        .port(OLD_CLUSTER_PORTS.0)
+        .control_port(OLD_CLUSTER_PORTS.1);
+    let mut pool = ShoalPool::<ShowDb>::start(conf(&dir).cluster(cluster)).expect("the node started");
+    let addr = pool.ready(PATIENCE).expect("the node is ready").to_string();
+    admin(&pool, AdminKind::Initialize { nodes: vec![pool.identity().node] });
+    activate(&pool, CONDITIONAL_WIRE_VERSION);
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime for the UI");
+    runtime.block_on(async {
+        let shoal = Arc::new(Shoal::<ShowDbClient>::new(&addr).await.expect("failed to connect"));
+        write(&shoal, SHOWINGS[0]).await;
+        let mut screen = Screen::new(shoal.clone());
+        screen.read().await;
+        screen.edit_seats("39");
+        let shown = screen.commit().await;
+        assert!(shown.contains("needs wire version 28 activated"), "{shown}");
+        let grid = screen.app.tabs.tabs[0].grid.as_ref().expect("rows");
+        assert_eq!((grid.edits.count(), grid.shown(1, "seats")), ((1, 1), Some("40")));
+        // a write held to a filter field alone needs no more than it did
+        write(&shoal, "UPDATE Showing SET note = 'x' WHERE cinema = 1 AND starts = '2026-11-05T09:30:00Z' IF film = 'Heat'").await;
+        // the same edit is sent again past the wire
+        tokio::task::block_in_place(|| activate(&pool, HELD_WIRE_VERSION));
+        let shown = screen.commit().await;
+        assert!(shown.contains("updated 1 row"), "{shown}");
+        assert_eq!(screen.app.tabs.tabs[0].grid.as_ref().expect("rows").shown(1, "seats"), Some("39"));
     });
     // the client goes before its node does
     drop(runtime);

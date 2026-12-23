@@ -205,8 +205,9 @@ literal := value | "[" [literal {"," literal}] "]" | "{" [string ":" literal {",
 - **They are parsed by `QuerySupport::parse_write`**, never by `parse`, which still takes a `SELECT` alone. The
   statement (`ParsedWrite`) is bound by the generated `bind_write`, and one can be built with no text.
 - ~~**There is no `IF`.**~~ **An `IF` holds a write to its row** since [F173](../features/shql-conditions.md). An
-  update's or a delete's names filter fields alone, each with `=`, and a row that is missing or holds another value
-  refuses the write. A cluster takes one from wire 7.
+  update's or a delete's names ~~filter fields alone~~ any field that is not of the key, each with `=`, and a row that is
+  missing or holds another value refuses the write. A cluster takes one of filter fields alone from wire 7, and one that
+  names any other field from wire 28 ([F174](../features/conditions-on-any-field.md)).
 
 ## What it does not support
 

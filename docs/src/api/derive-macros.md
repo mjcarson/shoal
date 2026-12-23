@@ -182,7 +182,7 @@ Movie
     │                              swap_update / archived_len (#378)
     ├── ShoalSortedTable | ShoalUnsortedTable
     ├── ShoalProjection          — the identity projection of the row into itself
-    ├── ConditionalWrite         — if_matches, on the row, MovieUpdate and MovieDelete (F68)
+    ├── ConditionalWrite         — if_matches / if_holds, on the row, MovieUpdate and MovieDelete (F68, F174)
     ├── ConditionalInsert        — if_absent, on the row alone (F68)
     └── FromShoal<DbClient>      — response downcasting
 ```
@@ -398,9 +398,15 @@ Since [F68](../features/conditional-writes.md) both table derives implement
 `ConditionalInsert` for the row alone. `write.if_matches(MovieFilter { .. })` applies the write
 only if a row is stored under its key and passes the filter. `movie.if_absent()` inserts only if
 none is. `#[shoal::db]` converts the resulting `Conditional<Q>` into the table's
-`Conditional` query. A condition can name only `#[shoal(filter)]` fields, so a version column a
-writer compares against is marked `#[shoal(filter, update)]`. Since F68 every `Filter` also
+`Conditional` query. ~~A condition can name only `#[shoal(filter)]` fields, so a version column a
+writer compares against is marked `#[shoal(filter, update)]`.~~ An `if_matches` names `#[shoal(filter)]` fields. Since F68 every `Filter` also
 implements `RkyvSupport`, because a condition carries it through a tablet group's log.
+
+Since [F174](../features/conditions-on-any-field.md) the derives also write `MovieHeld`, every field of the row as an
+`Option` of its type, and `write.if_holds(MovieHeld { overview: Some(old), ..Default::default() })` applies the write only
+if the row holds each value named. A field that is an `Option` itself is held to no value by `Some(None)`.
+`ShoalTableSupport::is_held` and `is_held_archived` judge it. **Every field's type must therefore be `PartialEq`**, with
+its own type; the row need not be.
 
 ### Filter
 

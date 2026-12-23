@@ -32,8 +32,10 @@ condition := field "=" literal {"AND" field "=" literal}
 ```
 
 `IF NOT EXISTS` is `if_absent`, and an update's or a delete's `IF` is `if_matches` with one value a field. A field that
-is not `#[shoal(filter)]` is refused by its role: `'overview' is an update field of Movie, and IF names filter fields
-alone`. So is a table with no filter field. `IF NOT EXISTS` on an update or a delete, any other condition on an insert,
+~~is not `#[shoal(filter)]`~~ is of the key and no filter is refused by its role: ~~`'overview' is an update field of
+Movie, and IF names filter fields alone`. So is a table with no filter field.~~ `'id' is a partition field of Movie, which
+the WHERE names, and IF names any other field`. Since [F174](conditions-on-any-field.md) an `IF` that names a field that is
+no filter is `if_holds`, from wire 28. `IF NOT EXISTS` on an update or a delete, any other condition on an insert,
 `OR`, `IN` and a range are each refused where they are written.
 
 **The statement.** The condition is part of it: `ParsedInsert::if_absent`, and a `condition` on
@@ -53,7 +55,7 @@ the update was refused, RowMissing: no row exists where one was expected
 the delete was refused, RowMismatch: the row does not match the expected values
 ```
 
-A cluster below wire 7 takes no condition, and the refusal names the wire it needs.
+A cluster below wire 7 takes no condition, one below 28 none on a field that is no filter, and the refusal names the wire it needs.
 
 ## Design choices
 
@@ -76,9 +78,9 @@ A cluster below wire 7 takes no condition, and the refusal names the wire it nee
 
 ## Limitations
 
-- **Filter fields and equality alone**, as F68's conditions are
-  ([todos](../appendix/todos.md#conditions-beyond-equality)). An update field that is not a filter too can be written
-  over unseen.
+- ~~**Filter fields and equality alone**, as F68's conditions are.~~ **Equality alone**
+  ([todos](../appendix/todos.md#conditions-beyond-equality)). ~~An update field that is not a filter too can be written
+  over unseen.~~ An `IF` names any field since [F174](conditions-on-any-field.md).
 - **A refusal does not say what the row holds.** Read it again to see.
 
 ## Invariants to uphold
@@ -96,7 +98,7 @@ benchmark was taken.
 
 | Test | What breaks if it is reverted |
 | --- | --- |
-| `an_if_refuses_a_field_by_its_role` (`shoal-client-check/tests/client_half.rs`) | An `IF` names a field that is no filter, or does not say its role |
+| `an_if_refuses_a_field_by_its_role` (`shoal-client-check/tests/client_half.rs`) | An `IF` names a field its `WHERE` does, or does not say its role |
 | `a_conditional_write_binds_to_the_typed_query` (same) | A condition is lost or changed between the text and the wire, or an empty one becomes one any row meets |
 | `each_condition_parses_beside_its_write` (`parser/write/tests.rs` in `shoal-proto`) | The clause's grammar, its case and its spacing |
 | `a_printed_write_parses_back_to_itself` (same) | The preview leaves out a condition that is sent, or shows another |
@@ -109,5 +111,5 @@ benchmark was taken.
 
 ## Related
 
-[F68](conditional-writes.md), the conditions and where they are judged; [F172](shql-writes.md), the statements;
+[F68](conditional-writes.md), the conditions and where they are judged; [F174](conditions-on-any-field.md), any field; [F172](shql-writes.md), the statements;
 [SHQL](../api/shql.md#writes); [shoalctl](../operations/shoalctl.md#writing-rows).

@@ -30,7 +30,7 @@ use serde_json::{Map, Value};
 use winnow::prelude::*;
 
 use super::{
-    ColumnRole, field_roles, identifier, is_ident_continue, starts_with_in, string_literal, value,
+    ColumnInfo, ColumnRole, field_roles, identifier, is_ident_continue, starts_with_in, string_literal, value,
     ws,
 };
 use crate::client::ShqlParseError;
@@ -312,7 +312,7 @@ impl Matching {
     fn field(self) -> &'static str {
         match self {
             Matching::Key => "a field of the row's key",
-            Matching::Condition => "a filter field to hold the row to",
+            Matching::Condition => "a field to hold the row to",
         }
     }
 
@@ -593,7 +593,7 @@ impl<'a> Reader<'a> {
         if self.not_exists() {
             self.input = before;
             return Err(self.error(
-                "IF NOT EXISTS is an INSERT's alone, since this write needs a row: IF names filter fields and \
+                "IF NOT EXISTS is an INSERT's alone, since this write needs a row: IF names fields and \
                  their values here",
             ));
         }
@@ -1126,7 +1126,36 @@ fn check_key<T: TableSchemaSupport>(table: &str, key: &[WriteField]) -> Result<(
     Ok(())
 }
 
-/// Check the condition of a write: filter fields of its table, and nothing else
+/// Whether a condition may name a field: any but one of the key, which the `WHERE` holds to its value, unless the
+/// table filters on it too ([F174](../../../../../docs/src/features/conditions-on-any-field.md))
+///
+/// # Arguments
+///
+/// * `column` - The field
+pub(crate) fn may_condition(column: &ColumnInfo) -> bool {
+    let keyed = column.has_role(ColumnRole::Partition) || column.has_role(ColumnRole::Sort);
+    !keyed || column.has_role(ColumnRole::Filter)
+}
+
+/// Whether every field a condition names is a filter field of its table
+///
+/// Such a condition is sent as the table's filter, which a cluster takes from an earlier wire version than one that
+/// names any other field (F174).
+///
+/// # Arguments
+///
+/// * `condition` - The fields the write's `IF` names
+#[must_use]
+pub fn names_filters_alone<T: TableSchemaSupport>(condition: &[WriteField]) -> bool {
+    let columns = T::columns();
+    condition.iter().all(|field| {
+        columns
+            .iter()
+            .any(|column| column.name == field.name && column.has_role(ColumnRole::Filter))
+    })
+}
+
+/// Check the condition of a write: fields of its table, and none its `WHERE` names
 ///
 /// A write with no condition names none, which is always allowed.
 ///
@@ -1143,22 +1172,22 @@ fn check_condition<T: TableSchemaSupport>(
         return Ok(());
     };
     check_shape(condition)?;
-    // a condition is judged by the table's own filter, so it names what a filter may
+    // any field of the row but those that found it
     let columns = T::columns();
     let fields: Vec<&str> = columns
         .iter()
-        .filter(|column| column.has_role(ColumnRole::Filter))
+        .filter(|column| may_condition(column))
         .map(|column| column.name)
         .collect();
     if fields.is_empty() {
-        let message = format!("{table} has no filter field, so no IF can hold a write of it to its row");
+        let message = format!("{table} has no field but its key, so no IF can hold a write of it to its row");
         return Err(WriteError::new(message, first.name_span));
     }
     if let Some(other) = condition
         .iter()
         .find(|field| !fields.contains(&field.name.as_str()))
     {
-        let why = "and IF names filter fields alone";
+        let why = "which the WHERE names, and IF names any other field";
         return Err(refuse_field::<T>(table, other, why, &fields));
     }
     Ok(())
