@@ -13,7 +13,7 @@ pub use sidebar::{Opened, Sidebar, SidebarKeys};
 pub use status_bar::StatusBar;
 pub use tab::{
     BUCKET_PAUSE, Bar, Browser, COLUMN_CAP, CellEditor, CellKind, Chosen, ClusterState, Column, CompletionMenu, CompletionState, DeleteKeys, DeletePreview, DeleteState, Deletes, DownloadPrompt, Drill, Edit, EditOutcome, EditState,
-    EditedRow, Edits, End, ErrorBar, Folded, FoldedSlot, Form, FormField, Grid, Histogram, Holds, ListingState, Loaded, LogView, Note, Number, PREVIEW_BOUND, PageRead, Paging, Picked, PickedObject, Preview, PreviewKeys, Previewed, Progress, PromptKeys, QueryError, QueryLayout, QueryRow, Rest, RowsAs, SCAN_VIEW_ROWS, ScanRead, ScanView,
+    EditedRow, Edits, End, ErrorBar, Folded, FoldedSlot, Form, FormField, Grid, Histogram, HistorySearch, Holds, ListingState, Loaded, LogView, Note, Number, PREVIEW_BOUND, PageRead, Paging, Picked, PickedObject, Preview, PreviewKeys, Previewed, Progress, PromptKeys, QueryError, QueryLayout, QueryRow, Rest, RowsAs, SCAN_VIEW_ROWS, ScanRead, ScanView,
     SelectedRow, Selection, Shape, SortBy, Summary, Tab, TabContent, TabKind, TabQueryBar, TabSelector, TabState, TypedText, UploadKeys, UploadPreview, UploadPrompt, ValueEditor, Written,
     layout_query, read_debug, select_row,
 };

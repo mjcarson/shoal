@@ -4,6 +4,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Color;
 use shoalctl::guard::{Access, WRITES_ACCENT, WriteKind};
+use shoalctl::history::HistoryCap;
 use shoalctl::keymap::{Action, Context, Keymap, KeysConfig, Preset, Resolved};
 use shoalctl::log::LogLevel;
 use shoalctl::settings::{Settings, SettingsFile};
@@ -120,6 +121,8 @@ fn an_unknown_key_or_bad_value_is_refused_by_name() {
         ("{read_only: maybe}", "read_only"),
         ("{accent: mauvish}", "mauvish"),
         ("{log_level: loud}", "`loud` is not a level"),
+        ("{history: some}", "history"),
+        ("{history: -1}", "history"),
         // a colour is checked where it would not be drawn too
         ("{read_only: true, accent: mauvish}", "mauvish"),
         (
@@ -205,4 +208,14 @@ fn a_cluster_is_logged_at_its_own_level() {
     assert_eq!(file.for_cluster(None).log_level, level("warn"));
     // which is what an operator needs to see why a connection ended, with none of the client's own steps
     assert_eq!(read("shoalctl: {}\n").for_cluster(None).log_level, level("info"));
+}
+
+/// As many of a cluster's queries are kept as its entry says, or the file, or 10,000 where neither does
+#[test]
+fn a_cluster_keeps_as_many_queries_as_it_says() {
+    let file = read("shoalctl: {history: 50, inventories: {prod: {history: 0}, lab: {}}}\n");
+    assert_eq!(file.clone().for_cluster(Some("prod")).history, HistoryCap(0));
+    assert_eq!(file.clone().for_cluster(Some("lab")).history, HistoryCap(50));
+    assert_eq!(file.for_cluster(None).history, HistoryCap(50));
+    assert_eq!(read("shoalctl: {}\n").for_cluster(None).history, HistoryCap(10_000));
 }

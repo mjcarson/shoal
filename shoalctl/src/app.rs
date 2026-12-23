@@ -24,12 +24,13 @@ use uuid::Uuid;
 
 use crate::AppEvent;
 use crate::components::{
-    CompletionMenu, DeleteKeys, Drill, ErrorBar, Folded, FoldedSlot, HelpOverlay, ListingState, Opened, Preview, PreviewKeys, PromptKeys, QueryError, RowsAs, ScanRead, Sidebar, SidebarKeys, StatusBar, Tab, TabContent, TabKind,
+    CompletionMenu, DeleteKeys, Drill, ErrorBar, Folded, FoldedSlot, HelpOverlay, HistorySearch, ListingState, Opened, Preview, PreviewKeys, PromptKeys, QueryError, RowsAs, ScanRead, Sidebar, SidebarKeys, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState, UploadKeys,
 };
 use crate::guard::{Access, WriteKind};
 use crate::keymap::{Action, Chord, Context, Keymap, Late, Resolved, written};
 use crate::figures;
+use crate::history::History;
 use crate::images::Images;
 use crate::log::LogLines;
 use crate::settings::Settings;
@@ -170,6 +171,10 @@ pub struct App<S: QuerySupport + Send + Sync> {
     access: Access,
     /// The lines the log tab shows
     log: LogLines,
+    /// The queries run
+    history: History,
+    /// The search of them that is open over the query box, if one is
+    search: Option<HistorySearch>,
     /// How images are drawn in the terminal
     images: Images,
     /// The objects being downloaded or deleted and the files being uploaded, which are no tab's
@@ -260,8 +265,8 @@ where
     /// * `shoal` - The client to send queries through
     /// * `settings` - The user's settings
     pub fn with_settings(shoal: Arc<Shoal<S>>, settings: Settings) -> Self {
-        // the log is started by whoever opens the UI, at the level this gives
-        let Settings { keymap, access, log_level: _ } = settings;
+        // the log and the history are opened by whoever opens the UI, as these say
+        let Settings { keymap, access, log_level: _, history: _ } = settings;
         // create the channel for app events we need to handle
         let (app_tx, app_rx) = kanal::unbounded_async::<AppEvent<S>>();
         // create the initial tab state so we can grab the first tab's UUID
@@ -301,6 +306,8 @@ where
             keymap,
             access,
             log: LogLines::default(),
+            history: History::default(),
+            search: None,
             images: Images::default(),
             transfers: Transfers::default(),
             leaving: false,
@@ -329,6 +336,77 @@ where
     pub fn logged(mut self, log: LogLines) -> Self {
         self.log = log;
         self
+    }
+
+    /// Keep the queries this app runs with those run before
+    ///
+    /// # Arguments
+    ///
+    /// * `history` - The queries run before
+    #[must_use]
+    pub fn remembering(mut self, history: History) -> Self {
+        self.history = history;
+        self
+    }
+
+    /// The queries run, oldest first, and where they are kept
+    pub fn history(&self) -> &History {
+        &self.history
+    }
+
+    /// Tell the history what happened to every tab's queries since it was last told
+    fn remember(&mut self) {
+        for event in self.tabs.tabs.iter_mut().flat_map(Tab::take_ran) {
+            self.history.keep(event);
+        }
+    }
+
+    /// Open the search of the queries run, or go to the next one it found if it is open
+    fn search_history(&mut self) {
+        if let Some(search) = &mut self.search {
+            search.step(1);
+            return;
+        }
+        // a cluster tab's line is an operation, and none was kept
+        if self.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Query) {
+            self.search = Some(HistorySearch::new(&self.history));
+        }
+    }
+
+    /// Do what an action does to the search of the queries run, returning whether one is open for it to be done to
+    ///
+    /// # Arguments
+    ///
+    /// * `action` - The action to do
+    fn act_on_search(&mut self, action: Action) -> bool {
+        let Some(search) = &mut self.search else { return false };
+        match action {
+            Action::CloseSearch => self.search = None,
+            // it is put in the box to be read first, and never run from here
+            Action::UseQuery => {
+                let found = search.found().map(|ran| (ran.id, ran.query.clone()));
+                if let (Some((id, query)), Some(tab)) = (found, self.tabs.get_active_mut()) {
+                    tab.recall(id, query);
+                    self.search = None;
+                }
+            }
+            Action::MoveDown => search.step(1),
+            Action::MoveUp => search.step(-1),
+            _ => return search.edit(action, &self.history),
+        }
+        true
+    }
+
+    /// Step through the queries run, or through the menu where there is none to step to
+    ///
+    /// # Arguments
+    ///
+    /// * `older` - Whether to go to the query run before
+    fn step_history(&mut self, older: bool) {
+        let Some(tab) = self.tabs.get_active_mut() else { return };
+        if !tab.step_history(&self.history, older) && tab.completion.is_open() {
+            tab.edit(if older { Action::PreviousCompletion } else { Action::NextCompletion });
+        }
     }
 
     /// Draw images as the terminal this app is in can, rather than in half blocks
@@ -400,6 +478,7 @@ where
             // ignore all other events
             _ => {}
         }
+        self.remember();
     }
 
     /// Take text that was pasted: typed where text is, or uploaded where it is paths over a bucket's tree
@@ -468,6 +547,11 @@ where
             self.sidebar.type_char(c);
             return;
         }
+        // or the search over the query box
+        if let Some(search) = &mut self.search {
+            search.type_char(c, &self.history);
+            return;
+        }
         let Some(tab) = self.tabs.get_active_mut() else { return };
         // the row being filled in, unless the query box has the focus
         if !self.query_focused
@@ -501,6 +585,14 @@ where
         let tab = self.tabs.get_active();
         let mut contexts = Vec::new();
         if self.query_focused {
+            // a search over the box takes every key, as text is typed in it
+            if self.search.is_some() {
+                return vec![Context::HistorySearch];
+            }
+            // the arrows step through the history where nothing being typed would be lost to it
+            if tab.is_some_and(Tab::recalls) {
+                contexts.push(Context::History);
+            }
             // an open menu takes its keys before the box it hangs over
             if tab.is_some_and(|tab| tab.completion.is_open()) {
                 contexts.push(Context::Completion);
@@ -559,7 +651,14 @@ where
         if self.sidebar_focused && self.sidebar.act(action) {
             return;
         }
+        // and so does a search of the queries run
+        if self.act_on_search(action) {
+            return;
+        }
         match action {
+            // step through the queries run, or search them
+            Action::PreviousQuery | Action::NextQuery => self.step_history(action == Action::PreviousQuery),
+            Action::SearchHistory if self.query_focused => self.search_history(),
             // the keys were forgotten as this was resolved
             Action::CancelKeys => {}
             // quit the application
@@ -730,6 +829,11 @@ where
             }
             // close the current tab, and the application with its last
             Action::CloseTab => {
+                // what it was running ends with it, which the history is told before the tab is gone
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.leave_run();
+                }
+                self.remember();
                 if self.tabs.close_active_tab() {
                     self.quit();
                 } else {
@@ -840,6 +944,7 @@ where
         if let Some(tab) = self.tabs.get_active_mut() {
             tab.submit_query(&self.shoal, &self.app_tx, &self.access);
         }
+        self.remember();
     }
 
     /// Preview the active tab's staged edits, or send those previewed
@@ -1031,6 +1136,7 @@ where
         }
         self.query_focused = true;
         self.sidebar_focused = false;
+        self.search = None;
         self.put_away();
         // show what could be typed at the cursor without waiting for a keystroke
         self.tabs.refresh_completions();
@@ -1055,6 +1161,7 @@ where
     /// Unfocus the query box, putting away any completions it was showing
     fn blur_query(&mut self) {
         self.query_focused = false;
+        self.search = None;
         // a menu hanging over an unfocused box has nothing to accept it
         if let Some(tab) = self.tabs.get_active_mut() {
             tab.completion.clear();
@@ -1449,7 +1556,7 @@ where
 
         // an image under the cells has to know of what is about to be drawn over it
         for tab in &mut self.tabs.tabs {
-            let covered = !self.pending.is_empty() || (self.query_focused && tab.completion.is_open());
+            let covered = !self.pending.is_empty() || (self.query_focused && (tab.completion.is_open() || self.search.is_some()));
             if let Some(preview) = tab.preview_mut() {
                 preview.before_frame(covered);
             }
@@ -1496,7 +1603,11 @@ where
         if let (true, Some(cursor), Some(tab)) =
             (self.query_focused, cursor, self.tabs.get_active())
         {
-            self.completion_menu.render(frame, cursor, tab);
+            // a search is drawn from under the box, in the menu's place
+            match &mut self.search {
+                Some(search) => search.draw(frame, chunks[1], &self.history),
+                None => self.completion_menu.render(frame, cursor, tab),
+            }
         }
 
         // list what could be pressed next while a binding waits for it, and the menu's keys under them
@@ -1537,6 +1648,9 @@ where
         self.tick();
         // keep handling events until we get an exit event, or there are none to come
         while !self.should_quit && self.step(terminal).await? {}
+        // what is still running ends here
+        self.tabs.tabs.iter_mut().for_each(Tab::leave_run);
+        self.remember();
         Ok(())
     }
 
@@ -1616,6 +1730,8 @@ where
                 follow,
             } => self.handle_admin_outcome(tab_id, outcome, follow),
         }
+        // what an answer ended is kept
+        self.remember();
         // the trees show what the uploads and the deletes have done by now, an end's last among it
         self.follow_writes();
         // and what was waited for on the way out may be over

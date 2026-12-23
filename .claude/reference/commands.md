@@ -2476,6 +2476,9 @@ cargo test -p shoalctl --lib progress
 cargo test -p shoalctl --test summary
 # a column's histogram (2026-12-23): its buckets and most common values, over loaded rows and a total by group, and its pane
 cargo test -p shoalctl --test histogram
+# the queries run (2026-12-23): kept over a restart, stepped through and searched, and their file shared by sessions
+cargo test -p shoalctl --test history
+cargo test --release -p shoalctl --test history the_time -- --ignored --nocapture   # a search's time over 10,000
 cargo test -p shoal-proto --features shql-complete,chrono --lib time::types
 # O177's A/B: the commit before (3504e64e) against O177 (0ac92531), both built as one codegen unit
 # (CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_TARGET_DIR=target-cgu1 in each worktree, one after the other) in

@@ -35,6 +35,7 @@ use crate::AppEvent;
 use crate::app::{QueryResult, write_failure};
 use crate::components::sidebar::Opened;
 use crate::guard::{self, Access, Step, WriteKind};
+use crate::history::{self, Ended, History, How};
 use crate::images::{Drawn, Images};
 use crate::keymap::Action;
 use crate::log::LogLines;
@@ -54,6 +55,7 @@ mod error;
 mod form;
 mod grid;
 mod histogram;
+mod history_search;
 mod laid;
 mod log_view;
 mod preview;
@@ -80,6 +82,7 @@ pub use error::{ErrorBar, QueryError};
 pub use form::{Form, FormField};
 pub use grid::{COLUMN_CAP, CellKind, Column, End, Grid, Note, Paging, SCAN_VIEW_ROWS, SelectedRow, Selection, Shape, Written};
 pub use histogram::{Bar, Histogram, Rest};
+pub use history_search::HistorySearch;
 pub use log_view::LogView;
 pub use preview::{PREVIEW_BOUND, Preview, PreviewKeys, Previewed};
 pub use progress::{PageRead, Progress};
@@ -1043,6 +1046,26 @@ enum Opening {
     Bucket(Browser),
 }
 
+/// A query of the query box that has yet to end, as the history is told of it
+#[derive(Debug, Clone)]
+struct Run {
+    /// What the history knows it by
+    id: Uuid,
+    /// The rows or objects it handed out so far, or those its total counts, if it has any to
+    rows: Option<u64>,
+    /// How long its answers so far were waited for, which leaves out the time its reader took over them
+    waited: Duration,
+}
+
+/// A query of the history that the query box holds as it was run
+#[derive(Debug, Clone)]
+struct Recalled {
+    /// Which it is, for the one before or after it
+    id: Uuid,
+    /// What the box held before the first was recalled
+    draft: String,
+}
+
 /// A single tab in the application
 #[derive(Debug, Clone)]
 pub struct Tab<S: QuerySupport> {
@@ -1084,6 +1107,12 @@ pub struct Tab<S: QuerySupport> {
     pub preview_scroll: usize,
     /// The write this tab waits for the outcome of, if it does
     writing: Option<WriteKind>,
+    /// The query of the box that is running, until it ends
+    run: Option<Run>,
+    /// What happened to this tab's queries that the history has yet to be told
+    ran: Vec<history::Event>,
+    /// The query of the history that the box holds, until it is edited
+    recalled: Option<Recalled>,
     /// The text to display where there are no rows: a message, or a cluster tab's frames
     pub content: String,
     /// The error to display under the query, which is cleared by any edit to it
@@ -1112,6 +1141,8 @@ impl<S: QuerySupport> Tab<S> {
     /// * `headers` - The name of each column
     /// * `rows` - The rows, a value a column
     pub fn show_rows(&mut self, table: &str, headers: &[&str], rows: Vec<Vec<String>>) {
+        self.count_run(rows.len() as u64);
+        self.end_run(How::Done);
         // the table's fields say which columns are a row's key
         let mut grid = Grid::of_table(headers, S::table_fields(table)).named(table).described(S::table_columns(table));
         grid.push(rows);
@@ -1173,6 +1204,7 @@ impl<S: QuerySupport> Tab<S> {
     ///
     /// * `text` - The text
     pub fn show_text(&mut self, text: String) {
+        self.end_run(How::Done);
         self.grid = None;
         self.browser = None;
         self.opening = None;
@@ -1259,7 +1291,11 @@ impl<S: QuerySupport> Tab<S> {
         self.scan.done = state == ListingState::Done;
         // a listing that reads on by itself is still waited for, from when it was asked
         if state != ListingState::Reading {
-            self.scan.since = None;
+            self.answered();
+        }
+        self.count_run(objects.len() as u64);
+        if state == ListingState::Done {
+            self.end_run(How::Done);
         }
         self.error = None;
         if let Some(browser) = &mut self.browser {
@@ -1475,8 +1511,139 @@ impl<S: QuerySupport> Tab<S> {
         self.scroll_x = 0;
     }
 
+    /// Tell the history that the query the box holds was run
+    fn begin_run(&mut self) {
+        let id = Uuid::new_v4();
+        let query = self.query.trim().to_owned();
+        self.ran.push(history::Event::Started { id, at: history::now(), query });
+        self.run = Some(Run { id, rows: None, waited: Duration::ZERO });
+        // one that was recalled is the newest now, so the one before it is looked for from there
+        if let Some(recalled) = &mut self.recalled {
+            recalled.id = id;
+        }
+    }
+
+    /// Count rows that the query running handed out, if one of the box's is
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - How many
+    fn count_run(&mut self, rows: u64) {
+        if let Some(run) = &mut self.run {
+            run.rows = Some(run.rows.unwrap_or(0) + rows);
+        }
+    }
+
+    /// Stop timing what was waited for, since it is in, and add how long that was to the query running
+    fn answered(&mut self) {
+        if let Some(since) = self.scan.since.take()
+            && let Some(run) = &mut self.run
+        {
+            run.waited += since.elapsed();
+        }
+    }
+
+    /// Tell the history how the query running ended, if one of the box's is and it was not told already
+    ///
+    /// Whatever ends a query calls this before it changes anything else, so what it is told first is what is kept.
+    ///
+    /// # Arguments
+    ///
+    /// * `how` - How it ended
+    fn end_run(&mut self, how: How) {
+        let Some(run) = self.run.take() else { return };
+        // what it was still waiting for counts too
+        let waited = run.waited + self.scan.since.map_or(Duration::ZERO, |since| since.elapsed());
+        let ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+        self.ran.push(history::Event::Ended { id: run.id, ended: Ended { how, rows: run.rows, ms } });
+    }
+
+    /// Give up on the query running, as closing this tab or running another query in it does
+    pub(crate) fn leave_run(&mut self) {
+        // a write that nobody waits for any more may be applied all the same
+        self.end_run(if self.writing.is_some() { How::Unknown } else { How::Stopped });
+    }
+
+    /// Take what happened to this tab's queries since the history was last told
+    pub(crate) fn take_ran(&mut self) -> Vec<history::Event> {
+        std::mem::take(&mut self.ran)
+    }
+
+    /// Forget the error shown under the query
+    ///
+    /// This is called by every edit to the query and by none of the cursor moves, because an
+    /// error describes the query it was parsed from. Moving the cursor leaves that query alone,
+    /// so the error is still true; changing a character of it means the error is about a query
+    /// that no longer exists, and the span it carries no longer points at what it named.
+    ///
+    /// A previewed write is forgotten with it, since it is not what the box holds any more, and so is which query of the
+    /// history it held.
+    fn clear_error(&mut self) {
+        self.error = None;
+        self.preview = None;
+        self.recalled = None;
+    }
+
+    /// Put a query of the history in the query box, to be run or edited
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - Which it is
+    /// * `query` - Its text
+    pub(crate) fn recall(&mut self, id: Uuid, query: String) {
+        // what was typed is kept from before the first, however many are looked at after it
+        let shown = std::mem::replace(&mut self.query, query);
+        let draft = self.recalled.take().map_or(shown, |recalled| recalled.draft);
+        self.query_cursor = self.query.len();
+        self.clear_error();
+        self.recalled = Some(Recalled { id, draft });
+        // nothing is offered over a whole query, so the next Enter runs it
+        self.completion.close();
+    }
+
+    /// Whether the arrows step through the history before they move in an open menu: the box is empty, or holds a query
+    /// of the history that was not edited
+    #[must_use]
+    pub fn recalls(&self) -> bool {
+        self.kind == TabKind::Query && (self.query.is_empty() || self.recalled.is_some())
+    }
+
+    /// Put the query run before or after the one the box holds in it, returning whether there was anything to do
+    ///
+    /// The one after the newest is what the box held before the first was recalled.
+    ///
+    /// # Arguments
+    ///
+    /// * `history` - The queries run
+    /// * `older` - Whether to go to the one before
+    pub fn step_history(&mut self, history: &History, older: bool) -> bool {
+        // a cluster tab's line is an operation, and none was kept
+        if self.kind != TabKind::Query {
+            return false;
+        }
+        let from = self.recalled.as_ref().map(|recalled| recalled.id);
+        let found = match (older, from) {
+            (true, from) => history.older(from, &self.query),
+            (false, Some(id)) => history.newer(id, &self.query),
+            // what was typed has nothing after it
+            (false, None) => return false,
+        };
+        match found.map(|ran| (ran.id, ran.query.clone())) {
+            Some((id, query)) => self.recall(id, query),
+            // the oldest stays where there is none before it
+            None if older => return from.is_some(),
+            None => {
+                self.query = self.recalled.take().map(|recalled| recalled.draft).unwrap_or_default();
+                self.query_cursor = self.query.len();
+                self.clear_error();
+            }
+        }
+        true
+    }
+
     /// Stop whatever this tab is running, nothing it has yet to answer waited for any more
     fn halt(&mut self) {
+        self.leave_run();
         self.scan.stop();
         self.opening = None;
         self.writing = None;
@@ -1797,6 +1964,7 @@ impl<S: QuerySupport> Tab<S> {
     ///
     /// * `error` - What to say
     pub fn show_failure(&mut self, error: &str) {
+        self.end_run(How::Failed(error.lines().next().unwrap_or_default().to_owned()));
         self.halt();
         self.error = Some(QueryError::plain(format!("Error: {error}")));
     }
@@ -1822,7 +1990,7 @@ impl<S: QuerySupport> Tab<S> {
     pub fn show_scan_page(&mut self, rows: Result<Vec<Vec<String>>, String>, done: bool) {
         self.scan.done = done;
         // the page waited for is in
-        self.scan.since = None;
+        self.answered();
         match rows {
             Ok(rows) => {
                 // the first page puts its scan's grid in place of whatever was shown before
@@ -1832,6 +2000,7 @@ impl<S: QuerySupport> Tab<S> {
                 }
                 self.waiting = false;
                 self.scan.progress.rows += rows.len() as u64;
+                self.count_run(rows.len() as u64);
                 // a cursor sent to the end goes on to the new one, unless the keys are somewhere else by now
                 let follows = std::mem::take(&mut self.scan.following) && self.rows_preview.is_none() && self.form.is_none();
                 if let Some(grid) = &mut self.grid {
@@ -1843,6 +2012,9 @@ impl<S: QuerySupport> Tab<S> {
                 }
                 self.scan.pages += 1;
                 self.error = None;
+                if done {
+                    self.end_run(How::Done);
+                }
             }
             // the rows handed out so far stay, under the refusal that ended the scan
             Err(error) => self.show_failure(&error),
@@ -1883,11 +2055,16 @@ impl<S: QuerySupport> Tab<S> {
             }
         }
         self.scan.progress.rows = rows;
+        // each total is of the pages of the one before it too
+        if let Some(run) = &mut self.run {
+            run.rows = Some(rows);
+        }
         self.scan.pages += 1;
         self.scan.done = done;
         // it is waited for from when it was asked until it is final, however many totals come before
         if done {
-            self.scan.since = None;
+            self.answered();
+            self.end_run(How::Done);
         }
     }
 
@@ -2312,6 +2489,9 @@ where
             rows_preview: None,
             preview_scroll: 0,
             writing: None,
+            run: None,
+            ran: Vec::new(),
+            recalled: None,
             content: String::new(),
             error: None,
             query: String::new(),
@@ -2340,19 +2520,6 @@ where
             .chars()
             .next()
             .map(|c| self.query_cursor + c.len_utf8())
-    }
-
-    /// Forget the error shown under the query
-    ///
-    /// This is called by every edit to the query and by none of the cursor moves, because an
-    /// error describes the query it was parsed from. Moving the cursor leaves that query alone,
-    /// so the error is still true; changing a character of it means the error is about a query
-    /// that no longer exists, and the span it carries no longer points at what it named.
-    ///
-    /// A previewed write is forgotten with it, since it is not what the box holds any more.
-    fn clear_error(&mut self) {
-        self.error = None;
-        self.preview = None;
     }
 
     /// Insert a character at the current cursor position
@@ -2577,6 +2744,7 @@ where
             // a whole bucket is browsed as a tree of its paths, and one held to a limit is its first objects as rows
             if list.limit.is_none() {
                 self.open_bucket(&list);
+                self.begin_run();
                 let reading = run_browse::<S>(
                     shoal.clone(),
                     self.id,
@@ -2589,6 +2757,7 @@ where
                 return;
             }
             self.open_list(&list);
+            self.begin_run();
             let pager = Pager::new(shoal.clone(), self.id, self.scan.clone(), app_tx.clone());
             let pages = run_list::<S>(pager, list);
             self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
@@ -2604,6 +2773,7 @@ where
                 }
             };
             self.open_ordered(&ordered);
+            self.begin_run();
             let pager = Pager::new(shoal.clone(), self.id, self.scan.clone(), app_tx.clone());
             let pages = run_ordered::<S>(pager, self.query.clone());
             self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
@@ -2619,6 +2789,7 @@ where
                 }
             };
             self.open_scan(&scan);
+            self.begin_run();
             let pager = Pager::new(shoal.clone(), self.id, self.scan.clone(), app_tx.clone());
             let pages = run_scan::<S>(pager, scan);
             self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
@@ -2637,6 +2808,7 @@ where
         // run it off the loop, which draws and takes keys meanwhile
         let table = S::query_table_name(&query).to_string();
         self.start_query(table, query_bar::run::<S>(shoal.clone(), query), app_tx);
+        self.begin_run();
         // its rows are held to the limit that ran, whatever is typed in the box by the time they come
         self.scan.limit = ParsedSelect::new(&self.query).ok().and_then(|select| select.limit).map(|limit| limit as u64);
     }
@@ -2680,6 +2852,7 @@ where
             Ok(Step::Send(_)) => {
                 self.start(waiting, table, query_bar::run::<S>(shoal.clone(), query), app_tx);
                 self.writing = Some(kind);
+                self.begin_run();
                 // its handle is not kept, so nothing that stops this tab stops a write already entered
                 self.scan.task = None;
             }

@@ -201,6 +201,7 @@ shoalctl:
     lab:
       accent: yellow               # what a session that can write is marked in
       log_level: debug             # how much of what the client does is logged
+      history: 0                   # none of the queries run kept on disk
 ```
 
 | Setting | What it is |
@@ -210,6 +211,7 @@ shoalctl:
 | `read_only` | Whether every write is [refused](#a-session-that-may-not-write), `false` if absent |
 | `accent` | The colour a session that can write is marked in: a name such as `yellow`, `#rrggbb`, or an index of the terminal's 256. `magenta` if absent, and drawn nowhere in a read-only session |
 | `log_level` | How much is [logged](#the-log): `off`, `error`, `warn`, `info`, `debug` or `trace`. `info` if absent |
+| `history` | How many of the [queries run](#the-query-history) are kept, the oldest let go of first. 10,000 if absent, and `0` keeps none on disk |
 | `inventories` | Any of the settings above, for one cluster |
 
 **A binding goes from the action to its keys.** The contexts are named [below](#keys), and the actions in `actions!` in
@@ -233,11 +235,13 @@ Caused by:
 ```
 
 `shoaladm` carries the section without reading it, so a mistake there stops no command of its own. `shoalctl::run` reads
-no config either: a program with a client of its own passes [`Settings`](code:shoalctl/src/settings.rs::Settings), and the log it started
-with [`log::start`](code:shoalctl/src/log.rs::start), to `shoalctl::run_with`.
+no config either: a program with a client of its own passes [`Settings`](code:shoalctl/src/settings.rs::Settings), the log it started
+with [`log::start`](code:shoalctl/src/log.rs::start) and the [`History`](code:shoalctl/src/history.rs::History) it opened to
+`shoalctl::run_with`.
 
 What the UI keeps between runs is under `~/.local/state/shoal` (`$XDG_STATE_HOME/shoal` when that is set).
-~~Nothing is written there yet, and the directory is not made until something is.~~ Since 2026-12-22 its [log](#the-log) is.
+~~Nothing is written there yet, and the directory is not made until something is.~~ Since 2026-12-22 its [log](#the-log) is, and
+since 2026-12-23 [the queries run](#the-query-history).
 
 ## What a tab is running
 
@@ -299,6 +303,46 @@ a query that hung. `Space l` opens the latest of it in a tab:
 
 A panic in a task is logged as it happens, as well as printed once the UI exits. `shoalctl/src/log.rs`
 
+## The query history
+
+Since 2026-12-23 every query run is kept, for each inventory, with when it ran and how it ended
+([`History`](code:shoalctl/src/history.rs::History)). `Up` in an empty query box puts the last one in it, and `Ctrl-r` searches them:
+
+```text
+┌ History (1 found) ───────────────────────────────────────────────────────────┐
+│search: scnfilmdune                                                           │
+│SCAN Film WHERE title = 'Dune 7'                      just now  1+ rows       │
+│ran just now, stopped after 0.1s, 1 row                                       │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **What is kept is what was run from the query box**, whether it was typed or [the sidebar](#the-schemas-sidebar) or
+  [a cell](#from-a-value-to-a-query) wrote it there. A statement that did not parse is not, nor is a write that was only previewed or
+  that a read-only session refused. A cluster tab's operations are not, nor is a write made in the grid or the form, which has no text.
+- **`Up` and `Down` are the history's when the box is empty, holds a query of it that was not edited, or has no menu open.** While a
+  query is typed under an open menu they are the menu's, as before. `Down` past the newest puts back what the box held. Queries that
+  read the same are stepped over as one.
+- **`Ctrl-r` matches as the completion menu does**: the letters in order and not together, a lowercase one in either case, the best
+  match first and then the newest. No character is an operator, so a quote finds a quote. Each query is listed once, as it ran last.
+  `Enter` puts the one under the cursor in the query box and never runs it. `Esc` leaves the box as it was.
+- **A query is listed with its rows**, or with `failed`, `stopped`, or `not known` for a write that was no longer waited for and
+  for one whose session was killed. `40+ rows` is a scan that was left or cancelled before its end. The last line has the time it
+  took, which leaves out the time a scan waited for you, and why a failed one failed. A total's rows are those it counts.
+- **An inventory's is found by its cluster's name**, as [its settings](#settings) are, in
+  `~/.local/state/shoal/history/clusters/<name>.jsonl`. A node named by `--addr`, or by nothing, has its address's, under
+  `history/addresses/`.
+- **The file holds the values your writes held**, so it is readable by you alone. `history: 0` keeps nothing on disk for a
+  cluster, and the session's own queries are still stepped through and searched.
+- **The newest 10,000 are kept**, or as many as `history` says. The file is shortened as it is opened, so a long session may leave
+  it longer until the next.
+- **Two sessions of one cluster share its file and lose none of each other's queries.** Each sees the other's once it is
+  opened again.
+- **Keeping it never holds up the UI.** The file is written on a thread of its own, and one that cannot be read or written is
+  said in the search's title and in [the log](#the-log). `shoalctl::run`, which reads no config, keeps none past its exit.
+
+A key of a search over 10,000 queries took at most 3.3 ms, and opening their file 5.1 ms, in a release build on jove, one run each
+(`the_time_a_search_takes` in `shoalctl/tests/history.rs`).
+
 ## A session that may not write
 
 Since 2026-12-22 a session is read-only when `--read-only` is given, or when its [settings](#settings) say `read_only: true`
@@ -335,7 +379,8 @@ the only file that names a key.
 
 **The context is where the key is pressed**, and several may hold at once, the innermost asked first:
 
-- in the query box: `completion` while its menu is open, `preview` while an operation waits to be sent, then `query_box`;
+- in the query box: `history` while it is empty or holds [a query run before](#the-query-history), `completion` while its menu is open, `preview` while an operation waits to be sent, then `query_box`;
+- while the queries run are searched: `history_search` alone;
 - while a cell is edited: `cell_edit`;
 - while a row to insert is filled in, outside the query box: `form`;
 - while the path of a [download](#downloading-objects) is typed: `download`, and of an [upload](#uploading-objects): `upload`;
@@ -458,6 +503,8 @@ In the query box, in both presets:
 | `Left` / `Right` / `Home` / `End` | Move in the query |
 | `Backspace` / `Delete` | Delete the character before or at the cursor |
 | `Ctrl-Space` | Open the completion menu even with nothing typed |
+| `Up` / `Down` | The [query run](#the-query-history) before or after, unless a query is being typed under an open menu |
+| `Ctrl-r` | [Search the queries run](#the-query-history) |
 | `Ctrl-c` | Cancel [what the tab is running](#what-a-tab-is-running) |
 | `Esc` | Forget a previewed write or operation, or else leave the query box |
 
@@ -469,6 +516,18 @@ And while the completion menu is open:
 | `Shift-Tab` / `Up` / `Ctrl-p` | Previous suggestion |
 | `Enter` | Accept the selected suggestion |
 | `Esc` / `Ctrl-c` | Close the menu |
+
+Over an empty box `Up` is [the history's](#the-query-history), and so is `Down` once a query of it is shown.
+
+While the queries run are searched:
+
+| Key | Action |
+| --- | --- |
+| `Down` / `Ctrl-n` / `Ctrl-r` | Next query found |
+| `Up` / `Ctrl-p` | Previous query found |
+| `Enter` | Put it in the query box, to be read and run from there |
+| `Esc` / `Ctrl-c` | Close the search |
+| `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
 
 ~~The query box has to be out of focus for any of the results' keys: click the results to leave it.~~ Since 2026-12-22 `Esc`
 leaves it too, once the menu is closed. Since then a letter pressed with `Ctrl` or `Alt` is no longer taken as the letter
@@ -1582,7 +1641,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ 35 tests, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ 14, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `preview.rs`, ~~8~~ 17, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes

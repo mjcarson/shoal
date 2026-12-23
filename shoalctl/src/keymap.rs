@@ -71,6 +71,11 @@ actions! {
     CursorRight, "cursor_right", "Move right in the query";
     CursorStart, "cursor_start", "Move to the start of the query";
     CursorEnd, "cursor_end", "Move to the end of the query";
+    PreviousQuery, "previous_query", "Put the query run before in the query box";
+    NextQuery, "next_query", "Put the query run after in the query box";
+    SearchHistory, "search_history", "Search the queries run, then go to the next found";
+    UseQuery, "use_query", "Put the query found in the query box";
+    CloseSearch, "close_search", "Close the search";
     LeaveQueryBox, "leave_query_box", "Leave the query box";
     FocusQuery, "focus_query", "Focus the query box";
     ClearQuery, "clear_query", "Clear the query box";
@@ -179,6 +184,10 @@ impl Action {
 pub enum Context {
     /// The keys pressed so far begin a longer binding, whose next key is waited for
     Sequence,
+    /// The queries run are being searched, from the query box
+    HistorySearch,
+    /// The query box is focused, and is empty or holds a query of the history as it was run
+    History,
     /// The completion menu is open
     Completion,
     /// An operation is previewed, and the query box that sends it is focused
@@ -217,6 +226,8 @@ impl Context {
     /// Every context there is
     pub const ALL: &'static [Context] = &[
         Context::Sequence,
+        Context::HistorySearch,
+        Context::History,
         Context::Completion,
         Context::Preview,
         Context::QueryBox,
@@ -239,6 +250,8 @@ impl Context {
     pub fn name(self) -> &'static str {
         match self {
             Context::Sequence => "sequence",
+            Context::HistorySearch => "history_search",
+            Context::History => "history",
             Context::Completion => "completion",
             Context::Preview => "preview",
             Context::QueryBox => "query_box",
@@ -270,11 +283,13 @@ impl Context {
             .find(|context| context.name() == name)
     }
 
-    /// Whether a character pressed here is typed, into the query, a cell, a form, a path or a filter, unless it is bound
+    /// Whether a character pressed here is typed, into the query, a search, a cell, a form, a path or a filter, unless it is bound
     pub(crate) fn types(self) -> bool {
         matches!(
             self,
-            Context::Completion
+            Context::HistorySearch
+                | Context::History
+                | Context::Completion
                 | Context::Preview
                 | Context::QueryBox
                 | Context::CellEdit
@@ -516,6 +531,19 @@ const SHARED: &[PresetBinding] = &[
         Action::CloseCompletions,
         &["esc", "ctrl-c"],
     ),
+    (Context::HistorySearch, Action::UseQuery, &["enter"]),
+    (Context::HistorySearch, Action::CloseSearch, &["esc", "ctrl-c"]),
+    (Context::HistorySearch, Action::SearchHistory, &["ctrl-r"]),
+    (Context::HistorySearch, Action::MoveDown, &["down", "ctrl-n"]),
+    (Context::HistorySearch, Action::MoveUp, &["up", "ctrl-p"]),
+    (Context::HistorySearch, Action::DeleteBefore, &["backspace"]),
+    (Context::HistorySearch, Action::DeleteAt, &["delete"]),
+    (Context::HistorySearch, Action::CursorLeft, &["left"]),
+    (Context::HistorySearch, Action::CursorRight, &["right"]),
+    (Context::HistorySearch, Action::CursorStart, &["home"]),
+    (Context::HistorySearch, Action::CursorEnd, &["end"]),
+    (Context::History, Action::PreviousQuery, &["up"]),
+    (Context::History, Action::NextQuery, &["down"]),
     (Context::Preview, Action::SendPreviewed, &["enter"]),
     (Context::Preview, Action::ForgetPreview, &["esc"]),
     (Context::QueryBox, Action::RunQuery, &["enter"]),
@@ -527,6 +555,9 @@ const SHARED: &[PresetBinding] = &[
     (Context::QueryBox, Action::CursorEnd, &["end"]),
     (Context::QueryBox, Action::ShowCompletions, &["ctrl-space"]),
     (Context::QueryBox, Action::Cancel, &["ctrl-c"]),
+    (Context::QueryBox, Action::PreviousQuery, &["up"]),
+    (Context::QueryBox, Action::NextQuery, &["down"]),
+    (Context::QueryBox, Action::SearchHistory, &["ctrl-r"]),
     (Context::QueryBox, Action::LeaveQueryBox, &["esc"]),
     (Context::CellEdit, Action::StageEdit, &["enter"]),
     (Context::CellEdit, Action::DropEdit, &["esc", "ctrl-c"]),
@@ -988,6 +1019,7 @@ impl Keymap {
                     Context::Form => "form",
                     Context::Download | Context::Upload => "path",
                     Context::Sidebar => "filter",
+                    Context::HistorySearch => "search",
                     _ => "query",
                 };
                 Err(refuse(format!("'{first}' is typed into the {into} there")))
