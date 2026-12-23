@@ -2018,6 +2018,16 @@ nodes:
       details: "Found by O227's page_holds rounds (2026-12-23) and established by reading the insert, delete and update arms and their applies (`deserialize_resident` in each `MaybeLoaded::Accessible` arm). Since O227 only a copy held in one record and a write a failed decode released (`skip_disk`) still take the arm."
     acceptance:
       - integration: "An insert, a delete and an update into a sorted partition held in place in one record leave the shard's counted rows at the partition's loaded size, and its eviction brings them back to what they were before it was read"
+  - id: "I506"
+    title: "Item 506: a delete of an archived row of a sorted partition in pieces comes back after a restart on XFS"
+    docs: ["../../../appendix/known-issues.md#506-a-delete-of-an-archived-row-of-a-sorted-partition-in-pieces-comes-back-after-a-restart-on-xfs"]
+    description:
+      why: "An acknowledged delete of an archived line of a sorted partition held in pieces is lost across a restart when the node's storage is on XFS: every read before the restart finds the line gone, and after it the line is back and the partition counts it. It needs the delete's log merged by the node that wrote it, and it predates O227."
+      what: "A delete into a sorted partition in pieces, merged into its pieces before a stop, holds across the restart on any filesystem, and O227's row passes from the workspace's build on the Optane."
+      details: "Found by O227's workspace run (2026-12-23). Its `writes_into_a_partition_held_in_place_land_in_order_on_its_decoded_copy` fails every time from `/optane/shoal-target` and passes from `target/` on btrfs. The same binary, with its test directory moved by a symlink, fails on XFS and passes on btrfs. With every merge held from the delete through the restart, the delete holds on XFS. So the loss is in the merge of the delete's rotated log by the node that wrote it, or in what the next start reads of its pieces. Reproduced on the tree before O227 (`8afc7fd8`); the rows and logs are in `../shoal-benchmarks/shoal-spike-scan/results/o227/i506-*`."
+    acceptance:
+      - integration: "A row that deletes an archived line of a sorted partition in pieces, lets its log merge, and stops and starts the node with its directory on XFS finds the line gone and the partition a line shorter, and fails before the fix"
+      - integration: "`writes_into_a_partition_held_in_place_land_in_order_on_its_decoded_copy` passes from a build whose test directory is on the Optane's XFS"
   - id: "I490"
     title: "Item 490: a write with a move's old quorum short by one is answered Ok under the workspace's load"
     status: done

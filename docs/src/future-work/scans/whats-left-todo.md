@@ -1436,7 +1436,9 @@ nothing stayed off its eviction list), and their runs found
 [item 505](../../appendix/known-issues.md#505-a-write-that-deserializes-a-held-copy-where-it-stands-leaves-the-copy-counted-at-its-held-bytes)
 (a write that deserializes a held copy where it stands leaves it counted at its held bytes) and
 [O246](../../appendix/optimizations.md#o246-a-get-beside-an-evicted-trees-freeing-waits-out-several-of-its-pieces)
-(a get beside an evicted tree's freeing waits out several of its pieces), any time. O166 is applied (2026-11-29): a snapshot, a backup and an export carry a partition in pieces as its records,
+(a get beside an evicted tree's freeing waits out several of its pieces), any time. Their workspace run found
+[item 506](../../appendix/known-issues.md#506-a-delete-of-an-archived-row-of-a-sorted-partition-in-pieces-comes-back-after-a-restart-on-xfs)
+(a delete of an archived row of a partition in pieces comes back after a restart on XFS), from before them. O166 is applied (2026-11-29): a snapshot, a backup and an export carry a partition in pieces as its records,
 file format 4, a cluster's once wire 24 is activated, and the install writes them as they came. O167 is applied
 (2026-11-29): a merge rewrites only the pieces its batch and its fragments land in, found by the pieces' first keys,
 and an archive pass moves only the pieces in the archives it empties.
