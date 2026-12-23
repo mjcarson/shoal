@@ -27,6 +27,7 @@ use uuid::Uuid;
 use crate::AppEvent;
 use crate::app::{QueryResult, write_failure};
 use crate::guard::{self, Access, Step, WriteKind};
+use crate::images::{Drawn, Images};
 use crate::keymap::Action;
 use crate::log::LogLines;
 use crate::tasks;
@@ -56,7 +57,7 @@ pub use error::{ErrorBar, QueryError};
 pub use form::{Form, FormField};
 pub use grid::{COLUMN_CAP, CellKind, Column, Grid, Note, Paging, SCAN_VIEW_ROWS, SelectedRow, Selection, Shape, Written};
 pub use log_view::LogView;
-pub use preview::{PREVIEW_BOUND, Preview, Previewed};
+pub use preview::{PREVIEW_BOUND, Preview, PreviewKeys, Previewed};
 pub use query_bar::{QueryLayout, QueryRow, TabQueryBar, layout_query};
 pub use value::ValueEditor;
 
@@ -916,8 +917,8 @@ impl<S: QuerySupport> Tab<S> {
     ///
     /// * `shoal` - The client to read through
     /// * `app_tx` - Where what was read goes
-    /// * `reads_further` - The key that reads further, as its keymap writes it
-    pub fn open_entry(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>, reads_further: Option<String>)
+    /// * `keys` - The keys the object's last line names
+    pub fn open_entry(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>, keys: PreviewKeys)
     where
         S: Send + Sync + 'static,
         S::QueryKinds: Send,
@@ -929,7 +930,7 @@ impl<S: QuerySupport> Tab<S> {
         };
         if let Some(Chosen::Object { path, .. }) = browser.under_cursor() {
             // whatever was still being read of another ends as this takes its place
-            browser.preview = Some(Preview::new(path, reads_further));
+            browser.preview = Some(Preview::new(path, keys));
             self.read_object(shoal, app_tx);
         } else {
             browser.act(Action::OpenDirectory);
@@ -987,15 +988,78 @@ impl<S: QuerySupport> Tab<S> {
         preview.wait(sent, task);
     }
 
-    /// Show what a read of an object came to, if it is still the one that is open
+    /// Show what a read of an object came to, if it is still the one that is open, and read the rest of an image
     ///
     /// # Arguments
     ///
     /// * `sent` - What the read was asked for under
     /// * `outcome` - What was read, or why nothing was
-    pub fn settle_preview(&mut self, sent: Uuid, outcome: Result<Previewed, String>) {
-        if let Some(preview) = self.browser.as_mut().and_then(|browser| browser.preview.as_mut()) {
+    /// * `shoal` - The client to read the rest through
+    /// * `app_tx` - Where the rest goes
+    pub fn settle_preview(
+        &mut self,
+        sent: Uuid,
+        outcome: Result<Previewed, String>,
+        shoal: &Arc<Shoal<S>>,
+        app_tx: &AsyncSender<AppEvent<S>>,
+    ) where
+        S: Send + Sync + 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+        <S::ResponseKinds as rkyv::Archive>::Archived: Send,
+    {
+        if let Some(preview) = self.preview_mut() {
             preview.settle(sent, outcome);
+            if preview.wants_rest() {
+                self.read_object(shoal, app_tx);
+            }
+        }
+    }
+
+    /// The object that is open, if one is
+    pub(crate) fn preview_mut(&mut self) -> Option<&mut Preview> {
+        self.browser.as_mut()?.preview.as_mut()
+    }
+
+    /// Start drawing the image that is open for the pane the last frame had for it, unless it is drawn already
+    ///
+    /// # Arguments
+    ///
+    /// * `images` - How images are drawn in this terminal
+    /// * `app_tx` - Where the image goes
+    pub(crate) fn draw_image(&mut self, images: &Images, app_tx: &AsyncSender<AppEvent<S>>)
+    where
+        S: Send + Sync + 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+        <S::ResponseKinds as rkyv::Archive>::Archived: Send,
+    {
+        let tab_id = self.id;
+        let Some(preview) = self.preview_mut() else {
+            return;
+        };
+        let Some((kind, bytes, pane)) = preview.to_draw() else {
+            return;
+        };
+        let (sent, app_tx) = (Uuid::new_v4(), app_tx.clone());
+        let post = move |outcome| async move {
+            // with the UI gone there is nobody to tell
+            let _ = app_tx.send(AppEvent::Drawn { tab_id, sent, outcome }).await;
+        };
+        let (drawing, answered) = (images.clone().draw(kind, bytes, pane), post.clone());
+        let task = tasks::spawn(async move { answered(drawing.await).await }, move |said| post(Err(said)));
+        preview.wait_drawn(sent, pane, task);
+    }
+
+    /// Show what the drawing of an image came to, if it is still the one waited for
+    ///
+    /// # Arguments
+    ///
+    /// * `sent` - What the drawing was asked for under
+    /// * `outcome` - The image, or why it could not be drawn
+    pub(crate) fn settle_drawn(&mut self, sent: Uuid, outcome: Result<Drawn, String>) {
+        if let Some(preview) = self.preview_mut() {
+            preview.settle_drawn(sent, outcome);
         }
     }
 

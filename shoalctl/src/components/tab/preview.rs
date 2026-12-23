@@ -2,8 +2,9 @@
 //!
 //! # Invariants
 //!
-//! **A read is of [`PREVIEW_BOUND`] bytes at most, and each takes a key.** An object is never read whole because it was
-//! opened, and moving over the tree reads nothing.
+//! **A read is of [`PREVIEW_BOUND`] bytes at most, and each takes a key**, but an image's: a part of one can't be drawn, so
+//! the rest of it is read once its first bytes say it is one, and is within [`IMAGE_BOUND`](crate::images::IMAGE_BOUND). No other
+//! object is read whole because it was opened, and moving over the tree reads nothing.
 //!
 //! **The bytes on show are of one object at one content version.** The `stat` and every read of it are held to the
 //! same, and an object changed between two of them is read again from its start.
@@ -13,30 +14,36 @@
 
 use ratatui::{
     Frame,
-    layout::Rect,
+    buffer::CellDiffOption,
+    layout::{Rect, Size},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
+use ratatui_image::Image;
 use serde::de::IgnoredAny;
 use shoal::client::{Errors, ObjectInfo, Shoal};
 use shoal::shared::identity::BucketId;
 use shoal::traits::QuerySupport;
 use shoaladm::wizard::view::human_bytes;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::task::AbortHandle;
 use unicode_width::UnicodeWidthChar;
 use uuid::Uuid;
 
 use super::browser::{cut_start, time};
 use super::grid::{dim, drawn_chars};
+use crate::images::{Drawn, Kind};
 
 /// The most bytes of an object one key reads
 pub const PREVIEW_BOUND: u64 = 64 << 10;
 
 /// How often an object that changes between its `stat` and its read is read again
 const READ_TRIES: usize = 3;
+
+/// How long after an image's cells were written one is written again, so the terminal has had time to take them first
+const NUDGE_AFTER: Duration = Duration::from_millis(80);
 
 /// How deep JSON is indented, so an indent never outgrows the document it is of
 const INDENT_DEPTH: usize = 32;
@@ -84,6 +91,8 @@ enum Content {
     },
     /// Text
     Text(String),
+    /// An image to be drawn, which is of no use until all of it is read
+    Image(Kind),
     /// Anything else
     Hex,
 }
@@ -201,6 +210,7 @@ impl Content {
         match self {
             Content::Json { .. } => "JSON",
             Content::Text(_) => "text",
+            Content::Image(kind) => kind.name(),
             Content::Hex => "hex",
         }
     }
@@ -269,11 +279,13 @@ pub struct Previewed {
     /// What `stat` answered
     info: ObjectInfo,
     /// Its bytes from its first to the last that was read
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     /// What those are
     content: Content,
     /// Whether it had changed since it was read before, and so was read from its start
     changed: bool,
+    /// Why these are an image and yet not drawn, if they are
+    undrawn: Option<String>,
 }
 
 impl Previewed {
@@ -287,8 +299,39 @@ impl Previewed {
     fn new(info: ObjectInfo, bytes: Vec<u8>, changed: bool) -> Self {
         let whole = bytes.len() as u64 >= info.size;
         let content_type = info.attributes.as_ref().map_or("", |attributes| attributes.content_type.as_str());
-        let content = Content::judge(content_type, &bytes, whole);
-        Previewed { info, bytes, content, changed }
+        // an image is told by its signature, and one too large is shown as the bytes it is
+        let image = Kind::of(&bytes);
+        let undrawn = image.and_then(|kind| kind.refusal(info.size, &bytes));
+        let content = match image {
+            Some(kind) if undrawn.is_none() => Content::Image(kind),
+            _ => Content::judge(content_type, &bytes, whole),
+        };
+        Previewed { info, bytes: Arc::new(bytes), content, changed, undrawn }
+    }
+
+    /// The same bytes, of an image that could not be drawn after all
+    ///
+    /// # Arguments
+    ///
+    /// * `why` - Why it could not be
+    fn refused(&self, why: String) -> Self {
+        Previewed { content: Content::Hex, undrawn: Some(why), ..self.clone() }
+    }
+
+    /// The image these are, once they are all of it
+    fn image(&self) -> Option<Kind> {
+        match self.content {
+            Content::Image(kind) if !self.more() => Some(kind),
+            _ => None,
+        }
+    }
+
+    /// How many bytes to read after these: all that are left of an image, and a bound of anything else
+    fn next_read(&self) -> u64 {
+        match self.content {
+            Content::Image(_) => self.info.size.saturating_sub(self.bytes.len() as u64),
+            _ => PREVIEW_BOUND,
+        }
     }
 
     /// Whether there is more of the object than was read
@@ -355,7 +398,7 @@ where
     let changed = held.is_some();
     if let Some(held) = held {
         let from = held.bytes.len() as u64;
-        let read = objects.read_range(&path, from, PREVIEW_BOUND, None).await;
+        let read = objects.read_range(&path, from, held.next_read(), None).await;
         let (info, more) = read.map_err(|error| refusal(&error))?;
         // these go on from those only if they are the same object's, at the same content
         if (info.object, info.content_version) == (held.info.object, held.info.content_version) {
@@ -375,7 +418,7 @@ where
     Err(format!("the object changed under each of {READ_TRIES} reads of it; open it again"))
 }
 
-/// A read being waited for, whose task ends once nothing holds this
+/// A read or a drawing being waited for, whose task ends once nothing holds this
 #[derive(Debug)]
 struct Reading {
     /// What ends the task
@@ -429,7 +472,8 @@ impl Laid {
         metadata.push(Line::default());
         let folds = match &read.content {
             Content::Json { text, .. } | Content::Text(text) => fold(text, width),
-            Content::Hex => Vec::new(),
+            // what is said of an image takes the image's place, and never its bytes
+            Content::Hex | Content::Image(_) => Vec::new(),
         };
         Laid { width, metadata, folds, hex: if width >= WIDE_HEX { 16 } else { 8 } }
     }
@@ -442,6 +486,7 @@ impl Laid {
     fn lines(&self, read: &Previewed) -> usize {
         let content = match read.content {
             Content::Hex => read.bytes.len().div_ceil(self.hex),
+            Content::Image(_) => 0,
             Content::Json { .. } | Content::Text(_) => self.folds.len(),
         };
         self.metadata.len() + content
@@ -459,6 +504,7 @@ impl Laid {
             return self.metadata[at].clone();
         };
         match &read.content {
+            Content::Image(_) => Line::default(),
             Content::Hex => {
                 let from = row * self.hex;
                 let bytes = &read.bytes[from..(from + self.hex).min(read.bytes.len())];
@@ -543,6 +589,17 @@ fn hex_row(at: usize, bytes: &[u8], per_row: usize) -> Line<'static> {
     ])
 }
 
+/// The keys the last line of an object names, as its keymap writes them
+#[derive(Debug, Clone, Default)]
+pub struct PreviewKeys {
+    /// The key that reads further
+    pub reads_further: Option<String>,
+    /// The key that scrolls down, which goes from an image to what is said of it
+    pub down: Option<String>,
+    /// The key that scrolls up, which goes back
+    pub up: Option<String>,
+}
+
 /// An object opened from a bucket's tree
 #[derive(Debug, Clone)]
 pub struct Preview {
@@ -556,8 +613,26 @@ pub struct Preview {
     read: Option<Arc<Previewed>>,
     /// What to say of the last read, and whether it went wrong
     said: Option<(String, bool)>,
-    /// The key that reads further, as its keymap writes it
-    reads_further: Option<String>,
+    /// The keys its last line names
+    keys: PreviewKeys,
+    /// What its image was last asked to be drawn under, which tells that drawing from an earlier one's
+    asked: Uuid,
+    /// The drawing being waited for and the pane it is for, if one is
+    drawing: Option<(Arc<Reading>, Size)>,
+    /// Its image, as it was drawn last
+    drawn: Option<Arc<Drawn>>,
+    /// The pane the last frame had for its image, if it is showing one
+    wanted: Option<Size>,
+    /// Whether what is said of an image is shown rather than the image
+    described: bool,
+    /// Whether something is drawn over the results in the next frame
+    covered: bool,
+    /// Whether the last frame had a place for its image
+    shown: bool,
+    /// Whether the image's cells may all be new to the terminal in the next frame it is in
+    fresh: bool,
+    /// When the image's cells were first written, until one of them is written again
+    unpainted: Option<Instant>,
     /// How many lines down the pane is
     scroll: usize,
     /// How many lines the last frame had room for
@@ -572,15 +647,24 @@ impl Preview {
     /// # Arguments
     ///
     /// * `path` - Its path
-    /// * `reads_further` - The key that reads further, if one does
-    pub(super) fn new(path: String, reads_further: Option<String>) -> Self {
+    /// * `keys` - The keys its last line names
+    pub(super) fn new(path: String, keys: PreviewKeys) -> Self {
         Preview {
             path,
             sent: Uuid::nil(),
             reading: None,
             read: None,
             said: None,
-            reads_further,
+            keys,
+            asked: Uuid::nil(),
+            drawing: None,
+            drawn: None,
+            wanted: None,
+            described: false,
+            covered: false,
+            shown: false,
+            fresh: false,
+            unpainted: None,
             scroll: 0,
             height: 0,
             laid: None,
@@ -603,6 +687,82 @@ impl Preview {
         self.reading.is_none() && self.read.as_ref().is_some_and(|read| read.more())
     }
 
+    /// Say a frame is about to be drawn, which this may not be in
+    ///
+    /// # Arguments
+    ///
+    /// * `covered` - Whether something is drawn over the results in it
+    pub(crate) fn before_frame(&mut self, covered: bool) {
+        self.fresh |= !self.shown;
+        (self.shown, self.covered) = (false, covered);
+    }
+
+    /// Say the terminal was cleared, and whatever image it showed with it
+    pub(crate) fn cleared(&mut self) {
+        self.fresh = true;
+    }
+
+    /// Whether another frame has to follow the last for the terminal to paint the image
+    pub(crate) fn wants_a_frame(&self) -> bool {
+        self.unpainted.is_some()
+    }
+
+    /// Whether the rest of it is to be read with no key pressed: an image of which only a part was
+    ///
+    /// One that changed under its reads waits for a key, or one that never stops changing would be read forever.
+    pub(super) fn wants_rest(&self) -> bool {
+        let part = |read: &Arc<Previewed>| matches!(read.content, Content::Image(_)) && !read.changed;
+        self.has_further() && self.read.as_ref().is_some_and(part)
+    }
+
+    /// The image to draw and the pane to draw it for, unless it is drawn for that already or is being
+    pub(super) fn to_draw(&self) -> Option<(Kind, Arc<Vec<u8>>, Size)> {
+        let (read, pane) = (self.read.as_ref()?, self.wanted?);
+        let drawing = self.drawing.as_ref().map(|(_, pane)| *pane);
+        let latest = drawing.or_else(|| self.drawn.as_ref().map(|drawn| drawn.pane));
+        (latest != Some(pane)).then_some((read.image()?, read.bytes.clone(), pane))
+    }
+
+    /// Wait for a drawing that was started, in place of any that was waited for
+    ///
+    /// # Arguments
+    ///
+    /// * `asked` - What it was asked for under
+    /// * `pane` - The pane it is for
+    /// * `task` - What ends it
+    pub(super) fn wait_drawn(&mut self, asked: Uuid, pane: Size, task: AbortHandle) {
+        // a pane dragged to another size is waited for since it was first
+        let since = self.drawing.as_ref().map_or_else(Instant::now, |(drawing, _)| drawing.since);
+        self.asked = asked;
+        self.drawing = Some((Arc::new(Reading { task, since }), pane));
+    }
+
+    /// Show what a drawing came to, unless it is no longer the one waited for
+    ///
+    /// # Arguments
+    ///
+    /// * `asked` - What it was asked for under
+    /// * `outcome` - The image, or why it could not be drawn
+    pub(super) fn settle_drawn(&mut self, asked: Uuid, outcome: Result<Drawn, String>) {
+        if self.asked != asked || self.drawing.take().is_none() {
+            return;
+        }
+        match outcome {
+            Ok(drawn) => (self.drawn, self.fresh) = (Some(Arc::new(drawn)), true),
+            Err(why) => self.undraw(why),
+        }
+    }
+
+    /// Show an image as the bytes it is
+    ///
+    /// # Arguments
+    ///
+    /// * `why` - Why it is not drawn
+    fn undraw(&mut self, why: String) {
+        self.read = self.read.take().map(|read| Arc::new(read.refused(why)));
+        (self.drawn, self.laid, self.scroll) = (None, None, 0);
+    }
+
     /// Wait for a read that was started
     ///
     /// # Arguments
@@ -615,18 +775,24 @@ impl Preview {
         self.said = None;
     }
 
-    /// When the read being waited for was asked for, and what to say of it, if one is
+    /// When the read or the drawing being waited for was asked for, and what to say of it, if one is
     #[must_use]
     pub fn reading(&self) -> Option<(Instant, String)> {
-        let reading = self.reading.as_ref()?;
+        let drawing = self.drawing.as_ref().map(|(drawing, _)| (drawing, "drawing"));
+        let (reading, doing) = self.reading.as_ref().map(|reading| (reading, "reading")).or(drawing)?;
         // its name alone, or the whole path where that ends in a `/`
         let name = self.path.rsplit('/').next().filter(|name| !name.is_empty()).unwrap_or(&self.path);
         let name: String = drawn_chars(name, false).collect();
-        Some((reading.since, format!("reading {name}...")))
+        Some((reading.since, format!("{doing} {name}...")))
     }
 
-    /// Stop waiting for a read, returning whether there was one
+    /// Stop waiting for a read or a drawing, returning whether there was one
     pub(super) fn stop(&mut self) -> bool {
+        // an image nobody waits for is its bytes, or the next frame would ask for it again
+        if self.drawing.take().is_some() {
+            self.undraw("the drawing was cancelled".to_owned());
+            return true;
+        }
         let stopped = self.reading.take().is_some();
         if stopped {
             self.said = Some(("the read was cancelled".to_owned(), false));
@@ -649,6 +815,7 @@ impl Preview {
                 // what was being looked at is not there any more once the object has changed
                 if read.changed {
                     self.scroll = 0;
+                    self.drawn = None;
                     self.said = Some(("it changed, so it was read again from its start".to_owned(), false));
                 }
                 self.read = Some(Arc::new(read));
@@ -659,12 +826,18 @@ impl Preview {
         }
     }
 
-    /// Scroll by half of the pane
+    /// Scroll by half of the pane, what is said of an image being under it
     ///
     /// # Arguments
     ///
     /// * `down` - Whether to go down
     pub(super) fn scroll(&mut self, down: bool) {
+        // an image is drawn whole or not at all, so one gives its place up in one step
+        let image = self.read.as_ref().is_some_and(|read| read.image().is_some());
+        if image && self.described != down && (down || self.scroll == 0) {
+            (self.described, self.scroll) = (down, 0);
+            return;
+        }
         let by = (self.height / 2).max(1);
         // held to the last line as it is drawn
         self.scroll = if down { self.scroll.saturating_add(by) } else { self.scroll.saturating_sub(by) };
@@ -679,16 +852,89 @@ impl Preview {
             return ("reading...".to_owned(), dim());
         };
         let kind = read.content.name();
+        if let Content::Image(kind) = read.content {
+            return (self.image_foot(read, kind), dim());
+        }
         let said = if read.info.size == 0 {
             "it is empty".to_owned()
         } else if read.more() {
-            let key = self.reads_further.as_deref().unwrap_or("read_further");
+            let key = self.keys.reads_further.as_deref().unwrap_or("read_further");
             let (held, size) = (human_bytes(read.bytes.len() as u64), human_bytes(read.info.size));
             format!("{kind}, {held} of {size}, {key} reads further")
         } else {
             format!("{kind}, all of it")
         };
-        (said, dim())
+        // why an image is not drawn goes before what is shown of it
+        match &read.undrawn {
+            Some(why) => (format!("{why}; {said}"), Style::default().fg(Color::Yellow)),
+            None => (said, dim()),
+        }
+    }
+
+    /// The last line of an image: how large it is and the key to what is said of it, or how much of it there is
+    ///
+    /// # Arguments
+    ///
+    /// * `read` - What was read of it
+    /// * `kind` - What it is
+    fn image_foot(&self, read: &Previewed, kind: Kind) -> String {
+        if read.more() {
+            let (held, size) = (human_bytes(read.bytes.len() as u64), human_bytes(read.info.size));
+            let key = self.keys.reads_further.as_deref().unwrap_or("read_further");
+            let rest = if self.reading.is_some() { "reading the rest".to_owned() } else { format!("{key} reads the rest") };
+            return format!("{}, {held} of {size}, {rest}", kind.name());
+        }
+        // as it is looked at once that is known, which its header may not say
+        let pixels = self.drawn.as_ref().map(|drawn| drawn.pixels).or_else(|| kind.pixels(&read.bytes));
+        let pixels = pixels.map_or_else(String::new, |(width, height)| format!(", {width} by {height} pixels"));
+        let size = human_bytes(read.info.size);
+        let key = match self.described {
+            true => format!("{} shows it", self.keys.up.as_deref().unwrap_or("preview_up")),
+            false => format!("{} shows what is said of it", self.keys.down.as_deref().unwrap_or("preview_down")),
+        };
+        format!("{}{pixels}, {size}, {key}", kind.name())
+    }
+
+    /// Draw the image in the pane, or say it is being drawn, and note the room there is for it
+    ///
+    /// # Arguments
+    ///
+    /// * `frame` - The frame to draw to
+    /// * `area` - The room there is for it
+    fn draw_image(&mut self, frame: &mut Frame, area: Rect) {
+        self.wanted = (area.width > 0 && area.height > 0).then_some(area.as_size());
+        self.shown = true;
+        // what is over a small image may leave none of its cells
+        self.fresh |= self.covered;
+        match &self.drawn {
+            // the cells over such an image are not drawn again once what covered them is gone, so it is left out until then
+            Some(drawn) if self.covered && drawn.under_cells() => {}
+            // one drawn for a larger pane is left out until it is drawn for this one
+            Some(drawn) => frame.render_widget(Image::new(&drawn.protocol), area),
+            None => frame.render_widget(Paragraph::new(Line::styled("drawing...", dim())), area),
+        }
+        self.nudge(frame, area);
+    }
+
+    /// Write one of the image's cells again a while after they were all written, for a terminal that paints it only then
+    ///
+    /// kitty was seen to leave an image unpainted until the next thing was written, which with no key pressed is never.
+    ///
+    /// # Arguments
+    ///
+    /// * `frame` - The frame the image was drawn to
+    /// * `area` - The room there is for it
+    fn nudge(&mut self, frame: &mut Frame, area: Rect) {
+        if self.covered || !self.drawn.as_ref().is_some_and(|drawn| drawn.needs_a_nudge()) {
+            self.unpainted = None;
+        } else if std::mem::take(&mut self.fresh) {
+            self.unpainted = Some(Instant::now());
+        } else if self.unpainted.is_some_and(|since| since.elapsed() >= NUDGE_AFTER)
+            && let Some(cell) = frame.buffer_mut().cell_mut(area.as_position())
+        {
+            cell.set_diff_option(CellDiffOption::AlwaysUpdate);
+            self.unpainted = None;
+        }
     }
 
     /// Draw the object: its path, what `stat` answered with its bytes under it, and how much of it that is
@@ -707,7 +953,9 @@ impl Preview {
         let folds = fold(&foot, width);
         self.height = room.saturating_sub(folds.len());
         let mut lines = Vec::new();
-        if let Some(read) = &self.read {
+        (self.wanted, self.unpainted) = (None, self.unpainted.filter(|_| !self.described));
+        let image = !self.described && self.read.as_ref().is_some_and(|read| read.image().is_some());
+        if let Some(read) = self.read.as_ref().filter(|_| !image) {
             // laid out again only for another width, or once more was read
             let laid = match self.laid.take() {
                 Some(laid) if laid.width == width => laid,
@@ -725,7 +973,13 @@ impl Preview {
         lines.extend(folds.into_iter().map(|(from, to)| Line::styled(foot[from..to].to_owned(), style)));
         let title = Span::styled(cut_start(&self.path, width), Style::default().add_modifier(Modifier::BOLD));
         let block = Block::default().borders(Borders::ALL).title(title).border_style(Style::default().fg(border));
+        let inner = block.inner(area);
         frame.render_widget(Paragraph::new(lines).block(block), area);
+        // an image is over the empty lines, its own room being all but the last
+        if image {
+            let height = u16::try_from(self.height).unwrap_or(inner.height);
+            self.draw_image(frame, Rect { height, ..inner });
+        }
     }
 }
 

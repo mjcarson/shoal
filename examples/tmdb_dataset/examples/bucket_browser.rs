@@ -1,6 +1,7 @@
 //! Open shoalctl on a standalone node of its own with a bucket of 10,000 posters in 100 directories
 //!
-//! `LIST Posters` browses them, and `samples/` has a JSON, a text and a binary object to preview. The node, its files and the posters are gone once the UI is closed:
+//! `LIST Posters` browses them, and `samples/` has a JSON, a text, a binary object, a PNG and a JPEG to preview. The node,
+//! its files and the posters are gone once the UI is closed:
 //!
 //! ```bash
 //! cargo run -p tmdb-dataset --example bucket_browser

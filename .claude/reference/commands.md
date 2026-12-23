@@ -2417,8 +2417,10 @@ cargo test -p shoalctl --test buckets
 cargo test -p tmdb-dataset --test shoalctl_buckets
 cargo run -p tmdb-dataset --example bucket_browser
 # an object of the tree previewed (2026-12-23): over a stub node that answers object operations and counts what it is asked,
-# and an object of each kind on a standalone node; the example above has the same three in `samples/` to open by hand
+# and an object of each kind on a standalone node; the example above has the same in `samples/` to open by hand,
+# a JPEG and a PNG among them. How a terminal draws them is judged by a screenshot, in the X45 lab's image
 cargo test -p shoalctl --lib preview
+cargo test -p shoalctl --lib images
 cargo test -p shoalctl --test preview
 cargo test -p tmdb-dataset --test shoalctl_preview
 cargo test -p shoal-proto --features shql-complete,chrono --lib time::types

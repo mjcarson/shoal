@@ -4,6 +4,7 @@
 // each of the programs that share this uses a part of it
 #![allow(dead_code)]
 
+use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use shoal::client::{PutOptions, Shoal};
 use shoal::server::conf::{Conf, DefaultStorageSettings, Networking, Resources, Storage, TraceLevel, Tracing};
 use shoal::shared::objects::Attributes;
@@ -11,6 +12,7 @@ use shoal::shared::pools::{PoolSpec, Redundancy};
 use shoal::storage::fs::conf::{
     FileSystemLatencyWriterConf, FileSystemTableConf, FileSystemThroughputWriterConf,
 };
+use std::io::Cursor;
 use std::sync::Arc;
 use tempfile::TempDir;
 use tmdb_dataset::{Posters, TmdbClient};
@@ -69,8 +71,36 @@ pub fn size(at: u64) -> u64 {
     100 + at / (GENRES * SHELVES) * 7 % 100 * 20 + at % GENRES
 }
 
+/// A still, as an image in a format: a corner of each of four colours, and a white disc in the middle
+///
+/// It has no noise, so it is small enough to be kept in its row.
+///
+/// # Arguments
+///
+/// * `format` - What to write it as
+pub fn still(format: ImageFormat) -> Vec<u8> {
+    let (width, height) = (640u32, 360u32);
+    let image = RgbImage::from_fn(width, height, |x, y| {
+        let (left, right) = (x < height / 4, x >= width - height / 4);
+        let (top, bottom) = (y < height / 4, y >= height - height / 4);
+        let (across, down) = (x.abs_diff(width / 2), y.abs_diff(height / 2));
+        match (left, right, top, bottom) {
+            (true, _, true, _) => Rgb([220, 30, 30]),
+            (_, true, true, _) => Rgb([30, 200, 30]),
+            (true, _, _, true) => Rgb([30, 60, 220]),
+            (_, true, _, true) => Rgb([230, 210, 30]),
+            _ if across * across + down * down < (height / 4).pow(2) => Rgb([255, 255, 255]),
+            // a sky that darkens downwards
+            _ => Rgb([40, 60, 160 - (y / 4) as u8]),
+        }
+    });
+    let mut bytes = Cursor::new(Vec::new());
+    DynamicImage::from(image).write_to(&mut bytes, format).expect("an image in memory");
+    bytes.into_inner()
+}
+
 /// An object of each kind a preview tells apart, by its path: a JSON with everything an object can say of itself, a text,
-/// and bytes that are neither
+/// bytes that are neither, and an image in each format
 pub fn samples() -> Vec<(&'static str, Attributes, Vec<u8>)> {
     let of = |content_type: &str| Attributes { content_type: content_type.to_owned(), ..Attributes::default() };
     let said = Attributes {
@@ -86,6 +116,8 @@ pub fn samples() -> Vec<(&'static str, Attributes, Vec<u8>)> {
         ("samples/film.json", said, film.to_vec()),
         ("samples/notes.txt", of("text/plain"), notes.into_bytes()),
         ("samples/reel.bin", of("application/octet-stream"), (0..4_096u32).map(|at| (at % 256) as u8).collect()),
+        ("samples/still.jpg", of("image/jpeg"), still(ImageFormat::Jpeg)),
+        ("samples/still.png", of("image/png"), still(ImageFormat::Png)),
     ]
 }
 

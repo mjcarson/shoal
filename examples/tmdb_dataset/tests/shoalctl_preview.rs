@@ -83,11 +83,19 @@ fn an_object_shows_its_stat_and_its_bytes() {
             vec!["\"title\": \"Heat\",", "\"score\": 7.90,", "\"Robert De Niro\"", "JSON, all of it"],
             vec!["scene 1: notes on what is shot", "text, all of it"],
             vec!["00000010  10 11 12 13 14 15 16 17  18 19 1a 1b 1c 1d 1e 1f  ....", "hex, all of it"],
+            vec!["JPEG, 640 by 360 pixels, "],
+            vec!["PNG, 640 by 360 pixels, "],
         ];
         for ((path, attributes, bytes), content) in posters::samples().into_iter().zip(content) {
             screen.press(KeyCode::Enter);
             screen.answered().await;
-            let shown = screen.drawn();
+            let mut shown = screen.drawn();
+            // an image is drawn in half blocks, and what the node says of it is a key away
+            if attributes.content_type.starts_with("image/") {
+                assert!(shown.contains('▀') || shown.contains('▄'), "{path} is not drawn:\n{shown}");
+                screen.press(KeyCode::PageDown);
+                shown += &screen.drawn();
+            }
             // what the node says of it, asked for apart from the UI
             let stat = shoal.bucket::<Posters>().stat(path).await.expect("a stat");
             assert_eq!((stat.size, stat.attributes.as_ref()), (bytes.len() as u64, Some(&attributes)));

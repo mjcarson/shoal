@@ -97,8 +97,9 @@ pub async fn run<S>(shoal: Arc<Shoal<S>>) -> color_eyre::Result<()>
 
 `shoalctl/src/lib.rs`
 
-`run` installs `color_eyre`, enables mouse capture, initialises the terminal, runs the app, and
-restores the terminal on the way out. The restore happens before the error
+`run` installs `color_eyre`, initialises the terminal, asks it [which images it draws](#images), enables mouse capture, runs
+the app, and restores the terminal on the way out. The question comes before anything else reads the terminal's input, since
+its answers arrive there. The restore happens before the error
 is propagated, so a failure does not leave the terminal in raw mode.
 
 The `where` clause is 20 lines of rkyv bounds, repeated verbatim on
@@ -153,6 +154,7 @@ pub enum AppEvent<S: QuerySupport> {
     ScanPage { tab_id: Uuid, alive: Arc<AtomicBool>, rows: Result<Vec<Vec<String>>, String>, done: bool },
     BucketPage { tab_id: Uuid, alive: Arc<AtomicBool>, objects: Result<Vec<ListedObject>, String>, state: ListingState },
     Previewed { tab_id: Uuid, sent: Uuid, outcome: Result<Previewed, String> },
+    Drawn { tab_id: Uuid, sent: Uuid, outcome: Result<images::Drawn, String> },
     ClusterFrame { tab_id: Uuid, model: Result<cluster::ClusterModel, String> },
     Followed { tab_id: Uuid, op: Uuid, record: Result<(Vec<String>, bool), String> },
     EditOutcome { tab_id: Uuid, round: Uuid, row: u64, outcome: EditOutcome },
@@ -168,7 +170,7 @@ Terminal input, query results and the cluster tab's frames and outcomes arrive o
 Queries run as background tokio tasks and post results back tagged with the tab's `Uuid`, and with the query's own
 flag, so an answer to a query the tab has since replaced is dropped. While one runs, the rows before it stay up under
 ~~`Results (reading Movie...)`~~ `Results (reading Movie... ⠙ 3.2s)`. `Tick` is sent only while something runs, to
-[draw that time again](#what-a-tab-is-running), or while [the log](#the-log) is on screen, whose lines come with no event. A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
+[draw that time again](#what-a-tab-is-running), while [the log](#the-log) is on screen, whose lines come with no event, or until kitty has [painted an image](#images). A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
 (`shoalctl/src/tasks.rs`).
 
 Panes are managed by `ratatui-hypertile`, giving a tiling layout with multiple independent
@@ -942,7 +944,7 @@ genre-3/shelf-1/film-05713.png
 | `s` | `Space s` | Sort by the next column |
 | `S` | `Space r` | Reverse the sort |
 | `m` | `Space m` | Read more of a paused listing |
-| `J` / `K` / `PageDown` / `PageUp` | `PageDown` / `PageUp` | Scroll the object that is open by half its pane |
+| `J` / `K` / `PageDown` / `PageUp` | `PageDown` / `PageUp` | Scroll the object that is open by half its pane, or swap [an image](#images) for its metadata and back |
 | `f` | `Space f` | Read 64 KiB further into it |
 | `Esc` | `Esc` | Close it |
 
@@ -964,7 +966,7 @@ A million made-up objects took 87 MiB in 1,000 directories and 53 MiB in one. Ta
 (jove, 2026-12-23, one run of a throwaway test at `opt-level` 1, with no node).
 
 `cargo run -p tmdb-dataset --example bucket_browser` opens the UI on a node of its own with 10,000 objects in 100 directories, and
-three in `samples/` to preview.
+~~three~~ five in `samples/` to preview, two of them images.
 
 ### Previewing an object
 
@@ -999,7 +1001,7 @@ Since 2026-12-23 opening an object in the tree shows what `stat` answers of it a
 └────────────────────────────────────────────────────────┘
 ```
 
-- **Nothing is read but by a key.** Opening an object asks for its `stat` and one range of 64 KiB at most
+- **Nothing is read but by a key.** Opening an object that is not [an image](#images) asks for its `stat` and one range of 64 KiB at most
   ([`PREVIEW_BOUND`](code:shoalctl/src/components/tab/preview.rs::PREVIEW_BOUND)), whatever its size, and the key the last line names reads as much again from where that ended. Moving the
   cursor reads nothing: the object stays until another is opened or it is closed. Opened again, it is read again.
 - **Its bytes say what they are, and its content type only what to try.** Bytes that are not UTF-8, or hold a control
@@ -1013,6 +1015,40 @@ Since 2026-12-23 opening an object in the tree shows what `stat` answers of it a
 - **A refusal is shown by its name in the object's place**, such as `NotFound`, and the tree stays usable. Reading takes the
   `read` grant on the bucket, and listing it `scan`.
 - **`Ctrl-c` stops the read**, and closing the object does too.
+
+### Images
+
+Since 2026-12-23 a PNG or a JPEG is drawn in the object's pane, scaled to fit it and never enlarged. It has the whole pane:
+`J` swaps it for what `stat` says of it, and `K` swaps back. The last line says what it is, such as
+`PNG, 640 by 360 pixels, 5.9 KiB, J shows what is said of it`. What is an image is told by its first bytes, never by its
+content type.
+
+**It is drawn in what the terminal can be trusted with** ([`Images::detect`](code:shoalctl/src/images.rs::Images::detect)). Some terminals
+say they have a protocol they cannot draw, so the terminal is asked its name too:
+
+| Terminal | Drawn with |
+| --- | --- |
+| anything inside zellij | half blocks |
+| kitty, Ghostty | kitty's protocol |
+| WezTerm, iTerm2 | iTerm2's |
+| Konsole | half blocks |
+| any other, or one that gives no name | sixel if it says it has it, else half blocks |
+
+Half blocks are two pixels a character, coarse, and need only 24-bit colour.
+
+- **An image is read whole**, since a part of one can't be drawn: its first 64 KiB, then the rest with no key pressed.
+- **One larger than 16 MiB ([`IMAGE_BOUND`](code:shoalctl/src/images.rs::IMAGE_BOUND)) or of more than 128 million pixels
+  ([`PIXEL_BOUND`](code:shoalctl/src/images.rs::PIXEL_BOUND)) is refused by name**, on the last line, over the hex of its first
+  64 KiB. The rest of it is never read, and none of it is decoded.
+- **One that can't be decoded is shown as hex**, and the last line says why.
+- **It is decoded off the UI's thread, one at a time**, since the largest takes 512 MB for a moment. A resize decodes it again:
+  only its stored bytes and what was drawn are kept.
+- **A terminal that does not answer delays the start by 2 s**, and gets half blocks. An answer that comes later still is thrown
+  away, never taken as keys.
+- **In sixel and iTerm2's protocol an image is hidden while a menu or the list of keys is open**, since the terminal would keep
+  their text over it.
+
+Drawn on 2026-12-23 in kitty, foot (sixel), WezTerm, and kitty inside zellij, each judged by screenshots.
 
 ## Known rough edges
 
@@ -1054,7 +1090,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ 35 tests, `grid.rs`, 11, and `scan_view.rs`, 2, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ 13, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `preview.rs`, 8, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `preview.rs`, ~~8~~ 17, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -1093,10 +1129,13 @@ rows.
   [F160](../features/shql-list.md)~~ `LIST <bucket> LIMIT n` pages through a bucket the same way since [F160](../features/shql-list.md), its paging not
   driven by hand, and `LIST <bucket>` opens [its tree](#browsing-a-bucket) since 2026-12-23, driven by hand on a standalone node over 10,000
   objects. No `SCAN` or `LIST` is completed. An object is [previewed](#previewing-an-object) since the same day: one stored
-  compressed is drawn as hex, not decompressed, text in no language but JSON is coloured, images are not drawn, and the
+  compressed is drawn as hex, not decompressed, text in no language but JSON is coloured, ~~images are not drawn,~~ and the
   wheel scrolls the tree and never the object. An
   ordered `SCAN <table> UNDER ..` pages a declared order's placement value the same way since
   [F169](../features/shql-ordered-scan.md), 200 entries or rows a page, uncompleted and undriven by hand too.
+- [Images](#images) are PNG and JPEG alone. iTerm2 and Windows Terminal are untried. Inside tmux, asking the terminal what it
+  draws turns `allow-passthrough` on for the pane, and it stays on after. Keys typed while the terminal is being asked, at most
+  4 s, are lost.
 - ~~Dead `next`/`prev` methods.~~ ~~The query round trip blocks the UI despite being spawned.~~ Neither since 2026-12-22.
 - ~~A running query cannot be cancelled by a key, and does not say how long it has run.~~ Neither since 2026-12-22
   ([above](#what-a-tab-is-running)).

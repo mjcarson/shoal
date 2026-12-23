@@ -58,6 +58,7 @@ pub mod app;
 pub mod cli;
 pub mod components;
 pub mod guard;
+pub mod images;
 pub mod keymap;
 pub mod log;
 pub mod settings;
@@ -78,6 +79,7 @@ use std::io::stdout;
 use uuid::Uuid;
 
 use app::{App, QueryResult};
+use images::Images;
 use log::{Log, LogLines};
 use settings::Settings;
 
@@ -129,6 +131,15 @@ pub enum AppEvent<S: QuerySupport> {
         sent: Uuid,
         /// What was read of the object so far, or the refusal of its read
         outcome: Result<components::Previewed, String>,
+    },
+    /// The image of an object a tab previews, or why it could not be drawn
+    Drawn {
+        /// The tab
+        tab_id: Uuid,
+        /// What it was asked for under, which tells it from a drawing no longer waited for
+        sent: Uuid,
+        /// The image, scaled to the pane it is for
+        outcome: Result<images::Drawn, String>,
     },
     /// What came of the update an edited row was sent
     EditOutcome {
@@ -200,6 +211,7 @@ pub enum AppEvent<S: QuerySupport> {
 /// * `shoal` - The Shoal client to use for queries
 /// * `settings` - The user's settings
 /// * `log` - The lines the log tab shows
+/// * `images` - How images are drawn in the terminal
 ///
 /// # Returns
 ///
@@ -210,6 +222,7 @@ async fn run_app<S>(
     shoal: Arc<Shoal<S>>,
     settings: Settings,
     log: LogLines,
+    images: Images,
 ) -> std::io::Result<()>
 where
     S: QuerySupport + Send + Sync + 'static,
@@ -232,7 +245,7 @@ where
         >,
 {
     // Create our app with the request channel and the user's own settings
-    let mut app = App::with_settings(shoal, settings).logged(log);
+    let mut app = App::with_settings(shoal, settings).logged(log).drawing(images);
     // start handling events in shoalctl
     app.start(terminal).await?;
     Ok(())
@@ -315,14 +328,19 @@ where
 {
     // setup eyre so it can help us have nice errors
     color_eyre::install()?;
-    // start capturing and handling mouse clicks
-    execute!(stdout(), EnableMouseCapture)?;
     // initialize the terminal
     let mut terminal = ratatui::init();
     // that restores the terminal on any thread's panic, so keep it to the UI's own
     tasks::guard_terminal();
+    // ask the terminal what it draws before anything else reads what it sends, the mouse's moves among it
+    let images = Images::detect();
+    // start capturing and handling mouse clicks
+    let captured = execute!(stdout(), EnableMouseCapture);
     // start our app
-    let result = tasks::on_ui(run_app(&mut terminal, shoal, settings, log.lines())).await;
+    let result = match captured {
+        Ok(()) => tasks::on_ui(run_app(&mut terminal, shoal, settings, log.lines(), images)).await,
+        Err(error) => Err(error),
+    };
     // restore the terminal to its original state
     ratatui::restore();
     // stop capturing and handling mouse clicks

@@ -7,8 +7,10 @@
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use deepsize2::DeepSizeOf;
+use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::buffer::CellDiffOption;
 use ratatui::style::Color;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::ShoalUnsortedTable;
@@ -24,8 +26,11 @@ use shoal::shared::protocol::{self, Flags, Header, MessageType};
 use shoal::traits::QuerySupport;
 use shoalctl::app::App;
 use shoalctl::components::{ListingState, PREVIEW_BOUND};
+use shoalctl::images::{IMAGE_BOUND, Images};
 use shoalctl::keymap::{Keymap, KeysConfig, Preset};
+use ratatui_image::picker::{Picker, ProtocolType};
 use std::collections::HashMap;
+use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -323,6 +328,22 @@ impl Screen {
         tokio::time::timeout(PATIENCE, sent).await.expect("the node was never asked");
     }
 
+    /// Handle what is posted until the node was sent this many operations in all
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - How many
+    async fn asked_while_stepping(&mut self, count: usize) {
+        let sent = async {
+            while self.node.lock().unwrap().asked.len() < count {
+                self.app.step(&mut self.terminal).await.expect("failed to draw");
+                // the task that asks runs on this thread too
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(PATIENCE, sent).await.expect("the node was never asked");
+    }
+
     /// Open what the cursor is on, and wait for it
     async fn open(&mut self) {
         self.press(KeyCode::Enter);
@@ -607,5 +628,324 @@ async fn an_object_is_scrolled_beside_or_under_its_tree() {
         // one page up is seen at once, so it went no further than the end
         screen.press(KeyCode::PageUp);
         assert!(!screen.drawn().iter().any(|line| line.contains("line 199")));
+    }
+}
+
+/// An image of noise in four colours, a quarter each, which takes about three bytes a pixel as a PNG
+///
+/// # Arguments
+///
+/// * `width` - How many pixels wide it is
+/// * `height` - How many pixels high it is
+/// * `format` - What to write it as
+fn picture(width: u32, height: u32, format: ImageFormat) -> Vec<u8> {
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let image = RgbImage::from_fn(width, height, |x, y| {
+        // the same noise every time
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let noise = (seed % 32) as u8;
+        match (x < width / 2, y < height / 2) {
+            (true, true) => Rgb([200 + noise, noise, noise]),
+            (false, true) => Rgb([noise, 200 + noise, noise]),
+            (true, false) => Rgb([noise, noise, 200 + noise]),
+            (false, false) => Rgb([200 + noise, 200 + noise, noise]),
+        }
+    });
+    let mut bytes = Cursor::new(Vec::new());
+    DynamicImage::from(image).write_to(&mut bytes, format).expect("an image in memory");
+    bytes.into_inner()
+}
+
+/// The colours of the cells of an object beside its tree, a colour once
+///
+/// # Arguments
+///
+/// * `screen` - The screen, as it was drawn last
+fn colours(screen: &Screen) -> Vec<Color> {
+    let buffer = screen.terminal.backend().buffer();
+    let half = buffer.area.width / 2;
+    let mut found = Vec::new();
+    for (x, y) in (0..buffer.area.height).flat_map(|y| (half..buffer.area.width).map(move |x| (x, y))) {
+        // the image's colours are the only ones that are not the palette's
+        for colour in [buffer[(x, y)].fg, buffer[(x, y)].bg] {
+            if matches!(colour, Color::Rgb(..)) && !found.contains(&colour) {
+                found.push(colour);
+            }
+        }
+    }
+    found
+}
+
+/// Whether an image's four colours are all on the screen
+///
+/// # Arguments
+///
+/// * `screen` - The screen, as it was drawn last
+fn is_drawn(screen: &Screen) -> bool {
+    let found = colours(screen);
+    let has = |wanted: [bool; 3]| {
+        found.iter().any(|colour| matches!(colour, Color::Rgb(r, g, b) if [*r > 128, *g > 128, *b > 128] == wanted))
+    };
+    has([true, false, false]) && has([false, true, false]) && has([false, false, true]) && has([true, true, false])
+}
+
+/// A PNG and a JPEG are read whole with one key and drawn, what is said of each being a key away
+#[tokio::test]
+async fn an_image_is_read_whole_and_drawn() {
+    for (preset, down, up) in [(Preset::Vim, "J", "K"), (Preset::Plain, "pagedown", "pageup")] {
+        let (png, jpeg) = (picture(400, 300, ImageFormat::Png), picture(400, 300, ImageFormat::Jpeg));
+        let (size, small) = (png.len() as u64, jpeg.len() as u64);
+        assert!(size > PREVIEW_BOUND);
+        // what an object says it holds is not what it is judged by
+        let objects = vec![("a.png", Held::of("text/plain", &png)), ("b.jpg", Held::of("", &jpeg))];
+        let mut screen = Screen::browsing(preset, (160, 40), objects).await;
+        screen.open().await;
+        let asked = [
+            (ObjectOpKind::Stat, 0, 0),
+            (ObjectOpKind::Read, 0, PREVIEW_BOUND),
+            (ObjectOpKind::Read, PREVIEW_BOUND, size - PREVIEW_BOUND),
+        ];
+        assert_eq!(screen.requests(), asked);
+        let foot = screen.object().pop().expect("a last line");
+        assert!(foot.starts_with("PNG, 400 by 300 pixels, "), "{foot}");
+        assert!(foot.ends_with(&format!("{down} shows what is said of it")), "{foot}");
+        assert!(is_drawn(&screen), "{:?}", colours(&screen));
+        // one step down is what `stat` said, and one back up the image, with nothing read again
+        screen.press(KeyCode::PageDown);
+        let lines = screen.object();
+        assert!(lines.iter().any(|line| line == "content type   text/plain"), "{lines:?}");
+        assert!(lines.last().expect("a last line").ends_with(&format!("{up} shows it")), "{lines:?}");
+        assert!(colours(&screen).is_empty());
+        screen.press(KeyCode::PageUp);
+        assert!(!screen.object().iter().any(|line| line.starts_with("content type")));
+        assert!(is_drawn(&screen));
+        assert_eq!(screen.requests(), asked);
+        // and the other format
+        screen.press(KeyCode::Down);
+        screen.open().await;
+        let foot = screen.object().pop().expect("a last line");
+        assert!(foot.starts_with("JPEG, 400 by 300 pixels, "), "{foot}");
+        assert!(is_drawn(&screen));
+        let read: u64 = screen.requests()[2..].iter().map(|(_, _, length)| length).sum();
+        assert!(read <= size + PREVIEW_BOUND.max(small) + small, "{read}");
+        // closing it leaves none of it
+        screen.press(KeyCode::Esc);
+        screen.drawn();
+        assert!(colours(&screen).is_empty());
+    }
+}
+
+/// An image past a bound, of bytes or of pixels, is refused by name with no more of it read than any other object
+#[tokio::test]
+async fn an_image_past_a_bound_is_refused_unread() {
+    let png = picture(400, 300, ImageFormat::Png);
+    let large = Held { size: IMAGE_BOUND + (1 << 20), ..Held::of("image/png", &png) };
+    // the header alone says how many pixels there are
+    let mut many = png.clone();
+    many[16..24].copy_from_slice(&[0, 0, 0x4e, 0x20, 0, 0, 0x4e, 0x20]);
+    let objects = vec![("a", large), ("b", Held::of("image/png", &many))];
+    let mut screen = Screen::browsing(Preset::Vim, (200, 40), objects).await;
+    let first = [(ObjectOpKind::Stat, 0, 0), (ObjectOpKind::Read, 0, PREVIEW_BOUND)];
+    for why in [
+        "a PNG of 17.0 MiB is not drawn, since at most 16.0 MiB is; hex, 64.0 KiB of 17.0 MiB",
+        "a PNG of 20000 by 20000 pixels is not drawn, since at most 128 million are; hex, 64.0 KiB of",
+    ] {
+        screen.open().await;
+        assert_eq!(screen.requests(), first);
+        let lines = screen.object();
+        assert!(lines.join(" ").contains(why), "{lines:?}");
+        assert!(lines.iter().any(|line| line.starts_with("00000000  89 50 4e 47")), "{lines:?}");
+        assert!(colours(&screen).is_empty());
+        screen.node.lock().unwrap().asked.clear();
+        screen.press(KeyCode::Down);
+    }
+}
+
+/// An image that can't be decoded is shown as the bytes it is, saying why
+#[tokio::test]
+async fn a_broken_image_is_shown_as_hex() {
+    let mut png = picture(400, 300, ImageFormat::Png);
+    let middle = png.len() / 2;
+    png[middle..middle + 64].fill(0);
+    let mut screen = Screen::browsing(Preset::Vim, (160, 40), vec![("a", Held::of("", &png))]).await;
+    screen.open().await;
+    let lines = screen.object();
+    assert!(lines.join(" ").contains("this PNG could not be drawn: "), "{lines:?}");
+    assert!(lines.iter().any(|line| line.starts_with("00000000  89 50 4e 47")), "{lines:?}");
+    assert_eq!(screen.app.tabs.tabs[0].elapsed(), None);
+}
+
+/// An image is drawn again for a pane of another size, and for the last of several it was given meanwhile
+#[tokio::test]
+async fn an_image_follows_its_pane() {
+    let png = picture(2_000, 1_500, ImageFormat::Jpeg);
+    let mut screen = Screen::browsing(Preset::Vim, (160, 40), vec![("a", Held::of("", &png))]).await;
+    screen.open().await;
+    // the cells of the image, which are its colours'
+    let cells = |screen: &Screen| {
+        let buffer = screen.terminal.backend().buffer();
+        buffer.content.iter().filter(|cell| matches!(cell.bg, Color::Rgb(..))).count()
+    };
+    let before = cells(&screen);
+    let asked = screen.requests().len();
+    for width in [150, 130, 120] {
+        screen.terminal.backend_mut().resize(width, 40);
+        screen.app.events().send(shoalctl::AppEvent::Terminal(Event::Resize(width, 40))).await.expect("the UI is there");
+        screen.app.step(&mut screen.terminal).await.expect("failed to draw");
+    }
+    screen.answered().await;
+    let after = cells(&screen);
+    assert!(is_drawn(&screen) && after < before * 3 / 4, "{after} of {before} cells");
+    assert_eq!(screen.requests().len(), asked);
+}
+
+/// The rest of an image that changed after its start was read is not put after that start, and waits for a key
+#[tokio::test]
+async fn an_image_that_changes_is_not_pieced_together() {
+    let png = picture(400, 300, ImageFormat::Png);
+    let mut screen = Screen::browsing(Preset::Vim, (160, 40), vec![("a", Held::of("", &png))]).await;
+    // its start is answered, and it is another by the time the rest is asked for
+    screen.press(KeyCode::Enter);
+    screen.asked(2).await;
+    let later = picture(500, 300, ImageFormat::Png);
+    screen.node.lock().unwrap().objects.insert("a".to_owned(), Held { version: 2, ..Held::of("", &later) });
+    screen.answered().await;
+    let lines = screen.object();
+    assert_eq!(lines.last().map(String::as_str), Some("it changed, so it was read again from its start"));
+    assert!(colours(&screen).is_empty());
+    // the start, the rest, and the start again: no more without a key
+    assert_eq!(screen.requests().len(), 5);
+    screen.keys("f");
+    screen.answered().await;
+    assert!(is_drawn(&screen));
+    assert!(screen.object().pop().expect("a last line").starts_with("PNG, 500 by 300 pixels"));
+}
+
+/// What a terminal answers once it was given up on is no key press, and the keys around it are pressed
+#[tokio::test]
+async fn a_late_answer_presses_nothing() {
+    let objects = vec![("a", Held::of("", b"a")), ("b", Held::of("", b"b"))];
+    let press = |screen: &mut Screen, code: char, modifiers: KeyModifiers| {
+        screen.app.handle_event(Event::Key(KeyEvent::new(KeyCode::Char(code), modifiers)));
+    };
+    // kitty's answer as X45 saw it arrive, its name, and its background, whose keys would sort, move, find and open
+    for (start, rest) in [('_', "Gi=31;OK"), ('P', ">|kitty(0.45.0)"), (']', "11;rgb:1e1e/1e1e/2e2e")] {
+        for typing in [false, true] {
+            let mut screen = Screen::browsing(Preset::Vim, (160, 40), objects.clone()).await;
+            screen.app = screen.app.drawing(Images::default().owing());
+            screen.app.query_focused = typing;
+            let before = (screen.drawn(), screen.app.tabs.tabs[0].query.clone());
+            press(&mut screen, start, KeyModifiers::ALT);
+            screen.keys(rest);
+            press(&mut screen, '\\', KeyModifiers::ALT);
+            assert_eq!((screen.drawn(), screen.app.tabs.tabs[0].query.clone()), before, "{rest}");
+            assert!(screen.requests().is_empty());
+            // a key pressed after it is
+            screen.keys("j");
+            assert_ne!((screen.drawn(), screen.app.tabs.tabs[0].query.clone()), before, "{rest}");
+        }
+    }
+}
+
+/// The cancel key stops an image being read, and one being drawn, and neither starts again by itself
+#[tokio::test]
+async fn an_image_is_cancelled() {
+    let cancel = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    let png = picture(400, 300, ImageFormat::Png);
+    let mut screen = Screen::browsing(Preset::Vim, (160, 40), vec![("a", Held::of("", &png))]).await;
+    // step until its start was read, and the rest is asked for of a node that no longer answers
+    screen.press(KeyCode::Enter);
+    screen.asked(2).await;
+    screen.node.lock().unwrap().silent = true;
+    screen.asked_while_stepping(3).await;
+    screen.app.handle_event(cancel.clone());
+    let lines = screen.object();
+    assert_eq!(lines.last().map(String::as_str), Some("the read was cancelled"));
+    assert_eq!(screen.app.tabs.tabs[0].elapsed(), None);
+    // the key that reads further reads the rest of it
+    screen.node.lock().unwrap().silent = false;
+    screen.keys("f");
+    while !screen.drawn().join("\n").contains("Results (drawing a... ") {
+        screen.app.step(&mut screen.terminal).await.expect("failed to draw");
+    }
+    screen.app.handle_event(cancel);
+    assert_eq!(screen.app.tabs.tabs[0].elapsed(), None);
+    let lines = screen.object();
+    assert!(lines.last().expect("a last line").starts_with("the drawing was cancelled; hex, all of it"), "{lines:?}");
+    assert!(colours(&screen).is_empty());
+}
+
+/// An image drawn under the cells is left out while keys are listed over it and drawn again after, or what was listed
+/// would stay on it, and one drawn in the cells stays
+#[tokio::test]
+async fn a_popup_leaves_nothing_on_an_image() {
+    let png = picture(400, 300, ImageFormat::Png);
+    for (protocol, stays) in [
+        (ProtocolType::Sixel, false),
+        (ProtocolType::Iterm2, false),
+        (ProtocolType::Kitty, true),
+        (ProtocolType::Halfblocks, true),
+    ] {
+        let mut screen = Screen::browsing(Preset::Vim, (160, 40), vec![("a", Held::of("", &png))]).await;
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(protocol);
+        screen.app = screen.app.drawing(Images::from(picker));
+        // the one cell that holds a sixel or an iTerm2 image, or every cell of the others
+        let shown = |screen: &mut Screen| {
+            screen.drawn();
+            let buffer = screen.terminal.backend().buffer();
+            let of_image = |symbol: &str| symbol.len() > 200 || symbol.contains('\u{10eeee}') || "▀▄".contains(symbol);
+            buffer.content.iter().filter(|cell| of_image(cell.symbol())).count()
+        };
+        screen.open().await;
+        let open = shown(&mut screen);
+        assert!(open > 0, "{protocol:?}");
+        screen.keys(" ");
+        assert_eq!(shown(&mut screen) > 0, stays, "{protocol:?}");
+        screen.press(KeyCode::Esc);
+        assert_eq!(shown(&mut screen), open, "{protocol:?}");
+        assert!(screen.app.tabs.tabs[0].browser.as_ref().is_some_and(|tree| tree.preview.is_some()));
+    }
+}
+
+/// kitty paints an image only once something is written after it, so one of its cells is written again shortly after each
+/// frame it appears in, with no key pressed, and an image that stays has nothing written
+#[tokio::test]
+async fn an_image_is_written_to_again_so_kitty_paints_it() {
+    let png = picture(400, 300, ImageFormat::Png);
+    for protocol in [ProtocolType::Kitty, ProtocolType::Sixel] {
+        let mut screen = Screen::browsing(Preset::Vim, (160, 40), vec![("a", Held::of("", &png))]).await;
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(protocol);
+        screen.app = screen.app.drawing(Images::from(picker));
+        screen.open().await;
+        // opened, back from what is said of it, back from another tab, uncovered, and on a screen that was cleared
+        let ways: [&[KeyCode]; 4] = [
+            &[],
+            &[KeyCode::Char('J'), KeyCode::Char('K')],
+            &[KeyCode::Char(' '), KeyCode::Char('t'), KeyCode::Esc, KeyCode::Esc, KeyCode::Char('g'), KeyCode::Char('p')],
+            &[KeyCode::Char(' '), KeyCode::Esc],
+        ];
+        let resize = Event::Resize(160, 40);
+        let presses = |way: &[KeyCode]| way.iter().map(|code| Event::Key(KeyEvent::from(*code))).collect::<Vec<_>>();
+        for way in ways.into_iter().map(presses).chain([vec![resize]]) {
+            for event in &way {
+                screen.app.events().send(shoalctl::AppEvent::Terminal(event.clone())).await.expect("the UI is there");
+                screen.app.step(&mut screen.terminal).await.expect("failed to draw");
+            }
+            // step until the UI has no more to draw by itself
+            let mut again = 0;
+            let quiet = Duration::from_millis(400);
+            while let Ok(stepped) = tokio::time::timeout(quiet, screen.app.step(&mut screen.terminal)).await {
+                stepped.expect("failed to draw");
+                let cells = &screen.terminal.backend().buffer().content;
+                again += cells.iter().filter(|cell| cell.diff_option == CellDiffOption::AlwaysUpdate).count();
+            }
+            assert_eq!(again, usize::from(protocol == ProtocolType::Kitty), "{protocol:?} after {way:?}");
+            // written over, so the next way starts with none
+            screen.terminal.clear().expect("a screen in memory");
+        }
     }
 }

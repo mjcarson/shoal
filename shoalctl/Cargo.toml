@@ -24,6 +24,10 @@ serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
 # judges whether an object being previewed is JSON
 serde_json = "1"
+# an object's image drawn in the terminal (X45). the drawing crate's default features link libchafa, a C library an
+# operator would have to install, and the decoder's bring one for every format there is
+ratatui-image = { version = "=12.0.0", default-features = false, features = ["crossterm"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # the client's events in a log file (item 69). the writer is non blocking over a file of our own: the crate's rolling
 # one prints to stderr when it cannot rotate, over whatever the UI has drawn
 tracing = "0.1"
@@ -39,6 +43,10 @@ shoaladm = { version = "0.1.0", path = "../shoaladm" }
 # used to sit here too, purely because `#[shoal::db]` named it - see F15 and known issue 54
 deepsize2 = { workspace = true }
 kanal = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# asks the terminal its name, which the drawing crate never does
+rustix = { version = "1", features = ["event", "stdio"] }
 
 [dev-dependencies]
 # the settings' tests write config files they can throw away

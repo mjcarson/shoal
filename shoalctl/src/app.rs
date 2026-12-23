@@ -16,16 +16,17 @@ use shoal::shared::protocol::error::ErrorCode;
 use shoal::traits::QuerySupport;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use crate::AppEvent;
 use crate::components::{
-    CompletionMenu, ErrorBar, HelpOverlay, ListingState, QueryError, StatusBar, Tab, TabContent, TabKind,
+    CompletionMenu, ErrorBar, HelpOverlay, ListingState, Preview, PreviewKeys, QueryError, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState,
 };
 use crate::guard::{Access, WriteKind};
-use crate::keymap::{Action, Chord, Context, Keymap, Resolved, written};
+use crate::keymap::{Action, Chord, Context, Keymap, Late, Resolved, written};
+use crate::images::Images;
 use crate::log::LogLines;
 use crate::settings::Settings;
 use crate::tasks;
@@ -159,6 +160,10 @@ pub struct App<S: QuerySupport + Send + Sync> {
     access: Access,
     /// The lines the log tab shows
     log: LogLines,
+    /// How images are drawn in the terminal
+    images: Images,
+    /// What takes the answers the terminal still owes out of the keys, if it owes any
+    late: Option<Late>,
     /// The keys pressed so far of a binding that takes more than one
     pending: Vec<Chord>,
     /// Whether the user has asked shoalctl to exit
@@ -269,6 +274,8 @@ where
             keymap,
             access,
             log: LogLines::default(),
+            images: Images::default(),
+            late: None,
             pending: Vec::new(),
             should_quit: false,
             ticking: false,
@@ -286,6 +293,18 @@ where
     #[must_use]
     pub fn logged(mut self, log: LogLines) -> Self {
         self.log = log;
+        self
+    }
+
+    /// Draw images as the terminal this app is in can, rather than in half blocks
+    ///
+    /// # Arguments
+    ///
+    /// * `images` - How images are drawn
+    #[must_use]
+    pub fn drawing(mut self, images: Images) -> Self {
+        self.late = images.late();
+        self.images = images;
         self
     }
 
@@ -316,7 +335,12 @@ where
         match event {
             // handle key press events
             Event::Key(key) if key.kind == KeyEventKind::Press => {
-                self.handle_key(key);
+                // a terminal's late answer arrives as keys nobody pressed
+                let pressed = match &mut self.late {
+                    Some(late) => late.pass(key, Instant::now()),
+                    None => vec![key],
+                };
+                pressed.into_iter().for_each(|key| self.handle_key(key));
             }
             // handle mouse click events (work in any mode)
             Event::Mouse(mouse) => match mouse.kind {
@@ -329,6 +353,8 @@ where
                 MouseEventKind::ScrollRight => self.tabs.scroll(0, 3),
                 _ => {}
             },
+            // a terminal of another size is cleared before it is drawn on
+            Event::Resize(..) => self.tabs.tabs.iter_mut().filter_map(Tab::preview_mut).for_each(Preview::cleared),
             // ignore all other events
             _ => {}
         }
@@ -442,9 +468,13 @@ where
             }
             // open a directory of a bucket, or read an object of it, or more of the one that is open
             Action::OpenDirectory => {
-                let reads_further = self.bucket_key(Action::ReadFurther);
+                let keys = PreviewKeys {
+                    reads_further: self.bucket_key(Action::ReadFurther),
+                    down: self.bucket_key(Action::PreviewDown),
+                    up: self.bucket_key(Action::PreviewUp),
+                };
                 if let Some(tab) = self.tabs.get_active_mut() {
-                    tab.open_entry(&self.shoal, &self.app_tx, reads_further);
+                    tab.open_entry(&self.shoal, &self.app_tx, keys);
                 }
             }
             Action::ReadFurther => {
@@ -912,6 +942,14 @@ where
             }
         }
 
+        // an image under the cells has to know of what is about to be drawn over it
+        for tab in &mut self.tabs.tabs {
+            let covered = !self.pending.is_empty() || (self.query_focused && tab.completion.is_open());
+            if let Some(preview) = tab.preview_mut() {
+                preview.before_frame(covered);
+            }
+        }
+
         // Second pass: render each pane
         for snap in &snapshots {
             match self.panes.get(&snap.id) {
@@ -964,6 +1002,7 @@ where
     pub async fn drive<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<(), B::Error> {
         // draw an initial frame until we get an event to handle
         terminal.draw(|frame| self.render(frame))?;
+        self.draw_images();
         self.tick();
         // keep handling events until we get an exit event, or there are none to come
         while !self.should_quit && self.step(terminal).await? {}
@@ -1006,7 +1045,12 @@ where
             } => self.handle_bucket_page(tab_id, &alive, objects, state),
             AppEvent::Previewed { tab_id, sent, outcome } => {
                 if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
-                    tab.settle_preview(sent, outcome);
+                    tab.settle_preview(sent, outcome, &self.shoal, &self.app_tx);
+                }
+            }
+            AppEvent::Drawn { tab_id, sent, outcome } => {
+                if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                    tab.settle_drawn(sent, outcome);
                 }
             }
             AppEvent::EditOutcome { tab_id, round, row, outcome } => {
@@ -1033,16 +1077,27 @@ where
         }
         // Redraw after handling any event
         terminal.draw(|frame| self.render(frame))?;
+        self.draw_images();
         self.tick();
         Ok(true)
     }
 
-    /// Have the loop draw again shortly if any tab is running something, whose time moves with no event, or the log
-    /// is on screen, whose lines come with none
+    /// Start drawing each image the last frame had a pane for that it is not drawn for yet
+    ///
+    /// The frame says how large the pane is, and the image is drawn on a task and shown by a later one.
+    fn draw_images(&mut self) {
+        for tab in &mut self.tabs.tabs {
+            tab.draw_image(&self.images, &self.app_tx);
+        }
+    }
+
+    /// Have the loop draw again shortly if any tab is running something, whose time moves with no event, the log is on
+    /// screen, whose lines come with none, or an image is, which the terminal may paint only once more is written
     ///
     /// It is an event like any other, so the loop waits on its channel alone, and an idle UI is sent none.
     fn tick(&mut self) {
-        let moving = self.on_log() || self.tabs.tabs.iter().any(|tab| tab.elapsed().is_some());
+        let unpainted = self.tabs.get_active_mut().and_then(|tab| tab.preview_mut()).is_some_and(|it| it.wants_a_frame());
+        let moving = unpainted || self.on_log() || self.tabs.tabs.iter().any(|tab| tab.elapsed().is_some());
         if self.ticking || !moving {
             return;
         }
