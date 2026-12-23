@@ -1,8 +1,30 @@
 //! A line of text being typed, and the cursor in it
 //!
-//! A field's value ([`ValueEditor`](super::ValueEditor)) and the path a download goes to are both typed in one of these.
+//! A field's value ([`ValueEditor`](super::ValueEditor)), the path a download goes to and that of an upload are each typed in one
+//! of these.
+
+use std::path::PathBuf;
 
 use crate::keymap::Action;
+
+/// The path some text names, a `~/` being the user's home, which a shell would have read and nothing else does
+///
+/// # Arguments
+///
+/// * `typed` - The text
+///
+/// # Errors
+///
+/// When it is of a home there is none of.
+pub(crate) fn path_typed(typed: &str) -> Result<PathBuf, &'static str> {
+    let rest = if typed == "~" { Some("") } else { typed.strip_prefix("~/") };
+    match (rest, std::env::home_dir()) {
+        (None, _) => Ok(PathBuf::from(typed)),
+        (Some(""), Some(home)) => Ok(home),
+        (Some(rest), Some(home)) => Ok(home.join(rest)),
+        (Some(_), None) => Err("there is no home directory"),
+    }
+}
 
 /// A line of text and the cursor in it
 #[derive(Debug, Clone, Default)]

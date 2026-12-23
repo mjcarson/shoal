@@ -62,15 +62,18 @@ pub mod guard;
 pub mod images;
 pub mod keymap;
 pub mod log;
+mod same;
 pub mod settings;
 pub mod tasks;
+pub mod transfers;
+pub mod uploads;
 
 /// The result type the UI returns, so a schema's program needs no dependency for it
 pub type Result<T, E = color_eyre::Report> = std::result::Result<T, E>;
 
 use std::sync::Arc;
 
-use crossterm::event::{DisableMouseCapture, EnableMouseCapture, Event};
+use crossterm::event::{DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event};
 use crossterm::execute;
 use ratatui::DefaultTerminal;
 use rkyv::Archive;
@@ -142,9 +145,18 @@ pub enum AppEvent<S: QuerySupport> {
         /// The image, scaled to the pane it is for
         outcome: Result<images::Drawn, String>,
     },
-    /// A download ended, whichever tab it was started from
-    Downloaded {
-        /// The download
+    /// The files of a path to be uploaded were found, or why they could not be
+    Gathered {
+        /// The tab
+        tab_id: Uuid,
+        /// What they were asked for under, which tells them from those no longer waited for
+        sent: Uuid,
+        /// The files, or why there are none to send
+        outcome: Result<uploads::Gathered, String>,
+    },
+    /// A download or an upload ended, whichever tab it was started from
+    Transferred {
+        /// The transfer
         id: Uuid,
         /// Why it could not go on, if it could not
         outcome: Result<(), String>,
@@ -223,7 +235,7 @@ pub enum AppEvent<S: QuerySupport> {
 ///
 /// # Returns
 ///
-/// * `Ok(())` - The application exited normally
+/// * `Ok(paths)` - The application exited normally, leaving these objects written in part by an upload
 /// * `Err(_)` - An I/O error occurred during rendering or event handling
 async fn run_app<S>(
     terminal: &mut DefaultTerminal,
@@ -231,7 +243,7 @@ async fn run_app<S>(
     settings: Settings,
     log: LogLines,
     images: Images,
-) -> std::io::Result<()>
+) -> std::io::Result<Vec<String>>
 where
     S: QuerySupport + Send + Sync + 'static,
     S::TableNames: Send,
@@ -256,7 +268,7 @@ where
     let mut app = App::with_settings(shoal, settings).logged(log).drawing(images);
     // start handling events in shoalctl
     app.start(terminal).await?;
-    Ok(())
+    Ok(app.transfers.left_in_part())
 }
 
 /// Run the shoalctl TUI application
@@ -342,8 +354,8 @@ where
     tasks::guard_terminal();
     // ask the terminal what it draws before anything else reads what it sends, the mouse's moves among it
     let images = Images::detect();
-    // start capturing and handling mouse clicks
-    let captured = execute!(stdout(), EnableMouseCapture);
+    // start capturing and handling mouse clicks, and have what is pasted arrive whole rather than as keys
+    let captured = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste);
     // start our app
     let result = match captured {
         Ok(()) => tasks::on_ui(run_app(&mut terminal, shoal, settings, log.lines(), images)).await,
@@ -351,14 +363,16 @@ where
     };
     // restore the terminal to its original state
     ratatui::restore();
-    // stop capturing and handling mouse clicks
-    execute!(stdout(), DisableMouseCapture)?;
+    // stop capturing and handling mouse clicks and what is pasted
+    execute!(stdout(), DisableMouseCapture, DisableBracketedPaste)?;
     // report whatever panicked while the terminal was not there to report it on
     for report in tasks::released() {
         eprintln!("{report}");
     }
     // handle any errors here instead of returning it so it can be converted
     // to a nice eyre error
-    result?;
+    for path in result? {
+        eprintln!("{path} was being uploaded, and is left half written");
+    }
     Ok(())
 }

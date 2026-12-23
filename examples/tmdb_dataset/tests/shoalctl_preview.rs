@@ -62,7 +62,7 @@ impl Screen {
 fn an_object_shows_its_stat_and_its_bytes() {
     // a directory on a real filesystem, since direct IO is off on a tmpfs
     let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("a directory for the node");
-    let mut pool = ShoalPool::<Tmdb>::start(posters::conf(&dir)).expect("the node started");
+    let mut pool = ShoalPool::<Tmdb>::start(posters::conf(dir.path())).expect("the node started");
     let addr = pool.ready(PATIENCE).expect("the node is ready").to_string();
     let runtime = tokio::runtime::Runtime::new().expect("a runtime for the UI");
     runtime.block_on(async {

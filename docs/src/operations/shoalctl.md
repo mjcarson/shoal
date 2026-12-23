@@ -155,7 +155,8 @@ pub enum AppEvent<S: QuerySupport> {
     BucketPage { tab_id: Uuid, alive: Arc<AtomicBool>, objects: Result<Vec<ListedObject>, String>, state: ListingState },
     Previewed { tab_id: Uuid, sent: Uuid, outcome: Result<Previewed, String> },
     Drawn { tab_id: Uuid, sent: Uuid, outcome: Result<images::Drawn, String> },
-    Downloaded { id: Uuid, outcome: Result<(), String> },
+    Gathered { tab_id: Uuid, sent: Uuid, outcome: Result<uploads::Gathered, String> },
+    Transferred { id: Uuid, outcome: Result<(), String> },
     ClusterFrame { tab_id: Uuid, model: Result<cluster::ClusterModel, String> },
     Followed { tab_id: Uuid, op: Uuid, record: Result<(Vec<String>, bool), String> },
     EditOutcome { tab_id: Uuid, round: Uuid, row: u64, outcome: EditOutcome },
@@ -171,7 +172,7 @@ Terminal input, query results and the cluster tab's frames and outcomes arrive o
 Queries run as background tokio tasks and post results back tagged with the tab's `Uuid`, and with the query's own
 flag, so an answer to a query the tab has since replaced is dropped. While one runs, the rows before it stay up under
 ~~`Results (reading Movie...)`~~ `Results (reading Movie... ⠙ 3.2s)`. `Tick` is sent only while something runs, to
-[draw that time again](#what-a-tab-is-running) or a [download](#downloading-objects)'s progress, while [the log](#the-log) is on screen, whose lines come with no event, or until kitty has [painted an image](#images). A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
+[draw that time again](#what-a-tab-is-running) or the progress of a [download](#downloading-objects) or an [upload](#uploading-objects), while [the log](#the-log) is on screen, whose lines come with no event, or until kitty has [painted an image](#images). A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
 (`shoalctl/src/tasks.rs`).
 
 Panes are managed by `ratatui-hypertile`, giving a tiling layout with multiple independent
@@ -334,7 +335,8 @@ the only file that names a key.
 - in the query box: `completion` while its menu is open, `preview` while an operation waits to be sent, then `query_box`;
 - while a cell is edited: `cell_edit`;
 - while a row to insert is filled in, outside the query box: `form`;
-- while the path of a [download](#downloading-objects) is typed: `download`;
+- while the path of a [download](#downloading-objects) is typed: `download`, and of an [upload](#uploading-objects): `upload`;
+- while the files of an upload are previewed: `upload_preview`, then `normal`;
 - while the edits, the deletes or the insert of a tab's rows are previewed: `edit_preview`, then `normal`;
 - in insert mode, outside the query box: `insert`;
 - anywhere else: `grid` where the tab shows rows, `bucket` where it shows [a bucket's tree](#browsing-a-bucket), `cluster_tab` where it shows a cluster, then `normal`;
@@ -361,7 +363,7 @@ Outside the query box:
 | `o` | `Ctrl-n` | [Fill in a new row](#inserting-and-deleting-rows) |
 | `[` / `]` | `[` / `]` | Shrink or grow the focused content pane by 5% |
 | `Ctrl-c` | `Ctrl-c` | Cancel [what the tab is running](#what-a-tab-is-running), in insert mode too |
-| `q` | `Ctrl-q` | Quit |
+| `q` | `Ctrl-q` | Quit, once any [upload](#uploading-objects) has cleaned up. Again, quit at once |
 | `Space q` | `Space q` | Focus the query box |
 | `Space w` | `Space w` | Clear the query box |
 | `Space t` | `Space t` | Open a new tab |
@@ -950,10 +952,11 @@ genre-3/shelf-1/film-05713.png
 | `m` | `Space m` | Read more of a paused listing |
 | `J` / `K` / `PageDown` / `PageUp` | `PageDown` / `PageUp` | Scroll the object that is open by half its pane, or swap [an image](#images) for its metadata and back |
 | `f` | `Space f` | Read 64 KiB further into it |
-| `Esc` | `Esc` | Close it, or with none open clear the downloads that ended |
+| `Esc` | `Esc` | Close it, or with none open clear the downloads and uploads that ended |
 | `x` | `Space x` | Mark what is under the cursor to [download](#downloading-objects), or unmark it, and move down |
 | `X` | `Space X` | Drop every mark |
 | `D` | `Ctrl-d` | Download what is marked, or else what is under the cursor |
+| `U` | `Ctrl-u` | [Upload](#uploading-objects) a file or a directory to the directory shown |
 
 - **One directory is shown at a time.** The first line says where it is, and how many objects are under it at any depth
   and their bytes. The last is the whole path under the cursor.
@@ -973,7 +976,7 @@ A million made-up objects took 87 MiB in 1,000 directories and 53 MiB in one. Ta
 (jove, 2026-12-23, one run of a throwaway test at `opt-level` 1, with no node).
 
 `cargo run -p tmdb-dataset --example bucket_browser` opens the UI on a node of its own with 10,000 objects in 100 directories, and
-~~three~~ five in `samples/` to preview, two of them images.
+~~three~~ five in `samples/` to preview, two of them images. Its node has a device, so a file of any length can be uploaded.
 
 ### Previewing an object
 
@@ -1026,7 +1029,7 @@ Since 2026-12-23 opening an object in the tree shows what `stat` answers of it a
 ### Downloading objects
 
 Since 2026-12-23 `D` (`Ctrl-d` in the plain preset) over a bucket's tree downloads objects to files
-([`Downloads`](code:shoalctl/src/downloads.rs::Downloads)). It asks where to, under the tree, and what is running or has ended is listed there after:
+([`Transfers::download`](code:shoalctl/src/downloads.rs::Transfers::download)). It asks where to, under the tree, and what is running or has ended is listed there after:
 
 ```text
 ┌Download 102 objects, 111.4 KiB, to───────────────────────────────────────────────┐
@@ -1034,7 +1037,7 @@ Since 2026-12-23 `D` (`Ctrl-d` in the plain preset) over a bucket's tree downloa
 │a file there is skipped if it is the same and refused if not, ctrl-r replaces it  │
 │enter downloads, esc closes                                                       │
 └──────────────────────────────────────────────────────────────────────────────────┘
-┌Downloads (ctrl-c cancels the latest)─────────────────────────────────────────────┐
+┌Transfers (ctrl-c cancels the latest)─────────────────────────────────────────────┐
 │⠇ ./all  2634 of 10000 objects, 2.7 MiB of 10.4 MiB, 3.4 MiB/s, 2.0s left         │
 └──────────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -1056,8 +1059,11 @@ While the path is typed, in both presets:
 - **Only the path's last directory is made if it is missing**, so a path mistyped higher up is told. `~/` is your home.
 - **A tree still being read downloads what was read of it**, and the prompt says so.
 - **A file that is there and the same is skipped**: its length, then its CRC-64/NVME, are the object's. So a download run
-  again reads only what is missing. One that differs is refused, unless `Ctrl-r` said to replace it.
-- **A file is under its own name only once it is whole and its checksum is the object's.** Until then it is a
+  again ~~reads~~ writes only what is missing. A node knows no checksum of an object too long for its row (16 KiB unless its pool
+  says otherwise), so one of those is read to compare it. A file that differs is refused, unless `Ctrl-r` said to replace it.
+- **A file is under its own name only once it is whole and ~~its checksum is~~ its bytes are the object's**, each range held to its
+  checksum and to one version of the object, and all of it to the object's checksum where its node knows that
+  ([Resolved #501](../appendix/resolved/an-object-with-no-checksum.md)). Until then it is a
   `.shoalctl-*.part` beside it. A cancel, a failure and quitting remove that, and leave the files already done.
 - **An object that changes while it is read is read again**, three times at most. One whose bytes do not match is refused.
 - **Nothing is written outside the path.** An object whose path has an empty part, a `.` or a `..` is refused by name
@@ -1071,6 +1077,54 @@ While the path is typed, in both presets:
 
 A thousand posters, 1.0 MiB in all, took 0.3 s, and 0.1 s to be found there already (jove, 2026-12-23, one run by hand, the node
 and the UI in one debug build).
+
+### Uploading objects
+
+Since 2026-12-23 `U` (`Ctrl-u` in the plain preset) over a bucket's tree uploads a file or a directory to the directory shown
+([`Transfers::upload`](code:shoalctl/src/uploads.rs::Transfers::upload)). It asks for the path, then previews what it found, and sends that on the next `Enter`:
+
+```text
+┌Upload (1 to 2 of 2)──────────────────────────────────────────────────────────────┐
+│--- preview: enter uploads, esc forgets ---                                       │
+│2 files, 29 B, to Posters/                                                        │
+│2 in the tree already: replaced if they differ, ctrl-r refuses them               │
+│if another writer puts to one of these paths too, both land and the later is kept │
+│                                                                                  │
+│      16 B  there already  stills/deep/two.json                                   │
+│      13 B  there already  stills/one.txt                                         │
+└──────────────────────────────────────────────────────────────────────────────────┘
+```
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Preview the files, and then upload them |
+| `Ctrl-r` | Replace objects that differ, or refuse to again |
+| `Esc` / `Ctrl-c` | Close it, and upload nothing |
+
+**A file dropped on the terminal uploads too.** A terminal pastes a dropped file's path, and a paste over the tree previews
+it: one path or several, quoted or escaped as a shell would, or as `file://` URLs. If one of them names nothing, none is
+uploaded. A paste where text is typed, such as the query box, is typed there with its line breaks as spaces, and never runs anything.
+
+- **A directory keeps its name and its paths** under the directory shown. Links in it, and what is no file, are left out and counted.
+- **A path too long for a bucket refuses the whole upload** before anything is sent, and so does a name that is not UTF-8.
+- **What is sent is what was previewed.** A file whose length or time changed since is refused.
+- **An object that is there and the same is skipped, and one that differs is refused** unless `Ctrl-r` said to replace it. The
+  preview marks those the tree has read, and each path is asked for again just before it is sent. An object too long for its row is read to compare it.
+- **A file of up to 16 MiB is put whole. A larger one is put as its first 16 MiB and appended as much at a time**
+  ([`CHUNK`](code:shoalctl/src/uploads.rs::CHUNK)), each answered before the next is read, so one chunk of a file is held. 8 files are sent at once
+  ([`AT_ONCE`](code:shoalctl/src/uploads.rs::AT_ONCE)), over all uploads together.
+- **The content type is guessed from the name**, and is `application/octet-stream` where it says nothing.
+- **A cancel, a failure and quitting delete an object written in part.** What was being sent may still land, so it is waited for
+  first. Objects already whole stay. An object that could not be deleted is named, in the panel or once the UI has exited.
+- **Another writer's object is never deleted.** If one is put at the path part way, the upload of that file stops and says so. One
+  chunk may have been appended to the other's object by then, since an append names only a path, and the upload says that too.
+- **One that is refused does not stop the others.** A bucket that takes no write ends the whole upload.
+- **An upload outlives its tab**, and what lands is in every tree that shows the bucket, with no listing read again.
+- **It is a write**, so a [session that may not write](#a-session-that-may-not-write) refuses it before a path is typed. It takes the bucket's `write`
+  and `read` grants.
+
+A gigabyte took 2.3 s, and the UI's process held 18 MB more at its most (jove, 2026-12-23, one run of a test, the node in a process of its own on
+the same disk, both debug builds).
 
 ### Images
 
@@ -1192,6 +1246,9 @@ rows.
 - [A download](#downloading-objects) is one task, so its checksums take one core at most. Its files are not synced to disk
   before it says they are done, and a shoalctl that is killed leaves its `.part` files. An object's content type, metadata and
   times are not kept with its file.
+- [An upload](#uploading-objects) of more than 16 MiB can be read half written until it ends. Replacing with one destroys the old object
+  at its first chunk, so a cancel or a failure then leaves nothing at the path. A shoalctl that is killed, or quit twice, leaves
+  what it had written. Two uploads racing to one path are not kept apart, there being no conditional put. Nothing but the content type is set.
 - [Images](#images) are PNG and JPEG alone. iTerm2 and Windows Terminal are untried. Inside tmux, asking the terminal what it
   draws turns `allow-passthrough` on for the pane, and it stays on after. Keys typed while the terminal is being asked, at most
   4 s, are lost.

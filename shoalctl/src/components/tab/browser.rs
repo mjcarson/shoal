@@ -36,7 +36,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use super::grid::{CellKind, cell_style, cut, dim, pad};
 use super::download::{DownloadPrompt, Picked, PickedObject};
 use super::preview::Preview;
+use super::upload::{UploadPreview, UploadPrompt};
 use crate::keymap::Action;
+use crate::transfers::Change;
+use crate::uploads::Upload;
 
 /// How many objects of a bucket are read before a key is waited for to read as many more, as decided with the user
 /// (2026-12-23)
@@ -158,6 +161,48 @@ impl Tree {
             content_type,
         });
         at
+    }
+
+    /// The place of the directory an object's path is in, if anything was filed there, and the object's name in it
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The object's path
+    fn directory_of<'a>(&self, path: &'a str) -> Option<(usize, &'a str)> {
+        let Some((directories, name)) = path.rsplit_once('/') else {
+            return Some((ROOT, path));
+        };
+        let mut at = ROOT;
+        for part in directories.split('/') {
+            at = *self.directories[at].named.get(part)?;
+        }
+        Some((at, name))
+    }
+
+    /// Take an object out of a directory, each directory it was under counting it no more
+    ///
+    /// # Arguments
+    ///
+    /// * `within` - The directory's place
+    /// * `at` - The object's place in it, which the one after it takes
+    fn remove(&mut self, within: usize, at: usize) {
+        let gone = self.directories[within].objects.remove(at);
+        let mut up = within;
+        loop {
+            // the latest change may have been its, so that is looked for again
+            let directory = &self.directories[up];
+            let objects = directory.objects.iter().map(|object| object.modified_ms);
+            let inner = directory.directories.iter().map(|at| self.directories[*at].modified_ms);
+            let modified_ms = objects.chain(inner).max().unwrap_or(0);
+            let directory = &mut self.directories[up];
+            directory.count -= 1;
+            directory.bytes = directory.bytes.saturating_sub(gone.size);
+            directory.modified_ms = modified_ms;
+            if up == ROOT {
+                return;
+            }
+            up = directory.parent;
+        }
     }
 
     /// Count an object in a directory it is under
@@ -343,6 +388,12 @@ pub struct Browser {
     marks: HashSet<(usize, Entry)>,
     /// The path a download goes to, while it is being typed
     pub prompt: Option<DownloadPrompt>,
+    /// The path of what is to be uploaded, while it is being typed or its files are looked for
+    pub upload_prompt: Option<UploadPrompt>,
+    /// The files about to be uploaded, while they are previewed
+    pub upload_preview: Option<UploadPreview>,
+    /// The paths an upload has changed, which a listing begun before it may still say otherwise of
+    changed: HashSet<String>,
 }
 
 impl Browser {
@@ -371,6 +422,9 @@ impl Browser {
             preview: None,
             marks: HashSet::new(),
             prompt: None,
+            upload_prompt: None,
+            upload_preview: None,
+            changed: HashSet::new(),
         }
     }
 
@@ -413,6 +467,10 @@ impl Browser {
     pub fn add(&mut self, objects: Vec<ListedObject>) {
         let mut changed = false;
         for object in objects {
+            // what an upload left there is known better than by a listing that may have read it before
+            if self.changed.contains(&object.path) {
+                continue;
+            }
             let at = self.tree.add(object);
             // an object somewhere else changes nothing that is shown
             changed = changed || self.tree.under(at, self.shown);
@@ -421,6 +479,95 @@ impl Browser {
         if changed {
             self.settle();
         }
+    }
+
+    /// Bring the tree in step with what an upload changed of its bucket
+    ///
+    /// # Arguments
+    ///
+    /// * `changes` - What it did, in the order it did
+    pub fn change(&mut self, changes: Vec<Change>) {
+        // the names of a directory's objects are looked at once for all that changed in it, and not once for each
+        let mut named: HashMap<usize, HashMap<Box<str>, usize>> = HashMap::new();
+        for change in changes {
+            let path = match &change {
+                Change::Landed(listed) => &listed.path,
+                Change::Gone(path) => path,
+            };
+            let within = self.tree.directory_of(path);
+            let held = within.and_then(|(within, name)| {
+                let objects = &self.tree.directories[within].objects;
+                let names = named.entry(within).or_insert_with(|| {
+                    objects.iter().enumerate().map(|(at, object)| (object.name.clone(), at)).collect()
+                });
+                names.get(name).map(|at| (within, *at))
+            });
+            self.changed.insert(path.clone());
+            if let Some((within, at)) = held {
+                self.take_out(within, at);
+                // every object after it has another place now
+                named.remove(&within);
+            }
+            if let Change::Landed(listed) = change {
+                let name: Box<str> = listed.path.rsplit_once('/').map_or(listed.path.as_str(), |(_, name)| name).into();
+                let within = self.tree.add(listed);
+                if let Some(names) = named.get_mut(&within) {
+                    names.insert(name, self.tree.directories[within].objects.len() - 1);
+                }
+            }
+        }
+        self.settle();
+    }
+
+    /// Take an object out of the tree, and its mark with it, what is after it keeping its own
+    ///
+    /// # Arguments
+    ///
+    /// * `within` - The place of the directory it is in
+    /// * `at` - Its place in that
+    fn take_out(&mut self, within: usize, at: usize) {
+        self.tree.remove(within, at);
+        // an entry names an object by its place, and those after it have each moved up one
+        let moved = |entry: Entry| match entry {
+            Entry::Object(place) if place == at => None,
+            Entry::Object(place) if place > at => Some(Entry::Object(place - 1)),
+            entry => Some(entry),
+        };
+        let marks = std::mem::take(&mut self.marks);
+        let marks = marks.into_iter().filter_map(|(directory, entry)| {
+            let entry = if directory == within { moved(entry) } else { Some(entry) };
+            entry.map(|entry| (directory, entry))
+        });
+        self.marks = marks.collect();
+        if self.shown != within {
+            return;
+        }
+        // the cursor stays on its entry, or goes to the one that took its line
+        if let Some(line) = self.order.iter().position(|entry| *entry == Entry::Object(at)) {
+            self.cursor -= usize::from(line < self.cursor);
+        }
+        self.order = self.order.iter().filter_map(|entry| moved(*entry)).collect();
+        self.cursor = self.cursor.min(self.order.len().saturating_sub(1));
+    }
+
+    /// Which files of an upload are to go where the tree has an object, by their places among them
+    ///
+    /// # Arguments
+    ///
+    /// * `upload` - The upload
+    pub(super) fn there(&self, upload: &Upload) -> HashSet<usize> {
+        let mut named: HashMap<usize, HashSet<&str>> = HashMap::new();
+        let mut there = HashSet::new();
+        for (place, file) in upload.files.iter().enumerate() {
+            let Some((within, name)) = self.tree.directory_of(&file.object) else { continue };
+            let names = named.entry(within).or_insert_with(|| {
+                self.tree.directories[within].objects.iter().map(|object| &*object.name).collect()
+            });
+            if names.contains(name) {
+                there.insert(place);
+            }
+        }
+        there
     }
 
     /// Whether an entry goes before another as the entries are ordered now
@@ -481,7 +628,7 @@ impl Browser {
         order.extend((objects..shown.objects.len()).map(Entry::Object));
         order.sort_by(|a, b| self.compare(*a, *b));
         self.order = order;
-        // an entry is never lost from the order, so one that was held is found
+        // an entry taken out of the tree was taken out of the order with it, so one that was held is found
         if let Some(at) = held.and_then(|held| self.order.iter().position(|entry| *entry == held)) {
             self.top = (self.top + at).saturating_sub(self.cursor);
             self.cursor = at;
@@ -786,11 +933,21 @@ impl Browser {
             preview.draw(frame, object, border);
             area = tree;
         }
-        // where a download goes is typed under the tree
-        if let Some(prompt) = &self.prompt {
+        // what is about to be uploaded is over the tree, which comes back once it is sent or forgotten
+        if let Some(preview) = &mut self.upload_preview {
+            preview.draw(frame, area, border);
+            return;
+        }
+        // where a download goes, or what an upload is of, is typed under the tree
+        if self.prompt.is_some() || self.upload_prompt.is_some() {
             let [tree, under] =
                 Layout::vertical([Constraint::Fill(1), Constraint::Length(DownloadPrompt::HEIGHT)]).areas(area);
-            prompt.draw(frame, under);
+            if let Some(prompt) = &self.prompt {
+                prompt.draw(frame, under);
+            }
+            if let Some(prompt) = &self.upload_prompt {
+                prompt.draw(frame, under);
+            }
             area = tree;
         }
         let width = usize::from(area.width.saturating_sub(2));

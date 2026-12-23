@@ -55,7 +55,7 @@ fn download(screen: &mut Screen, target: &Path) {
     type_target(screen, target.to_str().expect("a path of text"));
     screen.press(KeyCode::Enter);
     let shown = drawn(screen);
-    assert_eq!(screen.app.downloads.running(), 1, "it did not start:\n{shown}");
+    assert_eq!(screen.app.transfers.running(), 1, "it did not start:\n{shown}");
 }
 
 /// Handle what is posted until no download is running
@@ -65,7 +65,7 @@ fn download(screen: &mut Screen, target: &Path) {
 /// * `screen` - The UI
 async fn ended(screen: &mut Screen) {
     let ended = async {
-        while screen.app.downloads.running() > 0 {
+        while screen.app.transfers.running() > 0 {
             screen.app.step(&mut screen.terminal).await.expect("failed to draw");
         }
     };
@@ -196,7 +196,7 @@ async fn a_cancelled_download_leaves_no_file() {
             drop(screen);
         } else {
             control(&mut screen, 'c');
-            assert_eq!(screen.app.downloads.running(), 0);
+            assert_eq!(screen.app.transfers.running(), 0);
             let shown = drawn(&mut screen);
             assert!(shown.contains("cancelled with 0 objects downloaded"), "{shown}");
             // the listing it is from was not what was cancelled
@@ -312,7 +312,7 @@ async fn no_more_than_eight_objects_are_read_at_once() {
     screen.press(KeyCode::Down);
     type_target(&mut screen, dir.path().join("b").to_str().expect("text"));
     screen.press(KeyCode::Enter);
-    assert_eq!(screen.app.downloads.running(), 2);
+    assert_eq!(screen.app.transfers.running(), 2);
     // a stat and a read of each that has a turn, and nothing of any other however long it is waited for
     screen.asked(2 * AT_ONCE).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -416,10 +416,10 @@ async fn a_download_outlives_its_tab() {
     screen.keys("-");
     assert_eq!(screen.app.tabs.tabs.len(), 1);
     let shown = drawn(&mut screen);
-    assert!(shown.contains("2 downloads, 0%") && !shown.contains("Downloads ("), "{shown}");
+    assert!(shown.contains("2 downloads, 0%") && !shown.contains("Transfers ("), "{shown}");
     // the latest is cancelled where the tab runs nothing itself
     control(&mut screen, 'c');
-    assert_eq!(screen.app.downloads.running(), 1);
+    assert_eq!(screen.app.transfers.running(), 1);
     screen.node.lock().unwrap().holds_from = None;
     ended(&mut screen).await;
     assert_eq!(files(dir.path()), ["a"]);
@@ -435,10 +435,10 @@ async fn ended_downloads_are_cleared_by_a_key() {
     ended(&mut screen).await;
     assert_eq!(crc64(b"a"), checksum(&dir.path().join("a")));
     screen.open().await;
-    assert!(drawn(&mut screen).contains("Downloads (esc clears them)"));
+    assert!(drawn(&mut screen).contains("Transfers (esc clears them)"));
     screen.press(KeyCode::Esc);
     let shown = drawn(&mut screen);
-    assert!(shown.contains("Downloads (esc clears them)") && !shown.contains("text, all of it"), "{shown}");
+    assert!(shown.contains("Transfers (esc clears them)") && !shown.contains("text, all of it"), "{shown}");
     screen.press(KeyCode::Esc);
     assert!(!drawn(&mut screen).contains("Downloads"));
 }

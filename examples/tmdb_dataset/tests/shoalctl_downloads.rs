@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
-use tmdb_dataset::{Tmdb, TmdbClient};
+use tmdb_dataset::{Posters, Tmdb, TmdbClient};
 
 mod posters;
 
@@ -50,7 +50,7 @@ impl Screen {
     /// Handle what is posted until neither the tab nor a download waits for anything more
     async fn answered(&mut self) {
         let answered = async {
-            while self.app.tabs.tabs[0].elapsed().is_some() || self.app.downloads.running() > 0 {
+            while self.app.tabs.tabs[0].elapsed().is_some() || self.app.transfers.running() > 0 {
                 self.app.step(&mut self.terminal).await.expect("failed to draw");
             }
         };
@@ -83,7 +83,7 @@ fn what_is_downloaded_is_what_was_put() {
     // a directory on a real filesystem, since direct IO is off on a tmpfs
     let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("a directory for the node");
     let out = TempDir::new().expect("a directory for the files");
-    let mut pool = ShoalPool::<Tmdb>::start(posters::conf(&dir)).expect("the node started");
+    let mut pool = ShoalPool::<Tmdb>::start(posters::conf_with_a_device(dir.path())).expect("the node started");
     let addr = pool.ready(PATIENCE).expect("the node is ready").to_string();
     let runtime = tokio::runtime::Runtime::new().expect("a runtime for the UI");
     runtime.block_on(async {
@@ -124,6 +124,30 @@ fn what_is_downloaded_is_what_was_put() {
         for (path, _, put) in posters::samples() {
             assert!(std::fs::read(out.path().join(path)).expect("the sample's file") == put, "{path} is not what was put");
         }
+        // one on the node's device, whose `stat` has no checksum to tell its bytes by
+        let long: Vec<u8> = (0..9u32 << 20).map(|at| (at.wrapping_mul(0x9e37_79b1) >> 24) as u8).collect();
+        shoal.bucket::<Posters>().put("reel", &long).await.expect("the reel is put");
+        let info = shoal.bucket::<Posters>().stat("reel").await.expect("the reel");
+        assert_eq!((info.size, info.checksum), (long.len() as u64, 0), "it is not on the device");
+        screen.app.query_focused = true;
+        screen.press(KeyCode::Enter);
+        screen.app.query_focused = false;
+        screen.answered().await;
+        // directories are before it
+        screen.press(KeyCode::End);
+        (0..=posters::GENRES).for_each(|_| screen.press(KeyCode::Down));
+        let reel = out.path().join("reel");
+        let shown = screen.download(&reel).await;
+        assert!(shown.contains("1 object downloaded, 9.0 MiB read"), "{shown}");
+        assert!(std::fs::read(&reel).expect("the reel's file") == long, "the reel is not what was put");
+        // told to be there already by its bytes, and one of them changed is told too
+        let shown = screen.download(&reel).await;
+        assert!(shown.contains("0 objects downloaded, 1 there already"), "{shown}");
+        let mut changed = long.clone();
+        *changed.last_mut().expect("a byte") ^= 1;
+        std::fs::write(&reel, &changed).expect("the reel's file");
+        let shown = screen.download(&reel).await;
+        assert!(shown.contains("is there and differs"), "{shown}");
     });
     // the client goes before its node does
     drop(runtime);

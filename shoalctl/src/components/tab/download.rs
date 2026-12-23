@@ -13,7 +13,7 @@ use std::path::PathBuf;
 
 use super::browser::counted;
 use super::grid::{cut, dim, draw_typed};
-use super::typed::TypedText;
+use super::typed::{TypedText, path_typed};
 use crate::downloads::is_a_name;
 use crate::keymap::Action;
 
@@ -135,14 +135,9 @@ impl DownloadPrompt {
     /// typed, which is said
     pub fn target(&mut self) -> Option<(Picked, PathBuf, bool)> {
         let typed = self.typed.text();
-        // a shell would have read the `~`, and nothing else does
-        let home = std::env::home_dir();
-        let target = match (typed, typed.strip_prefix("~/"), home) {
-            ("", ..) => Err("type the path to download to"),
-            ("~", _, Some(home)) => Ok(home),
-            (_, Some(rest), Some(home)) => Ok(home.join(rest)),
-            ("~", _, None) | (_, Some(_), None) => Err("there is no home directory to put it in"),
-            (typed, None, _) => Ok(PathBuf::from(typed)),
+        let target = match typed {
+            "" => Err("type the path to download to"),
+            typed => path_typed(typed),
         };
         match target {
             Ok(target) => Some((self.picked.clone(), target, self.replace)),

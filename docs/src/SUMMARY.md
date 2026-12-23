@@ -820,6 +820,7 @@
   - [497. Closing the first tab](appendix/resolved/closing-the-first-tab.md)
   - [499. An open object on a task](appendix/resolved/an-open-object-on-a-task.md)
   - [500. A stale range of an open object](appendix/resolved/a-stale-range-of-an-open-object.md)
+  - [501. An object with no checksum](appendix/resolved/an-object-with-no-checksum.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)
 - [Review, August 2026](appendix/review-2026-08.md)
 - [Glossary](appendix/glossary.md)

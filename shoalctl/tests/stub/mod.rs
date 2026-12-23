@@ -1,6 +1,7 @@
 //! A UI browsing a bucket on a stub node that answers object operations and keeps each it was sent
 //!
-//! What a preview or a download asks for is read off the wire, and a read can be held back for as long as a test likes.
+//! What a preview, a download or an upload asks for is read off the wire, and a read or a write can be held back for as long as
+//! a test likes. What is written is kept, so a test reads back what an upload left.
 
 // each of the tests that share this uses a part of it
 #![allow(dead_code)]
@@ -14,7 +15,7 @@ use shoal::ShoalUnsortedTable;
 use shoal::client::{ListedObject, Shoal};
 use shoal::shared::checksum::{self, crc64};
 use shoal::shared::identity::ClusterId;
-use shoal::shared::objects::Attributes;
+use shoal::shared::objects::{Attributes, object_id};
 use shoal::shared::protocol::admin::{self, TopologyFrame};
 use shoal::shared::protocol::handshake::{self, HelloAck, RefusalReason};
 use shoal::shared::protocol::object::{CLIENT_CAP_OBJECTS, ObjectAnswer, ObjectOp, ObjectOpKind, ObjectOutcome};
@@ -23,7 +24,9 @@ use shoal::shared::protocol::{self, Flags, Header, MessageType};
 use shoal::traits::QuerySupport;
 use shoalctl::app::App;
 use shoalctl::components::ListingState;
+use shoalctl::guard::Access;
 use shoalctl::keymap::{Keymap, KeysConfig, Preset};
+use shoalctl::settings::Settings;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -62,6 +65,9 @@ pub const PATIENCE: Duration = Duration::from_secs(10);
 /// The most bytes a data frame of the stub node carries
 pub const FRAME: usize = 16 << 10;
 
+/// The most bytes of an object that a node keeps in its row, unless its pool says otherwise
+const IN_A_ROW: u64 = 16 << 10;
+
 /// An object the stub node holds
 #[derive(Debug, Clone, Default)]
 pub struct Held {
@@ -75,6 +81,8 @@ pub struct Held {
     pub attributes: Attributes,
     /// What its `stat` says its checksum is, if that is not its bytes'
     pub checksum: Option<u64>,
+    /// Its id, or 0 for one no put here made
+    pub object: u128,
 }
 
 impl Held {
@@ -86,7 +94,7 @@ impl Held {
     /// * `bytes` - The bytes
     pub fn of(content_type: &str, bytes: &[u8]) -> Self {
         let attributes = Attributes { content_type: content_type.to_owned(), ..Attributes::default() };
-        Held { bytes: bytes.to_vec(), size: bytes.len() as u64, version: 1, attributes, checksum: None }
+        Held { bytes: bytes.to_vec(), size: bytes.len() as u64, version: 1, attributes, checksum: None, object: 0 }
     }
 
     /// The checksum a `stat` of it answers
@@ -112,19 +120,90 @@ pub struct Node {
     pub changing: bool,
     /// The first byte no read may go past until this is moved, if there is one
     pub holds_from: Option<u64>,
+    /// How many writes are done before the rest are held back until this is moved, if any are
+    pub holds_writes: Option<usize>,
+    /// How many writes it has done
+    pub written: usize,
+    /// What each write is refused with, if it is
+    pub refuses_writes: Option<ObjectOutcome>,
+    /// How many writes it was sent and has not answered
+    pub writing: usize,
+    /// The most of those there were at once
+    pub most_writing: usize,
     /// Every operation it was sent: what it was, and where a read started and how much it asked for
     pub asked: Vec<(ObjectOpKind, String, u64, u64)>,
 }
 
 impl Node {
+    /// Do a write, and hand back the frame it is answered with
+    ///
+    /// # Arguments
+    ///
+    /// * `op` - The operation
+    /// * `body` - The bytes that came with it
+    fn write(&mut self, op: &ObjectOp, body: &[u8]) -> Vec<u8> {
+        let max = protocol::DEFAULT_MAX_FRAME_BYTES;
+        self.written += 1;
+        let refuse = |outcome, why: &str| {
+            ObjectAnswer::refused(op.id, op.kind, outcome, why.to_owned()).encode(max).expect("a refusal's frame")
+        };
+        if let Some(outcome) = self.refuses_writes {
+            return refuse(outcome, "it takes no write");
+        }
+        assert_eq!(crc64(body), op.checksum, "the bytes are not those the head named");
+        let mut offset = 0;
+        match op.kind {
+            ObjectOpKind::Put => {
+                let attributes = op.attributes.clone().unwrap_or_default();
+                let held = Held { attributes, object: object_id(&op.id, &op.path), ..Held::of("", body) };
+                self.objects.insert(op.path.clone(), held);
+            }
+            ObjectOpKind::Append => {
+                let Some(held) = self.objects.get_mut(&op.path) else {
+                    return refuse(ObjectOutcome::NotFound, "no object is there");
+                };
+                offset = held.size;
+                held.bytes.extend_from_slice(body);
+                held.size += body.len() as u64;
+                held.version += 1;
+            }
+            // a delete of nothing is done too
+            kind => {
+                assert_eq!(kind, ObjectOpKind::Delete, "no other write is sent");
+                self.objects.remove(&op.path);
+            }
+        }
+        let held = self.objects.get(&op.path).cloned().unwrap_or_default();
+        let answer = ObjectAnswer {
+            id: op.id,
+            outcome: ObjectOutcome::Done,
+            kind: op.kind,
+            object: held.object,
+            content_version: held.version,
+            size: held.size,
+            offset,
+            length: body.len() as u64,
+            checksum: op.checksum,
+            created_ms: 1_000,
+            modified_ms: 61_000,
+            message: String::new(),
+            attributes: None,
+        };
+        answer.encode(max).expect("an answer's frame")
+    }
+
     /// The frames an operation is answered with, if it is
     ///
     /// # Arguments
     ///
     /// * `op` - The operation
-    pub fn answer(&mut self, op: &ObjectOp) -> Vec<u8> {
+    /// * `body` - The bytes that came with it
+    pub fn answer(&mut self, op: &ObjectOp, body: &[u8]) -> Vec<u8> {
         if self.silent {
             return Vec::new();
+        }
+        if op.kind.writes() {
+            return self.write(op, body);
         }
         let max = protocol::DEFAULT_MAX_FRAME_BYTES;
         let Some(held) = self.objects.get(&op.path).filter(|_| self.refuses.is_none()) else {
@@ -144,12 +223,17 @@ impl Node {
             id: op.id,
             outcome: ObjectOutcome::Done,
             kind: op.kind,
-            object: 7,
+            object: if held.object == 0 { 7 } else { held.object },
             content_version: held.version + u64::from(self.changing && stat),
             size: held.size,
             offset: op.offset,
             length: bytes.len() as u64,
-            checksum: if stat { held.checksum() } else { crc64(&bytes) },
+            // a node knows the checksum of what it keeps in a row, and says 0 of what is on its devices
+            checksum: match stat {
+                true if held.checksum.is_none() && held.size > IN_A_ROW => 0,
+                true => held.checksum(),
+                false => crc64(&bytes),
+            },
             created_ms: 1_000,
             modified_ms: 61_000,
             message: String::new(),
@@ -192,6 +276,36 @@ pub fn standalone() -> Vec<u8> {
     [header.encode().as_slice(), &body].concat()
 }
 
+/// Answer an operation once it may be
+///
+/// # Arguments
+///
+/// * `op` - The operation
+/// * `body` - The bytes that came with it
+/// * `node` - What the node holds
+/// * `writing` - The connection it came on
+async fn settle(
+    op: ObjectOp,
+    body: Vec<u8>,
+    node: Arc<Mutex<Node>>,
+    writing: Arc<tokio::sync::Mutex<tokio::net::tcp::OwnedWriteHalf>>,
+) {
+    let held = |node: &Node| match op.kind {
+        ObjectOpKind::Read => node.holds_from.is_some_and(|from| op.offset >= from),
+        kind => kind.writes() && node.holds_writes.is_some_and(|after| node.written >= after),
+    };
+    while held(&node.lock().unwrap()) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let answer = {
+        let mut node = node.lock().unwrap();
+        node.writing -= usize::from(op.kind.writes());
+        node.answer(&op, &body)
+    };
+    // a client that is gone has nobody to tell
+    let _ = writing.lock().await.write_all(&answer).await;
+}
+
 /// Accept one connection's handshake, then answer each object operation sent on it
 ///
 /// # Arguments
@@ -216,6 +330,8 @@ pub async fn serve(mut sock: TcpStream, node: Arc<Mutex<Node>>) -> std::io::Resu
     let (mut sock, writing) = sock.into_split();
     let writing = Arc::new(tokio::sync::Mutex::new(writing));
     let mut head = [0u8; protocol::HEADER_LEN];
+    // the writes whose bytes have yet to all come
+    let mut coming: HashMap<Uuid, (ObjectOp, Vec<u8>)> = HashMap::new();
     loop {
         sock.read_exact(&mut head).await?;
         let header = Header::decode(&head, max).expect("a frame's header");
@@ -226,17 +342,26 @@ pub async fn serve(mut sock: TcpStream, node: Arc<Mutex<Node>>) -> std::io::Resu
             MessageType::ObjectOp => {
                 let op = ObjectOp::decode(&header, &body).expect("an operation");
                 node.lock().unwrap().asked.push((op.kind, op.path.clone(), op.offset, op.length));
-                let (node, writing) = (node.clone(), writing.clone());
-                tokio::spawn(async move {
-                    // wait until this read may be answered
-                    let held = |node: &Node| op.kind == ObjectOpKind::Read && node.holds_from.is_some_and(|from| op.offset >= from);
-                    while held(&node.lock().unwrap()) {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
-                    }
-                    let answer = node.lock().unwrap().answer(&op);
-                    // a client that is gone has nobody to tell
-                    let _ = writing.lock().await.write_all(&answer).await;
-                });
+                if op.kind.writes() {
+                    let mut node = node.lock().unwrap();
+                    node.writing += 1;
+                    node.most_writing = node.most_writing.max(node.writing);
+                }
+                match op.streams() {
+                    true => drop(coming.insert(op.id, (op, Vec::new()))),
+                    false => drop(tokio::spawn(settle(op, Vec::new(), node.clone(), writing.clone()))),
+                }
+            }
+            MessageType::Data => {
+                let (head, bytes) = body.split_at(stream::DATA_HEAD_LEN);
+                let (id, offset) = stream::decode_data_head(head.try_into().expect("a data frame's head"));
+                let (_, held) = coming.get_mut(&id).expect("a write it is of");
+                assert_eq!(offset, held.len() as u64, "its bytes come in order");
+                held.extend_from_slice(bytes);
+                if header.flags.contains(Flags::LAST) {
+                    let (op, held) = coming.remove(&id).expect("the write");
+                    tokio::spawn(settle(op, held, node.clone(), writing.clone()));
+                }
             }
             // a listing is posted by the tests, and its scan answered by nobody
             _ => {}
@@ -263,6 +388,23 @@ impl Screen {
     /// * `size` - The columns and lines of the screen
     /// * `objects` - The objects, by their paths
     pub async fn browsing(preset: Preset, size: (u16, u16), objects: Vec<(&str, Held)>) -> Self {
+        Self::browsing_as(Access::default(), preset, size, objects).await
+    }
+
+    /// The same, in a session that may write or not
+    ///
+    /// # Arguments
+    ///
+    /// * `access` - Whether it may
+    /// * `preset` - The keys it is driven by
+    /// * `size` - The columns and lines of the screen
+    /// * `objects` - The objects, by their paths
+    pub async fn browsing_as(
+        access: Access,
+        preset: Preset,
+        size: (u16, u16),
+        objects: Vec<(&str, Held)>,
+    ) -> Self {
         // listen on whatever port the kernel hands out
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("failed to bind a listener");
         let addr = listener.local_addr().expect("a bound listener has an address").to_string();
@@ -288,7 +430,7 @@ impl Screen {
         });
         let shoal = Shoal::<PreviewDbClient>::new(&addr).await.expect("failed to connect");
         let keymap = Keymap::new(&KeysConfig { preset: Some(preset), ..KeysConfig::default() }).expect("a preset");
-        let app = App::with_keymap(Arc::new(shoal), keymap);
+        let app = App::with_settings(Arc::new(shoal), Settings { keymap, access, ..Settings::default() });
         let terminal = Terminal::new(TestBackend::new(size.0, size.1)).expect("a terminal in memory");
         let mut screen = Screen { app, terminal, node };
         // the listing is posted as its task posts it

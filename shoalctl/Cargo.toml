@@ -16,7 +16,7 @@ rkyv = "0.8"
 # no storage and no reason to compile io_uring, which it did until F15
 shoal = { path = "../shoal", default-features = false, features = ["shql-complete"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "fs", "io-util"] }
-uuid = { version = "1.11", features = ["v4"] }
+uuid = { version = "1.11", features = ["v4", "v7"] }
 # the command line, and the `--project`/`--db`/`-i` a schema's own program shares with shoaladm
 clap = { version = "4.2", features = ["derive"] }
 # the `shoalctl` section of the config file, and a user's own keys in it
@@ -30,6 +30,8 @@ ratatui-image = { version = "=12.0.0", default-features = false, features = ["cr
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # the file a download is written to until it is whole, removed however the download ends
 tempfile = "3.24"
+# the content type an uploaded file's name says it has
+mime_guess = "2"
 # the client's events in a log file (item 69). the writer is non blocking over a file of our own: the crate's rolling
 # one prints to stderr when it cannot rotate, over whatever the UI has drawn
 tracing = "0.1"

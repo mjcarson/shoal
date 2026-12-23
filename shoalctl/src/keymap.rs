@@ -110,12 +110,15 @@ actions! {
     PreviewDown, "preview_down", "Scroll the object down";
     PreviewUp, "preview_up", "Scroll the object up";
     ReadFurther, "read_further", "Read further into the object";
-    ClosePreview, "close_preview", "Close the object, or clear the downloads that ended";
+    ClosePreview, "close_preview", "Close the object, or clear the transfers that ended";
     ToggleMark, "toggle_mark", "Mark the entry, then the next";
     DropMarks, "drop_marks", "Drop every mark";
     Download, "download", "Download what is marked, or the entry";
     StartDownload, "start_download", "Start the download";
     CloseDownload, "close_download", "Put the download's path away";
+    Upload, "upload", "Upload a file or a directory here";
+    StartUpload, "start_upload", "Preview the upload";
+    CloseUpload, "close_upload", "Put the upload's path away";
     ScrollDown, "scroll_down", "Scroll down";
     ScrollUp, "scroll_up", "Scroll up";
     ScrollLeft, "scroll_left", "Scroll left";
@@ -164,6 +167,10 @@ pub enum Context {
     Form,
     /// The path a download goes to is being typed
     Download,
+    /// The path of what is to be uploaded is being typed
+    Upload,
+    /// The files about to be uploaded are previewed
+    UploadPreview,
     /// The edits staged on an answer's rows, their deletes or a filled in row's insert are previewed
     EditPreview,
     /// Insert mode, outside the query box
@@ -190,6 +197,8 @@ impl Context {
         Context::CellEdit,
         Context::Form,
         Context::Download,
+        Context::Upload,
+        Context::UploadPreview,
         Context::EditPreview,
         Context::Insert,
         Context::Grid,
@@ -209,6 +218,8 @@ impl Context {
             Context::CellEdit => "cell_edit",
             Context::Form => "form",
             Context::Download => "download",
+            Context::Upload => "upload",
+            Context::UploadPreview => "upload_preview",
             Context::EditPreview => "edit_preview",
             Context::Insert => "insert",
             Context::Grid => "grid",
@@ -232,10 +243,16 @@ impl Context {
     }
 
     /// Whether a character pressed here is typed, into the query, a cell or a form, unless it is bound
-    fn types(self) -> bool {
+    pub(crate) fn types(self) -> bool {
         matches!(
             self,
-            Context::Completion | Context::Preview | Context::QueryBox | Context::CellEdit | Context::Form | Context::Download
+            Context::Completion
+                | Context::Preview
+                | Context::QueryBox
+                | Context::CellEdit
+                | Context::Form
+                | Context::Download
+                | Context::Upload
         )
     }
 }
@@ -513,6 +530,18 @@ const SHARED: &[PresetBinding] = &[
     (Context::Download, Action::CursorRight, &["right"]),
     (Context::Download, Action::CursorStart, &["home"]),
     (Context::Download, Action::CursorEnd, &["end"]),
+    (Context::Upload, Action::StartUpload, &["enter"]),
+    (Context::Upload, Action::CloseUpload, &["esc", "ctrl-c"]),
+    (Context::Upload, Action::ToggleReplace, &["ctrl-r"]),
+    (Context::Upload, Action::DeleteBefore, &["backspace"]),
+    (Context::Upload, Action::DeleteAt, &["delete"]),
+    (Context::Upload, Action::CursorLeft, &["left"]),
+    (Context::Upload, Action::CursorRight, &["right"]),
+    (Context::Upload, Action::CursorStart, &["home"]),
+    (Context::Upload, Action::CursorEnd, &["end"]),
+    (Context::UploadPreview, Action::SendPreviewed, &["enter"]),
+    (Context::UploadPreview, Action::ForgetPreview, &["esc", "ctrl-c"]),
+    (Context::UploadPreview, Action::ToggleReplace, &["ctrl-r"]),
     (Context::EditPreview, Action::SendPreviewed, &["enter"]),
     (Context::EditPreview, Action::ForgetPreview, &["esc"]),
     (Context::Insert, Action::LeaveInsert, &["esc"]),
@@ -562,6 +591,7 @@ const VIM: &[PresetBinding] = &[
     (Context::Bucket, Action::ToggleMark, &["x"]),
     (Context::Bucket, Action::DropMarks, &["X"]),
     (Context::Bucket, Action::Download, &["D"]),
+    (Context::Bucket, Action::Upload, &["U"]),
     (Context::Normal, Action::InsertRow, &["o"]),
     (Context::Normal, Action::ScrollDown, &["j", "down"]),
     (Context::Normal, Action::ScrollUp, &["k", "up"]),
@@ -606,6 +636,7 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Bucket, Action::ToggleMark, &["space x"]),
     (Context::Bucket, Action::DropMarks, &["space X"]),
     (Context::Bucket, Action::Download, &["ctrl-d"]),
+    (Context::Bucket, Action::Upload, &["ctrl-u"]),
     (Context::Normal, Action::InsertRow, &["ctrl-n"]),
     (Context::Normal, Action::ScrollDown, &["down"]),
     (Context::Normal, Action::ScrollUp, &["up"]),
@@ -880,7 +911,7 @@ impl Keymap {
                 let into = match context {
                     Context::CellEdit => "cell",
                     Context::Form => "form",
-                    Context::Download => "path",
+                    Context::Download | Context::Upload => "path",
                     _ => "query",
                 };
                 Err(refuse(format!("'{first}' is typed into the {into} there")))

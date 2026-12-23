@@ -31,6 +31,7 @@ use crate::images::{Drawn, Images};
 use crate::keymap::Action;
 use crate::log::LogLines;
 use crate::tasks;
+use crate::uploads::{self, Gathered, Upload};
 use shoaladm::cluster::{ClusterAction, ClusterModel, Follow};
 
 mod browser;
@@ -48,6 +49,7 @@ mod query_bar;
 mod round;
 mod running;
 mod typed;
+mod upload;
 mod value;
 
 pub use browser::{BUCKET_PAUSE, Browser, Chosen, ListingState, SortBy};
@@ -63,10 +65,12 @@ pub use log_view::LogView;
 pub use preview::{PREVIEW_BOUND, Preview, PreviewKeys, Previewed};
 pub use query_bar::{QueryLayout, QueryRow, TabQueryBar, layout_query};
 pub use typed::TypedText;
+pub use upload::{UploadKeys, UploadPreview, UploadPrompt};
 pub use value::ValueEditor;
 pub(crate) use browser::{counted, cut_start};
 pub(crate) use preview::refusal;
 pub(crate) use running::{spinner, time as time_taken};
+pub(crate) use typed::path_typed;
 
 /// What a tab is for
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1194,6 +1198,137 @@ impl<S: QuerySupport> Tab<S> {
         self.browser.as_ref().is_some_and(|browser| browser.prompt.is_some())
     }
 
+    /// The path of an upload being typed over this tab's tree, if one is
+    pub(crate) fn upload_prompt_mut(&mut self) -> Option<&mut UploadPrompt> {
+        self.browser.as_mut()?.upload_prompt.as_mut()
+    }
+
+    /// Whether the path of an upload is being typed, or its files looked for
+    #[must_use]
+    pub fn uploading_from(&self) -> bool {
+        self.browser.as_ref().is_some_and(|browser| browser.upload_prompt.is_some())
+    }
+
+    /// Whether the files of an upload are previewed, for the next `Enter` to send
+    #[must_use]
+    pub fn previewing_upload(&self) -> bool {
+        self.browser.as_ref().is_some_and(|browser| browser.upload_preview.is_some())
+    }
+
+    /// Ask what is to be uploaded into the directory shown, if the session may write
+    ///
+    /// # Arguments
+    ///
+    /// * `access` - Whether the session may write
+    /// * `typed` - The path to start from
+    /// * `keys` - The keys the prompt and the preview name
+    pub fn ask_upload(&mut self, access: &Access, typed: String, keys: UploadKeys) {
+        let Some(browser) = &mut self.browser else { return };
+        // a path typed for nothing is refused before it is typed
+        match access.check(WriteKind::Upload) {
+            Err(refused) => self.error = Some(QueryError::plain(refused.to_string())),
+            Ok(()) => {
+                let target = format!("{}/{}", browser.name(), browser.directory());
+                browser.upload_prompt = Some(UploadPrompt::new(target, typed, keys));
+            }
+        }
+    }
+
+    /// Look for the files of the path that was typed, on a task of its own since the disk is waited for
+    ///
+    /// # Arguments
+    ///
+    /// * `app_tx` - Where what was found goes
+    pub fn gather_upload(&mut self, app_tx: &AsyncSender<AppEvent<S>>)
+    where
+        S: Send + Sync + 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+        <S::ResponseKinds as rkyv::Archive>::Archived: Send,
+    {
+        let Some(browser) = &mut self.browser else { return };
+        let (bucket, under, tab_id) = (browser.bucket(), browser.directory(), self.id);
+        let Some((line, replace, sent, stop)) = browser.upload_prompt.as_mut().and_then(UploadPrompt::gather) else {
+            return;
+        };
+        let app_tx = app_tx.clone();
+        let post = move |outcome| async move {
+            // with the UI gone there is nobody to tell
+            let _ = app_tx.send(AppEvent::Gathered { tab_id, sent, outcome }).await;
+        };
+        let answered = post.clone();
+        let look = async move {
+            let look = move || uploads::gather(&line, bucket, &under, replace, &stop);
+            // a panic of it is this task's own, which says so
+            let found = tokio::task::spawn_blocking(look).await.expect("looking for the files panicked");
+            answered(found).await;
+        };
+        tasks::spawn(look, move |said| post(Err(said)));
+    }
+
+    /// Preview the files that were found, or say under their path why there are none to send
+    ///
+    /// # Arguments
+    ///
+    /// * `access` - Whether the session may write
+    /// * `sent` - What they were asked for under
+    /// * `outcome` - The files, or why there are none
+    pub fn settle_gathered(&mut self, access: &Access, sent: Uuid, outcome: Result<Gathered, String>) {
+        let Some(browser) = &mut self.browser else { return };
+        // those of a path that has changed since, or was put away, are nobody's
+        let Some(prompt) = &mut browser.upload_prompt else { return };
+        if !prompt.gathered(sent) {
+            return;
+        }
+        let gathered = match outcome {
+            Ok(gathered) => gathered,
+            Err(why) => return prompt.refuse(why),
+        };
+        let (target, keys) = (prompt.target().to_owned(), prompt.keys().clone());
+        browser.upload_prompt = None;
+        let there = browser.there(&gathered.upload);
+        let incomplete = browser.state != ListingState::Done;
+        match UploadPreview::new(access, gathered, target, there, incomplete, keys) {
+            Ok(preview) => browser.upload_preview = Some(preview),
+            Err(refused) => self.error = Some(QueryError::plain(refused.to_string())),
+        }
+    }
+
+    /// Enter the files that are previewed, handing them back to be sent with where they go
+    ///
+    /// # Arguments
+    ///
+    /// * `access` - Whether the session may write
+    pub(crate) fn enter_upload(&mut self, access: &Access) -> Option<(Upload, String)> {
+        let browser = self.browser.as_mut()?;
+        let entered = browser.upload_preview.as_mut()?.enter(access);
+        match entered {
+            Ok(None) => None,
+            Ok(Some(sent)) => {
+                browser.upload_preview = None;
+                Some(sent)
+            }
+            Err(refused) => {
+                browser.upload_preview = None;
+                self.error = Some(QueryError::plain(refused.to_string()));
+                None
+            }
+        }
+    }
+
+    /// Have the objects that differ from the files previewed replaced, or not
+    ///
+    /// # Arguments
+    ///
+    /// * `access` - Whether the session may write
+    pub fn toggle_replace_previewed(&mut self, access: &Access) {
+        let Some(browser) = &mut self.browser else { return };
+        if let Some(Err(refused)) = browser.upload_preview.as_mut().map(|preview| preview.toggle_replace(access)) {
+            browser.upload_preview = None;
+            self.error = Some(QueryError::plain(refused.to_string()));
+        }
+    }
+
     /// Ask where to download what is marked in the tree, or what its cursor is on
     ///
     /// # Arguments
@@ -1566,6 +1701,10 @@ impl<S: QuerySupport> Tab<S> {
     fn edit_text(&mut self, action: Action) -> bool {
         // the path of a download is typed over a tree, which has no cells
         if let Some(prompt) = self.prompt_mut() {
+            return prompt.edit(action);
+        }
+        // nor has it any where the path of an upload is
+        if let Some(prompt) = self.upload_prompt_mut() {
             return prompt.edit(action);
         }
         let Some(grid) = &mut self.grid else { return false };
@@ -2948,6 +3087,10 @@ where
 
     /// Close our currently active tab
     pub fn close_active_tab(&mut self) -> bool {
+        // the last may be closed already, while an upload cleans up before the UI exits
+        if self.tabs.is_empty() {
+            return true;
+        }
         // a cluster tab's poller stops with it, and so does a scan a query tab is showing
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.cluster
@@ -3050,6 +3193,9 @@ where
                 if let Some(tab) = self.get_active_mut() {
                     tab.preview = None;
                     tab.rows_preview = None;
+                    if let Some(browser) = &mut tab.browser {
+                        browser.upload_preview = None;
+                    }
                     if tab.cluster.pending.take().is_some() {
                         tab.redraw_cluster();
                     }
@@ -3104,6 +3250,11 @@ where
         // a preview is over the rows, and scrolls in their place, stopping at its last line as it is drawn
         if tab.rows_preview.is_some() {
             tab.preview_scroll = tab.preview_scroll.saturating_add_signed(isize::from(dy));
+            return;
+        }
+        // and so are the files about to be uploaded
+        if let Some(preview) = tab.browser.as_mut().and_then(|browser| browser.upload_preview.as_mut()) {
+            preview.scroll(isize::from(dy));
             return;
         }
         // and so is a row being filled in, whose fields are moved over

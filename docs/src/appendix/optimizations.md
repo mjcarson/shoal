@@ -7641,3 +7641,15 @@ fresh too. Either may still leave memory empty between a paced scan's pages; nei
 | **Blocks** | Nothing |
 | **Tradeoff** | A run bounded by its page's answer reads less on, and a stream whose next page would have used it reads it again. Records kept past a page hold scan budget between pages, which [O191](#o191-a-listing-of-inline-objects-reads-its-fields-records-a-few-at-a-time-scattered-by-merge-job) bounded by letting go of them at the page's end |
 | **Benchmark** | `m23-lab.sh`'s Big rounds (Keyword scanned alone) and `o209/readon.py`: records read on, kept and dropped a 1,000 partitions, data reads, and Keyword's partitions a second |
+
+### O242. An object on a device has no checksum to `stat`, so telling whether it is a file's reads it whole
+
+| | |
+| --- | --- |
+| **Rank** | **optional**. Found by shoalctl's uploads (2026-12-23) with [Resolved #501](resolved/an-object-with-no-checksum.md). Nothing is built for it, and nothing waits on it |
+| **Impact** | **By reading the source.** A `stat` answers the CRC-64/NVME of an object in its row and 0 for any other, so a download or an upload run again reads every larger object that is already there, up to its first difference, to skip it |
+| **Difficulty** | Moderate. Every unit has a checksum and Shoal combines two by their lengths, so an entry could keep the whole object's as it is put and appended to. A write in place changes the middle, and would drop it or need it folded again from the units'. It is a field of the row, so a wire of its own |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | Eight bytes an entry, and a combine an append |
+| **Benchmark** | None yet: an upload of a directory of large files, run twice, the second's bytes read |

@@ -7,14 +7,16 @@
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use shoal::client::{PutOptions, Shoal};
 use shoal::server::conf::{Conf, DefaultStorageSettings, Networking, Resources, Storage, TraceLevel, Tracing};
+use shoal::server::devices::probe::{self, ProbeOverride};
+use shoal::shared::devices::DeviceSpec;
 use shoal::shared::objects::Attributes;
 use shoal::shared::pools::{PoolSpec, Redundancy};
 use shoal::storage::fs::conf::{
     FileSystemLatencyWriterConf, FileSystemTableConf, FileSystemThroughputWriterConf,
 };
 use std::io::Cursor;
+use std::path::Path;
 use std::sync::Arc;
-use tempfile::TempDir;
 use tmdb_dataset::{Posters, TmdbClient};
 
 /// How many posters there are
@@ -34,11 +36,11 @@ const PUTS: u64 = 64;
 /// # Arguments
 ///
 /// * `dir` - Where it keeps its files
-pub fn conf(dir: &TempDir) -> Conf {
+pub fn conf(dir: &Path) -> Conf {
     // both of the table storage's paths under the one directory
     let filesystem = FileSystemTableConf::default()
-        .latency_sensitive(FileSystemLatencyWriterConf::default().path(dir.path()))
-        .throughput_sensitive(FileSystemThroughputWriterConf::default().path(dir.path()));
+        .latency_sensitive(FileSystemLatencyWriterConf::default().path(dir))
+        .throughput_sensitive(FileSystemThroughputWriterConf::default().path(dir));
     // the posters in a pool that keeps each in its row, so the node needs no device
     let storage = Storage::default()
         .default_settings(DefaultStorageSettings::default().filesystem(filesystem))
@@ -50,6 +52,33 @@ pub fn conf(dir: &TempDir) -> Conf {
         .networking(Networking::default().port(0))
         .storage(storage)
         .tracing(Tracing::default().level(TraceLevel::Off))
+}
+
+/// The same node with a device, which an object too long to be kept in its row is written to
+///
+/// The device is a directory beside the tables', where a deployment's is a disk's own, so what the node would measure of its
+/// filesystem is told to it.
+///
+/// # Arguments
+///
+/// * `dir` - Where it keeps its files
+pub fn conf_with_a_device(dir: &Path) -> Conf {
+    probe::set_override(Some(ProbeOverride {
+        filesystem: Some("xfs".to_owned()),
+        rotational: Vec::new(),
+        shared_filesystem: true,
+        write_cache: None,
+        write_cache_unknown: false,
+        every_device_rotational: false,
+    }));
+    // apart, since a node claims a directory for its tables only if it holds nothing
+    let (tables, device) = (dir.join("tables"), dir.join("device"));
+    std::fs::create_dir_all(&tables).expect("the tables' directory");
+    std::fs::create_dir_all(&device).expect("the device's directory");
+    let mut conf = conf(&tables);
+    conf.storage = conf.storage.device(DeviceSpec::new(device, "ssd"));
+    conf.resources = conf.resources.object_cpus(vec![2]).memory("2GiB").expect("a memory limit");
+    conf
 }
 
 /// The path of a poster, each genre's shelves taking one in turn

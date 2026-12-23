@@ -22,15 +22,15 @@ use uuid::Uuid;
 use crate::AppEvent;
 use crate::components::{
     CompletionMenu, ErrorBar, HelpOverlay, ListingState, Preview, PreviewKeys, PromptKeys, QueryError, StatusBar, Tab, TabContent, TabKind,
-    TabQueryBar, TabSelector, TabState,
+    TabQueryBar, TabSelector, TabState, UploadKeys,
 };
-use crate::downloads::Downloads;
 use crate::guard::{Access, WriteKind};
 use crate::keymap::{Action, Chord, Context, Keymap, Late, Resolved, written};
 use crate::images::Images;
 use crate::log::LogLines;
 use crate::settings::Settings;
 use crate::tasks;
+use crate::transfers::Transfers;
 
 /// How long is left between two frames of what is running, whose spinner and time are drawn again each, and of the
 /// log, whose lines come with no event
@@ -163,14 +163,16 @@ pub struct App<S: QuerySupport + Send + Sync> {
     log: LogLines,
     /// How images are drawn in the terminal
     images: Images,
-    /// The objects being downloaded, which are no tab's
-    pub downloads: Downloads,
+    /// The objects being downloaded and the files being uploaded, which are no tab's
+    pub transfers: Transfers,
     /// What takes the answers the terminal still owes out of the keys, if it owes any
     late: Option<Late>,
     /// The keys pressed so far of a binding that takes more than one
     pending: Vec<Chord>,
-    /// Whether the user has asked shoalctl to exit
+    /// Whether shoalctl is to exit
     should_quit: bool,
+    /// Whether the user has asked it to, and it waits for its uploads to clean up first
+    leaving: bool,
     /// Whether a [`AppEvent::Tick`] is on its way, so there is one at a time
     ticking: bool,
     /// BSP tiling layout manager for the content area
@@ -278,7 +280,8 @@ where
             access,
             log: LogLines::default(),
             images: Images::default(),
-            downloads: Downloads::default(),
+            transfers: Transfers::default(),
+            leaving: false,
             late: None,
             pending: Vec::new(),
             should_quit: false,
@@ -359,8 +362,48 @@ where
             },
             // a terminal of another size is cleared before it is drawn on
             Event::Resize(..) => self.tabs.tabs.iter_mut().filter_map(Tab::preview_mut).for_each(Preview::cleared),
+            // what is pasted, which a file dropped on the terminal is too
+            Event::Paste(text) => self.paste(&text),
             // ignore all other events
             _ => {}
+        }
+    }
+
+    /// Take text that was pasted: typed where text is, or uploaded where it is paths over a bucket's tree
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - The text
+    fn paste(&mut self, text: &str) {
+        // a binding half pressed is not finished by it
+        self.pending.clear();
+        if self.contexts().iter().any(|context| context.types()) {
+            // a line's end is no key here, so that nothing pasted is sent before it is seen
+            for c in text.trim_end_matches(['\r', '\n']).replace("\r\n", " ").chars() {
+                self.type_char(if c.is_control() { ' ' } else { c });
+            }
+            return;
+        }
+        // the tree alone, and nothing that is over it
+        if self.contexts().first() != Some(&Context::Bucket) {
+            return;
+        }
+        let keys = self.upload_keys();
+        if let Some(tab) = self.tabs.get_active_mut() {
+            tab.ask_upload(&self.access, text.trim().replace(['\r', '\n'], " "), keys);
+            tab.gather_upload(&self.app_tx);
+        }
+    }
+
+    /// The keys an upload's prompt and its preview name
+    fn upload_keys(&self) -> UploadKeys {
+        UploadKeys {
+            start: self.key_of(Context::Upload, Action::StartUpload),
+            close: self.key_of(Context::Upload, Action::CloseUpload),
+            replace: self.key_of(Context::Upload, Action::ToggleReplace),
+            send: self.key_of(Context::UploadPreview, Action::SendPreviewed),
+            forget: self.key_of(Context::UploadPreview, Action::ForgetPreview),
+            replace_previewed: self.key_of(Context::UploadPreview, Action::ToggleReplace),
         }
     }
 
@@ -375,30 +418,39 @@ where
         let contexts = self.contexts();
         match self.keymap.resolve(&contexts, &mut self.pending, key) {
             Resolved::Action(action) => self.perform(action),
-            // text goes to the query
-            Resolved::Typed(c) => {
-                if let Some(tab) = self.tabs.get_active_mut() {
-                    // or to the row being filled in, unless the query box has the focus
-                    if !self.query_focused
-                        && let Some(form) = &mut tab.form
-                    {
-                        form.type_char(c);
-                        return;
-                    }
-                    // or to the path of a download, which the query box's focus closes
-                    if let Some(prompt) = tab.prompt_mut() {
-                        prompt.type_char(c);
-                        return;
-                    }
-                    // or to the cell being edited, which the query box's focus closes
-                    match tab.grid.as_mut().and_then(|grid| grid.editor.as_mut()) {
-                        Some(editor) => editor.typed_mut().type_char(c),
-                        None => tab.type_char(c),
-                    }
-                }
-            }
+            Resolved::Typed(c) => self.type_char(c),
             // the overlay is drawn while a binding waits for its next key
             Resolved::Pending | Resolved::Unbound => {}
+        }
+    }
+
+    /// Type a character into whatever takes text now: the query, unless something over the results does
+    ///
+    /// # Arguments
+    ///
+    /// * `c` - The character
+    fn type_char(&mut self, c: char) {
+        let Some(tab) = self.tabs.get_active_mut() else { return };
+        // the row being filled in, unless the query box has the focus
+        if !self.query_focused
+            && let Some(form) = &mut tab.form
+        {
+            form.type_char(c);
+            return;
+        }
+        // or the path of a download or an upload, which the query box's focus closes
+        if let Some(prompt) = tab.prompt_mut() {
+            prompt.type_char(c);
+            return;
+        }
+        if let Some(prompt) = tab.upload_prompt_mut() {
+            prompt.type_char(c);
+            return;
+        }
+        // or the cell being edited, which the query box's focus closes
+        match tab.grid.as_mut().and_then(|grid| grid.editor.as_mut()) {
+            Some(editor) => editor.typed_mut().type_char(c),
+            None => tab.type_char(c),
         }
     }
 
@@ -422,6 +474,11 @@ where
         } else if tab.is_some_and(Tab::prompting) {
             // and so does the path of a download
             contexts.push(Context::Download);
+        } else if tab.is_some_and(Tab::uploading_from) {
+            contexts.push(Context::Upload);
+        } else if tab.is_some_and(Tab::previewing_upload) {
+            // the tree is under the files previewed, so nothing is done to it
+            contexts.extend([Context::UploadPreview, Context::Normal]);
         } else if tab.is_some_and(|tab| tab.rows_preview.is_some()) {
             // the rows are under the preview, so nothing is done to them
             contexts.extend([Context::EditPreview, Context::Normal]);
@@ -457,7 +514,7 @@ where
             // the keys were forgotten as this was resolved
             Action::CancelKeys => {}
             // quit the application
-            Action::Quit => self.should_quit = true,
+            Action::Quit => self.quit(),
             // move between the query box and what is under it
             Action::FocusQuery => self.focus_query(),
             Action::LeaveQueryBox => self.blur_query(),
@@ -485,9 +542,33 @@ where
                     browser.prompt = None;
                 }
             }
-            // with no object open to close, the downloads that ended are what is put away
+            // ask what to upload into the directory shown, then preview its files
+            Action::Upload => {
+                let keys = self.upload_keys();
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.ask_upload(&self.access, String::new(), keys);
+                }
+            }
+            Action::StartUpload => {
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.gather_upload(&self.app_tx);
+                }
+            }
+            Action::CloseUpload => {
+                if let Some(browser) = self.tabs.get_active_mut().and_then(|tab| tab.browser.as_mut()) {
+                    browser.upload_prompt = None;
+                }
+            }
+            // the files previewed over the tree are changed or sent from there, where no query box is
+            Action::ToggleReplace if self.previewing_upload() => {
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.toggle_replace_previewed(&self.access);
+                }
+            }
+            Action::SendPreviewed if self.previewing_upload() => self.start_upload(),
+            // with no object open to close, the transfers that ended are what is put away
             Action::ClosePreview if self.tabs.get_active_mut().is_some_and(|tab| tab.preview_mut().is_none()) => {
-                self.downloads.clear_ended();
+                self.transfers.clear_ended();
             }
             // edit the cell under the cursor, if the session may write
             Action::EditCell => {
@@ -567,7 +648,7 @@ where
             // close the current tab, and the application with its last
             Action::CloseTab => {
                 if self.tabs.close_active_tab() {
-                    self.should_quit = true;
+                    self.quit();
                 } else {
                     self.sync_focused_pane_tab();
                 }
@@ -595,21 +676,53 @@ where
         }
     }
 
-    /// Stop what was asked for last: what the active tab is running, or the latest download
+    /// Stop what was asked for last: what the active tab is running, or the latest download or upload
     ///
-    /// Over a bucket's tree a download was asked for after the listing it is from, so it is stopped before that, and an
-    /// object being read before either. No other tab shows the downloads, so what it runs itself is stopped first.
+    /// Over a bucket's tree a transfer was asked for after the listing it is from, so it is stopped before that, and an
+    /// object being read before either. No other tab shows the transfers, so what it runs itself is stopped first.
     fn cancel(&mut self) {
         if let Some(tab) = self.tabs.get_active_mut() {
             let browsing = tab.browser.is_some() && tab.form.is_none() && tab.waiting().is_none();
-            if browsing && (tab.stop_preview() || self.downloads.cancel_latest()) {
+            if browsing && (tab.stop_preview() || self.transfers.cancel_latest()) {
                 return;
             }
             if tab.cancel() {
                 return;
             }
         }
-        self.downloads.cancel_latest();
+        self.transfers.cancel_latest();
+    }
+
+    /// Exit, once the uploads that are running have deleted what they were part way through
+    ///
+    /// Asked for again, it is not waited for.
+    fn quit(&mut self) {
+        self.should_quit = self.leaving || !self.transfers.stop_uploads();
+        self.leaving = true;
+    }
+
+    /// Whether the files of an upload have the keys, being previewed over the active tab's tree
+    fn previewing_upload(&self) -> bool {
+        !self.query_focused && self.tabs.get_active().is_some_and(Tab::previewing_upload)
+    }
+
+    /// Send the files that are previewed, if they still may be
+    fn start_upload(&mut self) {
+        let entered = self.tabs.get_active_mut().and_then(|tab| tab.enter_upload(&self.access));
+        // nothing is begun that would only be waited for on the way out
+        if let Some((upload, target)) = entered.filter(|_| !self.leaving) {
+            self.transfers.upload(&self.shoal, &self.app_tx, upload, target);
+        }
+    }
+
+    /// Bring every tree in step with what the uploads have changed
+    fn follow_uploads(&mut self) {
+        for (bucket, changes) in self.transfers.changes() {
+            let browsers = self.tabs.tabs.iter_mut().filter_map(|tab| tab.browser.as_mut());
+            for browser in browsers.filter(|browser| browser.bucket() == bucket) {
+                browser.change(changes.clone());
+            }
+        }
     }
 
     /// Start the download whose path was typed, its marks dropped, or say why it cannot be
@@ -622,7 +735,7 @@ where
         };
         browser.prompt = None;
         browser.act(Action::DropMarks);
-        self.downloads.start(&self.shoal, &self.app_tx, picked, target, replace);
+        self.transfers.download(&self.shoal, &self.app_tx, picked, target, replace);
     }
 
     /// Submit what the active tab's query box holds
@@ -669,11 +782,13 @@ where
             return;
         }
         self.query_focused = true;
-        // a cell or a download's path half typed is closed, and a preview over the rows put away, since neither has the keys any more
+        // a cell or a transfer's path half typed is closed, and a preview over the rows put away, since neither has the keys any more
         if let Some(tab) = self.tabs.get_active_mut() {
             tab.rows_preview = None;
             if let Some(browser) = &mut tab.browser {
                 browser.prompt = None;
+                browser.upload_prompt = None;
+                browser.upload_preview = None;
             }
             if let Some(grid) = &mut tab.grid {
                 grid.editor = None;
@@ -982,14 +1097,21 @@ where
 
         // Render fixed chrome
         self.tabs_component.render(frame, chunks[0], &self.tabs);
-        // a cell being edited, a download's path and a row being filled in are typed in as insert mode is
-        let typing = |tab: &Tab<S>| tab.editing() || tab.prompting() || (tab.form.is_some() && tab.rows_preview.is_none());
+        // a cell being edited, a transfer's path and a row being filled in are typed in as insert mode is
+        let typing = |tab: &Tab<S>| tab.editing() || tab.prompting() || tab.uploading_from() || (tab.form.is_some() && tab.rows_preview.is_none());
         let mode = match self.tabs.get_active().is_some_and(typing) {
             true => Mode::Insert,
             false => self.mode,
         };
-        self.downloads.sample();
-        self.status_bar.render(frame, chunks[4], mode, self.downloads.summary());
+        self.transfers.sample();
+        let transfers = match self.leaving {
+            true => {
+                let again = self.key_of(Context::Normal, Action::Quit).unwrap_or_else(|| "quit".to_owned());
+                Some(format!("cleaning up after the uploads, then exiting; {again} exits now"))
+            }
+            false => self.transfers.summary(),
+        };
+        self.status_bar.render(frame, chunks[4], mode, transfers);
         // hang on to the query box's area so clicks on it can be spotted
         self.query_area = Some(chunks[1]);
         // draw the query box, which hands back where it put the cursor
@@ -1029,16 +1151,16 @@ where
                 Some(PaneKind::Content(tab_id)) => {
                     let tab_id = *tab_id;
                     let mut area = snap.rect;
-                    // the downloads are under a bucket's tree, whichever tree they are from
+                    // the transfers are under a bucket's tree, whichever tree they are from
                     let browsing = |tab: &Tab<S>| tab.id == tab_id && tab.browser.is_some();
                     if self.tabs.tabs.iter().any(browsing) {
-                        let height = self.downloads.height(area);
+                        let height = self.transfers.height(area);
                         let [tree, under] =
                             Layout::vertical([Constraint::Fill(1), Constraint::Length(height)]).areas(area);
                         if height > 0 {
                             let cancel = self.key_of(Context::Normal, Action::Cancel);
                             let clear = self.bucket_key(Action::ClosePreview);
-                            self.downloads.draw(frame, under, cancel.as_deref(), clear.as_deref());
+                            self.transfers.draw(frame, under, cancel.as_deref(), clear.as_deref());
                         }
                         area = tree;
                     }
@@ -1140,7 +1262,12 @@ where
                     tab.settle_drawn(sent, outcome);
                 }
             }
-            AppEvent::Downloaded { id, outcome } => self.downloads.settle(id, outcome),
+            AppEvent::Gathered { tab_id, sent, outcome } => {
+                if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                    tab.settle_gathered(&self.access, sent, outcome);
+                }
+            }
+            AppEvent::Transferred { id, outcome } => self.transfers.settle(id, outcome),
             AppEvent::EditOutcome { tab_id, round, row, outcome } => {
                 // a tab closed since has nobody to tell
                 if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
@@ -1163,6 +1290,10 @@ where
                 follow,
             } => self.handle_admin_outcome(tab_id, outcome, follow),
         }
+        // the trees show what the uploads have done by now, an end's last among it
+        self.follow_uploads();
+        // and what was waited for on the way out may be over
+        self.should_quit |= self.leaving && self.transfers.uploading() == 0;
         // Redraw after handling any event
         terminal.draw(|frame| self.render(frame))?;
         self.draw_images();
@@ -1179,14 +1310,14 @@ where
         }
     }
 
-    /// Have the loop draw again shortly if any tab is running something or a download is, whose time moves with no event, the log is on
+    /// Have the loop draw again shortly if any tab is running something or a transfer is, whose time moves with no event, the log is on
     /// screen, whose lines come with none, or an image is, which the terminal may paint only once more is written
     ///
     /// It is an event like any other, so the loop waits on its channel alone, and an idle UI is sent none.
     fn tick(&mut self) {
         let unpainted = self.tabs.get_active_mut().and_then(|tab| tab.preview_mut()).is_some_and(|it| it.wants_a_frame());
-        let downloading = self.downloads.running() > 0;
-        let moving = unpainted || downloading || self.on_log() || self.tabs.tabs.iter().any(|tab| tab.elapsed().is_some());
+        let transferring = self.transfers.running() > 0;
+        let moving = unpainted || transferring || self.on_log() || self.tabs.tabs.iter().any(|tab| tab.elapsed().is_some());
         if self.ticking || !moving {
             return;
         }

@@ -47,8 +47,8 @@ impl StatusBar {
     /// * `frame` - The frame to render to
     /// * `area` - The area to render the status bar in
     /// * `mode` - The current application mode
-    /// * `downloads` - What to say of the downloads that are running, if any is
-    pub fn render(&self, frame: &mut Frame, area: Rect, mode: Mode, downloads: Option<String>) {
+    /// * `transfers` - What to say of the downloads and uploads that are running, if any is
+    pub fn render(&self, frame: &mut Frame, area: Rect, mode: Mode, transfers: Option<String>) {
         // determine the mode text and color
         let (mode_text, mode_color) = match mode {
             Mode::Normal => ("NORMAL", Color::Blue),
@@ -69,9 +69,9 @@ impl StatusBar {
         if accent.is_none() {
             spans.push(Span::raw(" READ-ONLY"));
         }
-        // the downloads go on in every tab, so they are said in every tab
-        if let Some(downloads) = downloads {
-            spans.push(Span::styled(format!("  {downloads}"), Style::default().fg(Color::Cyan)));
+        // the transfers go on in every tab, so they are said in every tab
+        if let Some(transfers) = transfers {
+            spans.push(Span::styled(format!("  {transfers}"), Style::default().fg(Color::Cyan)));
         }
         let status_line = Line::from(spans);
         // build the paragraph widget
