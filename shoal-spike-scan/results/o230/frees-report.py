@@ -25,6 +25,7 @@ import json
 import os
 import re
 import statistics
+import subprocess
 import sys
 
 # the kinds of map, as the trace names them, by stack and by block size, and as the tables name them
@@ -52,9 +53,32 @@ FAMILIES = [
     ("messages between shards", ("kanal", "messages::", "comms::")),
 ]
 
-# frames of the allocator and of Rust's glue around it, passed over when a stack is named by its own code
-GLUE = ("mi_", "_mi_", "__rust_", "alloc::", "core::ptr::drop_in_place", "<alloc::", "core::mem::drop", "free", "malloc",
-        "realloc", "rkyv::util::alloc", "<rkyv::util::alloc")
+# frames of the allocator and of Rust's glue around it, passed over when a stack is named by its own code: a drop's
+# glue is kept, since it names what was dropped
+GLUE = ("mi_", "_mi_", "__rust_", "__rdl_", "alloc::alloc::", "<alloc::alloc::Global", "mimalloc::", "<mimalloc::", "0x")
+
+
+def demangled(frames):
+    """Each frame as a reader names it: its offset and LLVM's suffix cut, Rust's v0 names demangled by c++filt, and
+    each crate's disambiguator cut.
+
+    Arguments:
+        frames: the frames as bpftrace printed them
+    """
+    # each frame's symbol alone, its offset and any `.llvm.<n>` LLVM gave a local copy cut
+    bare = {frame: re.sub(r"\.llvm\.\d+$", "", re.sub(r"\+\d+$", "", frame)) for frame in frames}
+    symbols = sorted(set(bare.values()))
+    names = dict(zip(symbols, symbols))
+    try:
+        # every symbol through one c++filt, a line each, in order
+        out = subprocess.run(["c++filt", "-s", "rust"], input="\n".join(symbols) + "\n", capture_output=True, text=True,
+                             check=True).stdout.splitlines()
+        if len(out) == len(symbols):
+            names = dict(zip(symbols, out))
+    except (OSError, subprocess.CalledProcessError):
+        pass
+    # a crate's disambiguator, `core[645f4c3e01480c61]`, says nothing a reader needs
+    return {frame: re.sub(r"\[[0-9a-f]{1,16}\]", "", names[bare[frame]]) for frame in frames}
 
 
 def parse(path):
@@ -139,19 +163,17 @@ def summed(blocks, span):
 
 
 def own_frames(stack):
-    """A stack's frames past the allocator's and Rust's glue around it, each cut of its hash and offset.
+    """A stack's frames past the allocator's and Rust's glue around it, its innermost first.
 
     Arguments:
-        stack: its frames, innermost first
+        stack: its frames as `demangled` named them, innermost first
     """
     frames = []
     for frame in stack:
-        # a frame as bpftrace prints it, its offset and Rust's hash cut off
-        name = re.sub(r"\+\d+$", "", frame)
-        name = re.sub(r"::h[0-9a-f]{16}$", "", name)
-        if not frames and (name.startswith(GLUE) or name.startswith("0x")):
+        # the allocator's frames before the first of the stack's own are passed over
+        if not frames and frame.startswith(GLUE):
             continue
-        frames.append(name)
+        frames.append(frame)
     return frames
 
 
@@ -211,6 +233,18 @@ def main():
         maps, secs = summed(parse(os.path.join(caps, entry)), window(caps, arm))
         if secs:
             arms.setdefault((named.group(2), named.group(3)), []).append((int(named.group(1)), maps, secs))
+    # every stack's frames named once, through one demangling of them all
+    raw = {frame for rounds in arms.values() for _, maps, _ in rounds for by_stack, _, _ in KINDS
+           for stack in maps.get(by_stack, {}) for frame in stack}
+    names = demangled(raw)
+    for rounds in arms.values():
+        for _, maps, _ in rounds:
+            for by_stack, _, _ in KINDS:
+                named = {}
+                for stack, value in maps.get(by_stack, {}).items():
+                    key = tuple(names[frame] for frame in stack)
+                    named[key] = named.get(key, 0.0) + value
+                maps[by_stack] = named
     sides = sorted({side for _, side in arms})
     print(f"# O230: what empties the pages beside a scan, {len(arms)} traced arms\n")
     print("Every figure is MiB a second beside the scan, the median of its rounds [least, greatest].\n")

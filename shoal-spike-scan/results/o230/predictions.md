@@ -1,0 +1,61 @@
+# O230's attribution: what empties the pages a paced scan's shards hand back
+
+Written 2026-12-23, before any round of the run it predicts.
+
+[O230](../../../docs/src/appendix/optimizations.md#o230-a-paced-scans-shards-still-purge-what-its-pages-free-outside-its-encode-steps)
+was filed from [O202's run](../o202/README.md) on titan (2026-12-13). A resident scan in rows paced to 25% of the link
+made its shards call `madvise(MADV_DONTNEED)` 26.1 [25.0, 28.3] times a second against 21.1 [9.0, 23.4] beside an
+unpaced scan, and fault 2,354 times a second against 1,106. Its encode steps took none of it any more. That run's
+node ran at mimalloc's own setting beside its purge delay.
+
+## What has changed since O202's run
+
+- **Every deployed node's allocator** has spent its purges from a 50 µs budget since 2026-12-19
+  ([O219](../../../docs/src/appendix/optimizations.md#o219-a-threads-purge-spends-from-a-budget),
+  `MIMALLOC_PURGE_BUDGET=50`). It has also collected a thread's whole heap only every 1,000,000 slow allocations
+  ([O194](../../../docs/src/appendix/optimizations.md#o194-a-shards-allocator-walks-its-whole-heap-every-10000-slow-allocations),
+  `MIMALLOC_GENERIC_COLLECT=1000000`), which every node took earlier. Both were decided with the user to run here
+  (`ALLOC=node`), so this run's figures stand on their own and are not read against O202's.
+- **The tree** is 7aa7b930, 132 commits after O202's record, among them O219's purge budget, O224's step budget, and
+  O228's and O229's pieces.
+
+## The run
+
+M24's exit harness in its pace sweep (`m24-exit-lab.sh`, `PACE_ONLY=1`, `ALLOC=node`), two rounds, one build
+(7aa7b930, znver1, `-C force-frame-pointers=yes`, mimalloc's C with `-fno-omit-frame-pointer`), the product's node
+(`m24-node`, five shards, 6 GiB) on titan, a million resident tagged rows of about a kibibyte, and the reference cell
+beside a scan of them in rows from europa:
+
+- `none` and `p25`: unpaced and paced to 25%, traced by `o180-alloc.bt` and counted by `perf stat`;
+- `nonef` and `p25f`: the same two, traced by `o230-frees.bt` (`freestrace=1`). Its probes cost every free
+  across threads, every retired page and every page handed back a stack walk, so these arms' purge counts are
+  not read.
+
+`frees-report.py` sums the frees traces over each scan's window, by kind, block size and family of frames.
+`m24-exit-report.py` writes the harness's own report and `arms.json`.
+
+## Predictions
+
+1. **The gap holds at the node's setting.** `p25`'s `MADV_DONTNEED` calls and faults a second lie above `none`'s
+   medians. If they lie within or under `none`'s range, O230's criterion is met at the node's setting with nothing
+   built: the run stops there, as decided.
+2. **The roots' block size empties most.** Of what `p25f` hands back to its segments beyond `nonef`, the largest
+   block size is the chunk roots' (81,920 B, a root of a step's 64 KiB and the row that ended it, in medium pages of
+   512 KiB). If another block size empties more, the run stops and reports it before anything is built.
+3. **The roots go back through retired pages, not through another thread's frees.** At the collection's ceiling, a
+   page another thread's frees emptied is collected and used again by its own thread's next allocation of its size.
+   So few such pages are handed back. The roots that empty pages are those the connection's shard read itself and
+   freed after its paced write, retired by a free whose stack is the writer's drop of a range.
+4. **Across threads the roots lead.** The bytes freed across threads beside `p25f` are led by the writer's drop of a
+   range (`RangeParts`, `ChunkBytes`), at about four in five of a scan's chunk roots, the shards but the
+   connection's own.
+
+## How each is read
+
+- 1: `m24-exit-report.py`'s alloc table, `p25` against `none`, each the median of its two rounds with its range.
+- 2 and 3: `frees-report.py`'s "emptied back to their segment" by block size and by family, `p25f` less `nonef`, and
+  its heaviest stacks.
+- 4: its "freed across threads" by family.
+
+The gate (decided with the user): step 3 of O230's plan, the roots taken from and given back to their shard's room,
+is built only if 1 and 2 hold, and the roots' frees come from the writer's drop of a range, by 3 or 4.
