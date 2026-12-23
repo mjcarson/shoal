@@ -41,6 +41,7 @@ mod error;
 mod form;
 mod grid;
 mod log_view;
+mod preview;
 mod query_bar;
 mod round;
 mod running;
@@ -55,6 +56,7 @@ pub use error::{ErrorBar, QueryError};
 pub use form::{Form, FormField};
 pub use grid::{COLUMN_CAP, CellKind, Column, Grid, Note, Paging, SCAN_VIEW_ROWS, SelectedRow, Selection, Shape, Written};
 pub use log_view::LogView;
+pub use preview::{PREVIEW_BOUND, Preview, Previewed};
 pub use query_bar::{QueryLayout, QueryRow, TabQueryBar, layout_query};
 pub use value::ValueEditor;
 
@@ -906,6 +908,97 @@ impl<S: QuerySupport> Tab<S> {
         self.scan.more();
     }
 
+    /// Open what the cursor is on in a bucket's tree: show a directory's entries, or read an object to preview it
+    ///
+    /// An object opened again is read again.
+    ///
+    /// # Arguments
+    ///
+    /// * `shoal` - The client to read through
+    /// * `app_tx` - Where what was read goes
+    /// * `reads_further` - The key that reads further, as its keymap writes it
+    pub fn open_entry(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>, reads_further: Option<String>)
+    where
+        S: Send + Sync + 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+        <S::ResponseKinds as rkyv::Archive>::Archived: Send,
+    {
+        let Some(browser) = &mut self.browser else {
+            return;
+        };
+        if let Some(Chosen::Object { path, .. }) = browser.under_cursor() {
+            // whatever was still being read of another ends as this takes its place
+            browser.preview = Some(Preview::new(path, reads_further));
+            self.read_object(shoal, app_tx);
+        } else {
+            browser.act(Action::OpenDirectory);
+        }
+    }
+
+    /// Read on from what was read of the object that is open, if there is more of it
+    ///
+    /// # Arguments
+    ///
+    /// * `shoal` - The client to read through
+    /// * `app_tx` - Where what was read goes
+    pub fn read_further(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>)
+    where
+        S: Send + Sync + 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+        <S::ResponseKinds as rkyv::Archive>::Archived: Send,
+    {
+        let preview = self.browser.as_ref().and_then(|browser| browser.preview.as_ref());
+        if preview.is_some_and(Preview::has_further) {
+            self.read_object(shoal, app_tx);
+        }
+    }
+
+    /// Start reading the object that is open, from its start or from where what is held of it ends
+    ///
+    /// # Arguments
+    ///
+    /// * `shoal` - The client to read through
+    /// * `app_tx` - Where what was read goes
+    fn read_object(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>)
+    where
+        S: Send + Sync + 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+        <S::ResponseKinds as rkyv::Archive>::Archived: Send,
+    {
+        let Some(browser) = &mut self.browser else {
+            return;
+        };
+        let bucket = browser.bucket();
+        let Some(preview) = &mut browser.preview else {
+            return;
+        };
+        // told from the read before it, whose answer may already be on its way
+        let (tab_id, sent, app_tx) = (self.id, Uuid::new_v4(), app_tx.clone());
+        let post = move |outcome| async move {
+            // with the UI gone there is nobody to tell
+            let _ = app_tx.send(AppEvent::Previewed { tab_id, sent, outcome }).await;
+        };
+        let reading = preview::read(shoal.clone(), bucket, preview.path().to_owned(), preview.held());
+        let answered = post.clone();
+        let task = tasks::spawn(async move { answered(reading.await).await }, move |said| post(Err(said)));
+        preview.wait(sent, task);
+    }
+
+    /// Show what a read of an object came to, if it is still the one that is open
+    ///
+    /// # Arguments
+    ///
+    /// * `sent` - What the read was asked for under
+    /// * `outcome` - What was read, or why nothing was
+    pub fn settle_preview(&mut self, sent: Uuid, outcome: Result<Previewed, String>) {
+        if let Some(preview) = self.browser.as_mut().and_then(|browser| browser.preview.as_mut()) {
+            preview.settle(sent, outcome);
+        }
+    }
+
     /// Start showing an ordered scan's entries or rows
     /// ([F169](../../../docs/src/features/shql-ordered-scan.md))
     ///
@@ -965,7 +1058,7 @@ impl<S: QuerySupport> Tab<S> {
     /// Nothing is done to a tab that runs nothing. A write is not stopped by this, on its node or anywhere: a
     /// tab waiting for one only stops waiting, and says that it may still be applied. A cluster tab's operation
     /// is a write too, and is left as it is. Edits and deletes being sent are stopped waiting for before a scan is
-    /// cancelled, and a row being filled in before either.
+    /// cancelled, and a row being filled in before either. An object being read is stopped before its bucket's listing.
     pub fn cancel(&mut self) {
         // a row being filled in has the keys, so it is what is given up on: its preview, its insert, or itself
         if let Some(form) = &mut self.form {
@@ -982,6 +1075,13 @@ impl<S: QuerySupport> Tab<S> {
                 grid.say(format!("stopped waiting: the {what} may still be applied"), true);
                 return;
             }
+        }
+        // an object being read was asked for after the listing it is in, so it is given up on first
+        if !self.waiting
+            && let Some(preview) = self.browser.as_mut().and_then(|browser| browser.preview.as_mut())
+            && preview.stop()
+        {
+            return;
         }
         if !self.waiting && !self.scan.running() {
             return;
@@ -1119,10 +1219,12 @@ impl<S: QuerySupport> Tab<S> {
         self.grid.as_ref().is_some_and(|grid| grid.editor.is_some())
     }
 
-    /// When the writes of its rows being sent were, and what to say of them, if any are
+    /// When the writes of its rows, or the read of an object, being waited for were sent, and what to say of them
     fn sending(&self) -> Option<(Instant, String)> {
         let form = self.form.as_ref().and_then(Form::sending);
-        form.or_else(|| self.grid.as_ref()?.sending())
+        let rows = form.or_else(|| self.grid.as_ref()?.sending());
+        // or an object of its bucket is being read
+        rows.or_else(|| self.browser.as_ref()?.preview.as_ref()?.reading())
     }
 
     /// Say something where it will be seen: under the rows, or under the query where there are none

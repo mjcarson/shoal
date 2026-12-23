@@ -152,6 +152,7 @@ pub enum AppEvent<S: QuerySupport> {
     QueryResult { tab_id: Uuid, alive: Arc<AtomicBool>, table: String, result: QueryResult<S> },
     ScanPage { tab_id: Uuid, alive: Arc<AtomicBool>, rows: Result<Vec<Vec<String>>, String>, done: bool },
     BucketPage { tab_id: Uuid, alive: Arc<AtomicBool>, objects: Result<Vec<ListedObject>, String>, state: ListingState },
+    Previewed { tab_id: Uuid, sent: Uuid, outcome: Result<Previewed, String> },
     ClusterFrame { tab_id: Uuid, model: Result<cluster::ClusterModel, String> },
     Followed { tab_id: Uuid, op: Uuid, record: Result<(Vec<String>, bool), String> },
     EditOutcome { tab_id: Uuid, round: Uuid, row: u64, outcome: EditOutcome },
@@ -254,6 +255,8 @@ completion menu takes the first `Ctrl-c` to close. It never quits, and does noth
   of the query before are said to be stale, and a cancelled aggregate shows no total.
 - **A scan waiting for you is not running.** One whose next page has not been asked for shows no spinner, and the time is of
   the page being waited for, not of the whole scan. `Ctrl-c` still ends it.
+- **An object being read is cancelled first**, and the listing of its bucket by the next `Ctrl-c`
+  ([Previewing an object](#previewing-an-object)).
 - **A cluster tab's operation is not cancelled.** It is a write, and a cancel never stops a write.
 - **Nor is an `INSERT`, `UPDATE` or `DELETE`.** `Ctrl-c` stops waiting for it and says it may still be applied. A write
   already entered is sent even if its tab is closed, and until it answers `Enter` is refused. The same goes for
@@ -934,11 +937,14 @@ genre-3/shelf-1/film-05713.png
 | Vim | Plain | Action |
 | --- | --- | --- |
 | `j` / `k` / `Down` / `Up` | `Down` / `Up` | Move to the next or previous entry |
-| `Enter` / `l` / `Right` | `Enter` / `Right` | Open the directory under the cursor |
+| `Enter` / `l` / `Right` | `Enter` / `Right` | Open the directory under the cursor, or [preview the object](#previewing-an-object) |
 | `h` / `Left` / `Backspace` | `Left` / `Backspace` | Go up to the directory this is in, the cursor back on the one left |
 | `s` | `Space s` | Sort by the next column |
 | `S` | `Space r` | Reverse the sort |
 | `m` | `Space m` | Read more of a paused listing |
+| `J` / `K` / `PageDown` / `PageUp` | `PageDown` / `PageUp` | Scroll the object that is open by half its pane |
+| `f` | `Space f` | Read 64 KiB further into it |
+| `Esc` | `Esc` | Close it |
 
 - **One directory is shown at a time.** The first line says where it is, and how many objects are under it at any depth
   and their bytes. The last is the whole path under the cursor.
@@ -957,7 +963,56 @@ A million made-up objects took 87 MiB in 1,000 directories and 53 MiB in one. Ta
 4 ms at most in the first and 100 ms in the second, whose million entries are all on show and sorted again each time
 (jove, 2026-12-23, one run of a throwaway test at `opt-level` 1, with no node).
 
-`cargo run -p tmdb-dataset --example bucket_browser` opens the UI on a node of its own with 10,000 objects in 100 directories.
+`cargo run -p tmdb-dataset --example bucket_browser` opens the UI on a node of its own with 10,000 objects in 100 directories, and
+three in `samples/` to preview.
+
+### Previewing an object
+
+Since 2026-12-23 opening an object in the tree shows what `stat` answers of it and its first 64 KiB
+([`Preview`](code:shoalctl/src/components/tab/preview.rs::Preview)), beside the tree, or under it where the results are less than 100 columns wide:
+
+```text
+┌samples/film.json───────────────────────────────────────┐
+│size           93 B (93 bytes)                          │
+│created        2026-12-23 03:27:20 UTC                  │
+│modified       2026-12-23 03:27:20 UTC                  │
+│crc64/nvme     2326b2e1d5d37aa4                         │
+│etag           01a2a0f06b398cc312aa2fa2f1031ecd-1       │
+│content type   application/json                         │
+│encoding       identity                                 │
+│cache control  max-age=3600                             │
+│metadata       source = tmdb                            │
+│metadata       reviewed = 2026-12-23                    │
+│tag            genre = crime                            │
+│                                                        │
+│{                                                       │
+│  "title": "Heat",                                      │
+│  "year": 1995,                                         │
+│  "score": 7.90,                                        │
+│  "cast": [                                             │
+│    "Al Pacino",                                        │
+│    "Robert De Niro"                                    │
+│  ],                                                    │
+│  "sequel": null                                        │
+│}                                                       │
+│JSON, all of it                                         │
+└────────────────────────────────────────────────────────┘
+```
+
+- **Nothing is read but by a key.** Opening an object asks for its `stat` and one range of 64 KiB at most
+  ([`PREVIEW_BOUND`](code:shoalctl/src/components/tab/preview.rs::PREVIEW_BOUND)), whatever its size, and the key the last line names reads as much again from where that ended. Moving the
+  cursor reads nothing: the object stays until another is opened or it is closed. Opened again, it is read again.
+- **Its bytes say what they are, and its content type only what to try.** Bytes that are not UTF-8, or hold a control
+  character no text has, are hex: 16 a row with their offsets and characters, or 8 in a narrow pane. Text is JSON if it
+  parses as JSON and either its content type says JSON or it begins with `{` or `[`. A JSON or a character the bound
+  cuts is still told as what it is.
+- **JSON is laid out a value a line and coloured**, its numbers, repeated keys and order as they were stored. Other text is
+  drawn as it is, uncoloured. Control characters are drawn as pictures (`␛`), so an object can't drive the terminal.
+- **What is shown is of one version.** An object that changed since it was opened is read again from its start when it is
+  read further, and the last line says so.
+- **A refusal is shown by its name in the object's place**, such as `NotFound`, and the tree stays usable. Reading takes the
+  `read` grant on the bucket, and listing it `scan`.
+- **`Ctrl-c` stops the read**, and closing the object does too.
 
 ## Known rough edges
 
@@ -999,7 +1054,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ 35 tests, `grid.rs`, 11, and `scan_view.rs`, 2, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ 13, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `preview.rs`, 8, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -1037,7 +1092,9 @@ rows.
   ([F156](../features/shard-aggregates.md)). ~~`LIST <bucket> [LIMIT n]` browses a bucket the same way since
   [F160](../features/shql-list.md)~~ `LIST <bucket> LIMIT n` pages through a bucket the same way since [F160](../features/shql-list.md), its paging not
   driven by hand, and `LIST <bucket>` opens [its tree](#browsing-a-bucket) since 2026-12-23, driven by hand on a standalone node over 10,000
-  objects. No `SCAN` or `LIST` is completed. An
+  objects. No `SCAN` or `LIST` is completed. An object is [previewed](#previewing-an-object) since the same day: one stored
+  compressed is drawn as hex, not decompressed, text in no language but JSON is coloured, images are not drawn, and the
+  wheel scrolls the tree and never the object. An
   ordered `SCAN <table> UNDER ..` pages a declared order's placement value the same way since
   [F169](../features/shql-ordered-scan.md), 200 entries or rows a page, uncompleted and undriven by hand too.
 - ~~Dead `next`/`prev` methods.~~ ~~The query round trip blocks the UI despite being spawned.~~ Neither since 2026-12-22.

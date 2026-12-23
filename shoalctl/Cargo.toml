@@ -22,6 +22,8 @@ clap = { version = "4.2", features = ["derive"] }
 # the `shoalctl` section of the config file, and a user's own keys in it
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
+# judges whether an object being previewed is JSON
+serde_json = "1"
 # the client's events in a log file (item 69). the writer is non blocking over a file of our own: the crate's rolling
 # one prints to stderr when it cannot rotate, over whatever the UI has drawn
 tracing = "0.1"

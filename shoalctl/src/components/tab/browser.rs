@@ -15,7 +15,7 @@
 
 use ratatui::{
     Frame,
-    layout::Rect,
+    layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
@@ -31,6 +31,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::grid::{CellKind, cell_style, cut, dim, pad};
+use super::preview::Preview;
 use crate::keymap::Action;
 
 /// How many objects of a bucket are read before a key is waited for to read as many more, as decided with the user
@@ -39,6 +40,9 @@ pub const BUCKET_PAUSE: u64 = 1_000_000;
 
 /// The narrowest a name is drawn while there is another column to let go
 const NAME_WIDTH: usize = 24;
+
+/// The narrowest a pane has an object beside its tree, rather than under it
+const BESIDE_WIDTH: u16 = 100;
 
 /// The columns of the screen between two columns
 const GAP: usize = 2;
@@ -326,6 +330,8 @@ pub struct Browser {
     top: usize,
     /// How many entries the last frame had room for
     height: usize,
+    /// The object opened from it, drawn beside it until it is closed, wherever the cursor goes
+    pub preview: Option<Preview>,
 }
 
 impl Browser {
@@ -351,6 +357,7 @@ impl Browser {
             placed: false,
             top: 0,
             height: 0,
+            preview: None,
         }
     }
 
@@ -535,7 +542,7 @@ impl Browser {
     /// * `action` - The action to do
     pub fn act(&mut self, action: Action) -> bool {
         match action {
-            // an object has nothing in it to show
+            // an object has no entries: the tab opens it, having the client to read it with
             Action::OpenDirectory => {
                 if let Some(Entry::Directory(at)) = self.order.get(self.cursor).copied() {
                     self.show(at, None);
@@ -553,6 +560,13 @@ impl Browser {
                 self.sort(next, next.most_first());
             }
             Action::ReverseSort => self.sort(self.sort, !self.descending),
+            // move over the object that is open, or close it, which ends whatever is still being read of it
+            Action::PreviewDown | Action::PreviewUp => {
+                if let Some(preview) = &mut self.preview {
+                    preview.scroll(action == Action::PreviewDown);
+                }
+            }
+            Action::ClosePreview => self.preview = None,
             // this action is not of a tree
             _ => return false,
         }
@@ -633,7 +647,7 @@ impl Browser {
     }
 
     /// Draw the directory shown: where it is, its columns' headings, the entries there is room for, and the whole path
-    /// of the one under the cursor
+    /// of the one under the cursor, with the object that is open beside it
     ///
     /// # Arguments
     ///
@@ -642,6 +656,17 @@ impl Browser {
     /// * `title` - The pane's title
     /// * `border` - The colour of the pane's border
     pub fn draw(&mut self, frame: &mut Frame, area: Rect, title: &str, border: Color) {
+        let mut area = area;
+        if let Some(preview) = &mut self.preview {
+            // half each, one under the other where half the width is too narrow for either
+            let halves = [Constraint::Fill(1), Constraint::Fill(1)];
+            let [tree, object] = match area.width >= BESIDE_WIDTH {
+                true => Layout::horizontal(halves).areas(area),
+                false => Layout::vertical(halves).areas(area),
+            };
+            preview.draw(frame, object, border);
+            area = tree;
+        }
         let width = usize::from(area.width.saturating_sub(2));
         // the border takes a line a side, and where this is, the headings and the last line one each
         self.height = usize::from(area.height.saturating_sub(5));
@@ -741,7 +766,7 @@ fn counted(objects: u64) -> String {
 /// # Arguments
 ///
 /// * `ms` - The time, in milliseconds since the Unix epoch
-fn time(ms: u64) -> String {
+pub(super) fn time(ms: u64) -> String {
     // a time past what the system can hold is no time an object was changed at
     match UNIX_EPOCH.checked_add(Duration::from_millis(ms)) {
         Some(time) => rfc3339(time).replace('T', " ").replace('Z', ""),
@@ -755,7 +780,7 @@ fn time(ms: u64) -> String {
 ///
 /// * `path` - The path
 /// * `width` - The width to cut it to
-fn cut_start(path: &str, width: usize) -> String {
+pub(super) fn cut_start(path: &str, width: usize) -> String {
     // its control characters are drawn as their pictures first, as a name's are
     let path = cut(path, false, usize::MAX);
     if path.width() <= width {

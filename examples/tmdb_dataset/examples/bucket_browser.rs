@@ -1,6 +1,6 @@
 //! Open shoalctl on a standalone node of its own with a bucket of 10,000 posters in 100 directories
 //!
-//! `LIST Posters` browses them. The node, its files and the posters are gone once the UI is closed:
+//! `LIST Posters` browses them, and `samples/` has a JSON, a text and a binary object to preview. The node, its files and the posters are gone once the UI is closed:
 //!
 //! ```bash
 //! cargo run -p tmdb-dataset --example bucket_browser
@@ -27,6 +27,7 @@ fn main() -> shoalctl::Result<()> {
         let shoal = Arc::new(Shoal::<TmdbClient>::new(&addr).await.expect("failed to connect"));
         println!("putting {} posters...", posters::POSTERS);
         posters::fill(&shoal).await;
+        posters::fill_samples(&shoal).await;
         shoalctl::run(shoal).await
     });
     // the client goes before its node does

@@ -440,6 +440,18 @@ where
                     tab.edit_cell(&self.access);
                 }
             }
+            // open a directory of a bucket, or read an object of it, or more of the one that is open
+            Action::OpenDirectory => {
+                let reads_further = self.bucket_key(Action::ReadFurther);
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.open_entry(&self.shoal, &self.app_tx, reads_further);
+                }
+            }
+            Action::ReadFurther => {
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.read_further(&self.shoal, &self.app_tx);
+                }
+            }
             // preview the staged edits
             Action::CommitEdits => self.commit_edits(),
             // the writes previewed over the rows are sent from there, where no query box is
@@ -658,6 +670,16 @@ where
         tab.show_scan_page(rows, done);
     }
 
+    /// The first key bound to an action over a bucket's tree, as its keymap writes it
+    ///
+    /// # Arguments
+    ///
+    /// * `wanted` - The action
+    fn bucket_key(&self, wanted: Action) -> Option<String> {
+        let bound = self.keymap.bindings(Context::Bucket).into_iter().find(|(action, _)| *action == wanted);
+        bound.and_then(|(_, keys)| keys.into_iter().next())
+    }
+
     /// Add what was read of a tab's bucket to its tree
     ///
     /// # Arguments
@@ -674,8 +696,7 @@ where
         state: ListingState,
     ) {
         // the key that reads on is whatever the user has it bound to
-        let bound = self.keymap.bindings(Context::Bucket).into_iter().find(|(action, _)| *action == Action::ReadMore);
-        let reads_on = bound.and_then(|(_, keys)| keys.into_iter().next());
+        let reads_on = self.bucket_key(Action::ReadMore);
         // objects of a listing the tab has since replaced or stopped are not this tree's
         let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id && tab.runs(alive)) else {
             return;
@@ -983,6 +1004,11 @@ where
                 objects,
                 state,
             } => self.handle_bucket_page(tab_id, &alive, objects, state),
+            AppEvent::Previewed { tab_id, sent, outcome } => {
+                if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                    tab.settle_preview(sent, outcome);
+                }
+            }
             AppEvent::EditOutcome { tab_id, round, row, outcome } => {
                 // a tab closed since has nobody to tell
                 if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {

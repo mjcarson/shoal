@@ -2402,6 +2402,11 @@ cargo test -p tmdb-dataset --test shoalctl_edits
 cargo test -p shoalctl --test buckets
 cargo test -p tmdb-dataset --test shoalctl_buckets
 cargo run -p tmdb-dataset --example bucket_browser
+# an object of the tree previewed (2026-12-23): over a stub node that answers object operations and counts what it is asked,
+# and an object of each kind on a standalone node; the example above has the same three in `samples/` to open by hand
+cargo test -p shoalctl --lib preview
+cargo test -p shoalctl --test preview
+cargo test -p tmdb-dataset --test shoalctl_preview
 cargo test -p shoal-proto --features shql-complete,chrono --lib time::types
 # O177's A/B: the commit before (3504e64e) against O177 (0ac92531), both built as one codegen unit
 # (CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_TARGET_DIR=target-cgu1 in each worktree, one after the other) in

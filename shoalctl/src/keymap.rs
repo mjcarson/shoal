@@ -89,11 +89,15 @@ actions! {
     PreviewInsert, "preview_insert", "Preview the row's insert";
     ToggleReplace, "toggle_replace", "Replace a row that has the key, or refuse to";
     CloseForm, "close_form", "Drop the row being filled in";
-    OpenDirectory, "open_directory", "Open the directory";
+    OpenDirectory, "open_directory", "Open the directory, or preview the object";
     LeaveDirectory, "leave_directory", "Go up to the directory this is in";
     NextSort, "next_sort", "Sort by the next column";
     ReverseSort, "reverse_sort", "Reverse the sort";
     ReadMore, "read_more", "Read more of a paused listing";
+    PreviewDown, "preview_down", "Scroll the object down";
+    PreviewUp, "preview_up", "Scroll the object up";
+    ReadFurther, "read_further", "Read further into the object";
+    ClosePreview, "close_preview", "Close the object";
     ScrollDown, "scroll_down", "Scroll down";
     ScrollUp, "scroll_up", "Scroll up";
     ScrollLeft, "scroll_left", "Scroll left";
@@ -483,6 +487,7 @@ const SHARED: &[PresetBinding] = &[
     (Context::Insert, Action::LeaveInsert, &["esc"]),
     (Context::Insert, Action::Cancel, &["ctrl-c"]),
     (Context::Grid, Action::ClearSelection, &["esc"]),
+    (Context::Bucket, Action::ClosePreview, &["esc"]),
     (Context::ClusterTab, Action::ForgetPreview, &["esc"]),
     (Context::Normal, Action::Cancel, &["ctrl-c"]),
     (Context::Normal, Action::FocusQuery, &["space q"]),
@@ -520,6 +525,9 @@ const VIM: &[PresetBinding] = &[
     (Context::Bucket, Action::NextSort, &["s"]),
     (Context::Bucket, Action::ReverseSort, &["S"]),
     (Context::Bucket, Action::ReadMore, &["m"]),
+    (Context::Bucket, Action::PreviewDown, &["J", "pagedown"]),
+    (Context::Bucket, Action::PreviewUp, &["K", "pageup"]),
+    (Context::Bucket, Action::ReadFurther, &["f"]),
     (Context::Normal, Action::InsertRow, &["o"]),
     (Context::Normal, Action::ScrollDown, &["j", "down"]),
     (Context::Normal, Action::ScrollUp, &["k", "up"]),
@@ -558,6 +566,9 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Bucket, Action::NextSort, &["space s"]),
     (Context::Bucket, Action::ReverseSort, &["space r"]),
     (Context::Bucket, Action::ReadMore, &["space m"]),
+    (Context::Bucket, Action::PreviewDown, &["pagedown"]),
+    (Context::Bucket, Action::PreviewUp, &["pageup"]),
+    (Context::Bucket, Action::ReadFurther, &["space f"]),
     (Context::Normal, Action::InsertRow, &["ctrl-n"]),
     (Context::Normal, Action::ScrollDown, &["down"]),
     (Context::Normal, Action::ScrollUp, &["up"]),

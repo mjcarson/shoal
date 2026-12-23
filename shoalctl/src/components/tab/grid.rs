@@ -948,7 +948,7 @@ fn read_value(raw: &str, written: Written) -> (CellKind, &str, bool) {
 ///
 /// * `text` - The text
 /// * `quoted` - Whether it is the inside of a quoted string
-fn drawn_chars(text: &str, quoted: bool) -> impl Iterator<Item = char> + '_ {
+pub(super) fn drawn_chars(text: &str, quoted: bool) -> impl Iterator<Item = char> + '_ {
     let mut chars = text.chars().peekable();
     std::iter::from_fn(move || {
         let next = chars.next()?;

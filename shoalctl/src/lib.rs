@@ -121,6 +121,15 @@ pub enum AppEvent<S: QuerySupport> {
         /// How far the listing has got
         state: components::ListingState,
     },
+    /// What was read of an object a tab previews, or why nothing was
+    Previewed {
+        /// The tab
+        tab_id: Uuid,
+        /// What it was asked for under, which tells it from a read no longer waited for
+        sent: Uuid,
+        /// What was read of the object so far, or the refusal of its read
+        outcome: Result<components::Previewed, String>,
+    },
     /// What came of the update an edited row was sent
     EditOutcome {
         /// The tab

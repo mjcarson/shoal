@@ -1,5 +1,8 @@
-//! A standalone node with a bucket of 10,000 posters in 100 directories, which a test walks and
-//! `examples/bucket_browser.rs` opens the UI on
+//! A standalone node with a bucket of 10,000 posters in 100 directories, which a test walks, and of samples of each kind
+//! of object a preview tells apart, which another opens. `examples/bucket_browser.rs` opens the UI on both
+
+// each of the programs that share this uses a part of it
+#![allow(dead_code)]
 
 use shoal::client::{PutOptions, Shoal};
 use shoal::server::conf::{Conf, DefaultStorageSettings, Networking, Resources, Storage, TraceLevel, Tracing};
@@ -64,6 +67,39 @@ pub fn path(at: u64) -> String {
 pub fn size(at: u64) -> u64 {
     // seven has no factor in common with a hundred, so the hundred posters of a shelf get a hundred sizes
     100 + at / (GENRES * SHELVES) * 7 % 100 * 20 + at % GENRES
+}
+
+/// An object of each kind a preview tells apart, by its path: a JSON with everything an object can say of itself, a text,
+/// and bytes that are neither
+pub fn samples() -> Vec<(&'static str, Attributes, Vec<u8>)> {
+    let of = |content_type: &str| Attributes { content_type: content_type.to_owned(), ..Attributes::default() };
+    let said = Attributes {
+        content_encoding: "identity".to_owned(),
+        cache_control: "max-age=3600".to_owned(),
+        user: vec![("source".to_owned(), "tmdb".to_owned()), ("reviewed".to_owned(), "2026-12-23".to_owned())],
+        tags: vec![("genre".to_owned(), "crime".to_owned())],
+        ..of("application/json")
+    };
+    let film = br#"{"title":"Heat","year":1995,"score":7.90,"cast":["Al Pacino","Robert De Niro"],"sequel":null}"#;
+    let notes: String = (1..=200).map(|scene| format!("scene {scene}: notes on what is shot\n")).collect();
+    vec![
+        ("samples/film.json", said, film.to_vec()),
+        ("samples/notes.txt", of("text/plain"), notes.into_bytes()),
+        ("samples/reel.bin", of("application/octet-stream"), (0..4_096u32).map(|at| (at % 256) as u8).collect()),
+    ]
+}
+
+/// Put every sample
+///
+/// # Arguments
+///
+/// * `shoal` - The client to put them through
+pub async fn fill_samples(shoal: &Arc<Shoal<TmdbClient>>) {
+    for (path, attributes, bytes) in samples() {
+        let options = PutOptions::default().attributes(attributes);
+        let put = shoal.bucket::<Posters>().put_with(path, &bytes, &options).await;
+        put.expect("the node took the sample");
+    }
 }
 
 /// Put every poster, several at once
