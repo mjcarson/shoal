@@ -28,13 +28,15 @@ use std::sync::{Arc, Mutex};
 
 use rkyv::util::AlignedVec;
 
-use super::serializer::{
-    class_holding, class_room, KeptCopies, STEP_COPIES_KEPT_BYTES, STEP_COPY_KEPT_MOST,
-};
+use super::serializer::{class_holding, class_room, KeptCopies, STEP_COPY_KEPT_MOST};
+use crate::shared::protocol::scan::SCAN_MAX_ANSWER_BYTES;
 
-/// The most room a thread keeps for its pages' chunk roots between pages, together: a page's largest answer, as an
-/// encode step's copies keep (O230)
-pub const KEPT_ROOTS_BYTES: usize = STEP_COPIES_KEPT_BYTES;
+/// The most room a thread keeps for its pages' chunk roots between pages, together: a page's largest answer (O230).
+/// An encode step's copies keep a quarter more since
+/// [O232](../../../../../docs/src/appendix/optimizations.md#o232-a-resident-kibibyte-scan-in-partitions-at-the-largest-page-still-costs-its-encode-steps-more-than-in-rows),
+/// for the room a page's small copies' classes give them; a page's roots, a few of a step's bytes, were measured at
+/// this bound and keep it
+pub const KEPT_ROOTS_BYTES: usize = SCAN_MAX_ANSWER_BYTES as usize;
 
 /// The largest root whose room a thread keeps: a step's bytes, which a chunk ends at. A root reserved past it is
 /// made as it asks and freed where it is dropped, as every root was before O230
@@ -42,14 +44,15 @@ pub const KEPT_ROOT_MOST: usize = STEP_COPY_KEPT_MOST;
 
 /// The room a thread keeps for its pages' chunk roots, which any thread gives a root back to (O230)
 struct RootHome {
-    /// Its emptied buffers by the size class each holds, within the bounds an encode step's copies keep
+    /// Its emptied buffers by the size class each holds, no buffer past the most an encode step's copies keep and no
+    /// more than [`KEPT_ROOTS_BYTES`] together (O232)
     kept: Mutex<KeptCopies>,
 }
 
 std::thread_local! {
     /// The room this thread keeps for its pages' chunk roots (O230)
     static ROOT_HOME: Arc<RootHome> = Arc::new(RootHome {
-        kept: Mutex::new(KeptCopies::new()),
+        kept: Mutex::new(KeptCopies::new(KEPT_ROOTS_BYTES)),
     });
 }
 

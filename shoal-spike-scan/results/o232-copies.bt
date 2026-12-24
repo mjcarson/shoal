@@ -1,0 +1,28 @@
+// O232: how many of an encode step's copies a shard makes afresh rather than takes from the room its thread keeps
+// (docs/src/appendix/optimizations.md, O232). A copy taken from the room allocates nothing; one made afresh is an
+// AlignedVec of its size class's room, which the mimalloc crate asks of mi_malloc_aligned with AlignedVec's
+// alignment of 16. A kibibyte row's one-row partition is a copy of about 1,075 bytes, whose class's room is 1,280
+// (serializer.rs's class_room), so each call of 1,280 bytes at 16 on the shard's cpu is a copy made afresh.
+//
+// The probe is on the program's file, so it can be attached before the program starts; it counts every process of
+// that program on the cpu named.
+//
+// $1 the shard's cpu, $2 the program's path, which the probe is attached to.
+//
+// Every 250 ms a line `T <ns>` (the monotonic clock, which the harness stamps each run's start and end by) and then
+// the count since the last line, emptied after:
+//
+//   @made: <calls>
+
+uprobe:$2:mi_malloc_aligned
+/cpu == $1 && arg0 == 1280 && arg1 == 16/
+{
+    @made = count();
+}
+
+interval:ms:250
+{
+    printf("T %lld\n", nsecs);
+    print(@made);
+    clear(@made);
+}
