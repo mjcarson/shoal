@@ -84,10 +84,20 @@ the record is [README.md](README.md)):
 
 The gate opened, and step 3 was built: 535863a2, `KeptRoot` (`shoal-core/src/server/tables/walk/kept_roots.rs`).
 
+**Side B moved to 44fa9d44 before any round.** The A/B's first quick pass (`target/lab/o230-ab/captures-quick-535863a2`)
+found 535863a2's side still freeing the roots' block size across threads as side A did. One round of 535863a2
+traced with frame pointers (`../shoal-benchmarks/shoal-spike-scan/results/o230/side-b-frees`) named why: a root was
+reserved at its size in line, which counts only its rows' archived shapes, so a chunk of the lab's kibibyte rows
+held out of line asked for a few kibibytes. rkyv grew it a doubling at a time to 64 KiB (75 MiB of pages retired a
+second), and it went home filed under the step's class, which no root asked for again. A thread's room filled to
+its bound and refused every root after it. 44fa9d44 reserves a root at what its rows hold, up to a step's bytes
+(`Gathering::root_room`), and takes the smallest kept room that holds it. Its quick pass emptied none of that
+block size. The predictions below were written for 535863a2 and stand for 44fa9d44 unchanged.
+
 ## The A/B
 
 M24's exit harness in its pace sweep with sides (`AB_ORDER="A B"`, `PACE_ONLY=1`, `ALLOC=node`), four rounds, the order
-of the sides rotated by round. Side A is b682c74d (the tree before O230's code), side B 535863a2. Each is built
+of the sides rotated by round. Side A is b682c74d (the tree before O230's code), side B 44fa9d44. Each is built
 with znver1 and one codegen unit, with no frame pointers. The arms are `none` and `p25` (traced by
 `o180-alloc.bt`, counted by `perf stat`) and `p25f` (traced by `o230-frees.bt`, its block sizes read and its
 stacks not), and the control, the cell alone.
