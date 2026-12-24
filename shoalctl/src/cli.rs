@@ -19,6 +19,9 @@
 //! so it is opened with the section's own. `--read-only` refuses every write whatever they say, and
 //! nothing here lifts a `read_only` they give ([`crate::guard`]).
 //!
+//! `-e` and `-f` run statements with no UI at all ([`crate::script`]): their rows go to stdout, what each write did and what went
+//! wrong to stderr, and the process exits 1 at the first that fails. So a query can be run by a shell script, cron or CI.
+//!
 //! A program with commands of its own takes [`TuiArgs`] as one of them and hands it to [`run`],
 //! as the TMDB dataset loader does with its `tui`
 //! ([F54](../../docs/src/features/tmdb-dataset-deployment.md)).
@@ -30,18 +33,22 @@ use shoal::traits::QuerySupport;
 use shoaladm::cli::ProjectArgs;
 use shoaladm::config::{self, Config};
 use shoaladm::deploy::Deployment;
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::sync::watch;
 
+use crate::guard::{Access, WriteKind};
 use crate::history::{History, Place};
 use crate::log;
 use crate::saved::Files;
+use crate::script::{self, Halt, Script, Shown, Streams};
 use crate::settings::SettingsFile;
 
 /// The address the terminal UI connects to when nothing names a cluster
 pub const DEFAULT_ADDR: &str = "127.0.0.1:12000";
 
-/// Query a Shoal database in a terminal
+/// Query a Shoal database in a terminal, or from a script with -e or -f
 #[derive(Parser, Debug)]
 #[command(author, version, about)]
 pub struct Cli {
@@ -53,7 +60,7 @@ pub struct Cli {
     pub tui: TuiArgs,
 }
 
-/// Where the terminal UI connects
+/// Where the terminal UI connects, or the statements to run in its place
 #[derive(Args, Debug, Clone, Default)]
 pub struct TuiArgs {
     /// A node to connect to as nobody, without credentials; 127.0.0.1:12000 when nothing names a cluster
@@ -65,6 +72,46 @@ pub struct TuiArgs {
     /// Refuse every write, whatever the config says
     #[clap(long)]
     pub read_only: bool,
+    /// Run these statements, a `;` between each, and exit without opening the UI; may be given more than once
+    #[clap(long, short, value_name = "STATEMENTS", allow_hyphen_values = true, conflicts_with = "file")]
+    pub execute: Vec<String>,
+    /// Run the statements of a file, or of stdin for `-`, and exit without opening the UI
+    #[clap(long, short, value_name = "FILE")]
+    pub file: Option<PathBuf>,
+    /// What the rows of `-e` and `-f` are written as; a table to a terminal and CSV to anything else if not given
+    #[clap(long, value_enum)]
+    pub format: Option<Shown>,
+}
+
+impl TuiArgs {
+    /// Read the statements that are to be run in place of opening the UI, if any are
+    ///
+    /// # Errors
+    ///
+    /// When their file cannot be read, or one does not parse, naming its line.
+    pub fn script<S: QuerySupport>(&self) -> Result<Option<Script>, String> {
+        let texts = match &self.file {
+            Some(path) => {
+                let name = path.display().to_string();
+                // a file of that very name is still reached as `./-`
+                let read = match name.as_str() {
+                    "-" => std::io::read_to_string(std::io::stdin()),
+                    _ => std::fs::read_to_string(path),
+                };
+                let place = if name == "-" { "stdin".to_owned() } else { name };
+                let text = read.map_err(|error| format!("{place}: {error}"))?;
+                vec![(place, text)]
+            }
+            None if self.execute.is_empty() => return Ok(None),
+            // each is told from the others where there are several
+            None => {
+                let many = self.execute.len() > 1;
+                let place = |at: usize| if many { format!("-e {}", at + 1) } else { "-e".to_owned() };
+                self.execute.iter().enumerate().map(|(at, text)| (place(at), text.clone())).collect()
+            }
+        };
+        Script::parse::<S>(&texts).map(Some).map_err(|failure| failure.to_string())
+    }
 }
 
 /// Run a terminal UI for a schema, reading where to connect from the process arguments
@@ -134,7 +181,69 @@ where
     runtime.block_on(main::<S>())
 }
 
-/// Open the terminal UI for a schema where the arguments say
+/// Run a script with no UI, its rows on stdout and everything else on stderr
+///
+/// # Arguments
+///
+/// * `shoal` - The client to run it through
+/// * `access` - Whether it may write
+/// * `script` - The script
+/// * `format` - What its rows are written as, if that was said
+///
+/// # Errors
+///
+/// What to say of why it did not run to its end, which is nothing where whatever read its rows had enough.
+async fn run_script<S>(shoal: &Shoal<S>, access: &Access, script: &Script, format: Option<Shown>) -> Result<(), String>
+where
+    S: QuerySupport + Send + Sync + 'static,
+    S::TableNames: Send,
+    S::QueryKinds: Send,
+    S::ResponseKinds: Send,
+    <S::ResponseKinds as Archive>::Archived: Send
+        + rkyv::Deserialize<
+            S::ResponseKinds,
+            rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>,
+        >,
+    for<'a> <<S as QuerySupport>::ResponseKinds as Archive>::Archived: rkyv::bytecheck::CheckBytes<
+            rkyv::rancor::Strategy<
+                rkyv::validation::Validator<
+                    rkyv::validation::archive::ArchiveValidator<'a>,
+                    rkyv::validation::shared::SharedValidator,
+                >,
+                rkyv::rancor::Error,
+            >,
+        >,
+{
+    // naming a write here is what a second Enter is in the UI, but a read-only session takes none of it
+    if script.writes() > 0 {
+        access.check(WriteKind::Script).map_err(|refused| refused.to_string())?;
+    }
+    let shown = format.unwrap_or_else(|| Shown::unless_told(std::io::stdout().is_terminal()));
+    // nothing asks it to stop: a key that interrupts it ends the process
+    let (_asks, stop) = watch::channel(false);
+    match script::run(shoal, script, shown, &mut Streams::default(), stop).await {
+        Ok(()) => Ok(()),
+        Err(Halt::Failed(failure)) => Err(failure.to_string()),
+        Err(Halt::Closed | Halt::Stopped) => Err(String::new()),
+    }
+}
+
+/// End the process as a failed command does, saying why on stderr if there is anything to say
+///
+/// # Arguments
+///
+/// * `why` - Why
+fn fail(why: &str) -> ! {
+    if !why.is_empty() {
+        // with stderr closed there is nobody to tell
+        let _ = writeln!(std::io::stderr(), "{why}");
+    }
+    std::process::exit(1)
+}
+
+/// Open the terminal UI for a schema where the arguments say, or run the statements they hold in its place
+///
+/// A script that does not run to its end ends the process, with a status of 1.
 ///
 /// # Arguments
 ///
@@ -165,6 +274,13 @@ where
             >,
         >,
 {
+    // the statements are read first, and a format for rows that nothing will write is refused
+    let script = match args.script::<S>() {
+        Ok(None) if args.format.is_some() => fail("--format is of the rows of -e or -f, and neither was given"),
+        Ok(script) => script,
+        // a statement that does not parse needs no node to say so
+        Err(why) => fail(&why),
+    };
     // a setting that means nothing is refused before anything is connected to
     let settings = SettingsFile::load()?;
     // an address is no cluster; anything else is a deployed one, or the default address when nothing names one
@@ -181,12 +297,7 @@ where
     }
     // log before anything is connected to, so why a connection failed is in it
     let log = log::start(settings.log_level);
-    // the queries run before are the cluster's, or the address's where that is all there is to go by
     let addr = args.addr.as_deref().unwrap_or(DEFAULT_ADDR);
-    let place = cluster.map_or(Place::Address(addr), Place::Cluster);
-    let history = History::open(place, settings.history);
-    // and so are the queries the user saved, a project's being in the directory its inventory would be
-    let files = Files::open(place, project.dir().map_err(|error| error.to_string()));
     // a deployed cluster is connected to as its admin, and an address as nobody
     let shoal = match &deployment {
         Some(deployment) => {
@@ -195,6 +306,17 @@ where
         }
         None => connect::<S>(addr).await?,
     };
+    if let Some(script) = script {
+        let ran = run_script(&shoal, &settings.access, &script, args.format).await;
+        // what is still to be logged is written before the process ends
+        drop(log);
+        return ran.map_err(|why| fail(&why));
+    }
+    // the queries run before are the cluster's, or the address's where that is all there is to go by
+    let place = cluster.map_or(Place::Address(addr), Place::Cluster);
+    let history = History::open(place, settings.history);
+    // and so are the queries the user saved, a project's being in the directory its inventory would be
+    let files = Files::open(place, project.dir().map_err(|error| error.to_string()));
     crate::run_with(shoal, settings, &log, history, files).await
 }
 
@@ -282,5 +404,15 @@ mod tests {
         }
         // it takes no value, so it cannot be used to lift a config's setting
         assert!(parse(&["--read-only=false"]).is_err());
+    }
+
+    /// Statements come from `-e`, as often as it is given, or from a file, and never from both
+    #[test]
+    fn statements_come_from_one_place() {
+        let tui = parse(&["-e", "SCAN Movie", "-e", "-- none", "--format", "ndjson"]).unwrap().tui;
+        assert_eq!((tui.execute.len(), tui.file, tui.format), (2, None, Some(Shown::Ndjson)));
+        assert_eq!(parse(&["-f", "-"]).unwrap().tui.file, Some(PathBuf::from("-")));
+        assert!(parse(&["-e", "SCAN Movie", "-f", "a.shql"]).is_err());
+        assert!(parse(&["-f", "a.shql", "--format", "xml"]).is_err());
     }
 }

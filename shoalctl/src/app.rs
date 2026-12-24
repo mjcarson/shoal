@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::AppEvent;
 use crate::components::{
-    CompletionMenu, DeleteKeys, Drill, ErrorBar, ExportKeys, Folded, FoldedSlot, HelpOverlay, HistorySearch, ListingState, Opened, Preview, PreviewKeys, PromptKeys, QueryError, RowsAs, SaveKeys, SavePrompt, SavedKeys, SavedList, ScanRead, Sidebar, SidebarKeys, Statement, StatusBar, Tab, TabContent, TabKind,
+    CompletionMenu, DeleteKeys, Drill, ErrorBar, ExportKeys, Folded, FoldedSlot, HelpOverlay, HistorySearch, ListingState, Opened, Preview, PreviewKeys, PromptKeys, QueryError, RowsAs, SaveKeys, SavePrompt, SavedKeys, SavedList, ScanRead, Sidebar, SidebarKeys, Sourced, Statement, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState, UploadKeys,
 };
 use crate::guard::{Access, WriteKind};
@@ -99,13 +99,15 @@ enum Over {
 ///
 /// * `kind` - What the write was
 /// * `table` - The table it was to
-fn outcome(kind: WriteKind, table: &str) -> String {
+pub(crate) fn outcome(kind: WriteKind, table: &str) -> String {
     match kind {
         WriteKind::Insert => format!("inserted one row into {table}"),
         WriteKind::Update => format!("updated one row of {table}"),
         WriteKind::Delete => format!("deleted one row of {table}"),
-        // no other write is sent from the query box
-        WriteKind::Upload | WriteKind::DeleteObject | WriteKind::Operation => format!("the {} was done", kind.name()),
+        // no other write is of one row
+        WriteKind::Upload | WriteKind::DeleteObject | WriteKind::Operation | WriteKind::Script => {
+            format!("the {} was done", kind.name())
+        }
     }
 }
 
@@ -1534,6 +1536,34 @@ where
         }
     }
 
+    /// Run the file a tab's `SOURCE` names, or preview it where it writes
+    ///
+    /// # Arguments
+    ///
+    /// * `tab_id` - The tab
+    /// * `alive` - The flag of the read
+    /// * `read` - The file's statements, or why there are none to run
+    fn handle_script_read(
+        &mut self,
+        tab_id: Uuid,
+        alive: &Arc<std::sync::atomic::AtomicBool>,
+        read: Result<Sourced, String>,
+    ) {
+        let active = self.tabs.get_active().is_some_and(|tab| tab.id == tab_id);
+        // a file read for a query the tab has since replaced or stopped is not run
+        let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id && tab.runs(alive)) else {
+            return;
+        };
+        let previewed = tab.settle_source(read, &self.shoal, &self.app_tx, &self.access);
+        // it is sent from the query box, where one opened from elsewhere may not be
+        if previewed && active && !self.query_focused && self.over.is_none() && !self.sidebar_focused {
+            self.focus_query();
+            if let Some(tab) = self.tabs.get_active_mut() {
+                tab.completion.close();
+            }
+        }
+    }
+
     /// Count pages of a tab's scan that handed out no row
     ///
     /// # Arguments
@@ -2047,6 +2077,12 @@ where
                     tab.settle_gathered(&self.access, sent, outcome);
                 }
             }
+            AppEvent::ScriptRead { tab_id, alive, read } => self.handle_script_read(tab_id, &alive, read),
+            AppEvent::ScriptEnded { tab_id, alive, ended } => {
+                if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id && tab.runs(&alive)) {
+                    tab.end_script(ended);
+                }
+            }
             AppEvent::SavedRead { sent, read } => self.handle_saved_read(sent, read),
             AppEvent::SavedWritten { sent, outcome } => self.handle_saved_written(sent, outcome),
             AppEvent::Transferred { id, outcome } => self.transfers.settle(id, outcome),
@@ -2078,6 +2114,9 @@ where
         }
         // what an answer ended is kept
         self.remember();
+        // a script's text is taken once a frame, however much of it there is
+        let height = usize::from(self.tabs.viewport_height);
+        self.tabs.tabs.iter_mut().for_each(|tab| tab.follow_script(height));
         // the trees show what the uploads and the deletes have done by now, an end's last among it
         self.follow_writes();
         // and what was waited for on the way out may be over

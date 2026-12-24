@@ -19,14 +19,14 @@ use shoal::shared::identity::{BucketId, NodeId};
 use shoal::shared::placement::TABLET_COUNT;
 use shoal::shared::protocol::read::ReadLevel;
 use shoal::shared::protocol::scan::TabletSet;
-use shoal::shared::queries::AggregateColumn;
 use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole, ParsedSelect, ParsedWrite, TypeValidator, WriteField};
 use shoal::traits::QuerySupport;
 use std::collections::HashMap;
 use std::marker::PhantomData;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::AbortHandle;
 use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
@@ -40,6 +40,7 @@ use crate::history::{self, Ended, History, How};
 use crate::images::{Drawn, Images};
 use crate::keymap::Action;
 use crate::log::LogLines;
+use crate::script::{self, Halt, Script, Shown, Transcript};
 use crate::tasks;
 use crate::uploads::{self, Gathered, Upload};
 use shoaladm::cluster::{ClusterAction, ClusterModel, Follow};
@@ -102,6 +103,7 @@ pub use typed::TypedText;
 pub use upload::{UploadKeys, UploadPreview, UploadPrompt};
 pub use value::ValueEditor;
 pub(crate) use browser::{counted, cut_start};
+pub(crate) use grid::{drawn_chars, pad, read_value};
 pub(crate) use preview::refusal;
 pub(crate) use progress::{count, grouped};
 pub(crate) use running::{spinner, time as time_taken};
@@ -172,6 +174,8 @@ pub struct ScanView {
     following: bool,
     /// Whether it is an aggregate's, which reads on to its end without being asked for more
     totals: bool,
+    /// What asks a script to stop. Its task is never dropped, since that would lose what became of a write it sent
+    halts: Option<Arc<watch::Sender<bool>>>,
 }
 
 /// What a scan's task read since it last said so
@@ -255,6 +259,10 @@ impl ScanView {
         // a task that has ended is left as it is
         if let Some(task) = self.task.take() {
             task.abort();
+        }
+        // a script ends once the write it is at is answered, if it is at one
+        if let Some(halts) = self.halts.take() {
+            halts.send_replace(true);
         }
     }
 
@@ -1083,6 +1091,28 @@ struct Recalled {
     draft: String,
 }
 
+/// A file of statements that was read for a `SOURCE`
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sourced {
+    /// The `SOURCE` it was read for, as the query box held it
+    pub query: String,
+    /// The file, as it is named in the script's failures
+    pub name: String,
+    /// Its statements as they were read, which are what is run whatever becomes of the file
+    pub script: Arc<Script>,
+}
+
+/// The script a tab ran last, while what came of it is shown
+#[derive(Debug, Clone)]
+struct Ran {
+    /// The file it was read from
+    name: String,
+    /// What came of it so far
+    transcript: Transcript,
+    /// Whether it is running
+    running: bool,
+}
+
 /// A single tab in the application
 #[derive(Debug, Clone)]
 pub struct Tab<S: QuerySupport> {
@@ -1115,6 +1145,10 @@ pub struct Tab<S: QuerySupport> {
     /// The write previewed last, sent by a second `Enter` and forgotten by `Esc` or any edit
     /// ([F172](../../../docs/src/features/shql-writes.md))
     pub preview: Option<ParsedWrite>,
+    /// The file of statements previewed last, one of which writes, sent and forgotten as a write is
+    pub script_preview: Option<Sourced>,
+    /// The script whose transcript `content` is, if it is one's
+    ran_script: Option<Ran>,
     /// The row being filled in to be inserted, drawn over the rows, if one is
     pub form: Option<Form>,
     /// The writes of its rows previewed last, sent by a second `Enter` and forgotten by `Esc`: the updates its staged
@@ -1167,12 +1201,13 @@ impl<S: QuerySupport> Tab<S> {
         self.count_run(rows.len() as u64);
         self.end_run(How::Done);
         // the table's fields say which columns are a row's key
-        let mut grid = Grid::of_table(headers, S::table_fields(table)).named(table).described(S::table_columns(table));
+        let mut grid = Grid::of_rows::<S, _>(table, headers);
         grid.push(rows);
         // the rows after these are read as many at a time
         grid.limit = self.scan.limit;
         self.put_up(grid);
         self.browser = None;
+        self.ran_script = None;
         // no scan's page may be added to these
         self.opening = None;
         self.waiting = false;
@@ -1222,7 +1257,8 @@ impl<S: QuerySupport> Tab<S> {
     #[must_use]
     pub fn detail_area(&self) -> Option<Rect> {
         // a preview or a row being filled in is over both
-        let covered = self.preview.is_some() || self.rows_preview.is_some() || self.form.is_some();
+        let covered =
+            self.preview.is_some() || self.script_preview.is_some() || self.rows_preview.is_some() || self.form.is_some();
         self.grid.as_ref().filter(|_| !covered)?.detail_area()
     }
 
@@ -1241,6 +1277,7 @@ impl<S: QuerySupport> Tab<S> {
         self.writing = None;
         self.cancelled = None;
         self.scan = ScanView::default();
+        self.ran_script = None;
         self.content = text;
         self.scroll_y = 0;
         self.scroll_x = 0;
@@ -1254,22 +1291,7 @@ impl<S: QuerySupport> Tab<S> {
     ///
     /// * `scan` - The scan, as SHQL bound it
     pub fn open_scan(&mut self, scan: &shoal::shared::queries::ShqlScan) {
-        // an aggregate's columns are its statement's, a scan's of rows its table's fields
-        let grid = match &scan.aggregate {
-            // by group its rows are its groups', their value first
-            Some(aggregate) if aggregate.group.as_ref().is_some_and(|ask| ask.by.is_some()) => {
-                let counts = aggregate.columns.iter().position(|column| *column == AggregateColumn::Count);
-                // what the groups' values are goes by the type of the field they are of
-                let field = aggregate.headings.first();
-                let info = S::table_columns(scan.table_name)
-                    .and_then(|columns| columns.into_iter().find(|info| Some(info.name) == field.map(String::as_str)));
-                Grid::of_groups(&aggregate.headings).counted(counts, info.as_ref())
-            }
-            Some(aggregate) => Grid::of_aggregate(&aggregate.headings),
-            None => Grid::of_table(&scan.headers, S::table_fields(scan.table_name))
-                .named(scan.table_name)
-                .described(S::table_columns(scan.table_name)),
-        };
+        let grid = Grid::of_scan::<S>(scan);
         self.open(grid, format!("scanning {}...", scan.table_name), scan.limit);
         self.scan.totals = scan.aggregate.is_some();
         // it reads every tablet, so what is left of it can be told
@@ -1504,9 +1526,7 @@ impl<S: QuerySupport> Tab<S> {
     ///
     /// * `ordered` - The scan, as SHQL bound it
     pub fn open_ordered(&mut self, ordered: &shoal::shared::queries::ShqlOrdered) {
-        let grid = Grid::of_table(&ordered.headers, S::table_fields(ordered.table_name))
-            .named(ordered.table_name)
-            .described(S::table_columns(ordered.table_name));
+        let grid = Grid::of_rows::<S, _>(ordered.table_name, &ordered.headers);
         self.open(grid, format!("reading {} in order...", ordered.table_name), ordered.limit);
     }
 
@@ -1535,6 +1555,7 @@ impl<S: QuerySupport> Tab<S> {
         self.scan = ScanView::started();
         self.waiting = true;
         self.cancelled = None;
+        self.ran_script = None;
         self.content = waiting;
         self.error = None;
         self.scroll_y = 0;
@@ -1612,6 +1633,7 @@ impl<S: QuerySupport> Tab<S> {
     fn clear_error(&mut self) {
         self.error = None;
         self.preview = None;
+        self.script_preview = None;
         self.recalled = None;
     }
 
@@ -1724,18 +1746,28 @@ impl<S: QuerySupport> Tab<S> {
         }
         // how long it was waited for, which a scan waiting for its reader was not
         let after = self.elapsed().map_or_else(String::new, |ran| format!(" after {}", running::time(ran)));
+        let script = self.ran_script.as_ref().filter(|ran| ran.running);
         let what = match self.waiting {
             true => self.content.trim_end_matches('.').to_owned(),
+            false if let Some(ran) = script => ran.name.clone(),
             false if self.browser.is_some() => "the listing".to_owned(),
             false => "the scan".to_owned(),
         };
         let said = match self.writing {
+            // no later statement is sent, and the one it was at may be a write
+            Some(WriteKind::Script) => {
+                format!("{what} was cancelled{after}: the statement it was at may still be applied, and none after it is sent")
+            }
             Some(kind) => format!("stopped waiting{after}: the {} may still be applied", kind.name()),
             None => format!("{what} was cancelled{after}"),
         };
         self.halt();
-        // a tab with no rows says it where they would be
-        if self.grid.is_none() && self.browser.is_none() {
+        // what a script came to is left up, with this under it
+        if let Some(ran) = &mut self.ran_script {
+            ran.running = false;
+            ran.transcript.add(&said);
+        } else if self.grid.is_none() && self.browser.is_none() {
+            // a tab with no rows says it where they would be
             self.content.clone_from(&said);
         }
         self.cancelled = Some(said);
@@ -2010,24 +2042,18 @@ impl<S: QuerySupport> Tab<S> {
     ///
     /// When there are none, or their statement cannot be run again.
     fn export_source(&self) -> Result<(Source<S>, Vec<Field>), String> {
-        // each column, and what judges its values where it is a table's field
-        let fields = |grid: &Grid| -> Vec<Field> {
-            let judge = |name: &str| S::table_field_validator(grid.table.as_deref()?, name);
-            let columns = grid.columns.iter();
-            columns.map(|it| Field { name: it.name.clone(), written: it.written, validator: judge(&it.name) }).collect()
-        };
         if let Some(browser) = &self.browser {
-            return Ok((Source::again(&format!("LIST {}", browser.name()))?, fields(&Grid::of_listing())));
+            return Ok((Source::again(&format!("LIST {}", browser.name()))?, Grid::of_listing().fields::<S>()));
         }
         let grid = self.grid.as_ref().ok_or("there are no rows to export")?;
         if self.fresh() {
             // a row that was deleted since is still drawn, and is no row any more
             let numbered = (grid.first()..).zip(&grid.rows);
             let rows = numbered.filter(|(number, _)| !grid.deletes.deleted(*number)).map(|(_, row)| row.clone()).collect();
-            return Ok((Source::Held(rows), fields(grid)));
+            return Ok((Source::Held(rows), grid.fields::<S>()));
         }
         let statement = grid.statement.as_deref().ok_or("what these rows answered is not known, so they cannot be read again")?;
-        Ok((Source::again(statement)?, fields(grid)))
+        Ok((Source::again(statement)?, grid.fields::<S>()))
     }
 
     /// Whether `Esc` over the rows has neither a selection to drop nor another way of showing them to leave
@@ -2051,6 +2077,8 @@ impl<S: QuerySupport> Tab<S> {
         // rows are an earlier query's until a page of this one's is shown
         let earlier = self.scan.pages == 0 && (self.grid.is_some() || self.browser.is_some());
         match (&self.cancelled, self.elapsed()) {
+            // what a script came to is up to the statement that failed
+            _ if self.error.is_some() && self.ran_script.is_some() => "Results (failed)".to_owned(),
             // an error is about the query in the box, which the rows do not answer
             _ if self.error.is_some() => "Results (stale)".to_owned(),
             (Some(cancelled), _) if earlier => format!("Results (stale: {cancelled})"),
@@ -2060,6 +2088,7 @@ impl<S: QuerySupport> Tab<S> {
                 let sending = self.sending().filter(|_| self.scan.since.is_none()).map(|(_, said)| said);
                 let paging = match self.browser {
                     Some(_) => "reading the listing...",
+                    None if let Some(ran) = &self.ran_script => &format!("running {}...", ran.name),
                     // an aggregate is waited for to its end, and not a page at a time
                     None if self.scan.totals => "reading the table...",
                     None => "reading the next page...",
@@ -2220,6 +2249,49 @@ impl<S: QuerySupport> Tab<S> {
         Some(grid.summary()?.line(&loaded, width))
     }
 
+    /// Show what a script came to since the last frame, its last line kept in view while it was
+    ///
+    /// # Arguments
+    ///
+    /// * `height` - The lines the pane shows
+    pub(crate) fn follow_script(&mut self, height: usize) {
+        let Some((text, dropped)) = self.ran_script.as_ref().and_then(|ran| ran.transcript.take()) else { return };
+        let furthest = |text: &str| text.lines().count().saturating_sub(height);
+        let following = self.scroll_y >= furthest(&self.content);
+        self.scroll_y = match following {
+            true => furthest(&text),
+            // a reader who scrolled up is left at the lines they are on, as those above are let go of
+            false => self.scroll_y.saturating_sub(dropped),
+        };
+        self.content = text;
+    }
+
+    /// Show that a script ran to its end, or what stopped it, under what it came to
+    ///
+    /// # Arguments
+    ///
+    /// * `ended` - Why it stopped, if it did not run to its end
+    pub(crate) fn end_script(&mut self, ended: Result<(), String>) {
+        let Some(ran) = &mut self.ran_script else { return };
+        ran.running = false;
+        match ended {
+            Ok(()) => {
+                self.end_run(How::Done);
+                self.scan = ScanView::default();
+                self.writing = None;
+            }
+            Err(why) => {
+                // the text has the statement too, and the box and the history the line that says where and why
+                ran.transcript.add(&why);
+                let why = why.lines().next().unwrap_or_default().to_owned();
+                self.end_run(How::Failed(why.clone()));
+                self.writing = None;
+                self.halt();
+                self.error = Some(QueryError::plain(why));
+            }
+        }
+    }
+
     /// Whether nothing was typed or run here yet, so that a statement run here loses nothing
     #[must_use]
     pub fn untouched(&self) -> bool {
@@ -2238,7 +2310,7 @@ impl<S: QuerySupport> Tab<S> {
     /// Whether a write or an operation is previewed here, for the next `Enter` to send
     #[must_use]
     pub fn previewing(&self) -> bool {
-        self.preview.is_some() || self.cluster.pending.is_some()
+        self.preview.is_some() || self.script_preview.is_some() || self.cluster.pending.is_some()
     }
 
     /// Whether a cell of this tab's rows is being edited
@@ -2611,6 +2683,8 @@ where
             waiting: false,
             cancelled: None,
             preview: None,
+            script_preview: None,
+            ran_script: None,
             form: None,
             rows_preview: None,
             preview_scroll: 0,
@@ -3021,6 +3095,8 @@ where
                 let pages = run_scan::<S>(pager, scan);
                 self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
             }
+            // a file is read, and then run at once if nothing in it writes
+            Statement::Source(path) => self.submit_source(path, shoal, app_tx, access),
             Statement::Get(query) => {
                 // run it off the loop, which draws and takes keys meanwhile
                 let table = S::query_table_name(&query).to_string();
@@ -3058,10 +3134,11 @@ where
     {
         // say what is being done as it is waited for
         let table = write.table().name.clone();
-        let (kind, waiting) = match &write {
-            ParsedWrite::Insert(_) => (WriteKind::Insert, format!("inserting into {table}...")),
-            ParsedWrite::Update(_) => (WriteKind::Update, format!("updating {table}...")),
-            ParsedWrite::Delete(_) => (WriteKind::Delete, format!("deleting from {table}...")),
+        let kind = WriteKind::of(&write);
+        let waiting = match &write {
+            ParsedWrite::Insert(_) => format!("inserting into {table}..."),
+            ParsedWrite::Update(_) => format!("updating {table}..."),
+            ParsedWrite::Delete(_) => format!("deleting from {table}..."),
         };
         match guard::enter(access, kind, &mut self.preview, write) {
             Ok(Step::Send(_)) => {
@@ -3079,6 +3156,158 @@ where
             // the statement is left as it was typed, under what refused it
             Err(refused) => self.error = Some(QueryError::plain(refused.to_string())),
         }
+    }
+
+    /// Take a `SOURCE`: run the script that is previewed, or read the file it names
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - The file
+    /// * `shoal` - The client to run it through
+    /// * `app_tx` - Where the file's statements, or what came of them, go
+    /// * `access` - Whether the session may write
+    fn submit_source(
+        &mut self,
+        path: PathBuf,
+        shoal: &Arc<Shoal<S>>,
+        app_tx: &AsyncSender<AppEvent<S>>,
+        access: &Access,
+    ) where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+    {
+        // what was previewed is what is sent, so the file is not read again
+        if let Some(sourced) = self.script_preview.clone().filter(|sourced| sourced.query == self.query) {
+            self.enter_script(sourced, shoal, app_tx, access);
+            return;
+        }
+        let name = path.display().to_string();
+        self.wait(format!("reading {name}..."));
+        // what posts its statements, or why there are none
+        let (tab_id, alive, app_tx) = (self.id, self.scan.alive.clone(), app_tx.clone());
+        let post = move |read| async move {
+            // with the UI gone there is nobody to tell
+            let _ = app_tx.send(AppEvent::ScriptRead { tab_id, alive, read }).await;
+        };
+        let (answered, query) = (post.clone(), self.query.clone());
+        let reading = async move {
+            let read = match tokio::fs::read_to_string(&path).await {
+                Ok(text) => Script::parse::<S>(&[(name.clone(), text)]).map_err(|failure| failure.to_string()),
+                Err(error) => Err(format!("{name}: {error}")),
+            };
+            answered(read.map(|script| Sourced { query, name, script: Arc::new(script) })).await;
+        };
+        self.scan.task = Some(tasks::spawn(reading, move |said| post(Err(said))));
+    }
+
+    /// Take the statements of the file a `SOURCE` names, returning whether they are previewed
+    ///
+    /// A script that only reads is run. One that writes is held as a write is, for a second `Enter`.
+    ///
+    /// # Arguments
+    ///
+    /// * `read` - The statements, or why there are none to run
+    /// * `shoal` - The client to run them through
+    /// * `app_tx` - Where what comes of them goes
+    /// * `access` - Whether the session may write
+    pub(crate) fn settle_source(
+        &mut self,
+        read: Result<Sourced, String>,
+        shoal: &Arc<Shoal<S>>,
+        app_tx: &AsyncSender<AppEvent<S>>,
+        access: &Access,
+    ) -> bool
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+    {
+        self.halt();
+        match read {
+            // the line says which statement, which the box has no room for under it
+            Err(why) => self.error = Some(QueryError::plain(why.lines().next().unwrap_or_default().to_owned())),
+            // the box holds something else by now, which is what the next Enter is of
+            Ok(sourced) if sourced.query != self.query => {}
+            Ok(sourced) if sourced.script.writes() == 0 => self.start_script(sourced, shoal, app_tx),
+            Ok(sourced) => self.enter_script(sourced, shoal, app_tx, access),
+        }
+        self.script_preview.is_some()
+    }
+
+    /// Enter a script that writes: preview it, or send the one previewed
+    ///
+    /// # Arguments
+    ///
+    /// * `sourced` - The script
+    /// * `shoal` - The client to run it through
+    /// * `app_tx` - Where what comes of it goes
+    /// * `access` - Whether the session may write
+    fn enter_script(
+        &mut self,
+        sourced: Sourced,
+        shoal: &Arc<Shoal<S>>,
+        app_tx: &AsyncSender<AppEvent<S>>,
+        access: &Access,
+    ) where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+    {
+        match guard::enter(access, WriteKind::Script, &mut self.script_preview, sourced) {
+            Ok(Step::Send(sourced)) => self.start_script(sourced, shoal, app_tx),
+            Ok(Step::Previewed) => {
+                self.error = None;
+                self.preview_scroll = 0;
+                self.completion.close();
+            }
+            Err(refused) => self.error = Some(QueryError::plain(refused.to_string())),
+        }
+    }
+
+    /// Run a script on a task of its own, what comes of it shown as text in place of whatever this tab showed
+    ///
+    /// # Arguments
+    ///
+    /// * `sourced` - The script
+    /// * `shoal` - The client to run it through
+    /// * `app_tx` - Where its end goes
+    fn start_script(&mut self, sourced: Sourced, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>)
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+    {
+        let Sourced { name, script, .. } = sourced;
+        self.wait(format!("running {name}..."));
+        // its text is shown as it comes, so no rows are left up until there is some
+        self.waiting = false;
+        self.grid = None;
+        self.browser = None;
+        self.export_prompt = None;
+        self.writing = (script.writes() > 0).then_some(WriteKind::Script);
+        self.begin_run();
+        let transcript = Transcript::default();
+        self.ran_script = Some(Ran { name, transcript: transcript.clone(), running: true });
+        // it is asked to stop rather than dropped, so its task is not kept
+        let (halts, stop) = watch::channel(false);
+        self.scan.halts = Some(Arc::new(halts));
+        let (tab_id, alive, app_tx) = (self.id, self.scan.alive.clone(), app_tx.clone());
+        let post = move |ended| async move {
+            // with the UI gone there is nobody to tell
+            let _ = app_tx.send(AppEvent::ScriptEnded { tab_id, alive, ended }).await;
+        };
+        let (answered, shoal, mut out) = (post.clone(), shoal.clone(), transcript);
+        let running = async move {
+            let ran = script::run(&shoal, &script, Shown::Table, &mut out, stop).await;
+            answered(match ran {
+                Err(Halt::Failed(failure)) => Err(failure.to_string()),
+                // one that was stopped is no longer this tab's, and a transcript is never closed
+                Ok(()) | Err(Halt::Stopped | Halt::Closed) => Ok(()),
+            })
+            .await;
+        };
+        tasks::spawn(running, move |said| post(Err(said)));
     }
 
     /// Enter this tab's staged edits: preview the `UPDATE`s they make, or send those previewed
@@ -4131,6 +4360,7 @@ where
             Action::ForgetPreview => {
                 if let Some(tab) = self.get_active_mut() {
                     tab.preview = None;
+                    tab.script_preview = None;
                     tab.rows_preview = None;
                     if let Some(browser) = &mut tab.browser {
                         browser.upload_preview = None;
@@ -4195,7 +4425,7 @@ where
             return;
         };
         // a preview is over the rows, and scrolls in their place, stopping at its last line as it is drawn
-        if tab.rows_preview.is_some() {
+        if tab.rows_preview.is_some() || tab.script_preview.is_some() {
             tab.preview_scroll = tab.preview_scroll.saturating_add_signed(isize::from(dy));
             return;
         }

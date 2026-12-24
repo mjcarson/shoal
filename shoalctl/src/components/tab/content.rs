@@ -14,7 +14,7 @@ use shoal::shared::queries::parser::{ParsedInsert, ParsedWrite};
 use shoal::traits::QuerySupport;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::{ExportPrompt, Tab};
+use super::{ExportPrompt, Sourced, Tab, count, grouped};
 
 /// Fold a line to a width, after a space where there is one to fold after
 ///
@@ -116,7 +116,12 @@ impl TabContent {
                 self.render_preview(frame, area, write);
                 return;
             }
-            // and so are the writes of its rows
+            // and so is a script that writes
+            if let Some(sourced) = &tab.script_preview {
+                tab.preview_scroll = self.render_script(frame, area, sourced, tab.preview_scroll);
+                return;
+            }
+            // and the writes of its rows
             if let Some(writes) = &tab.rows_preview {
                 tab.preview_scroll = self.render_writes(frame, area, writes, tab.preview_scroll);
                 return;
@@ -241,6 +246,44 @@ impl TabContent {
             // a string in a statement may hold lines of its own
             lines.extend(write.to_string().lines().map(str::to_owned));
         }
+        self.render_folded(frame, area, &lines, scroll)
+    }
+
+    /// Draw a script about to be sent, returning how far down it is scrolled
+    ///
+    /// # Arguments
+    ///
+    /// * `frame` - The frame to render to
+    /// * `area` - The area to render the content in
+    /// * `sourced` - The script
+    /// * `scroll` - How far down to scroll it, held to its last line
+    fn render_script(&self, frame: &mut Frame, area: Rect, sourced: &Sourced, scroll: usize) -> usize {
+        let pieces = sourced.script.pieces();
+        let (all, writes) = (count(pieces.len() as u64, "statement"), sourced.script.writes());
+        let s = if writes == 1 { "s" } else { "" };
+        let mut lines = vec![
+            "--- preview: Enter submits, Esc forgets ---".to_owned(),
+            String::new(),
+            format!("{} has {all}, {} of which write{s}: they run in order", sourced.name, grouped(writes as u64)),
+            "it stops at the first that fails, and what ran before that stays done".to_owned(),
+        ];
+        for piece in pieces {
+            // a statement may be written over several lines
+            lines.extend([String::new(), format!("line {}:", piece.line)]);
+            lines.extend(piece.text.lines().map(|line| line.trim_end().to_owned()));
+        }
+        self.render_folded(frame, area, &lines, scroll)
+    }
+
+    /// Draw the lines of a preview folded to the pane, returning how far down they are scrolled
+    ///
+    /// # Arguments
+    ///
+    /// * `frame` - The frame to render to
+    /// * `area` - The area to render the content in
+    /// * `lines` - The lines
+    /// * `scroll` - How far down to scroll them, held to their last line
+    fn render_folded(&self, frame: &mut Frame, area: Rect, lines: &[String], scroll: usize) -> usize {
         // fold each to the pane here, so how many lines that makes is known
         let (width, height) = (area.width.saturating_sub(2).max(1), area.height.saturating_sub(2));
         let mut lines: Vec<Line> = lines.iter().flat_map(|line| fold(line, usize::from(width))).collect();

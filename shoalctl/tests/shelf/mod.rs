@@ -235,6 +235,8 @@ pub struct Screen {
     pub terminal: Terminal<TestBackend>,
     /// The node
     pub node: Node,
+    /// The node's address, for a client of another kind
+    pub addr: String,
 }
 
 impl Screen {
@@ -258,7 +260,7 @@ impl Screen {
         let shoal = Shoal::<ShelfDbClient>::new(&addr).await.expect("failed to connect");
         let app = App::new(Arc::new(shoal));
         let terminal = Terminal::new(TestBackend::new(160, 40)).expect("a terminal in memory");
-        Screen { app, terminal, node }
+        Screen { app, terminal, node, addr }
     }
 
     /// The first tab

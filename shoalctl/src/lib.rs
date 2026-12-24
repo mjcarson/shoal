@@ -68,10 +68,13 @@ pub mod history;
 pub mod images;
 pub mod keymap;
 pub mod log;
+mod reads;
 mod same;
 pub mod saved;
+pub mod script;
 pub mod settings;
 mod source;
+pub mod table;
 pub mod tasks;
 pub mod transfers;
 pub mod uploads;
@@ -205,6 +208,24 @@ pub enum AppEvent<S: QuerySupport> {
         id: Uuid,
         /// Why it could not go on, if it could not
         outcome: Result<(), String>,
+    },
+    /// The file a `SOURCE` names was read, or why there is nothing in it to run
+    ScriptRead {
+        /// The tab
+        tab_id: Uuid,
+        /// The read's own flag, which tells it from what the tab has since begun
+        alive: Arc<std::sync::atomic::AtomicBool>,
+        /// Its statements, or why there are none
+        read: Result<components::Sourced, String>,
+    },
+    /// A script ran to its end, or stopped at a statement that failed
+    ScriptEnded {
+        /// The tab
+        tab_id: Uuid,
+        /// The script's own flag, which tells it from what the tab has since begun
+        alive: Arc<std::sync::atomic::AtomicBool>,
+        /// Why it stopped, if it did
+        ended: Result<(), String>,
     },
     /// What came of the update an edited row was sent
     EditOutcome {

@@ -2488,6 +2488,12 @@ cargo test -p shoalctl --lib exports
 cargo test -p shoalctl --test exports
 cargo test -p shoalctl --test exports_memory -- --nocapture   # prints the bytes held
 cargo test -p tmdb-dataset --test shoalctl_exports
+# statements run with no UI, and `SOURCE` (2026-12-24): where a script is split, a table's columns, what a command writes to each stream and
+# exits with (the test runs itself again as the command), and the loader's `tui -f` and `-e` on a node
+cargo test -p shoalctl --lib script
+cargo test -p shoalctl --lib table
+cargo test -p shoalctl --test script
+cargo test -p tmdb-dataset --test shoalctl_scripts
 # saved queries (2026-12-23): a user's own and a project's, run, saved and deleted, those that no longer parse, and their files
 cargo test -p shoalctl --test saved
 cargo test -p shoal-proto --features shql-complete,chrono --lib time::types

@@ -283,6 +283,8 @@ pub struct Session {
     pub shoal: Arc<Shoal<EditDbClient>>,
     /// The node
     pub node: Node,
+    /// The node's address, for a client in another process
+    pub addr: String,
 }
 
 impl Session {
@@ -320,7 +322,7 @@ impl Session {
         app.tabs.tabs[0].completion.close();
         app.query_focused = false;
         let terminal = Terminal::new(TestBackend::new(170, 40)).expect("a terminal in memory");
-        Session { app, terminal, shoal, node }
+        Session { app, terminal, shoal, node, addr }
     }
 
     /// Press a key

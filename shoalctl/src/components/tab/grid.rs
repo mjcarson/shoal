@@ -12,8 +12,9 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 use shoal::serde_json::Value;
-use shoal::shared::queries::ShqlList;
+use shoal::shared::queries::{AggregateColumn, ShqlList, ShqlScan};
 use shoal::shared::queries::parser::{self, ColumnInfo, FieldInfo, FieldRole};
+use shoal::traits::QuerySupport;
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
 use std::time::Instant;
@@ -28,6 +29,7 @@ use super::progress::{Progress, count, grouped};
 use super::summary::{Holds, Loaded, Summary};
 use super::value::ValueEditor;
 use crate::components::sidebar::described;
+use crate::exports::Field;
 use crate::keymap::Action;
 
 /// The most rows a scan's grid keeps, its earliest let go as later pages come
@@ -416,6 +418,48 @@ impl Grid {
         // an object is named by its path within its bucket
         let key = ShqlList::HEADERS.iter().position(|header| *header == "path").map(|path| vec![path]);
         Self::new(columns, key)
+    }
+
+    /// A grid of what a `SCAN` answers: a table's rows, or an aggregate's total
+    ///
+    /// # Arguments
+    ///
+    /// * `scan` - The scan, as SHQL bound it
+    #[must_use]
+    pub fn of_scan<S: QuerySupport>(scan: &ShqlScan) -> Self {
+        // an aggregate's columns are its statement's, a scan's of rows its table's fields
+        match &scan.aggregate {
+            // by group its rows are its groups', their value first
+            Some(aggregate) if aggregate.group.as_ref().is_some_and(|ask| ask.by.is_some()) => {
+                let counts = aggregate.columns.iter().position(|column| *column == AggregateColumn::Count);
+                // what the groups' values are goes by the type of the field they are of
+                let field = aggregate.headings.first();
+                let info = S::table_columns(scan.table_name)
+                    .and_then(|columns| columns.into_iter().find(|info| Some(info.name) == field.map(String::as_str)));
+                Self::of_groups(&aggregate.headings).counted(counts, info.as_ref())
+            }
+            Some(aggregate) => Self::of_aggregate(&aggregate.headings),
+            None => Self::of_rows::<S, _>(scan.table_name, &scan.headers),
+        }
+    }
+
+    /// A grid of rows of a table the schema describes, named for it
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table's name
+    /// * `headers` - The name of each column
+    #[must_use]
+    pub fn of_rows<S: QuerySupport, T: AsRef<str>>(table: &str, headers: &[T]) -> Self {
+        Self::of_table(headers, S::table_fields(table)).named(table).described(S::table_columns(table))
+    }
+
+    /// The columns, as what writes rows takes them, each with what judges its values where it is a table's field
+    #[must_use]
+    pub fn fields<S: QuerySupport>(&self) -> Vec<Field> {
+        let judge = |name: &str| S::table_field_validator(self.table.as_deref()?, name);
+        let columns = self.columns.iter();
+        columns.map(|it| Field { name: it.name.clone(), written: it.written, validator: judge(&it.name) }).collect()
     }
 
     /// Hold at most [`SCAN_VIEW_ROWS`] rows, letting the earliest go
@@ -1449,7 +1493,7 @@ pub(super) fn draw_typed(text: &str, cursor: usize, width: usize, colour: Color)
 ///
 /// * `raw` - The value as it arrived
 /// * `written` - How its column's values are written
-pub(super) fn read_value(raw: &str, written: Written) -> (CellKind, &str, bool) {
+pub(crate) fn read_value(raw: &str, written: Written) -> (CellKind, &str, bool) {
     match written {
         // bare text is never anything but text
         Written::Text => (CellKind::Text, raw, false),
@@ -1485,7 +1529,7 @@ pub(super) fn read_value(raw: &str, written: Written) -> (CellKind, &str, bool) 
 ///
 /// * `text` - The text
 /// * `quoted` - Whether it is the inside of a quoted string
-pub(super) fn drawn_chars(text: &str, quoted: bool) -> impl Iterator<Item = char> + '_ {
+pub(crate) fn drawn_chars(text: &str, quoted: bool) -> impl Iterator<Item = char> + '_ {
     let mut chars = text.chars().peekable();
     std::iter::from_fn(move || {
         let next = chars.next()?;
@@ -1566,7 +1610,7 @@ pub(super) fn cut(text: &str, quoted: bool, width: usize) -> String {
 /// * `text` - The value, no wider than the column
 /// * `width` - The column's width
 /// * `right` - Whether it is drawn against the right of its column
-pub(super) fn pad(text: String, width: usize, right: bool) -> String {
+pub(crate) fn pad(text: String, width: usize, right: bool) -> String {
     // measured as the terminal will draw it, so the next column starts where it should
     let spare = " ".repeat(width.saturating_sub(text.width()));
     if right { spare + &text } else { text + &spare }

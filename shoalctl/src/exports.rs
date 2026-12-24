@@ -11,17 +11,14 @@
 //! **The next page is asked for only once the last is written.** So what is held of a scan is what its client reads ahead and one
 //! page's bytes, however many rows there are.
 //!
-//! **A write is never run again.** Only a statement that reads is a [`Source`].
+//! **A write is never run again, nor a script.** Only a statement that reads is a [`Source`].
 
 use kanal::AsyncSender;
 use rkyv::Archive;
-use shoal::client::scans::{PageFacts, Scan};
-use shoal::client::{Errors, Shoal};
+use shoal::client::Shoal;
+use shoal::client::scans::PageFacts;
 use shoal::serde_json::{self, Value};
-use shoal::shared::aggregates::Partial;
-use shoal::shared::groups::Groups;
 use shoal::shared::placement::TABLET_COUNT;
-use shoal::shared::queries::{ShqlAggregate, ShqlScan};
 use shoal::shared::queries::parser::TypeValidator;
 use shoal::traits::QuerySupport;
 use std::io::ErrorKind;
@@ -32,13 +29,11 @@ use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 use crate::AppEvent;
-use crate::components::{Statement, Written, read_debug, refusal, written_key};
+use crate::components::{Statement, Written, read_debug};
 use crate::downloads::temporary;
+use crate::reads::{ROWS_AT_ONCE, RowSink, read_get, read_pages};
 use crate::tasks;
 use crate::transfers::{Progress, Started, Stop, Transfers, Way};
-
-/// How many of the rows an answer holds are written at a time, and how many are asked for at a time of an ordered scan
-const ROWS_AT_ONCE: usize = 1_000;
 
 /// What rows are written as
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -341,10 +336,12 @@ impl<S: QuerySupport> Source<S> {
     ///
     /// # Errors
     ///
-    /// When it no longer parses, or is a write.
+    /// When it no longer parses, or is a write or a script.
     pub fn again(statement: &str) -> Result<Self, String> {
         match Statement::parse(statement) {
-            Ok(Statement::Write(..)) => Err("a write is never run again to export what it answered".to_owned()),
+            Ok(Statement::Write(..) | Statement::Source(_)) => {
+                Err("a write or a script is never run again to export what it answered".to_owned())
+            }
             Ok(statement) => Ok(Source::Again(statement)),
             Err(error) => Err(error.to_string()),
         }
@@ -396,7 +393,9 @@ impl Sink {
         self.buffer.clear();
         Ok(())
     }
+}
 
+impl RowSink for Sink {
     /// Write some rows
     ///
     /// # Arguments
@@ -418,65 +417,9 @@ impl Sink {
     /// # Arguments
     ///
     /// * `facts` - What the page was
-    fn read(&self, facts: &PageFacts) {
+    fn read(&mut self, facts: &PageFacts) {
         let finished = facts.tablets.iter().filter(|tablet| tablet.next.is_none()).count();
         self.progress.settled.fetch_add(finished as u64, Ordering::Relaxed);
-    }
-
-    /// Write every page of a scan
-    ///
-    /// # Arguments
-    ///
-    /// * `running` - The scan, started
-    async fn pages<S>(&mut self, mut running: Scan<'_, S, Vec<String>>) -> Result<(), String>
-    where
-        S: QuerySupport + Send + Sync + 'static,
-    {
-        while let Some(page) = running.next_page_with_facts().await {
-            let (rows, facts) = page.map_err(|error| refusal(&error))?;
-            self.rows(&rows).await?;
-            self.read(&facts);
-        }
-        Ok(())
-    }
-
-    /// Fold an aggregate to its end and write its total
-    ///
-    /// # Arguments
-    ///
-    /// * `shoal` - The client to read through
-    /// * `scan` - The statement
-    /// * `aggregate` - What it asks
-    async fn total<S>(&mut self, shoal: &Shoal<S>, scan: ShqlScan, aggregate: &ShqlAggregate) -> Result<(), String>
-    where
-        S: QuerySupport + Send + Sync + 'static,
-    {
-        let said = |error: Errors| refusal(&error);
-        // one by group, or of a count that is not of rows, folds groups
-        let rows = if aggregate.group.is_some() {
-            let mut running: Scan<'_, S, Groups> = shoal.groups_shql(scan).start().await.map_err(said)?;
-            let mut total = running.no_groups().map_err(said)?;
-            while let Some(page) = running.next_page_with_facts().await {
-                let (pages, facts) = page.map_err(said)?;
-                for groups in pages {
-                    total.fold(groups).map_err(|error| format!("its groups did not fold: {error}"))?;
-                }
-                self.read(&facts);
-            }
-            aggregate.rows_keyed(&total, None, written_key)
-        } else {
-            let mut running: Scan<'_, S, Partial> = shoal.aggregate_shql(scan).start().await.map_err(said)?;
-            let mut total = Partial::empty(running.terms());
-            while let Some(page) = running.next_page_with_facts().await {
-                let (partials, facts) = page.map_err(said)?;
-                for partial in &partials {
-                    total.fold(partial).map_err(|error| format!("its partials did not fold: {error}"))?;
-                }
-                self.read(&facts);
-            }
-            vec![aggregate.row(&total)]
-        };
-        self.rows(&rows).await
     }
 }
 
@@ -521,30 +464,14 @@ where
     let writer = RowWriter::new(format, fields);
     let mut sink = Sink { file, writer, buffer: Vec::new(), progress };
     sink.writer.start(&mut sink.buffer);
-    let said = |error: Errors| refusal(&error);
     match source {
         Source::Held(rows) => sink.rows(&rows).await?,
-        Source::Again(Statement::Scan(scan)) => match scan.aggregate.clone() {
-            Some(aggregate) => sink.total(&shoal, scan, &aggregate).await?,
-            None => sink.pages(shoal.scan_shql(scan).start().await.map_err(said)?).await?,
-        },
-        Source::Again(Statement::List(list)) => sink.pages(shoal.list_shql(list).start().await.map_err(said)?).await?,
-        Source::Again(Statement::Ordered(ordered)) => {
-            let mut running = shoal.ordered_shql(ordered).start().await.map_err(said)?;
-            while let Some(rows) = running.next_page(ROWS_AT_ONCE).await {
-                sink.rows(&rows.map_err(said)?).await?;
-            }
-        }
         Source::Again(Statement::Get(query)) => {
-            // one that finds nothing is an error of the client's, and leaves the file it would have replaced as it was
-            let response = shoal.send_one(query).await.map_err(|error| match error {
-                Errors::QueryDidNotSucceed { .. } => "run again, it found no row".to_owned(),
-                error => refusal(&error),
-            })?;
-            let (_, rows) = response.format_response().ok_or("it was answered with no rows")?;
+            // one that finds nothing leaves the file it would have replaced as it was
+            let (_, rows) = read_get(&shoal, query).await?.ok_or("run again, it found no row")?;
             sink.rows(&rows).await?;
         }
-        Source::Again(Statement::Write(..)) => return Err("a write is never run again".to_owned()),
+        Source::Again(statement) => read_pages(&shoal, statement, &mut sink).await?,
     }
     sink.writer.end(&mut sink.buffer);
     sink.flush().await?;

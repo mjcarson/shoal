@@ -7,6 +7,9 @@ use shoal::client::ShqlParseError;
 use shoal::shared::queries::parser::{self, ParsedWrite};
 use shoal::shared::queries::{ShqlList, ShqlOrdered, ShqlScan};
 use shoal::traits::QuerySupport;
+use std::path::PathBuf;
+
+use super::typed::path_typed;
 
 /// A statement that a schema can be asked
 pub enum Statement<S: QuerySupport> {
@@ -21,6 +24,52 @@ pub enum Statement<S: QuerySupport> {
     Scan(ShqlScan),
     /// A `SELECT`
     Get(S::QueryKinds),
+    /// A `SOURCE` of a file of statements, which is shoalctl's own and no node's
+    Source(PathBuf),
+}
+
+/// The word a statement that runs a file begins with
+const SOURCE: &str = "SOURCE";
+
+/// The path a `SOURCE` names, or nothing where a statement is of another kind
+///
+/// The path is quoted as a string of SHQL is, or is all there is up to a `;` that ends it.
+///
+/// # Arguments
+///
+/// * `query` - The statement
+///
+/// # Errors
+///
+/// When it names no path, or one whose quote is not closed.
+fn sourced(query: &str) -> Option<Result<PathBuf, ShqlParseError>> {
+    let statement = query.trim();
+    let word = statement.get(..SOURCE.len()).filter(|word| word.eq_ignore_ascii_case(SOURCE))?;
+    let rest = &statement[word.len()..];
+    // a longer word is no keyword of ours
+    if !rest.is_empty() && !rest.starts_with([' ', '\t', '\n', '\r', ';', '\'']) {
+        return None;
+    }
+    let typed = rest.trim().trim_end_matches(';').trim_end();
+    let refused = |why: &str| {
+        let start = query.len() - query.trim_start().len();
+        Some(Err(ShqlParseError::new(why, start, start + statement.len(), query)))
+    };
+    let path = match typed.strip_prefix('\'') {
+        Some(quoted) => match quoted.strip_suffix('\'') {
+            // a quote in it is written twice
+            Some(inner) if !inner.replace("''", "").contains('\'') => inner.replace("''", "'"),
+            _ => return refused("The path's quotes do not match: a quote in it is written twice"),
+        },
+        None => typed.to_owned(),
+    };
+    if path.is_empty() {
+        return refused("SOURCE takes the path of a file of statements, such as SOURCE ./movies.shql");
+    }
+    match path_typed(&path) {
+        Ok(path) => Some(Ok(path)),
+        Err(why) => refused(why),
+    }
 }
 
 impl<S: QuerySupport> Statement<S> {
@@ -49,6 +98,34 @@ impl<S: QuerySupport> Statement<S> {
         if parser::is_scan(query) {
             return S::parse_scan(query).map(Statement::Scan);
         }
+        if let Some(path) = sourced(query) {
+            return path.map(Statement::Source);
+        }
         S::parse(query).map(Statement::Get)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A path is quoted or bare, and a word that only begins alike is no `SOURCE`
+    #[test]
+    fn a_source_names_a_path() {
+        for (query, path) in [
+            ("SOURCE ./a.shql", "./a.shql"),
+            ("  source\t/x/two words.shql ; ", "/x/two words.shql"),
+            ("SOURCE '/x/it''s;.shql';", "/x/it's;.shql"),
+            ("SOURCE'a'", "a"),
+        ] {
+            let named = sourced(query).expect("it is a SOURCE").expect("it names a path");
+            assert_eq!(named, PathBuf::from(path), "{query}");
+        }
+        for query in ["SOURCE", "SOURCE ;", "SOURCE ''", "SOURCE 'a", "SOURCE 'a'b'"] {
+            assert!(sourced(query).expect("it is a SOURCE").is_err(), "{query}");
+        }
+        for query in ["SOURCES a", "SELECT * FROM Movie WHERE id = 1", "", "é"] {
+            assert!(sourced(query).is_none(), "{query}");
+        }
     }
 }

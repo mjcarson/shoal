@@ -18,6 +18,8 @@ shoalctl                # builds my-database-MyDb-ctl once, then opens it
 shoalctl -i lab.yml     # a deployed cluster, connected to as its admin
 shoalctl --addr 10.0.0.1:12000   # a node, connected to as nobody
 shoalctl --read-only    # any of them, with every write refused
+shoalctl -e 'SCAN COUNT(*) FROM Movie'   # no UI: the answer on stdout
+shoalctl -f nightly.shql                 # a file of statements, or stdin for `-`
 ```
 
 With nothing named it opens the inventory the operator is working with - `inventory.yml` in
@@ -26,6 +28,45 @@ the project, else `default_inventory` in `~/.config/shoal/config.yaml`
 every program built against `shoalctl::run` did before it had a command line. Run from a
 directory that is not a project it opens the UI a previous build installed for the cluster the
 inventory names, and says so.
+
+## Running a script
+
+Since 2026-12-24 `-e` and `-f` run statements with no UI, for a shell script, cron or CI
+([`script::run`](code:shoalctl/src/script.rs::run)). Every program that opens the UI takes them, the TMDB loader's `tui` too:
+
+```bash
+shoalctl -e 'SELECT * FROM Movie WHERE id = 603' > matrix.csv
+shoalctl -e 'SCAN Movie LIMIT 10; SCAN COUNT(*) FROM Movie'
+generate | shoalctl --format ndjson -f - | jq .title
+```
+
+| Argument | What it does |
+| --- | --- |
+| `-e`, `--execute <STATEMENTS>` | Runs these, a `;` between each. It may be given more than once |
+| `-f`, `--file <FILE>` | Runs a file's, or stdin's for `-`. Not with `-e` |
+| `--format <FORMAT>` | `table`, `csv`, `json` or `ndjson`. If not given, a table to a terminal and CSV to anything else |
+
+- **Every statement is parsed before any is sent**, and before a node is connected to. A mistyped word on the last line refuses the file,
+  naming that line, with nothing written.
+- **It stops at the first statement that fails**, and what ran before that stays done: a file is no transaction. The process exits 1 (2 for
+  arguments that make no sense), having said where, why and which:
+
+  ```text
+  nightly.shql:5: the insert was refused, RowExists: a row exists where none was expected
+      INSERT INTO Movie (id, title, ..
+  ```
+
+  A `SELECT` that finds no row is no failure. An `UPDATE` or a `DELETE` of a row that is not there is one, as in the UI.
+- **stdout has results alone.** What each write did, `inserted one row into Movie`, and every failure are on stderr.
+- **Results follow one another**, each with its own line of names in CSV and its own array in JSON. One that fails part way has its rows so
+  far, and a JSON array left open. Values are written as [an export's](#exporting-rows) are.
+- **A scan of any length is written as it is read.** A table's columns are as wide as its first 1,000 rows need, and a wider value after
+  those pushes out its own line. If what reads stdout goes away, as `head` does, the script stops, sends nothing more, and exits 1 without a word.
+- **A write is sent with no preview**, since naming it is what a second `Enter` is. A [read-only session](#a-session-that-may-not-write)
+  refuses a script that holds any write, before any of it is sent.
+- **`--` begins a comment** that runs to the end of its line, outside a string. That is a script's alone: [SHQL](../api/shql.md) has none.
+
+`SOURCE <file>` runs such a file [in the UI](#running-a-file-in-the-ui).
 
 ## Compiling it for your schema by hand
 
@@ -164,6 +205,8 @@ pub enum AppEvent<S: QuerySupport> {
     InsertOutcome { tab_id: Uuid, sent: Uuid, outcome: EditOutcome },
     DeleteOutcome { tab_id: Uuid, round: Uuid, row: u64, outcome: Result<(), String> },
     AdminOutcome { tab_id: Uuid, outcome: Result<Vec<String>, String>, follow: Option<(Uuid, cluster::Follow)> },
+    ScriptRead { tab_id: Uuid, alive: Arc<AtomicBool>, read: Result<Sourced, String> },
+    ScriptEnded { tab_id: Uuid, alive: Arc<AtomicBool>, ended: Result<(), String> },
 }
 ```
 
@@ -438,11 +481,12 @@ What the UI writes ~~today is a cluster tab's operations~~ is a cluster tab's op
 [F172](../features/shql-writes.md), the query box's [`INSERT`, `UPDATE` and `DELETE`](#writing-rows), a [cell's
 edits](#editing-a-cell), whose cells do not open in a read-only session, and [a row's insert and
 deletes](#inserting-and-deleting-rows), whose form does not open in one either, and the [upload](#uploading-objects) and
-[delete](#deleting-objects) of a bucket's objects. Every operation that is previewed is refused, `backup` and
+[delete](#deleting-objects) of a bucket's objects, and a [script](#running-a-script) that holds any write, refused whole. Every operation that is previewed is refused, `backup` and
 `repair <table> verify` among them. `status`, `grants`, `pools`, `devices`, `buckets` and `help` still answer.
 
 **Every write is previewed on the first `Enter` and sent on the second.** One edited since is another write, and is
-previewed in its turn. Every write goes through [`guard::enter`](code:shoalctl/src/guard.rs::enter), which holds both rules.
+previewed in its turn. Every write goes through [`guard::enter`](code:shoalctl/src/guard.rs::enter), which holds both rules, but one that
+`-e` or `-f` names, which has no `Enter` and is held to the first alone.
 This guards against a mistake, and is no access control: what a principal may write is the cluster's
 [grants](../features/authorization.md).
 
@@ -948,6 +992,22 @@ DELETE FROM Film WHERE id = 2 IF title = 'Ronin'
 - **Whole columns are not rows.** `d` over a selection of columns is refused, since it covers every row held.
 
 `shoalctl/src/components/tab/form.rs`, `shoalctl/src/components/tab/deletes.rs`
+
+### Running a file in the UI
+
+`SOURCE nightly.shql` in the query box runs a [file of statements](#running-a-script) since 2026-12-24. The path is all there is after the
+word, `~` for the home directory, or is quoted as a string is. It is shoalctl's own statement and never reaches a node.
+
+- **A file that only reads runs at the first `Enter`.** One that writes is previewed, every statement with its line, and is sent by the
+  second. **What was previewed is what is sent**, whatever the file holds by then.
+- **What comes of it is a transcript**: each statement after a `>`, then its rows as a table or what the write did. It is text, so it
+  has no cursor, no paging and no export, and it keeps the latest 10,000 lines
+  ([`Transcript`](code:shoalctl/src/script.rs::Transcript)). It follows its end until it is scrolled up.
+- **It stops at the first statement that fails**, which the error box names by its line.
+- **`Ctrl-c` stops it** in the middle of a read, or once the write it is at is answered. Nothing after that is sent.
+- **A script holds no `SOURCE`**, so none can run itself.
+
+It is one query of the [history](#the-query-history), and may be [saved](#saved-queries) under a name.
 
 ### Five rules that catch people out
 
@@ -1811,7 +1871,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -1833,7 +1893,10 @@ rows.
 ## Limitations
 
 - The UI does not start where nothing names an inventory, `--addr` or not
-  ([item 496](../appendix/known-issues.md#496-shoalctl-does-not-start-where-nothing-names-an-inventory)).
+  ([item 496](../appendix/known-issues.md#496-shoalctl-does-not-start-where-nothing-names-an-inventory)). `-e` and `-f` run there,
+  given `--addr`.
+- [A script](#running-a-script) has no variables and no transaction, and sends one statement at a time. A `SELECT` of a projection that finds
+  no row writes no line of names in CSV, since the client is not told a projection's columns until a row comes.
 - ~~The schema must be written into the shoalctl binary as well as the server's.~~ The UI is
   built against the schema, by `shoalctl` itself from the project since [F63](../features/shoaladm.md).
   ~~No drift detection~~ - the hello refuses a mismatched fingerprint, and a UI built from the
