@@ -3,10 +3,16 @@
 //! Rows are kept as the values they came as, beside their columns, and only the rows and columns on
 //! screen are formatted when a frame is drawn. So a frame costs what it shows however many rows are
 //! held, and every value can be reached by its row, its column and its row's key.
+//!
+//! # Invariants
+//!
+//! **A row's place is not its number.** A number is the row's from the answer's first, for good, and is what an edit, a delete and
+//! an outcome still to come name it by. A place is where it is drawn, which a sort changes: the cursor, a selection and the window
+//! are places, and [`Grid::number_at`] is the row at one. The two are the same until the rows are sorted.
 
 use ratatui::{
     Frame,
-    layout::Rect,
+    layout::{Margin, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
@@ -27,6 +33,7 @@ use super::histogram::{Chart, Histogram, Unheld};
 use super::laid::beside;
 use super::progress::{BETWEEN, Cost, Progress, count, grouped};
 use super::route::RoutePane;
+use super::sort::Sorted;
 use super::summary::{Holds, Loaded, Summary};
 use super::value::ValueEditor;
 use crate::components::sidebar::described;
@@ -49,6 +56,12 @@ const DIVIDER: &str = " │ ";
 
 /// The columns of the screen a [`DIVIDER`] takes
 const DIVIDER_WIDTH: usize = 3;
+
+/// The narrowest a column can be dragged to
+const NARROWEST_COLUMN: usize = 3;
+
+/// The columns of the screen that a sorted column's mark takes after its name
+const MARK_WIDTH: usize = 2;
 
 /// How a column's values are written in the text they arrive as
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +98,8 @@ pub struct Column {
     pub described: String,
     /// What its values are, by its type where a schema names it
     pub holds: Holds,
+    /// Whether its width is one the user dragged it to, which no value widens
+    dragged: bool,
 }
 
 impl Column {
@@ -98,7 +113,18 @@ impl Column {
         // a column starts as wide as its name, up to the cap
         let name = name.into();
         let width = width_of(&name, false).max(1);
-        Column { name, written, width, described: String::new(), holds: Holds::Unknown }
+        Column { name, written, width, described: String::new(), holds: Holds::Unknown, dragged: false }
+    }
+
+    /// Make this column at least so wide, unless the user gave it a width
+    ///
+    /// # Arguments
+    ///
+    /// * `width` - The width
+    fn widen(&mut self, width: usize) {
+        if !self.dragged {
+            self.width = self.width.max(width);
+        }
     }
 }
 
@@ -120,7 +146,7 @@ pub enum Shape {
 pub struct Selection {
     /// The selection's shape
     pub shape: Shape,
-    /// The rows it covers, by their numbers as drawn, from one
+    /// The rows it covers, by their places as drawn, from one: their numbers, unless the rows are sorted
     pub rows: RangeInclusive<u64>,
     /// The columns it covers, by their place in the grid
     pub columns: RangeInclusive<usize>,
@@ -173,20 +199,59 @@ pub struct Note {
 /// A place in a grid
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Spot {
-    /// The row's number, from one
+    /// The row's place, from one
     row: u64,
     /// The column's place
     column: usize,
 }
 
+/// What of a grid is at a place on the screen
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hit {
+    /// A cell
+    Cell {
+        /// The place of its row
+        row: u64,
+        /// The place of its column
+        column: usize,
+    },
+    /// The name of a column, over its cells
+    Header(usize),
+    /// The right edge of a column, beside its name
+    Edge(usize),
+}
+
+/// A column being dragged to another width
+#[derive(Debug, Clone, Copy)]
+struct Drag {
+    /// The column's place
+    column: usize,
+    /// The column of the screen it was taken hold of at
+    from: u16,
+    /// The width it had then
+    width: usize,
+}
+
+/// The rows the cursor and the selection are on, which they are put back on once the rows are in another order
+struct Kept {
+    /// The number of the cursor's row
+    cursor: u64,
+    /// The number of the row the selection was started from
+    anchor: u64,
+    /// How many rows down the screen the cursor is
+    line: u64,
+    /// The numbers of the rows selected, if a block or whole rows are
+    selected: Option<Vec<u64>>,
+}
+
 /// What a summary or a histogram was folded from, which it is kept for as long as nothing in this changes
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Folded {
-    /// The rows selected, by their numbers
+    /// The rows selected, by their places
     rows: RangeInclusive<u64>,
     /// The column's place
     column: usize,
-    /// How many times the text of a row had changed
+    /// How many times the text of a row, or the order of them, had changed
     revision: u64,
     /// How many of the rows held were deleted
     gone: u64,
@@ -220,13 +285,19 @@ pub struct Grid {
     shape: Shape,
     /// Whether moving grows the selection rather than dropping it
     selecting: bool,
-    /// The number of the first row drawn
+    /// The place of the first row drawn
     top: u64,
     /// The first column drawn
     left: usize,
     /// How many rows the last frame had room for, or showed where each took a line a field
     height: usize,
-    /// How many times the text of a row held has changed, which what is laid out of one is held to
+    /// The order the user sorted the rows in, if they did
+    sorted: Option<Sorted>,
+    /// Where the cells, or the rows a field a line, were drawn last
+    cells: Rect,
+    /// The column being dragged to another width, if one is
+    drag: Option<Drag>,
+    /// How many times the text of a row held, or their order, has changed, which what is laid out of one is held to
     pub(super) revision: u64,
     /// How the rows are shown
     pub rows_as: RowsAs,
@@ -295,6 +366,9 @@ impl Grid {
             top: 1,
             left: 0,
             height: 0,
+            sorted: None,
+            cells: Rect::default(),
+            drag: None,
             revision: 0,
             rows_as: RowsAs::default(),
             detail: Detail::default(),
@@ -478,19 +552,30 @@ impl Grid {
         self
     }
 
-    /// Add rows under those already held, letting the earliest go past the cap
+    /// Add rows under those already held, or into the order the user sorted them in, letting the earliest go past the cap
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - The rows, a value a column
+    pub fn push(&mut self, rows: Vec<Vec<String>>) {
+        let kept = self.kept();
+        self.append(rows);
+        self.sort_again(Some(kept));
+    }
+
+    /// Add rows after those already held, letting the earliest go past the cap
     ///
     /// Each value is measured once, here, and only as far as the cap on a column's width.
     ///
     /// # Arguments
     ///
     /// * `rows` - The rows, a value a column
-    pub fn push(&mut self, rows: Vec<Vec<String>>) {
+    fn append(&mut self, rows: Vec<Vec<String>>) {
         for row in rows {
             // widen each column this row needs more of, never narrowing one
             for (column, value) in self.columns.iter_mut().zip(&row) {
                 let (_, text, quoted) = read_value(value, column.written);
-                column.width = column.width.max(width_of(text, quoted));
+                column.widen(width_of(text, quoted));
             }
             self.rows.push_back(row);
         }
@@ -516,7 +601,8 @@ impl Grid {
         // what was laid out of the row is of the total before
         self.revision += 1;
         self.rows.clear();
-        self.push(vec![row]);
+        self.append(vec![row]);
+        self.sort_again(None);
     }
 
     /// Put a total by group in place of the one before it, or as the first, the cursor left where it is
@@ -529,8 +615,137 @@ impl Grid {
         // what was laid out of the rows is of the total before
         self.revision += 1;
         self.rows.clear();
-        self.push(rows);
+        self.append(rows);
+        // a group's number is only its rank in this total, so there is no row to keep the cursor on
+        self.sort_again(None);
         self.groups = Some(groups);
+    }
+
+    /// The rows the cursor and the selection are on now
+    fn kept(&self) -> Kept {
+        let selected = self.selection().filter(|picked| matches!(picked.shape, Shape::Block | Shape::Rows));
+        Kept {
+            cursor: self.number_at(self.cursor.row),
+            anchor: self.number_at(self.anchor.row),
+            line: self.cursor.row.saturating_sub(self.top),
+            // only an order can put other rows among them, so those of rows in none are not listed
+            selected: selected.filter(|_| self.sorted.is_some()).map(|picked| self.numbers(picked.rows).collect()),
+        }
+    }
+
+    /// Put the rows in the order the user sorted them in once more, if they did
+    ///
+    /// # Arguments
+    ///
+    /// * `kept` - The rows to put the cursor and the selection back on, none to leave them at their places
+    fn sort_again(&mut self, kept: Option<Kept>) {
+        let Some(Sorted { column, descending, .. }) = self.sorted else { return };
+        self.sorted = Some(Sorted::of(column, descending, &self.columns[column], self.first(), self.rows.iter()));
+        // what was folded or laid out of a place is of the row that was there
+        self.revision += 1;
+        if let Some(kept) = kept {
+            self.put_back(&kept);
+        }
+    }
+
+    /// Put the cursor back on its row and that on its line of the screen, now that the rows are in another order
+    ///
+    /// A selection that would be of other rows than it was is dropped, so nothing is done to a row that was not selected.
+    ///
+    /// # Arguments
+    ///
+    /// * `kept` - The rows they were on
+    fn put_back(&mut self, kept: &Kept) {
+        // a row that was let go leaves its place to another
+        self.anchor.row = self.place_of(kept.anchor).unwrap_or(self.anchor.row);
+        self.cursor.row = self.place_of(kept.cursor).unwrap_or(self.cursor.row);
+        // and one now near the end moves down the screen, rather than leave the lines under the last row empty
+        self.top = self.cursor.row.saturating_sub(kept.line).min(self.furthest()).max(self.first());
+        if let Some(were) = &kept.selected {
+            let are = self.selection().map(|picked| self.numbers(picked.rows).collect::<Vec<_>>());
+            // the two are in different orders after a sort, so they are held to each other as sets
+            let sorted = |mut numbers: Vec<u64>| {
+                numbers.sort_unstable();
+                numbers
+            };
+            if are.map(sorted) != Some(sorted(were.clone())) {
+                self.clear_selection();
+                self.say("the rows are in another order now, so the selection was dropped", false);
+            }
+        }
+    }
+
+    /// Sort the rows held by a column: its least first, then its greatest first, then as they arrived
+    ///
+    /// The cursor stays on its row, and the selection is dropped to it.
+    ///
+    /// # Arguments
+    ///
+    /// * `column` - The column's place
+    pub fn sort_by(&mut self, column: usize) {
+        if column >= self.columns.len() {
+            return;
+        }
+        self.clear_selection();
+        let kept = self.kept();
+        let descending = match &self.sorted {
+            Some(sorted) if sorted.column == column && sorted.descending => None,
+            Some(sorted) if sorted.column == column => Some(true),
+            _ => Some(false),
+        };
+        match descending {
+            Some(descending) => {
+                // its mark has room after its name
+                let name = width_of(&self.columns[column].name, false);
+                self.columns[column].widen((name + MARK_WIDTH).min(COLUMN_CAP));
+                self.sorted = Some(Sorted { column, descending, numbers: Vec::new() });
+                self.sort_again(Some(kept));
+            }
+            None => {
+                self.sorted = None;
+                self.revision += 1;
+                self.put_back(&kept);
+            }
+        }
+    }
+
+    /// The column the user sorted the rows by and whether its greatest value is first, if they did
+    #[must_use]
+    pub fn sorted_by(&self) -> Option<(usize, bool)> {
+        self.sorted.as_ref().map(|sorted| (sorted.column, sorted.descending))
+    }
+
+    /// The number of the row at a place, which is the place itself where no row is or none was sorted
+    ///
+    /// # Arguments
+    ///
+    /// * `place` - The place, from one
+    #[must_use]
+    pub fn number_at(&self, place: u64) -> u64 {
+        let Some(sorted) = &self.sorted else { return place };
+        let at = place.checked_sub(self.first()).and_then(|at| usize::try_from(at).ok());
+        at.and_then(|at| sorted.numbers.get(at)).copied().unwrap_or(place)
+    }
+
+    /// The numbers of the rows at some places, in the order they are drawn
+    ///
+    /// # Arguments
+    ///
+    /// * `places` - The places
+    pub(super) fn numbers(&self, places: RangeInclusive<u64>) -> impl Iterator<Item = u64> + '_ {
+        places.map(|place| self.number_at(place))
+    }
+
+    /// The place of a row, if it is held
+    ///
+    /// # Arguments
+    ///
+    /// * `number` - The row's number
+    fn place_of(&self, number: u64) -> Option<u64> {
+        match &self.sorted {
+            Some(sorted) => sorted.numbers.iter().position(|held| *held == number).map(|at| self.first() + at as u64),
+            None => (self.first()..=self.last()).contains(&number).then_some(number),
+        }
     }
 
     /// Whether its rows are an aggregate's total
@@ -560,6 +775,11 @@ impl Grid {
     /// The number of the row and the place of the column the cursor is on
     #[must_use]
     pub fn cursor(&self) -> (u64, usize) {
+        (self.number_at(self.cursor.row), self.cursor.column)
+    }
+
+    /// The place of the row and that of the column the cursor is on
+    pub(super) fn cursor_place(&self) -> (u64, usize) {
         (self.cursor.row, self.cursor.column)
     }
 
@@ -615,6 +835,8 @@ impl Grid {
             return;
         };
         let Some(row) = self.rows.get_mut(at) else { return };
+        let by = self.sorted.as_ref().map(|sorted| sorted.column);
+        let sorted_by = by.and_then(|by| row.get(by).cloned());
         // what was laid out of the row is of the text it had
         self.revision += 1;
         for (column, held) in self.columns.iter_mut().zip(row) {
@@ -623,8 +845,13 @@ impl Grid {
                 continue;
             };
             let (_, text, quoted) = read_value(value, column.written);
-            column.width = column.width.max(width_of(text, quoted));
+            column.widen(width_of(text, quoted));
             held.clone_from(value);
+        }
+        // the row goes where its new value is sorted to, the cursor with it if it is on it
+        if by.and_then(|by| self.rows[at].get(by)) != sorted_by.as_ref() {
+            let kept = self.kept();
+            self.sort_again(Some(kept));
         }
     }
 
@@ -647,13 +874,13 @@ impl Grid {
     /// Stage what was typed in the cell being edited, or leave it open where it is no value its field can hold
     pub fn stage(&mut self) {
         let Some(editor) = self.editor.take() else { return };
-        let (_, column) = editor.cell();
+        let (number, column) = editor.cell();
         match self.edits.stage(editor) {
             // what is drawn is the value staged, so the column is made to fit it
             Ok(()) => {
-                if let Some(edit) = self.edits.at(self.cursor.row, column) {
+                if let Some(edit) = self.edits.at(number, column) {
                     let width = width_of(&value_text(edit.value()).1, false);
-                    self.columns[column].width = self.columns[column].width.max(width);
+                    self.columns[column].widen(width);
                 }
             }
             // why it was not staged is said under the rows as long as the cell is open
@@ -686,7 +913,7 @@ impl Grid {
     pub fn selected(&self) -> impl Iterator<Item = SelectedRow<'_>> {
         self.selection().into_iter().flat_map(move |selection| {
             let columns = selection.columns;
-            selection.rows.filter_map(move |number| {
+            self.numbers(selection.rows).filter_map(move |number| {
                 let row = self.row(number)?;
                 // each selected column's name beside this row's value in it
                 let values = columns
@@ -713,9 +940,8 @@ impl Grid {
         if self.summary.as_ref().is_none_or(|(of, _)| *of != from) {
             let column = self.columns.get(from.column)?;
             // a deleted row is still drawn, and is no longer one of the table's
-            let cells = from
-                .rows
-                .clone()
+            let cells = self
+                .numbers(from.rows.clone())
                 .filter(|number| !self.deletes.deleted(*number))
                 .filter_map(|number| self.row(number)?.get(from.column).map(String::as_str));
             let summary = Summary::fold(column, cells);
@@ -753,7 +979,7 @@ impl Grid {
         if self.histogram.as_ref().is_none_or(|(of, _)| *of != from) {
             let column = self.columns.get(from.column).ok_or("there is no column to draw")?;
             // a deleted row is still drawn, and is no longer one of the table's
-            let cells = from.rows.clone().filter(|number| !self.deletes.deleted(*number)).filter_map(|number| {
+            let cells = self.numbers(from.rows.clone()).filter(|number| !self.deletes.deleted(*number)).filter_map(|number| {
                 let row = self.row(number)?;
                 // a row is one of itself, and a group as many as it counts
                 let weight = match counts {
@@ -1086,6 +1312,125 @@ impl Grid {
         true
     }
 
+    /// The width of the row numbers' column, which is as wide as the last number
+    fn gutter(&self) -> usize {
+        self.last().to_string().len()
+    }
+
+    /// What of the grid the last frame drew at a place on the screen, if it is anything of it
+    ///
+    /// It is worked out from where the window is over the rows and how wide the columns are, and never from what the screen says.
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - The column of the screen
+    /// * `y` - The row of the screen
+    #[must_use]
+    pub fn hit(&self, x: u16, y: u16) -> Option<Hit> {
+        let at = Position::new(x, y);
+        // the pane beside the cells shows the cursor's row, a field a line, or something that has no cells
+        if self.detail_area().is_some_and(|area| area.contains(at)) {
+            let column = (self.rows_as == RowsAs::Detail).then(|| self.detail.field_at(y)).flatten()?;
+            return Some(Hit::Cell { row: self.cursor.row, column });
+        }
+        let inside = self.cells.inner(Margin::new(1, 1));
+        if !inside.contains(at) || self.columns.is_empty() {
+            return None;
+        }
+        let (across, line) = (usize::from(x - inside.x), usize::from(y - inside.y));
+        if self.rows_as == RowsAs::Expanded {
+            return self.expanded.at(line).map(|(row, column)| Hit::Cell { row, column });
+        }
+        // the first line is the header's, and those past the last row are not a row's
+        let row = match line.checked_sub(1) {
+            None => None,
+            Some(down) => {
+                let row = self.top + down as u64;
+                Some(row).filter(|row| down < self.height && *row <= self.last()).map(Some)?
+            }
+        };
+        // a row's number is the row's, whichever column the cursor is in
+        let mut start = self.gutter();
+        if let Some(row) = row.filter(|_| across < start) {
+            return Some(Hit::Cell { row, column: self.cursor.column });
+        }
+        for (column, width) in self.columns.iter().map(|column| column.width).enumerate().skip(self.left) {
+            let from = start + DIVIDER_WIDTH;
+            let end = from + width;
+            match row {
+                // a divider is halved between the cells it is between
+                Some(row) if (start..=end).contains(&across) => return Some(Hit::Cell { row, column }),
+                None if (from..end).contains(&across) => return Some(Hit::Header(column)),
+                // and is all of it the edge of the column before it, where that has its name
+                None if (end..end + DIVIDER_WIDTH).contains(&across) => return Some(Hit::Edge(column)),
+                _ => {}
+            }
+            start = end;
+        }
+        None
+    }
+
+    /// Where on the screen the last frame drew the cursor's cell, or the corner of the rows where they are a field a line
+    #[must_use]
+    pub fn cursor_on_screen(&self) -> Position {
+        let inside = self.cells.inner(Margin::new(1, 1));
+        if self.rows_as == RowsAs::Expanded {
+            return Position::new(inside.x, inside.y);
+        }
+        let before = self.columns.iter().take(self.cursor.column).skip(self.left);
+        let across = self.gutter() + DIVIDER_WIDTH + before.map(|column| column.width + DIVIDER_WIDTH).sum::<usize>();
+        // the header is over the rows
+        let down = self.cursor.row.saturating_sub(self.top) + 1;
+        Position::new(
+            inside.x.saturating_add(u16::try_from(across).unwrap_or(u16::MAX)),
+            inside.y.saturating_add(u16::try_from(down).unwrap_or(u16::MAX)),
+        )
+    }
+
+    /// Move the cursor to a cell, growing the selection in select mode and dropping it otherwise
+    ///
+    /// # Arguments
+    ///
+    /// * `row` - The place of its row, held to those there are
+    /// * `column` - The place of its column, held to those there are
+    pub fn go_to(&mut self, row: u64, column: usize) {
+        self.move_to(Spot {
+            row: row.min(self.last()).max(self.first()),
+            column: column.min(self.columns.len().saturating_sub(1)),
+        });
+    }
+
+    /// Take hold of a column's edge, to drag it
+    ///
+    /// # Arguments
+    ///
+    /// * `column` - The column's place
+    /// * `x` - The column of the screen it is taken hold of at
+    pub fn hold_edge(&mut self, column: usize, x: u16) {
+        self.drag = self.columns.get(column).map(|held| Drag { column, from: x, width: held.width });
+    }
+
+    /// Drag the edge that is held, if one is, the column then keeping that width whatever values come after
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - The column of the screen it is dragged to
+    pub fn drag_edge(&mut self, x: u16) {
+        let Some(drag) = self.drag else { return };
+        // no wider than the pane, so its edge can always be taken hold of again
+        let around = 2 + self.gutter() + DIVIDER_WIDTH;
+        let widest = usize::from(self.cells.width).saturating_sub(around).max(NARROWEST_COLUMN);
+        let width = (drag.width + usize::from(x)).saturating_sub(usize::from(drag.from));
+        let column = &mut self.columns[drag.column];
+        column.width = width.clamp(NARROWEST_COLUMN, widest);
+        column.dragged = true;
+    }
+
+    /// Let go of the edge that is held, if one is
+    pub fn drop_edge(&mut self) {
+        self.drag = None;
+    }
+
     /// Move the window so the cursor is in it, for a pane of this size
     ///
     /// # Arguments
@@ -1097,6 +1442,10 @@ impl Grid {
         // the cursor's row on screen, the window moved no more than it must be
         let lowest = (self.cursor.row + 1).saturating_sub(height.max(1) as u64);
         self.top = self.top.clamp(lowest.min(self.cursor.row), self.cursor.row).max(self.first());
+        // a column being dragged stays under the pointer, wherever the cursor is
+        if self.drag.is_some() {
+            return;
+        }
         // a column to the left of the window becomes its first
         self.left = self.left.min(self.cursor.column);
         // and one to the right of it is brought in a whole column at a time
@@ -1148,16 +1497,19 @@ impl Grid {
                 cells
             }
             RowsAs::Expanded => {
+                self.cells = area;
                 self.draw_expanded(frame, area, title, paging, progress, border);
                 return;
             }
         };
+        // a click is on whatever this frame drew there
+        self.cells = area;
         let inner = usize::from(area.width.saturating_sub(2));
         let progress = progress.line(inner);
         // the border takes a line a side, the header and the line under the rows one each, and progress one more
         let height = usize::from(area.height.saturating_sub(4)).saturating_sub(usize::from(progress.is_some()));
         // the row numbers' column is as wide as the last number
-        let gutter = self.last().to_string().len();
+        let gutter = self.gutter();
         let width = inner.saturating_sub(gutter);
         // a cell being typed in is given room for its text and the cursor after it
         if let Some(editor) = &self.editor {
@@ -1181,7 +1533,8 @@ impl Grid {
         // format the rows on screen and no others
         let mut numeric = vec![false; shown.len()];
         let mut body = Vec::with_capacity(height);
-        for number in self.top..foot {
+        for place in self.top..foot {
+            let number = self.number_at(place);
             let Some(row) = self.row(number) else { continue };
             let delete = self.deletes.at(number);
             let mut spans = vec![Span::styled(format!("{number:>gutter$}"), dim())];
@@ -1191,10 +1544,10 @@ impl Grid {
                 let (kind, text) = draw_value(value, column);
                 numeric[slot] |= kind == CellKind::Number;
                 // the cursor's cell over the selection's, and the selection's over the value's own
-                let at_cursor = self.cursor == Spot { row: number, column: *at };
+                let at_cursor = self.cursor == Spot { row: place, column: *at };
                 let selected = selection
                     .as_ref()
-                    .is_some_and(|picked| picked.rows.contains(&number) && picked.columns.contains(at));
+                    .is_some_and(|picked| picked.rows.contains(&place) && picked.columns.contains(at));
                 spans.push(Span::styled(DIVIDER, dim()));
                 // a cell being edited is its text and a cursor, and an edited one the value it is to hold
                 if let Some(editor) = self.editor.as_ref().filter(|editor| editor.cell() == (number, *at)) {
@@ -1214,7 +1567,15 @@ impl Grid {
         let mut head = vec![Span::styled(format!("{:>gutter$}", "#"), dim())];
         for (slot, at) in shown.iter().enumerate() {
             let column = &self.columns[*at];
-            let name = pad(cut(&column.name, false, column.width), column.width, numeric[slot]);
+            // the one the rows are sorted by says so, whatever is said under them
+            let name = match self.sorted.as_ref().filter(|sorted| sorted.column == *at) {
+                Some(sorted) => {
+                    let mark = if sorted.descending { '▼' } else { '▲' };
+                    format!("{} {mark}", cut(&column.name, false, column.width.saturating_sub(MARK_WIDTH)))
+                }
+                None => cut(&column.name, false, column.width),
+            };
+            let name = pad(name, column.width, numeric[slot]);
             head.push(Span::styled(DIVIDER, dim()));
             head.push(Span::styled(name, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)));
         }
@@ -1314,15 +1675,24 @@ impl Grid {
             return Line::styled(note.text.clone(), style);
         }
         // the cell under the cursor says why its edit did not land
-        if let Some(EditState::Refused(why)) = self.edits.at(self.cursor.row, self.cursor.column).map(Edit::state) {
+        let (number, column) = self.cursor();
+        if let Some(EditState::Refused(why)) = self.edits.at(number, column).map(Edit::state) {
             return Line::styled(why.clone(), problem);
         }
         // and its row says why it was not deleted
-        if let Some(DeleteState::Refused(why)) = self.deletes.at(self.cursor.row) {
+        if let Some(DeleteState::Refused(why)) = self.deletes.at(number) {
             return Line::styled(why.clone(), problem);
         }
         // and with nothing to say of one cell, the edits are counted beside the rows
-        let mut line = Line::styled(self.footer(paging), dim());
+        let mut line = Line::default();
+        // and that the order is this screen's goes before all of it, so that no pane is too narrow to say so
+        if let Some(sorted) = &self.sorted {
+            let way = if sorted.descending { ", descending" } else { "" };
+            let name = &self.columns[sorted.column].name;
+            line.push_span(Span::styled(format!("the rows loaded sorted here by {name}{way}"), Style::default().fg(Color::Yellow)));
+            line.push_span(Span::styled(BETWEEN, dim()));
+        }
+        line.push_span(Span::styled(self.footer(paging), dim()));
         let (edits, refused) = self.edits.count();
         if edits > 0 {
             let s = if edits == 1 { "" } else { "s" };

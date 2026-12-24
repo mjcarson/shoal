@@ -117,6 +117,10 @@ actions! {
     DropSelection, "drop_selection", "Drop the selection to the cursor";
     SwapEnds, "swap_ends", "Swap which end of the selection moves";
     ClearSelection, "clear_selection", "Drop the selection, or go back to the cells";
+    SortColumn, "sort_column", "Sort the rows loaded by this column, then reverse, then stop";
+    OpenMenu, "open_menu", "List what can be done to the cell";
+    ChooseItem, "choose_item", "Do what is under the menu's cursor";
+    CloseMenu, "close_menu", "Close the menu";
     ToggleDetail, "toggle_detail", "Show the row whole beside the rows, or put it away";
     ToggleExpanded, "toggle_expanded", "Show every row a field a line, or as cells";
     ToggleHistogram, "toggle_histogram", "Draw the column's values as a histogram, or put it away";
@@ -235,6 +239,8 @@ pub enum Context {
     SaveQuery,
     /// The palette is open, over whatever its actions are done to
     Palette,
+    /// The menu of what can be done to a cell is open
+    Menu,
     /// The query box is focused, and is empty or holds a query of the history as it was run
     History,
     /// The completion menu is open
@@ -283,6 +289,7 @@ impl Context {
         Context::Saved,
         Context::SaveQuery,
         Context::Palette,
+        Context::Menu,
         Context::History,
         Context::Completion,
         Context::Preview,
@@ -312,6 +319,7 @@ impl Context {
             Context::Saved => "saved",
             Context::SaveQuery => "save_query",
             Context::Palette => "palette",
+            Context::Menu => "menu",
             Context::History => "history",
             Context::Completion => "completion",
             Context::Preview => "preview",
@@ -640,6 +648,10 @@ const SHARED: &[PresetBinding] = &[
     (Context::Palette, Action::CursorRight, &["right"]),
     (Context::Palette, Action::CursorStart, &["home"]),
     (Context::Palette, Action::CursorEnd, &["end"]),
+    (Context::Menu, Action::ChooseItem, &["enter"]),
+    (Context::Menu, Action::CloseMenu, &["esc", "ctrl-c"]),
+    (Context::Menu, Action::MoveDown, &["down", "ctrl-n", "j"]),
+    (Context::Menu, Action::MoveUp, &["up", "ctrl-p", "k"]),
     // one key opens it wherever there is anything to do, but over what is open under the query box
     (Context::QueryBox, Action::OpenPalette, &["ctrl-k"]),
     (Context::CellEdit, Action::OpenPalette, &["ctrl-k"]),
@@ -807,6 +819,8 @@ const VIM: &[PresetBinding] = &[
     (Context::Grid, Action::SelectAll, &["%"]),
     (Context::Grid, Action::DropSelection, &[";"]),
     (Context::Grid, Action::SwapEnds, &["alt-;"]),
+    (Context::Grid, Action::SortColumn, &["s"]),
+    (Context::Grid, Action::OpenMenu, &["m"]),
     (Context::Grid, Action::ToggleDetail, &["r"]),
     (Context::Grid, Action::ToggleExpanded, &["R"]),
     (Context::Grid, Action::ToggleHistogram, &["H"]),
@@ -872,6 +886,8 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Grid, Action::SelectAll, &["ctrl-a"]),
     (Context::Grid, Action::DropSelection, &["space d"]),
     (Context::Grid, Action::SwapEnds, &["space e"]),
+    (Context::Grid, Action::SortColumn, &["space s"]),
+    (Context::Grid, Action::OpenMenu, &["space m"]),
     (Context::Grid, Action::ToggleDetail, &["space i"]),
     (Context::Grid, Action::ToggleExpanded, &["space x"]),
     (Context::Grid, Action::ToggleHistogram, &["space h"]),

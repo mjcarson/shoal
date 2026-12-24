@@ -205,6 +205,8 @@ impl LaidField {
 struct LaidRow {
     /// The row's number
     number: u64,
+    /// Its place among the rows as they are drawn
+    place: u64,
     /// The grid's revision it was laid out at
     revision: u64,
     /// The room it was laid out in
@@ -226,10 +228,11 @@ impl LaidRow {
     ///
     /// * `last` - The last layout, of this row or another
     /// * `grid` - The grid
-    /// * `number` - The row's number
+    /// * `place` - The row's place
     /// * `width` - The pane's width inside its border
     /// * `typed_here` - Whether a cell being edited is typed in here
-    fn of(last: Option<Self>, grid: &Grid, number: u64, width: usize, typed_here: bool) -> Option<(Self, bool)> {
+    fn of(last: Option<Self>, grid: &Grid, place: u64, width: usize, typed_here: bool) -> Option<(Self, bool)> {
+        let number = grid.number_at(place);
         let row = grid.row(number)?;
         let room = Room::of(&grid.columns, width);
         let holds = |laid: &Self| laid.number == number && laid.revision == grid.revision && laid.room == room;
@@ -241,9 +244,10 @@ impl LaidRow {
                     LaidField::arrived(value(at), column.written, room, &column.described)
                 };
                 let fields = grid.columns.iter().enumerate().map(lay).collect();
-                (LaidRow { number, revision: grid.revision, room, fields, staged: Vec::new(), typing: None }, true)
+                (LaidRow { number, place, revision: grid.revision, room, fields, staged: Vec::new(), typing: None }, true)
             }
         };
+        laid.place = place;
         // what is staged or typed over them is short, and may be new since the last frame
         let staged = |(at, column): (usize, &Column)| {
             let edit = grid.edits.at(number, at)?;
@@ -385,7 +389,7 @@ impl LaidRow {
         let (from, to) = field.folds[fold];
         let selected = grid
             .selection()
-            .is_some_and(|picked| picked.shape != Shape::Cell && picked.rows.contains(&self.number) && picked.columns.contains(&at));
+            .is_some_and(|picked| picked.shape != Shape::Cell && picked.rows.contains(&self.place) && picked.columns.contains(&at));
         let (edit, delete) = (grid.edits.at(self.number, at), grid.deletes.at(self.number));
         // a document keeps its colours unless something is said of its cell
         if !field.tokens.is_empty() && edit.is_none() && delete.is_none() && !selected {
@@ -429,6 +433,19 @@ impl Detail {
         (self.height / 2).max(1)
     }
 
+    /// The column whose field was drawn on a row of the screen, if one was
+    ///
+    /// # Arguments
+    ///
+    /// * `y` - The row of the screen, which is within the pane
+    pub(super) fn field_at(&self, y: u16) -> Option<usize> {
+        let laid = self.laid.as_ref()?;
+        // the border is over the first line, and the foot under the last
+        let line = usize::from(y).checked_sub(usize::from(self.area.y) + 1).filter(|line| *line < self.height)?;
+        let line = self.scroll + line;
+        (line < laid.height()).then(|| laid.field_at(line))
+    }
+
     /// Draw the row under the grid's cursor
     ///
     /// # Arguments
@@ -444,7 +461,7 @@ impl Detail {
         self.height = usize::from(area.height.saturating_sub(3));
         let cursor = grid.cursor();
         let (number, at) = cursor;
-        self.laid = LaidRow::of(self.laid.take(), grid, number, width, false).map(|(laid, _)| laid);
+        self.laid = LaidRow::of(self.laid.take(), grid, grid.cursor_place().0, width, false).map(|(laid, _)| laid);
         let mut lines = Vec::new();
         let mut title = "Row".to_owned();
         if let Some(laid) = &self.laid {
@@ -483,7 +500,7 @@ impl Detail {
 /// A line of the expanded rows
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 struct Place {
-    /// The number of the row it is of
+    /// The place of the row it is of
     row: u64,
     /// Its number among that row's, whose heading is the first
     line: usize,
@@ -502,7 +519,7 @@ pub(super) struct Expanded {
     scroll: isize,
     /// The cell the cursor was on in the last frame, none where the rows were not shown so in it
     seen: Option<(u64, usize)>,
-    /// The rows on screen, laid out
+    /// The rows on screen by their places, laid out
     laid: BTreeMap<u64, LaidRow>,
 }
 
@@ -543,14 +560,14 @@ impl Expanded {
     /// # Arguments
     ///
     /// * `grid` - The grid
-    /// * `number` - The row's number
+    /// * `place` - The row's place
     /// * `width` - The width of the pane inside its border
     /// * `formatted` - Counts the rows laid out anew
-    fn row(&mut self, grid: &Grid, number: u64, width: usize, formatted: &mut u64) -> Option<(&LaidRow, usize)> {
-        let (laid, new) = LaidRow::of(self.laid.remove(&number), grid, number, width, true)?;
+    fn row(&mut self, grid: &Grid, place: u64, width: usize, formatted: &mut u64) -> Option<(&LaidRow, usize)> {
+        let (laid, new) = LaidRow::of(self.laid.remove(&place), grid, place, width, true)?;
         *formatted += u64::from(new);
         let height = laid.height() + 1;
-        Some((self.laid.entry(number).or_insert(laid), height))
+        Some((self.laid.entry(place).or_insert(laid), height))
     }
 
     /// The place some lines above another, or the first there is
@@ -595,6 +612,27 @@ impl Expanded {
         place
     }
 
+    /// The place of the row and that of the column whose field, or whose row's heading, the last frame drew on a line
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The line, from the first drawn
+    pub(super) fn at(&self, line: usize) -> Option<(u64, usize)> {
+        let line = Some(line).filter(|line| *line < self.height)?;
+        // what is on screen is kept laid out, so it is counted down from the top without the grid
+        let mut left = self.top.line + line;
+        let mut place = self.top.row;
+        loop {
+            let laid = self.laid.get(&place)?;
+            // a heading is a line over its row, and stands for the first field
+            if left <= laid.height() {
+                return Some((place, laid.field_at(left.saturating_sub(1))));
+            }
+            left -= laid.height() + 1;
+            place += 1;
+        }
+    }
+
     /// Lay out the rows a frame shows
     ///
     /// # Arguments
@@ -606,7 +644,7 @@ impl Expanded {
         self.height = height;
         let mut formatted = 0;
         let mut shown = Window { lines: Vec::new(), rows: 0, formatted: 0, carried: None };
-        let cursor = grid.cursor();
+        let cursor = grid.cursor_place();
         let moved = self.seen != Some(cursor);
         let scroll = std::mem::take(&mut self.scroll);
         if grid.rows.is_empty() || height == 0 {
@@ -681,7 +719,7 @@ impl Expanded {
             let mut left = height - shown.lines.len();
             let Some((laid, _)) = self.row(grid, place.row, width, &mut formatted) else { break };
             if place.line == 0 {
-                shown.lines.push(heading(grid, place.row, width));
+                shown.lines.push(heading(grid, grid.number_at(place.row), width));
                 left -= 1;
             }
             shown.lines.extend(laid.lines(grid, place.line.saturating_sub(1), left));
@@ -690,7 +728,7 @@ impl Expanded {
         }
         // only what is on screen is kept laid out
         let on_screen = self.top.row..place.row;
-        self.laid.retain(|number, _| on_screen.contains(number));
+        self.laid.retain(|place, _| on_screen.contains(place));
         self.seen = Some(shown.carried.unwrap_or(cursor));
         shown.formatted = formatted;
         shown

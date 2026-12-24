@@ -7,7 +7,7 @@
 
 use ratatui::{
     Frame,
-    layout::Rect,
+    layout::{Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Clear, Paragraph},
@@ -168,7 +168,10 @@ impl CompletionState {
 /// The completion menu component
 ///
 /// Renders the suggestions for the active tab as a floating menu next to the word being typed.
-pub struct CompletionMenu;
+pub struct CompletionMenu {
+    /// Where the last frame drew it, empty if it did not
+    area: Rect,
+}
 
 impl CompletionMenu {
     /// Create a new completion menu component
@@ -177,7 +180,22 @@ impl CompletionMenu {
     ///
     /// A new CompletionMenu instance
     pub fn new() -> Self {
-        Self
+        Self { area: Rect::default() }
+    }
+
+    /// Whether the last frame drew the menu over a place on the screen
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The place
+    #[must_use]
+    pub fn covers(&self, at: Position) -> bool {
+        self.area.contains(at)
+    }
+
+    /// Forget where the menu was drawn, for a frame that may not draw it
+    pub fn put_away(&mut self) {
+        self.area = Rect::default();
     }
 
     /// Render the completion menu to the frame
@@ -191,7 +209,7 @@ impl CompletionMenu {
     /// * `cursor` - Where the query box's cursor was drawn on screen
     /// * `tab` - The tab whose menu we are rendering
     pub fn render<S: QuerySupport + Send + Sync>(
-        &self,
+        &mut self,
         frame: &mut Frame,
         cursor: (u16, u16),
         tab: &Tab<S>,
@@ -295,6 +313,8 @@ impl CompletionMenu {
             }
             lines.push(Line::from(spans));
         }
+        // a click on it is on nothing behind it
+        self.area = area;
         // clear the area first, since this floats over whatever is behind it
         frame.render_widget(Clear, area);
         frame.render_widget(Paragraph::new(lines).style(menu), area);

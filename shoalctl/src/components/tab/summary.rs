@@ -138,6 +138,23 @@ impl<'a> Numbers<'a> {
     }
 }
 
+/// What a string says, which is what it is sorted by
+///
+/// # Arguments
+///
+/// * `text` - Its text
+/// * `quoted` - Whether that is the inside of a quoted string, its escapes still in it
+pub(super) fn unescaped(text: &str, quoted: bool) -> Cow<'_, str> {
+    // an escape does not sort as what it stands for, and most strings have none
+    match quoted && text.contains('\\') {
+        true => match read_debug(&format!("\"{text}\"")) {
+            Some(shoal::serde_json::Value::String(value)) => Cow::Owned(value),
+            _ => Cow::Borrowed(text),
+        },
+        false => Cow::Borrowed(text),
+    }
+}
+
 /// The fold of a column's strings: the least and the greatest, each as its value and as its text
 #[derive(Default)]
 struct Strings<'a> {
@@ -155,14 +172,7 @@ impl<'a> Strings<'a> {
     /// * `text` - Its text
     /// * `quoted` - Whether that is the inside of a quoted string, its escapes still in it
     fn take(&mut self, text: &'a str, quoted: bool) {
-        // an escape does not sort as what it stands for, and most strings have none
-        let value = match quoted && text.contains('\\') {
-            true => match read_debug(&format!("\"{text}\"")) {
-                Some(shoal::serde_json::Value::String(value)) => Cow::Owned(value),
-                _ => Cow::Borrowed(text),
-            },
-            false => Cow::Borrowed(text),
-        };
+        let value = unescaped(text, quoted);
         if self.greatest.as_ref().is_none_or(|(greatest, _)| value > *greatest) {
             self.greatest = Some((value.clone(), text));
         }

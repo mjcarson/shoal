@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::AppEvent;
 use crate::components::{
-    CompletionMenu, Cost, DeleteKeys, Drill, ErrorBar, ExportKeys, Folded, FoldedSlot, Found, HelpOverlay, HistorySearch, ListingState, Opened, Palette, PaletteAction, PaletteKeys, Preview, PreviewKeys, PromptKeys, QueryError, Reach, RowsAs, SaveKeys, SavePrompt, SavedKeys, SavedList, ScanRead, Sidebar, SidebarKeys, Sourced, Statement, StatsView, StatusBar, Tab, TabContent, TabKind,
+    CompletionMenu, Cost, DeleteKeys, Drill, ErrorBar, ExportKeys, Folded, FoldedSlot, Found, Grid, HelpOverlay, HistorySearch, Hit, ListingState, Menu, Opened, Palette, PaletteAction, PaletteKeys, Preview, PreviewKeys, PromptKeys, QueryError, Reach, RowsAs, SaveKeys, SavePrompt, SavedKeys, SavedList, ScanRead, Sidebar, SidebarKeys, Sourced, Statement, StatsView, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState, UploadKeys,
 };
 use crate::guard::{Access, WriteKind};
@@ -43,6 +43,9 @@ use crate::session::{Pinned, Session, Set};
 use crate::settings::Settings;
 use crate::tasks;
 use crate::transfers::Transfers;
+
+/// The longest between two clicks that make a double click
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 /// How long is left between two frames of what is running, whose spinner and time are drawn again each, and of the
 /// log, whose lines come with no event
@@ -100,6 +103,8 @@ enum Over {
     Save(SavePrompt),
     /// The actions, the tables, the buckets and the saved queries
     Palette(Palette),
+    /// What can be done to a cell, which is over the rows rather than under the query box
+    Menu(Menu),
 }
 
 /// Say what a write that worked did
@@ -220,6 +225,8 @@ pub struct App<S: QuerySupport + Send + Sync> {
     pub transfers: Transfers,
     /// What takes the answers the terminal still owes out of the keys, if it owes any
     late: Option<Late>,
+    /// Where a click went to a cell and when, until another is made or it is too late for one to make it a double click
+    clicked: Option<(Position, Instant)>,
     /// The keys pressed so far of a binding that takes more than one
     pending: Vec<Chord>,
     /// Whether shoalctl is to exit
@@ -377,6 +384,7 @@ where
             transfers: Transfers::default(),
             leaving: false,
             late: None,
+            clicked: None,
             pending: Vec::new(),
             should_quit: false,
             ticking: false,
@@ -507,6 +515,16 @@ where
                 Action::MoveDown => palette.step(1),
                 Action::MoveUp => palette.step(-1),
                 _ => return palette.edit(action),
+            },
+            Some(Over::Menu(menu)) => match action {
+                Action::CloseMenu => self.over = None,
+                Action::ChooseItem => {
+                    let chosen = menu.chosen();
+                    self.choose_item(chosen);
+                }
+                Action::MoveDown => menu.step(1),
+                Action::MoveUp => menu.step(-1),
+                _ => return false,
             },
             None => return false,
         }
@@ -774,6 +792,10 @@ where
     ///
     /// * `event` - The terminal event to process
     pub fn handle_event(&mut self, event: Event) {
+        // two clicks with anything else done between them are no double click
+        if !matches!(&event, Event::Mouse(mouse) if matches!(mouse.kind, MouseEventKind::Down(_) | MouseEventKind::Up(_) | MouseEventKind::Moved)) {
+            self.clicked = None;
+        }
         match event {
             // handle key press events
             Event::Key(key) if key.kind == KeyEventKind::Press => {
@@ -792,6 +814,14 @@ where
                 MouseEventKind::Down(MouseButton::Left) => {
                     self.handle_click(mouse.column, mouse.row);
                 }
+                MouseEventKind::Down(MouseButton::Right) => self.handle_right_click(mouse.column, mouse.row),
+                // only a column's edge is dragged, and it is let go of wherever the button is
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    if let Some(grid) = self.tabs.get_active_mut().and_then(|tab| tab.grid.as_mut()) {
+                        grid.drag_edge(mouse.column);
+                    }
+                }
+                MouseEventKind::Up(MouseButton::Left) => self.drop_edges(),
                 // the wheel moves what is under it
                 MouseEventKind::ScrollUp if self.over_sidebar(mouse.column, mouse.row) => self.sidebar.move_cursor(-3),
                 MouseEventKind::ScrollDown if self.over_sidebar(mouse.column, mouse.row) => self.sidebar.move_cursor(3),
@@ -889,6 +919,7 @@ where
             Some(Over::Saved(list)) => return list.type_char(c),
             Some(Over::Save(prompt)) => return prompt.type_char(c),
             Some(Over::Palette(palette)) => return palette.type_char(c),
+            Some(Over::Menu(_)) => return,
             None => {}
         }
         // or the sidebar's filter, while it has the keys
@@ -933,6 +964,7 @@ where
             Some(Over::Saved(_)) => return vec![Context::Saved],
             Some(Over::Save(_)) => return vec![Context::SaveQuery],
             Some(Over::Palette(_)) => return vec![Context::Palette],
+            Some(Over::Menu(_)) => return vec![Context::Menu],
             None => {}
         }
         self.contexts_at(self.query_focused, self.sidebar_focused, self.mode)
@@ -1162,6 +1194,8 @@ where
                     }
                 }
             }
+            // list what can be done to the cell under the cursor
+            Action::OpenMenu => self.open_menu(None),
             // edit the cell under the cursor, if the session may write
             Action::EditCell => {
                 if let Some(tab) = self.tabs.get_active_mut() {
@@ -2027,8 +2061,9 @@ where
 
     /// Handle a mouse click event
     ///
-    /// Checks if the click is on a tab, the add button, the schema's sidebar or the query box.
-    /// Clicking on the query box or the sidebar focuses it, clicking elsewhere unfocuses it.
+    /// Checks if the click is on an open menu, a tab, the add button, the schema's sidebar, the query box or the rows.
+    /// Clicking on the query box or the sidebar focuses it, clicking elsewhere unfocuses it. A second click at the place where
+    /// the first went to a cell edits that cell.
     /// Mouse clicks work in any mode.
     ///
     /// # Arguments
@@ -2038,6 +2073,22 @@ where
     fn handle_click(&mut self, x: u16, y: u16) {
         // a click moves on from whatever keys were pressed before it
         self.pending.clear();
+        let at = Position::new(x, y);
+        // it is told by its place and not by the cell there, which the first click may have scrolled whole into view
+        let again = self.clicked.take().is_some_and(|(was, when)| was == at && when.elapsed() <= DOUBLE_CLICK);
+        // the release of a drag may never have come
+        self.drop_edges();
+        // a menu takes the click, which closes it wherever it was
+        if let Some(Over::Menu(menu)) = &self.over {
+            let chosen = menu.action_at(at);
+            self.over = None;
+            if chosen.is_some() {
+                self.choose_item(chosen);
+            }
+            return;
+        }
+        // what hangs over the rows is clicked in their place, and is only put away by it
+        let hung = self.over.is_some() || self.completion_menu.covers(at);
         // Check if the click was on the query input area
         if let Some(query_area) = self.query_area {
             if x >= query_area.x
@@ -2069,6 +2120,90 @@ where
         if let Some(new) = self.tabs_component.tab_index_at_position(x, y) {
             self.tabs.set_active(new);
             self.sync_focused_pane_tab();
+            return;
+        }
+        if hung {
+            return;
+        }
+        if again {
+            self.perform(Action::EditCell);
+        } else if self.tabs.get_active_mut().is_some_and(|tab| tab.click(at, false)) {
+            self.clicked = Some((at, Instant::now()));
+        }
+    }
+
+    /// Handle a click of the right button: go to the cell it is on and list what can be done to it
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - The column position of the click
+    /// * `y` - The row position of the click
+    fn handle_right_click(&mut self, x: u16, y: u16) {
+        self.pending.clear();
+        self.clicked = None;
+        let at = Position::new(x, y);
+        // another menu is opened in place of this one, but nothing is reached through anything else that is open
+        let hung = match &self.over {
+            Some(Over::Menu(_)) => {
+                self.over = None;
+                false
+            }
+            over => over.is_some() || self.completion_menu.covers(at),
+        };
+        let on_cell = self.tabs.get_active().is_some_and(|tab| matches!(tab.hit(at), Some(Hit::Cell { .. })));
+        if hung || !on_cell {
+            return;
+        }
+        self.sidebar_focused = false;
+        self.blur_query();
+        // a cell that cannot be staged keeps the keys, so no menu is opened over it
+        if self.tabs.get_active_mut().is_some_and(|tab| tab.click(at, true)) {
+            self.open_menu(Some(at));
+        }
+    }
+
+    /// Let go of any column's edge that is held
+    fn drop_edges(&mut self) {
+        self.tabs.tabs.iter_mut().filter_map(|tab| tab.grid.as_mut()).for_each(Grid::drop_edge);
+    }
+
+    /// List what can be done to the cell under the cursor, each with its key
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - Where on the screen it was asked for, none for beside the cell
+    fn open_menu(&mut self, at: Option<Position>) {
+        let Some(tab) = self.tabs.get_active_mut() else { return };
+        let actions = tab.menu_actions(&self.access);
+        let Some(grid) = tab.grid.as_ref().filter(|_| !actions.is_empty()) else { return };
+        let (number, column) = grid.cursor();
+        let title = format!("{} of row {number}", grid.columns[column].name);
+        let at = at.unwrap_or_else(|| grid.cursor_on_screen());
+        // the keys are those that do it over the rows without the menu
+        let bound = self.keymap.continuations(&[Context::Grid, Context::Normal], &[]);
+        let key = |action: Action| bound.iter().find(|(bound, _)| *bound == action).and_then(|(_, keys)| keys.first().cloned());
+        let items = actions.into_iter().map(|action| (action, key(action))).collect();
+        self.over = Some(Over::Menu(Menu::new(title, items, at)));
+    }
+
+    /// Close the menu and do what was chosen from it, as its own key would
+    ///
+    /// # Arguments
+    ///
+    /// * `chosen` - What was chosen
+    fn choose_item(&mut self, chosen: Option<Action>) {
+        self.over = None;
+        if let Some(action) = chosen {
+            self.perform(action);
+        }
+    }
+
+    /// The menu of what can be done to a cell, while it is open
+    #[must_use]
+    pub fn menu(&self) -> Option<&Menu> {
+        match &self.over {
+            Some(Over::Menu(menu)) => Some(menu),
+            _ => None,
         }
     }
 
@@ -2224,11 +2359,13 @@ where
             switch: self.key_of(Context::SaveQuery, Action::SwitchWhose),
         };
         let palette = PaletteKeys { choose: self.key_of(Context::Palette, Action::ChooseFound) };
+        self.completion_menu.put_away();
         match &mut self.over {
             Some(Over::History(search)) => search.draw(frame, chunks[1], &self.history),
             Some(Over::Saved(list)) => list.draw(frame, chunks[1], &saved),
             Some(Over::Save(prompt)) => prompt.draw(frame, chunks[1], &self.files, &save),
             Some(Over::Palette(open)) => open.draw(frame, chunks[1], &palette),
+            Some(Over::Menu(menu)) => menu.draw(frame),
             None => {
                 if let (true, Some(cursor), Some(tab)) = (self.query_focused, cursor, self.tabs.get_active()) {
                     self.completion_menu.render(frame, cursor, tab);

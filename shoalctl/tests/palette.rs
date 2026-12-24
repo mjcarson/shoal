@@ -295,7 +295,7 @@ fn state(app: &App<PaletteDbClient>) -> String {
         app.tabs.active,
     );
     for tab in &app.tabs.tabs {
-        let grid = tab.grid.as_ref().map(|grid| (grid.cursor(), format!("{:?}", grid.selection()), grid.rows_as));
+        let grid = tab.grid.as_ref().map(|grid| (grid.cursor(), format!("{:?} {:?}", grid.selection(), grid.sorted_by()), grid.rows_as));
         let browser = tab.browser.as_ref().map(|browser| format!("{:?} {:?}", browser.under_cursor(), browser.picked()));
         state += &format!(
             "\n{:?} {:?} {:?} {} {grid:?} {browser:?} export {} form {} error {} runs {}",

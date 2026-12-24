@@ -615,6 +615,7 @@ the only file that names a key.
 - while the queries run are searched: `history_search` alone;
 - while [the saved queries](#saved-queries) are listed: `saved` alone, and while one is given its name: `save_query` alone;
 - while [the palette](#the-palette) is open: `palette` alone;
+- while [the menu of a cell](#the-menu-of-a-cell) is open: `menu` alone;
 - while a cell is edited: `cell_edit`;
 - while a row to insert is filled in, outside the query box: `form`;
 - while the path of a [download](#downloading-objects) is typed: `download`, of an [upload](#uploading-objects): `upload`, and of an [export](#exporting-rows): `export`;
@@ -655,7 +656,7 @@ Outside the query box:
 | `Space p` | `Space p` | Close the tab |
 | `Space c` | `Space c` | Open a cluster tab ([below](#the-cluster-tab)) |
 | `Space l` | `Space l` | Go to [the log](#the-log), opening its tab if there is none |
-| `Space s` | `Space S` | Go to [the cluster's figures](#the-stats-tab), opening their tab if there is none. In plain, `Space s` sorts a bucket |
+| `Space s` | `Space S` | Go to [the cluster's figures](#the-stats-tab), opening their tab if there is none. In plain, `Space s` sorts a bucket or [an answer's rows](#sorting-the-rows-loaded) |
 | `Space g` | `Space g` | List [the saved queries](#saved-queries) |
 | `Ctrl-k` / `Space ?` | `Ctrl-k` / `Space ?` | Open [the palette](#the-palette): any action, table, bucket or saved query. `Ctrl-k` opens it in the query box, the sidebar and whatever else is typed in too |
 | `Space b` | `Space b` | Show [the schema's sidebar](#the-schemas-sidebar) and go to it, or hide it |
@@ -669,6 +670,8 @@ Over an answer's rows, these move the cursor further than a cell, or show a row 
 | `r` / `R` | `Space i` / `Space x` | [Show the row whole](#a-row-shown-whole) beside the rows, or every row so |
 | `H` | `Space h` | [Draw the column's values as a histogram](#a-columns-histogram) beside the rows |
 | `t` | `Space n` | [Show where the row is held and the pages came from](#what-a-query-cost-and-where-it-went) beside the rows |
+| `s` | `Space s` | [Sort the rows loaded](#sorting-the-rows-loaded) by the cursor's column, then reverse them, then put them back |
+| `m` | `Space m` | [List what can be done to the cell](#the-menu-of-a-cell) |
 | `J` / `K` | `Alt-Down` / `Alt-Up` | Scroll what those show by half a screen |
 | `E` | `Ctrl-e` | [Export the rows](#exporting-rows) to a file, or a bucket's listing over its tree |
 | `G` / `g e` | `Ctrl-End` | To the last row held, asking a running scan for [its next page](#paging-a-scan) and going on to the end of that |
@@ -801,6 +804,15 @@ While the palette is open:
 | `Esc` / `Ctrl-c` | Close it |
 | `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
 
+While the menu of a cell is open:
+
+| Key | Action |
+| --- | --- |
+| `Down` / `Ctrl-n` / `j` | Next action |
+| `Up` / `Ctrl-p` / `k` | Previous action |
+| `Enter` | Do it |
+| `Esc` / `Ctrl-c` | Close the menu |
+
 While a query is given its name:
 
 | Key | Action |
@@ -821,7 +833,71 @@ nothing on offer, so the first `Enter` submits. Type a trailing space and the me
 with `AND`/`OR`/`LIMIT`/`;` — there, `Esc` then `Enter` runs it, or accept `;` and press `Enter`,
 since a terminated query has nothing left to suggest.
 
-Mouse clicks are captured and routed to panes (`app.rs:472`).
+~~Mouse clicks are captured and routed to panes (`app.rs:472`).~~ The mouse does what the next section says.
+
+## The mouse
+
+A click focuses the query box or a pane, picks a tab, and goes to a line of [the sidebar](#the-schemas-sidebar), and the wheel scrolls
+what is under it. Since 2026-12-24 an answer's rows take it too ([`Grid::hit`](code:shoalctl/src/components/tab/grid.rs::Grid::hit)):
+
+| Mouse | Over an answer's rows |
+| --- | --- |
+| Click a cell | Go to it. In select mode the selection grows to it, as a move's does |
+| Click a row's number | Go to the row, in the column the cursor was in |
+| Double click a cell | [Edit it](#editing-a-cell) |
+| Right click a cell | Go to it and open [its menu](#the-menu-of-a-cell) |
+| Click a column's name | [Sort the rows loaded](#sorting-the-rows-loaded) by it |
+| Drag the line right of a column's name | Make the column wider or narrower |
+
+- **It works on [rows a field a line](#a-row-shown-whole) and on the row shown whole beside the cells too**, where a click goes to the
+  field. A histogram and a route have no cell to go to.
+- **A click asks a scan for no page**, since it goes only to what is on the screen.
+- **Clicking away from a cell being edited stages it**, as `Enter` does. If its field cannot hold what was typed, the cell stays open
+  and says why, and the click does nothing else.
+- **Two clicks are a double click where the second is at the place of the first within 0.4 s**, with nothing pressed between them. It is
+  told by the place and not the cell, since the first may scroll a cut column into view under the pointer.
+- **A column you drag keeps its width**, whatever values come after, from 3 up to what the pane has room for. That is past the 40 a
+  column is given by itself. A new query's columns start over.
+- **What is drawn over the rows takes the click**: a preview, a form, an export's path, or an open list, which a click outside the box closes.
+
+### The menu of a cell
+
+A right click on a cell, or `m` (`Space m` in the plain preset), lists what can be done to it, each with the key that does it
+without the menu ([`Tab::menu_actions`](code:shoalctl/src/components/tab.rs::Tab::menu_actions)). A click on one does it, and one anywhere else
+only closes the menu.
+
+**It lists only what fits**: [an edit](#editing-a-cell) for an update field, each [query a value implies](#from-a-value-to-a-query) for the
+fields whose role it goes by, and a copy or a delete of a row that has its key. [A session that may not write](#a-session-that-may-not-write)
+is offered no write. A key pressed without the menu still says why it cannot be done.
+
+A right click drops the selection to its cell. The key keeps it, so deleting from the menu it opens is of every row selected.
+
+### Sorting the rows loaded
+
+A click on a column's name sorts the rows by it, the least first. Another reverses them, and a third puts them back as they came. `s`
+does the same to the cursor's column. The column is marked `▲` or `▼`, and the line under the rows says whose order it is
+([`Sorted`](code:shoalctl/src/components/tab/sort.rs::Sorted)):
+
+```text
+#  │ id │ title  │ score ▼
+3  │  7 │ Ronin  │     9
+1  │  1 │ Heat   │   8.2
+2  │  4 │ Alien  │ NULL
+the rows loaded sorted here by score, descending · 3 rows so far, more as you move down
+```
+
+- **It is of the rows loaded, and not of the table.** It reads nothing. The least of a table is [an aggregate's](#an-aggregates-running-total)
+  to find, and a table is read in an order only by its declared one.
+- **A scan's next page is sorted in among the rows there are.** The cursor stays on its row, and that on its line of the screen where
+  there are rows enough. A block or whole rows selected are dropped, and that is said, if other rows came between them.
+- **Numbers sort by value, whole ones exactly**, and strings by their characters, capitals first. No value is last either way. Rows with the
+  same value stay in the order they came in.
+- **An edit, a delete and an answer still to come stay with their row**, since a row keeps its number and only its place changes. The number
+  drawn beside a row is still its own, the one the menu's title and a refused write name it by. A row whose sorted value was changed goes where the new one is.
+- **An [export](#exporting-rows) of the rows shown is in the order shown.** One that runs its query again is in the query's own order, and its
+  prompt says so.
+- Sorting 10,000 rows, the most a scan's grid keeps, took 0.8 ms, and a million of a `SELECT`'s 0.10 s by a number and 0.25 s by a string,
+  one run each (a release build on jove, 2026-12-24). The UI waits for it.
 
 ## The cluster tab
 
@@ -1354,6 +1430,7 @@ answer with no rows in it, is still scrolled by its lines.
   beside the rows ([Editing a cell](#editing-a-cell)). The values the rows arrived as are kept under them.
 - **A row that was deleted is struck through**, and one whose delete was refused is red ([Inserting and deleting
   rows](#inserting-and-deleting-rows)).
+- **A click goes to a cell, and a column's name sorts by it** since 2026-12-24 ([The mouse](#the-mouse)).
 - **A scan's next page is asked for once**, however often the cursor is sent past the last row before it
   comes. The rows of the query before stay up, the title saying what is being read, until its first page.
 
@@ -1390,7 +1467,7 @@ While the path is typed, in both presets:
 - **A scan is run again to its end**, so the 10,000 rows its grid keeps do not cut it. So are a `LIST` and an ordered `SCAN`, each held
   to its own `LIMIT`. It is the statement that was run, whatever the query box holds by now.
 - **An answer that came whole is written as it is shown for ten minutes**, and run again after
-  ([`FRESH`](code:shoalctl/src/components/tab.rs::FRESH)): a `SELECT`'s rows and an aggregate's finished total. The prompt says which. Rows deleted
+  ([`FRESH`](code:shoalctl/src/components/tab.rs::FRESH)), in the order it is [sorted in](#sorting-the-rows-loaded) if it is: a `SELECT`'s rows and an aggregate's finished total. The prompt says which. Rows deleted
   since are left out, and staged edits are not in the file. A `SELECT` that finds no row when it is run again writes no file.
 - **Over a bucket's tree it is the whole bucket's listing**, a row an object, whichever directory is shown.
 - **It is never held whole.** A page is written before the next is asked for. 100,000 rows held at most 0.9 MB at once, as 10,000 did, in a
@@ -2154,7 +2231,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `mouse.rs`, 22, one of them a measurement run by hand, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -2209,6 +2286,10 @@ rows.
 - [The stats tab](#the-stats-tab)'s charts have a gap for the time it was hidden, since nothing was read. Shown beside
   [the sidebar](#the-schemas-sidebar), each reads the figures for itself. A chart's right edge moves as an answer comes, every two seconds,
   where `shoaladm stats` moves it every second. What it has read is gone once it is closed.
+- [The mouse](#the-mouse) drags no selection, and a column's name has no menu. [A bucket's tree](#browsing-a-bucket) takes only the wheel. While
+  the mouse is captured, the terminal selects text only with its own key held, often `Shift`.
+- [A sort](#sorting-the-rows-loaded) is by one column, and a new query's rows start unsorted. A time, an enum and a list are sorted as their
+  text is.
 - [A selection's summary](#a-selected-columns-summary) has no least or greatest of a time or an enum, whose text need not sort as
   it does.
 - [A histogram](#a-columns-histogram) puts only numbers in buckets: a time is drawn by its most common values, as a string is. Its bars

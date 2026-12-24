@@ -6,7 +6,7 @@
 use kanal::AsyncSender;
 use ratatui::{
     Frame,
-    layout::Rect,
+    layout::{Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
@@ -63,6 +63,7 @@ mod histogram;
 mod history_search;
 mod laid;
 mod log_view;
+mod menu;
 mod palette;
 mod preview;
 mod progress;
@@ -72,6 +73,7 @@ mod route;
 mod running;
 mod save_prompt;
 mod saved_list;
+mod sort;
 mod statement;
 mod stats_view;
 mod summary;
@@ -93,10 +95,11 @@ pub use edits::{CellEditor, Edit, EditOutcome, EditState, EditedRow, Edits, read
 pub use error::{ErrorBar, QueryError};
 pub use export::{ExportKeys, ExportPrompt};
 pub use form::{Form, FormField};
-pub use grid::{COLUMN_CAP, CellKind, Column, End, Grid, Note, Paging, SCAN_VIEW_ROWS, SelectedRow, Selection, Shape, Written};
+pub use grid::{COLUMN_CAP, CellKind, Column, End, Grid, Hit, Note, Paging, SCAN_VIEW_ROWS, SelectedRow, Selection, Shape, Written};
 pub use histogram::{Bar, Histogram, Rest};
 pub use history_search::HistorySearch;
 pub use log_view::LogView;
+pub use menu::Menu;
 pub use palette::{Found, Palette, PaletteAction, PaletteKeys, Reach};
 pub use preview::{PREVIEW_BOUND, Preview, PreviewKeys, Previewed};
 pub use progress::{Cost, LATEST_PAGES, NodeRead, PageLine, PageRead, Progress};
@@ -863,6 +866,25 @@ where
 /// The most rows whose updates or deletes are sent at once
 const ROWS_IN_FLIGHT: usize = 8;
 
+/// Everything that is done to a cell or its row, in the order a menu lists it
+const CELL_ACTIONS: [Action; 15] = [
+    Action::EditCell,
+    Action::CommitEdits,
+    Action::UndoEdit,
+    Action::FilterByValue,
+    Action::CountByValue,
+    Action::GroupByColumn,
+    Action::ReadPartition,
+    Action::ReadNextRows,
+    Action::ReadInOrder,
+    Action::SortColumn,
+    Action::ToggleDetail,
+    Action::ToggleHistogram,
+    Action::ToggleRoute,
+    Action::CopyRow,
+    Action::DeleteRows,
+];
+
 /// Why nothing can be done to a grid's rows while writes of them are being sent, if any are
 ///
 /// # Arguments
@@ -1314,10 +1336,100 @@ impl<S: QuerySupport> Tab<S> {
     /// Where the row shown whole, or the histogram, beside the cells is drawn, if it is on screen
     #[must_use]
     pub fn detail_area(&self) -> Option<Rect> {
-        // a preview or a row being filled in is over both
-        let covered =
-            self.preview.is_some() || self.script_preview.is_some() || self.rows_preview.is_some() || self.form.is_some();
-        self.grid.as_ref().filter(|_| !covered)?.detail_area()
+        self.grid.as_ref().filter(|_| !self.covers_rows())?.detail_area()
+    }
+
+    /// Whether a preview or a row being filled in is drawn over this tab's rows
+    fn covers_rows(&self) -> bool {
+        self.preview.is_some() || self.script_preview.is_some() || self.rows_preview.is_some() || self.form.is_some()
+    }
+
+    /// What of this tab's rows is drawn at a place on the screen, if they can be clicked there
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The place
+    #[must_use]
+    pub fn hit(&self, at: Position) -> Option<Hit> {
+        // where an export's path is typed, the keys are its own until it is put away
+        let free = !self.covers_rows() && self.export_prompt.is_none();
+        self.grid.as_ref().filter(|_| free)?.hit(at.x, at.y)
+    }
+
+    /// Do what a click does to this tab's rows: go to a cell, sort by a column, or take hold of its edge
+    ///
+    /// A cell half typed is staged first, as a spreadsheet does, and one that holds no value its field can take keeps the keys.
+    /// A scan is asked for nothing, since a click goes only to what is on screen.
+    ///
+    /// Returns whether it went to a cell.
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - Where on the screen the click was
+    /// * `alone` - Whether the cell is to be all that is selected, even in select mode
+    pub(crate) fn click(&mut self, at: Position, alone: bool) -> bool {
+        let Some(hit) = self.hit(at) else { return false };
+        let Some(grid) = &mut self.grid else { return false };
+        // whatever was said under the rows was of what was done before this
+        grid.note = None;
+        if let Some(editor) = &grid.editor {
+            // a click in the cell being typed in leaves it as it is
+            if matches!(hit, Hit::Cell { row, column } if editor.cell() == (grid.number_at(row), column)) {
+                return false;
+            }
+            grid.stage();
+            if grid.editor.is_some() {
+                return false;
+            }
+        }
+        // and so was sending the cursor to the end
+        self.scan.following = false;
+        match hit {
+            Hit::Cell { row, column } => {
+                if alone {
+                    grid.clear_selection();
+                }
+                grid.go_to(row, column);
+                return true;
+            }
+            Hit::Header(column) => grid.sort_by(column),
+            Hit::Edge(column) => grid.hold_edge(column, at.x),
+        }
+        false
+    }
+
+    /// What can be done to the cell under the cursor, by what its field was declared to do, its row and what the session may do
+    ///
+    /// # Arguments
+    ///
+    /// * `access` - Whether the session may write
+    #[must_use]
+    pub fn menu_actions(&mut self, access: &Access) -> Vec<Action> {
+        if self.covers_rows() || self.export_prompt.is_some() {
+            return Vec::new();
+        }
+        // one total has no values to draw, which is known once they are looked at
+        let drawn = self.grid.as_mut().is_some_and(|grid| grid.histogram().is_ok());
+        let Some(grid) = self.grid.as_ref().filter(|grid| !grid.rows.is_empty() && grid.editor.is_none()) else {
+            return Vec::new();
+        };
+        let may = |kind| access.check(kind).is_ok();
+        let idle = still_sending(grid).is_none();
+        let staged = !grid.edits.is_empty() && idle;
+        // whose fields are known, so a row of it can be filled in
+        let table = grid.table.as_deref().is_some_and(|table| S::table_columns(table).is_some());
+        let fits = |action: &Action| match action {
+            Action::EditCell => may(WriteKind::Update) && open_cell::<S>(grid).is_ok(),
+            Action::CommitEdits => staged && may(WriteKind::Update),
+            Action::UndoEdit => staged,
+            Action::ToggleHistogram => drawn,
+            Action::ToggleRoute => drill::partition_of::<S>(grid, grid.cursor().0).is_ok(),
+            Action::CopyRow => table && self.no_form(access).is_none(),
+            Action::DeleteRows => idle && may(WriteKind::Delete) && self.selected_deletes().is_ok(),
+            // a query says for itself whether the cell can be asked it, and the rest are done to any
+            _ => self.offers(*action),
+        };
+        CELL_ACTIONS.iter().copied().filter(fits).collect()
     }
 
     /// Look up where the row under the cursor is held, for the pane that says so, while it is shown
@@ -2108,10 +2220,12 @@ impl<S: QuerySupport> Tab<S> {
         }
         let Some(grid) = &self.grid else { return };
         let mut from = match (self.fresh(), &grid.statement) {
+            (true, _) if grid.sorted_by().is_some() => "the rows shown are written, in the order they are sorted in here".to_owned(),
             (true, _) => "the rows shown are written".to_owned(),
             (false, Some(statement)) => {
                 // a query of several lines is said in one
-                format!("run again to its end: {}", statement.split_whitespace().collect::<Vec<_>>().join(" "))
+                let order = if grid.sorted_by().is_some() { ", in its own order and not the one here" } else { "" };
+                format!("run again to its end{order}: {}", statement.split_whitespace().collect::<Vec<_>>().join(" "))
             }
             (false, None) => "what these rows answered is not known, so they cannot be read again".to_owned(),
         };
@@ -2148,8 +2262,8 @@ impl<S: QuerySupport> Tab<S> {
         let grid = self.grid.as_ref().ok_or("there are no rows to export")?;
         if self.fresh() {
             // a row that was deleted since is still drawn, and is no row any more
-            let numbered = (grid.first()..).zip(&grid.rows);
-            let rows = numbered.filter(|(number, _)| !grid.deletes.deleted(*number)).map(|(_, row)| row.clone()).collect();
+            let numbers = grid.numbers(grid.first()..=grid.last()).filter(|number| !grid.deletes.deleted(*number));
+            let rows = numbers.filter_map(|number| grid.row(number).cloned()).collect();
             return Ok((Source::Held(rows), grid.fields::<S>()));
         }
         let statement = grid.statement.as_deref().ok_or("what these rows answered is not known, so they cannot be read again")?;
@@ -2641,7 +2755,7 @@ impl<S: QuerySupport> Tab<S> {
         if selection.shape == Shape::Columns {
             return Err("whole columns are selected: select the rows to delete".to_owned());
         }
-        let rows = selection.rows.filter(|number| !grid.deletes.deleted(*number));
+        let rows = grid.numbers(selection.rows).filter(|number| !grid.deletes.deleted(*number));
         let deletes: Vec<_> = rows
             .map(|number| shown_row::<S>(grid, number, table, &columns).map(|row| (row.clone(), row.delete())))
             .collect::<Result<_, _>>()?;
@@ -4548,6 +4662,11 @@ where
                     tab.scan.following = tab.scan.running();
                 }
             }
+            // put the rows in the order of the cursor's column
+            Action::SortColumn => self.jump(|grid| {
+                grid.sort_by(grid.cursor().1);
+                false
+            }),
             // scroll whatever is shown
             Action::ScrollDown => self.scroll(1, 0),
             Action::ScrollUp => self.scroll(-1, 0),

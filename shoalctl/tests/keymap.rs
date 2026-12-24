@@ -923,6 +923,8 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                             .shape
                             == Shape::Cell
                     }
+                    "Sort the rows loaded by this column, then reverse, then stop" => grid.sorted_by() == Some((0, false)),
+                    "List what can be done to the cell" => app.contexts() == [Context::Menu],
                     "Show the row whole beside the rows, or put it away" => grid.rows_as == RowsAs::Detail,
                     "Draw the column's values as a histogram, or put it away" => grid.rows_as == RowsAs::Histogram,
                     "Show where the row is held and the pages came from, or put it away" => grid.rows_as == RowsAs::Route,

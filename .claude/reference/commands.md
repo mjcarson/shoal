@@ -2525,6 +2525,9 @@ cargo test -p tmdb-dataset --test shoalctl_connection
 cargo test -p shoalctl --test saved
 # the palette (2026-12-24): every action from seven places held to what its keys do, and what it opens
 cargo test -p shoalctl --test palette
+# the mouse (2026-12-24): clicks, the menu, a header's sort and a column's edge; the ignored one times a sort
+cargo test -p shoalctl --test mouse
+cargo test --release -p shoalctl --test mouse -- --ignored --nocapture
 cargo test -p shoal-proto --features shql-complete,chrono --lib time::types
 # O177's A/B: the commit before (3504e64e) against O177 (0ac92531), both built as one codegen unit
 # (CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 CARGO_TARGET_DIR=target-cgu1 in each worktree, one after the other) in
