@@ -1088,6 +1088,187 @@ async fn what_a_spec_costs() -> Result<(), TestError> {
     Ok(())
 }
 
+/// The items each of O233's archived gets names at most, a run of them a get, each get's its own
+const PARKED_GET_ITEMS: u64 = 1_000;
+
+/// The filters O233's harness gets the table by: titles alone, 3 and 3,000, each keeping the same rows
+const PARKED_WAYS: [(&str, usize); 2] = [("3 titles", 3), ("3,000 titles", 3_000)];
+
+/// The filter of titles alone one of O233's gets names: three of its own items' titles, then titles past
+/// the table's last item, so every get of a way keeps three rows whatever the count
+///
+/// # Arguments
+///
+/// * `items` - The items the get names
+/// * `titles` - How many titles the filter names
+/// * `count` - The rows the table holds
+fn titles_of_get(items: &[u64], titles: usize, count: u64) -> ItemFilter {
+    // the held titles one in a hundred from the get's kind, as O207's filters of titles alone, the rest
+    // matching nothing
+    let held = items
+        .iter()
+        .skip(SPEC_KIND as usize)
+        .step_by(100)
+        .take(SPEC_HELD_TITLES)
+        .copied();
+    ItemFilter {
+        kind: None,
+        title: Some(held.chain(count..).take(titles).map(|id| format!("item {id}")).collect()),
+    }
+}
+
+/// How many of a get's named items its filter of titles alone keeps
+///
+/// # Arguments
+///
+/// * `filter` - The get's filter
+/// * `items` - The items the get names
+fn kept_by_titles(filter: &ItemFilter, items: &[u64]) -> u64 {
+    // the titles the filter names, looked up once
+    let titles: std::collections::HashSet<&str> =
+        filter.title.iter().flatten().map(String::as_str).collect();
+    // every named item whose title is one of them, an item's title its id's
+    items
+        .iter()
+        .filter(|id| titles.contains(format!("item {id}").as_str()))
+        .count() as u64
+}
+
+/// Send one run of O233's gets through the client, one after the other, and say what the run cost the
+/// node, as one JSON line
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `labels` - Whether the rows were resident or archived, the way, and the run's number
+/// * `titles` - How many titles each get's filter names
+/// * `gets` - The items each get of the run names
+/// * `count` - The rows the table holds
+async fn parked_run(
+    client: &Shoal<ExecDbClient>,
+    labels: (&str, &str, usize),
+    titles: usize,
+    gets: &[Vec<u64>],
+    count: u64,
+) -> Result<serde_json::Value, TestError> {
+    let (state, way, run) = labels;
+    // each get with its filter, and the rows they keep, built before the run so it times only their sends
+    let mut kept = 0;
+    let asks: Vec<ItemGet> = gets
+        .iter()
+        .map(|items| {
+            let filter = titles_of_get(items, titles, count);
+            kept += kept_by_titles(&filter, items);
+            ItemGet::new(items.clone()).filters(filter)
+        })
+        .collect();
+    let cpu_before = shards_cpu();
+    let started = Instant::now();
+    // every get in turn, each answered before the next is sent
+    let mut read = 0u64;
+    for ask in asks {
+        let response = client.send_one(ask).await?;
+        read += response.access::<Item>()?.map_or(0, |rows| rows.len() as u64);
+    }
+    let took = started.elapsed();
+    let cpu = shards_cpu().saturating_sub(cpu_before);
+    assert_eq!(read, kept, "{state} {way} kept {read} rows");
+    Ok(serde_json::json!({
+        "state": state,
+        "way": way,
+        "run": run,
+        "allocator": allocator_name(),
+        "seconds": took.as_secs_f64(),
+        "gets": gets.len(),
+        "items": gets.iter().map(Vec::len).sum::<usize>(),
+        "rows": read,
+        "shards_cpu_ns": cpu,
+    }))
+}
+
+/// What a get parked on its partitions' reads costs its shard under a long filter
+/// ([O233](../../docs/src/appendix/optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition)):
+/// unsorted items of 64 bytes, one a partition, on one shard, got by 3 titles alone and by 3,000, three
+/// of the get's own items' titles and the rest past the table's last item, so every get keeps three rows.
+/// Resident first, twenty gets of the table's first 10,000 items, O207's get
+/// ways; then archived, the node restarted twice and then at a memory of one byte so every item is
+/// evicted, and twenty gets a run of their own 1,000 items each, every one parked on its partition's
+/// read, the items waited out of memory before each run.
+///
+/// Each run's wall time, its gets and the items they named, the rows they kept and the node's shard
+/// thread's cpu, three runs a way taken in turn, a JSON line each. A measurement, not a check: run it on
+/// a quiet host in release, its storage on a filesystem that reads directly, its shard placed by the
+/// physical cores it keeps off. `SHOAL_O233_ROWS` sets the table's rows (200,000), for a quick run, and
+/// `SHOAL_SCAN_CPU_ALLOCATOR=mimalloc` runs it on the node's allocator rather than the system's
+///
+/// `SHOAL_SCAN_CPU_ALLOCATOR=mimalloc SHOAL_O233_DIR=/optane/o233 SHOAL_O233_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal --test scan_cpu -- --ignored --nocapture --exact what_a_parked_get_costs`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement of what a parked get's filter costs, printed rather than judged"]
+async fn what_a_parked_get_costs() -> Result<(), TestError> {
+    // the table's rows, and the physical cores the shard keeps off: a taskset places only the client's
+    // threads
+    let count: u64 = std::env::var("SHOAL_O233_ROWS")
+        .ok()
+        .and_then(|rows| rows.parse().ok())
+        .unwrap_or(200_000);
+    let exclude: Vec<usize> = std::env::var("SHOAL_O233_EXCLUDE_CORES")
+        .map(|list| list.split(',').filter_map(|core| core.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    // a node of its own, under the directory named or cargo's own
+    let temp_dir = match std::env::var("SHOAL_O233_DIR") {
+        Ok(dir) => {
+            std::fs::create_dir_all(&dir)?;
+            tempfile::TempDir::new_in(dir)?
+        }
+        Err(_) => utils::test_dir(),
+    };
+    // one shard with room for every row resident
+    let mut conf = utils::build_single_shard_config(&temp_dir);
+    conf.resources.memory = 2 << 30;
+    conf.resources.exclude_cores.clone_from(&exclude);
+    // the cores named, or else cores nothing else pins, said where (item 472)
+    utils::place_timing(&mut conf);
+    let (client, pool) = start(conf.clone()).await?;
+    utils::report_placement(pool.shard_cpus());
+    let rows: Vec<Item> = (0..count).map(|id| sized_item(id, 64)).collect();
+    insert_items(&client, &rows).await?;
+    // resident: twenty gets of the first items, every one answered from memory, as O207's get ways
+    let resident: Vec<Vec<u64>> = (0..SPEC_GETS)
+        .map(|_| (0..SPEC_GET_ITEMS.min(count)).collect())
+        .collect();
+    for run in 0..3 {
+        for (way, titles) in PARKED_WAYS {
+            let line = parked_run(&client, ("resident", way, run), titles, &resident, count).await?;
+            println!("{line}");
+        }
+    }
+    // archived: restarted once to merge every log, again so the merges' rows are read back, and then at a
+    // memory of one byte, so every item is evicted
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = start(conf.clone()).await?;
+    pool.exit()?;
+    drop(client);
+    conf.resources.memory = 1;
+    let (client, pool) = start(conf.clone()).await?;
+    // twenty gets a run, each naming its own items, so each reads every partition it names
+    let per = PARKED_GET_ITEMS.min(count / SPEC_GETS).max(1);
+    let archived: Vec<Vec<u64>> = (0..SPEC_GETS)
+        .map(|get| (get * per..(get + 1) * per).filter(|id| *id < count).collect())
+        .collect();
+    for run in 0..3 {
+        for (way, titles) in PARKED_WAYS {
+            // every item out of memory again, the last run's reads included
+            until_archived(&client, &pool).await?;
+            let line = parked_run(&client, ("archived", way, run), titles, &archived, count).await?;
+            println!("{line}");
+        }
+    }
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
 /// The ways O177's harness reads the table: in rows and in partitions, each at a page's default bounds
 /// and at the largest
 const COPY_WAYS: [(&str, bool, Option<(u32, u32, u32)>); 4] = [
