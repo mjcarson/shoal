@@ -402,6 +402,7 @@ fn every_key_handled_today_reaches_its_action() {
         (Context::Normal, Char('-'), none, Action::CloseTab),
         (Context::Grid, Char('D'), KeyModifiers::SHIFT, Action::CompareResults),
         (Context::Grid, Char('T'), KeyModifiers::SHIFT, Action::ScrollTogether),
+        (Context::Grid, Char('W'), KeyModifiers::SHIFT, Action::ToggleWatch),
         (Context::Normal, Char(']'), none, Action::GrowPane),
         (Context::Normal, Char('['), none, Action::ShrinkPane),
     ];
@@ -926,6 +927,10 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                     }
                     "Mark what differs from the pane left last, or stop" | "Scroll with the pane left last, or stop" => {
                         grid.note.as_ref().is_some_and(|note| note.problem && note.text.contains("no other pane"))
+                    }
+                    // rows no statement was run for cannot be read again, which is said
+                    "Run these rows' query again every 2s, or stop" => {
+                        grid.note.as_ref().is_some_and(|note| note.problem && note.text.contains("no statement"))
                     }
                     "Select the row, then the next" | "Widen the selection to whole rows" => {
                         selection.shape == Shape::Rows

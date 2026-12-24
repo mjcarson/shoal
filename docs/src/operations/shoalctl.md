@@ -112,6 +112,7 @@ generate | shoalctl --format ndjson -f - | jq .title
 - **A write is sent with no preview**, since naming it is what a second `Enter` is. A [read-only session](#a-session-that-may-not-write)
   refuses a script that holds any write, before any of it is sent.
 - **`--` begins a comment** that runs to the end of its line, outside a string. That is a script's alone: [SHQL](../api/shql.md) has none.
+- **A [`WATCH`](#watching-a-query) is refused**, since a script runs each statement once.
 
 - **A [`SET`](#how-a-session-reads) holds for what is after it.** The config's settings hold from the start.
 - **An [`IMPORT`](#importing-rows) is a statement here too.** Its file is read with the script, so one that cannot be imported refuses the
@@ -370,6 +371,7 @@ runs nothing it cancels the latest [download](#downloading-objects) or [export](
 - **An object being read is cancelled first**, ~~and the listing of its bucket by the next `Ctrl-c`~~ then the latest
   [download](#downloading-objects), [upload](#uploading-objects) or [delete](#deleting-objects), then the listing of its bucket, a `Ctrl-c` each
   ([Previewing an object](#previewing-an-object)).
+- **A [watched query](#watching-a-query) is stopped by it too**, between two runs or during one, its rows left up.
 - **An export is cancelled before the scan it is of**, if that scan is only waiting for you. A page being waited for is
   cancelled first.
 - **A cluster tab's operation is not cancelled.** It is a write, and a cancel never stops a write.
@@ -679,6 +681,7 @@ Over an answer's rows, these move the cursor further than a cell, or show a row 
 | `s` | `Space s` | [Sort the rows loaded](#sorting-the-rows-loaded) by the cursor's column, then reverse them, then put them back |
 | `D` | `Space =` | [Mark what differs](#results-side-by-side) from the pane left last, or stop |
 | `T` | `Space T` | [Scroll together](#results-side-by-side) with the pane left last, or stop |
+| `W` | `Space W` | [Run these rows' query again every 2s](#watching-a-query), or stop |
 | `m` | `Space m` | [List what can be done to the cell](#the-menu-of-a-cell) |
 | `J` / `K` | `Alt-Down` / `Alt-Up` | Scroll what those show by half a screen |
 | `E` | `Ctrl-e` | [Export the rows](#exporting-rows) to a file, or a bucket's listing over its tree |
@@ -1669,6 +1672,49 @@ it again, then compare ([`Matched`](code:shoalctl/src/components/tab/compare.rs:
 Matching 10,000 rows with 10,000, which each page of a scan compared does again, took about 11 ms of a frame (an unoptimized build on jove, one run,
 2026-12-24). The UI waits for it.
 
+### Watching a query
+
+`WATCH 5s <SELECT, SCAN or LIST>` runs a query, then again every 5 seconds, and marks what changed since 2026-12-24
+([`Watch`](code:shoalctl/src/components/tab/watching.rs::Watch)). It is shoalctl's own statement and never reaches a node. The interval is written as a
+deadline is, `500ms`, `5s` or `2m`, is 2s if left out, and is 100ms at least. **`W` (plain `Space W`) watches the query the rows shown answer, every 2s**, and
+stops a watch:
+
+```text
+┌Results (watching every 1s · run 9)───────────────────
+│  # │ keyword │ order │ title         │   id
+│* 1 │ alien   │ b     │ ALIENS (1986) │  679
+│+ 2 │ alien   │ c     │ Alien 3       │ 8077
+│1 row gone · 2 rows · 172 B · 1.9ms
+```
+
+- **What changed is marked for three runs**: a value that changed is bold green, with `*` by its row's number, and a new row has a `+`. The rows gone are
+  counted under the rest ([`Changes`](code:shoalctl/src/components/tab/watching.rs::Changes)). While two panes are [compared](#results-side-by-side), that comparison's marks are drawn instead.
+- **Rows are matched by their keys**, as a comparison's are, and the cursor stays on its row wherever the next run has it, in a sorted grid too. An answer
+  without its whole key is matched by whole rows, so a row that changed is one gone and one new.
+- **A run never overlaps the one before it.** The next is waited for only once a run has ended, and begins at the next whole interval since that one began. So a
+  run of 7 s watched every 5 s begins every 10. One that has been out for a second, or for the interval where that is shorter, is said to be in the title.
+- **A run is shown whole.** The rows before stay up until all of the next are in.
+- **A `SCAN` of rows and a `LIST` with no `LIMIT` get one of 1,000.** One that is written is kept, whatever it is, and every row to it is read and held in memory
+  at each run. An aggregate reads its table to the end each time. **Where a run met its limit, a row the next does not have is not said to be gone**, and one
+  it did not have is marked `?`, not `+`, since it may have been past the limit.
+- **No run replaces rows that something is being done to**: with an edit staged or being sent, a cell or a row being typed, a write previewed or cells
+  selected, the title says `held while edits are staged`, or whichever it is, and no run is sent. One that was out already is dropped.
+- **A later run that fails is said under the rows**, which stay up, and the next is tried, so a watch goes on over a node that restarts. A first run that fails
+  ends the watch. A `SELECT` that finds no row is no failure here: its row can be waited for.
+- **It goes on in a tab that is not shown**, whose label has a `↻`. It ends with the key, `Ctrl-c`, anything else run in its tab, or its tab closing.
+- **The history has one entry a watch**, ended by its first answer, and an export or a held copy is of the query and not of the watch.
+
+An aggregate's past totals are drawn under it, a line a column
+([`Trail`](code:shoalctl/src/components/tab/trail.rs::Trail)):
+
+```text
+│* 1 │       29
+│COUNT(*) ▁▁▁▂▃▄▄▆▆█ least 20 · greatest 29 · +2
+```
+
+The line is drawn from the least to the greatest of the last 512 runs, with the newest last, and what a whole number changed by since the run before is said after
+them. A run that failed leaves a gap. A total [by group](#a-count-by-group) has the marks and no such line.
+
 ### Paging a scan
 
 A `SCAN`, a `LIST` with a `LIMIT` and an ordered `SCAN` are read a page at a time, as far as they are looked at. Since 2026-12-23:
@@ -2307,7 +2353,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -2335,6 +2381,8 @@ rows.
 - [A route](#what-a-query-cost-and-where-it-went) is the client's guess and not a trace: it names no node that answered a `SELECT`, no hop between
   nodes and no time spent on one. A script's output, a form's insert and an edit say no time or bytes. Nothing completes the statement
   after `EXPLAIN`, and a tree has no pane of its listing's pages.
+- [A watch](#watching-a-query) asks for its whole answer each time, since no node tells a client what changed. An unordered `SCAN` held to a limit reads the same
+  rows each run only while the tablets before it stay as they are. A bucket is watched as rows and not as its tree.
 - [A script](#running-a-script) has no variables and no transaction, and sends one statement at a time. A `SELECT` of a projection that finds
   no row writes no line of names in CSV, since the client is not told a projection's columns until a row comes.
 - ~~The schema must be written into the shoalctl binary as well as the server's.~~ The UI is

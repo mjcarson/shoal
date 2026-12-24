@@ -157,6 +157,13 @@ pub enum AppEvent<S: QuerySupport> {
         /// Where the newest is, which may be newer than when this was sent
         folded: components::FoldedSlot,
     },
+    /// It is time for the next run of a query a tab watches
+    WatchDue {
+        /// The tab
+        tab_id: Uuid,
+        /// The watch, which tells it from one the tab has since stopped
+        watch: Uuid,
+    },
     /// Objects of a bucket a tab browses, or why its listing ended
     BucketPage {
         /// The tab

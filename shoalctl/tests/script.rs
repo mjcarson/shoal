@@ -196,9 +196,13 @@ async fn a_scan_is_written_whole() {
     assert!(after - before < before / 2, "{before} pages, then {}", after - before);
 }
 
-/// A script cannot run another
+/// A script cannot run another, nor watch a query
 #[test]
 fn a_script_runs_no_other() {
+    // each statement of a script is run once, so none is watched
+    let texts = [("a.shql".to_owned(), "\nWATCH 1s SCAN COUNT(*) FROM Film;".to_owned())];
+    let Failure { line, why, .. } = Script::parse::<EditDbClient>(&texts, false).expect_err("it was taken");
+    assert!(line == 2 && why.contains("WATCH is only for the query box"), "{line}: {why}");
     let texts = [("a.shql".to_owned(), "\nSOURCE b.shql;".to_owned())];
     let Failure { line, why, .. } = Script::parse::<EditDbClient>(&texts, false).expect_err("it was taken");
     assert!(line == 2 && why.contains("cannot run another"), "{line}: {why}");

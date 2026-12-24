@@ -128,7 +128,7 @@ where
             Ok(())
         }
         // a SELECT is answered whole, and nothing else reads
-        Statement::Get(_) | Statement::Write(..) | Statement::Source(_) | Statement::Import(_) | Statement::Set(_) | Statement::Explain { .. } => {
+        Statement::Get(_) | Statement::Write(..) | Statement::Source(_) | Statement::Import(_) | Statement::Set(_) | Statement::Explain { .. } | Statement::Watch { .. } => {
             Err("only a SCAN or a LIST is read a page at a time".to_owned())
         }
     }

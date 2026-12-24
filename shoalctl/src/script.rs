@@ -20,7 +20,7 @@
 //! it is sent.
 
 use rkyv::Archive;
-use shoal::shared::queries::parser::{ParsedSelect, ParsedWrite};
+use shoal::shared::queries::parser::ParsedWrite;
 use shoal::traits::QuerySupport;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
@@ -30,7 +30,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
 use crate::app::{outcome, write_failure};
-use crate::components::{Grid, QueryError, Statement, explained};
+use crate::components::{Grid, QueryError, Statement, explained, found_none};
 use crate::exports::{Field, Format, RowWriter};
 use crate::guard::WriteKind;
 use crate::imports::{self, Checked, Import, Progress};
@@ -84,6 +84,9 @@ impl Piece {
         match Statement::<S>::parse(&self.text) {
             Ok(Statement::Source(_)) => {
                 Err(self.failed(self.line, "a script cannot run another: SOURCE is only for the query box".to_owned()))
+            }
+            Ok(Statement::Watch { .. }) => {
+                Err(self.failed(self.line, "a script runs each statement once: WATCH is only for the query box".to_owned()))
             }
             Ok(Statement::Import(import)) => Ok(Does::Import(import)),
             Ok(Statement::Write(..)) => Ok(Does::Write),
@@ -554,20 +557,6 @@ impl<O: Output> RowSink for Sink<'_, O> {
     }
 }
 
-/// The columns of a `SELECT` that found no row, which its answer does not say
-///
-/// # Arguments
-///
-/// * `query` - The statement
-/// * `table` - The table it reads
-fn columns_of<S: QuerySupport>(query: &str, table: &str) -> Vec<Field> {
-    // the schema does not say which fields a projection has, so nothing is said of one's
-    let whole = ParsedSelect::new(query).is_ok_and(|select| select.projection.is_none());
-    let columns = S::table_columns(table).filter(|_| whole).unwrap_or_default();
-    let names: Vec<&str> = columns.iter().map(|column| column.name).collect();
-    Grid::of_rows::<S, _>(table, &names).fields::<S>()
-}
-
 /// Run a statement that reads, writing its rows
 ///
 /// # Arguments
@@ -611,7 +600,7 @@ where
             let table = S::query_table_name(&query).to_string();
             match read_get(session, query).await.map_err(|why| (why, false))? {
                 Some((headers, rows)) => (Grid::of_rows::<S, _>(&table, &headers).fields::<S>(), rows, None),
-                None => (columns_of::<S>(text, &table), Vec::new(), None),
+                None => (found_none::<S>(text, &table).fields::<S>(), Vec::new(), None),
             }
         }
         Statement::Scan(scan) => (Grid::of_scan::<S>(&scan).fields::<S>(), Vec::new(), Some(Statement::Scan(scan))),
@@ -620,7 +609,7 @@ where
             let fields = Grid::of_rows::<S, _>(ordered.table_name, &ordered.headers).fields::<S>();
             (fields, Vec::new(), Some(Statement::Ordered(ordered)))
         }
-        Statement::Write(..) | Statement::Source(_) | Statement::Import(_) | Statement::Set(_) | Statement::Explain { .. } => return Err(("it is no read".to_owned(), false)),
+        Statement::Write(..) | Statement::Source(_) | Statement::Import(_) | Statement::Set(_) | Statement::Explain { .. } | Statement::Watch { .. } => return Err(("it is no read".to_owned(), false)),
     };
     let mut sink = Sink::new(shown, fields, out);
     let written = async {

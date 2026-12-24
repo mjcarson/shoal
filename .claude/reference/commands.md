@@ -2533,6 +2533,11 @@ cargo test --release -p shoalctl --test mouse -- --ignored --nocapture
 cargo test -p shoalctl --lib compare
 cargo test -p shoalctl --test panes
 cargo test -p shoalctl --test panes -- --ignored --nocapture
+# a query watched on a timer (2026-12-24): what is marked, what no run replaces and what ends it, over the stub nodes of `edits` and
+# `exports`; a watched count over the one of `scan_pages`. By hand, `WATCH 1s SELECT ..` in the query box, and rows written with `-e`
+cargo test -p shoalctl --lib watching
+cargo test -p shoalctl --test watch
+cargo test -p shoalctl --test scan_pages watched
 # the clipboard (2026-12-24): each format decoded out of the OSC 52 sent, and what is refused. By hand, the example `bucket_browser` in a
 # `tmux -L <name>` of its own with `set -s set-clipboard on`, whose `show-buffer` is what was copied
 cargo test -p shoalctl --lib clipboard

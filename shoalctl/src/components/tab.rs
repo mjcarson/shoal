@@ -83,7 +83,9 @@ mod typed;
 mod undo;
 mod delete_objects;
 mod upload;
+mod trail;
 mod value;
+mod watching;
 
 pub use browser::{BUCKET_PAUSE, Browser, Chosen, ListingState, SortBy};
 pub use completion::{CompletionMenu, CompletionState};
@@ -106,11 +108,13 @@ pub use palette::{Found, Palette, PaletteAction, PaletteKeys, Reach};
 pub use preview::{PREVIEW_BOUND, Preview, PreviewKeys, Previewed};
 pub use progress::{Cost, LATEST_PAGES, NodeRead, PageLine, PageRead, Progress};
 use route::Routed;
-use statement::explains;
+use statement::{WATCH_EVERY, explains, watches};
 pub use query_bar::{QueryLayout, QueryRow, TabQueryBar, layout_query};
 pub use save_prompt::{SaveKeys, SavePrompt};
 pub use saved_list::{SavedKeys, SavedList};
-pub use statement::Statement;
+pub use statement::{Statement, WATCH_ROWS};
+pub use watching::Watch;
+use watching::{Changes, Out};
 pub use stats_view::StatsView;
 pub use summary::{Holds, Loaded, Number, Summary};
 pub use typed::TypedText;
@@ -122,6 +126,7 @@ pub(crate) use preview::refusal;
 pub(crate) use progress::{count, grouped};
 pub(crate) use route::explained;
 pub(crate) use running::{spinner, time as time_taken};
+pub(crate) use statement::found_none;
 pub(crate) use typed::path_typed;
 use typed::{word_after, word_before};
 use undo::{Held, Undo};
@@ -912,6 +917,15 @@ fn form_columns<S: QuerySupport>(table: &str) -> Option<Vec<(ColumnInfo, TypeVal
     columns.into_iter().map(|info| S::table_field_validator(table, info.name).map(|judge| (info, judge))).collect()
 }
 
+/// The rows a `SELECT` says it takes at most, if it says
+///
+/// # Arguments
+///
+/// * `query` - The statement
+fn limit_of(query: &str) -> Option<u64> {
+    ParsedSelect::new(query).ok().and_then(|select| select.limit).map(|limit| limit as u64)
+}
+
 /// The table a row is inserted into where a tab shows no table's rows: the one its query names, or the only one
 ///
 /// # Arguments
@@ -1252,6 +1266,8 @@ pub struct Tab<S: QuerySupport> {
     ran: Vec<history::Event>,
     /// The query of the box that was run last, which the rows shown next answer
     asked: Option<String>,
+    /// The query this tab runs again on a timer, while it does
+    pub watch: Option<Watch>,
     /// The path the rows or the bucket shown are exported to, while it is being typed
     pub export_prompt: Option<ExportPrompt>,
     /// The query of the history that the box holds, until it is edited
@@ -1765,10 +1781,14 @@ impl<S: QuerySupport> Tab<S> {
         self.scroll_x = 0;
     }
 
-    /// Tell the history that the query the box holds was run
-    fn begin_run(&mut self) {
+    /// Tell the history that a query was run
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The query, which is the one the box holds unless the rows' own is watched
+    fn begin_run(&mut self, query: &str) {
         let id = Uuid::new_v4();
-        let query = self.query.trim().to_owned();
+        let query = query.trim().to_owned();
         self.asked = Some(query.clone());
         self.ran.push(history::Event::Started { id, at: history::now(), query });
         self.run = Some(Run { id, rows: None, waited: Duration::ZERO });
@@ -1921,6 +1941,10 @@ impl<S: QuerySupport> Tab<S> {
     /// Stop whatever this tab is running, nothing it has yet to answer waited for any more
     fn halt(&mut self) {
         self.leave_run();
+        // whatever is run in place of a watched query ends the watch
+        if let Some(mut watch) = self.watch.take() {
+            watch.stop();
+        }
         self.scan.stop();
         self.opening = None;
         self.writing = None;
@@ -1963,8 +1987,9 @@ impl<S: QuerySupport> Tab<S> {
         if self.stop_preview() {
             return true;
         }
+        // a watch between two runs, or with a later one out, is all there is left to stop
         if !self.waiting && !self.scan.running() {
-            return false;
+            return self.stop_watch();
         }
         // how long it was waited for, which a scan waiting for its reader was not
         let after = self.elapsed().map_or_else(String::new, |ran| format!(" after {}", running::time(ran)));
@@ -2374,7 +2399,252 @@ impl<S: QuerySupport> Tab<S> {
                 };
                 format!("Results ({what}{read} {} {})", running::spinner(ran), running::time(ran))
             }
-            (None, None) => "Results".to_owned(),
+            (None, None) => match &self.watch {
+                Some(watch) => format!("Results ({})", watch.said(self.holds())),
+                None => "Results".to_owned(),
+            },
+        }
+    }
+
+    /// Stop watching, the rows of the last run left up, returning whether anything was watched
+    pub fn stop_watch(&mut self) -> bool {
+        let Some(mut watch) = self.watch.take() else { return false };
+        watch.stop();
+        if let Some(grid) = &mut self.grid {
+            grid.say(watch.stopped(), false);
+        }
+        true
+    }
+
+    /// Why the rows shown may not be replaced now by those of a watched query's next run, if they may not
+    ///
+    /// What is staged, selected or being typed is of these rows, and would be lost with them or be of others.
+    fn holds(&self) -> Option<&'static str> {
+        if self.form.is_some() {
+            return Some("a row is filled in");
+        }
+        if self.rows_preview.is_some() || self.preview.is_some() || self.script_preview.is_some() {
+            return Some("a write is previewed");
+        }
+        let grid = self.grid.as_ref()?;
+        if grid.editor.is_some() {
+            return Some("a cell is edited");
+        }
+        if still_sending(grid).is_some() {
+            return Some("rows are being written");
+        }
+        if !grid.edits.is_empty() {
+            return Some("edits are staged");
+        }
+        grid.selects().then_some("cells are selected")
+    }
+
+    /// Whether a flag is that of a later run of the query this tab watches
+    ///
+    /// # Arguments
+    ///
+    /// * `alive` - The flag an answer came with
+    #[must_use]
+    pub fn runs_again(&self, alive: &Arc<std::sync::atomic::AtomicBool>) -> bool {
+        self.watch.as_ref().is_some_and(|watch| watch.is_out(alive))
+    }
+
+    /// How long a later run of the query this tab watches has been out, if one is
+    #[must_use]
+    pub fn watching_for(&self) -> Option<Duration> {
+        self.watch.as_ref().and_then(Watch::elapsed)
+    }
+
+    /// Take a page of a later run of the watched query, showing the run once it is whole
+    ///
+    /// # Arguments
+    ///
+    /// * `alive` - The run's flag
+    /// * `rows` - The page's rows, or the refusal that ended the run
+    /// * `read` - What the pages were
+    /// * `done` - Whether the run has ended
+    pub(crate) fn take_page(
+        &mut self,
+        alive: &Arc<std::sync::atomic::AtomicBool>,
+        rows: Result<Vec<Vec<String>>, String>,
+        read: ScanRead,
+        done: bool,
+    ) {
+        let Some(out) = self.watch.as_mut().and_then(|watch| watch.out_of(alive)) else { return };
+        out.view.take(read);
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(why) => return self.fail_again(&why),
+        };
+        out.view.pages += 1;
+        out.view.progress.rows += rows.len() as u64;
+        if let Some(grid) = &mut out.grid {
+            grid.push(rows);
+        }
+        match done {
+            true => self.show_again(),
+            // nobody moves down over rows that are not shown, so it asks for its own next page
+            false => out.view.more(),
+        }
+    }
+
+    /// Take a total of a later run of the watched query, showing it once it is of the whole table
+    ///
+    /// # Arguments
+    ///
+    /// * `alive` - The run's flag
+    /// * `folded` - The total
+    pub(crate) fn take_total(&mut self, alive: &Arc<std::sync::atomic::AtomicBool>, folded: Folded) {
+        let Some(out) = self.watch.as_mut().and_then(|watch| watch.out_of(alive)) else { return };
+        let Folded { mut drawn, groups, rows, read, done } = folded;
+        out.view.take(read);
+        out.view.pages += 1;
+        out.view.progress.rows = rows;
+        // a total that is still running would be taken for one that fell
+        if !done {
+            return;
+        }
+        if let Some(grid) = &mut out.grid {
+            match groups {
+                Some(groups) => grid.set_groups(drawn, groups),
+                None => drawn.drain(..).for_each(|row| grid.set_total(row)),
+            }
+        }
+        self.show_again();
+    }
+
+    /// Take the answer of a later run of a watched `SELECT`
+    ///
+    /// # Arguments
+    ///
+    /// * `alive` - The run's flag
+    /// * `answer` - Its rows, or why there are none
+    pub(crate) fn take_answer(&mut self, alive: &Arc<std::sync::atomic::AtomicBool>, answer: Result<Grid, String>) {
+        let Some(out) = self.watch.as_mut().and_then(|watch| watch.out_of(alive)) else { return };
+        match answer {
+            Ok(mut grid) => {
+                grid.limit = out.view.limit;
+                out.grid = Some(grid);
+                self.show_again();
+            }
+            Err(why) => self.fail_again(&why),
+        }
+    }
+
+    /// Show the run of the watched query that is out, all of it being in, unless something is being done to the rows shown
+    fn show_again(&mut self) {
+        let held = self.holds().is_some();
+        let Some(watch) = &mut self.watch else { return };
+        watch.ended();
+        let Some(Out { mut view, grid }) = watch.out.take() else { return };
+        let Some(grid) = grid.filter(|_| !held) else { return };
+        view.done = true;
+        (view.since, view.task) = (None, None);
+        self.scan = view;
+        match &mut self.grid {
+            Some(shown) if shown.alike(&grid) => shown.renew(grid),
+            // rows under other columns are other rows, and nothing of those before is said of them
+            _ => {
+                self.put_up(grid);
+                self.watch_rows();
+            }
+        }
+    }
+
+    /// What the answer of a later run of a watched `SELECT` came to: its rows, none being no failure, or why it failed
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The name of the table it reads
+    /// * `result` - The answer
+    pub(crate) fn found(&self, table: &str, result: QueryResult<S>) -> Result<Grid, String> {
+        match result {
+            QueryResult::Response { response, cost } => {
+                let (headers, rows) = response.format_response().ok_or_else(|| "it was answered with no rows".to_owned())?;
+                let mut grid = Grid::of_rows::<S, _>(table, &headers);
+                grid.push(rows);
+                grid.cost = Some(cost);
+                Ok(grid)
+            }
+            // the columns are those shown, since an answer with no row does not say them
+            QueryResult::Error(Errors::QueryDidNotSucceed { .. }) => {
+                let statement = self.watch.as_ref().map(|watch| watch.statement.as_str()).unwrap_or_default();
+                Ok(self.grid.as_ref().map_or_else(|| found_none::<S>(statement, table), Grid::emptied))
+            }
+            QueryResult::Error(error) => Err(refusal(&error)),
+            QueryResult::Panicked(said) => Err(said),
+        }
+    }
+
+    /// Show that a watched `SELECT` found no row, as a grid that rows found later go in
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The name of the table it reads
+    pub(crate) fn show_found_none(&mut self, table: &str) {
+        let statement = self.asked.clone().unwrap_or_default();
+        let headers: Vec<String> = found_none::<S>(&statement, table).columns.into_iter().map(|column| column.name).collect();
+        let headers: Vec<&str> = headers.iter().map(String::as_str).collect();
+        self.show_rows(table, &headers, Vec::new());
+    }
+
+    /// Say under the rows that the run of the watched query that is out failed, and leave them up for the next
+    ///
+    /// # Arguments
+    ///
+    /// * `why` - Why it did
+    fn fail_again(&mut self, why: &str) {
+        let Some(watch) = &mut self.watch else { return };
+        watch.ended();
+        watch.out = None;
+        if let Some(grid) = &mut self.grid {
+            let why = why.lines().next().unwrap_or_default().to_owned();
+            grid.changes.get_or_insert_default().fail(why);
+        }
+    }
+
+    /// Mark what changes in the rows shown from here on
+    fn watch_rows(&mut self) {
+        if let Some(grid) = &mut self.grid {
+            grid.changes = Some(Changes::of(grid));
+        }
+    }
+
+    /// Have the watched query run again in time, once the run before is over and nothing else will
+    ///
+    /// This is the only place a timer is set, so no run is ever begun beside another.
+    ///
+    /// # Arguments
+    ///
+    /// * `app_tx` - What is told when it is time
+    pub(crate) fn wait_to_run_again(&mut self, app_tx: &AsyncSender<AppEvent<S>>)
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+        AppEvent<S>: Send,
+    {
+        // the first run is the tab's own, and is over once it waits for nothing and reads on no further
+        let first_out = self.waiting || self.scan.running();
+        let Some(watch) = self.watch.as_mut().filter(|watch| watch.idle() && !first_out) else { return };
+        let first = watch.runs() == 0;
+        // a first run that failed would most often fail each time after, and has no rows to leave up
+        if first && self.error.is_some() {
+            self.watch = None;
+            return;
+        }
+        if first {
+            watch.ended();
+        }
+        let (tab_id, id, due, app_tx) = (self.id, watch.id, watch.due_in(), app_tx.clone());
+        let waiting = async move {
+            tokio::time::sleep(due).await;
+            // with the UI gone there is nothing to run it for
+            let _ = app_tx.send(AppEvent::WatchDue { tab_id, watch: id }).await;
+        };
+        watch.wait(tasks::spawn(waiting, |_| async {}));
+        if first {
+            self.watch_rows();
         }
     }
 
@@ -2434,6 +2704,9 @@ impl<S: QuerySupport> Tab<S> {
                 self.error = None;
                 if done {
                     self.end_run(How::Done);
+                } else if self.watch.is_some() {
+                    // a watched query's runs are each read to their end, and the first is no other
+                    self.scan.more();
                 }
             }
             // the rows handed out so far stay, under the refusal that ended the scan
@@ -2967,6 +3240,7 @@ where
             run: None,
             ran: Vec::new(),
             asked: None,
+            watch: None,
             export_prompt: None,
             recalled: None,
             content: String::new(),
@@ -3192,8 +3466,16 @@ where
             self.completion.close();
             return;
         }
+        // the statement a `WATCH` is of is completed as it would be by itself
+        let before = watches(&self.query).map_or(0, |(_, of)| self.query.len() - of.len());
+        let Some(cursor) = self.query_cursor.checked_sub(before).filter(|cursor| before == 0 || *cursor > 0) else {
+            self.completion.close();
+            return;
+        };
         // ask the client what could be typed at our cursor
-        let completions = parser::suggest::<S>(&self.query, self.query_cursor);
+        let mut completions = parser::suggest::<S>(&self.query[before..], cursor);
+        completions.word_start += before;
+        completions.word_end += before;
         // hand those to the menu, which decides whether they are worth showing
         self.completion.refresh(completions, forced);
     }
@@ -3291,6 +3573,33 @@ where
         self.refresh_completions(false);
     }
 
+    /// Why nothing else can be run here now, if nothing can: something would be lost with what is shown or waited for
+    fn busy(&self) -> Option<String> {
+        // a write still out is waited for, since running anything else would lose what became of it
+        if let Some(kind) = self.writing {
+            return Some(format!(
+                "the {} before this has yet to answer, and running this would lose what became of it: wait for \
+                 it, or cancel it to stop waiting",
+                kind.name()
+            ));
+        }
+        // an answer would be shown under the row being filled in, and an insert that lands would take its place
+        if self.form.is_some() {
+            return Some("a row is being filled in below, and this would run under it: insert it or drop it first".to_owned());
+        }
+        let grid = self.grid.as_ref()?;
+        if grid.edits.is_empty() {
+            // nor would anybody be told what became of the rows being deleted
+            return still_sending(grid);
+        }
+        // an answer would take the place of the rows the staged edits are of, and the edits with them
+        Some(
+            "there are edits staged on the rows below, and running this would lose them: send them or undo \
+             them first"
+                .to_owned(),
+        )
+    }
+
     /// Try to submit the current query, which runs on a task of its own and posts what comes of it
     ///
     /// # Arguments
@@ -3319,32 +3628,8 @@ where
             self.submit_action(session.routed(), app_tx, access);
             return;
         }
-        // a write still out is waited for, since running anything else would lose what became of it
-        if let Some(kind) = self.writing {
-            let said = format!(
-                "the {} before this has yet to answer, and running this would lose what became of it: wait for \
-                 it, or cancel it to stop waiting",
-                kind.name()
-            );
-            self.error = Some(QueryError::plain(said));
-            return;
-        }
-        // an answer would be shown under the row being filled in, and an insert that lands would take its place
-        if self.form.is_some() {
-            let said = "a row is being filled in below, and this would run under it: insert it or drop it first";
-            self.error = Some(QueryError::plain(said.to_owned()));
-            return;
-        }
-        // nor would anybody be told what became of the rows being deleted
-        if let Some(why) = self.grid.as_ref().filter(|grid| grid.edits.is_empty()).and_then(still_sending) {
+        if let Some(why) = self.busy() {
             self.error = Some(QueryError::plain(why));
-            return;
-        }
-        // an answer would take the place of the rows the staged edits are of, and the edits with them
-        if self.grid.as_ref().is_some_and(|grid| !grid.edits.is_empty()) {
-            let said = "there are edits staged on the rows below, and running this would lose them: send them or undo \
-                        them first";
-            self.error = Some(QueryError::plain(said.to_owned()));
             return;
         }
         // anything but a write ends what this tab was running, whether or not it parses, and so does a `SET` only where
@@ -3370,7 +3655,7 @@ where
             // a whole bucket is browsed as a tree of its paths, and one held to a limit is its first objects as rows (F160)
             Statement::List(list) if list.limit.is_none() => {
                 self.open_bucket(&list);
-                self.begin_run();
+                self.begin_run(&self.query.clone());
                 let reading = run_browse::<S>(
                     session.clone(),
                     self.id,
@@ -3381,53 +3666,220 @@ where
                 );
                 self.scan.task = Some(tasks::spawn(reading, self.lost_listing(app_tx)));
             }
-            Statement::List(list) => {
-                self.open_list(&list);
-                self.begin_run();
-                let pager = Pager::new(session.clone(), self.id, self.scan.clone(), app_tx.clone());
-                let pages = run_list::<S>(pager, list);
-                self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
+            // rows and totals are read as they are looked at
+            read @ (Statement::List(_) | Statement::Ordered(_) | Statement::Scan(_) | Statement::Get(_)) => {
+                let query = self.query.clone();
+                self.run_read(read, &query, session, app_tx);
+                self.begin_run(&query);
             }
-            // an ordered SCAN of a declared order, its entries or rows shown a page at a time as a scan's (F169)
-            Statement::Ordered(ordered) => {
-                self.open_ordered(&ordered);
-                self.begin_run();
-                let pager = Pager::new(session.clone(), self.id, self.scan.clone(), app_tx.clone());
-                let pages = run_ordered::<S>(pager, self.query.clone());
-                self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
-            }
-            // a SCAN is shown a page at a time
-            Statement::Scan(scan) => {
-                self.open_scan(&scan);
-                self.begin_run();
-                let pager = Pager::new(session.clone(), self.id, self.scan.clone(), app_tx.clone());
-                let pages = run_scan::<S>(pager, scan);
-                self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
+            // the same, and then again and again
+            Statement::Watch { every, statement } => {
+                let query = self.query.clone();
+                self.start_watch(every, statement, &query, session, app_tx);
             }
             // a file is read, and then run at once if nothing in it writes
             Statement::Source(path) => self.submit_source(path, session, app_tx, access, skip_bad_rows),
             Statement::Import(import) => self.submit_import(import, session, app_tx, access, skip_bad_rows),
             // how the session is set, which is an answer of text as any other is
             Statement::Set(Set::Show) => {
-                self.begin_run();
+                self.begin_run(&self.query.clone());
                 self.show_text(session.listed());
             }
             // where a statement would be sent is looked up, and none of it is
             Statement::Explain { statement, query } => {
-                self.begin_run();
+                self.begin_run(&self.query.clone());
                 self.show_text(explained(session, &statement, &query));
             }
             // the app changes the session itself, before a tab is asked anything
             Statement::Set(_) => {}
-            Statement::Get(query) => {
-                // run it off the loop, which draws and takes keys meanwhile
-                let table = S::query_table_name(&query).to_string();
-                self.start_query(table, query_bar::run::<S>(session.clone(), query, false), app_tx);
-                self.begin_run();
-                // its rows are held to the limit that ran, whatever is typed in the box by the time they come
-                let select = ParsedSelect::new(&self.query).ok();
-                self.scan.limit = select.and_then(|select| select.limit).map(|limit| limit as u64);
+        }
+    }
+
+    /// Run a statement that reads, the rows before it left up until it answers
+    ///
+    /// # Arguments
+    ///
+    /// * `statement` - The statement
+    /// * `query` - Its text
+    /// * `session` - What to send through
+    /// * `app_tx` - Where the answer goes
+    fn run_read(&mut self, statement: Statement<S>, query: &str, session: &Session<S>, app_tx: &AsyncSender<AppEvent<S>>)
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+    {
+        match &statement {
+            // a SCAN is shown a page at a time
+            Statement::Scan(scan) => self.open_scan(scan),
+            Statement::List(list) => self.open_list(list),
+            // an ordered SCAN of a declared order, its entries or rows shown a page at a time as a scan's (F169)
+            Statement::Ordered(ordered) => self.open_ordered(ordered),
+            Statement::Get(get) => {
+                self.wait(format!("reading {}...", S::query_table_name(get)));
+                self.scan.limit = limit_of(query);
             }
+            _ => return,
+        }
+        self.scan.task = self.send_read(&self.scan, statement, query, session, app_tx);
+    }
+
+    /// Send a statement that reads on a task of its own, which posts what comes of it under a view's flag
+    ///
+    /// # Arguments
+    ///
+    /// * `view` - The view it is for
+    /// * `statement` - The statement
+    /// * `query` - Its text
+    /// * `session` - What to send through
+    /// * `app_tx` - Where the answer goes
+    fn send_read(
+        &self,
+        view: &ScanView,
+        statement: Statement<S>,
+        query: &str,
+        session: &Session<S>,
+        app_tx: &AsyncSender<AppEvent<S>>,
+    ) -> Option<AbortHandle>
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+    {
+        let pager = Pager::new(session.clone(), self.id, view.clone(), app_tx.clone());
+        let lost = self.lost_pages(view, app_tx);
+        Some(match statement {
+            Statement::List(list) => tasks::spawn(run_list::<S>(pager, list), lost),
+            Statement::Ordered(_) => tasks::spawn(run_ordered::<S>(pager, query.to_owned()), lost),
+            Statement::Scan(scan) => tasks::spawn(run_scan::<S>(pager, scan), lost),
+            // run it off the loop, which draws and takes keys meanwhile
+            Statement::Get(get) => {
+                let table = S::query_table_name(&get).to_string();
+                self.spawn_query(view, table, query_bar::run::<S>(session.clone(), get, false), app_tx)
+            }
+            _ => return None,
+        })
+    }
+
+    /// Run a statement that reads, then again each time an interval has passed
+    ///
+    /// # Arguments
+    ///
+    /// * `every` - The interval
+    /// * `statement` - The statement
+    /// * `query` - The `WATCH` as it was written, which is what the history keeps
+    /// * `session` - What to send through
+    /// * `app_tx` - Where the answers go
+    fn start_watch(
+        &mut self,
+        every: Duration,
+        statement: String,
+        query: &str,
+        session: &Session<S>,
+        app_tx: &AsyncSender<AppEvent<S>>,
+    ) where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+    {
+        let read = match Statement::<S>::parse(&statement) {
+            Ok(read) => read,
+            Err(error) => {
+                self.error = Some(QueryError::plain(error.message));
+                return;
+            }
+        };
+        self.run_read(read, &statement, session, app_tx);
+        self.begin_run(query);
+        // the statement says how many rows there are to be, so all of them are held
+        if let Some(Opening::Grid(grid)) = &mut self.opening {
+            grid.uncapped();
+        }
+        // what an export or a copy runs again is the statement, and not another watch of it
+        self.asked = Some(statement.clone());
+        self.watch = Some(Watch::new(statement, every));
+    }
+
+    /// Run the watched query again, its rows gathered apart from those shown, unless something is being done to those
+    ///
+    /// # Arguments
+    ///
+    /// * `watch` - The watch whose time has come
+    /// * `session` - What to send through
+    /// * `app_tx` - Where the answer goes
+    pub(crate) fn run_again(&mut self, watch: Uuid, session: &Session<S>, app_tx: &AsyncSender<AppEvent<S>>)
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+    {
+        let held = self.holds().is_some();
+        let Some(due) = self.watch.as_mut().filter(|due| due.id == watch) else { return };
+        due.woken();
+        // the next is waited for all the same
+        if held {
+            return;
+        }
+        let query = due.statement.clone();
+        // it parsed when it was first run, and the schema is this program's own
+        let Ok(statement) = Statement::<S>::parse(&query) else { return };
+        let mut view = ScanView::started();
+        let grid = match &statement {
+            Statement::Scan(scan) => {
+                (view.limit, view.totals, view.progress) = (scan.limit, scan.aggregate.is_some(), Progress::of_every_tablet());
+                Some(Grid::of_scan::<S>(scan))
+            }
+            Statement::List(list) => {
+                (view.limit, view.progress) = (list.limit, Progress::of_every_tablet());
+                Some(Grid::of_listing())
+            }
+            Statement::Ordered(ordered) => {
+                view.limit = ordered.limit;
+                Some(Grid::of_rows::<S, _>(ordered.table_name, &ordered.headers))
+            }
+            _ => {
+                view.limit = limit_of(&query);
+                None
+            }
+        };
+        let grid = grid.map(|mut grid| {
+            grid.limit = view.limit;
+            grid
+        });
+        view.task = self.send_read(&view, statement, &query, session, app_tx);
+        if let Some(watch) = &mut self.watch {
+            watch.begin(Out { view, grid });
+        }
+    }
+
+    /// Watch the query the rows shown answer, or stop watching
+    ///
+    /// # Arguments
+    ///
+    /// * `session` - What to send through
+    /// * `app_tx` - Where the answers go
+    pub fn toggle_watch(&mut self, session: &Session<S>, app_tx: &AsyncSender<AppEvent<S>>)
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+    {
+        if self.stop_watch() {
+            return;
+        }
+        if let Some(why) = self.busy() {
+            self.tell(why);
+            return;
+        }
+        let Some(statement) = self.grid.as_ref().and_then(|grid| grid.statement.clone()) else {
+            self.tell("these rows answer no statement that can be run again".to_owned());
+            return;
+        };
+        let query = format!("WATCH {WATCH_EVERY:?} {statement}");
+        match Statement::<S>::parse(&query) {
+            Ok(Statement::Watch { every, statement }) => self.start_watch(every, statement, &query, session, app_tx),
+            Ok(_) => {}
+            Err(error) => self.tell(error.message),
         }
     }
 
@@ -3466,7 +3918,7 @@ where
             Ok(Step::Send(_)) => {
                 self.start(waiting, table, query_bar::run::<S>(session.clone(), query, true), app_tx);
                 self.writing = Some(kind);
-                self.begin_run();
+                self.begin_run(&self.query.clone());
                 // its handle is not kept, so nothing that stops this tab stops a write already entered
                 self.scan.task = None;
             }
@@ -3664,7 +4116,7 @@ where
         self.browser = None;
         self.export_prompt = None;
         self.writing = (script.writes() > 0).then_some(script.kind());
-        self.begin_run();
+        self.begin_run(&self.query.clone());
         let transcript = Transcript::default();
         self.ran_script = Some(Ran { name, transcript: transcript.clone(), running: true });
         // it is asked to stop rather than dropped, so its task is not kept
@@ -3952,8 +4404,26 @@ where
         W: Future<Output = QueryResult<S>> + Send + 'static,
     {
         self.wait(waiting);
+        self.scan.task = Some(self.spawn_query(&self.scan, table, work, app_tx));
+    }
+
+    /// Run a query's round trip on a task of its own, which posts what comes of it under a view's flag
+    ///
+    /// # Arguments
+    ///
+    /// * `view` - The view it is for
+    /// * `table` - The name of the table it is of
+    /// * `work` - The round trip
+    /// * `app_tx` - Where what comes of it goes
+    fn spawn_query<W>(&self, view: &ScanView, table: String, work: W, app_tx: &AsyncSender<AppEvent<S>>) -> AbortHandle
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+        W: Future<Output = QueryResult<S>> + Send + 'static,
+    {
         // what posts the query's answer, whether it is one or a panic
-        let (tab_id, alive, app_tx) = (self.id, self.scan.alive.clone(), app_tx.clone());
+        let (tab_id, alive, app_tx) = (self.id, view.alive.clone(), app_tx.clone());
         let post = move |result| async move {
             // with the UI gone there is nobody to tell
             let _ = app_tx
@@ -3966,11 +4436,10 @@ where
                 .await;
         };
         let answered = post.clone();
-        let task = tasks::spawn(
+        tasks::spawn(
             async move { answered(work.await).await },
             move |said| post(QueryResult::Panicked(said)),
-        );
-        self.scan.task = Some(task);
+        )
     }
 
     /// What ends this tab's listing of the bucket it browses if the task reading it panics
@@ -3996,13 +4465,15 @@ where
         }
     }
 
-    /// What ends this tab's scan if the task reading its pages panics
+    /// What ends a scan if the task reading its pages panics
     ///
     /// # Arguments
     ///
+    /// * `view` - The view the scan is for
     /// * `app_tx` - Where the scan's end goes
     fn lost_pages(
         &self,
+        view: &ScanView,
         app_tx: &AsyncSender<AppEvent<S>>,
     ) -> impl FnOnce(String) -> futures::future::BoxFuture<'static, ()> + Send + 'static
     where
@@ -4010,7 +4481,7 @@ where
         S::QueryKinds: Send,
         S::ResponseKinds: Send,
     {
-        let (tab_id, alive, app_tx) = (self.id, self.scan.alive.clone(), app_tx.clone());
+        let (tab_id, alive, app_tx) = (self.id, view.alive.clone(), app_tx.clone());
         move |said| {
             Box::pin(async move {
                 let _ = app_tx
@@ -4417,9 +4888,10 @@ impl TabSelector {
         let mut x = area.x + 1;
         // build each tab span
         for (index, tab) in tabs.tabs.iter().enumerate() {
-            // add padding around the label, and a spinner while the tab is running something
+            // add padding around the label, and a spinner while the tab is running something, or a mark while it watches a query
             let label = match tab.elapsed() {
                 Some(ran) => format!(" {} {} ", running::spinner(ran), tab.label),
+                None if tab.watch.is_some() => format!(" ↻ {} ", tab.label),
                 None => format!(" {} ", tab.label),
             };
             let label_len = label.width() as u16;
@@ -4639,6 +5111,7 @@ where
                 .alive
                 .store(false, std::sync::atomic::Ordering::SeqCst);
             tab.scan.stop();
+            tab.stop_watch();
         }
         // remove our current tab
         self.tabs.remove(self.active);

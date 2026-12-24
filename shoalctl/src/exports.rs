@@ -353,7 +353,7 @@ impl<S: QuerySupport> Source<S> {
     /// When it no longer parses, or is a write or a script.
     pub fn again(statement: &str) -> Result<Self, String> {
         match Statement::parse(statement) {
-            Ok(Statement::Write(..) | Statement::Source(_) | Statement::Import(_) | Statement::Set(_) | Statement::Explain { .. }) => {
+            Ok(Statement::Write(..) | Statement::Source(_) | Statement::Import(_) | Statement::Set(_) | Statement::Explain { .. } | Statement::Watch { .. }) => {
                 Err("a write or a script is never run again to export what it answered".to_owned())
             }
             Ok(statement) => Ok(Source::Again(statement)),

@@ -1559,6 +1559,13 @@ where
                     }
                 }
             }
+            // run the rows' query again on a timer, or stop
+            Action::ToggleWatch => {
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.toggle_watch(&self.session, &self.app_tx);
+                }
+                self.remember();
+            }
             // copy what is selected to the user's clipboard
             Action::CopyTsv | Action::CopyCsv | Action::CopyJson | Action::CopyInserts => {
                 if let Some(copy_as) = CopyAs::of(action) {
@@ -2165,6 +2172,11 @@ where
         table: &str,
         result: QueryResult<S>,
     ) {
+        // a later run of a watched query is shown once it is whole, over the rows of the one before
+        if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id && tab.runs_again(alive)) {
+            tab.take_answer(alive, tab.found(table, result));
+            return;
+        }
         // Find the tab with matching tab_id, unless it has since run another query
         if let Some(tab) = self.tabs.tabs.iter_mut().find(|t| t.id == tab_id && t.runs(alive)) {
             let writing = tab.writing();
@@ -2189,6 +2201,8 @@ where
                         None => tab.show_text(format!("[{table}] {response:?}")),
                     }
                 }
+                // a watched row that is not there yet is waited for, and one that finds nothing is an error of the client's
+                QueryResult::Error(Errors::QueryDidNotSucceed { .. }) if tab.watch.is_some() => tab.show_found_none(table),
                 QueryResult::Error(error) => {
                     // a server error has nothing in the query to point at, and arrives as
                     // pretty printed debug output that the error box has to flatten
@@ -2219,6 +2233,11 @@ where
         let Some(tab) = self.tabs.tabs.iter_mut().find(|t| t.id == tab_id) else {
             return;
         };
+        // a later run of a watched query is shown once it is whole
+        if tab.runs_again(alive) {
+            tab.take_page(alive, rows, read, done);
+            return;
+        }
         // a page of a scan the tab has since replaced or stopped is not this view's
         if !tab.runs(alive) {
             return;
@@ -2241,6 +2260,13 @@ where
         alive: &Arc<std::sync::atomic::AtomicBool>,
         folded: &FoldedSlot,
     ) {
+        // a later run of a watched aggregate is shown once it is final
+        if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id && tab.runs_again(alive)) {
+            if let Some(folded) = folded.take() {
+                tab.take_total(alive, folded);
+            }
+            return;
+        }
         // a total of an aggregate the tab has since replaced or stopped is not this view's
         let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id && tab.runs(alive)) else {
             return;
@@ -2924,6 +2950,12 @@ where
                 done,
             } => self.handle_scan_page(tab_id, &alive, rows, read, done),
             AppEvent::ScanTotal { tab_id, alive, folded } => self.handle_scan_total(tab_id, &alive, &folded),
+            AppEvent::WatchDue { tab_id, watch } => {
+                // a tab closed since has nothing to run
+                if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                    tab.run_again(watch, &self.session, &self.app_tx);
+                }
+            }
             AppEvent::ScanProgress { tab_id, alive, read } => self.handle_scan_progress(tab_id, &alive, read),
             AppEvent::BucketPage {
                 tab_id,
@@ -2991,6 +3023,10 @@ where
         // a script's text is taken once a frame, however much of it there is
         let height = usize::from(self.tabs.viewport_height);
         self.tabs.tabs.iter_mut().for_each(|tab| tab.follow_script(height));
+        // a watched query whose run that event ended is run again in time
+        for tab in &mut self.tabs.tabs {
+            tab.wait_to_run_again(&self.app_tx);
+        }
         // the trees show what the uploads and the deletes have done by now, an end's last among it
         self.follow_writes();
         // and what was waited for on the way out may be over
@@ -3019,7 +3055,7 @@ where
     fn tick(&mut self) {
         let unpainted = self.tabs.get_active_mut().and_then(|tab| tab.preview_mut()).is_some_and(|it| it.wants_a_frame());
         let transferring = self.transfers.running() > 0;
-        let moving = unpainted || transferring || self.link.moving() || self.on_log() || self.tabs.tabs.iter().any(|tab| tab.elapsed().is_some());
+        let moving = unpainted || transferring || self.link.moving() || self.on_log() || self.tabs.tabs.iter().any(|tab| tab.elapsed().or(tab.watching_for()).is_some());
         if self.ticking || !moving {
             return;
         }

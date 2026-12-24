@@ -41,6 +41,7 @@ use super::route::RoutePane;
 use super::sort::Sorted;
 use super::summary::{Holds, Loaded, Summary};
 use super::value::ValueEditor;
+use super::watching::Changes;
 use crate::components::sidebar::described;
 use crate::exports::Field;
 use crate::keymap::Action;
@@ -313,6 +314,8 @@ pub struct Grid {
     side: Option<Side>,
     /// What is said of that under the rows
     beside: Option<String>,
+    /// What changed in the rows over the last runs of their query, once it is watched
+    pub(super) changes: Option<Changes>,
     /// Where the other result's window is, while this one goes along with it
     level: Option<Level>,
     /// The line a scroll left the window about, while none of the lines on screen has a row for the cursor to be on
@@ -393,6 +396,7 @@ impl Grid {
             sorted: None,
             side: None,
             beside: None,
+            changes: None,
             level: None,
             adrift: None,
             cells: Rect::default(),
@@ -664,6 +668,59 @@ impl Grid {
         self.groups = Some(groups);
     }
 
+    /// Take the next answer of the query these rows answer in their place, marking what changed
+    ///
+    /// The order, the widths, the panes and the way the rows are shown stay, and the cursor goes to its row wherever that is now, or
+    /// stays at its place where the row is gone. Nothing may be staged, selected or being typed, since it would be of the rows before.
+    ///
+    /// # Arguments
+    ///
+    /// * `new` - The answer, whose columns are these
+    pub(super) fn renew(&mut self, new: Grid) {
+        let mut kept = self.kept();
+        let mut changes = self.changes.take().unwrap_or_else(|| Changes::of(self));
+        // a number no row has leaves the cursor at its place
+        kept.cursor = changes.next(self, &new, kept.cursor).unwrap_or(0);
+        kept.anchor = kept.cursor;
+        self.changes = Some(changes);
+        // the two are matched again, where another result is beside these
+        self.side = None;
+        // what was laid out of a row is of the one before
+        self.revision += 1;
+        for (column, new) in self.columns.iter_mut().zip(&new.columns) {
+            column.widen(new.width);
+        }
+        (self.rows, self.dropped, self.groups) = (new.rows, new.dropped, new.groups);
+        (self.cost, self.limit, self.answered) = (new.cost, new.limit, Instant::now());
+        // a delete that landed was of a row by the number it had then
+        self.deletes = Deletes::default();
+        let place = self.cursor.row.min(self.last()).max(self.first());
+        (self.cursor.row, self.anchor.row) = (place, place);
+        self.sort_again(Some(kept), true);
+    }
+
+    /// No rows under the same columns, as an answer that found none
+    pub(super) fn emptied(&self) -> Self {
+        let mut empty = Self::new(self.columns.clone(), self.key.clone());
+        (empty.table, empty.limit) = (self.table.clone(), self.limit);
+        empty
+    }
+
+    /// Whether another answer has the same columns, so that its rows can take the place of these
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other
+    pub(super) fn alike(&self, other: &Grid) -> bool {
+        let names = |grid: &Grid| grid.columns.iter().map(|column| column.name.clone()).collect::<Vec<_>>();
+        (self.total, names(self)) == (other.total, names(other))
+    }
+
+    /// Hold every row, however many there are, as an answer whose statement says how many it reads does
+    pub(super) fn uncapped(&mut self) {
+        self.cap = None;
+    }
+
     /// The rows the cursor and the selection are on now
     fn kept(&self) -> Kept {
         let selected = self.selection().filter(|picked| matches!(picked.shape, Shape::Block | Shape::Rows));
@@ -857,12 +914,35 @@ impl Grid {
     /// What marks a row while two results are compared: `+` for one the other lacks, `≠` for one it has with other values,
     /// `?` for one it may have, and a space for one that is the same
     ///
+    /// Of a query that is watched it says what became of the row over the last few runs instead: `+` for one that is new, `?` for one
+    /// that may be, and `*` for one with a value that changed.
+    ///
     /// # Arguments
     ///
     /// * `number` - The row's number
     #[must_use]
     pub fn mark(&self, number: u64) -> Option<char> {
-        self.standing(number).map(Standing::mark)
+        // what two results differ in is what they were put beside each other for
+        let standing = self.standing(number).map(Standing::mark);
+        standing.or_else(|| self.changes.as_ref().map(|changes| changes.mark(number)))
+    }
+
+    /// The style of what is marked of a row: how it differs from another result, or that it changed
+    fn mark_style(&self) -> Style {
+        if self.compared() { differing() } else { changed() }
+    }
+
+    /// The style of a cell that is marked, if it is: its value differs from another result's, or changed over the last few runs
+    ///
+    /// # Arguments
+    ///
+    /// * `number` - The row's number
+    /// * `column` - The column's place
+    pub(super) fn marked_cell(&self, number: u64, column: usize) -> Option<Style> {
+        match self.compared() {
+            true => self.differs(number, column).then(differing),
+            false => self.changes.as_ref().is_some_and(|changes| changes.changed(number, column)).then(changed),
+        }
     }
 
     /// The columns that are a row's key, if the answer holds all of it
@@ -1619,8 +1699,13 @@ impl Grid {
     }
 
     /// Whether what differs from another result is marked
-    fn marked(&self) -> bool {
+    fn compared(&self) -> bool {
         self.side.as_ref().is_some_and(|side| side.marks)
+    }
+
+    /// Whether rows are marked, as those compared or watched are
+    fn marked(&self) -> bool {
+        self.compared() || self.changes.is_some()
     }
 
     /// What of the grid the last frame drew at a place on the screen, if it is anything of it
@@ -1864,7 +1949,7 @@ impl Grid {
             let delete = self.deletes.at(number);
             let mut spans = Vec::new();
             if let Some(mark) = self.mark(number) {
-                spans.push(Span::styled(format!("{mark} "), differing()));
+                spans.push(Span::styled(format!("{mark} "), self.mark_style()));
             }
             spans.push(Span::styled(format!("{number:>digits$}"), dim()));
             for (slot, at) in shown.iter().enumerate() {
@@ -1887,8 +1972,9 @@ impl Grid {
                     spans.push(Span::styled(text, delete_style(edit_style(edit, at_cursor), delete)));
                 } else {
                     let style = cell_style(kind, at_cursor, selected);
-                    // the cursor is seen over what differs too
-                    let style = if self.differs(number, *at) && !at_cursor { style.patch(differing()) } else { style };
+                    // the cursor is seen over what is marked too
+                    let marked = self.marked_cell(number, *at).filter(|_| !at_cursor);
+                    let style = marked.map_or(style, |marked| style.patch(marked));
                     spans.push(Span::styled(text, delete_style(style, delete)));
                 }
             }
@@ -1977,6 +2063,19 @@ impl Grid {
         progress: Option<String>,
         border: Color,
     ) {
+        // what a total watched came to before goes under it, on lines that would be empty
+        let trail = self.changes.as_ref().map(|changes| changes.trail().lines(&self.columns, usize::from(area.width.saturating_sub(2))));
+        if let Some(trail) = trail.filter(|trail| !trail.is_empty()) {
+            let height = usize::from(area.height.saturating_sub(3)).saturating_sub(usize::from(progress.is_some()));
+            let filled = lines.len();
+            while lines.last().is_some_and(|line| line.spans.is_empty()) {
+                lines.pop();
+            }
+            let room = height.saturating_sub(lines.len());
+            lines.extend(trail.into_iter().take(room));
+            // the line under rows a field a line stays at the pane's foot
+            lines.resize(lines.len().max(filled), Line::default());
+        }
         lines.push(self.last_line(paging));
         lines.extend(progress.map(|progress| Line::styled(progress, dim())));
         let block = Block::default()
@@ -2020,6 +2119,14 @@ impl Grid {
         // what it is beside another result is what it was put there for
         if let Some(beside) = &self.beside {
             line.push_span(Span::styled(beside.clone(), Style::default().fg(Color::Magenta)));
+            line.push_span(Span::styled(BETWEEN, dim()));
+        }
+        // a watch whose last run failed shows the rows of one before it
+        if let Some(why) = self.changes.as_ref().and_then(Changes::failed) {
+            line.push_span(Span::styled(format!("the last run failed, these are from before it: {why}"), problem));
+            line.push_span(Span::styled(BETWEEN, dim()));
+        } else if let Some(gone) = self.changes.as_ref().and_then(Changes::gone) {
+            line.push_span(Span::styled(gone, changed()));
             line.push_span(Span::styled(BETWEEN, dim()));
         }
         // and that the order is this screen's goes before all of it, so that no pane is too narrow to say so
@@ -2101,6 +2208,11 @@ pub(super) fn dim() -> Style {
 /// The style of what differs between two results
 pub(super) fn differing() -> Style {
     Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)
+}
+
+/// The style of what changed from one run of a watched query to the next
+pub(super) fn changed() -> Style {
+    Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
 }
 
 /// The style of a cell

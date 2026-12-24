@@ -122,19 +122,26 @@ pub fn read_copies(word: &str) -> Result<Prefer, String> {
 ///
 /// How one is written, where this is not.
 pub fn read_deadline(text: &str) -> Result<Duration, String> {
-    let refused = || format!("`{text}` is no deadline: write one such as 500ms, 5s or 2m");
-    let unit = text.find(|c: char| !c.is_ascii_digit()).ok_or_else(refused)?;
-    let (number, unit) = text.split_at(unit);
-    let number: u64 = number.parse().map_err(|_| refused())?;
+    read_time(text).ok_or_else(|| format!("`{text}` is no deadline: write one such as 500ms, 5s or 2m"))
+}
+
+/// Read a time a user wrote as a whole number of milliseconds, seconds or minutes, or nothing where it is none
+///
+/// # Arguments
+///
+/// * `text` - The time, such as `500ms`, `5s` or `2m`
+pub(crate) fn read_time(text: &str) -> Option<Duration> {
+    let (number, unit) = text.split_at(text.find(|c: char| !c.is_ascii_digit())?);
+    let number: u64 = number.parse().ok()?;
     let each = match unit.to_ascii_lowercase().as_str() {
         "ms" => 1,
         "s" => 1_000,
         "m" => 60_000,
-        _ => return Err(refused()),
+        _ => return None,
     };
-    // the wire has 32 bits of milliseconds, and none at all would mean the node's own
-    let ms = number.checked_mul(each).filter(|ms| (1..=u64::from(u32::MAX)).contains(ms)).ok_or_else(refused)?;
-    Ok(Duration::from_millis(ms))
+    // the wire has 32 bits of a deadline's milliseconds, and none at all would mean the node's own
+    let ms = number.checked_mul(each).filter(|ms| (1..=u64::from(u32::MAX)).contains(ms))?;
+    Some(Duration::from_millis(ms))
 }
 
 /// The word of a level

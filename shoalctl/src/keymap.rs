@@ -218,6 +218,7 @@ actions! {
     ClosePane, "close_pane", "Close the pane, its tab kept";
     CompareResults, "compare_results", "Mark what differs from the pane left last, or stop";
     ScrollTogether, "scroll_together", "Scroll with the pane left last, or stop";
+    ToggleWatch, "toggle_watch", "Run these rows' query again every 2s, or stop";
     Quit, "quit", "Quit";
 }
 
@@ -857,6 +858,7 @@ const VIM: &[PresetBinding] = &[
     (Context::Grid, Action::Export, &["E"]),
     (Context::Grid, Action::CompareResults, &["D"]),
     (Context::Grid, Action::ScrollTogether, &["T"]),
+    (Context::Grid, Action::ToggleWatch, &["W"]),
     (Context::Bucket, Action::MoveDown, &["j", "down"]),
     (Context::Bucket, Action::MoveUp, &["k", "up"]),
     (Context::Bucket, Action::OpenDirectory, &["enter", "l", "right"]),
@@ -933,6 +935,7 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Grid, Action::Export, &["ctrl-e"]),
     (Context::Grid, Action::CompareResults, &["space ="]),
     (Context::Grid, Action::ScrollTogether, &["space T"]),
+    (Context::Grid, Action::ToggleWatch, &["space W"]),
     (Context::Bucket, Action::MoveDown, &["down"]),
     (Context::Bucket, Action::MoveUp, &["up"]),
     (Context::Bucket, Action::OpenDirectory, &["enter", "right"]),

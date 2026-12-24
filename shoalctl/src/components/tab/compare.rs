@@ -137,7 +137,7 @@ fn whole(grid: &Grid, paging: &Paging) -> bool {
 /// # Arguments
 ///
 /// * `grid` - The grid
-fn told_by(grid: &Grid) -> Result<Vec<usize>, String> {
+pub(super) fn told_by(grid: &Grid) -> Result<Vec<usize>, String> {
     match (grid.is_total(), grid.is_grouped(), grid.key_columns()) {
         // a group is told by its value, and one total is the only row there is
         (true, true, _) => Ok(vec![0]),
@@ -153,7 +153,7 @@ fn told_by(grid: &Grid) -> Result<Vec<usize>, String> {
 ///
 /// * `row` - The row, a value a column
 /// * `key` - The places of the key's columns
-fn key_of<'a>(row: &'a [String], key: &[usize]) -> Vec<&'a str> {
+pub(super) fn key_of<'a>(row: &'a [String], key: &[usize]) -> Vec<&'a str> {
     key.iter().map(|at| row.get(*at).map_or("", String::as_str)).collect()
 }
 
