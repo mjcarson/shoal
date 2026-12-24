@@ -2534,6 +2534,9 @@ cargo test -p shoalctl --test hints
 # the line that names what a query may say (2026-12-24), held to what the binder refuses. A new statement or clause needs an arm in
 # `parser/hint.rs` and a row in `the_hint_agrees_with_the_binder`. By hand, a query typed in the example `bucket_browser`
 cargo test -p shoalctl --test schema_hint
+# a mistake marked as a query is typed (2026-12-24). A new statement or clause needs a row in `GOOD`, every beginning of which must be unmarked, and
+# its words in `KEYWORDS` (`tab/diagnosis.rs`). By hand, `SELECT * FROM Moive` typed in the example `bucket_browser`
+cargo test -p shoalctl --test diagnosis
 # results side by side (2026-12-24): a held copy, two scrolled together aligned by key, and what differs marked, over the stub node of
 # `edits`; the ignored one times a match of 10,000 rows. By hand, `Ctrl-w v` then `D` in the example `bucket_browser`
 cargo test -p shoalctl --lib compare

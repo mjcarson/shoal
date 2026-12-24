@@ -58,6 +58,7 @@ mod completion;
 mod content;
 mod deletes;
 mod detail;
+mod diagnosis;
 mod download;
 mod drill;
 mod edits;
@@ -101,6 +102,7 @@ pub use content::TabContent;
 pub use delete_objects::{DeleteKeys, DeletePreview};
 pub use deletes::{DeleteState, Deletes};
 pub use detail::RowsAs;
+pub use diagnosis::{Diagnosis, PAUSE, mistake};
 pub use download::{DownloadPrompt, Picked, PickedObject, PromptKeys};
 pub use drill::Drill;
 pub use edits::{CellEditor, Edit, EditOutcome, EditState, EditedRow, Edits, read_debug, select_row};
@@ -1317,6 +1319,8 @@ pub struct Tab<S: QuerySupport> {
     pub content: String,
     /// The error to display under the query, which is cleared by any edit to it
     pub error: Option<QueryError>,
+    /// What is wrong with the query as it is typed, before it is run
+    pub diagnosis: Diagnosis,
     /// This query string for this tab
     pub query: String,
     /// The cursor position within the query text
@@ -2739,6 +2743,32 @@ impl<S: QuerySupport> Tab<S> {
         }
     }
 
+    /// Have the query judged once nothing has been typed in it for a pause, unless a timer for that is out already
+    ///
+    /// # Arguments
+    ///
+    /// * `app_tx` - Where it is said that the timer ran out
+    pub(crate) fn wait_to_diagnose(&mut self, app_tx: &AsyncSender<AppEvent<S>>)
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+        AppEvent<S>: Send,
+    {
+        // a cluster tab's line is an operation, and no other tab has one
+        if self.kind != TabKind::Query {
+            return;
+        }
+        let Some(left) = self.diagnosis.follow(&self.query, self.query_cursor, Instant::now()) else { return };
+        let (tab_id, app_tx) = (self.id, app_tx.clone());
+        let waiting = async move {
+            tokio::time::sleep(left).await;
+            // with the UI gone there is nobody to tell
+            let _ = app_tx.send(AppEvent::TypingPaused { tab_id }).await;
+        };
+        tasks::spawn(waiting, |_| async {});
+    }
+
     /// Show why this tab's query, or its scan, came to nothing, under the rows there are
     ///
     /// # Arguments
@@ -3346,6 +3376,7 @@ where
             recalled: None,
             content: String::new(),
             error: None,
+            diagnosis: Diagnosis::default(),
             query: String::new(),
             query_cursor: 0,
             undo: Undo::default(),

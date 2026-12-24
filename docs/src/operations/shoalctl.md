@@ -264,6 +264,7 @@ pub enum AppEvent<S: QuerySupport> {
     ScriptEnded { tab_id: Uuid, alive: Arc<AtomicBool>, ended: Result<(), String> },
     SessionsRead { sent: Uuid, read: Result<resume::Read, String> },
     SessionClaimed { claimed: Result<resume::Claimed, String> },
+    TypingPaused { tab_id: Uuid },
 }
 ```
 
@@ -273,7 +274,8 @@ Terminal input, query results and the cluster tab's frames and outcomes arrive o
 Queries run as background tokio tasks and post results back tagged with the tab's `Uuid`, and with the query's own
 flag, so an answer to a query the tab has since replaced is dropped. While one runs, the rows before it stay up under
 ~~`Results (reading Movie...)`~~ `Results (reading Movie... ⠙ 3.2s)`. `Tick` is sent only while something runs, to
-[draw that time again](#what-a-tab-is-running) or the progress of a [download](#downloading-objects), an [upload](#uploading-objects), a [delete of objects](#deleting-objects) or an [export](#exporting-rows), while [the log](#the-log) is on screen, whose lines come with no event, until kitty has [painted an image](#images), or while a [notice](#notices) is up. A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
+[draw that time again](#what-a-tab-is-running) or the progress of a [download](#downloading-objects), an [upload](#uploading-objects), a [delete of objects](#deleting-objects) or an [export](#exporting-rows), while [the log](#the-log) is on screen, whose lines come with no event, until kitty has [painted an image](#images), or while a [notice](#notices) is up. `TypingPaused` is sent
+once after the keys of a query box stop, to [judge what was typed](#a-mistake-marked-as-it-is-typed). A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
 (`shoalctl/src/tasks.rs`).
 
 Panes are managed by `ratatui-hypertile`, ~~giving a tiling layout with multiple independent
@@ -1646,14 +1648,15 @@ enter on, and a decoration made of characters is one careless edit away from bec
 
 Some errors are not underlined, and instead say `- at position N` in the message. That happens
 when a mark would be misleading rather than merely absent: when the span covers the whole query,
-which is what `Unknown table`, `Missing partition key in WHERE clause` and a failed `SELECT` all
-report ([item 49](../appendix/known-issues.md#49-the-coarsest-parse-errors-report-a-span-covering-the-whole-query));
+which is what ~~`Unknown table`,~~ `Missing partition key in WHERE clause` and a failed `SELECT` ~~all~~ both
+report, an unknown table being underlined since 2026-12-24 ([item 49](../appendix/known-issues.md#49-the-coarsest-parse-errors-report-a-span-covering-the-whole-query));
 when it is empty, as `A WHERE clause is required` is; or when the text it names contains
 characters that occupy no column of their own, which would put the underline somewhere other than
 under the text.
 
-Errors are checked on enter, not while you type — a query halfway through being typed is almost
-always invalid, and a warning that is on by default is not a warning.
+~~Errors are checked on enter, not while you type — a query halfway through being typed is almost
+always invalid, and a warning that is on by default is not a warning.~~ Since 2026-12-24 a mistake that typing on cannot put
+right is [marked as it is typed](#a-mistake-marked-as-it-is-typed). Everything else is still said on enter, and only enter opens this box.
 
 Rows from an earlier query are left in the results pane, since the query you are fixing is
 usually the one that produced them, but the pane is retitled `Results (stale)` for as long as the
@@ -1664,6 +1667,39 @@ point at.
 
 See [item 48](../appendix/resolved/query-error-display.md) for why the display is shaped this
 way.
+
+### A mistake marked as it is typed
+
+Since 2026-12-24 a query is judged 150 ms after the last key, and its first mistake is underlined and named in the query box's bottom rule before
+it is run:
+
+```text
+┌ Query ──────────────────────────────────────────────────────────────────────┐
+│SELECT * FROM Flim WHERE id = 1                                              │  ← Flim is red and underlined
+└ Unknown table 'Flim' ───────────────────────────────────────────────────────┘
+```
+
+It takes the place of [what the query may say](#what-a-query-may-say), so nothing on the screen moves, and a message too long for the rule is cut.
+`Enter` still shows it whole in the `Error` box. The query is parsed and bound by what `Enter` runs by, from the client's own schema, and **nothing is
+sent**.
+
+**Only what typing on cannot put right is marked**: a table, a field or a value that is wrong, and not what the text lacks so far.
+
+| Held back | For example |
+| --- | --- |
+| What only a later word would say | `SELECT * FROM Movie`, with no `WHERE` yet |
+| A string, a sign, a number or a clause still open at the end | `WHERE title = 'He`, `LIMIT`, `IF NOT` |
+| The word at the cursor, while it may be the start of a keyword or of a name of the schema | `FROM Mov`. It is marked once the cursor leaves it |
+| One field of a key while another is still needed | `WHERE cinema = 1`, of a key of two |
+| What is blamed on the whole statement | A missing partition key, which the hint names as needed ([item 49](../appendix/known-issues.md#49-the-coarsest-parse-errors-report-a-span-covering-the-whole-query)) |
+
+- **An unknown table comes first**, whatever else the statement lacks, so `SELECT * FROM Flim` is marked before its `WHERE` is typed.
+- **The first edit takes the mark away**, and the query is judged again after the next pause. Moving the cursor keeps it until then.
+- A query typed faster than the pause is parsed once, after its last key. A tab has one timer out at a time, and never one a key.
+- A pasted query, one recalled, and one edited in `$EDITOR` are judged alike. The cluster tab's line never is.
+- A mistake is no error of the tab: its rows are not called stale, and a [watch](#watching-a-query) goes on.
+
+`shoalctl/src/components/tab/diagnosis.rs`
 
 ## Rendering results
 
@@ -2605,7 +2641,7 @@ Err(e) => {
 
 `shoalctl/src/components/tab.rs`
 
-The coarsest spans still cover the whole query and so cannot be underlined
+The coarsest spans, ~~an unknown table's among them~~ a missing partition key's and an unknown keyword's, still cover the whole query and so cannot be underlined
 ([item 49](../appendix/known-issues.md#49-the-coarsest-parse-errors-report-a-span-covering-the-whole-query)),
 and the query box does not scroll to bring an underlined span that wrapped off screen back into
 view.
@@ -2624,7 +2660,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `hints.rs`, 10, `schema_hint.rs`, 8, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 27, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `hints.rs`, 10, `schema_hint.rs`, 8, `diagnosis.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 27, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes

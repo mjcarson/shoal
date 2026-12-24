@@ -68,7 +68,7 @@ pub const WATCH_ROWS: u64 = 1_000;
 ///
 /// * `query` - The statement
 /// * `word` - The word, in capitals
-fn after<'a>(query: &'a str, word: &str) -> Option<&'a str> {
+pub(super) fn after<'a>(query: &'a str, word: &str) -> Option<&'a str> {
     let statement = query.trim_start();
     let first = statement.get(..word.len()).filter(|first| first.eq_ignore_ascii_case(word))?;
     let rest = &statement[first.len()..];

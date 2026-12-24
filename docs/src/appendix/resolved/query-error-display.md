@@ -151,7 +151,9 @@ constraint — but it puts prose inside the border that holds the query, which i
 confusion in a quieter form. A separate box that is either there or not is unambiguous about
 what is query and what is commentary.
 
-**Parsing on every keystroke and showing errors live.** `refresh_completions` already runs on
+~~**Parsing on every keystroke and showing errors live.**~~ **Taken up since, in another shape** (2026-12-24): a query is judged
+[a pause after its last key](../../operations/shoalctl.md#a-mistake-marked-as-it-is-typed), and only what typing on cannot put right is marked, in the
+query box's own rule. The reason below is why it is neither done on every key nor said of what a query merely lacks. `refresh_completions` already runs on
 every keystroke, so the parse would have been nearly free. It was rejected because a query
 halfway through being typed is almost always invalid: the box would have flickered an error on
 for most of the time anyone spent typing, and a warning that is on by default is not a warning.
@@ -190,8 +192,9 @@ when the underline was refused — the two are alternatives, never both.
 
 ## Still open
 
-- The spans on the most common errors are too coarse to underline. `Unknown table`,
-  `Missing partition key in WHERE clause` and a failed `SELECT ... FROM` all report `0..len`
+- The spans on the most common errors are too coarse to underline. ~~`Unknown table`,~~ (its own since
+  [2026-12-24](coarse-parse-error-spans.md))
+  `Missing partition key in WHERE clause` and a failed `SELECT ... FROM` ~~all~~ both report `0..len`
   (`shoal-core/src/shared/queries/parser.rs`, `shoal-derive/src/structs/client.rs`), so the
   underline is refused and only the message is shown. Filed as
   [item 49](../known-issues.md#49-the-coarsest-parse-errors-report-a-span-covering-the-whole-query).

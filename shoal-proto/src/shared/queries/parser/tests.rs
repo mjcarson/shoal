@@ -79,6 +79,25 @@ fn parses_a_complete_query() {
 }
 
 #[test]
+/// A statement keeps where its table was named, whatever is written before it (item 49)
+fn a_statement_keeps_where_its_table_was_named() {
+    for query in [
+        "SELECT * FROM Movie WHERE id = 1",
+        " \n select Movies   from\tMovie WHERE id = 1",
+        "SELECT * FROM 映画 WHERE id = 1",
+    ] {
+        let parsed = parse(query);
+        assert_eq!(&query[parsed.table_span.0..parsed.table_span.1], parsed.table_name, "{query}");
+    }
+    for query in ["SCAN Movie", "  scan  COUNT(*), SUM(Movie) FROM  Movie", "SCAN Movie UNDER id = 1"] {
+        let parsed = ParsedScan::new(query).unwrap_or_else(|error| panic!("{query}: {error}"));
+        assert_eq!(&query[parsed.table_span.0..parsed.table_span.1], "Movie", "{query}");
+        // the last of the name, where it is written twice
+        assert_eq!(parsed.table_span.0, query.rfind("Movie").expect("it is named"), "{query}");
+    }
+}
+
+#[test]
 /// The LIMIT clause and the trailing semicolon are both optional
 fn limit_and_semicolon_are_optional() {
     // parse a query with neither a limit nor a semicolon

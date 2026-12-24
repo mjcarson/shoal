@@ -822,8 +822,8 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                     #(#generated_parse_arms)*
                     _ => Err(::shoal::client::ShqlParseError::new(
                         format!("Unknown table '{}'", parsed.table_name),
-                        0,
-                        query.len(),
+                        parsed.table_span.0,
+                        parsed.table_span.1,
                         query,
                     )),
                 }
@@ -873,8 +873,8 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                     #(#generated_scan_arms)*
                     _ => Err(::shoal::client::ShqlParseError::new(
                         format!("Unknown table '{}'", parsed.table_name),
-                        0,
-                        query.len(),
+                        parsed.table_span.0,
+                        parsed.table_span.1,
                         query,
                     )),
                 }
@@ -901,8 +901,8 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                     #(#ordered_arms)*
                     _ => Err(::shoal::client::ShqlParseError::new(
                         format!("Unknown table '{}' or one that declares no order", parsed.table_name),
-                        0,
-                        query.len(),
+                        parsed.table_span.0,
+                        parsed.table_span.1,
                         query,
                     )),
                 }

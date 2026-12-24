@@ -399,6 +399,12 @@ async fn the_query_box_is_drawn_as_it_was() {
     ui.app.perform(Action::ClearQuery);
     typed(&mut ui, "SELECT * FROM Film WHERE ");
     shot!(ui, "completions-of-fields");
+    // a mistake found as it is typed, judged here as the loop would once the pause is over
+    fill(&mut ui, "SELECT * FROM Flim WHERE id = 1");
+    let (tab, now) = (&mut ui.app.tabs.tabs[0], std::time::Instant::now());
+    tab.diagnosis.follow(&tab.query, tab.query_cursor, now);
+    tab.diagnosis.timed_out::<films::EditDbClient>(now + shoalctl::components::PAUSE);
+    shot!(ui, "query-mistaken");
     fill(&mut ui, "SELECT * FROM Film\nWHERE titel = 'Heat'");
     ui.press(KeyCode::Enter);
     shot!(ui, "query-refused");

@@ -3651,6 +3651,12 @@ where
                     tab.run_again(watch, &self.session, &self.app_tx);
                 }
             }
+            AppEvent::TypingPaused { tab_id } => {
+                // a tab closed since has no query to judge
+                if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                    tab.diagnosis.timed_out::<S>(Instant::now());
+                }
+            }
             AppEvent::ScanProgress { tab_id, alive, read } => self.handle_scan_progress(tab_id, &alive, read),
             AppEvent::BucketPage {
                 tab_id,
@@ -3728,6 +3734,8 @@ where
         // a watched query whose run that event ended is run again in time
         for tab in &mut self.tabs.tabs {
             tab.wait_to_run_again(&self.app_tx);
+            // and one that event changed is judged once it is left alone
+            tab.wait_to_diagnose(&self.app_tx);
         }
         // the trees show what the uploads and the deletes have done by now, an end's last among it
         self.follow_writes();

@@ -454,7 +454,7 @@ fn what_cannot_be_watched_is_refused() {
         ("WATCH 5s DELETE FROM Film WHERE id = 1", "nothing else reads rows", "DELETE FROM Film WHERE id = 1"),
         ("WATCH 5s WATCH SCAN Film", "nothing else reads rows", "WATCH SCAN Film"),
         ("WATCH 5s EXPLAIN SELECT * FROM Film WHERE id = 1", "nothing else reads rows", "EXPLAIN SELECT * FROM Film WHERE id = 1"),
-        ("WATCH 5s SELECT * FROM Movie WHERE id = 1", "Movie", "SELECT * FROM Movie WHERE id = 1"),
+        ("WATCH 5s SELECT * FROM Movie WHERE id = 1", "Unknown table 'Movie'", "Movie"),
     ];
     for (query, why, part) in refused {
         let (said, at) = parsed(query).expect_err(query);

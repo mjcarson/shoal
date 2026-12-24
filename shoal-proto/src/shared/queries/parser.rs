@@ -1768,6 +1768,8 @@ pub struct ParsedProjection {
 pub struct ParsedSelect {
     /// The name of the table this query is for
     pub table_name: String,
+    /// Where that name was written, for the error the binder raises when no table has it
+    pub table_span: Span,
     /// The projection this query asked for, or None if it wrote a star
     pub projection: Option<ParsedProjection>,
     /// The uncategorized conditions in this query
@@ -1808,6 +1810,9 @@ impl ParsedSelect {
                 query,
             )
         })?;
+        // the table's name is the last thing that clause consumed, so it ends where parsing has got to
+        let table_end = query.len() - parsable.len();
+        let table_span = (table_end - table_name.len(), table_end);
         // find where a named projection was written, so a name no table declared can be shown
         let projection = projected.map(|name| {
             // the projection follows the SELECT keyword and the whitespace after it
@@ -1868,6 +1873,7 @@ impl ParsedSelect {
         // return the successfully parsed query structure
         Ok(ParsedSelect {
             table_name,
+            table_span,
             projection,
             conditions,
             limit,
@@ -1894,6 +1900,8 @@ impl ParsedSelect {
 pub struct ParsedScan {
     /// The name of the table this scan reads
     pub table_name: String,
+    /// Where that name was written, for the error the binder raises when no table has it
+    pub table_span: Span,
     /// The uncategorized conditions of its WHERE clause, none when it has no clause
     pub conditions: Vec<WhereClause>,
     /// Optional limit on the number of rows to hand out
@@ -2382,6 +2390,7 @@ impl ParsedScan {
         let table_name = identifier.parse_next(&mut parsable).map_err(|e| {
             ShqlParseError::at_position(format!("Expected SCAN <table>: {}", e), table_start, query)
         })?;
+        let table_span = (table_start, query.len() - parsable.len());
         // a declared order's placement value and bounds, which name no filter and no aggregate (F169)
         let ordered = if starts_with_keyword(parsable.trim_start(), "UNDER") {
             let at = query.len() - parsable.len();
@@ -2482,6 +2491,7 @@ impl ParsedScan {
         }
         Ok(ParsedScan {
             table_name,
+            table_span,
             conditions,
             limit,
             aggregates,

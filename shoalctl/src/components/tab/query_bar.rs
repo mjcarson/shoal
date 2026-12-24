@@ -16,6 +16,8 @@ use shoal::traits::QuerySupport;
 use std::time::Instant;
 use unicode_width::UnicodeWidthChar;
 
+use super::error::QueryError;
+use super::grid::cut;
 use super::progress::Cost;
 use super::{Tab, TabKind, schema_hint};
 use crate::app::QueryResult;
@@ -369,6 +371,20 @@ impl TabQueryBar {
         ])
     }
 
+    /// The line that names a mistake in the bottom rule, cut to the room there is, or nothing where there is none
+    ///
+    /// # Arguments
+    ///
+    /// * `mistake` - The mistake
+    /// * `query` - The query it is in
+    /// * `width` - The columns there are for it
+    /// * `theme` - What it is drawn in
+    fn mistake_line(mistake: &QueryError, query: &str, width: usize, theme: &Theme) -> Option<Line<'static>> {
+        // a space at either end keeps it off the rule it is drawn in
+        let room = width.checked_sub(2).filter(|room| *room > 0)?;
+        Some(Line::styled(format!(" {} ", cut(&mistake.line(query), false, room)), theme.fg(Role::Error)))
+    }
+
     /// Render the query input to the frame
     ///
     /// Displays the current query text with a cursor, wrapped to the width of the box. Where an
@@ -407,10 +423,13 @@ impl TabQueryBar {
         // scroll the box so the row the cursor is on is always in view
         let visible = usize::from(area.height.saturating_sub(2)).max(1);
         let scroll = (layout.cursor_row + 1).saturating_sub(visible);
+        // what is wrong with it as it is typed is said only while nothing else is, such as why it could not be run
+        let mistake = tab.diagnosis.of(&tab.query).filter(|_| tab.error.is_none());
         // work out which part of the query an error is pointing at, if one is
         let highlight = tab
             .error
             .as_ref()
+            .or(mistake)
             .and_then(|error| error.highlight_span(&tab.query));
         // build a line for each visible row, dimming the part that has not been typed yet
         let lines: Vec<Line> = layout
@@ -425,9 +444,11 @@ impl TabQueryBar {
             .borders(Borders::ALL)
             .border_style(theme.fg(border))
             .title(Line::from(" Query ").style(theme.fg(border).add_modifier(Modifier::BOLD)));
-        // and in its bottom rule what the query may say, but for a cluster tab's, whose line is an operation
-        let hint = match tab.kind {
-            TabKind::Query => schema_hint::line::<S>(&tab.query, usize::from(Self::inner_width(area.width)), theme),
+        // and in its bottom rule the mistake in the query, or what it may say, but for a cluster tab's, whose line is an operation
+        let width = usize::from(Self::inner_width(area.width));
+        let hint = match (tab.kind, mistake) {
+            (TabKind::Query, Some(mistake)) => Self::mistake_line(mistake, &tab.query, width, theme),
+            (TabKind::Query, None) => schema_hint::line::<S>(&tab.query, width, theme),
             _ => None,
         };
         if let Some(hint) = hint {

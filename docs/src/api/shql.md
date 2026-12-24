@@ -630,7 +630,8 @@ a `Value` clone per validation.
 error can underline the literal, which is the difference between a usable REPL and a
 frustrating one. It took a while for anything to collect on that: shoalctl threw the span away
 until [item 48](../appendix/resolved/query-error-display.md), and now draws it red and
-underlined under the character it names. Not every error pays out yet — three of them still
+underlined under the character it names, [as it is typed](../operations/shoalctl.md#a-mistake-marked-as-it-is-typed) since 2026-12-24.
+Not every error pays out yet — ~~three~~ two of them, a missing partition key and an unknown keyword, still
 report a span covering the whole query, which cannot be underlined
 ([item 49](../appendix/known-issues.md#49-the-coarsest-parse-errors-report-a-span-covering-the-whole-query)).
 

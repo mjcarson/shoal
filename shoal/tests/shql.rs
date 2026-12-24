@@ -243,6 +243,33 @@ fn rejects_an_unknown_table() {
 }
 
 #[test]
+/// An unknown table is blamed where it is written, in every kind of statement that names one (item 49)
+fn an_unknown_table_is_blamed_where_it_is_written() {
+    // the part of a statement its refusal points at
+    let blamed = |query: &'static str| {
+        let refused = if query.trim_start().starts_with("SCAN") {
+            match query.contains("UNDER") {
+                true => ShqlDbClient::parse_ordered(query).map(|_| ()),
+                false => ShqlDbClient::parse_scan(query).map(|_| ()),
+            }
+        } else {
+            ShqlDbClient::parse(query).map(|_| ())
+        };
+        let error = refused.expect_err("a table no schema has was bound");
+        assert!(error.message.contains("Unknown table 'Nope'"), "unexpected message: {}", error.message);
+        (error.start, &query[error.start..error.end])
+    };
+    // a select, past a projection and past whatever whitespace it is written with
+    assert_eq!(blamed("SELECT * FROM Nope WHERE id = 1"), (14, "Nope"));
+    assert_eq!(blamed("  SELECT Nope  FROM\n Nope WHERE id = 1"), (21, "Nope"));
+    // a scan of rows, and one of aggregates, whose table is after its list
+    assert_eq!(blamed("SCAN Nope"), (5, "Nope"));
+    assert_eq!(blamed("SCAN COUNT(*) FROM  Nope WHERE title = 'Nope'"), (20, "Nope"));
+    // and an ordered one
+    assert_eq!(blamed("SCAN Nope UNDER sensor = 1"), (5, "Nope"));
+}
+
+#[test]
 /// Table names are matched against the row struct name, not the schema field name
 fn matches_the_struct_name_not_the_field_name() {
     // the schema field is called 'movies' but the struct is called 'Movie'
