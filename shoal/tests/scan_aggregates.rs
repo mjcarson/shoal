@@ -731,9 +731,14 @@ async fn wait_sales_archived(client: &Shoal<TallyDbClient>, pool: &ShoalPool<Tal
 ///
 /// * `client` - The client
 /// * `pool` - The node
-async fn wait_readings_archived(client: &Shoal<TallyDbClient>, pool: &ShoalPool<TallyDb>) -> Result<(), TestError> {
+/// * `within` - How long eviction may take
+async fn wait_readings_archived(
+    client: &Shoal<TallyDbClient>,
+    pool: &ShoalPool<TallyDb>,
+    within: std::time::Duration,
+) -> Result<(), TestError> {
     // a scan of rows counts what it took from memory, until nothing is
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let deadline = std::time::Instant::now() + within;
     loop {
         let before = walks(pool);
         readings_scanned(client).await?;
@@ -749,10 +754,9 @@ async fn wait_readings_archived(client: &Shoal<TallyDbClient>, pool: &ShoalPool<
 /// index slot and reads no record, those in pieces past a page's bytes among them, and comes to every row a scan
 /// hands out; with new readings over some sensors and readings deleted from others, a sensor in pieces among
 /// each, it still comes to every row; and once a restart merged them, every partition is counted from its slot
-/// again. A third restart reads them back, since a sensor whose deletes a start's log replayed stays resident
-/// past that start
+/// again, the sensors whose deletes that start's log replayed among them
 /// ([O203](../../docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot),
-/// [item 492](../../docs/src/appendix/known-issues.md#492-a-sorted-partition-whose-deletes-a-start-replays-stays-resident-past-it))
+/// [item 492](../../docs/src/appendix/resolved/replayed-deletes-left-resident.md))
 #[tokio::test]
 async fn a_count_of_archived_sorted_rows_reads_no_record() -> Result<(), TestError> {
     let temp_dir = utils::test_dir();
@@ -773,7 +777,7 @@ async fn a_count_of_archived_sorted_rows_reads_no_record() -> Result<(), TestErr
     pool.exit()?;
     drop(client);
     (client, pool) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
-    wait_readings_archived(&client, &pool).await?;
+    wait_readings_archived(&client, &pool, std::time::Duration::from_secs(30)).await?;
     // every sensor counted from its slot alone, and a count of pages bounded far under a sensor in pieces too
     let live = held.len() as u64;
     let before = walks(&pool);
@@ -795,19 +799,65 @@ async fn a_count_of_archived_sorted_rows_reads_no_record() -> Result<(), TestErr
     let live = held.len() as u64;
     assert_eq!(readings_counted(&client, None).await?, live);
     assert_eq!(readings_scanned(&client).await?, live);
-    // a second restart merges them, and a third reads every sensor back from its archives, each counted from its
-    // slot again
-    for _ in 0..2 {
-        pool.exit()?;
-        drop(client);
-        let (restarted, started) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
-        (client, pool) = (restarted, started);
-    }
-    wait_readings_archived(&client, &pool).await?;
+    // a restart merges them, and every sensor is read back from its archives, each counted from its slot again
+    pool.exit()?;
+    drop(client);
+    (client, pool) = utils::start_with_conf::<TallyDb>(conf).await?;
+    wait_readings_archived(&client, &pool, std::time::Duration::from_secs(30)).await?;
     let before = walks(&pool);
     assert_eq!(readings_counted(&client, None).await?, live);
     assert_eq!(reads_since(&before, &pool), 0, "a count after the writes were merged read records");
     assert_eq!(readings_scanned(&client).await?, live);
+    pool.exit()?;
+    drop(client);
+    Ok(())
+}
+
+/// A sorted partition whose deletes a start's log replayed leaves memory once that start's merge marks it: after a
+/// restart that replays readings deleted from two archived sensors, one of a record and one in pieces, and nothing
+/// else, a scan reads every sensor from its archives within the eviction check's few seconds and comes to every row
+/// held, and a count of them reads no record. The sweep of their tombstones left them holding no row, charged
+/// nothing, so no shard holding only them passed its budget again to evict them
+/// ([item 492](../../docs/src/appendix/resolved/replayed-deletes-left-resident.md))
+#[tokio::test]
+async fn a_sorted_partition_whose_deletes_a_start_replayed_is_evicted() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    // a node that evicts what it archived, whose merges cut a sensor past 64 KiB into pieces and write no
+    // fragment, so every partition a restart merges is a base and its pieces alone
+    let mut conf = utils::build_config(&temp_dir);
+    conf.resources.memory = 1;
+    let throughput = &mut conf.storage.default.filesystem.throughput_sensitive;
+    *throughput = throughput.clone().max_record_bytes(64 << 10).fragment_max_chain(0);
+    let (mut client, mut pool) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
+    // eight sensors of twenty readings, a record of about 20 KiB each, and two of 150, each in three records
+    let mut held: std::collections::BTreeSet<(u64, u64)> = std::collections::BTreeSet::new();
+    let shapes = (0..8u64).map(|sensor| (sensor, 20u64)).chain((100..102u64).map(|sensor| (sensor, 150u64)));
+    let readings: Vec<Reading> = shapes.flat_map(|(sensor, ats)| (0..ats).map(move |at| reading(sensor, at))).collect();
+    held.extend(readings.iter().map(|reading| (reading.sensor, reading.at)));
+    insert_readings(&client, &readings).await?;
+    // archived by the restart, which merges its log
+    pool.exit()?;
+    drop(client);
+    (client, pool) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
+    wait_readings_archived(&client, &pool, std::time::Duration::from_secs(30)).await?;
+    // readings deleted from a sensor of one record and one in pieces, and no other write, so the partitions the
+    // next start replays hold tombstones alone, whichever shards they are dealt to
+    for (sensor, at) in (0..5u64).map(|at| (2u64, at)).chain((0..10u64).map(|at| (101u64, at))) {
+        client.send_one(ReadingDelete::new(sensor, at)).await?;
+        held.remove(&(sensor, at));
+    }
+    // a restart replays them from its log, and its merge archives them
+    pool.exit()?;
+    drop(client);
+    (client, pool) = utils::start_with_conf::<TallyDb>(conf).await?;
+    // every sensor read from its archives within the eviction check's few seconds, the deleted ones among them
+    wait_readings_archived(&client, &pool, std::time::Duration::from_secs(10)).await?;
+    let live = held.len() as u64;
+    assert_eq!(readings_scanned(&client).await?, live, "a scan's rows after the deletes were merged");
+    // and counted from their slots, with no overlay left to merge over a record
+    let before = walks(&pool);
+    assert_eq!(readings_counted(&client, None).await?, live, "a count after the deletes were merged");
+    assert_eq!(reads_since(&before, &pool), 0, "a count after the deletes were merged read records");
     pool.exit()?;
     drop(client);
     Ok(())
@@ -1183,7 +1233,7 @@ async fn an_aggregate_reads_on_inside_a_partition_it_cut() -> Result<(), TestErr
     drop(client);
     conf.resources.memory = 1;
     let (client, pool) = utils::start_with_conf::<TallyDb>(conf).await?;
-    wait_readings_archived(&client, &pool).await?;
+    wait_readings_archived(&client, &pool, std::time::Duration::from_secs(30)).await?;
     readings_read_on(&client, &pool, &readings, "archived").await?;
     pool.exit()?;
     drop(client);

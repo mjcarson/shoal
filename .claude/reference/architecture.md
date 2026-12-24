@@ -880,6 +880,11 @@ go through `shoal`.**
   nothing on the table, so no replay's `MarkEvictable` follows it, and a write it then makes takes the partition off
   again. **A landing and the resumption of the apply batch that asked for it run in one handler**, with no eviction
   between, and **every write takes its partition off the list before it changes it**.
+- Since [item 492](docs/src/appendix/resolved/replayed-deletes-left-resident.md) **a sorted partition a marking's
+  sweep leaves with no row is dropped at that marking, never listed** (`drop_emptied`), unless a read, a decode or a
+  parked query waits on it (`loading`, `decoding`, `stale`, `blocked`): a start's replayed deletes leave such copies,
+  charged nothing, and a shard holding only them never passed its budget to evict them. A drop leaves the counter and
+  the list together, as an eviction does.
 - Since [item 338](docs/src/appendix/resolved/resident-floor-reserve.md) a node's **floor**, what it holds resident
   that eviction cannot free, is judged: the eviction list keeps the charge of what it names summed (`EvictionList`,
   `server/memory.rs`; **change it only through its methods**), every shard publishes that and its rows at each memory

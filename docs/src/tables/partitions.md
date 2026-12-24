@@ -472,7 +472,9 @@ being easy to get wrong, and it is wrong in the ways noted above.
 
 - Tombstones occupy memory but are not accounted for in partition size. Their lifetime is
   bounded — they are swept when their partition is marked evictable — but a partition that is
-  written to continuously is never marked, so its tombstones are never swept either.
+  written to continuously is never marked, so its tombstones are never swept either. A partition
+  the sweep leaves with no row is dropped from memory at that marking
+  ([Resolved #492](../appendix/resolved/replayed-deletes-left-resident.md)).
 - `UnsortedPartition` computes its size two different ways.
 - Sorted partition sizes drift, since they are maintained by delta rather than recomputed.
 - ~~`access(...).unwrap()` on `Accessible` partitions in many places

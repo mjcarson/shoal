@@ -122,7 +122,7 @@ evictable. Membership changes on three events:
 | Insert / update / delete | `lru.pop(...)` — no longer evictable, it has uncompacted changes |
 | Partition faulted in from disk | `lru.pop(...)` — protect it until blocked queries finish |
 | Get / exists hit | `lru.promote(...)` — mark recently used |
-| Compaction reports it durable | `lru.put(...)` — now a candidate |
+| Compaction reports it durable | `lru.put(...)` — now a candidate; a sorted partition its sweep leaves with no row is dropped instead ([Resolved #492](../appendix/resolved/replayed-deletes-left-resident.md)) |
 
 `.../persistent/sorted.rs:396`, `:262-264`, `.../persistent/unsorted.rs:423`, `:450-452`
 
@@ -145,8 +145,13 @@ pub fn mark_evictable(&mut self, generation: u64, partitions: Vec<u64>) {
     for partition in partitions {
         if let Some(maybe_loaded) = self.partitions.get_mut(&partition) {
             if maybe_loaded.is_evictable(generation) {
-                if let MaybeLoaded::Loaded { partition, .. } = maybe_loaded {
-                    swept += partition.drop_tombstones();
+                if let MaybeLoaded::Loaded { partition: loaded, .. } = maybe_loaded {
+                    swept += loaded.drop_tombstones();
+                    // no row left and nothing in flight on it: dropped below, not listed (item 492)
+                    if loaded.rows.is_empty() && !in_flight(partition) {
+                        emptied.push(partition);
+                        continue;
+                    }
                 }
                 let size = maybe_loaded.size();
                 self.lru.borrow_mut().put((self.table_name, partition), size);
@@ -154,7 +159,8 @@ pub fn mark_evictable(&mut self, generation: u64, partitions: Vec<u64>) {
             }
         }
     }
-    event!(Level::INFO, marked, swept, flushed_generation = self.flushed_generation);
+    let dropped = self.drop_emptied(emptied);
+    event!(Level::DEBUG, marked, swept, dropped, flushed_generation = self.flushed_generation);
 }
 ```
 
@@ -192,6 +198,14 @@ deleted ([Resolved Issues #5](../appendix/resolved/resurrected-deletes.md)).
 an archive; once the partition's generation is compacted, the archive behind it no longer holds
 those rows and there is nothing left to shadow. `drop_tombstones` sweeps them at exactly that
 moment, which is the only point where dropping one is safe.
+
+**A partition the sweep leaves with no row leaves memory there.** A start replays a delete of a
+partition that isn't resident as new rows over its archive, holding the tombstone alone, and such a
+copy is charged nothing once its tombstones are swept. Listed, it was never evicted by a shard
+holding nothing else, since a pass runs only once the shard's rows pass its budget, and every read
+merged its archive under it. So `drop_emptied` drops it at the marking as an eviction would, its
+charge off the counter and its key off the list, unless a read, a decode or a parked query waits on
+it ([Resolved #492](../appendix/resolved/replayed-deletes-left-resident.md)).
 
 ```
    write ──▶ partition generation = current gen

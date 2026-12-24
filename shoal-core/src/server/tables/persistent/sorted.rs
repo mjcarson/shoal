@@ -5286,6 +5286,12 @@ where
     /// The generation we are given names an intent log that has been compacted into
     /// an archive, so it also tells us how far our own data has been made durable.
     ///
+    /// A partition whose sweep of its tombstones leaves it no row is dropped here rather than
+    /// listed: its archive holds everything it did, and a copy of no row is charged nothing, so a
+    /// shard it alone held never passed its budget again and kept it resident for good, a page
+    /// merging it over its archive at every read
+    /// ([item 492](../../../../../docs/src/appendix/resolved/replayed-deletes-left-resident.md)).
+    ///
     /// # Arguments
     ///
     /// * `generation` - The newest generation that has been compacted
@@ -5295,6 +5301,8 @@ where
         let mut marked = 0;
         let mut swept = 0;
         let mut released = 0;
+        // the partitions their sweep left with no row, dropped once every one is marked
+        let mut emptied = Vec::new();
         // track how far our data has been compacted
         self.flushed_generation = self.flushed_generation.max(generation);
         // check each partition that we find might be evictable now
@@ -5307,10 +5315,22 @@ where
                     // any tombstones it still holds have nothing left to shadow; the keys
                     // they held are released from the partition and, below, from the shard
                     // ([Resolved #196](../../../../../docs/src/appendix/resolved/row-charge-undercount.md))
-                    if let MaybeLoaded::Loaded { partition, .. } = maybe_loaded {
-                        let before = partition.size();
-                        swept += partition.drop_tombstones();
-                        released += before.saturating_sub(partition.size());
+                    if let MaybeLoaded::Loaded { partition: loaded, .. } = maybe_loaded {
+                        let before = loaded.size();
+                        swept += loaded.drop_tombstones();
+                        released += before.saturating_sub(loaded.size());
+                        // a copy of no row with nothing in flight on it holds nothing its archive lacks, so it is
+                        // dropped below where it would have been listed at a size that never passes a budget; one
+                        // a read, a decode or a parked query waits on is listed as before, for its landing to take
+                        // (item 492)
+                        let in_flight = self.loading.contains(&partition)
+                            || self.decoding.contains(&partition)
+                            || self.stale.contains(&partition)
+                            || self.blocked.contains_key(&partition);
+                        if loaded.rows.is_empty() && !in_flight {
+                            emptied.push(partition);
+                            continue;
+                        }
                     }
                     // get this partitions size
                     let size = maybe_loaded.size();
@@ -5326,6 +5346,8 @@ where
         adjust_memory_usage(&self.memory_usage, -released.cast_signed());
         // and are counted for a test of an overlay swept under a scan's page (M23)
         crate::server::faults::count_swept(swept);
+        // the partitions left with no row leave memory now, as an eviction would take them
+        let dropped = self.drop_emptied(emptied);
         // once per flush per shard, so it is detail rather than news
         // ([O66](../../../../../docs/src/appendix/optimizations.md#o66-a-partitioned-peer-floods-the-log))
         event!(
@@ -5333,8 +5355,45 @@ where
             marked,
             swept,
             released,
+            dropped,
             flushed_generation = self.flushed_generation
         );
+    }
+
+    /// Drop the partitions a marking's sweep left with no row, as an eviction drops its victims, and
+    /// say how many it dropped
+    ///
+    /// Each is off the eviction list, which an earlier marking may have put it on, and its charge
+    /// leaves the shard's counter. A read of its key after this finds its archive, which its marking
+    /// says holds every write it held, as it would after any eviction
+    /// ([item 492](../../../../../docs/src/appendix/resolved/replayed-deletes-left-resident.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `emptied` - The partitions to drop
+    fn drop_emptied(&mut self, emptied: Vec<u64>) -> usize {
+        // nothing to drop costs one check
+        if emptied.is_empty() {
+            return 0;
+        }
+        // how many left memory, for the marking's event
+        let mut dropped = 0;
+        for key in emptied {
+            // take it out of memory, if it is still there
+            if let Some(partition) = self.partitions.remove(&key) {
+                // what it was charged, which is what leaves the shard's counter
+                let size = partition.size();
+                adjust_memory_usage(&self.memory_usage, -size.cast_signed());
+                // off the eviction list, whichever marking put it there
+                self.lru.borrow_mut().pop(&(self.table_name, key));
+                // freed as an evicted partition is (O229)
+                free_evicted(partition, size);
+                dropped += 1;
+            }
+        }
+        // and the index's buckets, once most of a tablet's are empty, as an eviction leaves them
+        self.partitions.shrink_if_sparse();
+        dropped
     }
 
     /// Evict partitions from memory

@@ -821,6 +821,7 @@
   - [489. A full control channel's refusal read as sent](appendix/resolved/full-control-channel-read-as-sent.md)
   - [490. A move held at its third phase across its row's cut](appendix/resolved/move-held-at-its-third-phase.md)
   - [491. A scrub served only once every stripe group is counted once](appendix/resolved/scrub-served-by-every-group.md)
+  - [492. Replayed deletes no longer left resident](appendix/resolved/replayed-deletes-left-resident.md)
   - [496. An unreadable copy installed whatever its digest](appendix/resolved/unreadable-copy-installed-whatever-its-digest.md)
   - [504. An apply's read left off its eviction list](appendix/resolved/apply-reads-left-unlisted.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)
