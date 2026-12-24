@@ -3,6 +3,7 @@
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Color;
+use shoalctl::clipboard::ClipboardLimit;
 use shoalctl::guard::{Access, WRITES_ACCENT, WriteKind};
 use shoalctl::history::HistoryCap;
 use shoalctl::keymap::{Action, Context, Keymap, KeysConfig, Preset, Resolved};
@@ -127,6 +128,7 @@ fn an_unknown_key_or_bad_value_is_refused_by_name() {
         ("{log_level: loud}", "`loud` is not a level"),
         ("{history: some}", "history"),
         ("{history: -1}", "history"),
+        ("{clipboard_limit: lots}", "clipboard_limit"),
         // a colour is checked where it would not be drawn too
         ("{read_only: true, accent: mauvish}", "mauvish"),
         (
@@ -222,6 +224,16 @@ fn a_cluster_keeps_as_many_queries_as_it_says() {
     assert_eq!(file.clone().for_cluster(Some("lab")).history, HistoryCap(50));
     assert_eq!(file.for_cluster(None).history, HistoryCap(50));
     assert_eq!(read("shoalctl: {}\n").for_cluster(None).history, HistoryCap(10_000));
+}
+
+/// A terminal is sent as much to copy as a cluster's entry says, or the file, or 100,000 bytes where neither does
+#[test]
+fn a_cluster_copies_as_much_as_it_says() {
+    let file = read("shoalctl: {clipboard_limit: 5000, inventories: {prod: {clipboard_limit: 0}, lab: {}}}\n");
+    assert_eq!(file.clone().for_cluster(Some("prod")).clipboard_limit, ClipboardLimit(0));
+    assert_eq!(file.clone().for_cluster(Some("lab")).clipboard_limit, ClipboardLimit(5000));
+    assert_eq!(file.for_cluster(None).clipboard_limit, ClipboardLimit(5000));
+    assert_eq!(read("shoalctl: {}\n").for_cluster(None).clipboard_limit, ClipboardLimit(100_000));
 }
 
 /// A cluster's own level, page, copies, deadline and node are laid over the file's, one at a time, and `default` lifts one

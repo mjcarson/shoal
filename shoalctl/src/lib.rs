@@ -56,6 +56,7 @@
 
 pub mod app;
 pub mod cli;
+pub mod clipboard;
 pub mod components;
 pub mod deletes;
 pub mod downloads;
@@ -98,6 +99,7 @@ use std::io::stdout;
 use uuid::Uuid;
 
 use app::{App, QueryResult};
+use clipboard::Clipboard;
 use editor::{Editor, Tty};
 use history::History;
 use images::Images;
@@ -371,12 +373,15 @@ where
             >,
         >,
 {
+    // what is copied goes to the clipboard of the terminal this is drawn on
+    let clipboard = Clipboard::of_terminal(settings.clipboard_limit);
     // Create our app with the request channel and the user's own settings
     let mut app = App::with_session(session, settings)
         .logged(log)
         .drawing(images)
         .remembering(history)
         .saving(files)
+        .copying_to(clipboard)
         .editing_with(Editor::from_env(), Box::new(Tty));
     // start handling events in shoalctl
     app.start(terminal).await?;

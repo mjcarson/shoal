@@ -33,6 +33,7 @@ use uuid::Uuid;
 
 use crate::AppEvent;
 use crate::app::{QueryResult, write_failure};
+use crate::clipboard::{self, Copied, CopyAs};
 use crate::components::sidebar::Opened;
 use crate::exports::{Export, Field, Source};
 use crate::guard::{self, Access, Step, WriteKind};
@@ -867,7 +868,7 @@ where
 const ROWS_IN_FLIGHT: usize = 8;
 
 /// Everything that is done to a cell or its row, in the order a menu lists it
-const CELL_ACTIONS: [Action; 15] = [
+const CELL_ACTIONS: [Action; 19] = [
     Action::EditCell,
     Action::CommitEdits,
     Action::UndoEdit,
@@ -878,6 +879,10 @@ const CELL_ACTIONS: [Action; 15] = [
     Action::ReadNextRows,
     Action::ReadInOrder,
     Action::SortColumn,
+    Action::CopyTsv,
+    Action::CopyCsv,
+    Action::CopyJson,
+    Action::CopyInserts,
     Action::ToggleDetail,
     Action::ToggleHistogram,
     Action::ToggleRoute,
@@ -1425,6 +1430,10 @@ impl<S: QuerySupport> Tab<S> {
             Action::ToggleHistogram => drawn,
             Action::ToggleRoute => drill::partition_of::<S>(grid, grid.cursor().0).is_ok(),
             Action::CopyRow => table && self.no_form(access).is_none(),
+            Action::CopyInserts => {
+                let columns = grid.table.as_deref().and_then(S::table_columns);
+                columns.is_some_and(|columns| clipboard::missing(&columns, &grid.fields::<S>()).is_none())
+            }
             Action::DeleteRows => idle && may(WriteKind::Delete) && self.selected_deletes().is_ok(),
             // a query says for itself whether the cell can be asked it, and the rest are done to any
             _ => self.offers(*action),
@@ -2268,6 +2277,49 @@ impl<S: QuerySupport> Tab<S> {
         }
         let statement = grid.statement.as_deref().ok_or("what these rows answered is not known, so they cannot be read again")?;
         Ok((Source::again(statement)?, grid.fields::<S>()))
+    }
+
+    /// What is selected, or the cell under the cursor, as the text it is copied as
+    ///
+    /// Rows are in the order they are drawn in. One deleted since is left out and an edit staged is not in it, as in an export.
+    ///
+    /// # Arguments
+    ///
+    /// * `copy_as` - What to copy it as
+    ///
+    /// # Errors
+    ///
+    /// When there is nothing to copy, or its rows cannot be written as `INSERT`s.
+    pub fn copied(&self, copy_as: CopyAs) -> Result<Copied, String> {
+        let Some((grid, selection)) = self.grid.as_ref().and_then(|grid| Some((grid, grid.selection()?))) else {
+            return Err("there is no row to copy".to_owned());
+        };
+        // a selection is of places, which a sort has apart from the rows' numbers
+        let numbers = grid.numbers(selection.rows).filter(|number| !grid.deletes.deleted(*number));
+        let rows: Vec<(u64, &[String])> = numbers.filter_map(|number| Some((number, grid.row(number)?.as_slice()))).collect();
+        let Some((first, _)) = rows.first() else {
+            return Err("every row selected was deleted".to_owned());
+        };
+        let fields = grid.fields::<S>();
+        let many = count(rows.len() as u64, "row");
+        let (text, mut what) = if copy_as == CopyAs::Inserts {
+            // a row is written whole, whichever of its columns are selected
+            let described = grid.table.as_deref().and_then(|table| Some((table, S::table_columns(table)?)));
+            let (table, columns) = described.ok_or("these are no table's rows, so no INSERT writes them")?;
+            (clipboard::inserts(table, &columns, &fields, &rows)?, many)
+        } else {
+            let what = match (selection.shape, selection.columns.clone().count()) {
+                (Shape::Cell, _) => format!("{} of row {first}", grid.columns[*selection.columns.start()].name),
+                (_, wide) if wide == grid.columns.len() => many,
+                (_, wide) => format!("{} of {many}", count(wide as u64, "column")),
+            };
+            let cells: Vec<&[String]> = rows.iter().filter_map(|(_, row)| row.get(selection.columns.clone())).collect();
+            (clipboard::values(copy_as, fields[selection.columns].to_vec(), &cells), what)
+        };
+        if !grid.edits.is_empty() {
+            what += " without the edits staged";
+        }
+        Ok(Copied { text, what })
     }
 
     /// Whether `Esc` over the rows has neither a selection to drop nor another way of showing them to leave

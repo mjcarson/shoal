@@ -117,6 +117,10 @@ actions! {
     DropSelection, "drop_selection", "Drop the selection to the cursor";
     SwapEnds, "swap_ends", "Swap which end of the selection moves";
     ClearSelection, "clear_selection", "Drop the selection, or go back to the cells";
+    CopyTsv, "copy_tsv", "Copy what is selected, as TSV";
+    CopyCsv, "copy_csv", "Copy what is selected, as CSV";
+    CopyJson, "copy_json", "Copy what is selected, as JSON";
+    CopyInserts, "copy_inserts", "Copy the rows selected, as INSERTs";
     SortColumn, "sort_column", "Sort the rows loaded by this column, then reverse, then stop";
     OpenMenu, "open_menu", "List what can be done to the cell";
     ChooseItem, "choose_item", "Do what is under the menu's cursor";
@@ -750,6 +754,10 @@ const SHARED: &[PresetBinding] = &[
     (Context::Insert, Action::LeaveInsert, &["esc"]),
     (Context::Insert, Action::Cancel, &["ctrl-c"]),
     (Context::Grid, Action::ClearSelection, &["esc"]),
+    // no key of their own, but the grid is where they are done: the palette and a cell's menu do them, and a user may bind them
+    (Context::Grid, Action::CopyCsv, &[]),
+    (Context::Grid, Action::CopyJson, &[]),
+    (Context::Grid, Action::CopyInserts, &[]),
     (Context::Bucket, Action::ClosePreview, &["esc"]),
     (Context::ClusterTab, Action::ForgetPreview, &["esc"]),
     // the keys of `shoaladm stats`, whichever the preset, since it is the same view
@@ -819,6 +827,7 @@ const VIM: &[PresetBinding] = &[
     (Context::Grid, Action::SelectAll, &["%"]),
     (Context::Grid, Action::DropSelection, &[";"]),
     (Context::Grid, Action::SwapEnds, &["alt-;"]),
+    (Context::Grid, Action::CopyTsv, &["y"]),
     (Context::Grid, Action::SortColumn, &["s"]),
     (Context::Grid, Action::OpenMenu, &["m"]),
     (Context::Grid, Action::ToggleDetail, &["r"]),
@@ -886,6 +895,7 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Grid, Action::SelectAll, &["ctrl-a"]),
     (Context::Grid, Action::DropSelection, &["space d"]),
     (Context::Grid, Action::SwapEnds, &["space e"]),
+    (Context::Grid, Action::CopyTsv, &["space y"]),
     (Context::Grid, Action::SortColumn, &["space s"]),
     (Context::Grid, Action::OpenMenu, &["space m"]),
     (Context::Grid, Action::ToggleDetail, &["space i"]),

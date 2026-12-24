@@ -308,6 +308,7 @@ shoalctl:
 | `read_only` | Whether every write is [refused](#a-session-that-may-not-write), `false` if absent |
 | `accent` | The colour a session that can write is marked in: a name such as `yellow`, `#rrggbb`, or an index of the terminal's 256. `magenta` if absent, and drawn nowhere in a read-only session |
 | `log_level` | How much is [logged](#the-log): `off`, `error`, `warn`, `info`, `debug` or `trace`. `info` if absent |
+| `clipboard_limit` | The most bytes the terminal is sent to [copy a selection](#copying-to-the-clipboard), 100,000 if absent. `0` copies nothing |
 | `history` | How many of the [queries run](#the-query-history) are kept, the oldest let go of first. 10,000 if absent, and `0` keeps none on disk |
 | `level`, `page`, `copies`, `deadline`, `node` | [How a session reads](#how-a-session-reads) until a `SET` says otherwise, each with the values its `SET` takes; but for `page`, `default` lifts the section's for one cluster. A `node` that is no member stops shoalctl, naming those that are |
 | `inventories` | Any of the settings above, for one cluster |
@@ -670,6 +671,7 @@ Over an answer's rows, these move the cursor further than a cell, or show a row 
 | `r` / `R` | `Space i` / `Space x` | [Show the row whole](#a-row-shown-whole) beside the rows, or every row so |
 | `H` | `Space h` | [Draw the column's values as a histogram](#a-columns-histogram) beside the rows |
 | `t` | `Space n` | [Show where the row is held and the pages came from](#what-a-query-cost-and-where-it-went) beside the rows |
+| `y` | `Space y` | [Copy](#copying-to-the-clipboard) what is selected, or the cell, to the clipboard as TSV |
 | `s` | `Space s` | [Sort the rows loaded](#sorting-the-rows-loaded) by the cursor's column, then reverse them, then put them back |
 | `m` | `Space m` | [List what can be done to the cell](#the-menu-of-a-cell) |
 | `J` / `K` | `Alt-Down` / `Alt-Up` | Scroll what those show by half a screen |
@@ -690,7 +692,7 @@ And these select. Vim's are Helix's ([`Grid::select`](code:shoalctl/src/componen
 | `Alt-;` | `Space e` | Swap the end of the selection that moves |
 | `Esc` | `Esc` | Leave select mode and drop the selection, or with none go back to [the cells alone](#a-row-shown-whole), then clear the [exports](#exporting-rows) that ended |
 
-What is selected is [summed](#a-selected-columns-summary) in the status bar.
+What is selected is [summed](#a-selected-columns-summary) in the status bar, and `y` (`Space y`) [copies it](#copying-to-the-clipboard) to the clipboard.
 
 Over a bucket's tree the keys are [its own](#browsing-a-bucket), and so are those of [the stats tab](#the-stats-tab), [a download's path](#downloading-objects), [an export's](#exporting-rows)
 and of [the schema's sidebar](#the-schemas-sidebar).
@@ -868,7 +870,8 @@ only closes the menu.
 
 **It lists only what fits**: [an edit](#editing-a-cell) for an update field, each [query a value implies](#from-a-value-to-a-query) for the
 fields whose role it goes by, and a copy or a delete of a row that has its key. [A session that may not write](#a-session-that-may-not-write)
-is offered no write. A key pressed without the menu still says why it cannot be done.
+is offered no write. A key pressed without the menu still says why it cannot be done. It is
+also where a selection is [copied](#copying-to-the-clipboard) as CSV, JSON or `INSERT`s, which have no keys.
 
 A right click drops the selection to its cell. The key keeps it, so deleting from the menu it opens is of every row selected.
 
@@ -1495,6 +1498,34 @@ the second time.
 A hundred thousand movies, 49.2 MiB as NDJSON, took 3.6 s (jove, 2026-12-24, two runs by hand, the node and the UI in one debug build).
 
 An [`IMPORT`](#importing-rows) reads any of the three back.
+
+### Copying to the clipboard
+
+Since 2026-12-24 `y` (`Space y` in the plain preset) copies what is selected, or the cell under the cursor, to your clipboard as TSV. [The menu of a cell](#the-menu-of-a-cell)
+and [the palette](#the-palette) copy it as CSV, JSON or `INSERT`s too. Those three have no key until you [bind one](#settings), as
+`copy_csv`, `copy_json` and `copy_inserts` of `grid` ([`Tab::copied`](code:shoalctl/src/components/tab.rs::Tab::copied)):
+
+| Copied as | What it is |
+| --- | --- |
+| TSV | The values alone, a tab between two and a line a row. No value is nothing at all. One with a tab, a line's end or a quote at its start is quoted, as a spreadsheet reads it. **One cell alone is its bare text** |
+| CSV, JSON | What [an export](#exporting-rows) of the same columns writes, CSV's line of names with it |
+| `INSERT`s | The whole of each row selected, whichever of its columns are, a statement a row. **Each replaces a row that has its key** |
+
+It is sent by OSC 52, a sequence the terminal takes and puts in the clipboard of the machine it runs on
+([`Clipboard::copy`](code:shoalctl/src/clipboard.rs::Clipboard::copy)). So it reaches yours over ssh, and through a multiplexer.
+
+- **A copy is whole or is not made.** A terminal drops a sequence longer than it takes, or cuts it, and says neither. So one past 100,000 bytes, about
+  75 KB of text, is refused, and what is said names its size, the limit and the key that exports to a file. `clipboard_limit` in [the
+  settings](#settings) moves the limit, for a terminal that takes more.
+- **tmux needs `set-clipboard on`.** Its default, `external`, drops what a program copies without a word, so shoalctl asks tmux at each copy and refuses
+  one it would drop, naming the command that turns it on. zellij passes copies on as it comes.
+- **Rows are copied in the order they are drawn**, [sorted here](#sorting-the-rows-loaded) or not. As in an export, one deleted since is left out, and
+  edits staged are not in it, which is said.
+- **`INSERT`s need every field of the table.** A projection's rows, a total, or a value SHQL has no literal for is refused by name. A session that
+  may not write can copy them, since it writes nothing.
+
+Copied by hand on 2026-12-24 (jove) in tmux 3.6 and in zellij 0.45.1 inside it: 74,000 bytes of text came through each whole. The rows of three movies, deleted and then
+written again from their copied `INSERT`s, were the same rows. No terminal's own clipboard was read, only tmux's buffer.
 
 ### Importing rows
 
@@ -2288,6 +2319,8 @@ rows.
   where `shoaladm stats` moves it every second. What it has read is gone once it is closed.
 - [The mouse](#the-mouse) drags no selection, and a column's name has no menu. [A bucket's tree](#browsing-a-bucket) takes only the wheel. While
   the mouse is captured, the terminal selects text only with its own key held, often `Shift`.
+- [A copy](#copying-to-the-clipboard) is said once it is sent, since no terminal answers whether it took it. One with OSC 52 turned off drops it, and so does a tmux
+  this program is not itself inside, such as one you ssh out of, without `set-clipboard on`. A bucket's tree copies nothing.
 - [A sort](#sorting-the-rows-loaded) is by one column, and a new query's rows start unsorted. A time, an enum and a list are sorted as their
   text is.
 - [A selection's summary](#a-selected-columns-summary) has no least or greatest of a time or an enum, whose text need not sort as

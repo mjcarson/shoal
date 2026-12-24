@@ -322,6 +322,7 @@ fn every_key_handled_today_reaches_its_action() {
         (Context::DeletePreview, Enter, none, Action::SendPreviewed),
         (Context::DeletePreview, Esc, none, Action::ForgetPreview),
         (Context::Grid, Char('i'), none, Action::EditCell),
+        (Context::Grid, Char('y'), none, Action::CopyTsv),
         (Context::Grid, Enter, none, Action::EditCell),
         (Context::Grid, Char('u'), none, Action::UndoEdit),
         // the path of an export, asked for over rows and a tree
@@ -510,7 +511,7 @@ fn no_key_is_handled_outside_the_keymap() {
     assert_eq!(naming, ["keymap.rs", "password.rs"], "a key is handled outside the keymap");
 }
 
-/// An action has a name of its own and says what it does, and each preset binds every one
+/// An action has a name of its own and says what it does, and each preset binds every one but those a menu is for
 #[test]
 fn every_action_has_a_name_and_a_description() {
     let names: HashSet<_> = Action::ALL.iter().map(|action| action.name()).collect();
@@ -537,8 +538,13 @@ fn every_action_has_a_name_and_a_description() {
         let unbound: Vec<_> = Action::ALL
             .iter()
             .filter(|action| !bound.contains(action))
+            .copied()
             .collect();
-        assert!(unbound.is_empty(), "{preset:?} leaves {unbound:?} unbound");
+        // these are left to a cell's menu and the palette, which know them by the context they are of
+        assert_eq!(unbound, [Action::CopyCsv, Action::CopyJson, Action::CopyInserts], "{preset:?}");
+        for action in unbound {
+            assert_eq!(keymap.homes(action), [Context::Grid], "{preset:?} {action:?}");
+        }
     }
 }
 
@@ -924,6 +930,9 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                             == Shape::Cell
                     }
                     "Sort the rows loaded by this column, then reverse, then stop" => grid.sorted_by() == Some((0, false)),
+                    "Copy what is selected, as TSV" => {
+                        grid.note.as_ref().is_some_and(|note| !note.problem && note.text.contains("as TSV"))
+                    }
                     "List what can be done to the cell" => app.contexts() == [Context::Menu],
                     "Show the row whole beside the rows, or put it away" => grid.rows_as == RowsAs::Detail,
                     "Draw the column's values as a histogram, or put it away" => grid.rows_as == RowsAs::Histogram,

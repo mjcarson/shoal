@@ -96,7 +96,7 @@ pub struct Field {
 
 /// A value of a row, read out of the text it arrived as
 #[derive(Debug, PartialEq, Eq)]
-enum Cell {
+pub(crate) enum Cell {
     /// No value
     Null,
     /// Text
@@ -121,7 +121,7 @@ impl Field {
     /// # Arguments
     ///
     /// * `shown` - The text
-    fn read(&self, shown: &str) -> Cell {
+    pub(crate) fn read(&self, shown: &str) -> Cell {
         match self.written {
             Written::Text => Cell::Text(shown.to_owned()),
             Written::Number if shown == "NULL" => Cell::Null,
@@ -158,6 +158,20 @@ impl Field {
                 }
             }
         }
+    }
+
+    /// The value of a table's field to write it again with, or none where its text is no value its type takes
+    ///
+    /// # Arguments
+    ///
+    /// * `shown` - The text it arrived as
+    pub(crate) fn value(&self, shown: &str) -> Option<Value> {
+        let value = match read_debug(shown)? {
+            // an empty set and an empty map are written alike, so which it is goes by the field's type
+            Value::Object(map) if map.is_empty() && self.is_a_list() => Value::Array(Vec::new()),
+            value => value,
+        };
+        self.validator.is_none_or(|judge| judge(&value).is_ok()).then_some(value)
     }
 
     /// Whether this column's type takes a list and no map

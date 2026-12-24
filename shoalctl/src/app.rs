@@ -26,9 +26,10 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::AppEvent;
+use crate::clipboard::{Clipboard, CopyAs};
 use crate::components::{
     CompletionMenu, Cost, DeleteKeys, Drill, ErrorBar, ExportKeys, Folded, FoldedSlot, Found, Grid, HelpOverlay, HistorySearch, Hit, ListingState, Menu, Opened, Palette, PaletteAction, PaletteKeys, Preview, PreviewKeys, PromptKeys, QueryError, Reach, RowsAs, SaveKeys, SavePrompt, SavedKeys, SavedList, ScanRead, Sidebar, SidebarKeys, Sourced, Statement, StatsView, StatusBar, Tab, TabContent, TabKind,
-    TabQueryBar, TabSelector, TabState, UploadKeys,
+    TabQueryBar, TabSelector, TabState, UploadKeys, count,
 };
 use crate::guard::{Access, WriteKind};
 use crate::keymap::{Action, Chord, Context, Keymap, Late, Resolved, written};
@@ -221,6 +222,8 @@ pub struct App<S: QuerySupport + Send + Sync> {
     over: Option<Over>,
     /// How images are drawn in the terminal
     images: Images,
+    /// Where what is copied goes
+    clipboard: Clipboard,
     /// The objects being downloaded or deleted, the files being uploaded and the rows being exported, which are no tab's
     pub transfers: Transfers,
     /// What takes the answers the terminal still owes out of the keys, if it owes any
@@ -331,7 +334,7 @@ where
     /// * `settings` - The user's other settings
     pub fn with_session(session: Session<S>, settings: Settings) -> Self {
         // the log, the history and the session are opened by whoever opens the UI, as these say
-        let Settings { keymap, access, log_level: _, history: _, reads: _, node: _, skip_bad_rows } = settings;
+        let Settings { keymap, access, log_level: _, history: _, reads: _, node: _, skip_bad_rows, clipboard_limit: _ } = settings;
         // create the channel for app events we need to handle
         let (app_tx, app_rx) = kanal::unbounded_async::<AppEvent<S>>();
         // create the initial tab state so we can grab the first tab's UUID
@@ -381,6 +384,7 @@ where
             files: Files::default(),
             over: None,
             images: Images::default(),
+            clipboard: Clipboard::default(),
             transfers: Transfers::default(),
             leaving: false,
             late: None,
@@ -414,6 +418,17 @@ where
     pub fn editing_with(mut self, editor: Editor, stage: Box<dyn Stage>) -> Self {
         self.editor = editor;
         self.stage = stage;
+        self
+    }
+
+    /// Copy to a clipboard, which without this nothing reaches
+    ///
+    /// # Arguments
+    ///
+    /// * `clipboard` - The clipboard
+    #[must_use]
+    pub fn copying_to(mut self, clipboard: Clipboard) -> Self {
+        self.clipboard = clipboard;
         self
     }
 
@@ -1194,6 +1209,12 @@ where
                     }
                 }
             }
+            // copy what is selected to the user's clipboard
+            Action::CopyTsv | Action::CopyCsv | Action::CopyJson | Action::CopyInserts => {
+                if let Some(copy_as) = CopyAs::of(action) {
+                    self.copy(copy_as);
+                }
+            }
             // list what can be done to the cell under the cursor
             Action::OpenMenu => self.open_menu(None),
             // edit the cell under the cursor, if the session may write
@@ -1310,6 +1331,32 @@ where
                     self.tabs.act(action);
                 }
             }
+        }
+    }
+
+    /// Copy what is selected in the active tab's rows, saying under them what was sent or why nothing was
+    ///
+    /// # Arguments
+    ///
+    /// * `copy_as` - What to copy it as
+    fn copy(&mut self, copy_as: CopyAs) {
+        let export = self.key_of(Context::Grid, Action::Export);
+        let Some(tab) = self.tabs.get_active_mut() else { return };
+        let said = tab.copied(copy_as).and_then(|copied| {
+            let what = format!("{} as {}", copied.what, copy_as.name());
+            match self.clipboard.copy(&copied.text) {
+                Ok(()) => Ok(format!("copied {what}, {}", count(copied.text.len() as u64, "byte"))),
+                // a file takes what a terminal does not
+                Err(why) => {
+                    let instead = export.map(|key| format!("; {key} writes a file")).unwrap_or_default();
+                    Err(format!("{what} not copied: {why}{instead}"))
+                }
+            }
+        });
+        let Some(grid) = &mut tab.grid else { return };
+        match said {
+            Ok(said) => grid.say(said, false),
+            Err(why) => grid.say(why, true),
         }
     }
 

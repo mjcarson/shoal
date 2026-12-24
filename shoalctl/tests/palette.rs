@@ -295,7 +295,8 @@ fn state(app: &App<PaletteDbClient>) -> String {
         app.tabs.active,
     );
     for tab in &app.tabs.tabs {
-        let grid = tab.grid.as_ref().map(|grid| (grid.cursor(), format!("{:?} {:?}", grid.selection(), grid.sorted_by()), grid.rows_as));
+        let said = |grid: &Grid| format!("{:?} {:?} {:?}", grid.selection(), grid.sorted_by(), grid.note);
+        let grid = tab.grid.as_ref().map(|grid| (grid.cursor(), said(grid), grid.rows_as));
         let browser = tab.browser.as_ref().map(|browser| format!("{:?} {:?}", browser.under_cursor(), browser.picked()));
         state += &format!(
             "\n{:?} {:?} {:?} {} {grid:?} {browser:?} export {} form {} error {} runs {}",
@@ -349,9 +350,10 @@ async fn does_what_its_keys_do(keys: Preset) {
             let written = said.split(" (").next().unwrap_or_default();
             let bound = Context::ALL.iter().flat_map(|context| keymap.bindings(*context));
             let bound: Vec<_> = bound.filter(|(bound, _)| bound.description() == name).collect();
-            assert!(!written.is_empty(), "{at} has no keys");
             let first = written.split(" / ").next().unwrap_or_default();
-            assert!(bound.iter().any(|(_, keys)| keys.iter().any(|key| key == first)), "{at}: {said}");
+            // one with no keys anywhere is listed with none
+            assert_eq!(written.is_empty(), bound.is_empty(), "{at}: {said}");
+            assert!(bound.is_empty() || bound.iter().any(|(_, keys)| keys.iter().any(|key| key == first)), "{at}: {said}");
             if *idle || alike > 1 {
                 continue;
             }
@@ -382,7 +384,7 @@ async fn does_what_its_keys_do(keys: Preset) {
                 true => pressed.perform(*action),
                 false => first.split(' ').for_each(|key| press(&mut pressed, key)),
             }
-            assert_eq!(said.contains(" ("), taken || reach != Reach::Here, "{at}: {said}");
+            assert_eq!(said.contains(" ("), !bound.is_empty() && (taken || reach != Reach::Here), "{at}: {said}");
             assert_eq!(state(&chosen), state(&pressed), "{at} by {reach:?} and '{first}'");
         }
     }

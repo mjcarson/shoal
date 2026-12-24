@@ -274,7 +274,16 @@ fn menu(ui: &Session) -> Vec<Action> {
 #[tokio::test]
 async fn a_right_click_offers_what_fits_the_cell() {
     let writes = [Action::CopyRow, Action::DeleteRows];
-    let looks = [Action::SortColumn, Action::ToggleDetail, Action::ToggleHistogram, Action::ToggleRoute];
+    let looks = [
+        Action::SortColumn,
+        Action::CopyTsv,
+        Action::CopyCsv,
+        Action::CopyJson,
+        Action::CopyInserts,
+        Action::ToggleDetail,
+        Action::ToggleHistogram,
+        Action::ToggleRoute,
+    ];
     let cells: [(usize, &[Action]); 5] = [
         (ID, &[Action::GroupByColumn, Action::ReadPartition]),
         (TITLE, &[Action::FilterByValue, Action::CountByValue, Action::GroupByColumn]),
@@ -340,7 +349,8 @@ async fn a_menu_follows_what_was_done_to_the_rows() {
     ui.app.tabs.tabs[0].grid = Some(total);
     ui.drawn();
     ui.press(KeyCode::Char('m'));
-    assert_eq!(menu(&ui), [Action::SortColumn, Action::ToggleDetail]);
+    let copies = [Action::CopyTsv, Action::CopyCsv, Action::CopyJson];
+    assert_eq!(menu(&ui), [&[Action::SortColumn], &copies[..], &[Action::ToggleDetail]].concat());
 }
 
 /// What is chosen is done, by a click on it or by its keys, and a click anywhere else only closes the menu

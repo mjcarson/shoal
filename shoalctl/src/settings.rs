@@ -26,6 +26,7 @@ use shoaladm::config::Config;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::clipboard::ClipboardLimit;
 use crate::guard::{Access, WRITES_ACCENT};
 use crate::keymap::{Keymap, KeysConfig};
 use crate::history::HistoryCap;
@@ -46,6 +47,8 @@ struct Overrides {
     log_level: Option<LogLevel>,
     /// How many of the queries run are kept
     history: Option<HistoryCap>,
+    /// The longest sequence the terminal is sent to copy a selection, in bytes
+    clipboard_limit: Option<ClipboardLimit>,
     /// The level reads are served at: `one`, `quorum`, or `default` for each table's own
     level: Option<String>,
     /// The most rows a scan's page has
@@ -75,6 +78,8 @@ struct Section {
     log_level: Option<LogLevel>,
     /// How many of the queries run are kept
     history: Option<HistoryCap>,
+    /// The longest sequence the terminal is sent to copy a selection, in bytes
+    clipboard_limit: Option<ClipboardLimit>,
     /// The level reads are served at: `one`, `quorum`, or `default` for each table's own
     level: Option<String>,
     /// The most rows a scan's page has
@@ -110,6 +115,8 @@ pub struct Settings {
     pub log_level: LogLevel,
     /// How many of the queries run are kept
     pub history: HistoryCap,
+    /// The longest sequence the terminal is sent to copy a selection
+    pub clipboard_limit: ClipboardLimit,
     /// How the session's statements are read until a `SET` says otherwise
     pub reads: Reads,
     /// The one member the session begins pinned to, by its id or its address
@@ -166,6 +173,7 @@ impl SettingsFile {
             accent: section.accent,
             log_level: section.log_level,
             history: section.history,
+            clipboard_limit: section.clipboard_limit,
             level: section.level,
             page: section.page,
             copies: section.copies,
@@ -288,6 +296,8 @@ impl Settings {
         let log_level = layers.iter().rev().find_map(|(_, layer)| layer.log_level);
         // and so does the last that says how many queries are kept
         let history = layers.iter().rev().find_map(|(_, layer)| layer.history);
+        // and the last that says how much a terminal is sent to copy
+        let clipboard_limit = layers.iter().rev().find_map(|(_, layer)| layer.clipboard_limit);
         // how the session reads: each checked in every layer that gives it, the last deciding
         let reads = Reads {
             level: last(layers, "level", |layer| layer.level.as_deref(), read_level)?,
@@ -304,6 +314,7 @@ impl Settings {
             access,
             log_level: log_level.unwrap_or_default(),
             history: history.unwrap_or_default(),
+            clipboard_limit: clipboard_limit.unwrap_or_default(),
             reads,
             // any member is none in particular
             node: node.filter(|name| !name.eq_ignore_ascii_case("any")),
