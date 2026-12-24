@@ -168,7 +168,7 @@ impl Progress {
 ///
 /// * `many` - How many
 /// * `what` - What one of them is
-pub(super) fn count(many: u64, what: &str) -> String {
+pub(crate) fn count(many: u64, what: &str) -> String {
     let s = if many == 1 { "" } else { "s" };
     format!("{} {what}{s}", grouped(many))
 }
@@ -178,7 +178,7 @@ pub(super) fn count(many: u64, what: &str) -> String {
 /// # Arguments
 ///
 /// * `number` - The number
-pub(super) fn grouped(number: u64) -> String {
+pub(crate) fn grouped(number: u64) -> String {
     let digits = number.to_string();
     let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
     for (at, digit) in digits.chars().enumerate() {

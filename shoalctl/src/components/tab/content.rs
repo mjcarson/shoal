@@ -5,7 +5,7 @@
 
 use ratatui::{
     Frame,
-    layout::Rect,
+    layout::{Constraint, Layout, Rect},
     style::{Color, Style},
     text::Line,
     widgets::{Block, Borders, Paragraph, Wrap},
@@ -14,7 +14,7 @@ use shoal::shared::queries::parser::{ParsedInsert, ParsedWrite};
 use shoal::traits::QuerySupport;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::Tab;
+use super::{ExportPrompt, Tab};
 
 /// Fold a line to a width, after a space where there is one to fold after
 ///
@@ -128,6 +128,14 @@ impl TabContent {
             }
             // the title says whose the rows are, and what the tab is waiting for
             let (title, paging) = (tab.title(), tab.paging());
+            // where its rows are exported to is typed under them
+            let mut area = area;
+            if let Some(prompt) = &tab.export_prompt {
+                let heights = [Constraint::Fill(1), Constraint::Length(ExportPrompt::HEIGHT)];
+                let [rows, under] = Layout::vertical(heights).areas(area);
+                prompt.draw(frame, under);
+                area = rows;
+            }
             // an answer's rows are drawn as a grid of cells
             if let Some(grid) = &mut tab.grid {
                 grid.draw(frame, area, &title, &paging, &tab.scan.progress, self.border);

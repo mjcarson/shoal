@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::AppEvent;
 use crate::components::{
-    CompletionMenu, DeleteKeys, Drill, ErrorBar, Folded, FoldedSlot, HelpOverlay, HistorySearch, ListingState, Opened, Preview, PreviewKeys, PromptKeys, QueryError, RowsAs, SaveKeys, SavePrompt, SavedKeys, SavedList, ScanRead, Sidebar, SidebarKeys, Statement, StatusBar, Tab, TabContent, TabKind,
+    CompletionMenu, DeleteKeys, Drill, ErrorBar, ExportKeys, Folded, FoldedSlot, HelpOverlay, HistorySearch, ListingState, Opened, Preview, PreviewKeys, PromptKeys, QueryError, RowsAs, SaveKeys, SavePrompt, SavedKeys, SavedList, ScanRead, Sidebar, SidebarKeys, Statement, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState, UploadKeys,
 };
 use crate::guard::{Access, WriteKind};
@@ -195,7 +195,7 @@ pub struct App<S: QuerySupport + Send + Sync> {
     over: Option<Over>,
     /// How images are drawn in the terminal
     images: Images,
-    /// The objects being downloaded or deleted and the files being uploaded, which are no tab's
+    /// The objects being downloaded or deleted, the files being uploaded and the rows being exported, which are no tab's
     pub transfers: Transfers,
     /// What takes the answers the terminal still owes out of the keys, if it owes any
     late: Option<Late>,
@@ -784,6 +784,11 @@ where
             prompt.type_char(c);
             return;
         }
+        // or of an export
+        if let Some(prompt) = &mut tab.export_prompt {
+            prompt.type_char(c);
+            return;
+        }
         // or the cell being edited, which the query box's focus closes
         match tab.grid.as_mut().and_then(|grid| grid.editor.as_mut()) {
             Some(editor) => editor.typed_mut().type_char(c),
@@ -826,6 +831,8 @@ where
         } else if tab.is_some_and(Tab::prompting) {
             // and so does the path of a download
             contexts.push(Context::Download);
+        } else if tab.is_some_and(|tab| tab.export_prompt.is_some()) {
+            contexts.push(Context::Export);
         } else if tab.is_some_and(Tab::uploading_from) {
             contexts.push(Context::Upload);
         } else if tab.is_some_and(Tab::previewing_upload) {
@@ -921,6 +928,33 @@ where
                 if let Some(browser) = self.tabs.get_active_mut().and_then(|tab| tab.browser.as_mut()) {
                     browser.prompt = None;
                 }
+            }
+            // ask where to export the rows or the bucket shown, then export them
+            Action::Export => {
+                let keys = ExportKeys {
+                    start: self.key_of(Context::Export, Action::StartExport),
+                    close: self.key_of(Context::Export, Action::CloseExport),
+                    replace: self.key_of(Context::Export, Action::ToggleReplace),
+                    format: self.key_of(Context::Export, Action::NextFormat),
+                };
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.ask_export(keys);
+                }
+            }
+            Action::StartExport => {
+                if let Some(export) = self.tabs.get_active_mut().and_then(Tab::take_export) {
+                    self.transfers.export(&self.shoal, &self.app_tx, export);
+                }
+            }
+            Action::CloseExport => {
+                if let Some(tab) = self.tabs.get_active_mut() {
+                    tab.export_prompt = None;
+                }
+            }
+            // with nothing over the rows to drop, the exports that ended are what is put away
+            Action::ClearSelection if self.tabs.get_active().is_some_and(Tab::nothing_to_drop) => {
+                self.tabs.act(action);
+                self.transfers.clear_ended();
             }
             // ask what to upload into the directory shown, then preview its files
             Action::Upload => {
@@ -1088,14 +1122,20 @@ where
         }
     }
 
-    /// Stop what was asked for last: what the active tab is running, or the latest download, upload or delete
+    /// Stop what was asked for last: what the active tab is running, or the latest download, upload, delete or export
     ///
     /// Over a bucket's tree a transfer was asked for after the listing it is from, so it is stopped before that, and an
-    /// object being read before either. No other tab shows the transfers, so what it runs itself is stopped first.
+    /// object being read before either. Over rows it is the same of an export, once the tab waits for nothing: a scan that
+    /// stands until its reader moves on was asked for before it. Any other tab stops what it runs itself first.
     fn cancel(&mut self) {
         if let Some(tab) = self.tabs.get_active_mut() {
             let browsing = tab.browser.is_some() && tab.form.is_none() && tab.waiting().is_none();
             if browsing && (tab.stop_preview() || self.transfers.cancel_latest()) {
+                return;
+            }
+            // the panel under the rows says that this stops the latest, and there is one while any export is listed
+            let resting = tab.grid.is_some() && tab.form.is_none() && tab.elapsed().is_none();
+            if resting && self.transfers.exports() && self.transfers.cancel_latest() {
                 return;
             }
             if tab.cancel() {
@@ -1375,6 +1415,7 @@ where
     fn put_away(&mut self) {
         if let Some(tab) = self.tabs.get_active_mut() {
             tab.rows_preview = None;
+            tab.export_prompt = None;
             if let Some(browser) = &mut tab.browser {
                 browser.prompt = None;
                 browser.upload_prompt = None;
@@ -1797,15 +1838,20 @@ where
                 Some(PaneKind::Content(tab_id)) => {
                     let tab_id = *tab_id;
                     let mut area = snap.rect;
-                    // the transfers are under a bucket's tree, whichever tree they are from
-                    let browsing = |tab: &Tab<S>| tab.id == tab_id && tab.browser.is_some();
-                    if self.tabs.tabs.iter().any(browsing) {
+                    // the transfers are under a bucket's tree, whichever tree they are from, and under rows while one is an export
+                    let exports = self.transfers.exports();
+                    let shows = |tab: &Tab<S>| tab.browser.is_some() || (exports && tab.grid.is_some());
+                    let under = self.tabs.tabs.iter().find(|tab| tab.id == tab_id && shows(tab));
+                    if let Some(over_rows) = under.map(|tab| tab.grid.is_some()) {
                         let height = self.transfers.height(area);
                         let [tree, under] =
                             Layout::vertical([Constraint::Fill(1), Constraint::Length(height)]).areas(area);
                         if height > 0 {
                             let cancel = self.key_of(Context::Normal, Action::Cancel);
-                            let clear = self.bucket_key(Action::ClosePreview);
+                            let clear = match over_rows {
+                                true => self.key_of(Context::Grid, Action::ClearSelection),
+                                false => self.bucket_key(Action::ClosePreview),
+                            };
                             self.transfers.draw(frame, under, cancel.as_deref(), clear.as_deref());
                         }
                         area = tree;

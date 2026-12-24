@@ -50,6 +50,10 @@ shoaladm = { version = "0.1.0", path = "../shoaladm" }
 deepsize2 = { workspace = true }
 kanal = { workspace = true }
 
+[dev-dependencies]
+# reads back what an export wrote as CSV, as another program would
+csv = "1"
+
 [target.'cfg(unix)'.dependencies]
 # asks the terminal its name, which the drawing crate never does
 rustix = { version = "1", features = ["event", "stdio"] }

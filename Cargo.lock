@@ -6043,6 +6043,7 @@ dependencies = [
  "clap",
  "color-eyre",
  "crossterm",
+ "csv",
  "deepsize2",
  "futures",
  "image",

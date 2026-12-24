@@ -2482,6 +2482,12 @@ cargo test --release -p shoalctl --test history the_time -- --ignored --nocaptur
 # a query edited (2026-12-23): in a stub editor and taken back, over several lines, by word, and undone. No test has a real
 # terminal, so after a change to what reads or gives up the terminal, drive `EDITOR=vim` by hand in tmux and type fast in it
 cargo test -p shoalctl --test editor
+# rows exported to files (2026-12-24): the writer of each format, whose rows they are and what is left by one that does not end, over
+# `shoalctl/tests/shelf/mod.rs`, a stub node that makes a table's pages; what 100,000 rows hold, in a binary of its own; and on a node
+cargo test -p shoalctl --lib exports
+cargo test -p shoalctl --test exports
+cargo test -p shoalctl --test exports_memory -- --nocapture   # prints the bytes held
+cargo test -p tmdb-dataset --test shoalctl_exports
 # saved queries (2026-12-23): a user's own and a project's, run, saved and deleted, those that no longer parse, and their files
 cargo test -p shoalctl --test saved
 cargo test -p shoal-proto --features shql-complete,chrono --lib time::types

@@ -34,6 +34,7 @@ use uuid::Uuid;
 use crate::AppEvent;
 use crate::app::{QueryResult, write_failure};
 use crate::components::sidebar::Opened;
+use crate::exports::{Export, Field, Source};
 use crate::guard::{self, Access, Step, WriteKind};
 use crate::history::{self, Ended, History, How};
 use crate::images::{Drawn, Images};
@@ -52,6 +53,7 @@ mod download;
 mod drill;
 mod edits;
 mod error;
+mod export;
 mod form;
 mod grid;
 mod histogram;
@@ -83,6 +85,7 @@ pub use download::{DownloadPrompt, Picked, PickedObject, PromptKeys};
 pub use drill::Drill;
 pub use edits::{CellEditor, Edit, EditOutcome, EditState, EditedRow, Edits, read_debug, select_row};
 pub use error::{ErrorBar, QueryError};
+pub use export::{ExportKeys, ExportPrompt};
 pub use form::{Form, FormField};
 pub use grid::{COLUMN_CAP, CellKind, Column, End, Grid, Note, Paging, SCAN_VIEW_ROWS, SelectedRow, Selection, Shape, Written};
 pub use histogram::{Bar, Histogram, Rest};
@@ -100,6 +103,7 @@ pub use upload::{UploadKeys, UploadPreview, UploadPrompt};
 pub use value::ValueEditor;
 pub(crate) use browser::{counted, cut_start};
 pub(crate) use preview::refusal;
+pub(crate) use progress::{count, grouped};
 pub(crate) use running::{spinner, time as time_taken};
 pub(crate) use typed::path_typed;
 use typed::{word_after, word_before};
@@ -555,7 +559,7 @@ const FOLD_PER_DRAW: u32 = 4;
 /// # Arguments
 ///
 /// * `key` - The group's value
-fn written_key(key: &GroupKey) -> String {
+pub(crate) fn written_key(key: &GroupKey) -> String {
     match key {
         GroupKey::Null => "None".to_owned(),
         GroupKey::Text(text) => format!("{text:?}"),
@@ -1046,6 +1050,10 @@ where
     }
 }
 
+/// How long an answer's rows are exported as they are shown, after which its statement is run again for them, as decided with
+/// the user (2026-12-23)
+pub const FRESH: Duration = Duration::from_secs(10 * 60);
+
 /// What a scan's or a listing's first page will be shown in, once it comes
 #[derive(Debug, Clone)]
 enum Opening {
@@ -1120,6 +1128,10 @@ pub struct Tab<S: QuerySupport> {
     run: Option<Run>,
     /// What happened to this tab's queries that the history has yet to be told
     ran: Vec<history::Event>,
+    /// The query of the box that was run last, which the rows shown next answer
+    asked: Option<String>,
+    /// The path the rows or the bucket shown are exported to, while it is being typed
+    pub export_prompt: Option<ExportPrompt>,
     /// The query of the history that the box holds, until it is edited
     recalled: Option<Recalled>,
     /// The text to display where there are no rows: a message, or a cluster tab's frames
@@ -1177,7 +1189,12 @@ impl<S: QuerySupport> Tab<S> {
     /// * `grid` - The grid
     fn put_up(&mut self, mut grid: Grid) {
         grid.show_as(self.rows_as);
+        // what they answer is what is run again to export them
+        grid.statement.clone_from(&self.asked);
+        grid.answered = Instant::now();
         self.grid = Some(grid);
+        // a path half typed was for the rows before
+        self.export_prompt = None;
     }
 
     /// Show rows some way here, or as cells alone where they are shown that way already
@@ -1217,6 +1234,7 @@ impl<S: QuerySupport> Tab<S> {
     pub fn show_text(&mut self, text: String) {
         self.end_run(How::Done);
         self.grid = None;
+        self.export_prompt = None;
         self.browser = None;
         self.opening = None;
         self.waiting = false;
@@ -1296,6 +1314,7 @@ impl<S: QuerySupport> Tab<S> {
         if let Some(Opening::Bucket(opened)) = self.opening.take() {
             self.browser = Some(opened);
             self.grid = None;
+            self.export_prompt = None;
         }
         self.waiting = false;
         self.scan.pages += 1;
@@ -1526,6 +1545,7 @@ impl<S: QuerySupport> Tab<S> {
     fn begin_run(&mut self) {
         let id = Uuid::new_v4();
         let query = self.query.trim().to_owned();
+        self.asked = Some(query.clone());
         self.ran.push(history::Event::Started { id, at: history::now(), query });
         self.run = Some(Run { id, rows: None, waited: Duration::ZERO });
         // one that was recalled is the newest now, so the one before it is looked for from there
@@ -1931,6 +1951,91 @@ impl<S: QuerySupport> Tab<S> {
         }
     }
 
+    /// Whether the rows shown are the whole of an answer that came lately, and so are exported as they are
+    fn fresh(&self) -> bool {
+        let Some(grid) = &self.grid else { return false };
+        // a scan's rows are only those its grid still has, and a total is whole only once it is of the whole table
+        let whole = match self.paging() {
+            Paging::Whole => true,
+            Paging::Ended(End::Done) => grid.is_total(),
+            _ => false,
+        };
+        whole && grid.answered.elapsed() <= FRESH
+    }
+
+    /// Ask where the rows shown go, or the listing of the bucket shown, if there is either
+    ///
+    /// # Arguments
+    ///
+    /// * `keys` - The keys the prompt names
+    pub fn ask_export(&mut self, keys: ExportKeys) {
+        if let Some(browser) = &self.browser {
+            let from = "the whole bucket is listed again, whichever directory is shown".to_owned();
+            self.export_prompt = Some(ExportPrompt::new(Some(browser.name()), from, keys));
+            return;
+        }
+        let Some(grid) = &self.grid else { return };
+        let mut from = match (self.fresh(), &grid.statement) {
+            (true, _) => "the rows shown are written".to_owned(),
+            (false, Some(statement)) => {
+                // a query of several lines is said in one
+                format!("run again to its end: {}", statement.split_whitespace().collect::<Vec<_>>().join(" "))
+            }
+            (false, None) => "what these rows answered is not known, so they cannot be read again".to_owned(),
+        };
+        if !grid.edits.is_empty() {
+            from = format!("the edits staged are left out; {from}");
+        }
+        self.export_prompt = Some(ExportPrompt::new(grid.table.as_deref(), from, keys));
+    }
+
+    /// Take the export whose path was typed, or nothing where it cannot be started, which is said
+    pub(crate) fn take_export(&mut self) -> Option<Export<S>> {
+        let (path, format, replace) = self.export_prompt.as_mut()?.target()?;
+        match self.export_source() {
+            Ok((source, fields)) => {
+                self.export_prompt = None;
+                Some(Export { source, fields, path, format, replace })
+            }
+            Err(why) => {
+                self.export_prompt.as_mut()?.refuse(why);
+                None
+            }
+        }
+    }
+
+    /// Where the rows of what is shown come from, and their columns
+    ///
+    /// # Errors
+    ///
+    /// When there are none, or their statement cannot be run again.
+    fn export_source(&self) -> Result<(Source<S>, Vec<Field>), String> {
+        // each column, and what judges its values where it is a table's field
+        let fields = |grid: &Grid| -> Vec<Field> {
+            let judge = |name: &str| S::table_field_validator(grid.table.as_deref()?, name);
+            let columns = grid.columns.iter();
+            columns.map(|it| Field { name: it.name.clone(), written: it.written, validator: judge(&it.name) }).collect()
+        };
+        if let Some(browser) = &self.browser {
+            return Ok((Source::again(&format!("LIST {}", browser.name()))?, fields(&Grid::of_listing())));
+        }
+        let grid = self.grid.as_ref().ok_or("there are no rows to export")?;
+        if self.fresh() {
+            // a row that was deleted since is still drawn, and is no row any more
+            let numbered = (grid.first()..).zip(&grid.rows);
+            let rows = numbered.filter(|(number, _)| !grid.deletes.deleted(*number)).map(|(_, row)| row.clone()).collect();
+            return Ok((Source::Held(rows), fields(grid)));
+        }
+        let statement = grid.statement.as_deref().ok_or("what these rows answered is not known, so they cannot be read again")?;
+        Ok((Source::again(statement)?, fields(grid)))
+    }
+
+    /// Whether `Esc` over the rows has neither a selection to drop nor another way of showing them to leave
+    #[must_use]
+    pub fn nothing_to_drop(&self) -> bool {
+        self.rows_as == RowsAs::Grid && self.grid.as_ref().is_some_and(|grid| !grid.selects())
+    }
+
     /// How long this tab has waited for the answer, the total or the page it is running for, if it is
     ///
     /// A scan whose reader has yet to ask for its next page is waited for by nobody.
@@ -2078,6 +2183,9 @@ impl<S: QuerySupport> Tab<S> {
         if done {
             self.answered();
             self.end_run(How::Done);
+            if let Some(grid) = &mut self.grid {
+                grid.answered = Instant::now();
+            }
         }
     }
 
@@ -2325,8 +2433,13 @@ impl<S: QuerySupport> Tab<S> {
         match outcome {
             EditOutcome::Read { headers, values } => {
                 let headers: Vec<&str> = headers.iter().map(String::as_str).collect();
+                // no query of the box's is what this row answers, but the read of it by its key
+                self.asked = None;
                 self.show_rows(&table, &headers, vec![values]);
                 if let Some(grid) = &mut self.grid {
+                    let columns = S::table_columns(&table).unwrap_or_default();
+                    let row = shown_row::<S>(grid, grid.first(), &table, &columns);
+                    grid.statement = row.ok().map(|row| select_row(&table, &row.key));
                     grid.say(said, false);
                 }
             }
@@ -2504,6 +2617,8 @@ where
             writing: None,
             run: None,
             ran: Vec::new(),
+            asked: None,
+            export_prompt: None,
             recalled: None,
             content: String::new(),
             error: None,
@@ -3938,6 +4053,10 @@ where
         if let Some(tab) = self.get_active_mut() {
             // a cell being edited takes what is done to text before the query box does
             if tab.edit_text(action) {
+                return true;
+            }
+            // and so does the path of an export
+            if tab.export_prompt.as_mut().is_some_and(|prompt| prompt.edit(action)) {
                 return true;
             }
             // whatever was said under the rows was of what was done before this

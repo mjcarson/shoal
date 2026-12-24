@@ -173,7 +173,7 @@ Terminal input, query results and the cluster tab's frames and outcomes arrive o
 Queries run as background tokio tasks and post results back tagged with the tab's `Uuid`, and with the query's own
 flag, so an answer to a query the tab has since replaced is dropped. While one runs, the rows before it stay up under
 ~~`Results (reading Movie...)`~~ `Results (reading Movie... ⠙ 3.2s)`. `Tick` is sent only while something runs, to
-[draw that time again](#what-a-tab-is-running) or the progress of a [download](#downloading-objects), an [upload](#uploading-objects) or a [delete of objects](#deleting-objects), while [the log](#the-log) is on screen, whose lines come with no event, or until kitty has [painted an image](#images). A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
+[draw that time again](#what-a-tab-is-running) or the progress of a [download](#downloading-objects), an [upload](#uploading-objects), a [delete of objects](#deleting-objects) or an [export](#exporting-rows), while [the log](#the-log) is on screen, whose lines come with no event, or until kitty has [painted an image](#images). A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
 (`shoalctl/src/tasks.rs`).
 
 Panes are managed by `ratatui-hypertile`, giving a tiling layout with multiple independent
@@ -255,7 +255,7 @@ background is seen:
 
 **`Ctrl-c` cancels it**, from the query box, the results or insert mode ([`Tab::cancel`](code:shoalctl/src/components/tab.rs::Tab::cancel)). An open
 completion menu takes the first `Ctrl-c` to close. It never quits, and ~~does nothing in a tab that runs nothing~~ in a tab that
-runs nothing it cancels the latest [download](#downloading-objects), or does nothing if there is none.
+runs nothing it cancels the latest [download](#downloading-objects) or [export](#exporting-rows), or does nothing if there is none.
 
 - **The node stops too.** The task that waits is ended where it is ([`ScanView::stop`](code:shoalctl/src/components/tab.rs::ScanView::stop)), which drops its query or its scan, and
   the client sends a `Cancel` for each query and page still owed ([F75](../features/client-cancel.md)). Closing the tab
@@ -269,6 +269,8 @@ runs nothing it cancels the latest [download](#downloading-objects), or does not
 - **An object being read is cancelled first**, ~~and the listing of its bucket by the next `Ctrl-c`~~ then the latest
   [download](#downloading-objects), [upload](#uploading-objects) or [delete](#deleting-objects), then the listing of its bucket, a `Ctrl-c` each
   ([Previewing an object](#previewing-an-object)).
+- **An export is cancelled before the scan it is of**, if that scan is only waiting for you. A page being waited for is
+  cancelled first.
 - **A cluster tab's operation is not cancelled.** It is a write, and a cancel never stops a write.
 - **Nor is an `INSERT`, `UPDATE` or `DELETE`.** `Ctrl-c` stops waiting for it and says it may still be applied. A write
   already entered is sent even if its tab is closed, and until it answers `Enter` is refused. The same goes for
@@ -457,7 +459,7 @@ the only file that names a key.
 - while [the saved queries](#saved-queries) are listed: `saved` alone, and while one is given its name: `save_query` alone;
 - while a cell is edited: `cell_edit`;
 - while a row to insert is filled in, outside the query box: `form`;
-- while the path of a [download](#downloading-objects) is typed: `download`, and of an [upload](#uploading-objects): `upload`;
+- while the path of a [download](#downloading-objects) is typed: `download`, of an [upload](#uploading-objects): `upload`, and of an [export](#exporting-rows): `export`;
 - while the files of an upload are previewed: `upload_preview`, then `normal`;
 - while the objects of a [delete](#deleting-objects) are previewed: `delete_preview`, then `normal`;
 - while the edits, the deletes or the insert of a tab's rows are previewed: `edit_preview`, then `normal`;
@@ -507,6 +509,7 @@ Over an answer's rows, these move the cursor further than a cell, or show a row 
 | `r` / `R` | `Space i` / `Space x` | [Show the row whole](#a-row-shown-whole) beside the rows, or every row so |
 | `H` | `Space h` | [Draw the column's values as a histogram](#a-columns-histogram) beside the rows |
 | `J` / `K` | `Alt-Down` / `Alt-Up` | Scroll what those show by half a screen |
+| `E` | `Ctrl-e` | [Export the rows](#exporting-rows) to a file, or a bucket's listing over its tree |
 | `G` / `g e` | `Ctrl-End` | To the last row held, asking a running scan for [its next page](#paging-a-scan) and going on to the end of that |
 | `g g` | `Ctrl-Home` | To the first row held |
 
@@ -521,11 +524,11 @@ And these select. Vim's are Helix's ([`Grid::select`](code:shoalctl/src/componen
 | `%` | `Ctrl-a` | Select every row held |
 | `;` | `Space d` | Drop the selection to the cursor |
 | `Alt-;` | `Space e` | Swap the end of the selection that moves |
-| `Esc` | `Esc` | Leave select mode and drop the selection, or with none go back to [the cells alone](#a-row-shown-whole) |
+| `Esc` | `Esc` | Leave select mode and drop the selection, or with none go back to [the cells alone](#a-row-shown-whole), then clear the [exports](#exporting-rows) that ended |
 
 What is selected is [summed](#a-selected-columns-summary) in the status bar.
 
-Over a bucket's tree the keys are [its own](#browsing-a-bucket), and so are those of [a download's path](#downloading-objects)
+Over a bucket's tree the keys are [its own](#browsing-a-bucket), and so are those of [a download's path](#downloading-objects), [an export's](#exporting-rows)
 and of [the schema's sidebar](#the-schemas-sidebar).
 
 And these ask [the query a value implies](#from-a-value-to-a-query), in a tab of its own:
@@ -957,7 +960,7 @@ locating a partition, so ~~there is no way to express a full scan~~ a `SELECT` c
 scan; `SCAN Movie` does, as a statement of its own ([F146](../features/shql-scan.md)), shown a page
 at a time: ~~move the cursor down past the last row, or scroll to it, for the next page~~ the next page is asked for as the
 cursor or the view comes [within a screen of the last row](#paging-a-scan), since 2026-12-23. The tab keeps the latest
-10,000 rows, the line under them saying how many earlier ones it let go
+10,000 rows, the line under them saying how many earlier ones it let go, and an [export](#exporting-rows) writes them all
 ([O177](../appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page)),
 and any view scrolls to its last line however long it is ([item 480](../appendix/resolved/long-views-scroll-to-their-end.md)). `SELECT * FROM Movie` and
 `SELECT * FROM Movie WHERE title = 'Fight Club'` are both errors — the second parses fine and
@@ -1129,6 +1132,66 @@ answer with no rows in it, is still scrolled by its lines.
   rows](#inserting-and-deleting-rows)).
 - **A scan's next page is asked for once**, however often the cursor is sent past the last row before it
   comes. The rows of the query before stay up, the title saying what is being read, until its first page.
+
+### Exporting rows
+
+Since 2026-12-24 `E` (`Ctrl-e` in the plain preset) over an answer's rows or a bucket's tree writes them to a file, as CSV, JSON or
+newline-delimited JSON ([`Transfers::export`](code:shoalctl/src/exports.rs::Transfers::export)). It asks where to, and lists what is
+running or has ended under the rows:
+
+```text
+┌Export Movie to───────────────────────────────────────────────────────────────────┐
+│./Movie.ndjson                                                                    │
+│run again to its end: SCAN Movie                                                  │
+│a file there is refused, ctrl-r replaces it                                       │
+│enter exports, tab changes the format, esc closes                                 │
+└──────────────────────────────────────────────────────────────────────────────────┘
+┌Transfers (ctrl-c cancels the latest)─────────────────────────────────────────────┐
+│⠸ ./Movie.ndjson  35,000 rows, 17.2 MiB, 34% read, 26,676 rows/s                  │
+└──────────────────────────────────────────────────────────────────────────────────┘
+```
+
+While the path is typed, in both presets:
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Export |
+| `Tab` | The next format, changing the path's extension |
+| `Ctrl-r` | Replace a file that is there, or refuse to again |
+| `Esc` / `Ctrl-c` | Close it, and export nothing |
+| `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
+
+**The path's extension is the format**: `.csv`, `.json`, and `.ndjson` or `.jsonl`. Any other is refused.
+
+- **A scan is run again to its end**, so the 10,000 rows its grid keeps do not cut it. So are a `LIST` and an ordered `SCAN`, each held
+  to its own `LIMIT`. It is the statement that was run, whatever the query box holds by now.
+- **An answer that came whole is written as it is shown for ten minutes**, and run again after
+  ([`FRESH`](code:shoalctl/src/components/tab.rs::FRESH)): a `SELECT`'s rows and an aggregate's finished total. The prompt says which. Rows deleted
+  since are left out, and staged edits are not in the file. A `SELECT` that finds no row when it is run again writes no file.
+- **Over a bucket's tree it is the whole bucket's listing**, a row an object, whichever directory is shown.
+- **It is never held whole.** A page is written before the next is asked for. 100,000 rows held at most 0.9 MB at once, as 10,000 did, in a
+  test whose node is in the same process.
+- **A file is at its path only once every row is in it.** Until then it is a `.shoalctl-*.part` beside it, which a cancel, a refusal
+  and quitting remove. A file that is there is refused before anything is read, unless `Ctrl-r` said to replace it.
+- **It outlives its tab and its query**, and the status bar counts those running, in every tab. `Esc` over the rows clears those that
+  ended.
+- **It is a read**, so a [session that may not write](#a-session-that-may-not-write) can do it, with the `scan` grant for a scan.
+
+What a value is written as ([`RowWriter`](code:shoalctl/src/exports.rs::RowWriter)):
+
+| Value | CSV | JSON and NDJSON |
+| --- | --- | --- |
+| A string | Itself, quoted if it has a comma, a quote or a line's end, its quotes doubled | A string |
+| A number or a bool | Its text | The same, an integer in full however large |
+| No value | Nothing between the commas | `null` |
+| An empty string | `""` | `""` |
+| A list, a set or a map | Its JSON, quoted as a string is | An array or an object |
+| Anything else, such as a struct | Its debug text | A string of its debug text |
+
+CSV begins with a line of the columns' names. JSON is one array with a row a line, and NDJSON a row a line. A name that comes twice has ` (2)` after it
+the second time.
+
+A hundred thousand movies, 49.2 MiB as NDJSON, took 3.6 s (jove, 2026-12-24, two runs by hand, the node and the UI in one debug build).
 
 ### A row shown whole
 
@@ -1747,8 +1810,8 @@ of its own since 2026-12-23, and the query bar is edited by focusing it.
 There are two doctests — the crate-level example (`lib.rs`), which is compile-only (`no_run`),
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
-render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ 14, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, and `log.rs`, 7. None of them needs a server
+render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -1797,6 +1860,8 @@ rows.
   it does.
 - [A histogram](#a-columns-histogram) puts only numbers in buckets: a time is drawn by its most common values, as a string is. Its bars
   are linear, with no logarithmic scale for a column whose values are mostly in one bucket.
+- [An export](#exporting-rows) of a scan is no snapshot: a row written while it runs may be in it or not. A count by group is held whole
+  while it is folded, as it is on the screen. An ordered scan's has no percent. Nothing reads such a file back in.
 - [A download](#downloading-objects) is one task, so its checksums take one core at most. Its files are not synced to disk
   before it says they are done, and a shoalctl that is killed leaves its `.part` files. An object's content type, metadata and
   times are not kept with its file.

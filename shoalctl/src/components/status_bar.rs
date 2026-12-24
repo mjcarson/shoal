@@ -95,7 +95,7 @@ impl StatusBar {
     /// * `area` - The area to render the status bar in
     /// * `mode` - The current application mode
     /// * `summary` - What the selected rows of the active tab come to, if any are
-    /// * `transfers` - What to say of the downloads, uploads and deletes that are running, if any is
+    /// * `transfers` - What to say of the downloads, uploads, deletes and exports that are running, if any is
     pub fn render(&self, frame: &mut Frame, area: Rect, mode: Mode, summary: Option<String>, transfers: Option<String>) {
         // build the status line
         let mut spans = self.opening(mode);

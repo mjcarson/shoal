@@ -247,6 +247,10 @@ pub struct Grid {
     counts: Option<usize>,
     /// The table the rows are of, if they are a table's
     pub table: Option<String>,
+    /// The statement the rows answer, if one that can be run again does
+    pub statement: Option<String>,
+    /// When the rows came, or the total they are was final, which how old they are is told by
+    pub answered: Instant,
     /// The `LIMIT` of the statement the rows answer, if it had one
     pub limit: Option<u64>,
     /// The edits staged on the rows, drawn over them
@@ -296,6 +300,8 @@ impl Grid {
             charted: 0,
             counts: None,
             table: None,
+            statement: None,
+            answered: Instant::now(),
             limit: None,
             edits: Edits::default(),
             deletes: Deletes::default(),
@@ -474,6 +480,18 @@ impl Grid {
         self.rows.clear();
         self.push(rows);
         self.groups = Some(groups);
+    }
+
+    /// Whether its rows are an aggregate's total
+    #[must_use]
+    pub fn is_total(&self) -> bool {
+        self.total
+    }
+
+    /// Whether more than the cell under the cursor is selected, or would be by moving
+    #[must_use]
+    pub fn selects(&self) -> bool {
+        self.selecting || self.shape != Shape::Cell
     }
 
     /// The number of the first row held
@@ -972,7 +990,7 @@ impl Grid {
 
     /// Leave select mode and drop the selection, returning whether there was either
     pub fn clear_selection(&mut self) -> bool {
-        let had = self.selecting || self.shape != Shape::Cell;
+        let had = self.selects();
         self.selecting = false;
         self.collapse();
         had

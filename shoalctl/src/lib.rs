@@ -59,6 +59,7 @@ pub mod cli;
 pub mod components;
 pub mod deletes;
 pub mod downloads;
+pub mod exports;
 pub mod editor;
 pub mod figures;
 mod files;
@@ -198,7 +199,7 @@ pub enum AppEvent<S: QuerySupport> {
         /// What came of it, or why it was not saved
         outcome: Result<saved::Kept, String>,
     },
-    /// A download or an upload ended, whichever tab it was started from
+    /// A download, an upload, a delete of objects or an export ended, whichever tab it was started from
     Transferred {
         /// The transfer
         id: Uuid,

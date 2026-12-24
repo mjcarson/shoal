@@ -324,6 +324,14 @@ fn every_key_handled_today_reaches_its_action() {
         (Context::Grid, Char('i'), none, Action::EditCell),
         (Context::Grid, Enter, none, Action::EditCell),
         (Context::Grid, Char('u'), none, Action::UndoEdit),
+        // the path of an export, asked for over rows and a tree
+        (Context::Grid, Char('E'), KeyModifiers::SHIFT, Action::Export),
+        (Context::Bucket, Char('E'), KeyModifiers::SHIFT, Action::Export),
+        (Context::Export, Enter, none, Action::StartExport),
+        (Context::Export, Tab, none, Action::NextFormat),
+        (Context::Export, Char('r'), control, Action::ToggleReplace),
+        (Context::Export, Esc, none, Action::CloseExport),
+        (Context::Export, Char('c'), control, Action::CloseExport),
         (Context::Grid, Char('w'), none, Action::CommitEdits),
         // insert mode's
         (Context::Insert, Esc, none, Action::LeaveInsert),
@@ -441,6 +449,22 @@ fn every_key_handled_today_reaches_its_action() {
         means(&keymap, Context::QueryBox, Char('k'), control),
         Resolved::Unbound
     );
+}
+
+/// The plain preset asks for an export's path with `Ctrl-e`, and types an `E` in it
+#[tokio::test]
+async fn the_plain_presets_key_exports() {
+    let plain = Keymap::new(&KeysConfig { preset: Some(Preset::Plain), ..KeysConfig::default() }).expect("a preset");
+    for context in [Context::Grid, Context::Bucket] {
+        assert_eq!(means(&plain, context, KeyCode::Char('e'), KeyModifiers::CONTROL), Resolved::Action(Action::Export));
+    }
+    let mut app = over_rows(plain).await;
+    app.tabs.tabs[0].grid.as_mut().expect("rows").statement = Some("SCAN Movie".to_owned());
+    press(&mut app, KeyCode::Char('e'), KeyModifiers::CONTROL).await;
+    assert!(app.tabs.tabs[0].export_prompt.is_some());
+    assert_eq!(app.contexts()[0], Context::Export);
+    press(&mut app, KeyCode::Char('E'), KeyModifiers::SHIFT).await;
+    assert!(app.tabs.tabs[0].export_prompt.is_some(), "a letter typed closed it");
 }
 
 /// Every source file under a directory

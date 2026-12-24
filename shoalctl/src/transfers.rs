@@ -1,16 +1,16 @@
-//! Objects on their way between a bucket and files, or out of it: the downloads, uploads and deletes the UI is running,
-//! whichever tab they were started from
+//! Objects on their way between a bucket and files, or out of it, and rows on their way to a file: the downloads, uploads,
+//! deletes and exports the UI is running, whichever tab they were started from
 //!
-//! What a download does is in [`crate::downloads`], an upload in [`crate::uploads`] and a delete in [`crate::deletes`]. This is
-//! what each is once it runs: a task, how far it has got, how it ended, and the panel that says so.
+//! What a download does is in [`crate::downloads`], an upload in [`crate::uploads`], a delete in [`crate::deletes`] and
+//! an export in [`crate::exports`]. This is what each is once it runs: a task, how far it has got, how it ended, and the panel that says so.
 //!
 //! # Invariants
 //!
 //! **An upload's task is never dropped to cancel it.** What it was sending may land after anything that is done next, so it is
 //! asked to stop, and it stops once that is answered and what it wrote of an object is deleted. A delete's is asked too, so that
-//! what it sent is known. A download's is dropped where it waits, since a file is all it leaves.
+//! what it sent is known. A download's or an export's is dropped where it waits, since a file is all it leaves.
 //!
-//! **Quitting waits for uploads alone.** A delete leaves nothing half written, so it ends with the UI as a download does.
+//! **Quitting waits for uploads alone.** A delete leaves nothing half written, so it ends with the UI as a download and an export do.
 
 use ratatui::{
     Frame,
@@ -31,7 +31,7 @@ use tokio::task::AbortHandle;
 use tracing::{Level, event};
 use uuid::Uuid;
 
-use crate::components::{PickedObject, counted, cut_start, spinner, time_taken};
+use crate::components::{PickedObject, count, counted, cut_start, grouped, spinner, time_taken};
 use crate::{deletes, downloads, uploads};
 
 /// How long back a transfer's rate is measured over
@@ -55,6 +55,8 @@ pub enum Way {
     Upload,
     /// Out of a bucket, to nowhere
     Delete,
+    /// From an answer or a scan to a file, its rows and no objects
+    Export,
 }
 
 impl Way {
@@ -64,6 +66,7 @@ impl Way {
             Way::Download => "download",
             Way::Upload => "upload",
             Way::Delete => "delete",
+            Way::Export => "export",
         }
     }
 
@@ -73,13 +76,14 @@ impl Way {
             Way::Download => "downloaded",
             Way::Upload => "uploaded",
             Way::Delete => "deleted",
+            Way::Export => "exported",
         }
     }
 
     /// What is said of the objects that needed nothing done
     fn already(self) -> &'static str {
         match self {
-            Way::Download | Way::Upload => "there already",
+            Way::Download | Way::Upload | Way::Export => "there already",
             Way::Delete => "gone already",
         }
     }
@@ -90,6 +94,7 @@ impl Way {
             Way::Download => "read",
             Way::Upload => "sent",
             Way::Delete => "freed",
+            Way::Export => "written",
         }
     }
 }
@@ -110,11 +115,11 @@ pub(crate) struct Progress {
     way: Way,
     /// How many objects it is of, of those found so far
     objects: AtomicU64,
-    /// How many bytes those hold
+    /// How many bytes those hold, or how many tablets an export reads if it reads every one
     bytes: AtomicU64,
     /// Whether every object it is of was found, a bucket still being listed for them if not
     whole: AtomicBool,
-    /// How many objects were moved, or deleted
+    /// How many objects were moved, or deleted, or how many rows were written
     pub landed: AtomicU64,
     /// How many were there already, or gone already where they were to be deleted
     pub same: AtomicU64,
@@ -122,7 +127,8 @@ pub(crate) struct Progress {
     refused: AtomicU64,
     /// How many bytes were moved
     moved: AtomicU64,
-    /// How many bytes need no more moving: those moved, and those of every object that is there already or was refused
+    /// How many bytes need no more moving: those moved, and those of every object that is there already or was refused. Of an
+    /// export, how many tablets were read to their end
     pub settled: AtomicU64,
     /// The first objects that could not be moved, and why
     named: Mutex<Vec<(String, String)>>,
@@ -180,6 +186,27 @@ impl Progress {
         }
     }
 
+    /// The progress of an export that has written nothing
+    ///
+    /// # Arguments
+    ///
+    /// * `tablets` - How many tablets it reads, if it is known to read all of them
+    pub fn of_rows(tablets: Option<u64>) -> Self {
+        let mut progress = Progress::of(Way::Export, 0, tablets.unwrap_or(0));
+        // with no end known there is nothing for what was read to be a part of
+        *progress.whole.get_mut() = tablets.is_some();
+        progress
+    }
+
+    /// Count bytes that were written of an export
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - How many were
+    pub fn wrote(&self, bytes: u64) {
+        self.moved.fetch_add(bytes, Ordering::Relaxed);
+    }
+
     /// Count objects that were found to be of it
     ///
     /// # Arguments
@@ -206,11 +233,11 @@ impl Progress {
         self.moved.fetch_add(bytes, Ordering::Relaxed);
     }
 
-    /// How much of it is done with and how much there is: bytes, or objects where it moves none
+    /// How much of it is done with and how much there is: bytes, objects where it moves none, or an export's tablets
     fn share(&self) -> (u64, u64) {
         match self.way {
             Way::Delete => (self.done(), self.objects.load(Ordering::Relaxed)),
-            Way::Download | Way::Upload => {
+            Way::Download | Way::Upload | Way::Export => {
                 let bytes = self.bytes.load(Ordering::Relaxed);
                 (self.settled.load(Ordering::Relaxed).min(bytes), bytes)
             }
@@ -336,8 +363,8 @@ enum Ended {
 pub(crate) struct Started {
     /// What tells its end from another's
     pub id: Uuid,
-    /// The bucket it reads or writes
-    pub bucket: BucketId,
+    /// The bucket it reads or writes, which an export has none of
+    pub bucket: Option<BucketId>,
     /// Where it goes, as it is shown
     pub target: String,
     /// How far it has got
@@ -355,7 +382,7 @@ struct Transfer {
     /// Whether it was asked to stop
     stopping: bool,
     /// How many bytes had been moved at moments of the last few seconds, or how many objects were done with where it moves
-    /// none, the earliest first
+    /// none, or how many rows were written, the earliest first
     samples: VecDeque<(Instant, u64)>,
     /// How it ended and how long it took, once it has
     ended: Option<(Ended, Duration)>,
@@ -405,7 +432,7 @@ impl Transfer {
         }
         let progress = &self.of.progress;
         let moved = match progress.way {
-            Way::Delete => progress.done(),
+            Way::Delete | Way::Export => progress.done(),
             Way::Download | Way::Upload => progress.moved.load(Ordering::Relaxed),
         };
         self.samples.push_back((now, moved));
@@ -415,11 +442,26 @@ impl Transfer {
         }
     }
 
-    /// How many bytes a second are being moved, or objects deleted, once there is enough to tell by
+    /// How many bytes a second are being moved, objects deleted or rows written, once there is enough to tell by
     fn rate(&self) -> Option<u64> {
         let ((from, first), (to, last)) = (self.samples.front()?, self.samples.back()?);
         let millis = u64::try_from((*to - *from).as_millis()).ok().filter(|millis| *millis > 0)?;
         Some(last.saturating_sub(*first).saturating_mul(1_000) / millis)
+    }
+
+    /// How far an export that is running has got: its rows, their bytes, how much of its table was read and how fast
+    fn exporting(&self) -> String {
+        let progress = &self.of.progress;
+        let mut said = count(progress.landed.load(Ordering::Relaxed), "row");
+        said += &format!(", {}", human_bytes(progress.moved.load(Ordering::Relaxed)));
+        let (read, all) = progress.share();
+        if let Some(percent) = (read * 100).checked_div(all) {
+            said += &format!(", {percent}% read");
+        }
+        if let Some(rate) = self.rate() {
+            said += &format!(", {} rows/s", grouped(rate));
+        }
+        said
     }
 
     /// The lines this is drawn as: how far it has got or what came of it, then each object named that could not be moved
@@ -435,10 +477,11 @@ impl Transfer {
             None if self.stopping => {
                 let said = match way {
                     Way::Delete => "cancelling: the deletes that were sent are waited for",
-                    Way::Download | Way::Upload => "cancelling: what was being sent is waited for, then deleted",
+                    Way::Download | Way::Upload | Way::Export => "cancelling: what was being sent is waited for, then deleted",
                 };
                 (spinner(self.since.elapsed()), said.to_owned(), Color::Yellow)
             }
+            None if way == Way::Export => (spinner(self.since.elapsed()), self.exporting(), Color::White),
             None => {
                 // what is still being looked for has no end to be a part of yet
                 let whole = progress.whole.load(Ordering::Relaxed);
@@ -451,7 +494,7 @@ impl Transfer {
                 if let Some(rate) = self.rate() {
                     said += &match way {
                         Way::Delete => format!(", {rate}/s"),
-                        Way::Download | Way::Upload => format!(", {}/s", human_bytes(rate)),
+                        _ => format!(", {}/s", human_bytes(rate)),
                     };
                     if whole && let Some(seconds) = all.saturating_sub(settled).checked_div(rate) {
                         said += &format!(", {} left", time_taken(Duration::from_secs(seconds)));
@@ -460,9 +503,15 @@ impl Transfer {
                 (spinner(self.since.elapsed()), said, Color::White)
             }
             Some((ended, took)) => {
-                let done = format!("{} {}", counted(landed), way.past());
+                let done = match way {
+                    Way::Export => format!("{} {}", count(landed, "row"), way.past()),
+                    _ => format!("{} {}", counted(landed), way.past()),
+                };
                 let mut said = match ended {
                     Ended::Done => done,
+                    // an export that did not end left no file, so nothing of it was exported
+                    Ended::Cancelled if way == Way::Export => format!("cancelled after {}, no file left", count(landed, "row")),
+                    Ended::Failed(why) if way == Way::Export => format!("{why}, no file written"),
                     Ended::Cancelled => format!("cancelled with {done}"),
                     Ended::Failed(why) => format!("{why}, with {done}"),
                 };
@@ -472,7 +521,10 @@ impl Transfer {
                 if refused > 0 {
                     said += &format!(", {refused} refused");
                 }
-                said += &format!(", {} {} in {}", human_bytes(load(&progress.moved)), way.moved(), time_taken(*took));
+                // of a file that is not there, how much was written of it says nothing
+                if way != Way::Export || matches!(ended, Ended::Done) {
+                    said += &format!(", {} {} in {}", human_bytes(load(&progress.moved)), way.moved(), time_taken(*took));
+                }
                 match ended {
                     Ended::Done if refused == 0 => ('✓', said, Color::Green),
                     Ended::Failed(_) => ('✗', said, Color::Red),
@@ -499,7 +551,7 @@ impl Transfer {
     }
 }
 
-/// Every download, upload and delete of the UI, the latest last
+/// Every download, upload, delete and export of the UI, the latest last
 pub struct Transfers {
     /// The transfers, those that ended among them until they are cleared
     all: Vec<Transfer>,
@@ -580,6 +632,15 @@ impl Transfers {
         self.uploading() > 0
     }
 
+    /// Whether any transfer goes this way, those that ended and were not cleared among them
+    ///
+    /// # Arguments
+    ///
+    /// * `way` - The way
+    pub(crate) fn any(&self, way: Way) -> bool {
+        self.all.iter().any(|transfer| transfer.of.progress.way == way)
+    }
+
     /// Forget every transfer that ended
     pub fn clear_ended(&mut self) {
         self.all.retain(Transfer::running);
@@ -605,7 +666,7 @@ impl Transfers {
 
     /// Take what the uploads and deletes changed since this was last asked, each with its bucket and in the order it did
     pub(crate) fn changes(&mut self) -> Vec<(BucketId, Vec<Change>)> {
-        let changes = self.all.iter().map(|it| (it.of.bucket, std::mem::take(&mut *taken(&it.of.progress.changes))));
+        let changes = self.all.iter().filter_map(|it| Some((it.of.bucket?, std::mem::take(&mut *taken(&it.of.progress.changes)))));
         changes.filter(|(_, changes)| !changes.is_empty()).collect()
     }
 
@@ -613,7 +674,7 @@ impl Transfers {
     #[must_use]
     pub fn summary(&self) -> Option<String> {
         let mut said = Vec::new();
-        for way in [Way::Download, Way::Upload, Way::Delete] {
+        for way in [Way::Download, Way::Upload, Way::Delete, Way::Export] {
             let (mut count, mut settled, mut all, mut whole) = (0u32, 0u128, 0u128, true);
             for transfer in self.all.iter().filter(|it| it.running() && it.of.progress.way == way) {
                 count += 1;
