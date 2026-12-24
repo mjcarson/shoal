@@ -6,11 +6,16 @@ docs: ["../latency-levels.md", "../whats-left-todo.md#latency-levels-a-request-n
 nodes:
   - id: "X43"
     title: "X43 Latency levels, priced"
-    needs: ["I449"]
+    status: "in-progress"
+    needs: ["I449", "x43steps"]
     docs: ["../spikes.md#x43-latency-levels-priced"]
     description:
       why: "A scan's pace binds on an idle cluster, its devices' share and a quarter of its link with nothing else on them, and whether a lowest level could take what the others leave and still keep W7's budget is unmeasured."
       what: "Once run, each level's mechanism is priced on the lab: glommio's task queues and its latency ring for the cpu, a device's gate by level and the kernel's I/O priority, a link's gate or the host's queueing bands, and the reference cell beside a whole scan at Bulk."
+    acceptance:
+      - feature: "Each leg's predictions are committed before its first run"
+      - feature: "The record answers each of the spike's three clauses with figures: a device's gate on each kind of device, the latency ring's 20 µs, and a link's gate where two members answer one client"
+      - feature: "spikes.md's X43 says Reported, and latency-levels.md and Q63 carry what it settled"
   - id: "Q63"
     title: "Q63 Which latency levels a request names"
     needs: ["X43"]
