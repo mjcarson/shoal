@@ -24,7 +24,7 @@ Side A is the commit with the harness and no change to any path.
 - **The filter is shared.** A get's and an exists's filter is an `Arc`, archived inline by rkyv's `Unshare`, so
   every byte on the wire stays the same. A park's copy, and a share of a get split across shards, clone a count.
 - **The lookup is kept.** The lookup a get's first execution built is kept with what the get parked
-  (`PendingGet`), and so is a sorted exists's. Every replay reads it rather than building or searching again.
+  ([`PendingGet`](code:shoal-core/src/server/tables/persistent.rs::PendingGet)), and so is a sorted exists's. Every replay reads it rather than building or searching again.
 
 ## The decision rule
 
