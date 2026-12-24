@@ -456,7 +456,8 @@ async fn only_a_session_that_can_write_wears_the_accent() {
             // the query box still says by its colour that it is focused
             assert_eq!(buffer[(0, 3)].fg, Color::Cyan);
             let status: String = (0..60).map(|x| buffer[(x, 19)].symbol()).collect();
-            assert_eq!(status.trim(), "NORMAL");
+            // and nothing else but the connection
+            assert_eq!(status.split("  127.0.0.1:").next().unwrap().trim(), "NORMAL");
         }
     }
     // a read-only session has none of it, whatever it shows, and says what it is

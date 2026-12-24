@@ -2510,6 +2510,13 @@ cargo test -p shoalctl --lib components::tab::progress
 cargo test -p shoalctl --test route
 cargo test -p shoal-client --lib routing
 cargo test -p shoal --test cluster_fixture -- a_route_names_the_member
+# a login by address, and a connection that comes back (2026-12-24): the bar and the redial over a stub node; the client's `Shoal::link` and
+# `Shoal::redial`; and a real node restarted under the UI, with a login over TLS typed at a pty
+cargo test -p shoalctl --lib -- link password
+cargo test -p shoalctl --test connection
+cargo test -p shoal --test auth a_link_names
+cargo test -p shoal --test pool a_lost_link
+cargo test -p tmdb-dataset --test shoalctl_connection
 # saved queries (2026-12-23): a user's own and a project's, run, saved and deleted, those that no longer parse, and their files
 cargo test -p shoalctl --test saved
 cargo test -p shoal-proto --features shql-complete,chrono --lib time::types

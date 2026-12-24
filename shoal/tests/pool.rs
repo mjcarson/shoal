@@ -9,13 +9,14 @@
 //! These tests are about the pool rather than about queries. The one query each of them sends is
 //! there to prove the client that was built actually works.
 
+use std::io::ErrorKind;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
-use shoal::client::{Errors, PoolConfig, Shoal};
+use shoal::client::{ConnectError, Errors, PoolConfig, Shoal};
 use shoal::shared::traits::RkyvSupport;
 use shoal::tables::EphemeralSortedTable;
 use shoal::{Routing, ShoalPool};
@@ -511,5 +512,42 @@ async fn a_dropped_client_dials_nothing() -> Result<(), TestError> {
         after, 0,
         "a dropped client's pool dialled {after} times in the three seconds after it was dropped"
     );
+    Ok(())
+}
+
+/// A client nobody is asking anything of is told as its server goes, and connects again as it is told to
+///
+/// A pool finds a dead connection only as it is asked for one, so without this a tool that sits idle says it is connected for
+/// as long as nothing is sent. The refusal is the server's own, where a send is told that the pool timed out.
+#[tokio::test]
+async fn a_lost_link_is_told_and_redialled() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let (_pool, addr) = start_server(&temp_dir).await?;
+    let forwarder = Forwarder::start(&addr).await?;
+    let client = Shoal::<TestDbClient>::builder()
+        .endpoint(&forwarder.addr)
+        .routing(Routing::Endpoints)
+        .build()
+        .await?;
+    let mut link = client.link();
+    assert!(link.borrow_and_update().open > 0);
+    // every connection ends with nothing sent, and it is told
+    let patience = Duration::from_secs(10);
+    forwarder.cut();
+    tokio::time::timeout(patience, link.wait_for(|link| link.open == 0)).await.expect("it was never told").expect("the client is there");
+    // dialled again it has one that works, which is the pool's own
+    client.redial().await?;
+    assert!(link.borrow_and_update().open > 0);
+    round_trip(&client, "redialled").await?;
+    // and with the server gone for good, why is said, and well before the pool would have given up
+    drop(forwarder);
+    tokio::time::timeout(patience, link.wait_for(|link| link.open == 0)).await.expect("it was never told").expect("the client is there");
+    let asked = Instant::now();
+    let refused = client.redial().await;
+    assert!(
+        matches!(&refused, Err(Errors::Handshake(ConnectError::Io(error))) if error.kind() == ErrorKind::ConnectionRefused),
+        "{refused:?}"
+    );
+    assert!(asked.elapsed() < Duration::from_secs(1), "it took {:?}", asked.elapsed());
     Ok(())
 }

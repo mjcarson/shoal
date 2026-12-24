@@ -337,9 +337,12 @@ impl Ui {
             .collect()
     }
 
-    /// The status bar
+    /// The status bar, but for the connection at its right end
     fn bar(&mut self) -> String {
-        self.drawn().lines().last().expect("a last line").trim().to_owned()
+        let bar = self.drawn().lines().last().expect("a last line").to_owned();
+        let (said, connection) = bar.trim().rsplit_once("  127.0.0.1:").expect("the connection is said");
+        assert!(connection.contains(" as nobody  no TLS"), "{bar}");
+        said.trim().to_owned()
     }
 
     /// What the first tab says went wrong, if anything did

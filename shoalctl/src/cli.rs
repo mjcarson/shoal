@@ -12,7 +12,8 @@
 //! with: the inventory named with `-i`, else the project's `inventory.yml`, else the config's
 //! `default_inventory` ([F63](../../docs/src/features/shoaladm.md)), else `127.0.0.1:12000`,
 //! which is what every program built against [`crate::run`] did before it had a command line.
-//! A deployed cluster is connected to as its admin; an address as nobody.
+//! A deployed cluster is connected to as its admin. An address is connected to as nobody, or as `--user`, whose password is
+//! asked for or read from the environment ([`crate::password`]), and in the clear unless `--ca` names who signed its certificate.
 //!
 //! The same config's `shoalctl` section holds the UI's own settings ([`crate::settings`]), with those
 //! of the cluster the inventory names laid over them. An address is no cluster the config could name,
@@ -28,7 +29,9 @@
 
 use clap::{Args, Parser};
 use rkyv::Archive;
-use shoal::client::Shoal;
+use shoal::client::{ClientOptions, ConnectError, Errors, Shoal};
+use shoal::shared::auth::Credentials;
+use shoal::shared::tls::TlsClientOptions;
 use shoal::traits::QuerySupport;
 use shoaladm::cli::ProjectArgs;
 use shoaladm::config::{self, Config};
@@ -40,7 +43,9 @@ use tokio::sync::watch;
 
 use crate::guard::Access;
 use crate::history::{History, Place};
+use crate::link;
 use crate::log;
+use crate::password::password;
 use crate::saved::Files;
 use crate::script::{self, Halt, Script, Shown, Streams};
 use crate::session::Session;
@@ -64,9 +69,18 @@ pub struct Cli {
 /// Where the terminal UI connects, or the statements to run in its place
 #[derive(Args, Debug, Clone, Default)]
 pub struct TuiArgs {
-    /// A node to connect to as nobody, without credentials; 127.0.0.1:12000 when nothing names a cluster
+    /// A node to connect to, as nobody unless --user is given; 127.0.0.1:12000 when nothing names a cluster
     #[clap(long, conflicts_with = "inventory")]
     pub addr: Option<String>,
+    /// The user to log in to --addr as; the password is read from SHOAL_PASSWORD, or asked for if that is not set
+    #[clap(long, value_name = "NAME", requires = "addr", conflicts_with = "inventory")]
+    pub user: Option<String>,
+    /// Connect to --addr over TLS, trusting the certificates this PEM file's authority signed
+    #[clap(long, value_name = "PEM", requires = "addr", conflicts_with = "inventory")]
+    pub ca: Option<PathBuf>,
+    /// The name --addr's certificate is for, where that is not the address
+    #[clap(long, value_name = "NAME", requires = "addr", requires = "ca", conflicts_with = "inventory")]
+    pub server_name: Option<String>,
     /// A deployed cluster to connect to as its admin; the project's inventory.yml or the config's default if not given
     #[clap(long, short)]
     pub inventory: Option<PathBuf>,
@@ -88,6 +102,30 @@ pub struct TuiArgs {
 }
 
 impl TuiArgs {
+    /// What to log in to the address with and encrypt by, asking for a password if one is to be typed
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - The address
+    ///
+    /// # Errors
+    ///
+    /// When there is a user and no password to be had.
+    fn options(&self, addr: &str) -> Result<ClientOptions, String> {
+        let mut options = ClientOptions::new();
+        if let Some(ca) = &self.ca {
+            let mut tls = TlsClientOptions::new(ca);
+            if let Some(name) = &self.server_name {
+                tls = tls.server_name(name);
+            }
+            options = options.tls(tls);
+        }
+        if let Some(user) = &self.user {
+            options = options.credentials(Credentials::scram(user, password(user, addr)?));
+        }
+        Ok(options)
+    }
+
     /// Read the statements that are to be run in place of opening the UI, if any are
     ///
     /// # Errors
@@ -304,13 +342,16 @@ where
     // log before anything is connected to, so why a connection failed is in it
     let log = log::start(settings.log_level);
     let addr = args.addr.as_deref().unwrap_or(DEFAULT_ADDR);
-    // a deployed cluster is connected to as its admin, and an address as nobody
+    // a deployed cluster is connected to as its admin, and an address as whoever was named
     let shoal = match &deployment {
         Some(deployment) => {
             let record = deployment.state.record()?;
             deployment.any_member::<S>(&record).await?
         }
-        None => connect::<S>(addr).await?,
+        None => {
+            let options = args.options(addr).unwrap_or_else(|why| fail(&why));
+            connect::<S>(addr, options).await.unwrap_or_else(|why| fail(&format!("{addr}: {why}")))
+        }
     };
     // a member it is to begin pinned to is connected to before anything is asked
     let session = Session::open(shoal, settings.reads, settings.node.as_deref()).await;
@@ -346,12 +387,17 @@ fn inventory(project: &ProjectArgs, flag: Option<&std::path::Path>) -> color_eyr
     Ok(config::inventory(flag, dir.as_deref(), &config).ok())
 }
 
-/// Connect to a node as nobody
+/// Connect to a node
 ///
 /// # Arguments
 ///
 /// * `addr` - The node
-async fn connect<S>(addr: &str) -> color_eyre::Result<Arc<Shoal<S>>>
+/// * `options` - What to log in with and encrypt by
+///
+/// # Errors
+///
+/// Why it could not be, and which flag would let it where one would.
+async fn connect<S>(addr: &str, options: ClientOptions) -> Result<Arc<Shoal<S>>, String>
 where
     S: QuerySupport + Send + Sync + 'static,
     for<'a> <<S as QuerySupport>::ResponseKinds as Archive>::Archived: rkyv::bytecheck::CheckBytes<
@@ -364,11 +410,21 @@ where
             >,
         >,
 {
-    Ok(Arc::new(
-        Shoal::<S>::new(addr)
-            .await
-            .map_err(|error| color_eyre::eyre::eyre!("{addr}: {error:?}"))?,
-    ))
+    let (nobody, clear) = (matches!(options.credentials, Credentials::None), options.tls.is_none());
+    let connected = Shoal::<S>::with_options(addr, options).await;
+    connected.map(Arc::new).map_err(|error| {
+        let why = link::why(&error);
+        match &error {
+            Errors::Handshake(ConnectError::Protocol(_)) if nobody && why == "it asks for a login" => {
+                format!("{why}: name a user with --user")
+            }
+            // a node that serves TLS reads the hello of one that does not as no record of its own, and hangs up
+            Errors::Handshake(ConnectError::Io(error)) if clear && link::hung_up(error.kind()) => {
+                format!("{why}, as a node that serves TLS does: name its certificate authority with --ca")
+            }
+            _ => why,
+        }
+    })
 }
 
 #[cfg(test)]
@@ -413,6 +469,28 @@ mod tests {
         }
         // it takes no value, so it cannot be used to lift a config's setting
         assert!(parse(&["--read-only=false"]).is_err());
+    }
+
+    /// A user, a CA and a server name are of an address alone, and nothing takes a password
+    #[test]
+    fn a_login_is_of_an_address() {
+        let addr = ["--addr", "10.0.0.1:12000"];
+        let tui = parse(&[&addr[..], &["--user", "admin", "--ca", "ca.pem", "--server-name", "db"]].concat()).unwrap().tui;
+        assert_eq!((tui.user.as_deref(), tui.ca, tui.server_name.as_deref()), (Some("admin"), Some("ca.pem".into()), Some("db")));
+        for flag in [["--user", "admin"], ["--ca", "ca.pem"], ["--server-name", "db"]] {
+            let refused = parse(&flag).unwrap_err().to_string();
+            assert!(refused.contains("--addr"), "{refused}");
+            // an inventory is of a cluster with a login of its own
+            let refused = parse(&[&["-i", "lab.yml"], &flag[..]].concat()).unwrap_err().to_string();
+            assert!(refused.contains(flag[0]) && refused.contains("--inventory"), "{refused}");
+        }
+        // a name is only ever asked of a certificate
+        assert!(parse(&[&addr[..], &["--server-name", "db"]].concat()).unwrap_err().to_string().contains("--ca"));
+        let command = <Cli as clap::CommandFactory>::command();
+        assert!(!command.get_arguments().any(|flag| flag.get_id().as_str().contains("password")));
+        for flag in ["--password", "--pass", "-p"] {
+            assert!(parse(&[&addr[..], &["--user", "admin", flag, "hunter2"]].concat()).is_err(), "{flag}");
+        }
     }
 
     /// Statements come from `-e`, as often as it is given, or from a file, and never from both

@@ -50,6 +50,7 @@ use uuid::Uuid;
 
 pub mod builder;
 pub(crate) mod cancel;
+mod link;
 pub mod messages;
 pub mod objects;
 pub mod routing;
@@ -59,6 +60,8 @@ pub mod tls;
 
 pub use builder::{Deadlines, PoolConfig, ShoalBuilder, StreamConfig};
 use cancel::{Canceller, ConnShared, RecentCancels, ScanPlace, Writers};
+use link::{LinkBoard, OpenLink};
+pub use link::{LinkFacts, LinkState};
 pub use routing::{CopyPath, QueryPath, Routing, TabletPath};
 use routing::{LeaderHints, NodePools, Router, Suspects};
 use shoal_proto::shared::identity::NodeId;
@@ -623,9 +626,10 @@ pub(crate) struct ShoalConnectionManager {
     next_endpoint: Arc<AtomicUsize>,
     /// How long a server has to finish its half of opening a connection
     handshake_timeout: std::time::Duration,
-    /// The channel to send our read halves to our proxy over, with the connection they came from
-    /// and the node it was opened to, if this manager opens connections to one node
-    proxy_tx: AsyncSender<(u64, Option<NodeId>, OwnedReadHalf)>,
+    /// The channel to send our read halves to our proxy over, with the connection they came from,
+    /// the node it was opened to, if this manager opens connections to one node, and what counts it
+    /// among those of the endpoints, if it does not
+    proxy_tx: AsyncSender<(u64, Option<NodeId>, OwnedReadHalf, Option<OpenLink>)>,
     /// Whether each connection subscribes to the topology as it opens
     ///
     /// The endpoint pools' connections do, which is how the client hears every version; a
@@ -684,6 +688,8 @@ pub(crate) struct ShoalConnectionManager {
     /// opening ten connections at startup parses one PEM file rather than ten. It lives beside the
     /// credentials for the reason they do: a connection the pool replaces re-encrypts for free.
     tls: Option<(Arc<rustls::ClientConfig>, TlsClientOptions)>,
+    /// Where the connections opened through the endpoints are counted, which [`Shoal::link`] follows
+    links: LinkBoard,
     /// Whether the client that owns this manager has been dropped
     ///
     /// Shared with every clone of this manager and with the client, which sets it as it drops.
@@ -771,7 +777,7 @@ impl ShoalConnectionManager {
     pub fn new(
         endpoints: Vec<SocketAddr>,
         handshake_timeout: std::time::Duration,
-        proxy_tx: AsyncSender<(u64, Option<NodeId>, OwnedReadHalf)>,
+        proxy_tx: AsyncSender<(u64, Option<NodeId>, OwnedReadHalf, Option<OpenLink>)>,
         dead_conns: &Arc<HashMap<u64, ()>>,
         writers: &Writers,
         peer_max_frame_bytes: &Arc<AtomicU32>,
@@ -806,6 +812,7 @@ impl ShoalConnectionManager {
             schema_fingerprint,
             credentials: Arc::new(options.credentials),
             tls,
+            links: LinkBoard::new(),
             shutting_down: shutting_down.clone(),
         })
     }
@@ -1109,10 +1116,17 @@ impl ShoalConnectionManager {
             stream.write_all(Uuid::nil().as_bytes()).await?;
             stream.flush().await?;
         }
+        // who the server took us for, which is nobody unless it asked: credentials it never saw are
+        // no part of what this connection is
+        let principal = match (ack.mechanism, self.credentials.as_ref()) {
+            (Some(_), Credentials::Scram { username, .. }) => Some(username.clone()),
+            _ => None,
+        };
         // every handshake succeeded, so the connection is ready to be handed over
         Ok(Opened {
             stream,
             caps: ack.caps,
+            facts: LinkFacts { addr, principal, encrypted: tls.is_some() },
             _tls: tls,
         })
     }
@@ -1140,9 +1154,11 @@ impl ShoalConnectionManager {
         let id = self.next_conn_id.fetch_add(1, Ordering::Relaxed);
         // split our stream into read and write halves
         let (tcp_rx, tcp_tx) = opened.stream.into_split();
+        // count it until its reader stops, unless it is one member's of a cluster
+        let open = self.node.is_none().then(|| self.links.open(opened.facts));
         // send the read half to our tcp proxy, along with which connection it belongs to and
         // the node it reached, if this manager opens connections to one
-        if let Err(error) = self.proxy_tx.send((id, self.node, tcp_rx)).await {
+        if let Err(error) = self.proxy_tx.send((id, self.node, tcp_rx, open)).await {
             // the proxy stops only when its client is dropped, which a drop after the check above
             // can still do: the flag is set before the proxy is stopped, so a hand-off that met a
             // stopped proxy reads it set unless the proxy ended some other way, which is a failure
@@ -1174,6 +1190,8 @@ struct Opened {
     stream: TcpStream,
     /// The optional sections the server granted it in its hello ack
     caps: u8,
+    /// What its handshakes settled
+    facts: LinkFacts,
     /// What rustls kept of its session, held until the hand-off as it was before item 364
     _tls: Option<shoal_proto::shared::tls::Established<rustls::client::ClientConnectionData>>,
 }
@@ -1347,6 +1365,8 @@ pub struct Shoal<S: QuerySupport> {
     object_congestion: Option<String>,
     /// What this client was built from, for one that [`Shoal::pinned`] builds beside it
     parts: Arc<Parts>,
+    /// Where the connections opened through the endpoints are counted
+    links: LinkBoard,
     /// The database kind we are querying
     phantom: PhantomData<S>,
 }
@@ -1680,6 +1700,8 @@ impl<S: QuerySupport> Shoal<S> {
         let scan_pool = set_apart(streams.scan_connections);
         // the template every node's pool is made from, before the endpoint pool takes the manager
         let template = manager.clone();
+        // and where the endpoints' connections are counted, for whoever follows them
+        let links = manager.links.clone();
         // build our connection pool
         let pool = bb8::Pool::builder()
             .min_idle(pool_config.min_idle)
@@ -1757,6 +1779,7 @@ impl<S: QuerySupport> Shoal<S> {
             // and the congestion control a connection takes once it carries an object (F112)
             object_congestion,
             parts: kept,
+            links,
             phantom: PhantomData,
         };
         Ok(shoal)
@@ -1819,6 +1842,44 @@ impl<S: QuerySupport> Shoal<S> {
         parts.pool = parts.node_pool;
         parts.routing = Routing::Endpoints;
         Self::connect(parts).await
+    }
+
+    /// Follow the connections this client holds through its endpoints
+    ///
+    /// It is told as each opens and as each is lost, whether or not anything is being asked of this client, which a send
+    /// alone would find out only by failing. Those to the members its queries are routed to are not counted. A pool lets go
+    /// of a connection that is old or idle and opens another, so for a moment none may be open while the server is well.
+    #[must_use]
+    pub fn link(&self) -> tokio::sync::watch::Receiver<LinkState> {
+        self.links.subscribe()
+    }
+
+    /// Connect through the endpoints again now, rather than as the next send asks for a connection
+    ///
+    /// The pool lets go of the connections that were lost as it is asked for one, and this leaves it with one that works.
+    /// Nothing that was sent before is sent again.
+    ///
+    /// # Errors
+    ///
+    /// Why no endpoint could be connected to, as the last of them said, where a send is only told that the pool had no
+    /// connection to give.
+    #[instrument(name = "Shoal::redial", skip_all, err(Debug, level = "debug"))]
+    pub async fn redial(&self) -> Result<(), Errors> {
+        // one dialled outside the pool first, whose refusal is the server's own, given up on where the pool would
+        let patience = self.parts.pool.connection_timeout;
+        let dialled = tokio::time::timeout(patience, self.pool.dedicated_connection()).await;
+        let _held = dialled
+            .unwrap_or_else(|_| {
+                let said = format!("no answer within {patience:?}");
+                Err(ConnectError::Io(std::io::Error::new(ErrorKind::TimedOut, said)))
+            })
+            .map_err(Errors::Handshake)?;
+        // then the pool is asked for one, held beside the first so there is no moment with none open
+        self.pool
+            .get()
+            .await
+            .map_err(|error| Errors::ConnectionPool(format!("failed to get connection from pool: {error}")))?;
+        Ok(())
     }
 
     /// Refuse a query or an object operation on a client that presents an ancestor's fingerprint
@@ -4474,9 +4535,9 @@ impl TcpProxy {
 }
 
 struct ShoalTcpProxy<S: ShoalQuerySupport, R: ShoalResponseSupport> {
-    /// The channel to listen for new tcp readers on, with the connection each one belongs to and
-    /// the node it was opened to, if any
-    proxy_rx: AsyncReceiver<(u64, Option<NodeId>, OwnedReadHalf)>,
+    /// The channel to listen for new tcp readers on, with the connection each one belongs to, the
+    /// node it was opened to, if any, and what counts it among the endpoints' connections
+    proxy_rx: AsyncReceiver<(u64, Option<NodeId>, OwnedReadHalf, Option<OpenLink>)>,
     /// The nodes nothing is routed to for a moment, which a reader marks its node in
     suspects: Arc<Suspects>,
     /// The leaders the client's writes are told of, which every reader fills
@@ -4513,7 +4574,7 @@ impl<S: ShoalQuerySupport, R: ShoalResponseSupport + 'static> ShoalTcpProxy<S, R
     /// * `streams` - The frame and body bounds every connection reads under
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        proxy_rx: AsyncReceiver<(u64, Option<NodeId>, OwnedReadHalf)>,
+        proxy_rx: AsyncReceiver<(u64, Option<NodeId>, OwnedReadHalf, Option<OpenLink>)>,
         channel_map: &Arc<HashMap<Uuid, Waiter>>,
         dead_conns: &Arc<HashMap<u64, ()>>,
         is_shutting_down: &Arc<AtomicBool>,
@@ -4566,7 +4627,7 @@ impl<S: ShoalQuerySupport, R: ShoalResponseSupport + 'static> ShoalTcpProxy<S, R
         // Wait for new tcp readers to read from
         loop {
             // wait for a new tcp reader to watch
-            let (conn_id, node, reader) = match self.proxy_rx.recv().await {
+            let (conn_id, node, reader, open) = match self.proxy_rx.recv().await {
                 Ok(reader) => reader,
                 Err(_) => return,
             };
@@ -4588,6 +4649,8 @@ impl<S: ShoalQuerySupport, R: ShoalResponseSupport + 'static> ShoalTcpProxy<S, R
             // refused frame, a dead socket, a closed channel - was discarded with nothing
             // written down anywhere and every caller on that connection left waiting
             tokio::task::spawn(async move {
+                // counted out once it is no longer read, by which time its reader has marked it dead
+                let _open = open;
                 if let Err(error) = tcp_proxy.start().await {
                     event!(
                         Level::ERROR,

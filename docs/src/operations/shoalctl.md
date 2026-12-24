@@ -17,6 +17,7 @@ cd my-database          # a project with `#[shoal::db] pub struct MyDb`
 shoalctl                # builds my-database-MyDb-ctl once, then opens it
 shoalctl -i lab.yml     # a deployed cluster, connected to as its admin
 shoalctl --addr 10.0.0.1:12000   # a node, connected to as nobody
+shoalctl --addr 10.0.0.1:12000 --user admin --ca ca.pem   # logged in to over TLS, its password asked for
 shoalctl --read-only    # any of them, with every write refused
 shoalctl -e 'SCAN COUNT(*) FROM Movie'   # no UI: the answer on stdout
 shoalctl -f nightly.shql                 # a file of statements, or stdin for `-`
@@ -28,6 +29,51 @@ the project, else `default_inventory` in `~/.config/shoal/config.yaml`
 every program built against `shoalctl::run` did before it had a command line. Run from a
 directory that is not a project it opens the UI a previous build installed for the cluster the
 inventory names, and says so.
+
+## Logging in to an address
+
+An inventory says how its cluster is logged in to. Since 2026-12-24 a node named by `--addr` can be logged in to as well, by the UI and by
+[a script](#running-a-script), in every program that opens the UI:
+
+| Argument | What it does |
+| --- | --- |
+| `--user <NAME>` | Logs in as this user. Without it the session is nobody's |
+| `--ca <PEM>` | Connects over TLS, trusting the certificates this file's authority signed. Without it nothing is encrypted |
+| `--server-name <NAME>` | The name the certificate is for, where that is not the address. Only with `--ca` |
+
+- **Each goes with `--addr` alone.** Beside an inventory, or with neither, it is refused by name.
+- **There is no flag for a password**, since a flag shows in the process list. It is read from `SHOAL_PASSWORD`, and asked for on the terminal
+  where that is not set or is empty ([`password`](code:shoalctl/src/password.rs::password)). Nothing typed is shown, and `Ctrl-c` gives up.
+- **The question is on stderr and its answer comes from the terminal**, so `-f -` can read a script from a pipe and `-e` can write to
+  one while a password is typed. With no terminal and no variable the login is refused, naming the variable.
+- **A connection that is refused says what would let it**: `it asks for a login: name a user with --user`, or that it was hung up on, as a
+  node that serves TLS does, and to name its authority with `--ca`. The process exits 1.
+
+```bash
+SHOAL_PASSWORD="$(pass show shoal/admin)" shoalctl --addr 10.0.0.1:12000 --user admin -e 'SCAN COUNT(*) FROM Movie'
+```
+
+## What the session is connected to
+
+Since 2026-12-24 the right end of the status bar says so, in every tab ([`Link`](code:shoalctl/src/link.rs::Link)):
+
+```text
+ NORMAL                                      10.0.0.1:12000 as admin  TLS  wire 29  schema c1c9ea6e
+ NORMAL                          10.0.0.1:12000 lost 4s ago, redialling: connection refused
+ NORMAL                                                         10.0.0.1:12000 back after 4s
+```
+
+- **It is what the handshake settled**, not what was asked for: `as nobody` where the node asked for no login, whichever user was named, and
+  `no TLS` where nothing is encrypted. A node in no cluster says `standalone` where another says its wire.
+- **A narrow terminal drops the schema, then the wire.** [A selection's summary](#a-selected-columns-summary) goes before it while the
+  connection is up. A lost one keeps its room.
+- **A lost connection is said within a second, with no query running**, and dialled again each second until the node answers. The next
+  query is answered with nothing restarted. That it is back is said for ten seconds.
+- **Nothing is sent again.** A query that was running as the node went fails, and is yours to run again.
+- **A refusal only a person can mend is dialled every 30 s**: a login, a certificate or a schema the node does not take.
+- **It is told by the connections closing.** A host that loses its power, or a cable, closes none, so that is said only once the
+  connection gives up on it. A server that exits inside a process that lives on leaves its connections open too
+  ([item 62](../appendix/known-issues.md#62-a-server-that-has-exited-leaves-its-client-connections-open)).
 
 ## Running a script
 
@@ -92,7 +138,7 @@ fn main() -> shoalctl::Result<()> {
 ```
 
 `shoalctl::run(Arc<Shoal<S>>)` is still there for a program that builds its own client - with
-TLS, say, which the command line does not take - and `shoalctl::cli::run::<S>(&project, TuiArgs)`
+a pool of another size, say, which the command line does not take - and `shoalctl::cli::run::<S>(&project, TuiArgs)`
 for one that takes the UI as a subcommand beside others, as the TMDB dataset loader does with
 its `tui` ([F54](../features/tmdb-dataset-deployment.md)).
 
@@ -2100,8 +2146,8 @@ rows.
 - ~~Dead `next`/`prev` methods.~~ ~~The query round trip blocks the UI despite being spawned.~~ Neither since 2026-12-22.
 - ~~A running query cannot be cancelled by a key, and does not say how long it has run.~~ Neither since 2026-12-22
   ([above](#what-a-tab-is-running)).
-- No connection retry or reconnect if the server goes away; a cluster tab whose poll fails
-  keeps drawing its last model and says the poll failed.
+- ~~No connection retry or reconnect if the server goes away.~~ It is [dialled again](#what-the-session-is-connected-to) since
+  2026-12-24. A cluster tab whose poll fails keeps drawing its last model and says the poll failed.
 - The cluster tab shows the node the connection reached: `Replication` is that node's own
   groups, and a `Members` from a follower is as current as its log, and carries that node's own
   capacity and no other member's ([Resolved #232](../appendix/resolved/former-leader-capacity.md)),

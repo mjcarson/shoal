@@ -68,7 +68,9 @@ pub mod history;
 pub mod images;
 pub mod imports;
 pub mod keymap;
+pub mod link;
 pub mod log;
+mod password;
 mod reads;
 mod same;
 pub mod saved;
@@ -174,6 +176,13 @@ pub enum AppEvent<S: QuerySupport> {
         sent: Uuid,
         /// What was read of the object so far, or the refusal of its read
         outcome: Result<components::Previewed, String>,
+    },
+    /// What became of the connection the session sends through
+    Link {
+        /// What it was followed under, which tells it from one no longer sent through
+        sent: Uuid,
+        /// What did
+        change: link::Change,
     },
     /// The member a `SET NODE` names was connected to, or why it could not be
     Pinned {

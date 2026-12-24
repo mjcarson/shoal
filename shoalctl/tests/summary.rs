@@ -106,13 +106,14 @@ fn summed(state: &mut TabState<SummaryDbClient>, column: usize) -> Summary {
     grid.summary().expect("a column is selected").clone()
 }
 
-/// The status bar's line, without the blanks after it
+/// The status bar's line, without the blanks after it or the connection, which has the room the summary leaves
 ///
 /// # Arguments
 ///
 /// * `ui` - The UI
 fn bar(ui: &mut films::Session) -> String {
-    ui.drawn().lines().last().expect("the screen has lines").trim_end().to_owned()
+    let bar = ui.drawn().lines().last().expect("the screen has lines").to_owned();
+    bar.rsplit_once("  127.0.0.1:").map_or(&*bar, |(said, _)| said).trim_end().to_owned()
 }
 
 /// Draw a UI on a terminal of another width from here on

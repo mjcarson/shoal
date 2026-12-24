@@ -485,7 +485,9 @@ fn sources(dir: &Path) -> Vec<std::path::PathBuf> {
         .collect()
 }
 
-/// No source but the keymap names a key, so nothing can handle one the keymap does not know of
+/// No source of the UI but the keymap names a key, so nothing can handle one the keymap does not know of
+///
+/// A password is typed before there is a UI, and no key it is typed with can be bound.
 #[test]
 fn no_key_is_handled_outside_the_keymap() {
     let all = sources(&Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
@@ -505,7 +507,7 @@ fn no_key_is_handled_outside_the_keymap() {
             );
         }
     }
-    assert_eq!(naming, ["keymap.rs"], "a key is handled outside the keymap");
+    assert_eq!(naming, ["keymap.rs", "password.rs"], "a key is handled outside the keymap");
 }
 
 /// An action has a name of its own and says what it does, and each preset binds every one

@@ -36,6 +36,7 @@ use crate::editor::{Editor, Stage, Tty};
 use crate::figures;
 use crate::history::History;
 use crate::images::Images;
+use crate::link::{self, Following, Link};
 use crate::log::LogLines;
 use crate::saved::{Files, Kept, Read};
 use crate::session::{Pinned, Session, Set};
@@ -165,6 +166,12 @@ pub struct App<S: QuerySupport + Send + Sync> {
     session: Session<S>,
     /// The member being connected to for the session to be pinned to, and what it was asked for under
     pinning: Option<(Uuid, String)>,
+    /// What is known of the connection it sends through
+    link: Link,
+    /// The client that is the connection of
+    linked: Arc<Shoal<S>>,
+    /// What follows it, once something does
+    following: Option<Following>,
     /// A channel to send App events over
     app_tx: AsyncSender<AppEvent<S>>,
     /// A channel to receive App events over
@@ -337,7 +344,11 @@ where
             None => TabContent::new(),
         };
         // create our app
+        let linked = session.client().clone();
         Self {
+            link: Link::of(&linked),
+            linked,
+            following: None,
             session,
             pinning: None,
             app_tx,
@@ -1300,6 +1311,38 @@ where
         }
     }
 
+    /// Follow the connection the session sends through, and dial it again whenever it is lost
+    ///
+    /// [`App::drive`] calls this as it begins.
+    pub fn follow_link(&mut self) {
+        self.following = Some(link::follow(&self.linked, &self.app_tx));
+    }
+
+    /// Turn to the connection the session sends through now, where a `SET NODE` has changed which that is
+    fn relink(&mut self) {
+        if Arc::ptr_eq(&self.linked, self.session.client()) {
+            return;
+        }
+        self.linked = self.session.client().clone();
+        self.link = Link::of(&self.linked);
+        // what is still to come of the other is told by what it was followed under
+        if self.following.is_some() {
+            self.follow_link();
+        }
+    }
+
+    /// Take in what became of the connection
+    ///
+    /// # Arguments
+    ///
+    /// * `sent` - What it was followed under
+    /// * `change` - What did
+    fn handle_link(&mut self, sent: Uuid, change: link::Change) {
+        if self.following.as_ref().is_some_and(|following| following.sent == sent) {
+            self.link.change(change, Instant::now());
+        }
+    }
+
     /// What the status bar says of how the session is set, if any of it is
     fn set_said(&self) -> Option<String> {
         let pinning = self.pinning.as_ref().map(|(_, name)| format!("connecting to {name}"));
@@ -1939,9 +1982,10 @@ where
         // what is selected comes to is said beside the mode, in the room the transfers leave
         let set = self.set_said();
         let room = self.status_bar.room(chunks[4].width, mode, set.as_deref(), transfers.as_deref());
+        let room = room.saturating_sub(StatusBar::kept_for(&self.link));
         let active = self.tabs.active;
         let summary = self.tabs.tabs.get_mut(active).and_then(|tab| tab.summary_line(room));
-        self.status_bar.render(frame, chunks[4], mode, set, summary, transfers);
+        self.status_bar.render(frame, chunks[4], mode, set, summary, transfers, &self.link);
 
         // Compute pane rectangles for the content section
         self.hypertile.compute_layout(chunks[3]);
@@ -2120,6 +2164,7 @@ where
     ///
     /// * `terminal` - The terminal to draw on
     pub async fn drive<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<(), B::Error> {
+        self.follow_link();
         // draw an initial frame until we get an event to handle
         terminal.draw(|frame| self.render(frame))?;
         self.draw_images();
@@ -2177,6 +2222,7 @@ where
                 }
             }
             AppEvent::Pinned { tab_id, sent, query, outcome } => self.handle_pinned(tab_id, sent, &query, outcome),
+            AppEvent::Link { sent, change } => self.handle_link(sent, change),
             AppEvent::Drawn { tab_id, sent, outcome } => {
                 if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
                     tab.settle_drawn(sent, outcome);
@@ -2222,6 +2268,8 @@ where
         if std::mem::take(&mut self.editing) {
             self.hand_over(terminal).await?;
         }
+        // a `SET NODE` may have been among it
+        self.relink();
         // what an answer ended is kept
         self.remember();
         // a script's text is taken once a frame, however much of it there is
@@ -2247,14 +2295,15 @@ where
         }
     }
 
-    /// Have the loop draw again shortly if any tab is running something or a transfer is, whose time moves with no event, the log is on
-    /// screen, whose lines come with none, or an image is, which the terminal may paint only once more is written
+    /// Have the loop draw again shortly if any tab is running something or a transfer is, whose time moves with no event, the
+    /// connection is lost or came back, whose time does too, the log is on screen, whose lines come with none, or an image is, which
+    /// the terminal may paint only once more is written
     ///
     /// It is an event like any other, so the loop waits on its channel alone, and an idle UI is sent none.
     fn tick(&mut self) {
         let unpainted = self.tabs.get_active_mut().and_then(|tab| tab.preview_mut()).is_some_and(|it| it.wants_a_frame());
         let transferring = self.transfers.running() > 0;
-        let moving = unpainted || transferring || self.on_log() || self.tabs.tabs.iter().any(|tab| tab.elapsed().is_some());
+        let moving = unpainted || transferring || self.link.moving() || self.on_log() || self.tabs.tabs.iter().any(|tab| tab.elapsed().is_some());
         if self.ticking || !moving {
             return;
         }

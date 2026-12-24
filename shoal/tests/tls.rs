@@ -276,6 +276,9 @@ async fn scram_over_tls_authenticates() -> Result<(), TestError> {
     .await?;
     let rows = round_trip(&client, "authed", "over tls".to_owned()).await?;
     assert_eq!(rows, vec!["over tls".to_owned()]);
+    // and says that it is encrypted, and as whom
+    let facts = client.link().borrow().latest.clone().expect("a connection was opened");
+    assert_eq!((facts.principal.as_deref(), facts.encrypted), (Some(USER), true));
     Ok(())
 }
 
