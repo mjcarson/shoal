@@ -2955,6 +2955,20 @@ SHOAL_O233_ROWS=5000 reef test -p shoal --test scan_cpu -- --ignored --nocapture
 sh shoal-spike-scan/results/o233/build-a.sh; sh shoal-spike-scan/results/o233/build-b.sh   # one after the other
 bash shoal-spike-scan/results/o233/run-inproc.sh > target/lab/o233-ab/inproc.log 2>&1
 python3 -I shoal-spike-scan/results/o233/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o233/inproc-cgu1
+# O234 (2026-12-24, applied): a string filter's lookup read every resident row's title to hash it, where a line search
+# compares its length first. what_a_title_lookup_costs (scan_cpu, ignored): 200,000 unsorted 64 B items on one shard and
+# the same rows as line items, whose title is an alias of String the derive never looks up, scanned by 3 to 30 titles
+# of the rows' lengths and of a length they lack. what_a_resident_lookup_costs (shoal-proto, ignored) sets String's
+# cut-over. The A/B: side A eabed140 against side B df25f986, each built at one codegen unit into
+# /optane/shoal-target/o234-ab/target-<a|b> from target/lab/o234-ab/wt-<a|b>, four rounds A B B A B A A B on mimalloc,
+# what_a_title_lookup_costs then what_a_spec_costs a round. run-inproc.sh holds europa's tmdb node and never touches
+# reef.service. The record is shoal-spike-scan/results/o234/README.md, its rule and predictions o234/predictions.md
+SHOAL_O234_ROWS=5000 reef test -p shoal --test scan_cpu -- --ignored --nocapture --exact what_a_title_lookup_costs   # debug smoke
+CARGO_TARGET_DIR=/optane/shoal-target/o234-micro cargo test --release -p shoal-proto --lib --no-run
+taskset -c 8 <that binary> --ignored --nocapture --exact shared::filters::tests::what_a_resident_lookup_costs
+sh shoal-spike-scan/results/o234/build-a.sh; sh shoal-spike-scan/results/o234/build-b.sh   # one after the other
+bash shoal-spike-scan/results/o234/run-inproc.sh > target/lab/o234-ab/inproc.log 2>&1
+python3 -I shoal-spike-scan/results/o234/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o234/inproc-cgu1
 ```
 
 ## 13. Other stores' S3 endpoints and the store comparison

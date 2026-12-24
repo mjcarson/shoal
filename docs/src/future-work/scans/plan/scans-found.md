@@ -2028,6 +2028,15 @@ nodes:
     acceptance:
       - integration: "A row that deletes an archived line of a sorted partition in pieces, lets its log merge, and stops and starts the node with its directory on XFS finds the line gone and the partition a line shorter, and fails before the fix"
       - integration: "`writes_into_a_partition_held_in_place_land_in_order_on_its_decoded_copy` passes from a build whose test directory is on the Optane's XFS"
+  - id: "I507"
+    title: "Item 507: a routed client's lead-moved-back row finds no write hopped when the balancer settles every lead first, under the workspace's load"
+    docs: ["../../../appendix/known-issues.md#507-a-routed-clients-lead-moved-back-row-finds-no-write-hopped-when-the-balancer-settles-every-lead-first-under-the-workspaces-load"]
+    description:
+      why: "`a_routed_clients_strong_reads_follow_a_lead_moved_back` failed in two workspace runs, ws15 and O234's, with no routed write hopped, since nothing holds the balancer and under load every lead can reach its preferred leader before the row's writes; alone it passes."
+      what: "The row makes its premise, a group led away from its preferred leader as its writes go, rather than racing the balancer for it, so it passes under the workspace's load."
+      details: "Filed 2026-12-24 by O234's workspace run (at `df25f986`, `/optane/shoal-target`, europa's tmdb node stopped), at its second run as Tests That Fail Under Load asks of a Fixture failure: at `cluster_fixture.rs:27763`, *no routed write hopped, so the client was told of no leader to keep*; ws15 (2026-11-08) failed it the same way at `:25508`. Passed alone three times in three after O234's (20.4 to 25.6 s). By its source the row starts three nodes at lead weights 4:1:1, waits for voters and leaders, and sends 300 routed writes, each to its group's preferred leader, which hops only where another node leads; nothing holds the balancer. Not established: neither run kept the leads at the first write, and a hop answered but not counted would read the same. Fix direction: read `leads_at_preferred` before the writes, and if every lead is there, move one group's lead off its preferred leader (`ELECT off`, as the row at `cluster_fixture.rs:16856` does) before them; if it still fails, log each group's leader and preferred leader at the first write."
+    acceptance:
+      - integration: "`a_routed_clients_strong_reads_follow_a_lead_moved_back` passes in three workspace runs in a row, or its failure is shown to be the engine's and fixed with a row that reproduces it"
   - id: "I490"
     title: "Item 490: a write with a move's old quorum short by one is answered Ok under the workspace's load"
     status: done
@@ -3607,15 +3616,42 @@ nodes:
       - performance: { text: "A get naming many partitions its shard must read, under a filter of 3,000 values, costs its shard no more cpu a get than under 3 values, beyond the reads themselves, the ranges overlapping", test: "shoal/tests/scan_cpu.rs::what_a_parked_get_costs", status: "met" }
   - id: "O234"
     title: "O234 A string filter's lookup costs a resident row about four times what it costs in isolation"
+    status: done
     optional: true
     needs: ["O207"]
     docs: ["../../../appendix/optimizations.md#o234-a-string-filters-lookup-costs-a-resident-row-about-four-times-what-it-costs-in-isolation"]
     description:
       why: "In O207's A/B a title's lookup cost a resident scan's row 29 to 42 ns, against the 10 ns `what_a_lookup_costs` measured over archived titles side by side, so a filter of 5 to about 30 strings may cost a resident scan more looked up than it did searched."
-      what: "What a lookup costs a resident row is placed, and the cut-over set from rows as a scan holds them, or a lookup skips by length first, so no string filter costs a row more looked up than searched."
-      details: "Found by O207's in-process A/B (2026-12-14, `shoal-spike-scan/results/o207/README.md#in-place-a-lookup-costs-more-than-in-isolation`). By 30, 300 or 3,000 titles alone, each looked up, a resident scan of 200,000 items cost its shard 29 to 42 ns a row more than by 3 titles, searched in a line; at 30 titles a lookup cost about what a line search of 30 does in place. The likely cause, not measured: a resident row's title is an allocation of its own, which a lookup reads to hash for every row, while a line search reads it only for a value of the row's own length. No way of O207's harness was slower; none measured 5 to 29 titles."
+      what: "A string's lookup passes over a row of a length none of its values has before hashing it, and String's cut-over, measured again over resident rows, stays 4, so no filter of 5 to 20 titles costs a resident row more looked up than searched in a line, the ranges overlapping."
+      details: "Found by O207's in-process A/B (2026-12-14, `shoal-spike-scan/results/o207/README.md#in-place-a-lookup-costs-more-than-in-isolation`). Decided with the user (2026-12-24): a mask of the values' lengths and the cut-over measured again over resident rows; the line search's figure in place from a twin table whose title is an alias of `String`, which the derive never looks up; the arms of the rows' lengths naming absent titles of 10 and 11 bytes in turn. **Placed** (eabed140, `what_a_title_lookup_costs`): by 5 to 30 titles of a length the rows lack the items, looked up, cost 33 to 37 ns a row more than the line items, searched; by 3 titles, both searched, alike. The cost is the read of a resident title, an allocation of its own, about 35 ns a row, which a hash made for every row and a line search only for a value of the row's length. **The change** (df25f986): `Lookup` keeps a mask of its values' lengths and `holds` and `holds_archived` test it before the hash, for `String` alone (`LookedUp::BY_LENGTH`); `what_a_resident_lookup_costs` kept `LISTED_MOST` at 4. **The A/B** (four rounds a side, one codegen unit, mimalloc): the items by 10 and 20 titles of lengths the rows lack 0.940 and 0.941, disjoint; on side B every judged pair overlapping, 1.012 at most by medians. Clause 3 failed as written, four ways the mask does not reach 0.6 to 0.9% slower, disjoint, read as the build's own effect. **Applied** (2026-12-24) by the user's decision. Found on the way: O249. The record is `shoal-spike-scan/results/o234/README.md`."
+    performance:
+      labels: ["Side A, the harness's commit (eabed140)", "Side B, O234 (df25f986)"]
+      metrics:
+        - { name: "the worst of the six judged ways (5, 10 and 20 titles of each shape) of the items' least over the line items' greatest, the shard's cpu a page; at most 1 when every pair's ranges overlap or the items' lie below", key: "title-lookup-items-least-over-line-greatest", better: lower, before: 1.052, after: 0.970 }
+        - { name: "the worst of the six judged ways of the items over the line items, medians of the shard's cpu a page", key: "title-lookup-items-over-line-medians", better: lower, before: 1.075, after: 1.012 }
+        - { name: "a resident scan of 200,000 64 B items by 10 titles of a length the rows lack, looked up, the shard's cpu, ms a page", key: "title-lookup-items-10-lacked-cpu-page", unit: "ms", better: lower, before: [14.391, 14.132, 14.594], after: [13.521, 13.485, 13.890] }
+        - { name: "the same by 20 titles of a length the rows lack, ms a page", key: "title-lookup-items-20-lacked-cpu-page", unit: "ms", better: lower, before: [14.383, 14.130, 15.038], after: [13.527, 13.473, 13.878] }
+        - { name: "the same by 5 titles of the rows' lengths, looked up, ms a page", key: "title-lookup-items-5-rows-lengths-cpu-page", unit: "ms", better: lower, before: [14.425, 14.160, 15.101], after: [14.502, 14.449, 15.389] }
+        - { name: "the line items by 5 titles of the rows' lengths, searched, ms a page", key: "title-lookup-line-5-rows-lengths-cpu-page", unit: "ms", better: lower, before: [14.225, 13.999, 14.793], after: [14.333, 14.317, 15.218] }
+        - { name: "the line items by 5 titles of a length the rows lack, searched, a way the mask does not reach, ms a page", key: "title-lookup-line-5-lacked-cpu-page", unit: "ms", better: lower, before: [13.382, 13.217, 13.436], after: [13.459, 13.439, 13.888] }
+        - { name: "a resident scan of 200,000 64 B items by 30 titles alone (O207's way), the shard's cpu, ms a page", key: "spec-titles-30-cpu-page", unit: "ms", better: lower, before: [14.231, 14.189, 14.281], after: [13.957, 13.853, 14.103] }
+        - { name: "the same by 3,000 titles alone, ms a page", key: "spec-titles-3000-cpu-page", unit: "ms", better: lower, before: [14.368, 14.319, 14.385], after: [14.152, 14.062, 14.574] }
+        - { name: "a get of 10,000 items by 3,000 titles alone, the shard's cpu, ms a get", key: "get-titles-3000-cpu", unit: "ms", better: lower, before: [4.042, 4.024, 4.061], after: [3.978, 3.956, 3.984] }
+        - { name: "a lookup of 10 titles of a length the rows lack over 200,000 resident rows read scattered (what_a_resident_lookup_costs), ns a row", key: "resident-lookup-10-lacked-ns", unit: "ns", better: lower, before: 13.22, after: 2.86 }
+      note: "`what_a_title_lookup_costs` and `what_a_spec_costs` (shoal/tests/scan_cpu.rs, ignored), each round on a node of its own: 200,000 unsorted 64 B items on one shard and the same rows as line items, scanned whole in rows (8 pages). In process on europa, release at one codegen unit, mimalloc, the shard on cpu 8, the client on 12 to 14, storage on the Optane, the tmdb node stopped, governor powersave. eabed140 against df25f986, four rounds a side A B B A B A A B; a round's figure its median of three runs by the shard's cpu, each figure [median, lo, hi] over the rounds (2026-12-24). The resident arm is `what_a_resident_lookup_costs` (shoal-proto, taskset -c 8, the median of five runs)."
     acceptance:
-      - performance: { text: "A resident scan by 5, 10 and 20 titles alone, of the rows' lengths and of lengths they lack, costs its shard no more a page looked up than searched in a line, the ranges overlapping or lower" }
+      - unit: { text: "A lookup holds exactly what a line search holds for rows of lengths its values lack, and for values and rows of 63 bytes or more, whose lengths share the mask's top bit", test: "shoal-proto/src/shared/filters.rs::tests::a_lookup_holds_what_a_line_search_holds", status: "met" }
+      - performance: { text: "A resident scan by 5, 10 and 20 titles alone, of the rows' lengths and of lengths they lack, costs its shard no more a page looked up than searched in a line, the ranges overlapping or lower (title-lookup-items-least-over-line-greatest)", metric: "title-lookup-items-least-over-line-greatest", at-most: 1.0 }
+  - id: "O249"
+    title: "O249 A lookup of a power of two values probes a table half full"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o249-a-lookup-of-a-power-of-two-values-probes-a-table-half-full"]
+    description:
+      why: "A `Lookup`'s table is twice its values rounded up to a power of two, so at 4, 8, 16, 32 or 256 values it is half full, and a lookup of titles of the rows' length costs a row 4 to 5 ns more than beside those counts."
+      what: "A lookup costs a row about the same whatever the count of its values, so String's cut-over is not set by a half-full table at 4 values."
+      details: "Found by O234's cut-over (2026-12-24, `shoal-spike-scan/results/o234/README.md#the-cut-over`). Measured, not placed: resident (`what_a_resident_lookup_costs`) a lookup of titles of the rows' length cost 19.04 ns a row at 4 values against 14.39 at 5, 18.62 at 8 against 13.08 at 10, and 18.03 at 16 against 13.79 at 20; archived (`what_a_lookup_costs`) 13.47 at 4 against 11.52 at 6. A probe that misses passes more held slots in a half-full table, each a value confirmed by `==`. Ways to weigh: a table of at least four times its values, or a slot keeping a few bits of its value's hash."
+    acceptance:
+      - performance: { text: "what_a_resident_lookup_costs shows a lookup of titles of the rows' length costing a row as much at 4, 8 and 16 values as at 5, 10 and 20, within its runs' spread" }
   - id: "I491"
     title: "Item 491: a scrub is called served from the groups one member counts"
     status: done

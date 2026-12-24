@@ -61,7 +61,9 @@ fragment of one lone row, the newest holding its key, once its fold is done with
 **Filter set** (`{Row}FilterSet`) — A filter with its long fields' values held for lookup: for each
 filter field of a type the derive knows by name (`String`, the integer primitives) that names more
 values than its type's cut-over (`LookedUp::LISTED_MOST`), a **lookup**, an open addressed table of
-those values' positions, so a row's value is hashed and probed rather than compared with every value.
+those values' positions, so a row's value is hashed and probed rather than compared with every value;
+a string's lookup passes over a row of a length none of its values has before hashing it
+([O234](optimizations.md#o234-a-string-filters-lookup-costs-a-resident-row-about-four-times-what-it-costs-in-isolation)).
 A scan builds it once a page, a get once on each shard, which a parked get keeps for its replays
 ([O233](optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition)); a get of one row, an unsorted exists and a
 conditional write hold nothing in it and search in a line

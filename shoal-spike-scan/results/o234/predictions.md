@@ -29,7 +29,7 @@ Side A is the commit with the harness and no change to any path.
 - **A lookup knows its values' lengths.** `Lookup` keeps a mask of its values' lengths, a bit a length under 63 and
   the top bit for every length past it.
 - **A row of a length no value has is passed over.** `holds` and `holds_archived` test the row's length against the
-  mask before they hash it, for strings alone (`LookedUp::BY_LENGTH`); an integer's check compiles away.
+  mask before they hash it, for strings alone ([`LookedUp::BY_LENGTH`](code:shoal-proto/src/shared/filters.rs::LookedUp::BY_LENGTH)); an integer's check compiles away.
 - **The cut-over measured again, over resident rows.**
   `what_a_resident_lookup_costs` (`shoal-proto/src/shared/filters.rs`, ignored)
   times a line search and a lookup over 200,000 boxed rows whose titles lie apart from them, read in a scattered
@@ -47,7 +47,7 @@ is applied only if all three hold:
    overlap, or the items' lies below. This is O234's acceptance criterion.
 2. **Faster where it should be.** By 10 and 20 titles of lengths the rows lack, side B's items cost the shard less cpu
    a page than side A's, the ranges disjoint.
-3. **Slower nowhere.** No way of either harness, `what_a_title_lookup_costs` or `what_a_spec_costs`, is slower on
+3. **Slower nowhere.** No way of either harness, [`what_a_title_lookup_costs`](code:shoal/tests/scan_cpu.rs::what_a_title_lookup_costs) or [`what_a_spec_costs`](code:shoal/tests/scan_cpu.rs::what_a_spec_costs), is slower on
    side B than on side A beyond its ranges, by its shard's cpu or its wall time.
 
 Otherwise the result goes to the user before anything is applied. If clause 1 fails only by titles of the rows'
@@ -106,7 +106,7 @@ These are predictions from reading the code and from O207's figures, not measure
    bytes, at a load and a test a row.
 6. **The line items, and both tables by 3 titles: within side A's ranges,** or lower by the 1 to 2% a one-codegen-unit
    build has moved every way in O207's and O233's A/Bs.
-7. **`what_a_spec_costs`'s titles alone by 30, 300 and 3,000: about 0.97 times, disjoint.** Their values are of six,
+7. **[`what_a_spec_costs`](code:shoal/tests/scan_cpu.rs::what_a_spec_costs)'s titles alone by 30, 300 and 3,000: about 0.97 times, disjoint.** Their values are of six,
    eight and eleven bytes, so the mask passes over the 99,000 rows of seven, nine and ten: about 0.4 ms a page.
 8. **Its gets by 3,000 titles: 0.92 to 1.0 times.** A get's items 0 to 9,999 have titles of six to nine bytes, and the
    mask passes over the 9,090 of seven and nine.

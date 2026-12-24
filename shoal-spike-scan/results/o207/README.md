@@ -146,3 +146,8 @@ If so, the cut-over of 4 set in isolation is low for resident rows whose titles 
 lookup could skip by length as a line search does. Filed as
 [O234](../../../docs/src/appendix/optimizations.md#o234-a-string-filters-lookup-costs-a-resident-row-about-four-times-what-it-costs-in-isolation).
 It slowed no way of this harness.
+
+**Placed by O234** (2026-12-24, [its record](../o234/README.md#the-cause-placed)). It was the row's bytes: a resident
+title read for its hash costs about 35 ns a row, which a line search pays only for a value of the row's length. Since
+O234 a string's lookup passes over a row of a length none of its values has before hashing it, and the cut-over,
+measured again over resident rows, stays 4.

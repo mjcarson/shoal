@@ -436,7 +436,11 @@ each filter field whose type the derive knows by name: `String` and the integer 
 `Lookup` is built only once its field names more values than its type's cut-over
 (`LookedUp::LISTED_MOST`, measured: 4 for a string and 2 for an integer). It holds the positions
 of the filter's own values in an open addressed table, so a row's value is hashed once and
-probed rather than compared with every value. Any other field, a `bool`, a date, a float, an
+probed rather than compared with every value. A string's lookup also keeps a mask of its values'
+lengths, and passes over a row of a length none of them has before reading its bytes to hash them,
+as the line search passes over it by its length
+([O234](../appendix/optimizations.md#o234-a-string-filters-lookup-costs-a-resident-row-about-four-times-what-it-costs-in-isolation)).
+Any other field, a `bool`, a date, a float, an
 enum or an alias of a `String`, is searched in a line as before, since the derive sees only a
 type's syntax. A field is searched in a line, too, while its set holds no lookup.
 
