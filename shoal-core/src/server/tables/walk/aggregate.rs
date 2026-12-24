@@ -24,7 +24,10 @@
 //! An archived partition its table counts from its entry, an unsorted table's whole record of one row, is
 //! handed out the same way, its record never read, drawn or paced
 //! ([O185](../../../../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)):
-//! **an entry's count is only ever the live rows a read of its records would hand out.**
+//! **an entry's count is only ever the live rows a read of its records would hand out.** Neither is handed out
+//! as a partition: the walk counts them and their live rows, and [`AggregateBody::fold_counted`] folds that count
+//! as the partitions it stands for would be folded, so a walk of 65,536 of them allocates nothing for them
+//! ([O231](../../../../../docs/src/appendix/optimizations.md#o231-a-counts-walk-of-65536-small-archived-partitions-now-and-then-runs-slow)).
 
 use crate::server::steps::Steps;
 use crate::server::ServerError;
@@ -33,7 +36,7 @@ use crate::shared::partitions::{ArchivedPartition, PartitionedRow};
 use crate::shared::traits::ShoalTableSupport;
 
 use super::spec::HeldSpec;
-use super::WalkedPartition;
+use super::{CountedPartitions, WalkedPartition};
 
 /// A page's aggregate being folded: a table's partitions folded into it a step at a time
 pub type AggregateFold<'a> = futures::future::LocalBoxFuture<'a, Result<(), ServerError>>;
@@ -105,6 +108,37 @@ impl AggregateBody {
     #[must_use]
     pub fn count_only(&self) -> bool {
         self.count_only
+    }
+
+    /// Fold the partitions a count's walk counted by their live rows alone, as a count of every row folds each
+    /// partition the walk hands out: each one read, and its live rows read and counted
+    /// ([O231](../../../../../docs/src/appendix/optimizations.md#o231-a-counts-walk-of-65536-small-archived-partitions-now-and-then-runs-slow))
+    ///
+    /// # Arguments
+    ///
+    /// * `counted` - The partitions the walk counted, and their live rows
+    ///
+    /// # Errors
+    ///
+    /// Fails for a page that does not count its rows alone, whose walk never counts a partition by its rows:
+    /// its filter or its terms would need the rows themselves.
+    pub fn fold_counted(&mut self, counted: CountedPartitions) -> Result<(), ServerError> {
+        // nothing counted folds nothing, whatever the page asks
+        if counted.partitions == 0 {
+            return Ok(());
+        }
+        // only a page that counts alone is ever walked by its rows' count
+        if !self.count_only {
+            return Err(ServerError::GlommioGeneric(format!(
+                "an aggregate that holds its rows to a filter or a term was handed {} partitions counted by their rows",
+                counted.partitions
+            )));
+        }
+        // each one read, and its live rows read and counted, as fold counts a partition handed out
+        self.partitions_read = self.partitions_read.saturating_add(counted.partitions);
+        self.rows_read = self.rows_read.saturating_add(counted.rows);
+        self.partial.rows = self.partial.rows.saturating_add(counted.rows);
+        Ok(())
     }
 }
 
@@ -199,4 +233,29 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AggregateBody, CountedPartitions};
+    use crate::shared::aggregates::{AggregateOp, AggregateTerm};
+
+    /// A count of every row folds the partitions its walk counted by their rows alone as it folds those the
+    /// walk hands out, each read and its rows read and counted; an aggregate that holds its rows to a filter or
+    /// a term is never handed such partitions, and refuses them
+    /// ([O231](../../../../../docs/src/appendix/optimizations.md#o231-a-counts-walk-of-65536-small-archived-partitions-now-and-then-runs-slow))
+    #[test]
+    fn a_count_folds_its_walks_counted_partitions() {
+        // a count of every row, folded from two walks' counts
+        let mut count = AggregateBody::new(&[], true);
+        count.fold_counted(CountedPartitions { partitions: 3, rows: 7 }).expect("a count folds its walk's count");
+        count.fold_counted(CountedPartitions { partitions: 2, rows: 5 }).expect("a count folds its walk's count");
+        assert_eq!((count.rows(), count.rows_read(), count.partitions_read()), (12, 12, 5));
+        // a sum's body takes none, but a walk that counted nothing folds nothing whatever the page asks
+        let term = AggregateTerm { op: AggregateOp::Sum, field: 0 };
+        let mut sum = AggregateBody::new(&[term], true);
+        sum.fold_counted(CountedPartitions::default()).expect("nothing counted folds nothing");
+        assert!(sum.fold_counted(CountedPartitions { partitions: 1, rows: 1 }).is_err());
+        assert_eq!((sum.rows(), sum.partitions_read()), (0, 0));
+    }
 }

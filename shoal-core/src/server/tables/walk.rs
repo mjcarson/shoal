@@ -1033,11 +1033,41 @@ impl WalkedPartition {
     }
 }
 
+/// The partitions a count's walk counted and handed out by their live rows alone, with no bytes, at their capture
+/// ([O184](../../../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy))
+/// or from their entry
+/// ([O185](../../../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)):
+/// how many, and their live rows, which a page that counts its rows alone folds as it folds any partition's rows,
+/// with no [`WalkedPartition`] made for each
+/// ([O231](../../../../docs/src/appendix/optimizations.md#o231-a-counts-walk-of-65536-small-archived-partitions-now-and-then-runs-slow))
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CountedPartitions {
+    /// How many partitions were counted
+    pub partitions: u32,
+    /// Their live rows, every one's
+    pub rows: u64,
+}
+
+impl CountedPartitions {
+    /// Count one more partition of some live rows
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - Its live rows
+    pub fn add(&mut self, rows: u32) {
+        self.partitions = self.partitions.saturating_add(1);
+        self.rows = self.rows.saturating_add(u64::from(rows));
+    }
+}
+
 /// What a page's reads came to
 #[derive(Debug, Default)]
 pub struct WalkRows {
-    /// The partitions, in ascending key order
+    /// The partitions, in ascending key order, but for those a count's walk counted by their rows alone
     pub partitions: Vec<WalkedPartition>,
+    /// The partitions a count's walk counted and handed out by their live rows alone, none of them among
+    /// `partitions` (O231)
+    pub counted: CountedPartitions,
     /// Their bytes
     pub bytes: u64,
     /// Where the next page starts, or none once the range is walked
@@ -1109,6 +1139,15 @@ pub struct WalkRows {
     pub kept: u64,
     /// The kept records let go unused, its page's since its last walk among them (O191)
     pub kept_dropped: u64,
+}
+
+impl WalkRows {
+    /// The partitions handed out so far, those a count's walk counted by their rows alone among them, which
+    /// its bound of partitions counts as it counts any (O231)
+    #[must_use]
+    pub fn handed(&self) -> usize {
+        self.partitions.len().saturating_add(self.counted.partitions as usize)
+    }
 }
 
 /// What a scan page has drawn from its node's scan budget, drawn again as its reads pass it
@@ -3400,7 +3439,7 @@ impl PendingWalk {
                 None => {
                     // a partition's first step asks for the small planned ones after it too (F137)
                     let keys = if first {
-                        self.batch_keys(key, estimate, page.partitions.len())
+                        self.batch_keys(key, estimate, page.handed())
                     } else {
                         vec![key]
                     };
@@ -4155,8 +4194,14 @@ impl PendingWalk {
         let mut page = WalkRows::default();
         let limit = self.bounds.limit.max(1);
         // room for the resident partitions it captured, which it hands out unless its bounds end it
-        // first, so its partitions are never grown and copied a doubling at a time (O189)
-        page.partitions.reserve(self.resident.len().min(limit));
+        // first, so its partitions are never grown and copied a doubling at a time (O189); those a count's
+        // capture counted are counted by their rows alone, and take none (O231)
+        let handing = if self.bounds.counts {
+            self.resident.iter().filter(|(_, captured)| !matches!(captured, Captured::Counted { .. })).count()
+        } else {
+            self.resident.len()
+        };
+        page.partitions.reserve(handing.min(limit));
         // a scan page's reads alone hold their places among its device's scan reads (F128)
         self.device = pace.as_ref().map(|pace| pace.device().clone());
         self.watch = pace.as_ref().and_then(PagePace::watch);
@@ -4595,10 +4640,19 @@ impl PendingWalk {
             // and what a counted partition stands for in the page's bound, at its capture (O184) or from
             // its entry (O185)
             page.passed = page.passed.saturating_add(counted).saturating_add(stands);
-            // hand it out, every piece of it
-            if let Some(handed) = walked {
-                // its first piece, every piece after it and the rows of each of those, none past the
-                // first for a partition whole, which needs no vector of its pieces (O189)
+            // a partition a count's walk counted, at its capture or from its entry, is counted by its live rows
+            // alone: a page that counts its rows alone folds nothing of it but them, so no partition is made for
+            // it, and a walk of 65,536 of them allocates nothing for them (O231)
+            if let (Some(Handed::Rows(rows)), WalkedKind::Partition) = (&walked, kind) {
+                page.counted.add(*rows);
+                // its memory is what its encoded copy's would have been, as a counted partition handed out
+                // counted it (O184)
+                if read_bytes == 0 && cut_read == 0 {
+                    page.from_memory = page.from_memory.saturating_add(counted);
+                }
+            } else if let Some(handed) = walked {
+                // hand it out, every piece of it: its first piece, every piece after it and the rows of each
+                // of those, none past the first for a partition whole, which needs no vector of its pieces (O189)
                 let (rows, bytes, pieces, more_rows) = handed.parts();
                 let size: u64 = bytes.len() as u64 + pieces.iter().map(|piece| piece.len() as u64).sum::<u64>();
                 page.bytes = page.bytes.saturating_add(size);
@@ -4639,7 +4693,7 @@ impl PendingWalk {
                 return Ok(self.ended(page, Some(key), draws, pace.as_ref()));
             }
             // and the page stops once its bounds are met
-            if page.partitions.len() >= limit || page.bytes.saturating_add(page.passed) >= self.bounds.max_bytes {
+            if page.handed() >= limit || page.bytes.saturating_add(page.passed) >= self.bounds.max_bytes {
                 // nothing left to read means the range is done, not the page
                 // a read of the map its budget has no room for leaves more to read, as far as the
                 // page can tell (item 392)

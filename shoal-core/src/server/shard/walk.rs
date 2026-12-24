@@ -56,8 +56,8 @@ use crate::server::errors::ShoalError;
 use crate::server::messages::{Reply, ReplyKind, ServerMsg};
 use crate::server::shard::ShardContact;
 use crate::server::tables::walk::{
-    KeptRecords, NamedKeys, PageDraws, PartitionBody, ReadOn, WalkBounds, WalkKept, WalkRows, WalkedPartition,
-    CAPTURE_KEYS_MAX, NAMED_KEYS_MAX, PACED_BOUND,
+    CountedPartitions, KeptRecords, NamedKeys, PageDraws, PartitionBody, ReadOn, WalkBounds, WalkKept, WalkRows,
+    WalkedPartition, CAPTURE_KEYS_MAX, NAMED_KEYS_MAX, PACED_BOUND,
 };
 use crate::server::ServerError;
 use crate::shared::identity::{GroupId, NodeId, TableId};
@@ -308,8 +308,12 @@ pub struct WalkPage {
     pub tablet: u16,
     /// What the page was asked for
     pub ask: WalkAsk,
-    /// The partitions, in ascending key order
+    /// The partitions, in ascending key order, but for those a count's walk counted by their rows alone
     pub partitions: Vec<WalkedPartition>,
+    /// The partitions a count's walk counted and handed out by their live rows alone, none of them among
+    /// `partitions`, which a page that counts its rows alone folds as it folds any partition's rows
+    /// ([O231](../../../../docs/src/appendix/optimizations.md#o231-a-counts-walk-of-65536-small-archived-partitions-now-and-then-runs-slow))
+    pub counted: CountedPartitions,
     /// Their archived bytes
     pub bytes: u64,
     /// The applied index the copy had reached when the page began, or none on a standalone node
@@ -498,6 +502,13 @@ impl ListedEntry {
 }
 
 impl WalkPage {
+    /// The partitions the page handed out, those a count's walk counted by their rows alone among them, which
+    /// its bound of partitions counts as it counts any (O231)
+    #[must_use]
+    pub fn handed(&self) -> usize {
+        self.partitions.len().saturating_add(self.counted.partitions as usize)
+    }
+
     /// Whether a scan could read on from where this page stopped at once: it stopped at a bound of its own,
     /// its partitions, its bytes or what it drew, with more of its range to read and inside no partition
     ///
@@ -1754,7 +1765,7 @@ impl Walks {
         figures.pages += 1;
         if page.next.is_none() {
             figures.ended_range += 1;
-        } else if page.partitions.len() >= limit {
+        } else if page.handed() >= limit {
             figures.ended_limit += 1;
         } else if page.bytes.saturating_add(page.passed) >= max_bytes {
             // the merge's own bound: the bytes it handed out and those it read past or counted at its
@@ -1770,8 +1781,9 @@ impl Walks {
         // and what it read and handed out
         figures.resident += u64::from(page.resident);
         figures.archived += u64::from(page.archived);
-        figures.partitions += page.partitions.len() as u64;
-        figures.rows += page.partitions.iter().map(|partition| u64::from(partition.rows)).sum::<u64>();
+        // a count's partitions counted by their rows alone among them (O231)
+        figures.partitions += page.handed() as u64;
+        figures.rows += page.partitions.iter().map(|partition| u64::from(partition.rows)).sum::<u64>() + page.counted.rows;
         figures.bytes += page.bytes;
         figures.reads += page.reads;
         // and what its view read of its map (item 392)
@@ -2434,6 +2446,7 @@ where
                 tablet: ask.tablet,
                 ask,
                 partitions: Vec::new(),
+                counted: CountedPartitions::default(),
                 bytes: 0,
                 boundary,
                 led,
@@ -3672,6 +3685,7 @@ where
             tablet: flight.ask.tablet,
             ask: flight.ask,
             partitions: rows.partitions,
+            counted: rows.counted,
             bytes: rows.bytes,
             boundary: flight.boundary,
             led: flight.led,

@@ -984,8 +984,9 @@ impl PendingWalk {
         // the walk's order, which its resident partitions are compared with its archived ones by (O197)
         let named = self.bounds.keys.clone();
         // what the page holds already, counted as its merge counts it, the dead partitions it read
-        // past among its bytes (item 371)
-        let mut count = page.partitions.len();
+        // past among its bytes (item 371) and the partitions a count's walk counted by their rows among its
+        // partitions (O231)
+        let mut count = page.handed();
         let mut bytes = page.bytes.saturating_add(page.passed);
         let mut resident = self.resident.iter().peekable();
         // the wave's whole records with their partitions' numbers, and its reads by when needed
@@ -1771,8 +1772,8 @@ mod tests {
     use crate::server::tables::storage::fs::map::write_record;
     use crate::server::tables::storage::fs::ArchiveMap;
     use crate::server::tables::walk::{
-        aligned, ArchivedWalk, Captured, Folded, KeptRecords, NamedKeys, PageDraws, PendingWalk, ReadOn, WalkBounds,
-        WalkKept, WalkRows, PACED_BOUND,
+        aligned, ArchivedWalk, Captured, CountedPartitions, Folded, KeptRecords, NamedKeys, PageDraws, PendingWalk,
+        ReadOn, WalkBounds, WalkKept, WalkRows, PACED_BOUND,
     };
     use crate::server::tables::partitions::RecordBytes;
     use crate::server::tables::storage::fs::map::tablet_range;
@@ -3127,7 +3128,9 @@ mod tests {
     /// live handing nothing out. Each stands in the page's bound at its table's count of it, as its encoded
     /// copy did, so the page ends where a page of rows would; and no encode step is asked, the page having
     /// no way to one
-    /// ([O184](../../../../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy))
+    /// ([O184](../../../../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy)).
+    /// The page counts them and their rows, and makes no partition of them
+    /// ([O231](../../../../../docs/src/appendix/optimizations.md#o231-a-counts-walk-of-65536-small-archived-partitions-now-and-then-runs-slow))
     #[test]
     fn a_counted_partition_is_handed_out_by_its_rows_and_hides_its_archive() {
         let _turn = turn();
@@ -3145,8 +3148,8 @@ mod tests {
                     (27, Captured::Counted { rows: 0, overlay: true, estimate: 500 }),
                 ])
             };
-            // a page with room for everything: every partition in key order, the counted ones by their
-            // rows alone and the archived ones as they lie
+            // a page with room for everything: the archived ones as they lie, and the counted ones by their
+            // rows alone, 20's and 25's, none of 27's living (O231)
             let page = count_page_of(&map, 0, resident(), 1 << 20, None)
                 .finish(Steps::yielding(), None, None)
                 .await
@@ -3156,7 +3159,8 @@ mod tests {
                 .iter()
                 .map(|partition| (partition.key, partition.rows, partition.bytes.len()))
                 .collect();
-            assert_eq!(walked, vec![(10, 1, 4096), (20, 5, 0), (25, 3, 0), (30, 1, 4096)]);
+            assert_eq!(walked, vec![(10, 1, 4096), (30, 1, 4096)]);
+            assert_eq!(page.counted, CountedPartitions { partitions: 2, rows: 8 });
             // 20's archive hidden, unread: 10 and 30 a read each, the record between them read by none
             assert_eq!((page.resident, page.archived, page.reads), (3, 2, 2));
             // the counted ones stand in its bound at their estimates, and those handed out in its memory,
@@ -3171,7 +3175,7 @@ mod tests {
                 .await
                 .expect("a bounded count's page");
             let keys: Vec<u64> = bounded.partitions.iter().map(|partition| partition.key).collect();
-            assert_eq!(keys, vec![10, 20, 25]);
+            assert_eq!((keys, bounded.counted), (vec![10], CountedPartitions { partitions: 2, rows: 8 }));
             assert_eq!(bounded.next, Some(25));
             // and one that has covered 10 has no room for 20's estimate, so it ends before it
             let short = count_page_of(&map, 0, resident(), 4096 + 1000, None)
@@ -3179,7 +3183,7 @@ mod tests {
                 .await
                 .expect("a short count's page");
             let keys: Vec<u64> = short.partitions.iter().map(|partition| partition.key).collect();
-            assert_eq!(keys, vec![10]);
+            assert_eq!((keys, short.counted), (vec![10], CountedPartitions::default()));
             assert!(short.full, "the page ended for want of room for 20");
             map.close_all().await.unwrap();
         });
@@ -3212,9 +3216,9 @@ mod tests {
             // 20 planned and asked of a step from its position alone, which found nothing of it left
             assert_eq!(asked.borrow().clone(), vec![(vec![20], Some(vec![7u8; 8]))]);
             assert_eq!(page.planned, 1);
-            // so only 25 is counted
-            let walked: Vec<(u64, u32)> = page.partitions.iter().map(|partition| (partition.key, partition.rows)).collect();
-            assert_eq!(walked, vec![(25, 3)]);
+            // so only 25 is counted, by its rows alone and handed out as no partition (O231)
+            assert!(page.partitions.is_empty(), "a counted partition was handed out as one");
+            assert_eq!(page.counted, CountedPartitions { partitions: 1, rows: 3 });
             map.close_all().await.unwrap();
         });
     }
@@ -3247,9 +3251,11 @@ mod tests {
             // takes a planned overlay's, and found both deleted
             assert_eq!(asked.borrow().clone(), vec![(vec![20, 25], None)]);
             assert_eq!((page.planned, page.encode_steps), (1, 1));
-            // so 10 as it lies and 25 by its count, the step's answer for it let go
+            // so 10 as it lies and 25 by its count alone, handed out as no partition (O231), the step's answer
+            // for it let go
             let walked: Vec<(u64, u32)> = page.partitions.iter().map(|partition| (partition.key, partition.rows)).collect();
-            assert_eq!(walked, vec![(10, 1), (25, 2)]);
+            assert_eq!(walked, vec![(10, 1)]);
+            assert_eq!(page.counted, CountedPartitions { partitions: 1, rows: 2 });
             map.close_all().await.unwrap();
         });
     }
@@ -3288,12 +3294,9 @@ mod tests {
                 .finish(Steps::yielding(), Some(PageDraws::new(budget.clone(), 0, 0)), Some(PagePace::new(device.clone())))
                 .await
                 .expect("a count's page");
-            let walked: Vec<(u64, u32, usize)> = page
-                .partitions
-                .iter()
-                .map(|partition| (partition.key, partition.rows, partition.bytes.len()))
-                .collect();
-            assert_eq!(walked, vec![(10, 1, 0), (20, 1, 0), (30, 1, 0)]);
+            // each counted by its rows alone, and none handed out as a partition (O231)
+            assert!(page.partitions.is_empty(), "a partition counted from its entry was handed out as one");
+            assert_eq!(page.counted, CountedPartitions { partitions: 3, rows: 3 });
             // every one from its archive, and none of them read
             assert_eq!((page.resident, page.archived, page.reads), (0, 3, 0));
             assert_eq!((page.from_archives, page.from_memory, page.bytes), (0, 0, 0));
@@ -3319,9 +3322,66 @@ mod tests {
                 .await
                 .expect("a bounded count's page that reads");
             let keys = |page: &WalkRows| page.partitions.iter().map(|partition| partition.key).collect::<Vec<u64>>();
-            assert_eq!(keys(&counted), vec![10, 20]);
-            assert_eq!((keys(&counted), counted.next), (keys(&read), read.next));
+            // the counted page's two by their rows alone, where the page that read them hands both out (O231)
+            assert_eq!((counted.partitions.len(), counted.counted), (0, CountedPartitions { partitions: 2, rows: 2 }));
+            assert_eq!(keys(&read), vec![10, 20]);
+            assert_eq!((counted.handed(), counted.next), (read.partitions.len(), read.next));
             assert_eq!((counted.reads, read.reads > 0), (0, true));
+            map.close_all().await.unwrap();
+        });
+    }
+
+    /// A count's walk hands out none of the partitions it counts, at its capture or from their entries, as a
+    /// partition, nor gives them room: it counts them and their live rows, and its bound of partitions counts
+    /// them as it counts any, so a walk of a count's limit of them ends there having allocated nothing for them
+    /// ([O231](../../../../../docs/src/appendix/optimizations.md#o231-a-counts-walk-of-65536-small-archived-partitions-now-and-then-runs-slow))
+    #[test]
+    fn a_counts_walk_counts_its_counted_partitions_and_hands_none_out() {
+        let _turn = turn();
+        LocalExecutor::default().run(async {
+            let temp_dir = test_dir();
+            let (_conf, map) = archive_map(&temp_dir).await;
+            // four archived partitions their entries count, and two resident ones their capture counted between
+            write(&map, &[(Some(10), 4096), (Some(20), 4096), (Some(30), 4096), (Some(40), 4096)], 1).await;
+            let resident = || {
+                VecDeque::from([
+                    (15, Captured::Counted { rows: 4, overlay: false, estimate: 100 }),
+                    (25, Captured::Counted { rows: 6, overlay: false, estimate: 100 }),
+                ])
+            };
+            // a count's page of at most `limit` partitions, counting from its entries
+            let bounded = |limit| {
+                let bounds = WalkBounds {
+                    tablet: 0,
+                    start: 0,
+                    high: 1000,
+                    limit,
+                    max_bytes: 1 << 20,
+                    plan: true,
+                    cut: true,
+                    resume: None,
+                    fields: false,
+                    keys: None,
+                    read_on: ReadOn::driver(),
+                    counts: true,
+                    spec: None,
+                };
+                let archived = ArchivedWalk::new(map.clone(), map.scan_walk(0, 1000, 1000, None));
+                PendingWalk::new(bounds, 1000, resident(), archived, fold, |_, _, _, _, _| Box::pin(async { Ok(Ok(None)) }))
+                    .with_sort_keys(unread_sort_keys())
+                    .with_entry_rows(one_row_a_record)
+            };
+            let page = bounded(5).finish(Steps::yielding(), None, None).await.expect("a count's page");
+            // 10, 15, 20, 25 and 30 counted, none made a partition nor given room, and the page ended at its bound
+            // with 40 left to read
+            assert_eq!((page.partitions.len(), page.partitions.capacity()), (0, 0));
+            assert_eq!(page.counted, CountedPartitions { partitions: 5, rows: 1 + 4 + 1 + 6 + 1 });
+            assert_eq!((page.handed(), page.next), (5, Some(30)));
+            assert_eq!((page.resident, page.archived, page.reads), (2, 3, 0));
+            // and a page past them all counts every one, its range done
+            let whole = bounded(1000).finish(Steps::yielding(), None, None).await.expect("a whole count's page");
+            assert_eq!(whole.counted, CountedPartitions { partitions: 6, rows: 14 });
+            assert_eq!((whole.partitions.capacity(), whole.next), (0, None));
             map.close_all().await.unwrap();
         });
     }
@@ -3390,7 +3450,8 @@ mod tests {
                 .finish(Steps::yielding(), Some(PageDraws::new(budget.clone(), 0, 0)), Some(PagePace::new(device.clone())))
                 .await
                 .expect("a count's first page");
-            assert_eq!(walked(&first), vec![(10, 7, 0)]);
+            // counted by its rows alone, handed out as no partition (O231)
+            assert_eq!((walked(&first), first.counted), (vec![], CountedPartitions { partitions: 1, rows: 7 }));
             assert_eq!((first.reads, first.passed, first.next), (0, 4096, Some(10)));
             // the next page counts 20 whole from its slot, past the page's bytes, cut nowhere and read never
             let second = count_page_of(&map, 20, VecDeque::new(), 2 * 4096, None)
@@ -3398,7 +3459,7 @@ mod tests {
                 .finish(Steps::yielding(), Some(PageDraws::new(budget.clone(), 0, 0)), Some(PagePace::new(device.clone())))
                 .await
                 .expect("a count's second page");
-            assert_eq!(walked(&second), vec![(20, 30, 0)]);
+            assert_eq!((walked(&second), second.counted), (vec![], CountedPartitions { partitions: 1, rows: 30 }));
             assert_eq!((second.reads, second.passed, second.position.is_none()), (0, 3 * 4096, true));
             assert_eq!((second.resident, second.archived, second.from_archives), (0, 1, 0));
             // its device paced nothing but its map's reads, and its budget held nothing once the pages went
@@ -3412,7 +3473,7 @@ mod tests {
                 .finish(Steps::yielding(), None, None)
                 .await
                 .expect("a count's last page");
-            assert_eq!(walked(&last), vec![(30, 1, 4096), (40, 5, 0)]);
+            assert_eq!((walked(&last), last.counted), (vec![(30, 1, 4096)], CountedPartitions { partitions: 1, rows: 5 }));
             assert_eq!((last.resident, last.archived, last.reads), (1, 1, 1));
             map.close_all().await.unwrap();
         });
@@ -3451,8 +3512,10 @@ mod tests {
                 .iter()
                 .map(|partition| (partition.key, partition.rows, partition.bytes.len()))
                 .collect();
-            // 10 and 40 by their entries, 20 by its capture, its archive hidden, and 30 read
-            assert_eq!(walked, vec![(10, 1, 0), (20, 5, 0), (30, 1, 4096), (40, 1, 0)]);
+            // 10 and 40 by their entries, 20 by its capture, its archive hidden, all three by their rows alone
+            // (O231), and 30 read
+            assert_eq!(walked, vec![(30, 1, 4096)]);
+            assert_eq!(page.counted, CountedPartitions { partitions: 3, rows: 7 });
             assert_eq!((page.resident, page.archived, page.reads), (1, 3, 1));
             assert_eq!(page.from_archives, 4096);
             // a page that hands its rows out reads every record, whatever its table could count

@@ -2558,6 +2558,14 @@ impl<D: ShoalDatabase> PageTask<D> {
     /// A page answered in rows whose rows could not be written is refused: none of it was handed
     /// out, so its scan asks it again from where it stood.
     async fn take(&mut self, page: &mut ScanRead, mut read: WalkPage) -> Result<Option<u64>, Stop> {
+        // only a page that counts its rows alone asks a walk that counts partitions by their rows, and nothing
+        // but its aggregate folds them (O231)
+        if read.counted.partitions > 0 && page.aggregate.is_none() {
+            return Err(Stop::Refused(WalkRefusal::new(
+                ErrorCode::Internal,
+                "a page answered in rows or partitions was handed partitions counted by their rows alone",
+            )));
+        }
         page.tablets_read += 1;
         page.work = page.work.saturating_add(read.bytes).saturating_add(read.passed);
         // its waits for its device, which an ordered page sums across its walks (Resolved #444)
@@ -2573,6 +2581,8 @@ impl<D: ShoalDatabase> PageTask<D> {
             // (O176)
             let spec = Self::read_spec(&self.ask)?;
             let folded = D::scan_aggregate(self.table, spec, &read.partitions, aggregate, &mut self.steps).await;
+            // and the partitions its walk counted by their rows alone, as their partitions would have been (O231)
+            let folded = folded.and_then(|()| aggregate.fold_counted(read.counted));
             if let Err(error) = folded {
                 // nothing of a page whose fold failed is answered: its scan asks it again from where it stood
                 return Err(Stop::Refused(WalkRefusal::new(
