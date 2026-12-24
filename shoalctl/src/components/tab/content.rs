@@ -62,6 +62,8 @@ fn when_taken(insert: &ParsedInsert) -> String {
 pub struct TabContent {
     /// The colour of the pane's border
     border: Color,
+    /// Whether a pane says whose it is, as it does where there are several
+    named: bool,
 }
 
 impl TabContent {
@@ -73,6 +75,7 @@ impl TabContent {
     pub fn new() -> Self {
         Self {
             border: Color::Cyan,
+            named: false,
         }
     }
 
@@ -85,6 +88,25 @@ impl TabContent {
     pub fn bordered(mut self, border: Color) -> Self {
         self.border = border;
         self
+    }
+
+    /// Draw the next pane as one of several, whose title starts with its tab's label, or as the only one
+    ///
+    /// # Arguments
+    ///
+    /// * `several` - Whether there are others
+    pub fn among(&mut self, several: bool) {
+        self.named = several;
+    }
+
+    /// A tab's title, after its label where the panes say whose they are
+    ///
+    /// # Arguments
+    ///
+    /// * `tab` - The tab
+    /// * `title` - Its title
+    fn title_of<S: QuerySupport + Send + Sync>(&self, tab: &Tab<S>, title: String) -> String {
+        if self.named { format!("{} · {title}", tab.label) } else { title }
     }
 
     /// Render the content area to the frame
@@ -139,7 +161,7 @@ impl TabContent {
                 return;
             }
             // the title says whose the rows are, and what the tab is waiting for
-            let (title, paging) = (tab.title(), tab.paging());
+            let (title, paging) = (self.title_of(tab, tab.title()), tab.paging());
             // where its rows are exported to is typed under them
             let mut area = area;
             if let Some(prompt) = &tab.export_prompt {
@@ -339,6 +361,10 @@ impl TabContent {
         let title = match selected {
             Some(tab) if !tab.content.is_empty() => tab.title(),
             _ => "Results".to_owned(),
+        };
+        let title = match selected {
+            Some(tab) => self.title_of(tab, title),
+            None => title,
         };
         // only the lines the pane shows, inside its border: so a line past any count is reached, and no line
         // past those is laid out each frame (item 480)

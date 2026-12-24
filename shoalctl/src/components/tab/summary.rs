@@ -212,7 +212,7 @@ impl Loaded {
         };
         let rest = match self.paging {
             Paging::Running => ", more to read",
-            Paging::Cancelled | Paging::Ended(End::Refused(_)) => ", not all read",
+            Paging::Cancelled | Paging::Held | Paging::Ended(End::Refused(_)) => ", not all read",
             Paging::Whole | Paging::Ended(End::Done | End::Limit) => "",
         };
         format!("{of} loaded{dropped}{rest}")

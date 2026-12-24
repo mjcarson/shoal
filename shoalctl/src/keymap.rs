@@ -211,6 +211,13 @@ actions! {
     CloseStatsHelp, "close_stats_help", "Close the explanation, or the chart on its own";
     GrowPane, "grow_pane", "Grow the pane";
     ShrinkPane, "shrink_pane", "Shrink the pane";
+    SplitBeside, "split_beside", "Hold a copy of these rows in a pane beside this one";
+    SplitBelow, "split_below", "Hold a copy of these rows in a pane under this one";
+    NextPane, "next_pane", "Go to the next pane";
+    PreviousPane, "previous_pane", "Go to the previous pane";
+    ClosePane, "close_pane", "Close the pane, its tab kept";
+    CompareResults, "compare_results", "Mark what differs from the pane left last, or stop";
+    ScrollTogether, "scroll_together", "Scroll with the pane left last, or stop";
     Quit, "quit", "Quit";
 }
 
@@ -848,6 +855,8 @@ const VIM: &[PresetBinding] = &[
     (Context::Grid, Action::CopyRow, &["O"]),
     (Context::Grid, Action::DeleteRows, &["d"]),
     (Context::Grid, Action::Export, &["E"]),
+    (Context::Grid, Action::CompareResults, &["D"]),
+    (Context::Grid, Action::ScrollTogether, &["T"]),
     (Context::Bucket, Action::MoveDown, &["j", "down"]),
     (Context::Bucket, Action::MoveUp, &["k", "up"]),
     (Context::Bucket, Action::OpenDirectory, &["enter", "l", "right"]),
@@ -875,6 +884,12 @@ const VIM: &[PresetBinding] = &[
     (Context::Normal, Action::NextTab, &["g n"]),
     (Context::Normal, Action::PreviousTab, &["g p"]),
     (Context::Normal, Action::OpenStatsTab, &["space s"]),
+    // vim's own keys for its windows
+    (Context::Normal, Action::SplitBeside, &["ctrl-w v"]),
+    (Context::Normal, Action::SplitBelow, &["ctrl-w s"]),
+    (Context::Normal, Action::NextPane, &["ctrl-w w"]),
+    (Context::Normal, Action::PreviousPane, &["ctrl-w W"]),
+    (Context::Normal, Action::ClosePane, &["ctrl-w q"]),
     (Context::Normal, Action::Quit, &["q"]),
 ];
 
@@ -916,6 +931,8 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Grid, Action::CopyRow, &["ctrl-d"]),
     (Context::Grid, Action::DeleteRows, &["delete"]),
     (Context::Grid, Action::Export, &["ctrl-e"]),
+    (Context::Grid, Action::CompareResults, &["space ="]),
+    (Context::Grid, Action::ScrollTogether, &["space T"]),
     (Context::Bucket, Action::MoveDown, &["down"]),
     (Context::Bucket, Action::MoveUp, &["up"]),
     (Context::Bucket, Action::OpenDirectory, &["enter", "right"]),
@@ -944,6 +961,11 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Normal, Action::PreviousTab, &["ctrl-pageup"]),
     // `space s` sorts a bucket here
     (Context::Normal, Action::OpenStatsTab, &["space S"]),
+    (Context::Normal, Action::SplitBeside, &["space |"]),
+    (Context::Normal, Action::SplitBelow, &["space -"]),
+    (Context::Normal, Action::NextPane, &["f6"]),
+    (Context::Normal, Action::PreviousPane, &["shift-f6"]),
+    (Context::Normal, Action::ClosePane, &["space k"]),
     (Context::Normal, Action::Quit, &["ctrl-q"]),
 ];
 

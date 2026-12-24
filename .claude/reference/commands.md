@@ -2528,6 +2528,11 @@ cargo test -p shoalctl --test palette
 # the mouse (2026-12-24): clicks, the menu, a header's sort and a column's edge; the ignored one times a sort
 cargo test -p shoalctl --test mouse
 cargo test --release -p shoalctl --test mouse -- --ignored --nocapture
+# results side by side (2026-12-24): a held copy, two scrolled together aligned by key, and what differs marked, over the stub node of
+# `edits`; the ignored one times a match of 10,000 rows. By hand, `Ctrl-w v` then `D` in the example `bucket_browser`
+cargo test -p shoalctl --lib compare
+cargo test -p shoalctl --test panes
+cargo test -p shoalctl --test panes -- --ignored --nocapture
 # the clipboard (2026-12-24): each format decoded out of the OSC 52 sent, and what is refused. By hand, the example `bucket_browser` in a
 # `tmux -L <name>` of its own with `set -s set-clipboard on`, whose `show-buffer` is what was copied
 cargo test -p shoalctl --lib clipboard

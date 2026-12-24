@@ -400,6 +400,8 @@ fn every_key_handled_today_reaches_its_action() {
         (Context::Normal, Char('+'), none, Action::NewTab),
         (Context::Normal, Char('='), none, Action::NewTab),
         (Context::Normal, Char('-'), none, Action::CloseTab),
+        (Context::Grid, Char('D'), KeyModifiers::SHIFT, Action::CompareResults),
+        (Context::Grid, Char('T'), KeyModifiers::SHIFT, Action::ScrollTogether),
         (Context::Normal, Char(']'), none, Action::GrowPane),
         (Context::Normal, Char('['), none, Action::ShrinkPane),
     ];
@@ -888,6 +890,8 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                     app.tabs.tabs[0].query = "SELECT".to_owned();
                     keys(&mut app, " ").await;
                 }
+                // a pane has a size to be split once it was drawn
+                overlay(&mut app);
                 let (code, modifiers) = listed_key(key);
                 press(&mut app, code, modifiers).await;
                 // closing the only tab leaves none to look at
@@ -911,6 +915,17 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                     }
                     "Open the cluster's figures" => {
                         app.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Stats) && !app.query_focused
+                    }
+                    // the copy is beside the rows, which keep the keys
+                    "Hold a copy of these rows in a pane beside this one" | "Hold a copy of these rows in a pane under this one" => {
+                        app.tabs.tabs.len() == 2 && app.tabs.active == 0 && app.tabs.tabs[1].grid.is_some()
+                    }
+                    // with one pane there is none to close or to go with, which is said
+                    "Close the pane, its tab kept" => {
+                        grid.note.as_ref().is_some_and(|note| note.problem && note.text.contains("the only pane"))
+                    }
+                    "Mark what differs from the pane left last, or stop" | "Scroll with the pane left last, or stop" => {
+                        grid.note.as_ref().is_some_and(|note| note.problem && note.text.contains("no other pane"))
                     }
                     "Select the row, then the next" | "Widen the selection to whole rows" => {
                         selection.shape == Shape::Rows

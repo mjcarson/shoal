@@ -23,7 +23,7 @@ use unicode_width::UnicodeWidthStr;
 
 use super::edits::read_debug;
 use super::grid::{
-    CellKind, Column, Grid, Shape, Written, cell_style, cut, delete_style, dim, draw_editor, drawn_chars, edit_style, pad,
+    CellKind, Column, Grid, Shape, Written, cell_style, cut, delete_style, differing, dim, draw_editor, drawn_chars, edit_style, pad,
     read_value, value_text,
 };
 use super::laid::{Tokens, coloured, drawn_lines, fold_words, is_json, json};
@@ -391,11 +391,16 @@ impl LaidRow {
             .selection()
             .is_some_and(|picked| picked.shape != Shape::Cell && picked.rows.contains(&self.place) && picked.columns.contains(&at));
         let (edit, delete) = (grid.edits.at(self.number, at), grid.deletes.at(self.number));
+        let differs = grid.differs(self.number, at);
         // a document keeps its colours unless something is said of its cell
-        if !field.tokens.is_empty() && edit.is_none() && delete.is_none() && !selected {
+        if !field.tokens.is_empty() && edit.is_none() && delete.is_none() && !selected && !differs {
             return coloured(&field.text, &field.tokens, from, to);
         }
-        let style = edit.map_or_else(|| cell_style(field.kind, false, selected), |edit| edit_style(edit, false));
+        let arrived = || {
+            let style = cell_style(field.kind, false, selected);
+            if differs { style.patch(differing()) } else { style }
+        };
+        let style = edit.map_or_else(arrived, |edit| edit_style(edit, false));
         // a space the line had no room for is left off it
         let text = &field.text[from..to];
         let text = if text.width() > self.room.value { text.trim_end_matches(' ') } else { text };
@@ -743,7 +748,9 @@ impl Expanded {
 /// * `number` - The row's number
 /// * `width` - The width of the pane inside its border
 fn heading(grid: &Grid, number: u64, width: usize) -> Line<'static> {
-    let named = format!("── row {number} ");
+    // what the row is beside another result goes after its number, where there is anything to say of it
+    let mark = grid.mark(number).filter(|mark| *mark != ' ').map(|mark| format!("{mark} ")).unwrap_or_default();
+    let named = format!("── row {number} {mark}");
     let rule = "─".repeat(width.saturating_sub(named.width()));
     Line::styled(named + &rule, delete_style(dim(), grid.deletes.at(number)))
 }

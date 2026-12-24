@@ -49,6 +49,7 @@ use crate::uploads::{self, Gathered, Upload};
 use shoaladm::cluster::{ClusterAction, ClusterModel, Follow};
 
 mod browser;
+mod compare;
 mod completion;
 mod content;
 mod deletes;
@@ -1227,6 +1228,8 @@ pub struct Tab<S: QuerySupport> {
     waiting: bool,
     /// What this tab was running when it was cancelled and how long it had, until it runs something else
     cancelled: Option<String>,
+    /// Whether more rows were to come under those this tab holds a copy of, until it shows an answer of its own
+    held: Option<Paging>,
     /// The write previewed last, sent by a second `Enter` and forgotten by `Esc` or any edit
     /// ([F172](../../../docs/src/features/shql-writes.md))
     pub preview: Option<ParsedWrite>,
@@ -1313,6 +1316,8 @@ impl<S: QuerySupport> Tab<S> {
         grid.statement.clone_from(&self.asked);
         grid.answered = Instant::now();
         self.grid = Some(grid);
+        // these are its own, whatever it held a copy of
+        self.held = None;
         // a path half typed was for the rows before
         self.export_prompt = None;
     }
@@ -2491,7 +2496,7 @@ impl<S: QuerySupport> Tab<S> {
     pub fn paging(&self) -> Paging {
         // the grid is still the answer before while a scan is opening
         if self.scan.pages == 0 {
-            Paging::Whole
+            self.held.clone().unwrap_or(Paging::Whole)
         } else if self.scan.done {
             Paging::Ended(self.scan.end())
         } else if self.scan.running() {
@@ -2600,7 +2605,7 @@ impl<S: QuerySupport> Tab<S> {
     /// # Arguments
     ///
     /// * `why` - What went wrong
-    fn tell(&mut self, why: String) {
+    pub(crate) fn tell(&mut self, why: String) {
         match &mut self.grid {
             Some(grid) => grid.say(why, true),
             None => self.error = Some(QueryError::plain(why)),
@@ -2951,6 +2956,7 @@ where
             opening: None,
             waiting: false,
             cancelled: None,
+            held: None,
             preview: None,
             script_preview: None,
             ran_script: None,
@@ -2973,6 +2979,30 @@ where
             scroll_x: 0,
             phantom: PhantomData,
         }
+    }
+
+    /// A tab that holds a copy of the rows shown here as they are now, if there are any
+    ///
+    /// It reads and writes nothing by itself: the edits staged, the cell being edited and the deletes yet to be answered are this
+    /// tab's alone, and a scan goes on here and not there.
+    #[must_use]
+    pub fn held_copy(&self) -> Option<Self> {
+        let grid = self.grid.as_ref()?;
+        // a copy of a copy is called what the first is
+        let mut held = Tab::new(format!("{} (held)", self.label.trim_end_matches(" (held)")));
+        held.grid = Some(grid.held_copy());
+        // whether more was to come is as it was, but for a scan that read on, which this does not
+        held.held = Some(match self.paging() {
+            Paging::Running => Paging::Held,
+            paging => paging,
+        });
+        held.scan.progress = self.scan.progress.clone();
+        held.rows_as = self.rows_as;
+        // the statement the rows answer, which the box may no longer hold
+        held.query = grid.statement.clone().unwrap_or_else(|| self.query.clone());
+        held.query_cursor = held.query.len();
+        held.asked.clone_from(&self.asked);
+        Some(held)
     }
 
     /// Get the byte offset of the character before the cursor
@@ -4441,6 +4471,10 @@ pub struct TabState<S: QuerySupport + Send + Sync> {
     pub viewport_height: u16,
     /// The visible width of the content viewport (set during render)
     pub viewport_width: u16,
+    /// The tabs shown in panes other than the active one's, which moving to the next tab goes past
+    pub(crate) elsewhere: Vec<Uuid>,
+    /// The two tabs whose rows are scrolled together, if two are
+    pub(crate) paired: Option<[Uuid; 2]>,
     /// The type of queries this Tab can handle
     phantom: PhantomData<S>,
 }
@@ -4472,6 +4506,8 @@ where
             active: 0,
             viewport_height: 0,
             viewport_width: 0,
+            elsewhere: Vec::new(),
+            paired: None,
             phantom: PhantomData,
         }
     }
@@ -4524,6 +4560,16 @@ where
         self.tabs.push(Tab::new("New Tab"));
         // set this new tab as active
         self.active = self.tabs.len() - 1;
+    }
+
+    /// Add a tab after the active one, which stays active
+    ///
+    /// # Arguments
+    ///
+    /// * `tab` - The tab
+    pub(crate) fn add_beside(&mut self, tab: Tab<S>) {
+        let at = (self.active + 1).min(self.tabs.len());
+        self.tabs.insert(at, tab);
     }
 
     /// Open a cluster tab, which starts polling at once
@@ -4608,28 +4654,33 @@ where
         false
     }
 
-    /// Move to the next tab in the tab order
+    /// Move to the next tab in the tab order that no other pane shows
     ///
     /// Wraps around from the last tab to the first.
     pub fn next(&mut self) {
-        if self.tabs.is_empty() {
-            return;
-        }
-        self.active = (self.active + 1) % self.tabs.len();
+        self.step(1);
     }
 
-    /// Move to the previous tab in the tab order
+    /// Move to the previous tab in the tab order that no other pane shows
     ///
     /// Wraps around from the first tab to the last.
     pub fn prev(&mut self) {
-        if self.tabs.is_empty() {
-            return;
+        // one back is all but one on, around the end
+        self.step(self.tabs.len().saturating_sub(1));
+    }
+
+    /// Move some tabs on, and as many again for as long as another pane shows the one that is come to
+    ///
+    /// # Arguments
+    ///
+    /// * `by` - How many tabs
+    fn step(&mut self, by: usize) {
+        let count = self.tabs.len();
+        // with every other tab in a pane of its own this comes back to where it was
+        let steps = (1..=count).map(|step| (self.active + step * by) % count);
+        if let Some(next) = steps.into_iter().find(|at| !self.elsewhere.contains(&self.tabs[*at].id)) {
+            self.active = next;
         }
-        self.active = if self.active == 0 {
-            self.tabs.len() - 1
-        } else {
-            self.active - 1
-        };
     }
 
     /// Rebuild the completions on offer for the active tab's query
@@ -4785,6 +4836,22 @@ where
         let Some(tab) = self.get_active_mut() else { return };
         if tab.grid.as_mut().is_some_and(go) {
             tab.scan.more();
+            let id = tab.id;
+            self.read_on_beside(id);
+        }
+    }
+
+    /// Ask the scan whose rows are scrolled along with a tab's for its next page, if there is one
+    ///
+    /// It is asked by the move that asked the tab's own, and by no page.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The tab that was moved in
+    fn read_on_beside(&mut self, id: Uuid) {
+        let Some(pair) = self.paired.filter(|pair| pair.contains(&id)) else { return };
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id != id && pair.contains(&tab.id)) {
+            tab.scan.more();
         }
     }
 
@@ -4795,9 +4862,20 @@ where
     /// * `dy` - The lines or rows to scroll down by, or up if negative
     /// * `dx` - The columns of the screen to scroll text right by, a grid moving one of its own columns
     pub fn scroll(&mut self, dy: i16, dx: i16) {
-        let vh = self.viewport_height;
-        let vw = self.viewport_width;
-        let Some(tab) = self.get_active_mut() else {
+        self.scroll_tab(self.active, (self.viewport_width, self.viewport_height), dy, dx);
+    }
+
+    /// Scroll what a tab shows, held to its bounds
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The tab's place among the tabs
+    /// * `room` - The columns and the rows of the screen its pane has inside its border
+    /// * `dy` - The lines or rows to scroll down by, or up if negative
+    /// * `dx` - The columns of the screen to scroll text right by, a grid moving one of its own columns
+    pub(crate) fn scroll_tab(&mut self, at: usize, room: (u16, u16), dy: i16, dx: i16) {
+        let (vw, vh) = room;
+        let Some(tab) = self.tabs.get_mut(at) else {
             return;
         };
         // a preview is over the rows, and scrolls in their place, stopping at its last line as it is drawn
@@ -4839,6 +4917,8 @@ where
             // a scan's next page is asked for as the window nears the end of what there is
             if grid.scroll(i64::from(dy), isize::from(dx.signum())) {
                 tab.scan.more();
+                let id = tab.id;
+                self.read_on_beside(id);
             }
             return;
         }

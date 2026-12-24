@@ -28,7 +28,7 @@ use uuid::Uuid;
 use crate::AppEvent;
 use crate::clipboard::{Clipboard, CopyAs};
 use crate::components::{
-    CompletionMenu, Cost, DeleteKeys, Drill, ErrorBar, ExportKeys, Folded, FoldedSlot, Found, Grid, HelpOverlay, HistorySearch, Hit, ListingState, Menu, Opened, Palette, PaletteAction, PaletteKeys, Preview, PreviewKeys, PromptKeys, QueryError, Reach, RowsAs, SaveKeys, SavePrompt, SavedKeys, SavedList, ScanRead, Sidebar, SidebarKeys, Sourced, Statement, StatsView, StatusBar, Tab, TabContent, TabKind,
+    CompletionMenu, Cost, DeleteKeys, Drill, ErrorBar, ExportKeys, Folded, FoldedSlot, Found, Grid, HelpOverlay, HistorySearch, Hit, ListingState, Menu, Opened, Paging, Palette, PaletteAction, PaletteKeys, Preview, PreviewKeys, PromptKeys, QueryError, Reach, RowsAs, SaveKeys, SavePrompt, SavedKeys, SavedList, ScanRead, Sidebar, SidebarKeys, Sourced, Statement, StatsView, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState, UploadKeys, count,
 };
 use crate::guard::{Access, WriteKind};
@@ -91,6 +91,34 @@ enum PaneKind {
     Content(Uuid),
     /// The schema's sidebar, of which there is one at most
     Sidebar,
+}
+
+/// The narrowest and the lowest a pane is split into, its border counted
+const SMALLEST_PANE: (u16, u16) = (24, 7);
+
+/// Two tabs whose rows are scrolled together
+#[derive(Debug, Clone)]
+struct Pairing {
+    /// The one whose order both are drawn in and whose window the other goes along with, which is the one with the keys if
+    /// either has them
+    leader: Uuid,
+    /// The other
+    follower: Uuid,
+    /// Whether what differs between the two is marked
+    marks: bool,
+    /// Whether more rows of each were to come as they were matched last, none until they are
+    matched: Option<(Paging, Paging)>,
+}
+
+impl Pairing {
+    /// Whether a tab is one of the two
+    ///
+    /// # Arguments
+    ///
+    /// * `tab` - The tab
+    fn has(&self, tab: Uuid) -> bool {
+        self.leader == tab || self.follower == tab
+    }
 }
 
 /// What is open over whatever is under the query box, which takes every key
@@ -196,6 +224,8 @@ pub struct App<S: QuerySupport + Send + Sync> {
     tabs_component: TabSelector,
     /// The content component for rendering the tab content area
     content_component: TabContent,
+    /// The same for the panes that do not have the keys
+    unfocused_component: TabContent,
     /// The status bar component for rendering the mode indicator
     status_bar: StatusBar,
     /// The query input component for entering queries
@@ -244,6 +274,10 @@ pub struct App<S: QuerySupport + Send + Sync> {
     panes: HashMap<PaneId, PaneKind>,
     /// The hypertile pane ID for the currently focused content pane
     focused_content_pane: PaneId,
+    /// The other content panes, the one focused last at the end
+    focused_before: Vec<PaneId>,
+    /// The two tabs whose rows are scrolled together, if any are
+    pairing: Option<Pairing>,
     /// The schema, as its sidebar lists it
     pub sidebar: Sidebar,
     /// The pane the sidebar is in, while it is shown
@@ -371,6 +405,7 @@ where
             query_focused: true,
             tabs_component: TabSelector::new(),
             content_component,
+            unfocused_component: TabContent::new().bordered(Color::DarkGray),
             status_bar: StatusBar::new(access.clone()),
             query_input: TabQueryBar::new(),
             error_bar: ErrorBar::new(),
@@ -395,6 +430,8 @@ where
             hypertile,
             panes,
             focused_content_pane: content_pane,
+            focused_before: Vec::new(),
+            pairing: None,
             sidebar: Sidebar::of::<S>(),
             sidebar_pane: None,
             sidebar_ratio: SIDEBAR_RATIO,
@@ -783,17 +820,332 @@ where
         self
     }
 
-    /// Update the focused content pane's tab UUID to match the currently active tab.
+    /// Show the tab that is now active: in the focused pane, or by going to the pane that shows it already
     ///
-    /// Call this after any operation that changes which tab is active so the pane
-    /// map stays in sync. In a future multi-pane world each pane tracks its own
-    /// tab independently; for now there is only one content pane.
+    /// Call this after any operation that changes which tab is active, so that a tab is in one pane at most.
     fn sync_focused_pane_tab(&mut self) {
-        if let Some(tab) = self.tabs.get_active() {
-            let tab_id = tab.id;
-            if let Some(kind) = self.panes.get_mut(&self.focused_content_pane) {
-                *kind = PaneKind::Content(tab_id);
+        let Some(tab_id) = self.tabs.get_active().map(|tab| tab.id) else { return };
+        match self.pane_of(tab_id) {
+            Some(pane) if pane != self.focused_content_pane => self.go_to_pane(pane),
+            _ => {
+                self.panes.insert(self.focused_content_pane, PaneKind::Content(tab_id));
             }
+        }
+        self.note_panes();
+    }
+
+    /// The pane that shows a tab, if one does
+    ///
+    /// # Arguments
+    ///
+    /// * `tab_id` - The tab
+    fn pane_of(&self, tab_id: Uuid) -> Option<PaneId> {
+        self.panes.iter().find(|(_, kind)| matches!(kind, PaneKind::Content(shown) if *shown == tab_id)).map(|(pane, _)| *pane)
+    }
+
+    /// The tab a pane shows, if it shows one
+    ///
+    /// # Arguments
+    ///
+    /// * `pane` - The pane
+    fn tab_in(&self, pane: PaneId) -> Option<Uuid> {
+        match self.panes.get(&pane) {
+            Some(PaneKind::Content(tab_id)) => Some(*tab_id),
+            _ => None,
+        }
+    }
+
+    /// Tell the tabs which of them the other panes show
+    fn note_panes(&mut self) {
+        self.tabs.elsewhere = self.focused_before.iter().filter_map(|pane| self.tab_in(*pane)).collect();
+    }
+
+    /// Give a pane the keys, and make the tab it shows the active one
+    ///
+    /// # Arguments
+    ///
+    /// * `pane` - A content pane
+    fn go_to_pane(&mut self, pane: PaneId) {
+        self.focused_before.retain(|before| *before != pane);
+        // a pane that was closed is not one to go back to
+        if pane != self.focused_content_pane && self.panes.contains_key(&self.focused_content_pane) {
+            self.focused_before.push(self.focused_content_pane);
+        }
+        self.focused_content_pane = pane;
+        let focused = self.hypertile.focus_pane(pane);
+        debug_assert!(focused.is_ok(), "a pane that is laid out could not be focused");
+        // the query box over the panes is the active tab's
+        let shown = self.tab_in(pane);
+        if let Some(at) = self.tabs.tabs.iter().position(|tab| Some(tab.id) == shown) {
+            self.tabs.set_active(at);
+        }
+        self.note_panes();
+    }
+
+    /// Go to a pane, unless a cell half typed in this one cannot be staged, which keeps the keys
+    ///
+    /// Returns whether that pane has them.
+    ///
+    /// # Arguments
+    ///
+    /// * `pane` - A content pane
+    fn focus_pane(&mut self, pane: PaneId) -> bool {
+        if pane == self.focused_content_pane {
+            return true;
+        }
+        if let Some(grid) = self.tabs.get_active_mut().and_then(|tab| tab.grid.as_mut())
+            && grid.editor.is_some()
+        {
+            grid.stage();
+            if grid.editor.is_some() {
+                return false;
+            }
+        }
+        self.go_to_pane(pane);
+        true
+    }
+
+    /// The content pane drawn at a place on the screen, if one is
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The place
+    fn pane_at(&self, at: Position) -> Option<PaneId> {
+        let mut shown = self.panes.keys().copied().filter(|pane| Some(*pane) != self.sidebar_pane);
+        shown.find(|pane| self.hypertile.pane_rect(*pane).is_some_and(|area| area.contains(at)))
+    }
+
+    /// Go some panes on in the order they are laid out in, around from the last to the first
+    ///
+    /// # Arguments
+    ///
+    /// * `back` - Whether to go the other way
+    fn step_pane(&mut self, back: bool) {
+        /// List the panes of a layout from its first to its last
+        fn list(node: &Node, panes: &mut Vec<PaneId>) {
+            match node {
+                Node::Pane(pane) => panes.push(*pane),
+                Node::Split { first, second, .. } => {
+                    list(first, panes);
+                    list(second, panes);
+                }
+            }
+        }
+        let mut panes = Vec::new();
+        list(self.hypertile.root(), &mut panes);
+        panes.retain(|pane| Some(*pane) != self.sidebar_pane);
+        let Some(at) = panes.iter().position(|pane| *pane == self.focused_content_pane) else { return };
+        let on = if back { panes.len() - 1 } else { 1 };
+        self.focus_pane(panes[(at + on) % panes.len()]);
+    }
+
+    /// Say something under the active tab's rows, or under its query where it has none
+    ///
+    /// # Arguments
+    ///
+    /// * `why` - What to say
+    fn refuse(&mut self, why: String) {
+        if let Some(tab) = self.tabs.get_active_mut() {
+            tab.tell(why);
+        }
+    }
+
+    /// Split the focused pane, the new half showing a copy of its rows as they are now, or an empty tab where it has none
+    ///
+    /// The keys stay where they are, so that what is run next is beside what was held.
+    ///
+    /// # Arguments
+    ///
+    /// * `direction` - The way the two halves are laid out
+    fn split(&mut self, direction: Direction) {
+        // nothing is read in a pane there is no room for
+        let area = self.hypertile.pane_rect(self.focused_content_pane).unwrap_or_default();
+        let half = match direction {
+            Direction::Horizontal => (area.width / 2, area.height),
+            Direction::Vertical => (area.width, area.height / 2),
+        };
+        if half.0 < SMALLEST_PANE.0 || half.1 < SMALLEST_PANE.1 {
+            let (columns, lines) = SMALLEST_PANE;
+            return self.refuse(format!("the pane is too small to split: each half needs {columns} columns and {lines} lines"));
+        }
+        let Ok(pane) = self.hypertile.split_focused(direction) else {
+            return self.refuse("the pane could not be split".to_owned());
+        };
+        // the new pane was given the focus, which stays with the one that was split
+        let focused = self.hypertile.focus_pane(self.focused_content_pane);
+        debug_assert!(focused.is_ok(), "the pane that was split is still laid out");
+        let held = self.tabs.get_active().and_then(Tab::held_copy).unwrap_or_else(|| Tab::new("New Tab"));
+        self.panes.insert(pane, PaneKind::Content(held.id));
+        // it goes beside the tab it is a copy of, and is the one to compare with
+        self.tabs.add_beside(held);
+        self.focused_before.push(pane);
+        self.note_panes();
+        self.moved_panes();
+    }
+
+    /// Close the focused pane and go to the one focused before it, unless it is the only one
+    ///
+    /// The tab it showed is kept, and is among those moved between again. Returns whether it was closed.
+    fn close_pane(&mut self) -> bool {
+        let Some(before) = self.focused_before.last().copied() else { return false };
+        if self.hypertile.close_focused().is_err() {
+            return false;
+        }
+        self.panes.remove(&self.focused_content_pane);
+        self.go_to_pane(before);
+        self.moved_panes();
+        true
+    }
+
+    /// Have what is drawn in the panes drawn anew where they are now
+    fn moved_panes(&mut self) {
+        // where a click went is not where that cell is any more
+        self.clicked = None;
+        self.tabs.tabs.iter_mut().filter_map(Tab::preview_mut).for_each(Preview::cleared);
+    }
+
+    /// Scroll the active tab's rows together with those of the pane focused last, or stop
+    ///
+    /// Two that are scrolled together already only start or stop having what differs marked, where that is what was asked.
+    ///
+    /// # Arguments
+    ///
+    /// * `marks` - Whether what differs is to be marked
+    fn pair(&mut self, marks: bool) {
+        let Some(tab) = self.tabs.get_active_mut() else { return };
+        // whatever was said under the rows was of what was done before this
+        if let Some(grid) = &mut tab.grid {
+            grid.note = None;
+        }
+        let active = tab.id;
+        let mut pair = None;
+        if let Some(pairing) = self.pairing.take() {
+            let same = pairing.marks == marks;
+            self.unpair(&pairing);
+            if pairing.has(active) {
+                // the same asked again stops it
+                if same {
+                    return;
+                }
+                pair = Some(if pairing.leader == active { pairing.follower } else { pairing.leader });
+            }
+        }
+        let Some(other) = pair.or_else(|| self.tab_in(*self.focused_before.last()?)) else {
+            let split = self.key_of(Context::Normal, Action::SplitBeside).map(|key| format!("; {key} holds a copy of these rows in one"));
+            return self.refuse(format!("there is no other pane to go with{}", split.unwrap_or_default()));
+        };
+        // two results that have no rows in common are said to be so, rather than all their rows marked
+        let find = |id: Uuid| self.tabs.tabs.iter().find(|tab| tab.id == id).and_then(|tab| tab.grid.as_ref());
+        let refused = match (find(active), find(other)) {
+            (Some(one), Some(two)) if marks => one.comparable(two).err().map(|why| format!("not compared: {why}")),
+            (Some(_), Some(_)) => None,
+            (Some(_), None) => Some("the pane left last shows no rows to go with these".to_owned()),
+            (None, _) => return,
+        };
+        if let Some(why) = refused {
+            return self.refuse(why);
+        }
+        self.pairing = Some(Pairing { leader: active, follower: other, marks, matched: None });
+        self.tabs.paired = Some([active, other]);
+    }
+
+    /// Have two tabs' rows drawn with no other beside them again
+    ///
+    /// # Arguments
+    ///
+    /// * `pairing` - The two
+    fn unpair(&mut self, pairing: &Pairing) {
+        self.tabs.paired = None;
+        let paired = self.tabs.tabs.iter_mut().filter(|tab| pairing.has(tab.id));
+        paired.filter_map(|tab| tab.grid.as_mut()).for_each(Grid::part);
+    }
+
+    /// Match the rows of the two tabs scrolled together, if either's have changed since they were
+    ///
+    /// This is done as a frame is drawn and nowhere else, so whatever changes a row only has to drop what it was matched as.
+    fn match_pair(&mut self) {
+        let Some(mut pairing) = self.pairing.take() else { return };
+        // a tab that left its pane is beside nothing
+        if self.pane_of(pairing.leader).is_none() || self.pane_of(pairing.follower).is_none() {
+            return self.unpair(&pairing);
+        }
+        // the one with the keys is the one that is moved in
+        if self.tabs.get_active().is_some_and(|tab| tab.id == pairing.follower) {
+            std::mem::swap(&mut pairing.leader, &mut pairing.follower);
+            pairing.matched = None;
+        }
+        let place = |id: Uuid| self.tabs.tabs.iter().position(|tab| tab.id == id);
+        let (Some(leader), Some(follower)) = (place(pairing.leader), place(pairing.follower)) else {
+            return self.unpair(&pairing);
+        };
+        let Ok([leader, follower]) = self.tabs.tabs.get_disjoint_mut([leader, follower]) else { return };
+        let pagings = (leader.paging(), follower.paging());
+        match (&mut leader.grid, &mut follower.grid) {
+            (Some(ours), Some(theirs)) => {
+                ours.lead();
+                let holds = ours.is_matched() && theirs.is_matched() && pairing.matched.as_ref() == Some(&pagings);
+                if !holds {
+                    let other = (theirs, &pagings.1, follower.label.as_str());
+                    let matched = ours.match_to(&pagings.0, other, &leader.label, pairing.marks);
+                    // a query run since may have answered with rows of something else
+                    if let (true, Err(why)) = (pairing.marks, matched) {
+                        ours.say(format!("no longer compared: {why}"), true);
+                        return self.unpair(&pairing);
+                    }
+                }
+                pairing.matched = Some(pagings);
+            }
+            // while either has no rows there is nothing to be level with, and they go on once it has
+            (ours, theirs) => {
+                ours.iter_mut().chain(theirs).for_each(Grid::part);
+                pairing.matched = None;
+            }
+        }
+        self.pairing = Some(pairing);
+    }
+
+    /// Put the rows that go along with others level with them, once those were drawn
+    fn level_pair(&mut self) {
+        let Some(pairing) = &self.pairing else { return };
+        let grid = |id: Uuid| self.tabs.tabs.iter().find(|tab| tab.id == id)?.grid.as_ref();
+        let Some(leader) = grid(pairing.leader) else { return };
+        let (level, column) = (leader.window(), leader.cursor().1);
+        let column = leader.columns.get(column).map(|column| column.name.clone()).unwrap_or_default();
+        let follower = pairing.follower;
+        if let Some(grid) = self.tabs.tabs.iter_mut().find(|tab| tab.id == follower).and_then(|tab| tab.grid.as_mut()) {
+            grid.go_level(level, &column);
+        }
+    }
+
+    /// Scroll what is under the pointer: a row shown whole, or the rows of a pane, whichever pane has the keys
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - Where the pointer is
+    /// * `down` - The lines to scroll down by, or up if negative
+    /// * `right` - The columns to scroll right by, or left if negative
+    fn wheel(&mut self, at: Position, down: i16, right: i16) {
+        let pane = self.pane_at(at).unwrap_or(self.focused_content_pane);
+        let Some(mut tab_id) = self.tab_in(pane) else { return };
+        let tab = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id);
+        // a row shown whole beside the cells is scrolled by itself
+        if let Some(tab) = tab.filter(|tab| down != 0 && tab.detail_area().is_some_and(|area| area.contains(at)))
+            && let Some(grid) = &mut tab.grid
+        {
+            return grid.scroll_detail(isize::from(down));
+        }
+        // rows that go along with others are moved by moving those
+        if let Some(pairing) = self.pairing.as_ref().filter(|pairing| pairing.follower == tab_id) {
+            tab_id = pairing.leader;
+        }
+        let area = self.pane_of(tab_id).and_then(|pane| self.hypertile.pane_rect(pane));
+        // nothing has a place on the screen before the first frame
+        let room = match area {
+            Some(area) if pane != self.focused_content_pane => (area.width.saturating_sub(2), area.height.saturating_sub(2)),
+            _ => (self.tabs.viewport_width, self.tabs.viewport_height),
+        };
+        if let Some(place) = self.tabs.tabs.iter().position(|tab| tab.id == tab_id) {
+            self.tabs.scroll_tab(place, room, down, right);
         }
     }
 
@@ -840,12 +1192,10 @@ where
                 // the wheel moves what is under it
                 MouseEventKind::ScrollUp if self.over_sidebar(mouse.column, mouse.row) => self.sidebar.move_cursor(-3),
                 MouseEventKind::ScrollDown if self.over_sidebar(mouse.column, mouse.row) => self.sidebar.move_cursor(3),
-                MouseEventKind::ScrollUp if self.over_detail(mouse.column, mouse.row) => self.scroll_detail(-3),
-                MouseEventKind::ScrollDown if self.over_detail(mouse.column, mouse.row) => self.scroll_detail(3),
-                MouseEventKind::ScrollUp => self.tabs.scroll(-3, 0),
-                MouseEventKind::ScrollDown => self.tabs.scroll(3, 0),
-                MouseEventKind::ScrollLeft => self.tabs.scroll(0, -3),
-                MouseEventKind::ScrollRight => self.tabs.scroll(0, 3),
+                MouseEventKind::ScrollUp => self.wheel(Position::new(mouse.column, mouse.row), -3, 0),
+                MouseEventKind::ScrollDown => self.wheel(Position::new(mouse.column, mouse.row), 3, 0),
+                MouseEventKind::ScrollLeft => self.wheel(Position::new(mouse.column, mouse.row), 0, -3),
+                MouseEventKind::ScrollRight => self.wheel(Position::new(mouse.column, mouse.row), 0, 3),
                 _ => {}
             },
             // a terminal of another size is cleared before it is drawn on
@@ -1307,7 +1657,8 @@ where
                 self.remember();
                 if self.tabs.close_active_tab() {
                     self.quit();
-                } else {
+                // its pane goes with it, unless it is the only one
+                } else if !self.close_pane() {
                     self.sync_focused_pane_tab();
                 }
             }
@@ -1320,6 +1671,19 @@ where
                 self.tabs.prev();
                 self.sync_focused_pane_tab();
             }
+            // hold a copy of the rows in a pane of its own, and go between the panes
+            Action::SplitBeside => self.split(Direction::Horizontal),
+            Action::SplitBelow => self.split(Direction::Vertical),
+            Action::NextPane => self.step_pane(false),
+            Action::PreviousPane => self.step_pane(true),
+            Action::ClosePane => {
+                if !self.close_pane() {
+                    self.refuse("this is the only pane, so it is not closed".to_owned());
+                }
+            }
+            // scroll the rows together with those of the pane left last, marking what differs or not
+            Action::CompareResults => self.pair(true),
+            Action::ScrollTogether => self.pair(false),
             // resize the focused pane
             Action::GrowPane => self.resize_focused_pane(0.05),
             Action::ShrinkPane => self.resize_focused_pane(-0.05),
@@ -1566,8 +1930,8 @@ where
 
     /// Resize the focused content pane by the given delta.
     ///
-    /// Positive delta grows the pane; negative shrinks it. This does nothing until the schema's sidebar is
-    /// shown to take the space from, since the query bar is no longer tiled.
+    /// Positive delta grows the pane; negative shrinks it. This does nothing until there is another pane or the
+    /// schema's sidebar to take the space from, since the query bar is no longer tiled.
     ///
     /// # Arguments
     ///
@@ -1587,28 +1951,6 @@ where
         self.sidebar_area().is_some_and(|area| area.contains(Position::new(x, y)))
     }
 
-    /// Whether a place on the screen is in the row shown whole, or the histogram, beside the active tab's rows
-    ///
-    /// # Arguments
-    ///
-    /// * `x` - The column
-    /// * `y` - The row
-    fn over_detail(&self, x: u16, y: u16) -> bool {
-        let area = self.tabs.get_active().and_then(Tab::detail_area);
-        area.is_some_and(|area| area.contains(Position::new(x, y)))
-    }
-
-    /// Scroll the row shown whole, or the histogram, beside the active tab's rows
-    ///
-    /// # Arguments
-    ///
-    /// * `down` - The lines to scroll down by, or up if negative
-    fn scroll_detail(&mut self, down: isize) {
-        if let Some(grid) = self.tabs.get_active_mut().and_then(|tab| tab.grid.as_mut()) {
-            grid.scroll_detail(down);
-        }
-    }
-
     /// Where the schema's sidebar was drawn last, while it is shown
     fn sidebar_area(&self) -> Option<Rect> {
         self.sidebar_pane.and_then(|pane| self.hypertile.pane_rect(pane))
@@ -1620,7 +1962,7 @@ where
     ///
     /// * `root` - The panes
     fn lay_out(&mut self, root: Node) {
-        // the tree holds the content pane and at most the sidebar's, so neither is refused
+        // the tree holds each content pane and at most the sidebar's once, so neither is refused
         let laid = self.hypertile.set_root(root);
         let focused = self.hypertile.focus_pane(self.focused_content_pane);
         debug_assert!(laid.is_ok() && focused.is_ok(), "the panes could not be laid out");
@@ -2172,6 +2514,12 @@ where
         if hung {
             return;
         }
+        // a click in another pane goes there first, then does what it does here
+        if let Some(pane) = self.pane_at(at)
+            && !self.focus_pane(pane)
+        {
+            return;
+        }
         if again {
             self.perform(Action::EditCell);
         } else if self.tabs.get_active_mut().is_some_and(|tab| tab.click(at, false)) {
@@ -2197,12 +2545,17 @@ where
             }
             over => over.is_some() || self.completion_menu.covers(at),
         };
-        let on_cell = self.tabs.get_active().is_some_and(|tab| matches!(tab.hit(at), Some(Hit::Cell { .. })));
+        let pane = self.pane_at(at).unwrap_or(self.focused_content_pane);
+        let shown = self.tab_in(pane);
+        let on_cell = self.tabs.tabs.iter().any(|tab| Some(tab.id) == shown && matches!(tab.hit(at), Some(Hit::Cell { .. })));
         if hung || !on_cell {
             return;
         }
         self.sidebar_focused = false;
         self.blur_query();
+        if !self.focus_pane(pane) {
+            return;
+        }
         // a cell that cannot be staged keeps the keys, so no menu is opened over it
         if self.tabs.get_active_mut().is_some_and(|tab| tab.click(at, true)) {
             self.open_menu(Some(at));
@@ -2266,6 +2619,8 @@ where
     pub fn render(&mut self, frame: &mut Frame) {
         use ratatui::layout::{Constraint, Layout};
 
+        // two results scrolled together are matched before anything is said of either
+        self.match_pair();
         // the query box is only as tall as its query, so measure it before laying anything out
         // a log or a stats tab has none, so it is not drawn there either
         let querying = self.tabs.get_active().filter(|tab| tab.kind.has_query_box());
@@ -2320,7 +2675,11 @@ where
 
         // Compute pane rectangles for the content section
         self.hypertile.compute_layout(chunks[3]);
-        let snapshots: Vec<_> = self.hypertile.panes_iter().collect();
+        let mut snapshots: Vec<_> = self.hypertile.panes_iter().collect();
+        // rows that go along with others are drawn last, once it is known where those are
+        let last = self.pairing.as_ref().map(|pairing| pairing.follower);
+        snapshots.sort_by_key(|snap| last.is_some() && self.tab_in(snap.id) == last);
+        let several = !self.focused_before.is_empty();
 
         // First pass: update viewport dimensions from computed rects
         for snap in &snapshots {
@@ -2358,7 +2717,9 @@ where
                     // the transfers are under a bucket's tree, whichever tree they are from, and under rows while one is an export
                     let exports = self.transfers.exports();
                     let shows = |tab: &Tab<S>| tab.browser.is_some() || (exports && tab.grid.is_some());
-                    let under = self.tabs.tabs.iter().find(|tab| tab.id == tab_id && shows(tab));
+                    // and in one pane alone, since they are no tab's
+                    let focused = snap.id == self.focused_content_pane;
+                    let under = self.tabs.tabs.iter().find(|tab| focused && tab.id == tab_id && shows(tab));
                     if let Some(over_rows) = under.map(|tab| tab.grid.is_some()) {
                         let height = self.transfers.height(area);
                         let [tree, under] =
@@ -2373,12 +2734,18 @@ where
                         }
                         area = tree;
                     }
+                    if last == Some(tab_id) {
+                        self.level_pair();
+                    }
                     let mut tab = self.tabs.tabs.iter_mut().find(|t| t.id == tab_id);
                     // looked up anew each frame, so a lead that moves is seen to
                     if let Some(tab) = &mut tab {
                         tab.find_route(&self.session);
                     }
-                    self.content_component.render(frame, area, tab);
+                    // each says whose it is, and the one with the keys has the accent
+                    let content = if focused { &mut self.content_component } else { &mut self.unfocused_component };
+                    content.among(several);
+                    content.render(frame, area, tab);
                 }
                 Some(PaneKind::Sidebar) => {
                     // its foot names the keys as the user has them bound

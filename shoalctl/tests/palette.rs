@@ -138,6 +138,9 @@ fn press(app: &mut App<PaletteDbClient>, written: &str) {
     }
     // a key with no name is the character it types
     let named = NAMED.iter().find(|(name, _)| *name == rest).map(|(_, code)| *code);
+    // nor is one of the function keys, which is told by its number
+    let function = rest.strip_prefix('f').and_then(|number| number.parse().ok()).map(KeyCode::F);
+    let named = named.or(function);
     let code = named.unwrap_or_else(|| KeyCode::Char(rest.chars().next().expect("a key")));
     assert!(named.is_some() || rest.chars().count() == 1, "this test cannot press '{written}'");
     app.handle_event(Event::Key(KeyEvent::new(code, modifiers)));
@@ -223,12 +226,14 @@ enum Scene {
     Stats,
     /// Insert mode, over rows
     Insert,
+    /// Rows, beside a copy of them in another pane
+    Panes,
 }
 
 impl Scene {
     /// Every scene
-    const ALL: [Scene; 7] =
-        [Scene::Box, Scene::BoxOverRows, Scene::Rows, Scene::Sidebar, Scene::Bucket, Scene::Stats, Scene::Insert];
+    const ALL: [Scene; 8] =
+        [Scene::Box, Scene::BoxOverRows, Scene::Rows, Scene::Sidebar, Scene::Bucket, Scene::Stats, Scene::Insert, Scene::Panes];
 
     /// A UI at this scene
     ///
@@ -238,7 +243,7 @@ impl Scene {
     /// * `keymap` - The keys it is driven by
     fn open(self, shoal: &Arc<Shoal<PaletteDbClient>>, keymap: &Keymap) -> App<PaletteDbClient> {
         let mut app = App::with_keymap(shoal.clone(), keymap.clone());
-        if matches!(self, Scene::BoxOverRows | Scene::Rows | Scene::Sidebar | Scene::Insert) {
+        if matches!(self, Scene::BoxOverRows | Scene::Rows | Scene::Sidebar | Scene::Insert | Scene::Panes) {
             let mut grid = Grid::of_table(&["id", "title"], None);
             grid.push((1..=9).map(|id| vec![id.to_string(), format!("\"t{id}\"")]).collect());
             app.tabs.tabs[0].grid = Some(grid);
@@ -271,6 +276,12 @@ impl Scene {
             Scene::Sidebar => app.perform(Action::FocusSidebar),
             Scene::Stats => app.perform(Action::OpenStatsTab),
             Scene::Insert => app.perform(Action::EnterInsert),
+            Scene::Panes => {
+                // a pane has a size to be split once it was drawn
+                drawn(&mut app);
+                app.perform(Action::SplitBeside);
+                assert_eq!(app.tabs.tabs.len(), 2, "the rows were not split");
+            }
             Scene::Box | Scene::BoxOverRows | Scene::Bucket => {}
         }
         app

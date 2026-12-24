@@ -226,7 +226,7 @@ The cluster tab below is still here, and is the same model those commands wait o
                     ┌────────────┬───┴────────┬────────────────┐
                     ▼            ▼            ▼                ▼
                 tab bar      query bar    error box    ratatui-hypertile panes
-                          └── completion                ├── TabState per pane
+                          └── completion                ├── a tab per pane
                                  menu                       │      └── content
                                                             └── the schema's sidebar
 ```
@@ -271,8 +271,9 @@ flag, so an answer to a query the tab has since replaced is dropped. While one r
 [draw that time again](#what-a-tab-is-running) or the progress of a [download](#downloading-objects), an [upload](#uploading-objects), a [delete of objects](#deleting-objects) or an [export](#exporting-rows), while [the log](#the-log) is on screen, whose lines come with no event, or until kitty has [painted an image](#images). A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
 (`shoalctl/src/tasks.rs`).
 
-Panes are managed by `ratatui-hypertile`, giving a tiling layout with multiple independent
-query tabs.
+Panes are managed by `ratatui-hypertile`, ~~giving a tiling layout with multiple independent
+query tabs~~. There was one content pane until 2026-12-24, and there are [any number](#results-side-by-side) since. The layout is the window's
+and not a tab's: each content pane shows one tab, a tab is in one pane at most, and the active tab is the focused pane's.
 
 ## Settings
 
@@ -647,7 +648,10 @@ Outside the query box:
 | `-` | `Ctrl-w` | Close the tab, and shoalctl with its last |
 | `i` | `Insert` | Enter insert mode, where no key does anything yet but `Esc`. ~~Anywhere outside the query box~~ Where no rows are shown: over rows, `i` [edits a cell](#editing-a-cell) |
 | `o` | `Ctrl-n` | [Fill in a new row](#inserting-and-deleting-rows) |
-| `[` / `]` | `[` / `]` | Shrink or grow the focused content pane by 5%, once [the sidebar](#the-schemas-sidebar) is beside it |
+| `[` / `]` | `[` / `]` | Shrink or grow the focused content pane by 5%, once [the sidebar](#the-schemas-sidebar) or [another pane](#results-side-by-side) is beside it |
+| `Ctrl-w v` / `Ctrl-w s` | `Space \|` / `Space -` | [Hold a copy of these rows](#results-side-by-side) in a pane beside this one, or under it |
+| `Ctrl-w w` / `Ctrl-w W` | `F6` / `Shift-F6` | Go to the next pane, or the previous |
+| `Ctrl-w q` | `Space k` | Close the pane, its tab kept |
 | `Tab` | `Tab` | Go to [the schema's sidebar](#the-schemas-sidebar), showing it if it is hidden |
 | `Ctrl-c` | `Ctrl-c` | Cancel [what the tab is running](#what-a-tab-is-running), in insert mode too |
 | `q` | `Ctrl-q` | Quit, once any [upload](#uploading-objects) has cleaned up. Again, quit at once |
@@ -673,6 +677,8 @@ Over an answer's rows, these move the cursor further than a cell, or show a row 
 | `t` | `Space n` | [Show where the row is held and the pages came from](#what-a-query-cost-and-where-it-went) beside the rows |
 | `y` | `Space y` | [Copy](#copying-to-the-clipboard) what is selected, or the cell, to the clipboard as TSV |
 | `s` | `Space s` | [Sort the rows loaded](#sorting-the-rows-loaded) by the cursor's column, then reverse them, then put them back |
+| `D` | `Space =` | [Mark what differs](#results-side-by-side) from the pane left last, or stop |
+| `T` | `Space T` | [Scroll together](#results-side-by-side) with the pane left last, or stop |
 | `m` | `Space m` | [List what can be done to the cell](#the-menu-of-a-cell) |
 | `J` / `K` | `Alt-Down` / `Alt-Up` | Scroll what those show by half a screen |
 | `E` | `Ctrl-e` | [Export the rows](#exporting-rows) to a file, or a bucket's listing over its tree |
@@ -851,6 +857,8 @@ what is under it. Since 2026-12-24 an answer's rows take it too ([`Grid::hit`](c
 | Click a column's name | [Sort the rows loaded](#sorting-the-rows-loaded) by it |
 | Drag the line right of a column's name | Make the column wider or narrower |
 
+- **With [several panes](#results-side-by-side) a click goes to the pane it is in**, then does there what it does. The wheel scrolls the pane
+  under it and leaves the keys where they are.
 - **It works on [rows a field a line](#a-row-shown-whole) and on the row shown whole beside the cells too**, where a click goes to the
   field. A histogram and a route have no cell to go to.
 - **A click asks a scan for no page**, since it goes only to what is on the screen.
@@ -1624,6 +1632,43 @@ MariaDB's `\G` do it ([`RowsAs`](code:shoalctl/src/components/tab/detail.rs::Row
 - **Only the rows on screen are laid out**, and a scan's [next page](#paging-a-scan) is asked for as it is from the cells: by a move or a scroll
   down to within a screen of the last row.
 
+### Results side by side
+
+Since 2026-12-24 results are shown in several panes, so a result before a change is beside the one after it. Run a query, split the pane, run
+it again, then compare ([`Matched`](code:shoalctl/src/components/tab/compare.rs::Matched)):
+
+```text
+┌Film · Results──────────────────┐┌Film (held) · Results───────────┐
+│  # │ id │ title      │ score   ││  # │ id │ title      │ score   │
+│  1 │  1 │ Heat       │   8.2   ││  1 │  1 │ Heat       │   8.2   │
+│≠ 2 │  4 │ Alien      │   8.5   ││≠ 2 │  4 │ Alien      │   8.4   │
+│                                ││+ 3 │  5 │ Brazil     │   7.9   │
+│+ 3 │  7 │ Ronin      │   7.3   ││                                │
+│compared with Film (held): 1 only here, 1 only there, 1 differs · 3 rows
+```
+
+- **A split holds a copy of the rows as they are**, in a tab of its own labelled `(held)`, and the keys stay where they were
+  ([`Tab::held_copy`](code:shoalctl/src/components/tab.rs::Tab::held_copy)). It has no edit staged in the first, and a scan goes on in the first alone:
+  the copy's line says that there was more to read. A query run in it makes it a tab like any other. With no rows to hold, the new pane has an empty tab.
+- **There may be any number of panes**, each split again either way until a half would have under 24 columns or 7 lines. Moving to the next tab goes past
+  those that other panes show, and opening one of them goes to its pane. A tab closed takes its pane with it, and a pane closed keeps its tab.
+- **`D` compares with the pane left last**, which after a split is the copy, and **`T` only scrolls the two together**. The same key again stops it, and so
+  does either tab leaving its pane. A third pane may be gone to meanwhile.
+- **Rows are matched by their keys**: every partition and sort field of a row, the path of an object, the value of a group. Both are drawn in the order
+  of the pane with the keys, a sort there too, and **a row only one has is an empty line in the other**.
+- **Each mark is a character and not only a colour**: `+` for a row the other does not have, `≠` for one with a value that differs, whose cell is magenta, and
+  `?` for one the other may have. **`+` is only said where the other result is whole.** A scan with more to read, or that let its earliest rows go, may
+  have the row, so it is `?` until the scan ends.
+- **Values are compared as they arrived**, by the names of their columns. An edit staged is no difference until it is sent and read again. A column only one of
+  them has is named under the rows.
+- **Two results with no key in common are not compared**, and it is said why: rows of two tables, or a projection without its whole key. `T` goes line by line
+  with those.
+- **A move near the end asks both scans for their next page**, and a page's arrival asks for none, as [ever](#paging-a-scan).
+- Rows [a field a line](#a-row-shown-whole) have the marks, and no empty lines, since a row's height is its own.
+
+Matching 10,000 rows with 10,000, which each page of a scan compared does again, took about 11 ms of a frame (an unoptimized build on jove, one run,
+2026-12-24). The UI waits for it.
+
 ### Paging a scan
 
 A `SCAN`, a `LIST` with a `LIMIT` and an ordered `SCAN` are read a page at a time, as far as they are looked at. Since 2026-12-23:
@@ -2262,7 +2307,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `mouse.rs`, 22, one of them a measurement run by hand, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -2317,6 +2362,9 @@ rows.
 - [The stats tab](#the-stats-tab)'s charts have a gap for the time it was hidden, since nothing was read. Shown beside
   [the sidebar](#the-schemas-sidebar), each reads the figures for itself. A chart's right edge moves as an answer comes, every two seconds,
   where `shoaladm stats` moves it every second. What it has read is gone once it is closed.
+- [Panes](#results-side-by-side) are not kept once the UI is closed, and no key goes to the next difference. The cursor's own keys go over the rows of the
+  pane they are in, so a run of rows only the other has is gone past by a page, the wheel, or from the other pane. Two stacked panes of unequal height
+  may be some lines apart, so that the cursor's line is on the screen in both.
 - [The mouse](#the-mouse) drags no selection, and a column's name has no menu. [A bucket's tree](#browsing-a-bucket) takes only the wheel. While
   the mouse is captured, the terminal selects text only with its own key held, often `Shift`.
 - [A copy](#copying-to-the-clipboard) is said once it is sent, since no terminal answers whether it took it. One with OSC 52 turned off drops it, and so does a tmux

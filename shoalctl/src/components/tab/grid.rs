@@ -8,7 +8,11 @@
 //!
 //! **A row's place is not its number.** A number is the row's from the answer's first, for good, and is what an edit, a delete and
 //! an outcome still to come name it by. A place is where it is drawn, which a sort changes: the cursor, a selection and the window
-//! are places, and [`Grid::number_at`] is the row at one. The two are the same until the rows are sorted.
+//! are places, and [`Grid::number_at`] is the row at one. The two are the same until the rows are sorted, or drawn in another
+//! result's order.
+//!
+//! **Nor is a place a line.** While two results are scrolled together a line may hold a row of the other alone, so the window is of
+//! lines: `top` is one, and [`Grid::line_of`] and [`Grid::place_on`] go between the two, which are the same with no [`Side`].
 
 use ratatui::{
     Frame,
@@ -26,6 +30,7 @@ use std::ops::RangeInclusive;
 use std::time::Instant;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use super::compare::{self, Matched, Side, Standing};
 use super::deletes::{DeleteState, Deletes};
 use super::detail::{Detail, Expanded, RowsAs};
 use super::edits::{CellEditor, Edit, EditState, Edits};
@@ -181,6 +186,8 @@ pub enum Paging {
     Whole,
     /// A scan is running, and has another page to hand out
     Running,
+    /// The rows are a copy of those of a scan that was running, which reads no more
+    Held,
     /// A scan ended, and why
     Ended(End),
     /// A scan was cancelled before its end
@@ -238,10 +245,19 @@ struct Kept {
     cursor: u64,
     /// The number of the row the selection was started from
     anchor: u64,
-    /// How many rows down the screen the cursor is
+    /// How many lines down the screen the cursor is
     line: u64,
     /// The numbers of the rows selected, if a block or whole rows are
     selected: Option<Vec<u64>>,
+}
+
+/// Where a grid scrolled along with another is to be, both counted from the first line
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Level {
+    /// The line at the top of the other's window, none where the other shows its rows a field a line
+    top: Option<u64>,
+    /// The line its cursor is on
+    line: u64,
 }
 
 /// What a summary or a histogram was folded from, which it is kept for as long as nothing in this changes
@@ -285,7 +301,7 @@ pub struct Grid {
     shape: Shape,
     /// Whether moving grows the selection rather than dropping it
     selecting: bool,
-    /// The place of the first row drawn
+    /// The first line drawn, which is a place while no line is the other result's alone
     top: u64,
     /// The first column drawn
     left: usize,
@@ -293,6 +309,14 @@ pub struct Grid {
     height: usize,
     /// The order the user sorted the rows in, if they did
     sorted: Option<Sorted>,
+    /// How its rows are matched to those of another result, while the two are scrolled together
+    side: Option<Side>,
+    /// What is said of that under the rows
+    beside: Option<String>,
+    /// Where the other result's window is, while this one goes along with it
+    level: Option<Level>,
+    /// The line a scroll left the window about, while none of the lines on screen has a row for the cursor to be on
+    adrift: Option<u64>,
     /// Where the cells, or the rows a field a line, were drawn last
     cells: Rect,
     /// The column being dragged to another width, if one is
@@ -367,6 +391,10 @@ impl Grid {
             left: 0,
             height: 0,
             sorted: None,
+            side: None,
+            beside: None,
+            level: None,
+            adrift: None,
             cells: Rect::default(),
             drag: None,
             revision: 0,
@@ -391,6 +419,18 @@ impl Grid {
             editor: None,
             note: None,
         }
+    }
+
+    /// A copy of the rows as they are now, with nothing on them that is still to be sent or answered
+    pub(super) fn held_copy(&self) -> Self {
+        let mut held = self.clone();
+        // it is beside no other result until it is put there
+        held.part();
+        held.edits = Edits::default();
+        // nobody waits here for a delete's answer, so only those that landed are known
+        held.deletes = self.deletes.landed();
+        (held.editor, held.note, held.drag) = (None, None, None);
+        held
     }
 
     /// Name the table the rows are of, which is what an edit of one updates
@@ -559,8 +599,9 @@ impl Grid {
     /// * `rows` - The rows, a value a column
     pub fn push(&mut self, rows: Vec<Vec<String>>) {
         let kept = self.kept();
+        let matched = self.side.take().is_some();
         self.append(rows);
-        self.sort_again(Some(kept));
+        self.sort_again(Some(kept), matched);
     }
 
     /// Add rows after those already held, letting the earliest go past the cap
@@ -600,9 +641,10 @@ impl Grid {
     pub fn set_total(&mut self, row: Vec<String>) {
         // what was laid out of the row is of the total before
         self.revision += 1;
+        self.side = None;
         self.rows.clear();
         self.append(vec![row]);
-        self.sort_again(None);
+        self.sort_again(None, false);
     }
 
     /// Put a total by group in place of the one before it, or as the first, the cursor left where it is
@@ -614,10 +656,11 @@ impl Grid {
     pub fn set_groups(&mut self, rows: Vec<Vec<String>>, groups: u64) {
         // what was laid out of the rows is of the total before
         self.revision += 1;
+        self.side = None;
         self.rows.clear();
         self.append(rows);
         // a group's number is only its rank in this total, so there is no row to keep the cursor on
-        self.sort_again(None);
+        self.sort_again(None, false);
         self.groups = Some(groups);
     }
 
@@ -627,9 +670,9 @@ impl Grid {
         Kept {
             cursor: self.number_at(self.cursor.row),
             anchor: self.number_at(self.anchor.row),
-            line: self.cursor.row.saturating_sub(self.top),
+            line: self.line_of(self.cursor.row).saturating_sub(self.top),
             // only an order can put other rows among them, so those of rows in none are not listed
-            selected: selected.filter(|_| self.sorted.is_some()).map(|picked| self.numbers(picked.rows).collect()),
+            selected: selected.filter(|_| self.ordered()).map(|picked| self.numbers(picked.rows).collect()),
         }
     }
 
@@ -638,9 +681,16 @@ impl Grid {
     /// # Arguments
     ///
     /// * `kept` - The rows to put the cursor and the selection back on, none to leave them at their places
-    fn sort_again(&mut self, kept: Option<Kept>) {
-        let Some(Sorted { column, descending, .. }) = self.sorted else { return };
-        self.sorted = Some(Sorted::of(column, descending, &self.columns[column], self.first(), self.rows.iter()));
+    /// * `matched` - Whether they were matched to another result's until now, whose order they may have been in
+    fn sort_again(&mut self, kept: Option<Kept>, matched: bool) {
+        match self.sorted {
+            Some(Sorted { column, descending, .. }) => {
+                self.sorted = Some(Sorted::of(column, descending, &self.columns[column], self.first(), self.rows.iter()));
+            }
+            // rows in no order but their own stay where they are
+            None if !matched => return,
+            None => {}
+        }
         // what was folded or laid out of a place is of the row that was there
         self.revision += 1;
         if let Some(kept) = kept {
@@ -660,7 +710,8 @@ impl Grid {
         self.anchor.row = self.place_of(kept.anchor).unwrap_or(self.anchor.row);
         self.cursor.row = self.place_of(kept.cursor).unwrap_or(self.cursor.row);
         // and one now near the end moves down the screen, rather than leave the lines under the last row empty
-        self.top = self.cursor.row.saturating_sub(kept.line).min(self.furthest()).max(self.first());
+        self.top = self.line_of(self.cursor.row).saturating_sub(kept.line).min(self.furthest()).max(self.first());
+        self.adrift = None;
         if let Some(were) = &kept.selected {
             let are = self.selection().map(|picked| self.numbers(picked.rows).collect::<Vec<_>>());
             // the two are in different orders after a sort, so they are held to each other as sets
@@ -688,6 +739,8 @@ impl Grid {
         }
         self.clear_selection();
         let kept = self.kept();
+        // the other result is put in this order as the two are matched again
+        self.side = None;
         let descending = match &self.sorted {
             Some(sorted) if sorted.column == column && sorted.descending => None,
             Some(sorted) if sorted.column == column => Some(true),
@@ -699,7 +752,7 @@ impl Grid {
                 let name = width_of(&self.columns[column].name, false);
                 self.columns[column].widen((name + MARK_WIDTH).min(COLUMN_CAP));
                 self.sorted = Some(Sorted { column, descending, numbers: Vec::new() });
-                self.sort_again(Some(kept));
+                self.sort_again(Some(kept), false);
             }
             None => {
                 self.sorted = None;
@@ -722,9 +775,210 @@ impl Grid {
     /// * `place` - The place, from one
     #[must_use]
     pub fn number_at(&self, place: u64) -> u64 {
-        let Some(sorted) = &self.sorted else { return place };
+        let Some(numbers) = self.order() else { return place };
         let at = place.checked_sub(self.first()).and_then(|at| usize::try_from(at).ok());
-        at.and_then(|at| sorted.numbers.get(at)).copied().unwrap_or(place)
+        at.and_then(|at| numbers.get(at)).copied().unwrap_or(place)
+    }
+
+    /// The number of each row in the order they are drawn, none where that is the one they arrived in
+    ///
+    /// Another result's order goes before the user's own, which is this grid's again once it is alone.
+    fn order(&self) -> Option<&[u64]> {
+        let other = self.side.as_ref().and_then(|side| side.order.as_deref());
+        other.or_else(|| self.sorted.as_ref().map(|sorted| sorted.numbers.as_slice()))
+    }
+
+    /// Whether the rows may be in another order than they arrived in
+    fn ordered(&self) -> bool {
+        self.order().is_some()
+    }
+
+    /// The number of each row in this grid's own order: the one its user sorted it in, or the one they arrived in
+    pub(super) fn own_order(&self) -> Vec<u64> {
+        match &self.sorted {
+            Some(sorted) => sorted.numbers.clone(),
+            None => (self.first()..=self.last()).collect(),
+        }
+    }
+
+    /// The line a place is drawn on
+    ///
+    /// # Arguments
+    ///
+    /// * `place` - The place
+    fn line_of(&self, place: u64) -> u64 {
+        let Some(side) = &self.side else { return place };
+        let at = usize::try_from(place.saturating_sub(self.first())).unwrap_or(usize::MAX);
+        self.first() + side.line_of(at) as u64
+    }
+
+    /// The place drawn on a line, if a row of this grid is
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The line
+    fn place_on(&self, line: u64) -> Option<u64> {
+        let at = line.checked_sub(self.first())?;
+        let place = match &self.side {
+            Some(side) => side.place_on(usize::try_from(at).ok()?)? as u64,
+            None => at,
+        };
+        Some(self.first() + place).filter(|place| *place <= self.last())
+    }
+
+    /// The last line there is, one before the first if there are none
+    fn last_line_at(&self) -> u64 {
+        match &self.side {
+            Some(side) => self.dropped + side.height() as u64,
+            None => self.last(),
+        }
+    }
+
+    /// What a row is beside the other result, while the two are compared
+    ///
+    /// # Arguments
+    ///
+    /// * `number` - The row's number
+    pub(super) fn standing(&self, number: u64) -> Option<&Standing> {
+        self.side.as_ref()?.standing(usize::try_from(number.checked_sub(self.first())?).ok()?)
+    }
+
+    /// Whether a row's value in a column is not the one the other result has, while the two are compared
+    ///
+    /// # Arguments
+    ///
+    /// * `number` - The row's number
+    /// * `column` - The column's place
+    #[must_use]
+    pub fn differs(&self, number: u64, column: usize) -> bool {
+        matches!(self.standing(number), Some(Standing::Differs(columns)) if columns.contains(&column))
+    }
+
+    /// What marks a row while two results are compared: `+` for one the other lacks, `≠` for one it has with other values,
+    /// `?` for one it may have, and a space for one that is the same
+    ///
+    /// # Arguments
+    ///
+    /// * `number` - The row's number
+    #[must_use]
+    pub fn mark(&self, number: u64) -> Option<char> {
+        self.standing(number).map(Standing::mark)
+    }
+
+    /// The columns that are a row's key, if the answer holds all of it
+    pub(super) fn key_columns(&self) -> Option<&[usize]> {
+        self.key.as_deref()
+    }
+
+    /// Whether its rows are a total's by group
+    pub(super) fn is_grouped(&self) -> bool {
+        self.groups.is_some()
+    }
+
+    /// Whether its rows are matched to another result's as they are now
+    pub(crate) fn is_matched(&self) -> bool {
+        self.side.is_some()
+    }
+
+    /// Whether its rows can be matched to another result's
+    ///
+    /// # Errors
+    ///
+    /// Why no row of one can be a row of the other.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other
+    pub(crate) fn comparable(&self, other: &Grid) -> Result<(), String> {
+        compare::comparable(self, other).map(|_| ())
+    }
+
+    /// Match its rows to another result's, both then drawn in this one's order
+    ///
+    /// The cursor of each stays on its row, and that on its line of the screen.
+    ///
+    /// # Errors
+    ///
+    /// Why no row of one can be a row of the other, both then being as they were with no other beside them.
+    ///
+    /// # Arguments
+    ///
+    /// * `paging` - Whether more of its rows will come
+    /// * `other` - The other, whether more of its rows will come, and what it is called
+    /// * `name` - What this one is called
+    /// * `marks` - Whether what differs is marked
+    pub(crate) fn match_to(&mut self, paging: &Paging, other: (&mut Grid, &Paging, &str), name: &str, marks: bool) -> Result<(), String> {
+        let (other, other_paging, other_name) = other;
+        let matched = match Matched::of((self, paging), (other, other_paging), marks) {
+            Ok(matched) => matched,
+            Err(why) => {
+                self.part();
+                other.part();
+                // the lines are all there is to go by
+                self.beside = Some(format!("line by line with {other_name}"));
+                other.beside = Some(format!("line by line with {name}"));
+                return Err(why);
+            }
+        };
+        let said = |name: &str, said: String| if marks { format!("compared with {name}: {said}") } else { format!("in step with {name}") };
+        self.take_side(Some(matched.leader));
+        self.beside = Some(said(other_name, matched.leader_said));
+        other.take_side(Some(matched.follower));
+        other.beside = Some(said(name, matched.follower_said));
+        Ok(())
+    }
+
+    /// Take a half of two results matched, or give it up, the cursor staying on its row
+    ///
+    /// # Arguments
+    ///
+    /// * `side` - The half
+    fn take_side(&mut self, side: Option<Side>) {
+        let kept = self.kept();
+        self.side = side;
+        // what was folded or laid out of a place is of the row that was there
+        self.revision += 1;
+        self.put_back(&kept);
+    }
+
+    /// Be drawn with no other result beside it again, in its own order
+    pub(crate) fn part(&mut self) {
+        (self.beside, self.level) = (None, None);
+        if self.side.is_some() {
+            self.take_side(None);
+        }
+    }
+
+    /// Where its window and its cursor are, for another grid to be put level with
+    pub(crate) fn window(&self) -> Level {
+        let line = self.adrift.unwrap_or_else(|| self.line_of(self.cursor.row));
+        // rows a field a line have no window of the grid's
+        let top = (self.rows_as != RowsAs::Expanded).then(|| self.top - self.first());
+        Level { top, line: line.saturating_sub(self.first()) }
+    }
+
+    /// Go where the window of the grid it is scrolled along with is, its own cursor to the same row and column
+    ///
+    /// A selection, or a cell being edited, keeps the cursor where it is.
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - Where that window is
+    /// * `column` - The name of the column its cursor is in
+    pub(crate) fn go_level(&mut self, level: Level, column: &str) {
+        self.level = Some(level);
+        if self.selects() || self.editor.is_some() {
+            return;
+        }
+        let Some(row) = self.place_on(self.first() + level.line) else { return };
+        let column = self.columns.iter().position(|it| it.name == column).unwrap_or(self.cursor.column);
+        self.cursor = Spot { row, column };
+        self.collapse();
+    }
+
+    /// Go by its own cursor again
+    pub(crate) fn lead(&mut self) {
+        self.level = None;
     }
 
     /// The numbers of the rows at some places, in the order they are drawn
@@ -742,8 +996,8 @@ impl Grid {
     ///
     /// * `number` - The row's number
     fn place_of(&self, number: u64) -> Option<u64> {
-        match &self.sorted {
-            Some(sorted) => sorted.numbers.iter().position(|held| *held == number).map(|at| self.first() + at as u64),
+        match self.order() {
+            Some(numbers) => numbers.iter().position(|held| *held == number).map(|at| self.first() + at as u64),
             None => (self.first()..=self.last()).contains(&number).then_some(number),
         }
     }
@@ -834,6 +1088,14 @@ impl Grid {
         let Some(at) = number.checked_sub(self.first()).and_then(|at| usize::try_from(at).ok()) else {
             return;
         };
+        // the row is not what it was matched as
+        if at < self.rows.len() {
+            let kept = self.kept();
+            if self.side.take().is_some() {
+                self.revision += 1;
+                self.put_back(&kept);
+            }
+        }
         let Some(row) = self.rows.get_mut(at) else { return };
         let by = self.sorted.as_ref().map(|sorted| sorted.column);
         let sorted_by = by.and_then(|by| row.get(by).cloned());
@@ -851,7 +1113,7 @@ impl Grid {
         // the row goes where its new value is sorted to, the cursor with it if it is on it
         if by.and_then(|by| self.rows[at].get(by)) != sorted_by.as_ref() {
             let kept = self.kept();
-            self.sort_again(Some(kept));
+            self.sort_again(Some(kept), false);
         }
     }
 
@@ -1043,6 +1305,7 @@ impl Grid {
     /// * `spot` - The cell, which must be in the grid
     fn move_to(&mut self, spot: Spot) {
         self.cursor = spot;
+        self.adrift = None;
         if !self.selecting {
             // a move outside select mode leaves only the cell it lands on
             self.collapse();
@@ -1129,8 +1392,43 @@ impl Grid {
         if self.rows_as == RowsAs::Expanded {
             return self.move_cursor(0, isize::try_from(by).unwrap_or(isize::MAX));
         }
+        // and lines of the other result's alone are gone over as any others are
+        if self.side.is_some() {
+            let line = self.adrift.unwrap_or_else(|| self.line_of(self.cursor.row));
+            self.top = self.top.saturating_add_signed(by).clamp(self.first(), self.furthest());
+            self.go_to_line(line.saturating_add_signed(by).clamp(self.first(), self.last_line_at().max(self.first())));
+            return down && self.near_end(self.place_by(self.top + self.height as u64));
+        }
         self.top = self.top.saturating_add_signed(by).clamp(self.first(), self.furthest());
         self.move_cursor(by, 0)
+    }
+
+    /// The last place on or above a line, or the first there is
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The line
+    fn place_by(&self, line: u64) -> u64 {
+        let line = line.min(self.last_line_at());
+        (self.first()..=line).rev().find_map(|line| self.place_on(line)).unwrap_or(self.first())
+    }
+
+    /// Put the cursor on a line of the window, or on the row nearest to it on the screen, if there is one
+    ///
+    /// With no row on the screen the cursor stays on its own, and the window where it is.
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The line
+    fn go_to_line(&mut self, line: u64) {
+        let foot = (self.top + self.height.max(1) as u64 - 1).min(self.last_line_at()).max(self.top);
+        let line = line.clamp(self.top, foot);
+        let near = (line..=foot).chain((self.top..line).rev()).find_map(|line| self.place_on(line));
+        match near {
+            Some(row) if row != self.cursor.row => self.move_to(Spot { row, ..self.cursor }),
+            Some(_) => self.adrift = None,
+            None => self.adrift = self.side.is_some().then_some(line),
+        }
     }
 
     /// Move the cursor to the last row held
@@ -1143,9 +1441,9 @@ impl Grid {
         self.move_to(Spot { row: self.first(), ..self.cursor });
     }
 
-    /// The furthest down the window goes, which has the last row at its foot
+    /// The furthest down the window goes, which has the last line at its foot
     fn furthest(&self) -> u64 {
-        (self.last() + 1).saturating_sub(self.height.max(1) as u64).max(self.first())
+        (self.last_line_at() + 1).saturating_sub(self.height.max(1) as u64).max(self.first())
     }
 
     /// Move the rows on screen, carrying the cursor along at the edge, and return whether they were moved down to
@@ -1164,14 +1462,16 @@ impl Grid {
         let height = self.height.max(1) as u64;
         self.top = self.top.saturating_add_signed(down).clamp(self.first(), self.furthest());
         // the cursor stays where it is unless its row went off the screen
-        let foot = (self.top + height - 1).min(self.last()).max(self.top);
-        let row = self.cursor.row.clamp(self.top, foot);
+        let foot = (self.top + height - 1).min(self.last_line_at()).max(self.top);
+        self.go_to_line(self.adrift.unwrap_or_else(|| self.line_of(self.cursor.row)));
         let column = self.cursor.column.saturating_add_signed(right).min(self.columns.len().saturating_sub(1));
-        let spot = Spot { row, column };
-        if spot != self.cursor {
-            self.move_to(spot);
+        if column != self.cursor.column {
+            // a window with no row on it stays where it is
+            let adrift = self.adrift;
+            self.move_to(Spot { column, ..self.cursor });
+            self.adrift = adrift;
         }
-        down > 0 && self.near_end(foot)
+        down > 0 && self.near_end(self.place_by(foot))
     }
 
     /// Show the rows some way, the cursor staying on its cell
@@ -1312,9 +1612,15 @@ impl Grid {
         true
     }
 
-    /// The width of the row numbers' column, which is as wide as the last number
+    /// The width of the row numbers' column, which is as wide as the last number, and what marks each row before it
     fn gutter(&self) -> usize {
-        self.last().to_string().len()
+        let marks = if self.marked() { MARK_WIDTH } else { 0 };
+        self.last().to_string().len() + marks
+    }
+
+    /// Whether what differs from another result is marked
+    fn marked(&self) -> bool {
+        self.side.as_ref().is_some_and(|side| side.marks)
     }
 
     /// What of the grid the last frame drew at a place on the screen, if it is anything of it
@@ -1345,8 +1651,9 @@ impl Grid {
         let row = match line.checked_sub(1) {
             None => None,
             Some(down) => {
-                let row = self.top + down as u64;
-                Some(row).filter(|row| down < self.height && *row <= self.last()).map(Some)?
+                // a line of the other result's alone is no row's
+                let row = self.place_on(self.top + down as u64);
+                Some(row.filter(|_| down < self.height)?)
             }
         };
         // a row's number is the row's, whichever column the cursor is in
@@ -1380,7 +1687,7 @@ impl Grid {
         let before = self.columns.iter().take(self.cursor.column).skip(self.left);
         let across = self.gutter() + DIVIDER_WIDTH + before.map(|column| column.width + DIVIDER_WIDTH).sum::<usize>();
         // the header is over the rows
-        let down = self.cursor.row.saturating_sub(self.top) + 1;
+        let down = self.line_of(self.cursor.row).saturating_sub(self.top) + 1;
         Position::new(
             inside.x.saturating_add(u16::try_from(across).unwrap_or(u16::MAX)),
             inside.y.saturating_add(u16::try_from(down).unwrap_or(u16::MAX)),
@@ -1439,9 +1746,17 @@ impl Grid {
     /// * `width` - The columns of the screen there are beside the row numbers
     fn fit(&mut self, height: usize, width: usize) {
         self.height = height;
+        // one that goes along with another is where that is, before its own height is looked at
+        if let Some(top) = self.level.and_then(|level| level.top) {
+            self.top = self.first() + top;
+        }
+        let line = match self.level {
+            Some(level) => self.first() + level.line,
+            None => self.adrift.unwrap_or_else(|| self.line_of(self.cursor.row)),
+        };
         // the cursor's row on screen, the window moved no more than it must be
-        let lowest = (self.cursor.row + 1).saturating_sub(height.max(1) as u64);
-        self.top = self.top.clamp(lowest.min(self.cursor.row), self.cursor.row).max(self.first());
+        let lowest = (line + 1).saturating_sub(height.max(1) as u64);
+        self.top = self.top.clamp(lowest.min(line), line).max(self.first());
         // a column being dragged stays under the pointer, wherever the cursor is
         if self.drag.is_some() {
             return;
@@ -1529,22 +1844,36 @@ impl Grid {
             shown.push(at);
         }
         let selection = self.selection();
-        let foot = (self.top + height as u64).min(self.last() + 1);
+        let foot = (self.top + height as u64).min(self.last_line_at() + 1);
+        // the cursor is left out where the row it goes along with is not one of these
+        let astray = self.level.is_some_and(|level| self.first() + level.line != self.line_of(self.cursor.row));
+        let digits = self.last().to_string().len();
+        let mut formatted = 0;
         // format the rows on screen and no others
         let mut numeric = vec![false; shown.len()];
         let mut body = Vec::with_capacity(height);
-        for place in self.top..foot {
+        for line in self.top..foot {
+            // a row the other result has alone is an empty line here, so the rows under it stay beside their own
+            let Some(place) = self.place_on(line) else {
+                body.push(Line::default());
+                continue;
+            };
             let number = self.number_at(place);
             let Some(row) = self.row(number) else { continue };
+            formatted += 1;
             let delete = self.deletes.at(number);
-            let mut spans = vec![Span::styled(format!("{number:>gutter$}"), dim())];
+            let mut spans = Vec::new();
+            if let Some(mark) = self.mark(number) {
+                spans.push(Span::styled(format!("{mark} "), differing()));
+            }
+            spans.push(Span::styled(format!("{number:>digits$}"), dim()));
             for (slot, at) in shown.iter().enumerate() {
                 let column = &self.columns[*at];
                 let value = row.get(*at).map_or("", String::as_str);
                 let (kind, text) = draw_value(value, column);
                 numeric[slot] |= kind == CellKind::Number;
                 // the cursor's cell over the selection's, and the selection's over the value's own
-                let at_cursor = self.cursor == Spot { row: place, column: *at };
+                let at_cursor = !astray && self.cursor == Spot { row: place, column: *at };
                 let selected = selection
                     .as_ref()
                     .is_some_and(|picked| picked.rows.contains(&place) && picked.columns.contains(at));
@@ -1557,18 +1886,21 @@ impl Grid {
                     let text = pad(cut(&text, false, column.width), column.width, kind == CellKind::Number);
                     spans.push(Span::styled(text, delete_style(edit_style(edit, at_cursor), delete)));
                 } else {
-                    spans.push(Span::styled(text, delete_style(cell_style(kind, at_cursor, selected), delete)));
+                    let style = cell_style(kind, at_cursor, selected);
+                    // the cursor is seen over what differs too
+                    let style = if self.differs(number, *at) && !at_cursor { style.patch(differing()) } else { style };
+                    spans.push(Span::styled(text, delete_style(style, delete)));
                 }
             }
             body.push(Line::from(spans));
         }
-        self.formatted += body.len() as u64;
+        self.formatted += formatted;
         // the header last, since a column of numbers has its name over them on the right
         let mut head = vec![Span::styled(format!("{:>gutter$}", "#"), dim())];
         for (slot, at) in shown.iter().enumerate() {
             let column = &self.columns[*at];
             // the one the rows are sorted by says so, whatever is said under them
-            let name = match self.sorted.as_ref().filter(|sorted| sorted.column == *at) {
+            let name = match self.own_sort().filter(|sorted| sorted.column == *at) {
                 Some(sorted) => {
                     let mark = if sorted.descending { '▼' } else { '▲' };
                     format!("{} {mark}", cut(&column.name, false, column.width.saturating_sub(MARK_WIDTH)))
@@ -1685,8 +2017,13 @@ impl Grid {
         }
         // and with nothing to say of one cell, the edits are counted beside the rows
         let mut line = Line::default();
+        // what it is beside another result is what it was put there for
+        if let Some(beside) = &self.beside {
+            line.push_span(Span::styled(beside.clone(), Style::default().fg(Color::Magenta)));
+            line.push_span(Span::styled(BETWEEN, dim()));
+        }
         // and that the order is this screen's goes before all of it, so that no pane is too narrow to say so
-        if let Some(sorted) = &self.sorted {
+        if let Some(sorted) = self.own_sort() {
             let way = if sorted.descending { ", descending" } else { "" };
             let name = &self.columns[sorted.column].name;
             line.push_span(Span::styled(format!("the rows loaded sorted here by {name}{way}"), Style::default().fg(Color::Yellow)));
@@ -1704,6 +2041,11 @@ impl Grid {
         line
     }
 
+    /// The order the user sorted the rows in, while that is the one they are drawn in
+    fn own_sort(&self) -> Option<&Sorted> {
+        self.sorted.as_ref().filter(|_| self.side.as_ref().is_none_or(|side| side.order.is_none()))
+    }
+
     /// The line under the rows: how many there have been, and whether more will come, or whether a total is of the
     /// whole table
     ///
@@ -1718,6 +2060,7 @@ impl Grid {
                 Paging::Whole | Paging::Ended(End::Done | End::Limit) => "final total".to_owned(),
                 Paging::Ended(End::Refused(name)) => format!("partial total, refused: {name}"),
                 Paging::Cancelled => "partial total, cancelled".to_owned(),
+                Paging::Held => "partial total, held as it ran".to_owned(),
             };
             // and of one by group how many there are, and that the largest alone are drawn until it is final
             if let Some(groups) = self.groups {
@@ -1740,6 +2083,7 @@ impl Grid {
             Paging::Ended(End::Limit) => format!("{total}, its LIMIT was reached"),
             Paging::Ended(End::Refused(name)) => format!("{total}, then refused: {name}"),
             Paging::Cancelled => format!("{total}, then cancelled"),
+            Paging::Held => format!("{total}, held with more to read"),
         };
         // and those let go are said, since the first row drawn is no longer the first
         if self.dropped > 0 {
@@ -1752,6 +2096,11 @@ impl Grid {
 /// The style of what is drawn around the values
 pub(super) fn dim() -> Style {
     Style::default().fg(Color::DarkGray)
+}
+
+/// The style of what differs between two results
+pub(super) fn differing() -> Style {
+    Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)
 }
 
 /// The style of a cell

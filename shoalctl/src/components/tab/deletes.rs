@@ -60,6 +60,12 @@ impl Deletes {
         self.rows.range(first..).filter(|(_, state)| **state == DeleteState::Deleted).count() as u64
     }
 
+    /// Those that landed, and none that was refused or is yet to be answered
+    pub(super) fn landed(&self) -> Self {
+        let landed = self.rows.iter().filter(|(_, state)| **state == DeleteState::Deleted);
+        Deletes { rows: landed.map(|(row, state)| (*row, state.clone())).collect(), round: None }
+    }
+
     /// Mark rows as sent, returning the round their outcomes come under
     ///
     /// # Arguments
