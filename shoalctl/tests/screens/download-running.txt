@@ -40,5 +40,5 @@
 [DarkGray]┌Transfers (ctrl-c cancels the latest)─┐
 [DarkGray]│[White]↻ /tmp/shoalctl-screens-#/downloads/a # of # object, # B of # B[] [DarkGray]│
 [DarkGray]└─┘
-[Magenta]─
+[Magenta]─ [Yellow]enter[DarkGray] open · [Yellow]h[DarkGray] up · [Yellow]x[DarkGray] mark · [Yellow]D[DarkGray] download · [Yellow]U[DarkGray] upload · [Yellow]space q[DarkGray] query · [Yellow]?[DarkGray] keys[Magenta] ─
 [Black on Magenta BOLD] NORMAL [Cyan] # download, #%[DarkGray] # as nobody no TLS schema #

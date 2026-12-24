@@ -426,6 +426,11 @@ async fn what_is_opened_over_it_is_drawn_as_it_was() {
     ui.press(KeyCode::Char(' '));
     shot!(ui, "keys-pending");
     ui.press(KeyCode::Esc);
+    ui.app.perform(Action::ShowKeys);
+    shot!(ui, "keys");
+    typed(&mut ui, "sort");
+    shot!(ui, "keys-found");
+    ui.press(KeyCode::Esc);
     ui.app.perform(Action::OpenPalette);
     shot!(ui, "palette");
     typed(&mut ui, "screen");
@@ -1185,7 +1190,7 @@ async fn the_status_bar_is_drawn_as_it_was() {
             _ => {}
         }
         let said = (Some("level one".to_owned()), Some("3 rows".to_owned()), Some("1 download".to_owned()));
-        let draw = |frame: &mut Frame| bar.render(frame, frame.area(), Mode::Normal, said.0, said.1, said.2, &link, &Theme::default());
+        let draw = |frame: &mut Frame| bar.render(frame, frame.area(), Mode::Normal, said.0, said.1, said.2, &link, &[], &Theme::default());
         terminal.draw(draw).expect("it draws");
         shot(&terminal, &format!("link-{name}"));
     }

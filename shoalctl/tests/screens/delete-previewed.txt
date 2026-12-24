@@ -40,5 +40,5 @@
 [DarkGray]┌Transfers (esc clears them)─┐
 [DarkGray]│[Green]✓ /tmp/shoalctl-screens-#/downloads/a # object downloaded, # B read in #t[] [DarkGray]│
 [DarkGray]└─┘
-[Magenta]─
+[Magenta]─ [Yellow]enter[DarkGray] send · [Yellow]esc[DarkGray] forget · [Yellow]?[DarkGray] keys[Magenta] ─
 [Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

@@ -36,5 +36,5 @@
 [Cyan]│[] [Cyan]│
 [Cyan]│[] [Cyan]│
 [Cyan]└─┘
-[DarkGray]─
+[DarkGray]─ [Yellow]esc[DarkGray] leave · [Yellow]f#[DarkGray] keys ─
 [Black on Green BOLD] INSERT [] READ-ONLY[DarkGray] # as nobody no TLS schema #

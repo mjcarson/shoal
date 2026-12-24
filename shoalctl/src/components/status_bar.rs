@@ -22,6 +22,9 @@ use crate::theme::{Role, Theme};
 /// What stands before each part of the bar after the mode
 const GAP: &str = "  ";
 
+/// What stands between two hints
+const DOT: &str = " · ";
+
 /// The status bar component
 ///
 /// Displays the current mode and other status information at the bottom
@@ -121,9 +124,47 @@ impl StatusBar {
         Some(Span::styled(format!("{}{fits}", " ".repeat(before)), style))
     }
 
+    /// The rule over the bar, with as many whole hints set into it as there is room for
+    ///
+    /// The last of them, which lists every key, is kept for as long as any is.
+    ///
+    /// # Arguments
+    ///
+    /// * `hints` - The key of each and what it does
+    /// * `width` - The columns there are
+    /// * `theme` - What it is drawn in
+    fn rule(&self, hints: &[(String, &'static str)], width: u16, theme: &Theme) -> Line<'static> {
+        let Some((last, rest)) = hints.split_last() else { return Line::default() };
+        let taken = |(key, does): &(String, &'static str)| key.width() + 1 + does.width();
+        // the rule is seen at either end, with a blank beside it
+        let mut room = usize::from(width).saturating_sub(4);
+        let Some(left) = room.checked_sub(taken(last)) else { return Line::default() };
+        room = left;
+        let mut shown = Vec::new();
+        for hint in rest {
+            // one that is left out leaves out those after it, which matter less
+            let Some(left) = room.checked_sub(taken(hint) + DOT.width()) else { break };
+            room = left;
+            shown.push(hint);
+        }
+        shown.push(last);
+        let border = theme.fg(self.access.marked().unwrap_or(Role::Border));
+        let muted = theme.fg(Role::Muted);
+        let mut spans = vec![Span::styled("─ ", border)];
+        for (at, (key, does)) in shown.into_iter().enumerate() {
+            if at > 0 {
+                spans.push(Span::styled(DOT, muted));
+            }
+            spans.push(Span::styled(key.clone(), theme.fg(Role::Keys)));
+            spans.push(Span::styled(format!(" {does}"), muted));
+        }
+        spans.push(Span::raw(" "));
+        Line::from(spans)
+    }
+
     /// Render the status bar to the frame
     ///
-    /// Displays the current mode in the bottom left corner, that the session is read-only if it is, and what it is connected
+    /// Displays the keys that matter where the cursor is in the rule over it, the current mode in the bottom left corner, that the session is read-only if it is, and what it is connected
     /// to in the bottom right one.
     ///
     /// # Arguments
@@ -135,6 +176,7 @@ impl StatusBar {
     /// * `summary` - What the selected rows of the active tab come to, if any are
     /// * `transfers` - What to say of the downloads, uploads, deletes and exports that are running, if any is
     /// * `link` - What the session is connected to
+    /// * `hints` - The keys that matter where the cursor is and what each does, the one that lists every key last
     /// * `theme` - What it is drawn in
     #[allow(clippy::too_many_arguments)]
     pub fn render(
@@ -146,6 +188,7 @@ impl StatusBar {
         summary: Option<String>,
         transfers: Option<String>,
         link: &Link,
+        hints: &[(String, &'static str)],
         theme: &Theme,
     ) {
         // build the status line
@@ -174,6 +217,7 @@ impl StatusBar {
         let status = Paragraph::new(status_line).block(
             Block::default()
                 .borders(Borders::TOP)
+                .title(self.rule(hints, area.width, theme))
                 .border_style(theme.fg(self.access.marked().unwrap_or(Role::Border))),
         );
         // render the status bar
@@ -199,9 +243,29 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, 2)).expect("a terminal in memory");
         let bar = StatusBar::new(Access::default());
         let summary = summary.map(str::to_owned);
-        let draw = |frame: &mut Frame| bar.render(frame, frame.area(), Mode::Normal, None, summary, None, link, &Theme::default());
+        let draw = |frame: &mut Frame| bar.render(frame, frame.area(), Mode::Normal, None, summary, None, link, &[], &Theme::default());
         terminal.draw(draw).expect("it draws");
         (0..width).map(|x| terminal.backend().buffer()[(x, 1)].symbol()).collect()
+    }
+
+    /// As many whole hints as fit are set into the rule, the most important first, and the one that lists every key goes last
+    #[test]
+    fn hints_that_do_not_fit_are_left_out_whole() {
+        let hints = [("enter".to_owned(), "run"), ("esc".to_owned(), "leave"), ("f1".to_owned(), "keys")];
+        let rule = |width: u16| {
+            let mut terminal = Terminal::new(TestBackend::new(width, 2)).expect("a terminal in memory");
+            let (bar, link) = (StatusBar::new(Access::default()), Link::new(None, 0));
+            let draw = |frame: &mut Frame| bar.render(frame, frame.area(), Mode::Normal, None, None, None, &link, &hints, &Theme::default());
+            terminal.draw(draw).expect("it draws");
+            (0..width).map(|x| terminal.backend().buffer()[(x, 0)].symbol()).collect::<String>()
+        };
+        // to the column each fits in, and one less
+        assert_eq!(rule(35), "─ enter run · esc leave · f1 keys ─");
+        assert_eq!(rule(34), format!("─ enter run · f1 keys {}", "─".repeat(12)));
+        assert_eq!(rule(23), "─ enter run · f1 keys ─");
+        assert_eq!(rule(22), format!("─ f1 keys {}", "─".repeat(12)));
+        assert_eq!(rule(11), "─ f1 keys ─");
+        assert_eq!(rule(10), "─".repeat(10));
     }
 
     /// The node, the principal and TLS are at the right end, the schema and then the wire left out as it narrows, and what

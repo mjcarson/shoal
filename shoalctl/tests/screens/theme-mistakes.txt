@@ -36,5 +36,5 @@
 [#B591AF on #2E3440]│[#D8DEE9 on #2E3440] [#C88E97 on #2E3440]│✗ [#D8DEE9 on #2E3440]its file has # mistakes [#C88E97 on #2E3440]│[#B591AF on #2E3440]│
 [#B591AF on #2E3440]│[#D8DEE9 on #2E3440] [#C88E97 on #2E3440]│ roles: `eror` is no role[#D8DEE9 on #2E3440] [#C88E97 on #2E3440]│[#B591AF on #2E3440]│
 [#B591AF on #2E3440]└─[#C88E97 on #2E3440]└─[#858D9E on #2E3440] space j opens it [#C88E97 on #2E3440]┘[#B591AF on #2E3440]┘
-[#B591AF on #2E3440]─
+[#B591AF on #2E3440]─ [#EBCB8B on #2E3440]v[#858D9E on #2E3440] select · [#EBCB8B on #2E3440]y[#858D9E on #2E3440] copy · [#EBCB8B on #2E3440]m[#858D9E on #2E3440] menu · [#EBCB8B on #2E3440]r[#858D9E on #2E3440] whole row · [#EBCB8B on #2E3440]s[#858D9E on #2E3440] sort · [#EBCB8B on #2E3440]space q[#858D9E on #2E3440] query · [#EBCB8B on #2E3440]?[#858D9E on #2E3440] keys[#B591AF on #2E3440] ─
 [#2E3440 on #B591AF BOLD] NORMAL [#858D9E on #2E3440] # as nobody no TLS schema #

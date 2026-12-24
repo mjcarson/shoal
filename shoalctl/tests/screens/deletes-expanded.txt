@@ -36,5 +36,5 @@
 [Magenta]│[Cyan BOLD]runtime [] [White CROSSED_OUT]#[DarkGray] u#[Magenta]│
 [Magenta]│[Red]the delete was refused, RowMismatch: the row does not match the expected values[] [Magenta]│
 [Magenta]└─┘
-[Magenta]─
+[Magenta]─ [Yellow]i[DarkGray] edit · [Yellow]v[DarkGray] select · [Yellow]y[DarkGray] copy · [Yellow]m[DarkGray] menu · [Yellow]r[DarkGray] whole row · [Yellow]s[DarkGray] sort · [Yellow]space q[DarkGray] query · [Yellow]?[DarkGray] keys[Magenta] ─
 [Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

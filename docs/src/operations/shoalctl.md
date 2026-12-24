@@ -794,6 +794,7 @@ the only file that names a key.
 - while [the sessions](#resuming-a-session) are listed: `sessions` alone, and while one is said what it is for: `describe_session` alone;
 - while [the themes](#themes) are listed: `themes` alone;
 - while [the palette](#the-palette) is open: `palette` alone;
+- while [every key is listed](#the-keys-that-work-where-the-cursor-is): `keys` alone, over any of these;
 - while [the menu of a cell](#the-menu-of-a-cell) is open: `menu` alone;
 - while a cell is edited: `cell_edit`;
 - while a row to insert is filled in, outside the query box: `form`;
@@ -807,8 +808,43 @@ the only file that names a key.
 - `sequence`, while a binding of more than one key waits for its next.
 
 **A binding may take more than one key**, such as `Space q` or `g n`. Once its first is pressed, a window lists the keys that
-could come next and what each does, drawn from the keymap, with the completion menu's under them. It waits as long as it
+could come next and what each does, drawn from the keymap~~, with the completion menu's under them~~. It waits as long as it
 has to. `Esc` gives up on it, and a key that finishes no binding is dropped and does nothing.
+
+### The keys that work where the cursor is
+
+Since 2026-12-24 three things say which keys work, and each is drawn from the keymap, so a key you rebind is said as you bound it:
+
+```text
+─ i edit · v select · y copy · m menu · r whole row · s sort · space q query · ? keys ──────────────
+ NORMAL                                                  127.0.0.1:12000 as admin  TLS  wire 29
+```
+
+- **The rule over the status bar names the few that matter where the cursor is** ([`Context::hints`](code:shoalctl/src/keymap.rs::Context::hints),
+  [`App::hints`](code:shoalctl/src/app.rs::App::hints)). They are the innermost context's: the query box's, its open completion menu's, a preview's,
+  the rows', a bucket's, the sidebar's, a list's that is open. A key another context takes there is not named, nor one that would do nothing, such as
+  `i` on a cell that is locked or in a session that is read-only. In a narrow terminal whole hints are left out from the end, the one that lists
+  every key last.
+- **`Space`, or any key that begins a longer binding, lists every action a next key comes to**, and no other. ~~The completion menu's
+  keys were under them, and did nothing there.~~ Where a line each is taller than the terminal they are in columns, a long description cut. Where
+  there is still no room, the last line says how many are left out: they were cut off unsaid before.
+- **`?` lists every key of every context**, those of where the cursor is first ([`KeyList`](code:shoalctl/src/components/tab/key_list.rs::KeyList)).
+  A key that does nothing from there is muted. Typing searches what an action does, its name in the [config](#settings), its keys and its context.
+
+**`F1` opens that list too, and does where `?` is typed as text**: in the query box, the sidebar, a form, a path, and over any list that is open, which is
+as it was once this is closed. Some terminals keep `F1` for a help of their own. Bind `show_keys` to another key there, or choose it from [the palette](#the-palette).
+In [the stats tab](#the-stats-tab) `?` explains the figures, as it does in `shoaladm stats`, and `F1` lists the keys.
+
+While every key is listed:
+
+| Key | Action |
+| --- | --- |
+| `Down` / `Ctrl-n`, `Up` / `Ctrl-p`, the wheel | Scroll |
+| `PageDown` / `PageUp` | Scroll a screen |
+| `Esc` / `Ctrl-c` / `F1`, a click | Close it |
+| `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete in what is searched for, as in the query box |
+
+### The presets
 
 There are two presets, and **vim is the one a UI starts with**. ~~`shoalctl` reads no keys from its config yet, so only a
 program that builds its own [`App`] can choose the other or change a key.~~ Since 2026-12-22 the config's
@@ -843,6 +879,7 @@ Outside the query box:
 | `Space u` | `Space u` | List [the sessions kept](#resuming-a-session), to resume one |
 | `Space a` | `Space a` | List [the themes](#themes), each drawn as the cursor comes to it |
 | `Ctrl-k` / `Space ?` | `Ctrl-k` / `Space ?` | Open [the palette](#the-palette): any action, table, bucket or saved query. `Ctrl-k` opens it in the query box, the sidebar and whatever else is typed in too |
+| `?` / `F1` | `?` / `F1` | List [every key](#the-keys-that-work-where-the-cursor-is). `F1` does in the query box and whatever else is typed in too |
 | `Space j` | `Space j` | Go to the tab where work ended last, out of sight ([Notices](#notices)) |
 | `Space b` | `Space b` | Show [the schema's sidebar](#the-schemas-sidebar) and go to it, or hide it |
 
@@ -1212,7 +1249,7 @@ over the last figures, and one unanswered for ten seconds is said to be and wait
 **It is titled** by the inventory's name for the cluster, and by the address where `--addr` opened it. A member with no hostname is
 called what the inventory called it, or by its id where there is none.
 
-**Its keys are `shoaladm stats`' own** in both presets, while the tab has the keys. They are the keymap's `stats` context, so
+**Its keys are `shoaladm stats`' own** in both presets but for `F1`, while the tab has the keys. They are the keymap's `stats` context, so
 [settings](#settings) change them, and the foot and the help page name them as they are bound:
 
 | Key | Action |
@@ -1223,7 +1260,7 @@ called what the inventory called it, or by its id where there is none.
 | `Space f` | The selected chart on its own, and every one again |
 | `[` `-` / `]` `+` `=` | A shorter or a longer window: 1, 5, 15 or 30 minutes |
 | `p` | Freeze the picture, or let it move |
-| `?` / `F1` | Explain the view and every figure |
+| `?` ~~/ `F1`~~ | Explain the view and every figure. `F1` [lists every key](#the-keys-that-work-where-the-cursor-is) here since 2026-12-24, as it does in every tab |
 | `PageUp` / `PageDown`, `Home` / `End`, the wheel | Scroll that page. The wheel selects a chart where it is closed |
 | `Esc` | Close that page, or the chart on its own |
 
@@ -2555,7 +2592,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 24, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `hints.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 27, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes

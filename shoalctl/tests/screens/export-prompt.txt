@@ -36,5 +36,5 @@
 [Yellow]│[DarkGray]a file there is refused, ctrl-r replaces it[] [Yellow]│
 [Yellow]│[DarkGray]enter exports, tab changes the format, esc closes[] [Yellow]│
 [Yellow]└─┘
-[Magenta]─
+[Magenta]─ [Yellow]enter[DarkGray] export · [Yellow]tab[DarkGray] format · [Yellow]ctrl-r[DarkGray] replace · [Yellow]esc[DarkGray] close · [Yellow]f#[DarkGray] keys[Magenta] ─
 [Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

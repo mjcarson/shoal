@@ -36,5 +36,5 @@
 [Magenta]│[] [Magenta]│
 [Magenta]│[] [Magenta]│
 [Magenta]└─┘
-[Magenta]─
+[Magenta]─ [Yellow]enter[DarkGray] accept · [Yellow]tab[DarkGray] next · [Yellow]esc[DarkGray] close · [Yellow]f#[DarkGray] keys[Magenta] ─
 [Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

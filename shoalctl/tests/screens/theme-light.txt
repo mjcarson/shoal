@@ -36,5 +36,5 @@
 [#8250DF on #FFFFFF]│[#1F2328 on #FFFFFF] [#8250DF on #FFFFFF]│
 [#8250DF on #FFFFFF]│[#1F2328 on #FFFFFF] [#8250DF on #FFFFFF]│
 [#8250DF on #FFFFFF]└─┘
-[#8250DF on #FFFFFF]─
+[#8250DF on #FFFFFF]─ [#7D4E00 on #FFFFFF]v[#656D76 on #FFFFFF] select · [#7D4E00 on #FFFFFF]y[#656D76 on #FFFFFF] copy · [#7D4E00 on #FFFFFF]m[#656D76 on #FFFFFF] menu · [#7D4E00 on #FFFFFF]r[#656D76 on #FFFFFF] whole row · [#7D4E00 on #FFFFFF]s[#656D76 on #FFFFFF] sort · [#7D4E00 on #FFFFFF]space q[#656D76 on #FFFFFF] query · [#7D4E00 on #FFFFFF]?[#656D76 on #FFFFFF] keys[#8250DF on #FFFFFF] ─
 [#FFFFFF on #8250DF BOLD] NORMAL [#1F2328 on #FFFFFF] id, # of # rows loaded · sum # · mean #e# · least # · greatest # · # value · # nulls · # distinct

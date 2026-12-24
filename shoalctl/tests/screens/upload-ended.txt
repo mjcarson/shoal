@@ -40,5 +40,5 @@
 [DarkGray]┌Transfers (esc clears them)─┐
 [DarkGray]│[Green]✓ Posters/ # object uploaded, # B sent in #t[] [DarkGray]│
 [DarkGray]└─┘
-[Magenta]─
+[Magenta]─ [Yellow]enter[DarkGray] open · [Yellow]h[DarkGray] up · [Yellow]x[DarkGray] mark · [Yellow]D[DarkGray] download · [Yellow]U[DarkGray] upload · [Yellow]space q[DarkGray] query · [Yellow]?[DarkGray] keys[Magenta] ─
 [Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

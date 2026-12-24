@@ -67,6 +67,7 @@ mod form;
 mod grid;
 mod histogram;
 mod history_search;
+mod key_list;
 mod laid;
 mod log_view;
 mod menu;
@@ -108,6 +109,7 @@ pub use form::{Form, FormField};
 pub use grid::{COLUMN_CAP, CellKind, Column, End, Grid, Hit, Note, Paging, SCAN_VIEW_ROWS, SelectedRow, Selection, Shape, Written};
 pub use histogram::{Bar, Histogram, Rest};
 pub use history_search::HistorySearch;
+pub use key_list::KeyList;
 pub use log_view::LogView;
 pub use menu::Menu;
 pub use palette::{Found, Palette, PaletteAction, PaletteKeys, Reach};
@@ -1462,6 +1464,17 @@ impl<S: QuerySupport> Tab<S> {
         false
     }
 
+    /// Whether the cell under the cursor can be edited, by its field, its row and what the session may do
+    ///
+    /// # Arguments
+    ///
+    /// * `access` - Whether the session may write
+    #[must_use]
+    pub fn edits_cell(&self, access: &Access) -> bool {
+        let rows = self.grid.as_ref().filter(|grid| !grid.rows.is_empty());
+        rows.is_some_and(|grid| access.check(WriteKind::Update).is_ok() && open_cell::<S>(grid).is_ok())
+    }
+
     /// What can be done to the cell under the cursor, by what its field was declared to do, its row and what the session may do
     ///
     /// # Arguments
@@ -1483,7 +1496,7 @@ impl<S: QuerySupport> Tab<S> {
         // whose fields are known, so a row of it can be filled in
         let table = grid.table.as_deref().is_some_and(|table| S::table_columns(table).is_some());
         let fits = |action: &Action| match action {
-            Action::EditCell => may(WriteKind::Update) && open_cell::<S>(grid).is_ok(),
+            Action::EditCell => self.edits_cell(access),
             Action::CommitEdits => staged && may(WriteKind::Update),
             Action::UndoEdit => staged,
             Action::ToggleHistogram => drawn,

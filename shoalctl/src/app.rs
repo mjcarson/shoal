@@ -27,7 +27,7 @@ use uuid::Uuid;
 use crate::AppEvent;
 use crate::clipboard::{Clipboard, CopyAs};
 use crate::components::{
-    CompletionMenu, Cost, DeleteKeys, Drill, ErrorBar, ExportKeys, Folded, FoldedSlot, Found, Grid, HelpOverlay, HistorySearch, Hit, ListingState, Menu, Opened, Paging, Palette, PaletteAction, PaletteKeys, Preview, PreviewKeys, PromptKeys, QueryError, Reach, RowsAs, SaveKeys, SavePrompt, SavedKeys, SavedList, SessionKeys, SessionList, ScanRead, Sidebar, SidebarKeys, Sourced, Statement, StatsView, StatusBar, Tab, TabContent, TabKind,
+    CompletionMenu, Cost, DeleteKeys, Drill, ErrorBar, ExportKeys, Folded, FoldedSlot, Found, Grid, HelpOverlay, HistorySearch, Hit, KeyList, ListingState, Menu, Opened, Paging, Palette, PaletteAction, PaletteKeys, Preview, PreviewKeys, PromptKeys, QueryError, Reach, RowsAs, SaveKeys, SavePrompt, SavedKeys, SavedList, SessionKeys, SessionList, ScanRead, Sidebar, SidebarKeys, Sourced, Statement, StatsView, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState, ThemeKeys, ThemeList, UploadKeys, count,
 };
 use crate::guard::{Access, WriteKind};
@@ -272,6 +272,8 @@ pub struct App<S: QuerySupport + Send + Sync> {
     clicked: Option<(Position, Instant)>,
     /// The keys pressed so far of a binding that takes more than one
     pending: Vec<Chord>,
+    /// The list of every key, over everything else while it is open, which is as it was once it is closed
+    key_list: Option<KeyList>,
     /// Whether shoalctl is to exit
     should_quit: bool,
     /// Whether the user has asked it to, and it waits for its uploads to clean up first
@@ -426,6 +428,7 @@ where
             tabs_component: TabSelector::new(),
             content_component,
             unfocused_component: TabContent::new().bordered(Role::Border),
+            key_list: None,
             status_bar: StatusBar::new(access.clone()),
             query_input: TabQueryBar::new(),
             error_bar: ErrorBar::new(),
@@ -565,6 +568,52 @@ where
     fn remember(&mut self) {
         for event in self.tabs.tabs.iter_mut().flat_map(Tab::take_ran) {
             self.history.keep(event);
+        }
+    }
+
+    /// List every key, those of where a key would be pressed now first
+    fn show_keys(&mut self) {
+        self.key_list = Some(KeyList::new(self.keymap.everywhere(&self.contexts())));
+    }
+
+    /// The list of every key, while it is open
+    #[must_use]
+    pub fn key_list(&self) -> Option<&KeyList> {
+        self.key_list.as_ref()
+    }
+
+    /// The keys that matter where the cursor is, each with what it does, and the one that lists every key last
+    ///
+    /// They are the innermost context's that has any, and one whose key does nothing here is left out.
+    #[must_use]
+    pub fn hints(&self) -> Vec<(String, &'static str)> {
+        // a sequence takes every key until it is settled
+        let contexts = if self.pending.is_empty() { self.contexts() } else { vec![Context::Sequence] };
+        let bound = self.keymap.continuations(&contexts, &[]);
+        let key = |wanted: Action| bound.iter().find(|(action, _)| *action == wanted).and_then(|(_, keys)| keys.first().cloned());
+        let hinted = |context: &Context| -> Vec<_> {
+            let useful = context.hints().iter().filter(|(action, _)| self.is_useful(*action));
+            useful.filter_map(|(action, does)| Some((key(*action)?, *does))).collect()
+        };
+        let mut hints = contexts.iter().map(hinted).find(|hints| !hints.is_empty()).unwrap_or_default();
+        hints.extend(key(Action::ShowKeys).map(|key| (key, "keys")));
+        hints
+    }
+
+    /// Whether a hinted action would do anything in the active tab, as far as the session and the kind of the tab tell
+    ///
+    /// # Arguments
+    ///
+    /// * `action` - The action
+    fn is_useful(&self, action: Action) -> bool {
+        let tab = self.tabs.get_active();
+        match action {
+            Action::EditCell => tab.is_some_and(|tab| tab.edits_cell(&self.access)),
+            // a cluster tab's line is an operation, and none was kept
+            Action::SearchHistory => tab.is_some_and(|tab| tab.kind == TabKind::Query),
+            Action::FocusQuery => self.has_query_box(),
+            Action::Upload => self.access.marked().is_some(),
+            _ => true,
         }
     }
 
@@ -1733,6 +1782,11 @@ where
             }
             // handle mouse click events (work in any mode)
             Event::Mouse(mouse) => match mouse.kind {
+                // the list of every key is scrolled wherever the pointer is, put away by a click, and lets nothing through
+                MouseEventKind::ScrollUp if self.key_list.is_some() => self.key_list.iter_mut().for_each(|list| list.scroll(-3)),
+                MouseEventKind::ScrollDown if self.key_list.is_some() => self.key_list.iter_mut().for_each(|list| list.scroll(3)),
+                MouseEventKind::Down(_) if self.key_list.is_some() => self.key_list = None,
+                MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight if self.key_list.is_some() => {}
                 MouseEventKind::Down(MouseButton::Left) => {
                     self.handle_click(mouse.column, mouse.row);
                 }
@@ -1833,6 +1887,9 @@ where
     ///
     /// * `c` - The character
     fn type_char(&mut self, c: char) {
+        if let Some(list) = &mut self.key_list {
+            return list.type_char(c);
+        }
         // what is open under the query box, which is over everything else
         match &mut self.over {
             Some(Over::History(search)) => return search.type_char(c, &self.history),
@@ -1880,6 +1937,10 @@ where
 
     /// Where a key pressed now would be pressed, innermost first
     pub fn contexts(&self) -> Vec<Context> {
+        // the list of every key is over all there is, and is searched by typing
+        if self.key_list.is_some() {
+            return vec![Context::Keys];
+        }
         // what is open under the query box takes every key, as text is typed in it
         match &self.over {
             Some(Over::History(_)) => return vec![Context::HistorySearch],
@@ -1974,6 +2035,17 @@ where
     ///
     /// * `action` - The action to do
     pub fn perform(&mut self, action: Action) {
+        // the list of every key is over all else, and nothing under it is done to
+        if let Some(list) = &mut self.key_list {
+            match action {
+                Action::CloseKeys => self.key_list = None,
+                _ => list.act(action),
+            }
+            return;
+        }
+        if action == Action::ShowKeys {
+            return self.show_keys();
+        }
         // what is open under the query box moves and is typed in before anything else is
         if self.act_on_over(action) {
             return;
@@ -3289,7 +3361,7 @@ where
         let room = room.saturating_sub(StatusBar::kept_for(&self.link));
         let active = self.tabs.active;
         let summary = self.tabs.tabs.get_mut(active).and_then(|tab| tab.summary_line(room));
-        self.status_bar.render(frame, chunks[4], mode, set, summary, transfers, &self.link, &self.theme);
+        self.status_bar.render(frame, chunks[4], mode, set, summary, transfers, &self.link, &self.hints(), &self.theme);
 
         // Compute pane rectangles for the content section
         self.hypertile.compute_layout(chunks[3]);
@@ -3320,7 +3392,7 @@ where
 
         // an image under the cells has to know of what is about to be drawn over it
         for tab in &mut self.tabs.tabs {
-            let covered = !self.pending.is_empty() || self.over.is_some() || !self.notices.is_empty() || (self.query_focused && tab.completion.is_open());
+            let covered = !self.pending.is_empty() || self.key_list.is_some() || self.over.is_some() || !self.notices.is_empty() || (self.query_focused && tab.completion.is_open());
             if let Some(preview) = tab.preview_mut() {
                 preview.before_frame(covered);
             }
@@ -3423,15 +3495,21 @@ where
             }
         }
 
-        // list what could be pressed next while a binding waits for it, and the menu's keys under them
+        // every key is listed over all of that but the status bar, which says how to leave it
+        let close = self.key_of(Context::Keys, Action::CloseKeys);
+        if let Some(list) = &mut self.key_list {
+            list.draw(frame, chunks[2].union(chunks[3]), close.as_deref(), &self.theme);
+        }
+
+        // list what could be pressed next while a binding waits for it, and what gives up on it under them
         if !self.pending.is_empty() {
             let mut next = self.keymap.continuations(&self.contexts(), &self.pending);
             // a query the cell under the cursor cannot be asked is not offered
             next.retain(|(action, _)| self.tabs.get_active().is_none_or(|tab| tab.offers(*action)));
-            let completion = self.keymap.bindings(Context::Completion);
             let cancel = self.keymap.bindings(Context::Sequence);
+            let every = self.key_of(Context::Normal, Action::ShowKeys);
             self.help_overlay
-                .render(frame, frame.area(), &written(&self.pending), &[&next, &completion, &cancel], &self.theme);
+                .render(frame, frame.area(), &written(&self.pending), &next, &cancel, every.as_deref(), &self.theme);
         }
         // whatever was drawn in no colour is the theme's too
         self.theme.settle(frame.buffer_mut());

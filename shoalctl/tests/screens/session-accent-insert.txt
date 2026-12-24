@@ -36,5 +36,5 @@
 [#FF8800]│[] [#FF8800]│
 [#FF8800]│[] [#FF8800]│
 [#FF8800]└─┘
-[#FF8800]─
+[#FF8800]─ [Yellow]esc[DarkGray] leave · [Yellow]f#[DarkGray] keys[#FF8800] ─
 [Black on #FF8800 BOLD] INSERT [DarkGray] # as nobody no TLS schema #

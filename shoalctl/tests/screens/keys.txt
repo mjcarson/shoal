@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[Gray]d[Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White] [DarkGray]│
+[DarkGray]└─┘
+[Cyan]┌ Keys (# found) ─┐
+[Cyan]│[DarkGray]search: [] [Cyan]│
+[Cyan]│[Cyan BOLD]grid[DarkGray] here[] [Cyan]│
+[Cyan]│[Yellow BOLD]esc[] Drop the selection, or go back to the cells [Cyan]│
+[Cyan]│[Yellow BOLD]j[DarkGray] / [Yellow BOLD]down[] Move down a row [Cyan]│
+[Cyan]│[Yellow BOLD]k[DarkGray] / [Yellow BOLD]up[] Move up a row [Cyan]│
+[Cyan]│[Yellow BOLD]h[DarkGray] / [Yellow BOLD]left[] Move left a column [Cyan]│
+[Cyan]│[Yellow BOLD]l[DarkGray] / [Yellow BOLD]right[] Move right a column [Cyan]│
+[Cyan]│[Yellow BOLD]ctrl-f[DarkGray] / [Yellow BOLD]pagedown[] Move down a screen [Cyan]│
+[Cyan]│[Yellow BOLD]ctrl-b[DarkGray] / [Yellow BOLD]pageup[] Move up a screen [Cyan]│
+[Cyan]│[Yellow BOLD]G[DarkGray] / [Yellow BOLD]g e[] Go to the last row, and a scan's next page [Cyan]│
+[Cyan]│[Yellow BOLD]g g[] Go to the first row [Cyan]│
+[Cyan]│[Yellow BOLD]v[] Enter or leave select mode [Cyan]│
+[Cyan]│[Yellow BOLD]x[] Select the row, then the next [Cyan]│
+[Cyan]│[Yellow BOLD]X[] Widen the selection to whole rows [Cyan]│
+[Cyan]│[Yellow BOLD]C[] Select the column, then the next [Cyan]│
+[Cyan]│[Yellow BOLD]%[] Select every row [Cyan]│
+[Cyan]│[Yellow BOLD];[] Drop the selection to the cursor [Cyan]│
+[Cyan]│[Yellow BOLD]alt-;[] Swap which end of the selection moves [Cyan]│
+[Cyan]│[Yellow BOLD]y[] Copy what is selected, as TSV [Cyan]│
+[Cyan]│[Yellow BOLD]s[] Sort the rows loaded by this column, then reverse, then stop [Cyan]│
+[Cyan]│[Yellow BOLD]m[] List what can be done to the cell [Cyan]│
+[Cyan]│[Yellow BOLD]r[] Show the row whole beside the rows, or put it away [Cyan]│
+[Cyan]│[Yellow BOLD]R[] Show every row a field a line, or as cells [Cyan]│
+[Cyan]│[Yellow BOLD]H[] Draw the column's values as a histogram, or put it away [Cyan]│
+[Cyan]│[Yellow BOLD]t[] Show where the row is held and the pages came from, or put it away [Cyan]│
+[Cyan]│[Yellow BOLD]J[] Scroll the pane beside the rows down [Cyan]│
+[Cyan]│[Yellow BOLD]K[] Scroll the pane beside the rows up [Cyan]│
+[Cyan]│[Yellow BOLD]f f[] Scan for the rows with this value [Cyan]│
+[Cyan]│[Yellow BOLD]f c[] Count the rows with this value [Cyan]│
+[Cyan]│[DarkGray]lines # to # of # esc closes; a muted key does nothing from here[] [Cyan]│
+[Cyan]└─┘
+[Magenta]─ [Yellow]pagedown[DarkGray] further · [Yellow]pageup[DarkGray] back · [Yellow]esc[DarkGray] close[Magenta] ─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

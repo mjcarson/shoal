@@ -36,5 +36,5 @@
 [BOLD]│[] [BOLD]│
 [BOLD]│[] [BOLD]│
 [BOLD]└─┘
-[BOLD]─
+[BOLD]─ v select · y copy · m menu · r whole row · s sort · space q query · ? keys ─
 [BOLD | REVERSED] NORMAL [] id, # of # rows loaded · sum # · mean #e# · least # · greatest # · # values · # nulls · …
