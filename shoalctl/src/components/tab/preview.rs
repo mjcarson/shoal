@@ -16,7 +16,7 @@ use ratatui::{
     Frame,
     buffer::CellDiffOption,
     layout::{Rect, Size},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
@@ -31,9 +31,10 @@ use tokio::task::AbortHandle;
 use uuid::Uuid;
 
 use super::browser::{cut_start, time};
-use super::grid::{dim, drawn_chars};
+use super::grid::drawn_chars;
 use super::laid::{Tokens, coloured, drawn_lines, fold, is_json, json};
 use crate::images::{Drawn, Kind};
+use crate::theme::{Role, Theme};
 
 /// The most bytes of an object one key reads
 pub const PREVIEW_BOUND: u64 = 64 << 10;
@@ -286,8 +287,8 @@ impl Drop for Reading {
 struct Laid {
     /// The width
     width: usize,
-    /// The lines of what `stat` answered
-    metadata: Vec<Line<'static>>,
+    /// The lines of what `stat` answered: each one's label, and the part of the value on it with its role
+    metadata: Vec<(String, String, Role)>,
     /// Where each line of the text begins and ends in it
     folds: Vec<(usize, usize)>,
     /// How many bytes a row of hex has
@@ -304,19 +305,18 @@ impl Laid {
     fn new(read: &Previewed, width: usize) -> Self {
         let mut metadata = Vec::new();
         for (label, value) in read.metadata() {
-            let (value, style) = match value.is_empty() {
-                true => ("(none)".to_owned(), dim()),
-                false => (drawn_chars(&value, false).collect(), Style::default().fg(Color::White)),
+            let (value, role) = match value.is_empty() {
+                true => ("(none)".to_owned(), Role::Muted),
+                false => (drawn_chars(&value, false).collect(), Role::Text),
             };
             // what a line has no room for goes on under the value, so all of it can be read
             for (at, (from, to)) in fold(&value, width.saturating_sub(LABEL_WIDTH).max(1)).into_iter().enumerate() {
                 let label = if at == 0 { label } else { "" };
-                let label = Span::styled(format!("{label:<LABEL_WIDTH$}"), Style::default().fg(Color::Cyan));
-                metadata.push(Line::from(vec![label, Span::styled(value[from..to].to_owned(), style)]));
+                metadata.push((format!("{label:<LABEL_WIDTH$}"), value[from..to].to_owned(), role));
             }
         }
         // the bytes are set off from what is said of them
-        metadata.push(Line::default());
+        metadata.push((String::new(), String::new(), Role::Text));
         let folds = match &read.content {
             Content::Json { text, .. } | Content::Text(text) => fold(text, width),
             // what is said of an image takes the image's place, and never its bytes
@@ -345,17 +345,19 @@ impl Laid {
     ///
     /// * `read` - What was read, which this is the layout of
     /// * `at` - The line's number
-    fn line(&self, read: &Previewed, at: usize) -> Line<'static> {
+    /// * `theme` - What it is drawn in
+    fn line(&self, read: &Previewed, at: usize, theme: &Theme) -> Line<'static> {
         // what `stat` answered is over the bytes
         let Some(row) = at.checked_sub(self.metadata.len()) else {
-            return self.metadata[at].clone();
+            let (label, value, role) = &self.metadata[at];
+            return Line::from(vec![Span::styled(label.clone(), theme.fg(Role::Header)), Span::styled(value.clone(), theme.fg(*role))]);
         };
         match &read.content {
             Content::Image(_) => Line::default(),
             Content::Hex => {
                 let from = row * self.hex;
                 let bytes = &read.bytes[from..(from + self.hex).min(read.bytes.len())];
-                hex_row(from, bytes, self.hex)
+                hex_row(from, bytes, self.hex, theme)
             }
             Content::Text(text) => {
                 let (from, to) = self.folds[row];
@@ -363,7 +365,7 @@ impl Laid {
             }
             Content::Json { text, tokens } => {
                 let (from, to) = self.folds[row];
-                Line::from(coloured(text, tokens, from, to))
+                Line::from(coloured(text, tokens, from, to, theme))
             }
         }
     }
@@ -376,7 +378,8 @@ impl Laid {
 /// * `at` - Where its first byte is in the object
 /// * `bytes` - Its bytes
 /// * `per_row` - How many a full row has
-fn hex_row(at: usize, bytes: &[u8], per_row: usize) -> Line<'static> {
+/// * `theme` - What it is drawn in
+fn hex_row(at: usize, bytes: &[u8], per_row: usize, theme: &Theme) -> Line<'static> {
     let mut hex = String::new();
     for slot in 0..per_row {
         // each eight are set apart, and a short row is padded so its characters line up
@@ -390,9 +393,9 @@ fn hex_row(at: usize, bytes: &[u8], per_row: usize) -> Line<'static> {
     }
     let shown = |byte: &u8| if byte.is_ascii_graphic() || *byte == b' ' { char::from(*byte) } else { '.' };
     Line::from(vec![
-        Span::styled(format!("{at:08x} "), dim()),
-        Span::styled(hex, Style::default().fg(Color::White)),
-        Span::styled(format!("  {}", bytes.iter().map(shown).collect::<String>()), Style::default().fg(Color::Green)),
+        Span::styled(format!("{at:08x} "), theme.fg(Role::Muted)),
+        Span::styled(hex, theme.fg(Role::Text)),
+        Span::styled(format!("  {}", bytes.iter().map(shown).collect::<String>()), theme.fg(Role::Characters)),
     ])
 }
 
@@ -651,16 +654,16 @@ impl Preview {
     }
 
     /// The last line: how much was read and what it is, or what came of the last read
-    fn foot(&self) -> (String, Style) {
+    fn foot(&self) -> (String, Role) {
         if let Some((said, wrong)) = &self.said {
-            return (said.clone(), Style::default().fg(if *wrong { Color::Red } else { Color::Yellow }));
+            return (said.clone(), if *wrong { Role::Error } else { Role::Warning });
         }
         let Some(read) = &self.read else {
-            return ("reading...".to_owned(), dim());
+            return ("reading...".to_owned(), Role::Muted);
         };
         let kind = read.content.name();
         if let Content::Image(kind) = read.content {
-            return (self.image_foot(read, kind), dim());
+            return (self.image_foot(read, kind), Role::Muted);
         }
         let said = if read.info.size == 0 {
             "it is empty".to_owned()
@@ -673,8 +676,8 @@ impl Preview {
         };
         // why an image is not drawn goes before what is shown of it
         match &read.undrawn {
-            Some(why) => (format!("{why}; {said}"), Style::default().fg(Color::Yellow)),
-            None => (said, dim()),
+            Some(why) => (format!("{why}; {said}"), Role::Warning),
+            None => (said, Role::Muted),
         }
     }
 
@@ -708,7 +711,8 @@ impl Preview {
     ///
     /// * `frame` - The frame to draw to
     /// * `area` - The room there is for it
-    fn draw_image(&mut self, frame: &mut Frame, area: Rect) {
+    /// * `theme` - What it is drawn in
+    fn draw_image(&mut self, frame: &mut Frame, area: Rect, theme: &Theme) {
         self.wanted = (area.width > 0 && area.height > 0).then_some(area.as_size());
         self.shown = true;
         // what is over a small image may leave none of its cells
@@ -718,7 +722,7 @@ impl Preview {
             Some(drawn) if self.covered && drawn.under_cells() => {}
             // one drawn for a larger pane is left out until it is drawn for this one
             Some(drawn) => frame.render_widget(Image::new(&drawn.protocol), area),
-            None => frame.render_widget(Paragraph::new(Line::styled("drawing...", dim())), area),
+            None => frame.render_widget(Paragraph::new(Line::styled("drawing...", theme.fg(Role::Muted))), area),
         }
         self.nudge(frame, area);
     }
@@ -750,12 +754,13 @@ impl Preview {
     ///
     /// * `frame` - The frame to draw to
     /// * `area` - The pane to draw in
-    /// * `border` - The colour of the pane's border
-    pub(super) fn draw(&mut self, frame: &mut Frame, area: Rect, border: Color) {
+    /// * `border` - What the pane's border is drawn as
+    /// * `theme` - What it is drawn in
+    pub(super) fn draw(&mut self, frame: &mut Frame, area: Rect, border: Role, theme: &Theme) {
         let width = usize::from(area.width.saturating_sub(2)).max(1);
         let room = usize::from(area.height.saturating_sub(2));
         // a refusal is read whole, over as many of the last lines as it takes
-        let (foot, style) = self.foot();
+        let (foot, role) = self.foot();
         let foot: String = drawn_chars(&foot, false).collect();
         let folds = fold(&foot, width);
         self.height = room.saturating_sub(folds.len());
@@ -772,20 +777,20 @@ impl Preview {
             self.scroll = self.scroll.min(count.saturating_sub(self.height));
             // and no line is built but those on screen
             let shown = self.scroll..count.min(self.scroll + self.height);
-            lines.extend(shown.map(|at| laid.line(read, at)));
+            lines.extend(shown.map(|at| laid.line(read, at, theme)));
             self.laid = Some(laid);
         }
         // kept at the foot of the pane, however few lines there are
         lines.resize(self.height, Line::default());
-        lines.extend(folds.into_iter().map(|(from, to)| Line::styled(foot[from..to].to_owned(), style)));
+        lines.extend(folds.into_iter().map(|(from, to)| Line::styled(foot[from..to].to_owned(), theme.fg(role))));
         let title = Span::styled(cut_start(&self.path, width), Style::default().add_modifier(Modifier::BOLD));
-        let block = Block::default().borders(Borders::ALL).title(title).border_style(Style::default().fg(border));
+        let block = Block::default().borders(Borders::ALL).title(title).border_style(theme.fg(border));
         let inner = block.inner(area);
         frame.render_widget(Paragraph::new(lines).block(block), area);
         // an image is over the empty lines, its own room being all but the last
         if image {
             let height = u16::try_from(self.height).unwrap_or(inner.height);
-            self.draw_image(frame, Rect { height, ..inner });
+            self.draw_image(frame, Rect { height, ..inner }, theme);
         }
     }
 }

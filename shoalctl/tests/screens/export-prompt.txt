@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White]SCAN Book LIMIT # [DarkGray]│
+[DarkGray]└─┘
+[Magenta]┌Results─┐
+[Magenta]│[DarkGray] # │ [Cyan BOLD]id[DarkGray] │ [Cyan BOLD]title [DarkGray] │ [Cyan BOLD]note[] [Magenta]│
+[Magenta]│[DarkGray] # │ [Black on Cyan] #[DarkGray] │ [White]book # "quoted"␊xxxxxxxxxxxxxxxxxxxxxx…[DarkGray] │ [White] [] [Magenta]│
+[Magenta]│[DarkGray] # │ [White] #[DarkGray] │ [White]book # "quoted"␊xxxxxxxxxxxxxxxxxxxxxx…[DarkGray] │ [DarkGray ITALIC]NULL[] [Magenta]│
+[Magenta]│[DarkGray] # │ [White] #[DarkGray] │ [White]book # "quoted"␊xxxxxxxxxxxxxxxxxxxxxx…[DarkGray] │ [White] [] [Magenta]│
+[Magenta]│[DarkGray] # │ [White] #[DarkGray] │ [White]book # "quoted"␊xxxxxxxxxxxxxxxxxxxxxx…[DarkGray] │ [DarkGray ITALIC]NULL[] [Magenta]│
+[Magenta]│[DarkGray] # │ [White] #[DarkGray] │ [White]book # "quoted"␊xxxxxxxxxxxxxxxxxxxxxx…[DarkGray] │ [White] [] [Magenta]│
+[Magenta]│[DarkGray] # │ [White] #[DarkGray] │ [White]book # "quoted"␊xxxxxxxxxxxxxxxxxxxxxx…[DarkGray] │ [DarkGray ITALIC]NULL[] [Magenta]│
+[Magenta]│[DarkGray] # │ [White] #[DarkGray] │ [White]book # "quoted"␊xxxxxxxxxxxxxxxxxxxxxx…[DarkGray] │ [White] [] [Magenta]│
+[Magenta]│[DarkGray] # │ [White] #[DarkGray] │ [White]book # "quoted"␊xxxxxxxxxxxxxxxxxxxxxx…[DarkGray] │ [DarkGray ITALIC]NULL[] [Magenta]│
+[Magenta]│[DarkGray] # │ [White] #[DarkGray] │ [White]book # "quoted"␊xxxxxxxxxxxxxxxxxxxxxx…[DarkGray] │ [White] [] [Magenta]│
+[Magenta]│[DarkGray]# │ [White] #[DarkGray] │ [White]book # "quoted"␊xxxxxxxxxxxxxxxxxxxxxx…[DarkGray] │ [DarkGray ITALIC]NULL[] [Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]book # "quoted"␊xxxxxxxxxxxxxxxxxxxxx…[DarkGray] │ [White] [] [Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]book # "quoted"␊xxxxxxxxxxxxxxxxxxxxx…[DarkGray] │ [DarkGray ITALIC]NULL[] [Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]book # "quoted"␊xxxxxxxxxxxxxxxxxxxxx…[DarkGray] │ [White] [] [Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]book # "quoted"␊xxxxxxxxxxxxxxxxxxxxx…[DarkGray] │ [DarkGray ITALIC]NULL[] [Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]book # "quoted"␊xxxxxxxxxxxxxxxxxxxxx…[DarkGray] │ [White] [] [Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]book # "quoted"␊xxxxxxxxxxxxxxxxxxxxx…[DarkGray] │ [DarkGray ITALIC]NULL[] [Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]book # "quoted"␊xxxxxxxxxxxxxxxxxxxxx…[DarkGray] │ [White] [] [Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]book # "quoted"␊xxxxxxxxxxxxxxxxxxxxx…[DarkGray] │ [DarkGray ITALIC]NULL[] [Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]book # "quoted"␊xxxxxxxxxxxxxxxxxxxxx…[DarkGray] │ [White] [] [Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]book # "quoted"␊xxxxxxxxxxxxxxxxxxxxx…[DarkGray] │ [DarkGray ITALIC]NULL[] [Magenta]│
+[Magenta]│[DarkGray]# rows, its LIMIT was reached[] [Magenta]│
+[Magenta]│[DarkGray]#% · # rows · # page · # KiB · # rows/s · #t · this node ×#[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]└─┘
+[Yellow]┌[Yellow BOLD]Export Book to[Yellow]─┐
+[Yellow]│[Yellow UNDERLINED]/tmp/shoalctl-screens-#/exports/books.csv[Black on Yellow] [Yellow UNDERLINED] [Yellow]│
+[Yellow]│[DarkGray]run again to its end: SCAN Book LIMIT #[] [Yellow]│
+[Yellow]│[DarkGray]a file there is refused, ctrl-r replaces it[] [Yellow]│
+[Yellow]│[DarkGray]enter exports, tab changes the format, esc closes[] [Yellow]│
+[Yellow]└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

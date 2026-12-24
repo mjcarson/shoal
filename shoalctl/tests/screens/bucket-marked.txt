@@ -1,0 +1,44 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White]LIST Posters [DarkGray]│
+[DarkGray]└─┘
+[Magenta]┌Results─┐
+[Magenta]│[White BOLD]Posters/[DarkGray] # objects, # B[Yellow BOLD] # objects marked, # B[] [Magenta]│
+[Magenta]│[Cyan BOLD]name ▲ [] [Cyan BOLD] objects[] [Cyan BOLD] size[] [Cyan BOLD]modified (UTC) [] [Cyan BOLD]created (UTC) [] [Cyan BOLD]content type [Magenta]│
+[Magenta]│[Yellow BOLD]* f/ [White] # # B # # [Magenta]│
+[Magenta]│[White]a.json # B # # # # application/json [Magenta]│
+[Magenta]│[Yellow]* b.txt [White] # B # # # # text/plain [Magenta]│
+[Magenta]│[Black on Cyan]c.bin # B # # # # [Magenta]│
+[Magenta]│[White]d # B # # # # [Magenta]│
+[Magenta]│[White]e.png # B # # # # image/png [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[DarkGray]c.bin[] [Magenta]│
+[Magenta]└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

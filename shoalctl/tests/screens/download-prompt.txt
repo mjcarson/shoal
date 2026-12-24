@@ -1,0 +1,44 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White]LIST Posters [DarkGray]│
+[DarkGray]└─┘
+[Magenta]┌Results─┐
+[Magenta]│[White BOLD]Posters/[DarkGray] # objects, # B[] [Magenta]│
+[Magenta]│[Cyan BOLD]name ▲ [] [Cyan BOLD] objects[] [Cyan BOLD] size[] [Cyan BOLD]modified (UTC) [] [Cyan BOLD]created (UTC) [] [Cyan BOLD]content type [Magenta]│
+[Magenta]│[Black on Cyan]a # B # # # # application/octet-stream[Magenta]│
+[Magenta]│[White]b # B # # # # [Magenta]│
+[Magenta]│[White]c # B # # # # [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[DarkGray]a[] [Magenta]│
+[Magenta]└─┘
+[Yellow]┌[Yellow BOLD]Download # object, # B, to[Yellow]─┐
+[Yellow]│[Yellow UNDERLINED]./a[Black on Yellow] [Yellow UNDERLINED] [Yellow]│
+[Yellow]│[DarkGray]a file there is skipped if it is the same and refused if not, ctrl-r replaces it[] [Yellow]│
+[Yellow]│[DarkGray]enter downloads, esc closes[] [Yellow]│
+[Yellow]└─┘
+[DarkGray]┌Transfers (esc clears them)─┐
+[DarkGray]│[Green]✓ Posters/ # object uploaded, # B sent in #t[] [DarkGray]│
+[DarkGray]└─┘
+[Magenta]─
+[Black on Magenta BOLD] INSERT [DarkGray] # as nobody no TLS schema #

@@ -83,6 +83,7 @@ pub mod settings;
 mod source;
 pub mod table;
 pub mod tasks;
+pub mod theme;
 pub mod transfers;
 pub mod uploads;
 

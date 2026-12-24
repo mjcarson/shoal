@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[Cyan]┌[Cyan BOLD] Query [Cyan]─┐
+[Cyan]│[DarkGray]SELECT[White] [Cyan]│
+[Cyan]└─┘
+[Cyan]┌ Saved queries (# found) ─┐
+[Cyan]│[DarkGray]search: []zzz [Cyan]│
+[Cyan]│[DarkGray]no saved query matches this[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]└─┘
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

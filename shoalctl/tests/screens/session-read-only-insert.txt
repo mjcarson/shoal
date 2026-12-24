@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White] [DarkGray]│
+[DarkGray]└─┘
+[Cyan]┌Results─┐
+[Cyan]│[DarkGray]# │ [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [DarkGray] │ [Cyan BOLD]score[DarkGray] │ [Cyan BOLD]tagline [DarkGray] │ [Cyan BOLD]runtime[] [Cyan]│
+[Cyan]│[DarkGray]# │ [Black on Cyan]#[DarkGray] │ [White]Heat [DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Cyan]│
+[Cyan]│[DarkGray]# │ [White]#[DarkGray] │ [White]Ronin[DarkGray] │ [White]{"cut": "final", "minutes": # "tags"…[DarkGray] │ [White] #[DarkGray] │ [DarkGray ITALIC]NULL [DarkGray] │ [White] #[] [Cyan]│
+[Cyan]│[DarkGray]# │ [White]#[DarkGray] │ [White]Stale[DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Cyan]│
+[Cyan]│[DarkGray]# │ [White]#[DarkGray] │ [White]Alien[DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Cyan]│
+[Cyan]│[DarkGray]# rows[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]│[] [Cyan]│
+[Cyan]└─┘
+[DarkGray]─
+[Black on Green BOLD] INSERT [] READ-ONLY[DarkGray] # as nobody no TLS schema #

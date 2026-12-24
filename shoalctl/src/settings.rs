@@ -28,7 +28,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::clipboard::ClipboardLimit;
-use crate::guard::{Access, WRITES_ACCENT};
+use crate::guard::Access;
 use crate::keymap::{Keymap, KeysConfig};
 use crate::history::HistoryCap;
 use crate::log::LogLevel;
@@ -309,12 +309,11 @@ impl Settings {
             .filter_map(|(_, layer)| layer.keys.as_ref())
             .collect();
         // a colour that means nothing is refused even where it would not be drawn
-        let mut accent = WRITES_ACCENT;
+        let mut accent = None;
         for (_, layer) in layers {
             if let Some(name) = &layer.accent {
-                accent = name
-                    .parse::<Color>()
-                    .map_err(|_| eyre!("accent: `{name}` is not a colour"))?;
+                let colour = name.parse::<Color>().map_err(|_| eyre!("accent: `{name}` is not a colour"))?;
+                accent = Some(colour);
             }
         }
         // the last layer that says whether the session may write decides it, and is what a refusal names

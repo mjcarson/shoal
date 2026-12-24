@@ -1,0 +1,44 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White]LIST Posters [DarkGray]│
+[DarkGray]└─┘
+[Magenta]┌Results─┐
+[Magenta]│[White BOLD]Posters/[DarkGray] # objects, # B[] [Magenta]│
+[Magenta]│[Cyan BOLD]name ▲ [] [Cyan BOLD] objects[] [Cyan BOLD] size[] [Cyan BOLD]modified (UTC) [] [Cyan BOLD]created (UTC) [] [Cyan BOLD]content type [Magenta]│
+[Magenta]│[Black on Cyan]a # B # # # # [Magenta]│
+[Magenta]│[White]b # B # # # # [Magenta]│
+[Magenta]│[White]c # B # # # # [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[DarkGray]a[] [Magenta]│
+[Magenta]└─┘
+[Yellow]┌[Yellow BOLD]Upload to Posters/, from[Yellow]─┐
+[Yellow]│[Yellow UNDERLINED]/nowhere/at/all[Black on Yellow] [Yellow UNDERLINED] [Yellow]│
+[Yellow]│[DarkGray]an object there is skipped if it is the same and refused if not, ctrl-r replaces it[] [Yellow]│
+[Yellow]│[Red]/nowhere/at/all: No such file or directory (os error #)[] [Yellow]│
+[Yellow]└─┘
+[Magenta]─
+[Black on Magenta BOLD] INSERT [DarkGray] # as nobody no TLS schema #

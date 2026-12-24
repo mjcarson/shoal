@@ -2546,6 +2546,11 @@ cargo test -p shoalctl --test notices
 # `XDG_STATE_HOME` and `XDG_CONFIG_HOME` in a scratch directory: quit and `resume`, `kill -9` and `resume <id>`, and one session opened twice
 cargo test -p shoalctl --lib resume
 cargo test -p shoalctl --test resume
+# the theme (2026-12-24): no file that draws names a colour, and 120 screens held to `shoalctl/tests/screens/`. A look changed on purpose
+# is written anew by the third, its diff read before it is committed; a number, a time and an id are masked in the files
+cargo test -p shoalctl --lib theme
+cargo test -p shoalctl --test theme
+SHOALCTL_SCREENS=write cargo test -p shoalctl --test theme
 # the clipboard (2026-12-24): each format decoded out of the OSC 52 sent, and what is refused. By hand, the example `bucket_browser` in a
 # `tmux -L <name>` of its own with `set -s set-clipboard on`, whose `show-buffer` is what was copied
 cargo test -p shoalctl --lib clipboard

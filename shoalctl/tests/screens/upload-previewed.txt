@@ -1,0 +1,44 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White]LIST Posters [DarkGray]│
+[DarkGray]└─┘
+[Magenta]┌Upload (# to # of #)─┐
+[Magenta]│[White]--- preview: enter uploads, esc forgets --- [Magenta]│
+[Magenta]│[White]# file, # B, to Posters/ [Magenta]│
+[Magenta]│[Yellow]# in the tree already: skipped if the same and refused if not, ctrl-r replaces them[White] [Magenta]│
+[Magenta]│[DarkGray]if another writer puts to one of these paths too, both land and the later is kept[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[Yellow] # B there already a[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

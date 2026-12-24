@@ -13,7 +13,7 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::Modifier,
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
@@ -23,8 +23,9 @@ use std::collections::BTreeMap;
 use unicode_width::UnicodeWidthStr;
 
 use super::edits::read_debug;
+use crate::theme::{Role, Theme};
 use super::grid::{
-    CellKind, Column, Grid, Shape, Written, cell_style, cut, delete_style, dim, draw_editor, drawn_chars, edit_style, pad,
+    CellKind, Column, Grid, Shape, Written, cell_style, cut, delete_style, draw_editor, drawn_chars, edit_style, pad,
     read_value, value_text,
 };
 use super::laid::{Tokens, coloured, drawn_lines, fold_words, is_json, json};
@@ -321,14 +322,15 @@ impl LaidRow {
     /// * `grid` - The grid the row is of
     /// * `from` - The number of the first line
     /// * `most` - The most lines to build
-    fn lines(&self, grid: &Grid, from: usize, most: usize) -> Vec<Line<'static>> {
+    /// * `theme` - What it is drawn in
+    fn lines(&self, grid: &Grid, from: usize, most: usize, theme: &Theme) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         let mut start = 0;
         for at in 0..self.fields.len() {
             let height = self.height_of(at);
             // the part of this field that is within the lines asked for
             let shown = from.saturating_sub(start)..height.min((from + most).saturating_sub(start));
-            lines.extend(shown.map(|line| self.line(grid, at, line)));
+            lines.extend(shown.map(|line| self.line(grid, at, line, theme)));
             start += height;
             if start >= from + most {
                 break;
@@ -344,7 +346,8 @@ impl LaidRow {
     /// * `grid` - The grid the row is of
     /// * `at` - The column's place
     /// * `line` - The line's number in the field
-    fn line(&self, grid: &Grid, at: usize, line: usize) -> Line<'static> {
+    /// * `theme` - What it is drawn in
+    fn line(&self, grid: &Grid, at: usize, line: usize, theme: &Theme) -> Line<'static> {
         let column = &grid.columns[at];
         // the name is on the first line alone, and is what says that the cursor is on the field
         let name = match line {
@@ -352,8 +355,8 @@ impl LaidRow {
             _ => String::new(),
         };
         let style = match line == 0 && grid.cursor() == (self.number, at) {
-            true => Style::default().fg(Color::Black).bg(Color::Cyan),
-            false => Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            true => theme.on(Role::OnCursor, Role::Cursor),
+            false => theme.fg(Role::Header).add_modifier(Modifier::BOLD),
         };
         let mut spans = vec![Span::styled(pad(name, self.room.name, false), style), Span::raw(" ".repeat(GAP))];
         let typing = self.typing.filter(|(typed, _)| *typed == at);
@@ -364,9 +367,9 @@ impl LaidRow {
             let value = match (typing, &grid.editor) {
                 (Some(_), Some(editor)) => {
                     let room = if under { self.room.value } else { self.room.beside(&column.described) };
-                    draw_editor(editor.typed(), room)
+                    draw_editor(editor.typed(), room, theme)
                 }
-                _ => self.value(grid, at, fold),
+                _ => self.value(grid, at, fold, theme),
             };
             used = value.iter().map(Span::width).sum();
             spans.extend(value);
@@ -374,7 +377,7 @@ impl LaidRow {
         // the type and the roles are at the right of the first line, cut where the pane has no room for them
         let room = self.room.value.saturating_sub(used);
         if line == 0 && room > 0 {
-            spans.push(Span::styled(pad(cut(&column.described, false, room), room, true), dim()));
+            spans.push(Span::styled(pad(cut(&column.described, false, room), room, true), theme.fg(Role::Muted)));
         }
         Line::from(spans)
     }
@@ -386,27 +389,28 @@ impl LaidRow {
     /// * `grid` - The grid the row is of
     /// * `at` - The column's place
     /// * `fold` - The line's number in the value
-    fn value(&self, grid: &Grid, at: usize, fold: usize) -> Vec<Span<'static>> {
+    /// * `theme` - What it is drawn in
+    fn value(&self, grid: &Grid, at: usize, fold: usize, theme: &Theme) -> Vec<Span<'static>> {
         let field = self.field(at);
         let (from, to) = field.folds[fold];
         let selected = grid
             .selection()
             .is_some_and(|picked| picked.shape != Shape::Cell && picked.rows.contains(&self.place) && picked.columns.contains(&at));
         let (edit, delete) = (grid.edits.at(self.number, at), grid.deletes.at(self.number));
-        let marked = grid.marked_cell(self.number, at);
+        let marked = grid.marked_cell(self.number, at, theme);
         // a document keeps its colours unless something is said of its cell
         if !field.tokens.is_empty() && edit.is_none() && delete.is_none() && !selected && marked.is_none() {
-            return coloured(&field.text, &field.tokens, from, to);
+            return coloured(&field.text, &field.tokens, from, to, theme);
         }
         let arrived = || {
-            let style = cell_style(field.kind, false, selected);
+            let style = cell_style(field.kind, false, selected, theme);
             marked.map_or(style, |marked| style.patch(marked))
         };
-        let style = edit.map_or_else(arrived, |edit| edit_style(edit, false));
+        let style = edit.map_or_else(arrived, |edit| edit_style(edit, false, theme));
         // a space the line had no room for is left off it
         let text = &field.text[from..to];
         let text = if text.width() > self.room.value { text.trim_end_matches(' ') } else { text };
-        vec![Span::styled(text.to_owned(), delete_style(style, delete))]
+        vec![Span::styled(text.to_owned(), delete_style(style, delete, theme))]
     }
 }
 
@@ -460,8 +464,9 @@ impl Detail {
     /// * `grid` - The grid
     /// * `frame` - The frame to draw to
     /// * `area` - The pane to draw in
-    /// * `border` - The colour of the pane's border
-    pub(super) fn draw(&mut self, grid: &Grid, frame: &mut Frame, area: Rect, border: Color) {
+    /// * `border` - What the pane's border is drawn as
+    /// * `theme` - What it is drawn in
+    pub(super) fn draw(&mut self, grid: &Grid, frame: &mut Frame, area: Rect, border: Role, theme: &Theme) {
         self.area = area;
         let width = usize::from(area.width.saturating_sub(2));
         // the border takes a line a side, and how far down it is one more
@@ -488,7 +493,7 @@ impl Detail {
             }
             let total = laid.height();
             self.scroll = self.scroll.min(total.saturating_sub(self.height));
-            lines = laid.lines(grid, self.scroll, self.height);
+            lines = laid.lines(grid, self.scroll, self.height, theme);
             // kept at the foot of the pane, however few lines there are
             let last = self.scroll + lines.len();
             lines.resize(self.height, Line::default());
@@ -496,10 +501,10 @@ impl Detail {
                 true => format!("lines {} to {last} of {total}", self.scroll + 1),
                 false => count(total as u64, "line"),
             };
-            lines.push(Line::styled(foot, dim()));
+            lines.push(Line::styled(foot, theme.fg(Role::Muted)));
         }
         self.seen = Some(cursor);
-        let block = Block::default().borders(Borders::ALL).title(title).border_style(Style::default().fg(border));
+        let block = Block::default().borders(Borders::ALL).title(title).border_style(theme.fg(border));
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
 }
@@ -647,7 +652,8 @@ impl Expanded {
     /// * `grid` - The grid
     /// * `width` - The width of the pane inside its border
     /// * `height` - The lines there is room for
-    pub(super) fn window(&mut self, grid: &Grid, width: usize, height: usize) -> Window {
+    /// * `theme` - What it is drawn in
+    pub(super) fn window(&mut self, grid: &Grid, width: usize, height: usize, theme: &Theme) -> Window {
         self.height = height;
         let mut formatted = 0;
         let mut shown = Window { lines: Vec::new(), rows: 0, formatted: 0, carried: None };
@@ -726,10 +732,10 @@ impl Expanded {
             let mut left = height - shown.lines.len();
             let Some((laid, _)) = self.row(grid, place.row, width, &mut formatted) else { break };
             if place.line == 0 {
-                shown.lines.push(heading(grid, grid.number_at(place.row), width));
+                shown.lines.push(heading(grid, grid.number_at(place.row), width, theme));
                 left -= 1;
             }
-            shown.lines.extend(laid.lines(grid, place.line.saturating_sub(1), left));
+            shown.lines.extend(laid.lines(grid, place.line.saturating_sub(1), left, theme));
             shown.rows += 1;
             place = Place { row: place.row + 1, line: 0 };
         }
@@ -749,10 +755,11 @@ impl Expanded {
 /// * `grid` - The grid the row is of
 /// * `number` - The row's number
 /// * `width` - The width of the pane inside its border
-fn heading(grid: &Grid, number: u64, width: usize) -> Line<'static> {
+/// * `theme` - What it is drawn in
+fn heading(grid: &Grid, number: u64, width: usize, theme: &Theme) -> Line<'static> {
     // what the row is beside another result, or since the last run of a watched query, goes after its number, where there is anything to say of it
     let mark = grid.mark(number).filter(|mark| *mark != ' ').map(|mark| format!("{mark} ")).unwrap_or_default();
     let named = format!("── row {number} {mark}");
     let rule = "─".repeat(width.saturating_sub(named.width()));
-    Line::styled(named + &rule, delete_style(dim(), grid.deletes.at(number)))
+    Line::styled(named + &rule, delete_style(theme.fg(Role::Muted), grid.deletes.at(number), theme))
 }

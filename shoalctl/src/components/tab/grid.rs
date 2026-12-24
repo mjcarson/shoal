@@ -17,7 +17,7 @@
 use ratatui::{
     Frame,
     layout::{Margin, Position, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
@@ -45,6 +45,7 @@ use super::watching::Changes;
 use crate::components::sidebar::described;
 use crate::exports::Field;
 use crate::keymap::Action;
+use crate::theme::{Role, Theme};
 
 /// The most rows a scan's grid keeps, its earliest let go as later pages come
 /// ([O177](../../../../docs/src/appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page)),
@@ -928,8 +929,12 @@ impl Grid {
     }
 
     /// The style of what is marked of a row: how it differs from another result, or that it changed
-    fn mark_style(&self) -> Style {
-        if self.compared() { differing() } else { changed() }
+    ///
+    /// # Arguments
+    ///
+    /// * `theme` - What it is drawn in
+    fn mark_style(&self, theme: &Theme) -> Style {
+        if self.compared() { differing(theme) } else { changed(theme) }
     }
 
     /// The style of a cell that is marked, if it is: its value differs from another result's, or changed over the last few runs
@@ -938,10 +943,11 @@ impl Grid {
     ///
     /// * `number` - The row's number
     /// * `column` - The column's place
-    pub(super) fn marked_cell(&self, number: u64, column: usize) -> Option<Style> {
+    /// * `theme` - What it is drawn in
+    pub(super) fn marked_cell(&self, number: u64, column: usize, theme: &Theme) -> Option<Style> {
         match self.compared() {
-            true => self.differs(number, column).then(differing),
-            false => self.changes.as_ref().is_some_and(|changes| changes.changed(number, column)).then(changed),
+            true => self.differs(number, column).then(|| differing(theme)),
+            false => self.changes.as_ref().is_some_and(|changes| changes.changed(number, column)).then(|| changed(theme)),
         }
     }
 
@@ -1346,8 +1352,9 @@ impl Grid {
     /// * `area` - The pane to draw in
     /// * `paging` - Whether more rows will come
     /// * `counted` - The rows its scan has counted, those of groups not held among them
-    /// * `border` - The colour of the pane's border
-    fn draw_histogram(&mut self, frame: &mut Frame, area: Rect, paging: &Paging, counted: u64, border: Color) {
+    /// * `border` - What the pane's border is drawn as
+    /// * `theme` - What it is drawn in
+    fn draw_histogram(&mut self, frame: &mut Frame, area: Rect, paging: &Paging, counted: u64, border: Role, theme: &Theme) {
         let histogram = self.histogram().cloned();
         let mut unheld = None;
         let foot = match (&histogram, self.groups) {
@@ -1364,7 +1371,7 @@ impl Grid {
                 format!("{}{of}, {}", count(histogram.rows, "row"), self.footer(paging))
             }
         };
-        self.chart.draw(histogram.as_ref().map_err(|why| *why), unheld, &foot, frame, area, border);
+        self.chart.draw(histogram.as_ref().map_err(|why| *why), unheld, &foot, frame, area, border, theme);
     }
 
     /// The rows held, as a summary of some of them says
@@ -1866,7 +1873,9 @@ impl Grid {
     /// * `title` - The pane's title
     /// * `paging` - Whether more rows will come, which the line under them says
     /// * `progress` - How far the scan they come from has got, drawn under that where there is any
-    /// * `border` - The colour of the pane's border
+    /// * `border` - What the pane's border is drawn as
+    /// * `theme` - What it is drawn in
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         frame: &mut Frame,
@@ -1874,7 +1883,8 @@ impl Grid {
         title: &str,
         paging: &Paging,
         progress: &Progress,
-        border: Color,
+        border: Role,
+        theme: &Theme,
     ) {
         let area = match self.rows_as {
             RowsAs::Grid => area,
@@ -1882,23 +1892,23 @@ impl Grid {
                 let [cells, whole] = beside(area);
                 // it reads the grid it is held by, so it is taken out of it for that
                 let mut detail = std::mem::take(&mut self.detail);
-                detail.draw(self, frame, whole, border);
+                detail.draw(self, frame, whole, border, theme);
                 self.detail = detail;
                 cells
             }
             RowsAs::Histogram => {
                 let [cells, chart] = beside(area);
-                self.draw_histogram(frame, chart, paging, progress.rows, border);
+                self.draw_histogram(frame, chart, paging, progress.rows, border, theme);
                 cells
             }
             RowsAs::Route => {
                 let [cells, route] = beside(area);
-                self.route.draw(frame, route, progress, border);
+                self.route.draw(frame, route, progress, border, theme);
                 cells
             }
             RowsAs::Expanded => {
                 self.cells = area;
-                self.draw_expanded(frame, area, title, paging, progress, border);
+                self.draw_expanded(frame, area, title, paging, progress, border, theme);
                 return;
             }
         };
@@ -1949,9 +1959,9 @@ impl Grid {
             let delete = self.deletes.at(number);
             let mut spans = Vec::new();
             if let Some(mark) = self.mark(number) {
-                spans.push(Span::styled(format!("{mark} "), self.mark_style()));
+                spans.push(Span::styled(format!("{mark} "), self.mark_style(theme)));
             }
-            spans.push(Span::styled(format!("{number:>digits$}"), dim()));
+            spans.push(Span::styled(format!("{number:>digits$}"), theme.fg(Role::Muted)));
             for (slot, at) in shown.iter().enumerate() {
                 let column = &self.columns[*at];
                 let value = row.get(*at).map_or("", String::as_str);
@@ -1962,27 +1972,27 @@ impl Grid {
                 let selected = selection
                     .as_ref()
                     .is_some_and(|picked| picked.rows.contains(&place) && picked.columns.contains(at));
-                spans.push(Span::styled(DIVIDER, dim()));
+                spans.push(Span::styled(DIVIDER, theme.fg(Role::Muted)));
                 // a cell being edited is its text and a cursor, and an edited one the value it is to hold
                 if let Some(editor) = self.editor.as_ref().filter(|editor| editor.cell() == (number, *at)) {
-                    spans.extend(draw_editor(editor.typed(), column.width));
+                    spans.extend(draw_editor(editor.typed(), column.width, theme));
                 } else if let Some(edit) = self.edits.at(number, *at) {
                     let (kind, text) = value_text(edit.value());
                     let text = pad(cut(&text, false, column.width), column.width, kind == CellKind::Number);
-                    spans.push(Span::styled(text, delete_style(edit_style(edit, at_cursor), delete)));
+                    spans.push(Span::styled(text, delete_style(edit_style(edit, at_cursor, theme), delete, theme)));
                 } else {
-                    let style = cell_style(kind, at_cursor, selected);
+                    let style = cell_style(kind, at_cursor, selected, theme);
                     // the cursor is seen over what is marked too
-                    let marked = self.marked_cell(number, *at).filter(|_| !at_cursor);
+                    let marked = self.marked_cell(number, *at, theme).filter(|_| !at_cursor);
                     let style = marked.map_or(style, |marked| style.patch(marked));
-                    spans.push(Span::styled(text, delete_style(style, delete)));
+                    spans.push(Span::styled(text, delete_style(style, delete, theme)));
                 }
             }
             body.push(Line::from(spans));
         }
         self.formatted += formatted;
         // the header last, since a column of numbers has its name over them on the right
-        let mut head = vec![Span::styled(format!("{:>gutter$}", "#"), dim())];
+        let mut head = vec![Span::styled(format!("{:>gutter$}", "#"), theme.fg(Role::Muted))];
         for (slot, at) in shown.iter().enumerate() {
             let column = &self.columns[*at];
             // the one the rows are sorted by says so, whatever is said under them
@@ -1994,13 +2004,13 @@ impl Grid {
                 None => cut(&column.name, false, column.width),
             };
             let name = pad(name, column.width, numeric[slot]);
-            head.push(Span::styled(DIVIDER, dim()));
-            head.push(Span::styled(name, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)));
+            head.push(Span::styled(DIVIDER, theme.fg(Role::Muted)));
+            head.push(Span::styled(name, theme.fg(Role::Header).add_modifier(Modifier::BOLD)));
         }
         // the header, the rows, and a line saying how many there are under them
         let mut lines = vec![Line::from(head)];
         lines.append(&mut body);
-        self.frame(frame, area, title, lines, paging, progress, border);
+        self.frame(frame, area, title, lines, paging, progress, border, theme);
     }
 
     /// Draw every row a field a line, as many of them as there is room for
@@ -2012,7 +2022,9 @@ impl Grid {
     /// * `title` - The pane's title
     /// * `paging` - Whether more rows will come
     /// * `progress` - How far the scan they come from has got
-    /// * `border` - The colour of the pane's border
+    /// * `border` - What the pane's border is drawn as
+    /// * `theme` - What it is drawn in
+    #[allow(clippy::too_many_arguments)]
     fn draw_expanded(
         &mut self,
         frame: &mut Frame,
@@ -2020,7 +2032,8 @@ impl Grid {
         title: &str,
         paging: &Paging,
         progress: &Progress,
-        border: Color,
+        border: Role,
+        theme: &Theme,
     ) {
         let inner = usize::from(area.width.saturating_sub(2));
         let progress = progress.line(inner);
@@ -2028,17 +2041,17 @@ impl Grid {
         let height = usize::from(area.height.saturating_sub(3)).saturating_sub(usize::from(progress.is_some()));
         // they read the grid they are held by, so they are taken out of it for that
         let mut expanded = std::mem::take(&mut self.expanded);
-        let mut window = expanded.window(self, inner, height);
+        let mut window = expanded.window(self, inner, height, theme);
         self.formatted += window.formatted;
         // a cursor a scroll left behind is carried along at the edge, and drawn where it is now
         if let Some((row, column)) = window.carried {
             self.move_to(Spot { row, column });
-            window = expanded.window(self, inner, height);
+            window = expanded.window(self, inner, height, theme);
         }
         self.expanded = expanded;
         self.height = window.rows;
         window.lines.resize(height, Line::default());
-        self.frame(frame, area, title, window.lines, paging, progress, border);
+        self.frame(frame, area, title, window.lines, paging, progress, border, theme);
     }
 
     /// Draw a pane's border and its lines, what there is to say of the rows under them
@@ -2051,7 +2064,8 @@ impl Grid {
     /// * `lines` - The lines of the rows
     /// * `paging` - Whether more rows will come
     /// * `progress` - How far the scan they come from has got, if there is any
-    /// * `border` - The colour of the pane's border
+    /// * `border` - What the pane's border is drawn as
+    /// * `theme` - What it is drawn in
     #[allow(clippy::too_many_arguments)]
     fn frame(
         &self,
@@ -2061,10 +2075,11 @@ impl Grid {
         mut lines: Vec<Line<'static>>,
         paging: &Paging,
         progress: Option<String>,
-        border: Color,
+        border: Role,
+        theme: &Theme,
     ) {
         // what a total watched came to before goes under it, on lines that would be empty
-        let trail = self.changes.as_ref().map(|changes| changes.trail().lines(&self.columns, usize::from(area.width.saturating_sub(2))));
+        let trail = self.changes.as_ref().map(|changes| changes.trail().lines(&self.columns, usize::from(area.width.saturating_sub(2)), theme));
         if let Some(trail) = trail.filter(|trail| !trail.is_empty()) {
             let height = usize::from(area.height.saturating_sub(3)).saturating_sub(usize::from(progress.is_some()));
             let filled = lines.len();
@@ -2076,12 +2091,12 @@ impl Grid {
             // the line under rows a field a line stays at the pane's foot
             lines.resize(lines.len().max(filled), Line::default());
         }
-        lines.push(self.last_line(paging));
-        lines.extend(progress.map(|progress| Line::styled(progress, dim())));
+        lines.push(self.last_line(paging, theme));
+        lines.extend(progress.map(|progress| Line::styled(progress, theme.fg(Role::Muted))));
         let block = Block::default()
             .borders(Borders::ALL)
             .title(title.to_owned())
-            .border_style(Style::default().fg(border));
+            .border_style(theme.fg(border));
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
 
@@ -2090,19 +2105,20 @@ impl Grid {
     /// # Arguments
     ///
     /// * `paging` - Whether more rows will come
-    fn last_line(&self, paging: &Paging) -> Line<'static> {
-        let problem = Style::default().fg(Color::Red);
+    /// * `theme` - What it is drawn in
+    fn last_line(&self, paging: &Paging, theme: &Theme) -> Line<'static> {
+        let problem = theme.fg(Role::Error);
         // a cell being edited says what its field takes, and what is wrong with what was typed
         if let Some(editor) = &self.editor {
             return match (editor.typed().problem(), &self.note) {
                 // what the last key was refused for goes first, until the next one
                 (_, Some(note)) if note.problem => Line::styled(note.text.clone(), problem),
                 (Some(why), _) => Line::styled(why.to_owned(), problem),
-                (None, _) => Line::styled(editor.describe(), Style::default().fg(Color::Yellow)),
+                (None, _) => Line::styled(editor.describe(), theme.fg(Role::Typed)),
             };
         }
         if let Some(note) = &self.note {
-            let style = if note.problem { problem } else { Style::default().fg(Color::Green) };
+            let style = if note.problem { problem } else { theme.fg(Role::Success) };
             return Line::styled(note.text.clone(), style);
         }
         // the cell under the cursor says why its edit did not land
@@ -2118,29 +2134,29 @@ impl Grid {
         let mut line = Line::default();
         // what it is beside another result is what it was put there for
         if let Some(beside) = &self.beside {
-            line.push_span(Span::styled(beside.clone(), Style::default().fg(Color::Magenta)));
-            line.push_span(Span::styled(BETWEEN, dim()));
+            line.push_span(Span::styled(beside.clone(), theme.fg(Role::Differs)));
+            line.push_span(Span::styled(BETWEEN, theme.fg(Role::Muted)));
         }
         // a watch whose last run failed shows the rows of one before it
         if let Some(why) = self.changes.as_ref().and_then(Changes::failed) {
             line.push_span(Span::styled(format!("the last run failed, these are from before it: {why}"), problem));
-            line.push_span(Span::styled(BETWEEN, dim()));
+            line.push_span(Span::styled(BETWEEN, theme.fg(Role::Muted)));
         } else if let Some(gone) = self.changes.as_ref().and_then(Changes::gone) {
-            line.push_span(Span::styled(gone, changed()));
-            line.push_span(Span::styled(BETWEEN, dim()));
+            line.push_span(Span::styled(gone, changed(theme)));
+            line.push_span(Span::styled(BETWEEN, theme.fg(Role::Muted)));
         }
         // and that the order is this screen's goes before all of it, so that no pane is too narrow to say so
         if let Some(sorted) = self.own_sort() {
             let way = if sorted.descending { ", descending" } else { "" };
             let name = &self.columns[sorted.column].name;
-            line.push_span(Span::styled(format!("the rows loaded sorted here by {name}{way}"), Style::default().fg(Color::Yellow)));
-            line.push_span(Span::styled(BETWEEN, dim()));
+            line.push_span(Span::styled(format!("the rows loaded sorted here by {name}{way}"), theme.fg(Role::Warning)));
+            line.push_span(Span::styled(BETWEEN, theme.fg(Role::Muted)));
         }
-        line.push_span(Span::styled(self.footer(paging), dim()));
+        line.push_span(Span::styled(self.footer(paging), theme.fg(Role::Muted)));
         let (edits, refused) = self.edits.count();
         if edits > 0 {
             let s = if edits == 1 { "" } else { "s" };
-            line.push_span(Span::styled(format!(", {edits} edit{s} staged"), Style::default().fg(Color::Yellow)));
+            line.push_span(Span::styled(format!(", {edits} edit{s} staged"), theme.fg(Role::Staged)));
         }
         if refused > 0 {
             line.push_span(Span::styled(format!(", {refused} not applied"), problem));
@@ -2200,19 +2216,22 @@ impl Grid {
     }
 }
 
-/// The style of what is drawn around the values
-pub(super) fn dim() -> Style {
-    Style::default().fg(Color::DarkGray)
-}
-
 /// The style of what differs between two results
-pub(super) fn differing() -> Style {
-    Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD)
+///
+/// # Arguments
+///
+/// * `theme` - What it is drawn in
+pub(super) fn differing(theme: &Theme) -> Style {
+    theme.fg(Role::Differs).add_modifier(Modifier::BOLD)
 }
 
 /// The style of what changed from one run of a watched query to the next
-pub(super) fn changed() -> Style {
-    Style::default().fg(Color::Green).add_modifier(Modifier::BOLD)
+///
+/// # Arguments
+///
+/// * `theme` - What it is drawn in
+pub(super) fn changed(theme: &Theme) -> Style {
+    theme.fg(Role::Changed).add_modifier(Modifier::BOLD)
 }
 
 /// The style of a cell
@@ -2222,20 +2241,21 @@ pub(super) fn changed() -> Style {
 /// * `kind` - What its value is
 /// * `at_cursor` - Whether the cursor is on it
 /// * `selected` - Whether it is selected
-pub(super) fn cell_style(kind: CellKind, at_cursor: bool, selected: bool) -> Style {
+/// * `theme` - What it is drawn in
+pub(super) fn cell_style(kind: CellKind, at_cursor: bool, selected: bool, theme: &Theme) -> Style {
     // the cursor is seen over everything else
     if at_cursor {
-        return Style::default().fg(Color::Black).bg(Color::Cyan);
+        return theme.on(Role::OnCursor, Role::Cursor);
     }
     // a null is set apart from text that reads the same
     let style = match kind {
-        CellKind::Null => dim().add_modifier(Modifier::ITALIC),
-        CellKind::Number | CellKind::Text => Style::default().fg(Color::White),
+        CellKind::Null => theme.fg(Role::Null).add_modifier(Modifier::ITALIC),
+        CellKind::Number | CellKind::Text => theme.fg(Role::Text),
     };
     // a null's own grey can't be seen on the selection's
     match (selected, kind) {
-        (true, CellKind::Null) => style.fg(Color::Gray).bg(Color::DarkGray),
-        (true, _) => style.bg(Color::DarkGray),
+        (true, CellKind::Null) => style.fg(theme.colour(Role::OnSelection)).bg(theme.colour(Role::Selection)),
+        (true, _) => style.bg(theme.colour(Role::Selection)),
         (false, _) => style,
     }
 }
@@ -2246,15 +2266,16 @@ pub(super) fn cell_style(kind: CellKind, at_cursor: bool, selected: bool) -> Sty
 ///
 /// * `edit` - The edit
 /// * `at_cursor` - Whether the cursor is on it
-pub(super) fn edit_style(edit: &Edit, at_cursor: bool) -> Style {
+/// * `theme` - What it is drawn in
+pub(super) fn edit_style(edit: &Edit, at_cursor: bool, theme: &Theme) -> Style {
     // told from a value that was read by its colour, and from one another
-    let colour = match edit.state() {
-        EditState::Staged | EditState::Sending => Color::Yellow,
-        EditState::Refused(_) => Color::Red,
+    let role = match edit.state() {
+        EditState::Staged | EditState::Sending => Role::Staged,
+        EditState::Refused(_) => Role::Refused,
     };
     match at_cursor {
-        true => Style::default().fg(Color::Black).bg(colour),
-        false => Style::default().fg(colour).add_modifier(Modifier::BOLD),
+        true => theme.on(Role::OnCursor, role),
+        false => theme.fg(role).add_modifier(Modifier::BOLD),
     }
 }
 
@@ -2264,14 +2285,15 @@ pub(super) fn edit_style(edit: &Edit, at_cursor: bool) -> Style {
 ///
 /// * `style` - The style it would have
 /// * `delete` - What became of its row's delete, if one was sent
-pub(super) fn delete_style(style: Style, delete: Option<&DeleteState>) -> Style {
+/// * `theme` - What it is drawn in
+pub(super) fn delete_style(style: Style, delete: Option<&DeleteState>, theme: &Theme) -> Style {
     match delete {
         None => style,
         // struck through once the row is gone, and never before
         Some(DeleteState::Deleted) => style.add_modifier(Modifier::CROSSED_OUT),
         Some(DeleteState::Sending) => style.add_modifier(Modifier::DIM),
         // the cursor's own colours are kept, since its line says why
-        Some(DeleteState::Refused(_)) if style.bg.is_none() => style.fg(Color::Red),
+        Some(DeleteState::Refused(_)) if style.bg.is_none() => style.fg(theme.colour(Role::Refused)),
         Some(DeleteState::Refused(_)) => style,
     }
 }
@@ -2296,10 +2318,11 @@ pub(super) fn value_text(value: &Value) -> (CellKind, String) {
 ///
 /// * `editor` - The value
 /// * `width` - The width it is drawn at
-pub(super) fn draw_editor(editor: &ValueEditor, width: usize) -> Vec<Span<'static>> {
+/// * `theme` - What it is drawn in
+pub(super) fn draw_editor(editor: &ValueEditor, width: usize, theme: &Theme) -> Vec<Span<'static>> {
     let (text, cursor) = editor.text();
     // text that is no value its field can hold is seen to be none as it is typed
-    draw_typed(text, cursor, width, if editor.problem().is_some() { Color::Red } else { Color::Yellow })
+    draw_typed(text, cursor, width, if editor.problem().is_some() { Role::Error } else { Role::Typed }, theme)
 }
 
 /// Draw a line of text being typed: the part of it around the cursor, and the cursor
@@ -2309,8 +2332,9 @@ pub(super) fn draw_editor(editor: &ValueEditor, width: usize) -> Vec<Span<'stati
 /// * `text` - The text
 /// * `cursor` - The cursor's place in it, in bytes
 /// * `width` - The width it is drawn at
-/// * `colour` - The colour it is drawn in
-pub(super) fn draw_typed(text: &str, cursor: usize, width: usize, colour: Color) -> Vec<Span<'static>> {
+/// * `role` - What it is drawn as
+/// * `theme` - What it is drawn in
+pub(super) fn draw_typed(text: &str, cursor: usize, width: usize, role: Role, theme: &Theme) -> Vec<Span<'static>> {
     // the characters either side of the cursor, as they are drawn
     let mut before: String = drawn_chars(&text[..cursor], false).collect();
     let mut after = drawn_chars(&text[cursor..], false);
@@ -2329,10 +2353,10 @@ pub(super) fn draw_typed(text: &str, cursor: usize, width: usize, colour: Color)
         rest.push(next);
     }
     let rest = pad(rest, width.saturating_sub(before.width() + under.width()), false);
-    let typed = Style::default().fg(colour).add_modifier(Modifier::UNDERLINED);
+    let typed = theme.fg(role).add_modifier(Modifier::UNDERLINED);
     vec![
         Span::styled(before, typed),
-        Span::styled(under, Style::default().fg(Color::Black).bg(colour)),
+        Span::styled(under, theme.on(Role::OnCursor, role)),
         Span::styled(rest, typed),
     ]
 }

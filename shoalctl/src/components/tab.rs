@@ -7,7 +7,7 @@ use kanal::AsyncSender;
 use ratatui::{
     Frame,
     layout::{Position, Rect},
-    style::{Color, Modifier, Style},
+    style::Modifier,
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
@@ -48,6 +48,7 @@ use crate::resume::KeptTab;
 use crate::script::{self, Halt, Script, Shown, Transcript};
 use crate::session::{Session, Set};
 use crate::tasks;
+use crate::theme::{Role, Theme};
 use crate::uploads::{self, Gathered, Upload};
 use shoaladm::cluster::{ClusterAction, ClusterModel, Follow};
 
@@ -4994,11 +4995,13 @@ impl TabSelector {
     /// * `area` - The area to render the tabs in
     /// * `tabs` - The list of tabs to render
     /// * `selected_index` - The index of the currently selected tab
+    /// * `theme` - What it is drawn in
     pub fn render<S: QuerySupport + Send + Sync>(
         &mut self,
         frame: &mut Frame,
         area: Rect,
         tabs: &TabState<S>,
+        theme: &Theme,
     ) {
         // store the area for click detection
         self.area = area;
@@ -5024,15 +5027,12 @@ impl TabSelector {
             self.tab_positions.push((x, x + label_len, index));
             // style based on selection
             let style = if index == tabs.active {
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(Color::Blue)
-                    .add_modifier(Modifier::BOLD)
+                theme.on(Role::OnBadge, Role::ActiveTab).add_modifier(Modifier::BOLD)
             } else if let (None, Some((outcome, _))) = (tab.elapsed(), tab.unseen) {
                 // the whole label has its colour, since one character of it is easily missed
-                Style::default().fg(Color::Black).bg(outcome.colour())
+                theme.on(Role::OnBadge, outcome.role())
             } else {
-                Style::default().fg(Color::White).bg(Color::DarkGray)
+                theme.on(Role::Text, Role::OtherTab)
             };
             spans.push(Span::styled(label, style));
             // update position
@@ -5047,9 +5047,7 @@ impl TabSelector {
         self.add_button_position = Some((x, x + add_len));
         spans.push(Span::styled(
             add_label,
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Green)
+            theme.on(Role::OnBadge, Role::NewTab)
                 .add_modifier(Modifier::BOLD),
         ));
         // build the line from spans

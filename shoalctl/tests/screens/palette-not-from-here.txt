@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[Gray]d[Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White] [DarkGray]│
+[DarkGray]└─┘
+[Cyan]┌ Actions, tables and saved queries (# found) ─┐
+[Cyan]│[DarkGray]find: []screen [Cyan]│
+[Cyan]│[White on #5A5A78]Move down a [Yellow on #5A5A78 BOLD]screen[White on #5A5A78] ctrl-f / pagedown [Cyan]│
+[Cyan]│[]Move up a [Yellow BOLD]screen[] [DarkGray] ctrl-b / pageup [Cyan]│
+[Cyan]│[Yellow BOLD]S[]ele[Yellow BOLD]c[]t the [Yellow BOLD]r[]ow, th[Yellow BOLD]e[]n th[Yellow BOLD]e[] [Yellow BOLD]n[]ext [DarkGray] x [Cyan]│
+[Cyan]│[]Sort the rows loaded by thi[Yellow BOLD]s[] [Yellow BOLD]c[]olumn, then [Yellow BOLD]re[]verse, th[Yellow BOLD]en[] stop [DarkGray] s [Cyan]│
+[Cyan]│[Yellow BOLD]Scr[]oll th[Yellow BOLD]e[] pan[Yellow BOLD]e[] beside the rows dow[Yellow BOLD]n[] [DarkGray] J [Cyan]│
+[Cyan]│[Yellow BOLD]S[]ear[Yellow BOLD]c[]h the queries [Yellow BOLD]r[]un, th[Yellow BOLD]e[]n go to th[Yellow BOLD]e[] [Yellow BOLD]n[]ext found [DarkGray] ctrl-r (query_box)[Cyan]│
+[Cyan]│[DarkGray]Show the figures' next [Yellow BOLD]screen[DarkGray] tab (stats) [Cyan]│
+[Cyan]│[DarkGray]Show the figures' previous [Yellow BOLD]screen[DarkGray] shift-tab (stats) [Cyan]│
+[Cyan]│[DarkGray]Show the figures' [Yellow BOLD]screen[DarkGray] # # (stats) [Cyan]│
+[Cyan]│[DarkGray]Show the figures' [Yellow BOLD]screen[DarkGray] # # (stats) [Cyan]│
+[Cyan]│[DarkGray]enter does it (`page_down`)[] [Cyan]│
+[Cyan]└─┘
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White] [DarkGray]│
+[DarkGray]└─┘
+[Magenta]┌Results─┐
+[Magenta]│[DarkGray]─ row # ─[Magenta]│
+[Magenta]│[Cyan BOLD]id [] [White]#[DarkGray] u# partition[Magenta]│
+[Magenta]│[Cyan BOLD]title [] [White]Heat[DarkGray] String filter[Magenta]│
+[Magenta]│[Cyan BOLD]overview[] [White]overview #[DarkGray] String update[Magenta]│
+[Magenta]│[Black on Cyan]score [] [Yellow BOLD]#[DarkGray] u# update[Magenta]│
+[Magenta]│[Cyan BOLD]tagline [] [White]It's "on"[DarkGray] String? update[Magenta]│
+[Magenta]│[Cyan BOLD]runtime [] [White]#[DarkGray] u#[Magenta]│
+[Magenta]│[DarkGray]─ row # ─[Magenta]│
+[Magenta]│[Cyan BOLD]id [] [White]#[DarkGray] u# partition[Magenta]│
+[Magenta]│[Cyan BOLD]title [] [White]Ronin[DarkGray] String filter[Magenta]│
+[Magenta]│[Cyan BOLD]overview[] {[DarkGray] String update[Magenta]│
+[Magenta]│[Cyan BOLD] [] [Cyan]"cut"[]: [Green]"final"[], [Magenta]│
+[Magenta]│[Cyan BOLD] [] [Cyan]"minutes"[]: [Yellow]#[], [Magenta]│
+[Magenta]│[Cyan BOLD] [] [Cyan]"tags"[]: [ [Magenta]│
+[Magenta]│[Cyan BOLD] [] [Magenta]true[], [Magenta]│
+[Magenta]│[Cyan BOLD] [] [Magenta]null[] [Magenta]│
+[Magenta]│[Cyan BOLD] [] ] [Magenta]│
+[Magenta]│[Cyan BOLD] [] } [Magenta]│
+[Magenta]│[Cyan BOLD]score [] [White]#[DarkGray] u# update[Magenta]│
+[Magenta]│[Cyan BOLD]tagline [] [DarkGray ITALIC]NULL[DarkGray] String? update[Magenta]│
+[Magenta]│[Cyan BOLD]runtime [] [White]#[DarkGray] u#[Magenta]│
+[Magenta]│[DarkGray]─ row # ─[Magenta]│
+[Magenta]│[Cyan BOLD]id [] [White]#[DarkGray] u# partition[Magenta]│
+[Magenta]│[Cyan BOLD]title [] [White]Stale[DarkGray] String filter[Magenta]│
+[Magenta]│[Cyan BOLD]overview[] [White]overview #[DarkGray] String update[Magenta]│
+[Magenta]│[Cyan BOLD]score [] [Yellow BOLD]#[DarkGray] u# update[Magenta]│
+[Magenta]│[Cyan BOLD]tagline [] [White]It's "on"[DarkGray] String? update[Magenta]│
+[Magenta]│[Cyan BOLD]runtime [] [White]#[DarkGray] u#[Magenta]│
+[Magenta]│[DarkGray]─ row # ─[Magenta]│
+[Magenta]│[DarkGray]# rows[Yellow], # edits staged[] [Magenta]│
+[Magenta]└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

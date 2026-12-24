@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White] [DarkGray]│
+[DarkGray]└─┘
+[Magenta]┌Results─┐┌Route─┐
+[Magenta]│[DarkGray]# │ [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [DarkGray] │ [Cyan BOLD]score[DarkGray] [Magenta]││[White]SELECT * FROM Film WHERE id = #[] [Magenta]│
+[Magenta]│[DarkGray]# │ [Black on Cyan]#[DarkGray] │ [White]Heat [DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] [Magenta]││[]would be sent to [Cyan BOLD]#[], which holds a copy, as a read at ONE needs [Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Ronin[DarkGray] │ [White]{"cut": "final", "minutes": # "tags"…[DarkGray] │ [White] #[DarkGray] [Magenta]││[] [Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Stale[DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] [Magenta]││[BOLD]tablet #[DarkGray BOLD] of # · group #[] [Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Alien[DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] [Magenta]││[] #[DarkGray] · slot #[Green] · leader[] [Magenta]│
+[Magenta]│[DarkGray]# rows[] [Magenta]││[] #[DarkGray] · slot #[] [Magenta]│
+[Magenta]│[DarkGray]# rows · # pages · # B · # rows/s · #t · # ×# and # more[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray]by the client's topology # nothing was sent[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[BOLD]pages by member[] [Magenta]│
+[Magenta]│[] [Magenta]││[] # [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray] # page · # rows · # B · # tablets · #t · slowest #t[] [Magenta]│
+[Magenta]│[] [Magenta]││[] # [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray] # page · # row · # B · # tablets · #t · slowest #t[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[BOLD]every page, the newest first[] [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray] ## #t · # row · # B · # · tablets # to #[] [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray] ## #t · # rows · # B · # · tablets # to #[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray]# lines[] [Magenta]│
+[Magenta]└─┘└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

@@ -6,13 +6,14 @@
 use ratatui::{
     Frame,
     layout::{Alignment, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
 };
 use unicode_width::UnicodeWidthStr;
 
 use crate::keymap::Action;
+use crate::theme::{Role, Theme};
 
 /// What is drawn between two keys of one action
 const BETWEEN: &str = " / ";
@@ -40,7 +41,8 @@ impl HelpOverlay {
     /// * `area` - The full terminal area (overlay positions itself)
     /// * `pressed` - The keys pressed so far, as written
     /// * `sections` - The actions to list with their keys, a blank line between two sections
-    pub fn render(&self, frame: &mut Frame, area: Rect, pressed: &str, sections: &[&[(Action, Vec<String>)]]) {
+    /// * `theme` - What it is drawn in
+    pub fn render(&self, frame: &mut Frame, area: Rect, pressed: &str, sections: &[&[(Action, Vec<String>)]], theme: &Theme) {
         // every description starts in one column, past the widest keys
         let widest = sections
             .iter()
@@ -57,7 +59,7 @@ impl HelpOverlay {
             for (action, keys) in section.iter() {
                 let keys = keys.join(BETWEEN);
                 let gap = " ".repeat(widest - keys.width() + 2);
-                let style = Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD);
+                let style = theme.fg(Role::Keys).add_modifier(Modifier::BOLD);
                 lines.push(Line::from(vec![
                     Span::styled(keys, style),
                     Span::raw(gap),
@@ -78,11 +80,11 @@ impl HelpOverlay {
             .title(format!(" {pressed} "))
             .title_alignment(Alignment::Center)
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Gray))
-            .style(Style::default().bg(Color::Rgb(60, 60, 60)));
+            .border_style(theme.fg(Role::OverlayBorder))
+            .style(Style::default().bg(theme.colour(Role::Overlay)));
         let paragraph = Paragraph::new(lines)
             .block(block)
-            .style(Style::default().fg(Color::White).bg(Color::Rgb(60, 60, 60)));
+            .style(theme.on(Role::Text, Role::Overlay));
         // Clear the area first (important for overlays), then render the widget
         frame.render_widget(Clear, overlay_area);
         frame.render_widget(paragraph, overlay_area);

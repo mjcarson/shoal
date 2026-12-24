@@ -1,7 +1,7 @@
 //! Whether a session may write, and the two steps every write takes before it is sent
 //!
 //! A session can write unless `--read-only` or its settings ([`crate::settings`]) say otherwise. One
-//! that can is drawn in the writes accent, so it is never taken for one that cannot.
+//! that can is marked in the writes accent ([`Role::Writes`]), so it is never taken for one that cannot.
 //!
 //! **Every write shoalctl sends goes through [`enter`]**, whatever it writes: the first `Enter` holds
 //! it as a preview, a second on the same one hands it back to be sent, and a read-only session refuses
@@ -11,20 +11,18 @@
 //! A [script](crate::script) named on the command line is the one write nobody previews, since naming it is what a second `Enter` is.
 //! It is still held to [`Access::check`], as a whole and before any of it is sent.
 
+use crate::theme::Role;
 use ratatui::style::Color;
 use shoal::shared::queries::parser::ParsedWrite;
 use std::fmt;
-
-/// The colour a session that can write is marked in, unless its settings name another
-pub const WRITES_ACCENT: Color = Color::Magenta;
 
 /// Whether a session may write
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Access {
     /// It may, and is marked so
     Writes {
-        /// The colour it is marked in
-        accent: Color,
+        /// The colour its settings mark it in, over the theme's, if they name one
+        accent: Option<Color>,
     },
     /// It may not
     ReadOnly {
@@ -36,18 +34,25 @@ pub enum Access {
 impl Default for Access {
     /// A session nothing is said of can write
     fn default() -> Self {
-        Access::Writes {
-            accent: WRITES_ACCENT,
-        }
+        Access::Writes { accent: None }
     }
 }
 
 impl Access {
-    /// The colour to mark the session in, which only one that can write has
+    /// What marks the session, which only one that can write has
+    #[must_use]
+    pub fn marked(&self) -> Option<Role> {
+        match self {
+            Access::Writes { .. } => Some(Role::Writes),
+            Access::ReadOnly { .. } => None,
+        }
+    }
+
+    /// The colour the settings mark the session in, over the theme's
     #[must_use]
     pub fn accent(&self) -> Option<Color> {
         match self {
-            Access::Writes { accent } => Some(*accent),
+            Access::Writes { accent } => *accent,
             Access::ReadOnly { .. } => None,
         }
     }

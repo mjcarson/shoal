@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White] [DarkGray]│
+[DarkGray]└─┘
+[Magenta]┌Schema─┐┌Results─┐
+[Magenta]│[DarkGray]type to filter[] [Magenta]││[DarkGray]# │ [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [DarkGray] │ [Cyan BOLD]score[DarkGray] │ [Cyan BOLD]tagline [DarkGray] │ [Cyan BOLD]runtime[] [Magenta]│
+[Magenta]│[White BOLD]▾ Film[] [Magenta]││[DarkGray]# │ [Black on Cyan]#[DarkGray] │ [White]Heat [DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Magenta]│
+[Magenta]│[Black on Cyan] id u# partition[] [Magenta]││[DarkGray]# │ [White]#[DarkGray] │ [White]Ronin[DarkGray] │ [White]{"cut": "final", "minutes": # "tags"…[DarkGray] │ [White] #[DarkGray] │ [DarkGray ITALIC]NULL [DarkGray] │ [White] #[] [Magenta]│
+[Magenta]│[White] title String filter[] [Magenta]││[DarkGray]# │ [White]#[DarkGray] │ [White]Stale[DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Magenta]│
+[Magenta]│[White] overview String update[] [Magenta]││[DarkGray]# │ [White]#[DarkGray] │ [White]Alien[DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Magenta]│
+[Magenta]│[White] score u# update[] [Magenta]││[DarkGray]# rows[] [Magenta]│
+[Magenta]│[White] tagline String? update[] [Magenta]││[] [Magenta]│
+[Magenta]│[White] runtime u#[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[]u# partition [Magenta]││[] [Magenta]│
+[Magenta]│[DarkGray]reading figures…[] [Magenta]││[] [Magenta]│
+[Magenta]│[DarkGray]ctrl-t counts[] [Magenta]││[] [Magenta]│
+[Magenta]│[DarkGray]enter opens, right more, esc out[] [Magenta]││[] [Magenta]│
+[Magenta]└─┘└─┘
+[Magenta]─
+[Black on Magenta BOLD] INSERT [DarkGray] # as nobody no TLS schema #

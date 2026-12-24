@@ -10,6 +10,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use deepsize2::DeepSizeOf;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratatui::style::Color;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::ShoalUnsortedTable;
 use shoal::client::Shoal;
@@ -596,4 +597,11 @@ async fn a_watched_count_draws_its_past() {
     let drawn = run(1_003, COUNT_PAGES, 4).await;
     assert!(drawn.iter().any(|line| line.contains("▁█ ▄ least 10000 · greatest 10070")), "{drawn:#?}");
     assert!(!drawn.iter().any(|line| line.contains("the last run failed")), "{drawn:#?}");
+    // the bars are told from what is said beside them
+    let (at, line) = drawn.iter().enumerate().find(|(_, line)| line.contains("▁█ ▄ least")).expect("it was found above");
+    // past the pane's border, which a line is without
+    let bar = line.chars().take_while(|c| *c != '█').count() + 1;
+    let buffer = terminal.backend().buffer();
+    let colour = |x: usize| buffer[(u16::try_from(x).unwrap(), u16::try_from(at).unwrap())].fg;
+    assert_eq!((colour(bar), colour(bar + 4)), (Color::Green, Color::DarkGray));
 }

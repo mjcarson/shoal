@@ -1,12 +1,12 @@
 //! What an aggregate watched came to at each of its past runs, drawn as a sparkline a column
 
-use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use std::collections::VecDeque;
 use unicode_width::UnicodeWidthStr;
 
-use super::grid::{Column, dim, pad};
+use super::grid::{Column, pad};
 use super::progress::BETWEEN;
+use crate::theme::{Role, Theme};
 
 /// The most runs a column's values are kept of, its earliest let go
 const KEPT: usize = 512;
@@ -69,7 +69,8 @@ impl Trail {
     ///
     /// * `columns` - The columns
     /// * `width` - The columns of the screen there are for a line
-    pub(super) fn lines(&self, columns: &[Column], width: usize) -> Vec<Line<'static>> {
+    /// * `theme` - What it is drawn in
+    pub(super) fn lines(&self, columns: &[Column], width: usize, theme: &Theme) -> Vec<Line<'static>> {
         let widest = columns.iter().map(|column| column.name.width()).max().unwrap_or(0).min(NAME_WIDTH);
         let drawn = columns.iter().zip(&self.columns).filter_map(|(column, values)| {
             // the least and the greatest are of every run kept, whether or not there is room to draw it
@@ -99,11 +100,11 @@ impl Trail {
                 })
                 .collect();
             Some(Line::from(vec![
-                Span::styled(pad(name, widest, false), dim()),
+                Span::styled(pad(name, widest, false), theme.fg(Role::Muted)),
                 Span::raw(" "),
-                Span::styled(bars, Style::default().fg(Color::Green)),
+                Span::styled(bars, theme.fg(Role::Trail)),
                 Span::raw(" "),
-                Span::styled(said, dim()),
+                Span::styled(said, theme.fg(Role::Muted)),
             ]))
         });
         drawn.collect()
@@ -125,7 +126,7 @@ mod tests {
         let mut trail = Trail::default();
         values.iter().for_each(|value| trail.add(value.map(|value| vec![value.to_owned()]).as_deref()));
         let grid = Grid::of_aggregate(&["n".to_owned()]);
-        let lines = trail.lines(&grid.columns, width);
+        let lines = trail.lines(&grid.columns, width, &Theme::default());
         lines.first().map(|line| line.spans.iter().map(|span| span.content.as_ref()).collect()).unwrap_or_default()
     }
 

@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White] [DarkGray]│
+[DarkGray]└─┘
+[Magenta]┌Results─┐┌Route─┐
+[Magenta]│[DarkGray]# │ [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [DarkGray] │ [Cyan BOLD]score[DarkGray] [Magenta]││[White]SELECT * FROM Film WHERE id = #[] [Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Heat [DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] [Magenta]││[]this client has been told of no topology yet [Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Stale[DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] [Magenta]││[BOLD]tablet #[DarkGray BOLD] of #[] [Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Alien[DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] [Magenta]││[] [Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Ronin[DarkGray] │ [Black on Cyan]{"cut": "final", "minutes": # "tags"…[DarkGray] │ [White] #[DarkGray] [Magenta]││[] [Magenta]│
+[Magenta]│[Yellow]the rows loaded sorted here by tagline[DarkGray] · # rows[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray]# lines[] [Magenta]│
+[Magenta]└─┘└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

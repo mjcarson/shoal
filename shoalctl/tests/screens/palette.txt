@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[Gray]d[Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White] [DarkGray]│
+[DarkGray]└─┘
+[Cyan]┌ Actions, tables and saved queries (# found) ─┐
+[Cyan]│[DarkGray]find: [] [Cyan]│
+[Cyan]│[White on #5A5A78]Show every suggestion ctrl-space (query_box) [Cyan]│
+[Cyan]│[]Run the query [DarkGray] enter (query_box) [Cyan]│
+[Cyan]│[]Cancel what the tab is running [DarkGray] ctrl-c [Cyan]│
+[Cyan]│[]Delete the character before the cursor [DarkGray] backspace (query_box) [Cyan]│
+[Cyan]│[]Delete the character at the cursor [DarkGray] delete (query_box) [Cyan]│
+[Cyan]│[]Move left in the query [DarkGray] left (query_box) [Cyan]│
+[Cyan]│[]Move right in the query [DarkGray] right (query_box) [Cyan]│
+[Cyan]│[]Move to the start of the line [DarkGray] home (query_box) [Cyan]│
+[Cyan]│[]Move to the end of the line [DarkGray] end (query_box) [Cyan]│
+[Cyan]│[]Move to the start of the word before [DarkGray] ctrl-left / alt-left (query_box)[Cyan]│
+[Cyan]│[DarkGray]enter does it, going to the query box (`show_completions`)[] [Cyan]│
+[Cyan]└─┘
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

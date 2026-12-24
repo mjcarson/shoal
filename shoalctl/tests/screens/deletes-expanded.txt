@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ()_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White] [DarkGray]│
+[DarkGray]└─┘
+[Magenta]┌Results─┐
+[Magenta]│[Cyan BOLD]runtime [] [White CROSSED_OUT]#[DarkGray] u#[Magenta]│
+[Magenta]│[DarkGray CROSSED_OUT]─ row # ─[Magenta]│
+[Magenta]│[Cyan BOLD]id [] [White CROSSED_OUT]#[DarkGray] u# partition[Magenta]│
+[Magenta]│[Cyan BOLD]title [] [White CROSSED_OUT]Ronin[DarkGray] String filter[Magenta]│
+[Magenta]│[Cyan BOLD]overview[] [White CROSSED_OUT]{[DarkGray] String update[Magenta]│
+[Magenta]│[Cyan BOLD] [] [White CROSSED_OUT] "cut": "final",[] [Magenta]│
+[Magenta]│[Cyan BOLD] [] [White CROSSED_OUT] "minutes": #[] [Magenta]│
+[Magenta]│[Cyan BOLD] [] [White CROSSED_OUT] "tags": [[] [Magenta]│
+[Magenta]│[Cyan BOLD] [] [White CROSSED_OUT] true,[] [Magenta]│
+[Magenta]│[Cyan BOLD] [] [White CROSSED_OUT] null[] [Magenta]│
+[Magenta]│[Cyan BOLD] [] [White CROSSED_OUT] ][] [Magenta]│
+[Magenta]│[Cyan BOLD] [] [White CROSSED_OUT]}[] [Magenta]│
+[Magenta]│[Cyan BOLD]score [] [White CROSSED_OUT]#[DarkGray] u# update[Magenta]│
+[Magenta]│[Cyan BOLD]tagline [] [DarkGray ITALIC | CROSSED_OUT]NULL[DarkGray] String? update[Magenta]│
+[Magenta]│[Cyan BOLD]runtime [] [White CROSSED_OUT]#[DarkGray] u#[Magenta]│
+[Magenta]│[Red]─ row # ─[Magenta]│
+[Magenta]│[Cyan BOLD]id [] [Red]#[DarkGray] u# partition[Magenta]│
+[Magenta]│[Cyan BOLD]title [] [Red]Stale[DarkGray] String filter[Magenta]│
+[Magenta]│[Cyan BOLD]overview[] [Red]overview #[DarkGray] String update[Magenta]│
+[Magenta]│[Black on Cyan]score [] [Red]#[DarkGray] u# update[Magenta]│
+[Magenta]│[Cyan BOLD]tagline [] [Red]It's "on"[DarkGray] String? update[Magenta]│
+[Magenta]│[Cyan BOLD]runtime [] [Red]#[DarkGray] u#[Magenta]│
+[Magenta]│[DarkGray CROSSED_OUT]─ row # ─[Magenta]│
+[Magenta]│[Cyan BOLD]id [] [White CROSSED_OUT]#[DarkGray] u# partition[Magenta]│
+[Magenta]│[Cyan BOLD]title [] [White CROSSED_OUT]Alien[DarkGray] String filter[Magenta]│
+[Magenta]│[Cyan BOLD]overview[] [White CROSSED_OUT]overview #[DarkGray] String update[Magenta]│
+[Magenta]│[Cyan BOLD]score [] [White CROSSED_OUT]#[DarkGray] u# update[Magenta]│
+[Magenta]│[Cyan BOLD]tagline [] [White CROSSED_OUT]It's "on"[DarkGray] String? update[Magenta]│
+[Magenta]│[Cyan BOLD]runtime [] [White CROSSED_OUT]#[DarkGray] u#[Magenta]│
+[Magenta]│[Red]the delete was refused, RowMismatch: the row does not match the expected values[] [Magenta]│
+[Magenta]└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

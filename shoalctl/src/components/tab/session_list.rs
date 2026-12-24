@@ -6,7 +6,7 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Style},
+    style::Style,
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
 };
@@ -15,10 +15,11 @@ use uuid::Uuid;
 
 use super::TypedText;
 use super::grid::cut;
-use super::history_search::{CHOSEN, NARROWEST, ROWS, ago, fitted};
+use super::history_search::{NARROWEST, ROWS, ago, fitted};
 use crate::history::{now, ranked};
 use crate::keymap::Action;
 use crate::resume::{Listed, Read};
+use crate::theme::{Role, Theme};
 
 /// The rows the list takes beside those of its sessions: its borders, what is typed, and what is said of the one under the cursor
 const AROUND: usize = 5;
@@ -249,7 +250,8 @@ impl SessionList {
     /// * `frame` - The frame to draw on
     /// * `query` - Where the query box is
     /// * `keys` - The keys to name
-    pub fn draw(&mut self, frame: &mut Frame, query: Rect, keys: &SessionKeys) {
+    /// * `theme` - What it is drawn in
+    pub fn draw(&mut self, frame: &mut Frame, query: Rect, keys: &SessionKeys, theme: &Theme) {
         // as tall as what it found, as far as the screen goes
         let under = Rect { y: query.bottom(), height: frame.area().bottom().saturating_sub(query.bottom()), ..query };
         let rows = self.found.len().clamp(1, ROWS).min(usize::from(under.height).saturating_sub(AROUND));
@@ -262,15 +264,15 @@ impl SessionList {
             true => " Sessions ".to_owned(),
             false => format!(" Sessions ({} found{failed}) ", self.found.len()),
         };
-        let border = if self.problems.is_empty() { Color::Cyan } else { Color::Red };
+        let border = if self.problems.is_empty() { Role::Focus } else { Role::Error };
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(border))
+            .border_style(theme.fg(border))
             .title(cut(&title, false, usize::from(area.width).saturating_sub(2)));
         let inner = block.inner(area);
         let width = usize::from(inner.width);
         let now = now();
-        let grey = Style::default().fg(Color::DarkGray);
+        let grey = theme.fg(Role::Muted);
         // a description is typed where the search was
         let (label, typed) = match &self.describing {
             Some(describing) => (DESCRIBE, describing),
@@ -278,7 +280,7 @@ impl SessionList {
         };
         let mut lines = vec![Line::from(vec![Span::styled(label, grey), Span::raw(typed.text().to_owned())])];
         let shown = self.found.iter().enumerate().skip(self.top).take(rows);
-        lines.extend(shown.map(|(at, place)| self.row(&self.all[*place], at == self.cursor, now, width)));
+        lines.extend(shown.map(|(at, place)| self.row(&self.all[*place], at == self.cursor, now, width, theme)));
         // with none to show, the row there is says so
         if self.found.is_empty() {
             let none = match (self.reading, self.all.is_empty()) {
@@ -294,8 +296,8 @@ impl SessionList {
             format!("{}, created {}, id {}", session.told(), ago(session.created, now), session.short())
         });
         lines.push(Line::styled(cut(&told.unwrap_or_default(), false, width), grey));
-        let (foot, colour) = self.foot(keys);
-        lines.push(Line::styled(cut(&foot, false, width), Style::default().fg(colour)));
+        let (foot, role) = self.foot(keys);
+        lines.push(Line::styled(cut(&foot, false, width), theme.fg(role)));
         // the cursor is where the next character goes, or at the edge once that is past it
         let before = label.len() + typed.text()[..typed.cursor()].width();
         let column = u16::try_from(before).unwrap_or(u16::MAX).min(inner.width.saturating_sub(1));
@@ -306,36 +308,36 @@ impl SessionList {
         }
     }
 
-    /// Say what can be done with the session under the cursor, and the colour to say it in
+    /// Say what can be done with the session under the cursor, and what it is said as
     ///
     /// # Arguments
     ///
     /// * `keys` - The keys to name
-    fn foot(&self, keys: &SessionKeys) -> (String, Color) {
+    fn foot(&self, keys: &SessionKeys) -> (String, Role) {
         // an action with no key bound to it is not offered
         let offer = |key: &Option<String>, does: &str| key.as_ref().map(|key| format!("{key} {does}"));
         let all = |offers: &[Option<String>]| offers.iter().flatten().cloned().collect::<Vec<_>>().join(", ");
         let closes = offer(&keys.close, "goes on without one");
-        let Some(listed) = self.found() else { return (all(&[closes]), Color::DarkGray) };
+        let Some(listed) = self.found() else { return (all(&[closes]), Role::Muted) };
         if self.describing() {
             let keeps = offer(&keys.keep, "keeps it, or what its tabs tell if it is empty");
-            return (all(&[keeps, offer(&keys.leave, "leaves it")]), Color::DarkGray);
+            return (all(&[keeps, offer(&keys.leave, "leaves it")]), Role::Muted);
         }
         let id = listed.session.id;
         if self.deleting == Some(id) {
             let again = offer(&keys.delete, "again deletes it").unwrap_or_default();
-            return (format!("delete `{}`? {again}", listed.session.short()), Color::Yellow);
+            return (format!("delete `{}`? {again}", listed.session.short()), Role::Warning);
         }
         let describes = offer(&keys.describe, "says what it is for");
         // this one is resumed already, and one open elsewhere is another's to change
         if id == self.current {
-            return (all(&[describes, closes]), Color::DarkGray);
+            return (all(&[describes, closes]), Role::Muted);
         }
         if listed.open {
-            return (all(&[offer(&keys.resume, "opens a copy, since it is open elsewhere"), closes]), Color::DarkGray);
+            return (all(&[offer(&keys.resume, "opens a copy, since it is open elsewhere"), closes]), Role::Muted);
         }
         let offers = [offer(&keys.resume, "resumes it, running nothing"), describes, offer(&keys.delete, "deletes it"), closes];
-        (all(&offers), Color::DarkGray)
+        (all(&offers), Role::Muted)
     }
 
     /// Draw one session as a line: its name and what it is for with what matched in bold, and when it changed last
@@ -346,7 +348,8 @@ impl SessionList {
     /// * `chosen` - Whether the cursor is on it
     /// * `now` - The time now, in milliseconds since 1970
     /// * `width` - The columns there are
-    fn row(&self, entry: &Entry, chosen: bool, now: u64, width: usize) -> Line<'static> {
+    /// * `theme` - What it is drawn in
+    fn row(&self, entry: &Entry, chosen: bool, now: u64, width: usize, theme: &Theme) -> Line<'static> {
         let session = &entry.listed.session;
         let which = match (session.id == self.current, entry.listed.open) {
             (true, _) => "this one",
@@ -355,9 +358,9 @@ impl SessionList {
         };
         let said = format!("  {which:<8}  {:>8}", ago(session.updated, now));
         let said = if width >= NARROWEST + said.width() { said } else { String::new() };
-        let base = if chosen { CHOSEN } else { Style::default() };
-        let mut spans = fitted(self.typed.text(), &entry.text, width - said.width(), base);
-        spans.push(Span::styled(said, if chosen { base } else { base.fg(Color::DarkGray) }));
+        let base = if chosen { theme.on(Role::Text, Role::Chosen) } else { Style::default() };
+        let mut spans = fitted(self.typed.text(), &entry.text, width - said.width(), base, theme);
+        spans.push(Span::styled(said, if chosen { base } else { base.fg(theme.colour(Role::Muted)) }));
         Line::from(spans)
     }
 }

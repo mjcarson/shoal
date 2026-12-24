@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White] [DarkGray]│
+[DarkGray]└─┘
+[DarkGray]┌Schema─┐[Magenta]┌Results─┐
+[DarkGray]│[] [DarkGray]│[Magenta]│[DarkGray]# │ [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [DarkGray] │ [Cyan BOLD]score[DarkGray] │ [Cyan BOLD]tagline [DarkGray] │ [Cyan BOLD]runtime[] [Magenta]│
+[DarkGray]│[White on DarkGray BOLD]▾ Film[] [DarkGray]│[Magenta]│[DarkGray]# │ [Black on Cyan]#[DarkGray] │ [White]Heat [DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Magenta]│
+[DarkGray]│[White] id u# partition[] [DarkGray]│[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Ronin[DarkGray] │ [White]{"cut": "final", "minutes": # "tags"…[DarkGray] │ [White] #[DarkGray] │ [DarkGray ITALIC]NULL [DarkGray] │ [White] #[] [Magenta]│
+[DarkGray]│[White] title String filter[] [DarkGray]│[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Stale[DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Magenta]│
+[DarkGray]│[White] overview String update[] [DarkGray]│[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Alien[DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Magenta]│
+[DarkGray]│[White] score u# update[] [DarkGray]│[Magenta]│[DarkGray]# rows[] [Magenta]│
+[DarkGray]│[White] tagline String? update[] [DarkGray]│[Magenta]│[] [Magenta]│
+[DarkGray]│[White] runtime u#[] [DarkGray]│[Magenta]│[] [Magenta]│
+[DarkGray]│[] [DarkGray]│[Magenta]│[] [Magenta]│
+[DarkGray]│[] [DarkGray]│[Magenta]│[] [Magenta]│
+[DarkGray]│[] [DarkGray]│[Magenta]│[] [Magenta]│
+[DarkGray]│[] [DarkGray]│[Magenta]│[] [Magenta]│
+[DarkGray]│[] [DarkGray]│[Magenta]│[] [Magenta]│
+[DarkGray]│[] [DarkGray]│[Magenta]│[] [Magenta]│
+[DarkGray]│[] [DarkGray]│[Magenta]│[] [Magenta]│
+[DarkGray]│[] [DarkGray]│[Magenta]│[] [Magenta]│
+[DarkGray]│[] [DarkGray]│[Magenta]│[] [Magenta]│
+[DarkGray]│[] [DarkGray]│[Magenta]│[] [Magenta]│
+[DarkGray]│[] [DarkGray]│[Magenta]│[] [Magenta]│
+[DarkGray]│[] [DarkGray]│[Magenta]│[] [Magenta]│
+[DarkGray]│[] [DarkGray]│[Magenta]│[] [Magenta]│
+[DarkGray]│[] [DarkGray]│[Magenta]│[] [Magenta]│
+[DarkGray]│[] [DarkGray]│[Magenta]│[] [Magenta]│
+[DarkGray]│[] [DarkGray]│[Magenta]│[] [Magenta]│
+[DarkGray]│[] [DarkGray]│[Magenta]│[] [Magenta]│
+[DarkGray]│[] [DarkGray]│[Magenta]│[] [Magenta]│
+[DarkGray]│[]SCAN Film [DarkGray]│[Magenta]│[] [Magenta]│
+[DarkGray]│reading figures…[] [DarkGray]│[Magenta]│[] [Magenta]│
+[DarkGray]│ctrl-t counts[] [DarkGray]│[Magenta]│[] [Magenta]│
+[DarkGray]│enter opens, right more, esc out[] [DarkGray]│[Magenta]│[] [Magenta]│
+[DarkGray]└─┘[Magenta]└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

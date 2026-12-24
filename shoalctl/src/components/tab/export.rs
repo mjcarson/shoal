@@ -3,17 +3,18 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::Line,
     widgets::{Block, Borders, Paragraph},
 };
 use std::path::PathBuf;
 
-use super::grid::{cut, dim, draw_typed};
+use super::grid::{cut, draw_typed};
 use super::typed::{TypedText, path_typed};
 use crate::downloads::is_a_name;
 use crate::exports::Format;
 use crate::keymap::Action;
+use crate::theme::{Role, Theme};
 
 /// The keys an export's prompt names, as its keymap writes them
 #[derive(Debug, Clone, Default)]
@@ -140,7 +141,8 @@ impl ExportPrompt {
     ///
     /// * `frame` - The frame to draw to
     /// * `area` - The pane to draw in
-    pub(super) fn draw(&self, frame: &mut Frame, area: Rect) {
+    /// * `theme` - What it is drawn in
+    pub(super) fn draw(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let width = usize::from(area.width.saturating_sub(2));
         let key = |key: &Option<String>, action: Action| key.clone().unwrap_or_else(|| action.name().to_owned());
         let replace = key(&self.keys.replace, Action::ToggleReplace);
@@ -151,7 +153,7 @@ impl ExportPrompt {
         let (last, style) = match &self.problem {
             // a statement that no longer parses is told of over several lines
             Some(problem) => {
-                (problem.split_whitespace().collect::<Vec<_>>().join(" "), Style::default().fg(Color::Red))
+                (problem.split_whitespace().collect::<Vec<_>>().join(" "), theme.fg(Role::Error))
             }
             None => (
                 format!(
@@ -160,19 +162,19 @@ impl ExportPrompt {
                     key(&self.keys.format, Action::NextFormat),
                     key(&self.keys.close, Action::CloseExport)
                 ),
-                dim(),
+                theme.fg(Role::Muted),
             ),
         };
         let lines = vec![
-            Line::from(draw_typed(self.typed.text(), self.typed.cursor(), width, Color::Yellow)),
-            Line::styled(cut(&self.from, false, width), dim()),
-            Line::styled(cut(&there, false, width), dim()),
+            Line::from(draw_typed(self.typed.text(), self.typed.cursor(), width, Role::Typed, theme)),
+            Line::styled(cut(&self.from, false, width), theme.fg(Role::Muted)),
+            Line::styled(cut(&there, false, width), theme.fg(Role::Muted)),
             Line::styled(cut(&last, false, width), style),
         ];
         let block = Block::default()
             .borders(Borders::ALL)
             .title(Line::styled(format!("Export {} to", self.name), Style::default().add_modifier(Modifier::BOLD)))
-            .border_style(Style::default().fg(Color::Yellow));
+            .border_style(theme.fg(Role::Typed));
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
 }

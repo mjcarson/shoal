@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [White on DarkGray] ¯\_(ツ[] [White on DarkGray])_/¯ (held) [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White] [DarkGray]│
+[DarkGray]└─┘
+[#FF8800]┌Schema─┐┌¯\_(ツ─)_/¯ · Results─┐[DarkGray]┌¯\_(ツ[#FF8800]─[DarkGray])_/¯ (held) · Results─┐
+[#FF8800]│[DarkGray]type to filter[] [#FF8800]││[DarkGray]# │ [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [#FF8800]│[DarkGray]│# │ [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [DarkGray]│
+[#FF8800]│[Black on Cyan BOLD]▸ Film[] [#FF8800]││[DarkGray]# │ [Black on Cyan]#[DarkGray] │ [White]Heat [DarkGray] │ [White]overview # [#FF8800]│[DarkGray]│# │ [Black on Cyan]#[DarkGray] │ [White]Heat [DarkGray] │ [White]overview # [DarkGray]│
+[#FF8800]│[] [#FF8800]││[DarkGray]# │ [White]#[DarkGray] │ [White]Ronin[DarkGray] │ [White]{"cut": "final", "minute[#FF8800]│[DarkGray]│# │ [White]#[DarkGray] │ [White]Ronin[DarkGray] │ [White]{"cut": "final", "minut[DarkGray]│
+[#FF8800]│[] [#FF8800]││[DarkGray]# │ [White]#[DarkGray] │ [White]Stale[DarkGray] │ [White]overview # [#FF8800]│[DarkGray]│# │ [White]#[DarkGray] │ [White]Stale[DarkGray] │ [White]overview # [DarkGray]│
+[#FF8800]│[] [#FF8800]││[DarkGray]# │ [White]#[DarkGray] │ [White]Alien[DarkGray] │ [White]overview # [#FF8800]│[DarkGray]│# │ [White]#[DarkGray] │ [White]Alien[DarkGray] │ [White]overview # [DarkGray]│
+[#FF8800]│[] [#FF8800]││[DarkGray]# rows[] [#FF8800]│[DarkGray]│# rows[] [DarkGray]│
+[#FF8800]│[] [#FF8800]││[] [#FF8800]│[DarkGray]│[] [DarkGray]│
+[#FF8800]│[] [#FF8800]││[] [#FF8800]│[DarkGray]│[] [DarkGray]│
+[#FF8800]│[] [#FF8800]││[] [#FF8800]│[DarkGray]│[] [DarkGray]│
+[#FF8800]│[] [#FF8800]││[] [#FF8800]│[DarkGray]│[] [DarkGray]│
+[#FF8800]│[] [#FF8800]││[] [#FF8800]│[DarkGray]│[] [DarkGray]│
+[#FF8800]│[] [#FF8800]││[] [#FF8800]│[DarkGray]│[] [DarkGray]│
+[#FF8800]│[] [#FF8800]││[] [#FF8800]│[DarkGray]│[] [DarkGray]│
+[#FF8800]│[] [#FF8800]││[] [#FF8800]│[DarkGray]│[] [DarkGray]│
+[#FF8800]│[] [#FF8800]││[] [#FF8800]│[DarkGray]│[] [DarkGray]│
+[#FF8800]│[] [#FF8800]││[] [#FF8800]│[DarkGray]│[] [DarkGray]│
+[#FF8800]│[] [#FF8800]││[] [#FF8800]│[DarkGray]│[] [DarkGray]│
+[#FF8800]│[] [#FF8800]││[] [#FF8800]│[DarkGray]│[] [DarkGray]│
+[#FF8800]│[] [#FF8800]││[] [#FF8800]│[DarkGray]│[] [DarkGray]│
+[#FF8800]│[] [#FF8800]││[] [#FF8800]│[DarkGray]│[] [DarkGray]│
+[#FF8800]│[] [#FF8800]││[] [#FF8800]│[DarkGray]│[] [DarkGray]│
+[#FF8800]│[] [#FF8800]││[] [#FF8800]│[DarkGray]│[] [DarkGray]│
+[#FF8800]│[] [#FF8800]││[] [#FF8800]│[DarkGray]│[] [DarkGray]│
+[#FF8800]│[] [#FF8800]││[] [#FF8800]│[DarkGray]│[] [DarkGray]│
+[#FF8800]│[] [#FF8800]││[] [#FF8800]│[DarkGray]│[] [DarkGray]│
+[#FF8800]│[] [#FF8800]││[] [#FF8800]│[DarkGray]│[] [DarkGray]│
+[#FF8800]│[]SCAN Film [#FF8800]││[] [#FF8800]│[DarkGray]│[] [DarkGray]│
+[#FF8800]│[DarkGray]reading figures…[] [#FF8800]││[] [#FF8800]│[DarkGray]│[] [DarkGray]│
+[#FF8800]│[DarkGray]ctrl-t counts[] [#FF8800]││[] [#FF8800]│[DarkGray]│[] [DarkGray]│
+[#FF8800]│[DarkGray]enter opens, right more, esc out[] [#FF8800]││[] [#FF8800]│[DarkGray]│[] [DarkGray]│
+[#FF8800]└─┘└─┘[DarkGray]└─┘
+[#FF8800]─
+[Black on #FF8800 BOLD] INSERT [DarkGray] # as nobody no TLS schema #

@@ -5,15 +5,15 @@
 use ratatui::{
     Frame,
     layout::{Position, Rect},
-    style::{Color, Style},
+    style::Style,
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
 };
 use unicode_width::UnicodeWidthStr;
 
 use super::grid::{cut, pad};
-use super::history_search::CHOSEN;
 use crate::keymap::Action;
+use crate::theme::{Role, Theme};
 
 /// What is left empty between what an action does and its key
 const GAP: usize = 2;
@@ -85,7 +85,8 @@ impl Menu {
     /// # Arguments
     ///
     /// * `frame` - The frame to draw on
-    pub fn draw(&mut self, frame: &mut Frame) {
+    /// * `theme` - What it is drawn in
+    pub fn draw(&mut self, frame: &mut Frame, theme: &Theme) {
         let screen = frame.area();
         // every key ends in one column, past the widest of what the actions do
         let does = self.items.iter().map(|(action, _)| action.description().width()).max().unwrap_or(0);
@@ -98,19 +99,20 @@ impl Menu {
         let area = Rect::new(x, y, width, height);
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Gray))
+            .border_style(theme.fg(Role::OverlayBorder))
             .title(cut(&format!(" {} ", self.title), false, usize::from(width).saturating_sub(2)));
         self.area = block.inner(area);
         // the window follows the cursor, on a screen too short for all of it
         let (rows, across) = (usize::from(self.area.height), usize::from(self.area.width));
         self.top = self.top.clamp((self.cursor + 1).saturating_sub(rows.max(1)), self.cursor);
+        let chosen = theme.on(Role::Text, Role::Chosen);
         let line = |(at, (action, key)): (usize, &(Action, Option<String>))| {
             let key = pad(key.clone().unwrap_or_default(), keys, true);
             // what it does goes first where there is no room for both
             let room = across.saturating_sub(key.width() + GAP);
             let (base, faint) = match at == self.cursor {
-                true => (CHOSEN, CHOSEN),
-                false => (Style::default(), Style::default().fg(Color::DarkGray)),
+                true => (chosen, chosen),
+                false => (Style::default(), theme.fg(Role::Muted)),
             };
             let does = pad(cut(action.description(), false, room), room, false);
             Line::from(vec![Span::styled(does, base), Span::styled(" ".repeat(GAP) + &key, faint)])

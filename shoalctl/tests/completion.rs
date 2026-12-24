@@ -16,6 +16,7 @@ use shoalctl::components::{
     CompletionMenu, ErrorBar, QueryError, QueryRow, Tab, TabContent, TabQueryBar, layout_query,
 };
 use shoalctl::keymap::{Context, Keymap, Resolved};
+use shoalctl::theme::Theme;
 
 /// An unsorted table with a partition key and a couple of filters
 #[derive(
@@ -209,7 +210,7 @@ fn render(tab: &Tab<TestDbClient>, size: (u16, u16), cursor: (u16, u16)) -> Vec<
     let mut terminal =
         Terminal::new(TestBackend::new(width, height)).expect("failed to build a terminal");
     terminal
-        .draw(|frame| CompletionMenu::new().render(frame, cursor, tab))
+        .draw(|frame| CompletionMenu::new().render(frame, cursor, tab, &Theme::default()))
         .expect("failed to draw the menu");
     drawn(&terminal, size)
 }
@@ -233,7 +234,7 @@ fn render_query(
     // hang on to where the box put its cursor, since that is what the menu anchors to
     let mut cursor = None;
     terminal
-        .draw(|frame| cursor = TabQueryBar::new().render(frame, area, Some(tab), true))
+        .draw(|frame| cursor = TabQueryBar::new().render(frame, area, Some(tab), true, &Theme::default()))
         .expect("failed to draw the query box");
     (drawn(&terminal, size), cursor)
 }
@@ -251,7 +252,7 @@ fn render_content(tab: &mut Tab<TestDbClient>, size: (u16, u16), area: Rect) -> 
     let mut terminal =
         Terminal::new(TestBackend::new(width, height)).expect("failed to build a terminal");
     terminal
-        .draw(|frame| TabContent::new().render(frame, area, Some(tab)))
+        .draw(|frame| TabContent::new().render(frame, area, Some(tab), &Theme::default()))
         .expect("failed to draw the results pane");
     drawn(&terminal, size)
 }
@@ -303,7 +304,7 @@ fn underlined_query(tab: &Tab<TestDbClient>, size: (u16, u16), area: Rect) -> Ve
         Terminal::new(TestBackend::new(width, height)).expect("failed to build a terminal");
     terminal
         .draw(|frame| {
-            TabQueryBar::new().render(frame, area, Some(tab), true);
+            TabQueryBar::new().render(frame, area, Some(tab), true, &Theme::default());
         })
         .expect("failed to draw the query box");
     underlines(&terminal, size)
@@ -322,7 +323,7 @@ fn render_error(tab: &Tab<TestDbClient>, size: (u16, u16), area: Rect) -> Vec<St
     let mut terminal =
         Terminal::new(TestBackend::new(width, height)).expect("failed to build a terminal");
     terminal
-        .draw(|frame| ErrorBar::new().render(frame, area, Some(tab)))
+        .draw(|frame| ErrorBar::new().render(frame, area, Some(tab), &Theme::default()))
         .expect("failed to draw the error box");
     drawn(&terminal, size)
 }

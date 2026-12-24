@@ -6,7 +6,6 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Style},
     widgets::Block,
 };
 use shoaladm::cluster::StatsModel;
@@ -18,6 +17,7 @@ use tokio::sync::watch;
 
 use crate::figures::STATS_EVERY;
 use crate::keymap::{Action, Context, Keymap};
+use crate::theme::{Role, Theme};
 
 /// Tells what reads the figures whether they are shown, and that they never will be again once this is dropped
 ///
@@ -109,9 +109,10 @@ impl StatsView {
     ///
     /// * `frame` - The frame to render to
     /// * `area` - The area to draw in
-    /// * `border` - The colour of its border
-    pub fn draw(&mut self, frame: &mut Frame, area: Rect, border: Color) {
-        let block = Block::bordered().title("Stats").border_style(Style::default().fg(border));
+    /// * `border` - What its border is drawn as
+    /// * `theme` - What it is drawn in
+    pub fn draw(&mut self, frame: &mut Frame, area: Rect, border: Role, theme: &Theme) {
+        let block = Block::bordered().title("Stats").border_style(theme.fg(border));
         let inner = block.inner(area);
         frame.render_widget(block, area);
         view::render(frame, inner, &mut self.screen, Instant::now());

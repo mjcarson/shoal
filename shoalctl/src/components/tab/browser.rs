@@ -22,7 +22,7 @@
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
-    style::{Color, Modifier, Style},
+    style::Modifier,
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
@@ -36,7 +36,7 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::grid::{CellKind, cell_style, cut, dim, pad};
+use super::grid::{CellKind, cell_style, cut, pad};
 use super::delete_objects::DeletePreview;
 use super::download::{DownloadPrompt, Picked, PickedObject};
 use super::laid::beside;
@@ -44,6 +44,7 @@ use super::preview::Preview;
 use super::progress::Progress;
 use super::upload::{UploadPreview, UploadPrompt};
 use crate::keymap::Action;
+use crate::theme::{Role, Theme};
 use crate::transfers::Change;
 use crate::uploads::Upload;
 
@@ -967,22 +968,23 @@ impl Browser {
     /// * `area` - The pane to draw in
     /// * `title` - The pane's title
     /// * `progress` - How far the listing has got, drawn under the path where any page of it was read
-    /// * `border` - The colour of the pane's border
-    pub fn draw(&mut self, frame: &mut Frame, area: Rect, title: &str, progress: &Progress, border: Color) {
+    /// * `border` - What the pane's border is drawn as
+    /// * `theme` - What it is drawn in
+    pub fn draw(&mut self, frame: &mut Frame, area: Rect, title: &str, progress: &Progress, border: Role, theme: &Theme) {
         let mut area = area;
         if let Some(preview) = &mut self.preview {
             let [tree, object] = beside(area);
-            preview.draw(frame, object, border);
+            preview.draw(frame, object, border, theme);
             area = tree;
         }
         // what is about to be uploaded is over the tree, which comes back once it is sent or forgotten
         if let Some(preview) = &mut self.upload_preview {
-            preview.draw(frame, area, border);
+            preview.draw(frame, area, border, theme);
             return;
         }
         // and so is what is about to be deleted
         if let Some(preview) = &mut self.delete_preview {
-            preview.draw(frame, area, border);
+            preview.draw(frame, area, border, theme);
             return;
         }
         // where a download goes, or what an upload is of, is typed under the tree
@@ -990,10 +992,10 @@ impl Browser {
             let [tree, under] =
                 Layout::vertical([Constraint::Fill(1), Constraint::Length(DownloadPrompt::HEIGHT)]).areas(area);
             if let Some(prompt) = &self.prompt {
-                prompt.draw(frame, under);
+                prompt.draw(frame, under, theme);
             }
             if let Some(prompt) = &self.upload_prompt {
-                prompt.draw(frame, under);
+                prompt.draw(frame, under, theme);
             }
             area = tree;
         }
@@ -1012,7 +1014,7 @@ impl Browser {
         }
         let name = width.saturating_sub(taken(&columns));
         let width_of = |column: SortBy| if column == SortBy::Name { name } else { column.width() };
-        let mut lines = vec![self.place(width)];
+        let mut lines = vec![self.place(width, theme)];
         // the headings, the one the entries are ordered by saying which way
         let mut head = Vec::new();
         for (slot, column) in columns.iter().enumerate() {
@@ -1024,7 +1026,7 @@ impl Browser {
             let text = format!("{}{arrow}", column.heading());
             let wide = width_of(*column);
             head.push(Span::raw(" ".repeat(if slot == 0 { 0 } else { GAP })));
-            let style = Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD);
+            let style = theme.fg(Role::Header).add_modifier(Modifier::BOLD);
             head.push(Span::styled(pad(cut(&text, false, wide), wide, column.right()), style));
         }
         lines.push(Line::from(head));
@@ -1038,12 +1040,12 @@ impl Browser {
                 let marked = slot == 0 && self.marks.contains(&(self.shown, *entry));
                 let text = if marked { format!("{MARK}{text}") } else { text };
                 // the cursor is over the whole row, since the row is what an action is of
-                let mut style = cell_style(if marker { CellKind::Null } else { CellKind::Text }, at == self.cursor, false);
+                let mut style = cell_style(if marker { CellKind::Null } else { CellKind::Text }, at == self.cursor, false, theme);
                 if at != self.cursor && !marker && slot == 0 && matches!(entry, Entry::Directory(_)) {
-                    style = style.fg(Color::Blue).add_modifier(Modifier::BOLD);
+                    style = style.fg(theme.colour(Role::Directory)).add_modifier(Modifier::BOLD);
                 }
                 if at != self.cursor && marked {
-                    style = style.fg(Color::Yellow);
+                    style = style.fg(theme.colour(Role::Marked));
                 }
                 spans.push(Span::styled(" ".repeat(if slot == 0 { 0 } else { GAP }), style));
                 spans.push(Span::styled(pad(cut(&text, false, wide), wide, column.right()), style));
@@ -1058,12 +1060,12 @@ impl Browser {
         };
         // kept at the foot of the pane, however few entries there are
         lines.resize(self.height + 2, Line::default());
-        lines.push(Line::styled(foot, dim()));
-        lines.extend(progress.map(|progress| Line::styled(progress, dim())));
+        lines.push(Line::styled(foot, theme.fg(Role::Muted)));
+        lines.extend(progress.map(|progress| Line::styled(progress, theme.fg(Role::Muted))));
         let block = Block::default()
             .borders(Borders::ALL)
             .title(title.to_owned())
-            .border_style(Style::default().fg(border));
+            .border_style(theme.fg(border));
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
 
@@ -1072,7 +1074,8 @@ impl Browser {
     /// # Arguments
     ///
     /// * `width` - The width there is for it
-    fn place(&self, width: usize) -> Line<'static> {
+    /// * `theme` - What it is drawn in
+    fn place(&self, width: usize, theme: &Theme) -> Line<'static> {
         let (objects, bytes) = self.totals();
         let totals = format!("  {}, {}", counted(objects), human_bytes(bytes));
         let incomplete = self.incomplete().map_or_else(String::new, |why| format!("  {why}"));
@@ -1084,10 +1087,10 @@ impl Browser {
         let left = width.saturating_sub(totals.width() + marked.width() + incomplete.width());
         let path = cut_start(&format!("{}/{}", self.name, self.directory()), left);
         Line::from(vec![
-            Span::styled(path, Style::default().fg(Color::White).add_modifier(Modifier::BOLD)),
-            Span::styled(totals, dim()),
-            Span::styled(marked, Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-            Span::styled(incomplete, Style::default().fg(Color::Yellow)),
+            Span::styled(path, theme.fg(Role::Text).add_modifier(Modifier::BOLD)),
+            Span::styled(totals, theme.fg(Role::Muted)),
+            Span::styled(marked, theme.fg(Role::Marked).add_modifier(Modifier::BOLD)),
+            Span::styled(incomplete, theme.fg(Role::Warning)),
         ])
     }
 }

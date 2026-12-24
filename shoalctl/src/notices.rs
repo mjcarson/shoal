@@ -6,7 +6,7 @@
 use ratatui::{
     Frame,
     layout::{Position, Rect},
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
 };
@@ -15,6 +15,7 @@ use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
 
 use crate::components::cut;
+use crate::theme::{Role, Theme};
 
 /// How long a notice is up, unless its tab is shown first
 pub const LINGER: Duration = Duration::from_secs(8);
@@ -53,13 +54,13 @@ impl Outcome {
         }
     }
 
-    /// The colour it is drawn in
+    /// What it is drawn as
     #[must_use]
-    pub fn colour(self) -> Color {
+    pub fn role(self) -> Role {
         match self {
-            Outcome::Done => Color::Green,
-            Outcome::Paused => Color::Yellow,
-            Outcome::Failed => Color::Red,
+            Outcome::Done => Role::Success,
+            Outcome::Paused => Role::Warning,
+            Outcome::Failed => Role::Error,
         }
     }
 }
@@ -191,7 +192,8 @@ impl Notices {
     /// * `area` - The area whose corner they are drawn in
     /// * `key` - The key that opens the newest, as its keymap writes it
     /// * `now` - The time it is
-    pub fn draw(&mut self, frame: &mut Frame, area: Rect, key: Option<&str>, now: Instant) {
+    /// * `theme` - What it is drawn in
+    pub fn draw(&mut self, frame: &mut Frame, area: Rect, key: Option<&str>, now: Instant, theme: &Theme) {
         self.drawn.clear();
         // over a small area a notice would hide most of what is there, and its tab is marked all the same
         if area.width < SMALLEST_AREA.0 || area.height < SMALLEST_AREA.1 {
@@ -207,7 +209,7 @@ impl Notices {
             // the last quarter of its time is drawn dimmed, so that it is seen to go
             let age = now.saturating_duration_since(notice.since);
             let faded = if age * 4 >= self.linger * 3 { Modifier::DIM } else { Modifier::empty() };
-            let colour = notice.finished.outcome.colour();
+            let colour = theme.colour(notice.finished.outcome.role());
             let base = Style::default().add_modifier(faded);
             let mut block = Block::default()
                 .borders(Borders::ALL)
@@ -217,7 +219,7 @@ impl Notices {
             if let Some(key) = key.filter(|_| up == 0) {
                 let hint = format!(" {key} opens it ");
                 if hint.width() <= inside {
-                    block = block.title_bottom(Line::styled(hint, base.fg(Color::DarkGray)).right_aligned());
+                    block = block.title_bottom(Line::styled(hint, base.fg(theme.colour(Role::Muted))).right_aligned());
                 }
             }
             let lines = vec![

@@ -7,7 +7,7 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::Modifier,
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
@@ -20,6 +20,7 @@ use super::Tab;
 use super::progress::Cost;
 use crate::app::QueryResult;
 use crate::session::Session;
+use crate::theme::{Role, Theme};
 
 /// The most rows of text the query box will grow to before it starts scrolling
 const MAX_QUERY_ROWS: usize = 10;
@@ -346,18 +347,18 @@ impl TabQueryBar {
     ///
     /// * `row` - The row being drawn
     /// * `highlight` - The byte range of the query the error covers
-    fn row_line(row: &QueryRow, highlight: Option<(usize, usize)>) -> Line<'static> {
+    /// * `theme` - What it is drawn in
+    fn row_line(row: &QueryRow, highlight: Option<(usize, usize)>, theme: &Theme) -> Line<'static> {
         // the hint always trails the row dimmed, whatever the query in front of it is doing
-        let hint = Span::styled(row.hint.clone(), Style::default().fg(Color::DarkGray));
+        let hint = Span::styled(row.hint.clone(), theme.fg(Role::Muted));
         // the style a query is drawn in when nothing is wrong with it
-        let plain = Style::default().fg(Color::White);
+        let plain = theme.fg(Role::Text);
         // draw the row in one piece when no error lands on it
         let Some((from, to)) = Self::row_span(row, highlight) else {
             return Line::from(vec![Span::styled(row.text.clone(), plain), hint]);
         };
         // the style the offending part of a query is drawn in
-        let marked = Style::default()
-            .fg(Color::Red)
+        let marked = theme.fg(Role::Error)
             .add_modifier(Modifier::UNDERLINED);
         // split the row around the part the error covers
         Line::from(vec![
@@ -379,6 +380,7 @@ impl TabQueryBar {
     /// * `area` - The area to render the input in
     /// * `tab` - The tab whose query is being drawn, if there is one
     /// * `focused` - Whether the input is currently focused
+    /// * `theme` - What it is drawn in
     ///
     /// # Returns
     ///
@@ -389,15 +391,12 @@ impl TabQueryBar {
         area: Rect,
         tab: Option<&Tab<S>>,
         focused: bool,
+        theme: &Theme,
     ) -> Option<(u16, u16)> {
         // only render our query if we have a tab
         let tab = tab?;
-        // determine border color based on focus state
-        let border_color = if focused {
-            Color::Cyan
-        } else {
-            Color::DarkGray
-        };
+        // the border says whether it has the keys
+        let border = if focused { Role::Focus } else { Role::Border };
         // wrap the query to the room we have between the borders
         let layout = layout_query(
             &tab.query,
@@ -419,21 +418,17 @@ impl TabQueryBar {
             .iter()
             .skip(scroll)
             .take(visible)
-            .map(|row| Self::row_line(row, highlight))
+            .map(|row| Self::row_line(row, highlight, theme))
             .collect();
         // build the input widget
         let input = Paragraph::new(lines)
-            .style(Style::default().fg(Color::White))
+            .style(theme.fg(Role::Text))
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(border_color))
+                    .border_style(theme.fg(border))
                     .title(" Query ")
-                    .title_style(
-                        Style::default()
-                            .fg(border_color)
-                            .add_modifier(Modifier::BOLD),
-                    ),
+                    .title_style(theme.fg(border).add_modifier(Modifier::BOLD)),
             );
         // render the input
         frame.render_widget(input, area);

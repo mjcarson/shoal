@@ -6,7 +6,7 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
@@ -18,6 +18,7 @@ use shoaladm::wizard::view::human_bytes;
 use super::TypedText;
 use crate::figures::{Figures, Holding};
 use crate::keymap::Action;
+use crate::theme::{Role, Theme};
 
 /// The lines the sidebar draws around its entries: its borders, its filter and its foot
 const CHROME: u16 = 7;
@@ -490,11 +491,12 @@ impl Sidebar {
     ///
     /// * `frame` - The frame to draw to
     /// * `area` - Where to draw it
-    /// * `border` - The colour of its border while it is focused
+    /// * `border` - What its border is drawn as while it is focused
     /// * `focused` - Whether it is
     /// * `keys` - The keys its foot names
-    pub fn draw(&mut self, frame: &mut Frame, area: Rect, border: Color, focused: bool, keys: &SidebarKeys) {
-        let dim = Style::default().fg(Color::DarkGray);
+    /// * `theme` - What it is drawn in
+    pub fn draw(&mut self, frame: &mut Frame, area: Rect, border: Role, focused: bool, keys: &SidebarKeys, theme: &Theme) {
+        let dim = theme.fg(Role::Muted);
         // move the window no further than keeps the cursor in it
         self.height = usize::from(area.height.saturating_sub(CHROME));
         self.top = self.top.min(self.cursor);
@@ -519,14 +521,14 @@ impl Sidebar {
         let width = usize::from(area.width.saturating_sub(2));
         for (row, (at, part, open)) in shown.iter().enumerate().skip(self.top).take(self.height) {
             let style = match part {
-                Part::Head => Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
-                Part::Column(_) => Style::default().fg(Color::White),
-                Part::Projection(_) | Part::Order => Style::default().fg(Color::Cyan),
+                Part::Head => theme.fg(Role::Text).add_modifier(Modifier::BOLD),
+                Part::Column(_) => theme.fg(Role::Text),
+                Part::Projection(_) | Part::Order => theme.fg(Role::Header),
             };
             // the cursor is the grid's while the sidebar has the keys, and faint while it does not
             let style = match (row == self.cursor, focused) {
-                (true, true) => style.fg(Color::Black).bg(Color::Cyan),
-                (true, false) => style.bg(Color::DarkGray),
+                (true, true) => style.patch(theme.on(Role::OnCursor, Role::Cursor)),
+                (true, false) => style.bg(theme.colour(Role::Selection)),
                 (false, _) => style,
             };
             let entry = &self.entries[*at];
@@ -541,7 +543,7 @@ impl Sidebar {
             // figures that may not hold any more are faint, but for the cursor's, which would be lost on it
             let faint = match (self.figures.current(), row == self.cursor) {
                 (_, true) => Style::default(),
-                (true, false) => Style::default().fg(Color::Gray).remove_modifier(Modifier::BOLD),
+                (true, false) => theme.fg(Role::OnSelection).remove_modifier(Modifier::BOLD),
                 (false, false) => dim.remove_modifier(Modifier::BOLD),
             };
             lines.push(Line::from(vec![Span::raw(text), Span::styled(format!("{figures:>room$}"), faint)]).style(style));
@@ -560,7 +562,7 @@ impl Sidebar {
         let block = Block::default()
             .borders(Borders::ALL)
             .title("Schema")
-            .border_style(if focused { Style::default().fg(border) } else { dim });
+            .border_style(if focused { theme.fg(border) } else { dim });
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
 }

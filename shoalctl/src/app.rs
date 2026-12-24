@@ -10,7 +10,6 @@ use futures::StreamExt;
 use kanal::{AsyncReceiver, AsyncSender};
 use ratatui::backend::Backend;
 use ratatui::layout::{Direction, Position, Rect};
-use ratatui::style::Color;
 use ratatui::{DefaultTerminal, Frame, Terminal};
 use ratatui_hypertile::raw::Node;
 use ratatui_hypertile::{Hypertile, HypertileAction, PaneId};
@@ -45,6 +44,7 @@ use crate::saved::{Files, Kept, Read};
 use crate::session::{Pinned, Session, Set};
 use crate::settings::Settings;
 use crate::tasks;
+use crate::theme::{Role, Theme};
 use crate::transfers::{Origin, Transfers};
 
 /// The longest between two clicks that make a double click
@@ -294,8 +294,10 @@ pub struct App<S: QuerySupport + Send + Sync> {
     sidebar_ratio: f32,
     /// Whether the sidebar has the keys, which the query box then has not
     pub sidebar_focused: bool,
-    /// The colour of the sidebar's border while it is focused, which is the results'
-    sidebar_border: Color,
+    /// The colours everything is drawn in, a colour changed here being drawn at the next frame
+    pub theme: Theme,
+    /// What the sidebar's border is drawn as while it is focused, which is the results'
+    sidebar_border: Role,
     /// Tells what reads the figures the sidebar shows whether it is shown, once it has been
     figures_shown: Option<tokio::sync::watch::Sender<bool>>,
     /// The editor a query is handed to
@@ -392,10 +394,12 @@ where
         let mut panes = HashMap::new();
         panes.insert(content_pane, PaneKind::Content(first_tab_id));
         // the results are bordered in the accent where the session can write
-        let sidebar_border = access.accent().unwrap_or(Color::Cyan);
-        let content_component = match access.accent() {
-            Some(accent) => TabContent::new().bordered(accent),
-            None => TabContent::new(),
+        let sidebar_border = access.marked().unwrap_or(Role::Focus);
+        let content_component = TabContent::new().bordered(sidebar_border);
+        // which is the user's own, where their settings name one
+        let theme = match access.accent() {
+            Some(accent) => Theme::default().with(Role::Writes, accent),
+            None => Theme::default(),
         };
         // create our app
         let linked = session.client().clone();
@@ -413,7 +417,7 @@ where
             query_focused: true,
             tabs_component: TabSelector::new(),
             content_component,
-            unfocused_component: TabContent::new().bordered(Color::DarkGray),
+            unfocused_component: TabContent::new().bordered(Role::Border),
             status_bar: StatusBar::new(access.clone()),
             query_input: TabQueryBar::new(),
             error_bar: ErrorBar::new(),
@@ -446,6 +450,7 @@ where
             sidebar_pane: None,
             sidebar_ratio: SIDEBAR_RATIO,
             sidebar_focused: false,
+            theme,
             sidebar_border,
             figures_shown: None,
             editor: Editor::default(),
@@ -3116,7 +3121,7 @@ where
         .split(frame.area());
 
         // Render fixed chrome
-        self.tabs_component.render(frame, chunks[0], &self.tabs);
+        self.tabs_component.render(frame, chunks[0], &self.tabs, &self.theme);
         // a cell being edited, a transfer's path, a row being filled in and the sidebar's filter are typed in as insert mode is
         let typing = |tab: &Tab<S>| tab.editing() || tab.prompting() || tab.uploading_from() || (tab.form.is_some() && tab.rows_preview.is_none());
         let mode = match self.sidebar_focused || self.tabs.get_active().is_some_and(typing) {
@@ -3136,17 +3141,17 @@ where
         // draw the query box, which hands back where it put the cursor
         let cursor =
             self.query_input
-                .render(frame, chunks[1], querying, self.query_focused);
+                .render(frame, chunks[1], querying, self.query_focused, &self.theme);
         // draw whatever went wrong with that query under it
         self.error_bar
-            .render(frame, chunks[2], self.tabs.get_active());
+            .render(frame, chunks[2], self.tabs.get_active(), &self.theme);
         // what is selected comes to is said beside the mode, in the room the transfers leave
         let set = self.set_said();
         let room = self.status_bar.room(chunks[4].width, mode, set.as_deref(), transfers.as_deref());
         let room = room.saturating_sub(StatusBar::kept_for(&self.link));
         let active = self.tabs.active;
         let summary = self.tabs.tabs.get_mut(active).and_then(|tab| tab.summary_line(room));
-        self.status_bar.render(frame, chunks[4], mode, set, summary, transfers, &self.link);
+        self.status_bar.render(frame, chunks[4], mode, set, summary, transfers, &self.link, &self.theme);
 
         // Compute pane rectangles for the content section
         self.hypertile.compute_layout(chunks[3]);
@@ -3196,7 +3201,7 @@ where
                     let focused = snap.id == self.focused_content_pane;
                     let under = self.tabs.tabs.iter().find(|tab| focused && tab.id == tab_id && shows(tab));
                     if let Some(over_rows) = under.map(|tab| tab.grid.is_some()) {
-                        let height = self.transfers.height(area);
+                        let height = self.transfers.height(area, &self.theme);
                         let [tree, under] =
                             Layout::vertical([Constraint::Fill(1), Constraint::Length(height)]).areas(area);
                         if height > 0 {
@@ -3205,7 +3210,7 @@ where
                                 true => self.key_of(Context::Grid, Action::ClearSelection),
                                 false => self.bucket_key(Action::ClosePreview),
                             };
-                            self.transfers.draw(frame, under, cancel.as_deref(), clear.as_deref());
+                            self.transfers.draw(frame, under, cancel.as_deref(), clear.as_deref(), &self.theme);
                         }
                         area = tree;
                     }
@@ -3220,7 +3225,7 @@ where
                     // each says whose it is, and the one with the keys has the accent
                     let content = if focused { &mut self.content_component } else { &mut self.unfocused_component };
                     content.among(several);
-                    content.render(frame, area, tab);
+                    content.render(frame, area, tab, &self.theme);
                 }
                 Some(PaneKind::Sidebar) => {
                     // its foot names the keys as the user has them bound
@@ -3230,7 +3235,7 @@ where
                         unfold: self.key_of(Context::Sidebar, Action::UnfoldEntry),
                         leave: self.key_of(Context::Sidebar, Action::ClearFilter),
                     };
-                    self.sidebar.draw(frame, snap.rect, self.sidebar_border, self.sidebar_focused, &keys);
+                    self.sidebar.draw(frame, snap.rect, self.sidebar_border, self.sidebar_focused, &keys, &self.theme);
                 }
                 None => {}
             }
@@ -3238,7 +3243,7 @@ where
 
         // what ended out of sight is said over the panes, and under whatever the user opens
         let opens = self.key_of(Context::Normal, Action::OpenNotice);
-        self.notices.draw(frame, chunks[3], opens.as_deref(), Instant::now());
+        self.notices.draw(frame, chunks[3], opens.as_deref(), Instant::now(), &self.theme);
 
         // what is open under the query box is drawn in the completion menu's place, which is dropped under the cursor only
         // while the box it belongs to is focused, since it can be open on a query that has not been typed in yet
@@ -3262,15 +3267,15 @@ where
         let palette = PaletteKeys { choose: self.key_of(Context::Palette, Action::ChooseFound) };
         self.completion_menu.put_away();
         match &mut self.over {
-            Some(Over::History(search)) => search.draw(frame, chunks[1], &self.history),
-            Some(Over::Saved(list)) => list.draw(frame, chunks[1], &saved),
-            Some(Over::Save(prompt)) => prompt.draw(frame, chunks[1], &self.files, &save),
-            Some(Over::Sessions(list)) => list.draw(frame, chunks[1], &sessions),
-            Some(Over::Palette(open)) => open.draw(frame, chunks[1], &palette),
-            Some(Over::Menu(menu)) => menu.draw(frame),
+            Some(Over::History(search)) => search.draw(frame, chunks[1], &self.history, &self.theme),
+            Some(Over::Saved(list)) => list.draw(frame, chunks[1], &saved, &self.theme),
+            Some(Over::Save(prompt)) => prompt.draw(frame, chunks[1], &self.files, &save, &self.theme),
+            Some(Over::Sessions(list)) => list.draw(frame, chunks[1], &sessions, &self.theme),
+            Some(Over::Palette(open)) => open.draw(frame, chunks[1], &palette, &self.theme),
+            Some(Over::Menu(menu)) => menu.draw(frame, &self.theme),
             None => {
                 if let (true, Some(cursor), Some(tab)) = (self.query_focused, cursor, self.tabs.get_active()) {
-                    self.completion_menu.render(frame, cursor, tab);
+                    self.completion_menu.render(frame, cursor, tab, &self.theme);
                 }
             }
         }
@@ -3283,7 +3288,7 @@ where
             let completion = self.keymap.bindings(Context::Completion);
             let cancel = self.keymap.bindings(Context::Sequence);
             self.help_overlay
-                .render(frame, frame.area(), &written(&self.pending), &[&next, &completion, &cancel]);
+                .render(frame, frame.area(), &written(&self.pending), &[&next, &completion, &cancel], &self.theme);
         }
     }
 

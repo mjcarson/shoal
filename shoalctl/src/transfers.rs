@@ -15,7 +15,6 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Style},
     text::Line,
     widgets::{Block, Borders, Paragraph},
 };
@@ -33,6 +32,7 @@ use uuid::Uuid;
 
 use crate::notices::{Finished, Outcome};
 use crate::components::{PickedObject, count, counted, cut_start, grouped, spinner, time_taken};
+use crate::theme::{Role, Theme};
 use crate::{deletes, downloads, uploads};
 
 /// How long back a transfer's rate is measured over
@@ -476,8 +476,8 @@ impl Transfer {
         said
     }
 
-    /// What came of it in one line, once it has ended: the mark it is given, what is said, and the colour of both
-    fn result(&self) -> Option<(char, String, Color)> {
+    /// What came of it in one line, once it has ended: the mark it is given, what is said, and what both are drawn as
+    fn result(&self) -> Option<(char, String, Role)> {
         let load = |count: &AtomicU64| count.load(Ordering::Relaxed);
         let (progress, way) = (&self.of.progress, self.of.progress.way);
         let (landed, same, refused) = (load(&progress.landed), load(&progress.same), load(&progress.refused));
@@ -505,9 +505,9 @@ impl Transfer {
             said += &format!(", {} {} in {}", human_bytes(load(&progress.moved)), way.moved(), time_taken(*took));
         }
         Some(match ended {
-            Ended::Done if refused == 0 => ('✓', said, Color::Green),
-            Ended::Failed(_) => ('✗', said, Color::Red),
-            Ended::Done | Ended::Cancelled => ('!', said, Color::Yellow),
+            Ended::Done if refused == 0 => ('✓', said, Role::Success),
+            Ended::Failed(_) => ('✗', said, Role::Error),
+            Ended::Done | Ended::Cancelled => ('!', said, Role::Warning),
         })
     }
 
@@ -516,20 +516,21 @@ impl Transfer {
     /// # Arguments
     ///
     /// * `width` - The width of each
-    fn lines(&self, width: usize) -> Vec<Line<'static>> {
+    /// * `theme` - What it is drawn in
+    fn lines(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
         let load = |count: &AtomicU64| count.load(Ordering::Relaxed);
         let (progress, way) = (&self.of.progress, self.of.progress.way);
         let refused = load(&progress.refused);
-        let (mark, said, colour) = match self.result() {
+        let (mark, said, role) = match self.result() {
             Some(result) => result,
             None if self.stopping => {
                 let said = match way {
                     Way::Delete => "cancelling: the deletes that were sent are waited for",
                     Way::Download | Way::Upload | Way::Export => "cancelling: what was being sent is waited for, then deleted",
                 };
-                (spinner(self.since.elapsed()), said.to_owned(), Color::Yellow)
+                (spinner(self.since.elapsed()), said.to_owned(), Role::Warning)
             }
-            None if way == Way::Export => (spinner(self.since.elapsed()), self.exporting(), Color::White),
+            None if way == Way::Export => (spinner(self.since.elapsed()), self.exporting(), Role::Text),
             None => {
                 // what is still being looked for has no end to be a part of yet
                 let whole = progress.whole.load(Ordering::Relaxed);
@@ -548,23 +549,23 @@ impl Transfer {
                         said += &format!(", {} left", time_taken(Duration::from_secs(seconds)));
                     }
                 }
-                (spinner(self.since.elapsed()), said, Color::White)
+                (spinner(self.since.elapsed()), said, Role::Text)
             }
         };
         // the path gives way to what is said of it
         let left = width.saturating_sub(said.chars().count() + 4).max(12);
         let line = format!("{mark} {}  {said}", cut_start(&self.of.target, left));
-        let mut lines = vec![Line::styled(line, Style::default().fg(colour))];
+        let mut lines = vec![Line::styled(line, theme.fg(role))];
         let named = taken(&progress.named);
         for (path, why) in named.iter() {
             // a refusal may be of several lines, and a path of anything
             let why: String = why.split_whitespace().collect::<Vec<_>>().join(" ");
             let line = format!("    {}: {why}", cut_start(path, width / 2));
-            lines.push(Line::styled(line, Style::default().fg(Color::Red)));
+            lines.push(Line::styled(line, theme.fg(Role::Error)));
         }
         let more = refused.saturating_sub(named.len() as u64);
         if more > 0 {
-            lines.push(Line::styled(format!("    and {more} more, in the log"), Style::default().fg(Color::Red)));
+            lines.push(Line::styled(format!("    and {more} more, in the log"), theme.fg(Role::Error)));
         }
         lines
     }
@@ -734,8 +735,9 @@ impl Transfers {
     /// # Arguments
     ///
     /// * `width` - The width of each
-    fn lines(&self, width: usize) -> Vec<Line<'static>> {
-        self.all.iter().rev().flat_map(|transfer| transfer.lines(width)).collect()
+    /// * `theme` - What it is drawn in
+    fn lines(&self, width: usize, theme: &Theme) -> Vec<Line<'static>> {
+        self.all.iter().rev().flat_map(|transfer| transfer.lines(width, theme)).collect()
     }
 
     /// How many lines of a pane the transfers take, none where there are none
@@ -743,13 +745,14 @@ impl Transfers {
     /// # Arguments
     ///
     /// * `area` - The pane
+    /// * `theme` - What it is drawn in
     #[must_use]
-    pub fn height(&self, area: Rect) -> u16 {
+    pub fn height(&self, area: Rect, theme: &Theme) -> u16 {
         if self.all.is_empty() {
             return 0;
         }
         // the tree they are under keeps most of the pane
-        let wanted = (self.lines(usize::from(area.width)).len() + 2).min(PANEL_HEIGHT);
+        let wanted = (self.lines(usize::from(area.width), theme).len() + 2).min(PANEL_HEIGHT);
         u16::try_from(wanted).unwrap_or(u16::MAX).min(area.height / 2)
     }
 
@@ -761,16 +764,17 @@ impl Transfers {
     /// * `area` - The pane to draw in
     /// * `cancel` - The key that cancels the latest, as its keymap writes it
     /// * `clear` - The key that clears those that ended
-    pub fn draw(&self, frame: &mut Frame, area: Rect, cancel: Option<&str>, clear: Option<&str>) {
+    /// * `theme` - What it is drawn in
+    pub fn draw(&self, frame: &mut Frame, area: Rect, cancel: Option<&str>, clear: Option<&str>, theme: &Theme) {
         let title = match (self.running() > 0, cancel, clear) {
             (true, Some(key), _) => format!("Transfers ({key} cancels the latest)"),
             (false, _, Some(key)) => format!("Transfers ({key} clears them)"),
             _ => "Transfers".to_owned(),
         };
-        let mut lines = self.lines(usize::from(area.width.saturating_sub(2)));
+        let mut lines = self.lines(usize::from(area.width.saturating_sub(2)), theme);
         lines.truncate(usize::from(area.height.saturating_sub(2)));
         let block =
-            Block::default().borders(Borders::ALL).title(title).border_style(Style::default().fg(Color::DarkGray));
+            Block::default().borders(Borders::ALL).title(title).border_style(theme.fg(Role::Border));
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
 }

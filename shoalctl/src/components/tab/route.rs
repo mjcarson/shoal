@@ -8,7 +8,7 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
@@ -17,11 +17,12 @@ use shoal::shared::identity::NodeId;
 use shoal::shared::placement::{TABLET_COUNT, tablet_of};
 use shoal::traits::{QuerySupport, ShoalQuerySupport};
 
-use super::grid::{cut, dim};
+use super::grid::{cut};
 use super::laid::fold_words;
 use super::progress::{BETWEEN, NodeRead, PageLine, Progress, bodies, count, grouped};
 use super::running;
 use crate::session::Session;
+use crate::theme::{Role, Theme};
 
 /// The most keys of one query whose tablets are drawn, the rest counted
 const MOST_KEYS: usize = 8;
@@ -72,34 +73,42 @@ impl Routed {
     }
 
     /// The lines that say it
-    pub(super) fn lines(&self) -> Vec<Line<'static>> {
-        let mut lines = vec![Line::styled(self.statement.clone(), Style::default().fg(Color::White)), self.sent()];
+    ///
+    /// # Arguments
+    ///
+    /// * `theme` - What it is drawn in
+    pub(super) fn lines(&self, theme: &Theme) -> Vec<Line<'static>> {
+        let mut lines = vec![Line::styled(self.statement.clone(), theme.fg(Role::Text)), self.sent(theme)];
         match &self.path {
             Ok(path) => {
                 for held in path.tablets.iter().take(MOST_KEYS) {
                     lines.push(Line::default());
-                    lines.extend(tablet_lines(held));
+                    lines.extend(tablet_lines(held, theme));
                 }
             }
             // the tablet is the key's alone, whatever serves it
-            Err(_) => lines.extend(self.keys.iter().take(MOST_KEYS).map(|key| heading(tablet_of(*key), None))),
+            Err(_) => lines.extend(self.keys.iter().take(MOST_KEYS).map(|key| heading(tablet_of(*key), None, theme))),
         }
         if let Some(more) = self.keys.len().checked_sub(MOST_KEYS).filter(|more| *more > 0) {
-            lines.push(Line::styled(format!("and {} more", count(more as u64, "key")), dim()));
+            lines.push(Line::styled(format!("and {} more", count(more as u64, "key")), theme.fg(Role::Muted)));
         }
         if let Ok(path) = &self.path {
             lines.push(Line::default());
-            lines.push(Line::styled(format!("by the client's topology {}, nothing was sent", grouped(path.version)), dim()));
+            lines.push(Line::styled(format!("by the client's topology {}, nothing was sent", grouped(path.version)), theme.fg(Role::Muted)));
         }
         lines
     }
 
     /// The line that says which member it would be sent to, and why
-    fn sent(&self) -> Line<'static> {
+    ///
+    /// # Arguments
+    ///
+    /// * `theme` - What it is drawn in
+    fn sent(&self, theme: &Theme) -> Line<'static> {
         let to = |member: String, why: &str| {
             Line::from(vec![
                 Span::raw("would be sent to "),
-                Span::styled(member, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::styled(member, theme.fg(Role::Header).add_modifier(Modifier::BOLD)),
                 Span::raw(format!(", {why}")),
             ])
         };
@@ -148,11 +157,12 @@ fn named(path: &QueryPath, node: NodeId) -> String {
 ///
 /// * `tablet` - The tablet
 /// * `held` - What serves it, on a cluster
-fn heading(tablet: usize, held: Option<&TabletPath>) -> Line<'static> {
+/// * `theme` - What it is drawn in
+fn heading(tablet: usize, held: Option<&TabletPath>, theme: &Theme) -> Line<'static> {
     let mut line = Line::styled(format!("tablet {tablet}"), Style::default().add_modifier(Modifier::BOLD));
-    line.push_span(Span::styled(format!(" of {}", grouped(TABLET_COUNT as u64)), dim()));
+    line.push_span(Span::styled(format!(" of {}", grouped(TABLET_COUNT as u64)), theme.fg(Role::Muted)));
     if let Some(group) = held.and_then(|held| held.group) {
-        line.push_span(Span::styled(format!("{BETWEEN}group {group}"), dim()));
+        line.push_span(Span::styled(format!("{BETWEEN}group {group}"), theme.fg(Role::Muted)));
     }
     line
 }
@@ -162,16 +172,17 @@ fn heading(tablet: usize, held: Option<&TabletPath>) -> Line<'static> {
 /// # Arguments
 ///
 /// * `held` - What serves it
-fn tablet_lines(held: &TabletPath) -> Vec<Line<'static>> {
-    let mut lines = vec![heading(usize::from(held.tablet), Some(held))];
+/// * `theme` - What it is drawn in
+fn tablet_lines(held: &TabletPath, theme: &Theme) -> Vec<Line<'static>> {
+    let mut lines = vec![heading(usize::from(held.tablet), Some(held), theme)];
     for copy in &held.copies {
         let mut line = Line::raw(format!("  {}", copy.client.clone().unwrap_or_else(|| copy.node.to_string())));
-        line.push_span(Span::styled(format!("{BETWEEN}slot {}", copy.slot), dim()));
+        line.push_span(Span::styled(format!("{BETWEEN}slot {}", copy.slot), theme.fg(Role::Muted)));
         if held.leader == Some(copy.node) {
             let said = if held.hinted { "leader, as a write was told" } else { "leader" };
-            line.push_span(Span::styled(format!("{BETWEEN}{said}"), Style::default().fg(Color::Green)));
+            line.push_span(Span::styled(format!("{BETWEEN}{said}"), theme.fg(Role::Success)));
         }
-        let trouble = Style::default().fg(Color::Red);
+        let trouble = theme.fg(Role::Error);
         if !copy.up {
             line.push_span(Span::styled(format!("{BETWEEN}down"), trouble));
         }
@@ -188,7 +199,8 @@ fn tablet_lines(held: &TabletPath) -> Vec<Line<'static>> {
 /// # Arguments
 ///
 /// * `read` - What came from it
-fn member_lines(read: &NodeRead) -> [Line<'static>; 2] {
+/// * `theme` - What it is drawn in
+fn member_lines(read: &NodeRead, theme: &Theme) -> [Line<'static>; 2] {
     let figures = [
         Some(count(read.pages, "page")),
         Some(count(read.rows, "row")),
@@ -198,7 +210,7 @@ fn member_lines(read: &NodeRead) -> [Line<'static>; 2] {
         Some(format!("slowest {}", running::took(read.slowest))),
     ];
     let figures: Vec<String> = figures.into_iter().flatten().collect();
-    [Line::raw(format!("  {}", read.node)), Line::styled(format!("    {}", figures.join(BETWEEN)), dim())]
+    [Line::raw(format!("  {}", read.node)), Line::styled(format!("    {}", figures.join(BETWEEN)), theme.fg(Role::Muted))]
 }
 
 /// The line that says what one page was
@@ -208,8 +220,9 @@ fn member_lines(read: &NodeRead) -> [Line<'static>; 2] {
 /// * `page` - The page
 /// * `node` - The node it came from
 /// * `width` - The columns there are for it, past which its tablets are cut
-fn page_line(page: &PageLine, node: &str, width: usize) -> Line<'static> {
-    let mut line = Line::styled(format!("  #{} ", page.number), dim());
+/// * `theme` - What it is drawn in
+fn page_line(page: &PageLine, node: &str, width: usize, theme: &Theme) -> Line<'static> {
+    let mut line = Line::styled(format!("  #{} ", page.number), theme.fg(Role::Muted));
     // what is most looked for is first, since a narrow pane cuts the rest
     let figures = [Some(running::took(page.took)), Some(count(page.rows, "row")), bodies(page.bytes), Some(node.to_owned())];
     let figures: Vec<String> = figures.into_iter().flatten().collect();
@@ -222,7 +235,7 @@ fn page_line(page: &PageLine, node: &str, width: usize) -> Line<'static> {
     // a number cut with nothing said would be read as another
     let room = width.saturating_sub(line.width());
     if room > 0 {
-        line.push_span(Span::styled(cut(&tablets, false, room), dim()));
+        line.push_span(Span::styled(cut(&tablets, false, room), theme.fg(Role::Muted)));
     }
     line
 }
@@ -289,15 +302,16 @@ impl RoutePane {
     /// * `frame` - The frame to draw to
     /// * `area` - The pane to draw in
     /// * `progress` - The pages the rows came in, if they came in any
-    /// * `border` - The colour of the pane's border
-    pub(super) fn draw(&mut self, frame: &mut Frame, area: Rect, progress: &Progress, border: Color) {
+    /// * `border` - What the pane's border is drawn as
+    /// * `theme` - What it is drawn in
+    pub(super) fn draw(&mut self, frame: &mut Frame, area: Rect, progress: &Progress, border: Role, theme: &Theme) {
         self.area = area;
         let width = usize::from(area.width.saturating_sub(2));
         // the border takes a line a side, and how far down it is one more
         self.height = usize::from(area.height.saturating_sub(3));
         let mut head = match &self.routed {
-            Some(Ok(routed)) => routed.lines(),
-            Some(Err(why)) => vec![Line::styled(why.clone(), dim())],
+            Some(Ok(routed)) => routed.lines(theme),
+            Some(Err(why)) => vec![Line::styled(why.clone(), theme.fg(Role::Muted))],
             None => Vec::new(),
         };
         let bold = Style::default().add_modifier(Modifier::BOLD);
@@ -305,7 +319,7 @@ impl RoutePane {
         if !nodes.is_empty() {
             head.push(Line::default());
             head.push(Line::styled("pages by member", bold));
-            head.extend(nodes.iter().flat_map(member_lines));
+            head.extend(nodes.iter().flat_map(|read| member_lines(read, theme)));
             head.push(Line::default());
             let latest = progress.latest().len() as u64;
             let said = match latest == progress.pages {
@@ -323,15 +337,15 @@ impl RoutePane {
         let mut lines: Vec<Line<'static>> = head.into_iter().skip(self.scroll).take(self.height).collect();
         let room = self.height - lines.len();
         let pages = progress.latest().iter().rev().skip(past).take(room);
-        lines.extend(pages.map(|page| page_line(page, &nodes[page.node].node, width)));
+        lines.extend(pages.map(|page| page_line(page, &nodes[page.node].node, width, theme)));
         let last = self.scroll + lines.len();
         let foot = match lines.len() < total {
             true => format!("lines {} to {last} of {total}", self.scroll + 1),
             false => count(total as u64, "line"),
         };
         lines.resize(self.height, Line::default());
-        lines.push(Line::styled(foot, dim()));
-        let block = Block::default().borders(Borders::ALL).title("Route").border_style(Style::default().fg(border));
+        lines.push(Line::styled(foot, theme.fg(Role::Muted)));
+        let block = Block::default().borders(Borders::ALL).title("Route").border_style(theme.fg(border));
         frame.render_widget(Paragraph::new(lines).block(block), area);
     }
 }
@@ -346,6 +360,7 @@ impl RoutePane {
 pub(crate) fn explained<S: QuerySupport>(session: &Session<S>, statement: &str, query: &S::QueryKinds) -> String {
     // a statement of several lines is said in one
     let statement = statement.split_whitespace().collect::<Vec<_>>().join(" ");
-    let lines = Routed::of(session, statement, query).lines();
+    // the text alone is taken of them, so any theme does
+    let lines = Routed::of(session, statement, query).lines(&Theme::default());
     lines.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n")
 }

@@ -4,7 +4,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::style::Color;
 use shoalctl::clipboard::ClipboardLimit;
-use shoalctl::guard::{Access, WRITES_ACCENT, WriteKind};
+use shoalctl::guard::{Access, WriteKind};
 use shoalctl::history::HistoryCap;
 use shoalctl::resume::SessionCap;
 use shoalctl::keymap::{Action, Context, Keymap, KeysConfig, Preset, Resolved};
@@ -204,7 +204,7 @@ fn a_cluster_is_read_only_by_the_setting_named() {
         assert_eq!(access, Access::ReadOnly { by });
     }
     let lab = file.for_cluster(Some("lab"));
-    assert_eq!(lab.access, Access::Writes { accent: WRITES_ACCENT });
+    assert_eq!(lab.access, Access::Writes { accent: None });
     // which the flag takes away again, and is what is named then
     let said = lab.read_only().access.check(WriteKind::Upload).expect_err("an upload was taken");
     assert!(said.to_string().contains("--read-only"), "{said}");

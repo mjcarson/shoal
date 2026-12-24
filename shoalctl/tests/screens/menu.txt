@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\[Gray]┌ id of row # ─┐[] │
+[]└─[Gray]│[White on #5A5A78]Count the table's rows by this field's values f h[Gray]│[]─┘
+[DarkGray]┌[DarkGray BOLD] Qu[Gray]│[]Read the partition with this key [DarkGray] f p[Gray]│[DarkGray]─┐
+[DarkGray]│[White] [Gray]│[]Sort the rows loaded by this column, then reverse, then stop [DarkGray] s[Gray]│[White] [DarkGray]│
+[DarkGray]└─[Gray]│[]Copy what is selected, as TSV [DarkGray] y[Gray]│[DarkGray]─┘
+[Magenta]┌Res[Gray]│[]Copy what is selected, as CSV [DarkGray] [Gray]│[Magenta]─┐
+[Magenta]│[DarkGray]# │[Gray]│[]Copy what is selected, as JSON [DarkGray] [Gray]│[DarkGray] [Cyan BOLD]score[DarkGray] │ [Cyan BOLD]tagline [DarkGray] │ [Cyan BOLD]runtime[] [Magenta]│
+[Magenta]│[DarkGray]# │[Gray]│[]Copy the rows selected, as INSERTs [DarkGray] [Gray]│[DarkGray] [White] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Magenta]│
+[Magenta]│[DarkGray]# │[Gray]│[]Show the row whole beside the rows, or put it away [DarkGray] r[Gray]│[DarkGray] [White] #[DarkGray] │ [DarkGray ITALIC]NULL [DarkGray] │ [White] #[] [Magenta]│
+[Magenta]│[DarkGray]# │[Gray]│[]Draw the column's values as a histogram, or put it away [DarkGray] H[Gray]│[DarkGray] [White] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Magenta]│
+[Magenta]│[DarkGray]# │[Gray]│[]Show where the row is held and the pages came from, or put it away[DarkGray] t[Gray]│[DarkGray] [White] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Magenta]│
+[Magenta]│[DarkGray]# r[Gray]│[]Fill in a copy of the row [DarkGray] O[Gray]│[] [Magenta]│
+[Magenta]│[] [Gray]│[]Preview deleting the selected rows [DarkGray] d[Gray]│[] [Magenta]│
+[Magenta]│[] [Gray]└─┘[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

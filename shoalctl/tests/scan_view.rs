@@ -13,6 +13,7 @@ use shoal::shared::placement::TABLET_COUNT;
 use shoal::traits::QuerySupport;
 use shoalctl::components::{End, Grid, PageRead, Paging, SCAN_VIEW_ROWS, ScanRead, ScanView, TabContent, TabState};
 use shoalctl::keymap::Action;
+use shoalctl::theme::Theme;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -55,7 +56,7 @@ fn drawn(state: &mut TabState<ViewDbClient>) -> Vec<String> {
     let area = Rect::new(0, 0, width, height);
     let active = state.active;
     terminal
-        .draw(|frame| TabContent::new().render(frame, area, state.tabs.get_mut(active)))
+        .draw(|frame| TabContent::new().render(frame, area, state.tabs.get_mut(active), &Theme::default()))
         .expect("failed to draw the results pane");
     // each line inside the border, its border and padding trimmed
     let buffer = terminal.backend().buffer().clone();

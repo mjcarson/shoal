@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[Gray]d[Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White] [DarkGray]│
+[DarkGray]└─┘
+[Magenta]┌Results─┐
+[Magenta]│[DarkGray]# │ [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [DarkGray] │ [Cyan BOLD]score[DarkGray] │ [Cyan BOLD]tagline [DarkGray] │ [Cyan BOLD]runtime[] [Magenta]│
+[Magenta]│[DarkGray]# │ [Black on Cyan]#[DarkGray] │ [White]Heat [DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Ronin[DarkGray] │ [White]{"cut": "final", "minutes": # "tags"…[DarkGray] │ [White] #[DarkGray] │ [DarkGray ITALIC]NULL [DarkGray] │ [White] #[] [Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Stale[DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Alien[DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Magenta]│
+[Magenta]│[DarkGray]# rows[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Gray on #3C3C3C]┌─ space ─┐[] [Magenta]│
+[Magenta]│[] [Gray on #3C3C3C]│[Yellow on #3C3C3C BOLD]?[White on #3C3C3C] Find an action, a table or a saved query [Gray on #3C3C3C]│[] [Magenta]│
+[Magenta]│[] [Gray on #3C3C3C]│[Yellow on #3C3C3C BOLD]q[White on #3C3C3C] Focus the query box [Gray on #3C3C3C]│[] [Magenta]│
+[Magenta]│[] [Gray on #3C3C3C]│[Yellow on #3C3C3C BOLD]w[White on #3C3C3C] Clear the query box [Gray on #3C3C3C]│[] [Magenta]│
+[Magenta]│[] [Gray on #3C3C3C]│[Yellow on #3C3C3C BOLD]t[White on #3C3C3C] Open a new tab [Gray on #3C3C3C]│[] [Magenta]│
+[Magenta]│[] [Gray on #3C3C3C]│[Yellow on #3C3C3C BOLD]p[White on #3C3C3C] Close the tab [Gray on #3C3C3C]│[] [Magenta]│
+[Magenta]│[] [Gray on #3C3C3C]│[Yellow on #3C3C3C BOLD]c[White on #3C3C3C] Open a cluster tab [Gray on #3C3C3C]│[] [Magenta]│
+[Magenta]│[] [Gray on #3C3C3C]│[Yellow on #3C3C3C BOLD]g[White on #3C3C3C] List the saved queries [Gray on #3C3C3C]│[] [Magenta]│
+[Magenta]│[] [Gray on #3C3C3C]│[Yellow on #3C3C3C BOLD]u[White on #3C3C3C] List the sessions kept, to resume one [Gray on #3C3C3C]│[] [Magenta]│
+[Magenta]│[] [Gray on #3C3C3C]│[Yellow on #3C3C3C BOLD]l[White on #3C3C3C] Open the log [Gray on #3C3C3C]│[] [Magenta]│
+[Magenta]│[] [Gray on #3C3C3C]│[Yellow on #3C3C3C BOLD]j[White on #3C3C3C] Go to the tab where work ended last, out of sight[Gray on #3C3C3C]│[] [Magenta]│
+[Magenta]│[] [Gray on #3C3C3C]│[Yellow on #3C3C3C BOLD]b[White on #3C3C3C] Show or hide the schema [Gray on #3C3C3C]│[] [Magenta]│
+[Magenta]│[] [Gray on #3C3C3C]│[Yellow on #3C3C3C BOLD]s[White on #3C3C3C] Open the cluster's figures [Gray on #3C3C3C]│[] [Magenta]│
+[Magenta]│[] [Gray on #3C3C3C]│[White on #3C3C3C] [Gray on #3C3C3C]│[] [Magenta]│
+[Magenta]│[] [Gray on #3C3C3C]│[Yellow on #3C3C3C BOLD]tab / down / ctrl-n[White on #3C3C3C] Next suggestion [Gray on #3C3C3C]│[] [Magenta]│
+[Magenta]│[] [Gray on #3C3C3C]│[Yellow on #3C3C3C BOLD]shift-tab / up / ctrl-p[White on #3C3C3C] Previous suggestion [Gray on #3C3C3C]│[] [Magenta]│
+[Magenta]│[] [Gray on #3C3C3C]│[Yellow on #3C3C3C BOLD]enter[White on #3C3C3C] Accept the suggestion [Gray on #3C3C3C]│[] [Magenta]│
+[Magenta]│[] [Gray on #3C3C3C]│[Yellow on #3C3C3C BOLD]esc / ctrl-c[White on #3C3C3C] Close the suggestions [Gray on #3C3C3C]│[] [Magenta]│
+[Magenta]│[] [Gray on #3C3C3C]│[White on #3C3C3C] [Gray on #3C3C3C]│[] [Magenta]│
+[Magenta]│[] [Gray on #3C3C3C]│[Yellow on #3C3C3C BOLD]esc[White on #3C3C3C] Forget the keys pressed so far [Gray on #3C3C3C]│[] [Magenta]│
+[Magenta]└─[Gray on #3C3C3C]└─┘[Magenta]─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

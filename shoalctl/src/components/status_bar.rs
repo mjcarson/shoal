@@ -6,7 +6,7 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::Modifier,
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
@@ -17,6 +17,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::app::Mode;
 use crate::guard::Access;
 use crate::link::{Link, Tone};
+use crate::theme::{Role, Theme};
 
 /// What stands before each part of the bar after the mode
 const GAP: &str = "  ";
@@ -45,32 +46,29 @@ impl StatusBar {
         Self { access }
     }
 
-    /// The mode, and that the session is read-only if it is
+    /// The mode, as its badge says it, and that the session is read-only if it is
     ///
     /// # Arguments
     ///
     /// * `mode` - The current application mode
-    fn opening(&self, mode: Mode) -> Vec<Span<'static>> {
-        // determine the mode text and color
-        let (mode_text, mode_color) = match mode {
-            Mode::Normal => ("NORMAL", Color::Blue),
-            Mode::Insert => ("INSERT", Color::Green),
+    fn opening(&self, mode: Mode) -> [&'static str; 2] {
+        let badge = match mode {
+            Mode::Normal => " NORMAL ",
+            Mode::Insert => " INSERT ",
         };
-        // a session that can write is marked by its accent, over the mode's own colour
-        let accent = self.access.accent();
-        // build the mode indicator span with styling
-        let mode_span = Span::styled(
-            format!(" {} ", mode_text),
-            Style::default()
-                .fg(Color::Black)
-                .bg(accent.unwrap_or(mode_color))
-                .add_modifier(Modifier::BOLD),
-        );
-        let mut spans = vec![mode_span];
-        if accent.is_none() {
-            spans.push(Span::raw(" READ-ONLY"));
-        }
-        spans
+        [badge, if self.access.marked().is_none() { " READ-ONLY" } else { "" }]
+    }
+
+    /// What is behind the mode's name: what marks a session that can write, over the mode's own colour
+    ///
+    /// # Arguments
+    ///
+    /// * `mode` - The current application mode
+    fn badge(&self, mode: Mode) -> Role {
+        self.access.marked().unwrap_or(match mode {
+            Mode::Normal => Role::NormalMode,
+            Mode::Insert => Role::InsertMode,
+        })
     }
 
     /// The columns a selection's summary has beside the mode and the transfers
@@ -84,7 +82,7 @@ impl StatusBar {
     pub fn room(&self, width: u16, mode: Mode, set: Option<&str>, transfers: Option<&str>) -> usize {
         // each part is set apart from the one before it by the gap it is drawn after
         let said: usize = [set, transfers].into_iter().flatten().map(|said| GAP.width() + said.width()).sum();
-        let opening: usize = self.opening(mode).iter().map(Span::width).sum();
+        let opening: usize = self.opening(mode).iter().map(|said| said.width()).sum();
         usize::from(width).saturating_sub(opening + GAP.width() + said)
     }
 
@@ -109,14 +107,15 @@ impl StatusBar {
     ///
     /// * `link` - What the session is connected to
     /// * `left` - The columns
-    fn connection(link: &Link, left: usize) -> Option<Span<'static>> {
+    /// * `theme` - What it is drawn in
+    fn connection(link: &Link, left: usize, theme: &Theme) -> Option<Span<'static>> {
         let (said, tone) = link.said(Instant::now());
         // the longest there is room for, with the gap before it
         let fits = said.into_iter().find(|said| GAP.width() + said.width() <= left)?;
         let style = match tone {
-            Tone::Plain => Style::default().fg(Color::DarkGray),
-            Tone::Lost => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            Tone::Back => Style::default().fg(Color::Green),
+            Tone::Plain => theme.fg(Role::Muted),
+            Tone::Lost => theme.fg(Role::Error).add_modifier(Modifier::BOLD),
+            Tone::Back => theme.fg(Role::Success),
         };
         let before = left - fits.width();
         Some(Span::styled(format!("{}{fits}", " ".repeat(before)), style))
@@ -136,6 +135,7 @@ impl StatusBar {
     /// * `summary` - What the selected rows of the active tab come to, if any are
     /// * `transfers` - What to say of the downloads, uploads, deletes and exports that are running, if any is
     /// * `link` - What the session is connected to
+    /// * `theme` - What it is drawn in
     #[allow(clippy::too_many_arguments)]
     pub fn render(
         &self,
@@ -146,12 +146,17 @@ impl StatusBar {
         summary: Option<String>,
         transfers: Option<String>,
         link: &Link,
+        theme: &Theme,
     ) {
         // build the status line
-        let mut spans = self.opening(mode);
+        let [badge, read_only] = self.opening(mode);
+        let mut spans = vec![Span::styled(badge, theme.on(Role::OnBadge, self.badge(mode)).add_modifier(Modifier::BOLD))];
+        if !read_only.is_empty() {
+            spans.push(Span::raw(read_only));
+        }
         // how every statement is read is said beside the mode, since it holds in every tab
         if let Some(set) = set {
-            spans.push(Span::styled(format!("{GAP}{set}"), Style::default().fg(Color::Magenta)));
+            spans.push(Span::styled(format!("{GAP}{set}"), theme.fg(Role::Setting)));
         }
         // the summary goes before the transfers, since it was made to fit beside the transfers but for the rows it says it is of
         if let Some(summary) = summary {
@@ -159,17 +164,17 @@ impl StatusBar {
         }
         // the transfers go on in every tab, so they are said in every tab
         if let Some(transfers) = transfers {
-            spans.push(Span::styled(format!("{GAP}{transfers}"), Style::default().fg(Color::Cyan)));
+            spans.push(Span::styled(format!("{GAP}{transfers}"), theme.fg(Role::Transfer)));
         }
         // the connection holds in every tab too, and has what room the rest leave
         let taken: usize = spans.iter().map(Span::width).sum();
-        spans.extend(Self::connection(link, usize::from(area.width).saturating_sub(taken)));
+        spans.extend(Self::connection(link, usize::from(area.width).saturating_sub(taken), theme));
         let status_line = Line::from(spans);
         // build the paragraph widget
         let status = Paragraph::new(status_line).block(
             Block::default()
                 .borders(Borders::TOP)
-                .border_style(Style::default().fg(self.access.accent().unwrap_or(Color::DarkGray))),
+                .border_style(theme.fg(self.access.marked().unwrap_or(Role::Border))),
         );
         // render the status bar
         frame.render_widget(status, area);
@@ -194,7 +199,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, 2)).expect("a terminal in memory");
         let bar = StatusBar::new(Access::default());
         let summary = summary.map(str::to_owned);
-        let draw = |frame: &mut Frame| bar.render(frame, frame.area(), Mode::Normal, None, summary, None, link);
+        let draw = |frame: &mut Frame| bar.render(frame, frame.area(), Mode::Normal, None, summary, None, link, &Theme::default());
         terminal.draw(draw).expect("it draws");
         (0..width).map(|x| terminal.backend().buffer()[(x, 1)].symbol()).collect()
     }

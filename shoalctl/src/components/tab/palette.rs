@@ -7,7 +7,7 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Style},
+    style::Style,
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
 };
@@ -17,12 +17,13 @@ use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
 
 use super::grid::{cut, pad};
-use super::history_search::{CHOSEN, NARROWEST, ROWS, fitted};
+use super::history_search::{NARROWEST, ROWS, fitted};
 use super::{QueryError, Statement, TypedText};
 use crate::components::sidebar::Opened;
 use crate::history::ranked;
 use crate::keymap::{Action, Context};
 use crate::saved::{Read, SavedQuery};
+use crate::theme::{Role, Theme};
 
 /// The rows the palette takes beside those of its entries: its borders, what is typed, and what is said of the one under the cursor
 const AROUND: usize = 4;
@@ -294,7 +295,8 @@ impl Palette {
     /// * `frame` - The frame to draw on
     /// * `query` - Where the query box is
     /// * `keys` - The keys to name
-    pub fn draw(&mut self, frame: &mut Frame, query: Rect, keys: &PaletteKeys) {
+    /// * `theme` - What it is drawn in
+    pub fn draw(&mut self, frame: &mut Frame, query: Rect, keys: &PaletteKeys, theme: &Theme) {
         // as tall as what it found, as far as the screen goes
         let under = Rect { y: query.bottom(), height: frame.area().bottom().saturating_sub(query.bottom()), ..query };
         let rows = self.found.len().clamp(1, ROWS).min(usize::from(under.height).saturating_sub(AROUND));
@@ -304,26 +306,26 @@ impl Palette {
         // the title says which saved queries are not among what was found, and why
         let failed: String = self.problems.iter().map(|why| format!(", {why}")).collect();
         let title = format!(" Actions, tables and saved queries ({} found{failed}) ", self.found.len());
-        let border = if self.problems.is_empty() { Color::Cyan } else { Color::Red };
+        let border = if self.problems.is_empty() { Role::Focus } else { Role::Error };
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(border))
+            .border_style(theme.fg(border))
             .title(cut(&title, false, usize::from(area.width).saturating_sub(2)));
         let inner = block.inner(area);
         let width = usize::from(inner.width);
-        let dim = Style::default().fg(Color::DarkGray);
+        let dim = theme.fg(Role::Muted);
         let mut lines = vec![Line::from(vec![Span::styled(PROMPT, dim), Span::raw(self.typed.text().to_owned())])];
         // what is said of each starts in one column, as wide as the widest that is drawn
         let shown: Vec<_> = self.found.iter().enumerate().skip(self.top).take(rows).collect();
         let widest = shown.iter().map(|(_, at)| self.all[**at].said().width()).max().unwrap_or(0);
-        lines.extend(shown.into_iter().map(|(at, place)| self.row(&self.all[*place], at == self.cursor, width, widest)));
+        lines.extend(shown.into_iter().map(|(at, place)| self.row(&self.all[*place], at == self.cursor, width, widest, theme)));
         // with none to show, the row there is says so
         if self.found.is_empty() {
             let none = if self.reading { "nothing yet, the saved queries are being read..." } else { "nothing matches this" };
             lines.push(Line::styled(none, dim));
         }
-        let (foot, colour) = self.foot(keys);
-        lines.push(Line::styled(cut(&foot, false, width), Style::default().fg(colour)));
+        let (foot, role) = self.foot(keys);
+        lines.push(Line::styled(cut(&foot, false, width), theme.fg(role)));
         frame.render_widget(Clear, area);
         frame.render_widget(Paragraph::new(lines).block(block), area);
         // the cursor is where the next character goes, or at the edge once that is past it
@@ -334,13 +336,13 @@ impl Palette {
         }
     }
 
-    /// Say what choosing the entry under the cursor does, or why it does nothing, and the colour to say it in
+    /// Say what choosing the entry under the cursor does, or why it does nothing, and what it is said as
     ///
     /// # Arguments
     ///
     /// * `keys` - The keys to name
-    fn foot(&self, keys: &PaletteKeys) -> (String, Color) {
-        let Some(entry) = self.entry() else { return (String::new(), Color::DarkGray) };
+    fn foot(&self, keys: &PaletteKeys) -> (String, Role) {
+        let Some(entry) = self.entry() else { return (String::new(), Role::Muted) };
         // with no key bound to choose by, what it is is said alone
         let offer = |does: &str| keys.choose.as_ref().map(|key| format!("{key} {does}")).unwrap_or_default();
         let said = match &entry.kind {
@@ -351,21 +353,21 @@ impl Palette {
                     Some(Reach::QueryBox) => offer("does it, going to the query box"),
                     None => {
                         let homes: Vec<_> = homes.iter().map(|context| context.name()).collect();
-                        return (format!("not from here: `{}` is of {}", action.name(), homes.join(", ")), Color::Yellow);
+                        return (format!("not from here: `{}` is of {}", action.name(), homes.join(", ")), Role::Warning);
                     }
                 };
                 // the name is what a config binds it by
                 format!("{does} (`{}`)", action.name())
             }
             Kind::Schema { opened, .. } => format!("{} {}", offer("runs"), opened.query),
-            Kind::Saved(_, Some(why)) => return (format!("broken, and will not run: {why}"), Color::Red),
+            Kind::Saved(_, Some(why)) => return (format!("broken, and will not run: {why}"), Role::Error),
             // a write takes a second key to be sent
             Kind::Saved(saved, None) => {
                 let does = if parser::is_write(&saved.query) { "previews" } else { "runs" };
                 format!("{} {}", offer(does), saved.query)
             }
         };
-        (said.trim_start().to_owned(), Color::DarkGray)
+        (said.trim_start().to_owned(), Role::Muted)
     }
 
     /// Draw one entry as a line: what it is called with what matched in bold, and what is said of it
@@ -376,20 +378,21 @@ impl Palette {
     /// * `chosen` - Whether the cursor is on it
     /// * `width` - The columns there are
     /// * `widest` - The columns what is said is drawn in
-    fn row(&self, entry: &Entry, chosen: bool, width: usize, widest: usize) -> Line<'static> {
+    /// * `theme` - What it is drawn in
+    fn row(&self, entry: &Entry, chosen: bool, width: usize, widest: usize, theme: &Theme) -> Line<'static> {
         let said = format!("  {}", pad(entry.said(), widest, false));
         // what it is called goes first where there is no room for both
         let said = if width >= NARROWEST + said.width() { said } else { String::new() };
         let base = match (chosen, entry.idle()) {
-            (true, _) => CHOSEN,
-            (false, true) => Style::default().fg(Color::DarkGray),
+            (true, _) => theme.on(Role::Text, Role::Chosen),
+            (false, true) => theme.fg(Role::Muted),
             (false, false) => Style::default(),
         };
-        let mut spans = fitted(self.typed.text(), &entry.text, width - said.width(), base);
+        let mut spans = fitted(self.typed.text(), &entry.text, width - said.width(), base, theme);
         let colour = match (&entry.kind, chosen) {
-            (Kind::Saved(_, Some(_)), _) => base.fg(Color::Red),
+            (Kind::Saved(_, Some(_)), _) => base.fg(theme.colour(Role::Error)),
             (_, true) => base,
-            (_, false) => base.fg(Color::DarkGray),
+            (_, false) => base.fg(theme.colour(Role::Muted)),
         };
         spans.push(Span::styled(said, colour));
         Line::from(spans)

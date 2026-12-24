@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White] [DarkGray]│
+[DarkGray]└─┘
+[Magenta]┌Results─┐┌Row #─┐
+[Magenta]│[DarkGray]# │ [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [DarkGray] │ [Cyan BOLD]score[DarkGray] [Magenta]││[Cyan BOLD]id [] [White]#[DarkGray] u# partition[Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Heat [DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] [Magenta]││[Cyan BOLD]title [] [White]Ronin[DarkGray] String filter[Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Stale[DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] [Magenta]││[Black on Cyan]overview[] {[DarkGray] String update[Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Alien[DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] [Magenta]││[Cyan BOLD] [] [Cyan]"cut"[]: [Green]"final"[], [Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Ronin[DarkGray] │ [Black on Cyan]{"cut": "final", "minutes": # "tags"…[DarkGray] │ [White] #[DarkGray] [Magenta]││[Cyan BOLD] [] [Cyan]"minutes"[]: [Yellow]#[], [Magenta]│
+[Magenta]│[Yellow]the rows loaded sorted here by tagline[DarkGray] · # rows[] [Magenta]││[Cyan BOLD] [] [Cyan]"tags"[]: [ [Magenta]│
+[Magenta]│[] [Magenta]││[Cyan BOLD] [] [Magenta]true[], [Magenta]│
+[Magenta]│[] [Magenta]││[Cyan BOLD] [] [Magenta]null[] [Magenta]│
+[Magenta]│[] [Magenta]││[Cyan BOLD] [] ] [Magenta]│
+[Magenta]│[] [Magenta]││[Cyan BOLD] [] } [Magenta]│
+[Magenta]│[] [Magenta]││[Cyan BOLD]score [] [White]#[DarkGray] u# update[Magenta]│
+[Magenta]│[] [Magenta]││[Cyan BOLD]tagline [] [DarkGray ITALIC]NULL[DarkGray] String? update[Magenta]│
+[Magenta]│[] [Magenta]││[Cyan BOLD]runtime [] [White]#[DarkGray] u#[Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[] [Magenta]│
+[Magenta]│[] [Magenta]││[DarkGray]# lines[] [Magenta]│
+[Magenta]└─┘└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

@@ -6,7 +6,6 @@
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph},
 };
@@ -17,6 +16,7 @@ use super::grid::cut;
 use super::{TypedText, cut_start};
 use crate::keymap::Action;
 use crate::saved::{Files, Kept, SavedQuery, Whose};
+use crate::theme::{Role, Theme};
 
 /// The keys the prompt names, as the user has them bound
 #[derive(Debug, Clone, Default)]
@@ -149,7 +149,8 @@ impl SavePrompt {
     /// * `query` - Where the query box is
     /// * `files` - Where queries are saved
     /// * `keys` - The keys to name
-    pub fn draw(&self, frame: &mut Frame, query: Rect, files: &Files, keys: &SaveKeys) {
+    /// * `theme` - What it is drawn in
+    pub fn draw(&self, frame: &mut Frame, query: Rect, files: &Files, keys: &SaveKeys, theme: &Theme) {
         let under = frame.area().bottom().saturating_sub(query.bottom());
         let area = Rect { y: query.bottom(), height: under.min(5), ..query };
         let title = match self.whose {
@@ -158,16 +159,16 @@ impl SavePrompt {
         };
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(Color::Cyan))
+            .border_style(theme.fg(Role::Focus))
             .title(cut(title, false, usize::from(area.width).saturating_sub(2)));
         let inner = block.inner(area);
         let width = usize::from(inner.width);
-        let grey = Style::default().fg(Color::DarkGray);
+        let grey = theme.fg(Role::Muted);
         // a path's end says more than its start, where there is not room for both
         let at = |said: &str, path: &str| format!("{said}{}", cut_start(path, width.saturating_sub(said.width())));
         let place = match files.place(self.whose) {
-            Ok(path) => (at("in ", &path.display().to_string()), Color::DarkGray),
-            Err(why) => (format!("it cannot be saved here: {why}"), Color::Red),
+            Ok(path) => (at("in ", &path.display().to_string()), Role::Muted),
+            Err(why) => (format!("it cannot be saved here: {why}"), Role::Error),
         };
         // what came of it takes the place of where it goes and the keys
         let enter = keys.keep.as_deref().unwrap_or("saving it");
@@ -178,20 +179,20 @@ impl SavePrompt {
             }),
             None => format!("{enter} saves it"),
         };
-        let ((first, colour), (second, under)) = match &self.said {
-            Said::Nothing => (place, (offers, Color::DarkGray)),
-            Said::Saving(_) => (place, ("saving it...".to_owned(), Color::DarkGray)),
+        let ((first, role), (second, under)) = match &self.said {
+            Said::Nothing => (place, (offers, Role::Muted)),
+            Said::Saving(_) => (place, ("saving it...".to_owned(), Role::Muted)),
             Said::Taken(query) => (
-                (format!("this name is taken by {query}"), Color::Yellow),
-                (format!("{enter} again replaces it"), Color::Yellow),
+                (format!("this name is taken by {query}"), Role::Warning),
+                (format!("{enter} again replaces it"), Role::Warning),
             ),
-            Said::Failed(why) => ((format!("not saved: {why}"), Color::Red), (offers, Color::DarkGray)),
-            Said::Saved(path) => ((at("saved in ", path), Color::Green), (String::new(), Color::DarkGray)),
+            Said::Failed(why) => ((format!("not saved: {why}"), Role::Error), (offers, Role::Muted)),
+            Said::Saved(path) => ((at("saved in ", path), Role::Success), (String::new(), Role::Muted)),
         };
         let lines = vec![
             Line::from(vec![Span::styled("name: ", grey), Span::raw(self.name.text().to_owned())]),
-            Line::styled(cut(&first, false, width), Style::default().fg(colour)),
-            Line::styled(cut(&second, false, width), Style::default().fg(under)),
+            Line::styled(cut(&first, false, width), theme.fg(role)),
+            Line::styled(cut(&second, false, width), theme.fg(under)),
         ];
         frame.render_widget(Clear, area);
         frame.render_widget(Paragraph::new(lines).block(block), area);

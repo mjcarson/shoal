@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] ¯\_(ツ()_/¯ [] [Black on Green BOLD] + [] │
+[]└─┘
+[Cyan]┌[Cyan BOLD] Query [Cyan]─┐
+[Cyan]│[White]SOURCE '/tmp/shoalctl-screens-#/script/films.shql' [Cyan]│
+[Cyan]└─┘
+[Magenta]┌Preview─┐
+[Magenta]│[White]--- preview: Enter submits, Esc forgets --- [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White]/tmp/shoalctl-screens-#/script/films.shql has # statements, # of which write: they run in order [Magenta]│
+[Magenta]│[White]it stops at the first that fails, and what ran before that stays done [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White]line # [Magenta]│
+[Magenta]│[White]INSERT INTO Film (id, title, overview, score, runtime) VALUES (# 'Alien', 'x', # #) IF NOT EXISTS [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White]line # [Magenta]│
+[Magenta]│[White]INSERT INTO Film (id, title, overview, score, runtime) VALUES (# 'Alien', 'x', # #) IF NOT EXISTS [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]│[White] [Magenta]│
+[Magenta]└─┘
+[Magenta]─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

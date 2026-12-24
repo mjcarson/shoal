@@ -18,6 +18,7 @@ use shoal::traits::QuerySupport;
 use shoal::{ShoalProjection, ShoalUnsortedTable};
 use shoalctl::components::{Shape, TabContent, TabState};
 use shoalctl::keymap::{Action, Context, Keymap, Resolved};
+use shoalctl::theme::Theme;
 use std::sync::atomic::Ordering;
 
 /// Where a film was made, which debug text no literal reads writes it as
@@ -100,7 +101,7 @@ fn draw(state: &mut TabState<DetailDbClient>, size: (u16, u16)) -> Buffer {
     let mut terminal = Terminal::new(TestBackend::new(size.0, size.1)).expect("failed to build a terminal");
     let active = state.active;
     terminal
-        .draw(|frame| TabContent::new().render(frame, Rect::new(0, 0, size.0, size.1), state.tabs.get_mut(active)))
+        .draw(|frame| TabContent::new().render(frame, Rect::new(0, 0, size.0, size.1), state.tabs.get_mut(active), &Theme::default()))
         .expect("failed to draw the results");
     terminal.backend().buffer().clone()
 }
