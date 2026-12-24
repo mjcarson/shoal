@@ -279,6 +279,34 @@ fn threads_cpu() -> std::collections::BTreeMap<String, u64> {
     by_name
 }
 
+/// The minor faults the node's shards' threads have taken since they started, summed: glommio names them
+/// `unnamed-` and a number, and each thread's `stat` counts its own
+/// ([O232](../../docs/src/appendix/optimizations.md#o232-a-resident-kibibyte-scan-in-partitions-at-the-largest-page-still-costs-its-encode-steps-more-than-in-rows))
+fn shards_minor_faults() -> u64 {
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else {
+        return 0;
+    };
+    let mut faults = 0;
+    for task in tasks.flatten() {
+        let path = task.path();
+        // a thread that ended between the listing and the reads is skipped
+        let (Ok(name), Ok(stat)) =
+            (std::fs::read_to_string(path.join("comm")), std::fs::read_to_string(path.join("stat")))
+        else {
+            continue;
+        };
+        // only the shards' threads count
+        if !name.starts_with("unnamed-") {
+            continue;
+        }
+        // its minor faults, the eighth field past its name, whose parentheses may hold anything
+        if let Some((_, past_name)) = stat.rsplit_once(')') {
+            faults += past_name.split_whitespace().nth(7).and_then(|field| field.parse::<u64>().ok()).unwrap_or(0);
+        }
+    }
+    faults
+}
+
 /// What one run of a way of reading the table cost its node: its wall time, and the own cpu of each
 /// part of its pages, every shard's summed, in nanoseconds
 #[derive(Debug, Clone, Copy, Default)]
@@ -599,9 +627,10 @@ async fn body_run(
     // the scan as its way asks it
     let ask = if partitions { ItemScan::new().partitions() } else { ItemScan::new() };
     let before = walks(pool);
-    // every thread's time on its cpu, the node's executors' and the client's alike (O177), and the run's
-    // start on the clock a profile's samples are stamped with (O206)
+    // every thread's time on its cpu, the node's executors' and the client's alike (O177), the shards'
+    // minor faults (O232), and the run's start on the clock a profile's samples are stamped with (O206)
     let threads_before = threads_cpu();
+    let faults_before = shards_minor_faults();
     let started_mono = monotonic_ns();
     let started = Instant::now();
     let mut builder = client.scan(ask);
@@ -618,6 +647,7 @@ async fn body_run(
     // and its end on that clock, so a profile puts each sample in the run that took it
     let ended_mono = monotonic_ns();
     let threads = threads_cpu_between(&threads_before, &threads_cpu());
+    let faults = shards_minor_faults().saturating_sub(faults_before);
     // the node's executors are the shards' threads, its connection's writer among them; every other
     // thread is the client's, the test's own and its runtime's workers
     let cpu: u64 = threads.iter().filter(|(name, _)| name.starts_with("unnamed-")).map(|(_, nanos)| nanos).sum();
@@ -645,6 +675,7 @@ async fn body_run(
         "longest_frame": stats.longest_frame,
         "shards_cpu_ns": cpu,
         "client_cpu_ns": client_cpu,
+        "shards_minor_faults": faults,
         "threads_cpu_ns": threads,
         "steps_cpu_ns": steps(&after) - steps(&before),
         "merge_cpu_ns": now.merge_cpu_ns - was.merge_cpu_ns,
@@ -704,10 +735,10 @@ async fn until_archived(client: &Shoal<ExecDbClient>, pool: &ShoalPool<ExecDb>) 
 /// unsorted items of a kibibyte, M24's shape, and of 64 bytes, each table scanned whole through the
 /// client in rows at the largest page, and in partitions at a page's default bounds and at the
 /// largest, resident and then archived. Each run's wall time, its pages and bytes, the node's shard
-/// thread's cpu, which its connection's writer runs on too, its pages' steps, merges and tasks, and
-/// its reads, three runs a way, a JSON line each. A measurement, not a check: run it on a quiet host
-/// in release, its storage on a filesystem that reads directly, its shard placed by the physical
-/// cores it keeps off. `SHOAL_O175_ROWS` sets the rows of each table (200,000), for a quick run, and
+/// thread's cpu, which its connection's writer runs on too, and its minor faults (O232), its pages'
+/// steps, merges and tasks, and its reads, three runs a way, a JSON line each. A measurement, not a
+/// check: run it on a quiet host in release, its storage on a filesystem that reads directly, its
+/// shard placed by the physical cores it keeps off. `SHOAL_O175_ROWS` sets the rows of each table (200,000), for a quick run, and
 /// `SHOAL_SCAN_CPU_ALLOCATOR=mimalloc` runs it on the node's allocator rather than the system's. Each line
 /// names its allocator and its run's start and end on the monotonic clock, for a profile (O206), and the
 /// clock its pages' parts were read by: their polls' wall unless `SHOAL_EXACT_POLL_CPU=1` asks for their
