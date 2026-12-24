@@ -878,7 +878,7 @@ mod tests {
             flat_rows.extend_from_slice(&root);
             flat_rows.extend_from_slice(&PADDING[..padding_of(root_len)]);
             rows.heads.push(head);
-            rows.roots.push(root);
+            rows.roots.push(super::super::kept_roots::KeptRoot::from(root));
             rows.len += (CHUNK_HEAD_LEN + root_len + padding_of(root_len)) as u64;
         }
         let mut rows_range = rows.into_range(None, None);

@@ -52,6 +52,7 @@ use tracing::{event, instrument, Level};
 
 pub mod aggregate;
 pub mod body;
+pub mod kept_roots;
 pub mod listing;
 pub mod ordered;
 mod reads;

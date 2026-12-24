@@ -67,7 +67,7 @@ const STEP_COPY_CLASSES: usize =
 /// # Arguments
 ///
 /// * `class` - The class, below [`STEP_COPY_CLASSES`]
-const fn class_room(class: usize) -> usize {
+pub(super) const fn class_room(class: usize) -> usize {
     // the least room is its own class; every other is a quarter step past the doubling below it
     if class == 0 {
         return STEP_COPY_LEAST;
@@ -81,7 +81,7 @@ const fn class_room(class: usize) -> usize {
 /// # Arguments
 ///
 /// * `bytes` - The room the copy asks for
-fn class_holding(bytes: usize) -> Option<usize> {
+pub(super) fn class_holding(bytes: usize) -> Option<usize> {
     // past the most a thread keeps, no class holds it
     if bytes > STEP_COPY_KEPT_MOST {
         return None;
@@ -119,8 +119,9 @@ fn class_held(room: usize) -> Option<usize> {
 }
 
 /// The room a thread keeps for its encode steps' copies: emptied buffers, filed by the size class each
-/// holds (O202)
-struct KeptCopies {
+/// holds (O202), and since O230 the room a thread keeps for its pages' chunk roots
+/// ([`super::kept_roots`]) within the same bounds
+pub(super) struct KeptCopies {
     /// Each class's emptied buffers, each with the class's room at least
     classes: [Vec<AlignedVec>; STEP_COPY_CLASSES],
     /// The room every kept buffer holds, together
@@ -129,7 +130,7 @@ struct KeptCopies {
 
 impl KeptCopies {
     /// A thread's room before it kept any
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         KeptCopies {
             classes: [const { Vec::new() }; STEP_COPY_CLASSES],
             bytes: 0,
@@ -141,7 +142,7 @@ impl KeptCopies {
     /// # Arguments
     ///
     /// * `class` - The class
-    fn take(&mut self, class: usize) -> Option<AlignedVec> {
+    pub(super) fn take(&mut self, class: usize) -> Option<AlignedVec> {
         // the last kept, so the room most recently used is used again
         let taken = self.classes[class].pop()?;
         self.bytes -= taken.capacity();
@@ -154,7 +155,7 @@ impl KeptCopies {
     /// # Arguments
     ///
     /// * `buffer` - The emptied buffer
-    fn keep(&mut self, buffer: AlignedVec) -> Option<AlignedVec> {
+    pub(super) fn keep(&mut self, buffer: AlignedVec) -> Option<AlignedVec> {
         // a buffer past the most a thread keeps, or smaller than the least class, is not kept
         let room = buffer.capacity();
         let Some(class) = class_held(room).filter(|_| room <= STEP_COPY_KEPT_MOST) else {
@@ -167,6 +168,13 @@ impl KeptCopies {
         self.bytes += room;
         self.classes[class].push(buffer);
         None
+    }
+
+    /// How many emptied buffers it keeps, and their room together, for a test
+    #[cfg(test)]
+    pub(super) fn held(&self) -> (usize, usize) {
+        // every class's buffers, and the running count of their room
+        (self.classes.iter().map(Vec::len).sum(), self.bytes)
     }
 }
 

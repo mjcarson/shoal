@@ -32,6 +32,12 @@
 //! ([O177](../../../../../docs/src/appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page)).
 //! Its root is serialized from what it gathered where it lies ([`RowsRef`]), into a buffer reserved at the root's
 //! size in line, and the vectors it gathered into are emptied and gathered into again by the next chunk.
+//!
+//! **A chunk's root is written into room its shard's thread keeps, and given back to it from whichever thread drops
+//! it** ([O230](../../../../../docs/src/appendix/optimizations.md#o230-a-paced-scans-shards-still-purge-what-its-pages-free-outside-its-encode-steps)).
+//! A page's answer is written and dropped by its connection's shard, most often another thread, after a wait a scan
+//! paced to its link makes past the allocator's purge delay; a root kept in use between pages leaves nothing of it
+//! empty for a purge to find ([`KeptRoot`]).
 
 use std::sync::Arc;
 
@@ -42,6 +48,7 @@ use rkyv::util::AlignedVec;
 use rkyv::vec::{ArchivedVec, VecResolver};
 use rkyv::{Archive, Place, Serialize};
 
+use super::kept_roots::KeptRoot;
 use super::spec::HeldSpec;
 use super::{WalkedKind, WalkedPartition};
 use crate::server::budget::{Budget, Permit, Shed, DRAW_WAIT};
@@ -74,8 +81,8 @@ static PADDING: [u8; 16] = [0u8; 16];
 pub struct RowsBody {
     /// Each chunk's head, encoded
     pub(super) heads: Vec<[u8; CHUNK_HEAD_LEN]>,
-    /// Each chunk's root, a get's answer of some rows
-    pub(super) roots: Vec<AlignedVec>,
+    /// Each chunk's root, a get's answer of some rows, in room its shard's thread keeps (O230)
+    pub(super) roots: Vec<KeptRoot>,
     /// The body's bytes, heads and padding included
     pub(super) len: u64,
     /// The rows it hands out
@@ -216,11 +223,13 @@ impl RowsBody {
         let held = super::body::AnswerHolds::of(self.drawn, owed, held_by);
         // every head and padding laid out for the roots' lengths, then each root moved in whole
         // ([O175](../../../../../docs/src/appendix/optimizations.md#o175-a-body-in-partitions-allocates-twice-a-partition-and-its-frames-are-cut-by-a-search-from-its-first-part))
-        let gaps = super::body::gaps_of(&self.heads, self.roots.iter().map(AlignedVec::len));
+        let gaps = super::body::gaps_of(&self.heads, self.roots.iter().map(KeptRoot::len));
+        // each root shared with the range whole, so whichever thread drops the range gives its room back to the
+        // thread that kept it (O230)
         let roots = self
             .roots
             .into_iter()
-            .map(|body| crate::shared::protocol::peer::chunk::ChunkBytes::Framed { body, at: 0 });
+            .map(|root| crate::shared::protocol::peer::chunk::ChunkBytes::Shared(bytes::Bytes::from_owner(root)));
         super::body::range_of(gaps, self.heads.len(), roots, held)
     }
 
@@ -478,20 +487,23 @@ impl<'a, P: Rearchive> Gathering<'a, P> {
             + padding
     }
 
-    /// Serialize the chunk as its root, a get's answer of its rows, from where they lie and into a buffer reserved
-    /// at the root's size in line
-    /// ([O177](../../../../../docs/src/appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page))
+    /// Serialize the chunk as its root, a get's answer of its rows, from where they lie and into room reserved at
+    /// least at the root's size in line
+    /// ([O177](../../../../../docs/src/appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page)),
+    /// room its thread kept from a root before it where there is any
+    /// ([O230](../../../../../docs/src/appendix/optimizations.md#o230-a-paced-scans-shards-still-purge-what-its-pages-free-outside-its-encode-steps))
     ///
     /// # Errors
     ///
     /// Fails if a row cannot be serialized.
-    fn serialize(&self) -> Result<AlignedVec, rkyv::rancor::Error>
+    fn serialize(&self) -> Result<KeptRoot, rkyv::rancor::Error>
     where
         for<'b> P: Serialize<RootSerializer<'b>>,
     {
-        // the buffer reserved before anything is written, so a root of rows held in line is never grown
-        let reserved = AlignedVec::with_capacity(self.inline_bytes());
-        rkyv::api::high::to_bytes_in::<_, rkyv::rancor::Error>(&RowsRef { chunk: self }, reserved)
+        // the room reserved before anything is written, so a root of rows held in line is never grown, and taken
+        // from its thread's kept room where it can be
+        let reserved = KeptRoot::with_room(self.inline_bytes());
+        reserved.write(|buffer| rkyv::api::high::to_bytes_in::<_, rkyv::rancor::Error>(&RowsRef { chunk: self }, buffer))
     }
 }
 
@@ -923,8 +935,8 @@ pub(super) fn held_bytes(root: u64) -> u64 {
 
 /// A chunk made and about to be placed into a page's body: its root, and what its head says of it
 pub(super) struct Chunk<'a> {
-    /// Its root, serialized
-    pub root: AlignedVec,
+    /// Its root, serialized, in room its shard's thread keeps where it was written into it (O230)
+    pub root: KeptRoot,
     /// The rows in it
     pub count: usize,
     /// The partitions its rows came from, in order
@@ -1025,7 +1037,7 @@ impl RowsBody {
 
 #[cfg(test)]
 mod tests {
-    use super::{held_bytes, Chunk, Found, Gathering, RowsBody};
+    use super::{held_bytes, Chunk, Found, Gathering, KeptRoot, RowsBody};
     use crate::server::budget::Budget;
     use crate::shared::protocol::scan::{padding_of, ChunkKind, CHUNK_HEAD_LEN};
     use crate::shared::responses::{GetRows, RowGroup};
@@ -1098,9 +1110,10 @@ mod tests {
     }
 
     /// A chunk gathered into the vectors a chunk before it left behind asks the allocator for nothing, and its root,
-    /// its rows held in line, asks for its own buffer once and is never grown (O177)
+    /// its rows held in line, is written into room its thread kept from a root before it and is never grown (O177,
+    /// O230)
     #[test]
-    fn a_warmed_chunk_allocates_only_its_root() {
+    fn a_warmed_chunk_allocates_nothing() {
         // a thousand short rows where they lie, ten a partition
         let rows: Vec<String> = (0..1_000).map(|at| format!("r{at}")).collect();
         let archive = archive_of(&rows);
@@ -1119,9 +1132,14 @@ mod tests {
         let ((), gathered) = crate::server::alloc_count::allocations_of(|| gather(&mut chunk, lies));
         assert_eq!(gathered, 0, "a warmed chunk's rows allocated {gathered} times");
         let (root, made) = crate::server::alloc_count::allocations_of(|| chunk.serialize().expect("a chunk serializes"));
-        assert_eq!(made, 1, "a warmed chunk's serialization allocated {made} times, its root once");
-        // reserved at its size in line, its padding at most to spare
-        assert!(root.capacity() >= root.len() && root.capacity() < root.len() + 16, "{} of {}", root.len(), root.capacity());
+        assert_eq!(made, 0, "a warmed chunk's serialization allocated {made} times, its root in kept room none (O230)");
+        // its room at least its size in line, a kept class's quarter step and its padding at most to spare
+        assert!(
+            root.capacity() >= root.len() && root.capacity() <= (root.len() + 16) * 5 / 4,
+            "{} of {}",
+            root.len(),
+            root.capacity()
+        );
         // the bytes a get of the same rows makes
         let owned = GetRows { rows: rows.clone(), groups: chunk.groups.clone() };
         assert_eq!(root.as_slice(), rkyv::to_bytes::<rkyv::rancor::Error>(&owned).expect("serializes").as_slice());
@@ -1140,7 +1158,7 @@ mod tests {
         root.extend_from_slice(&vec![1u8; bytes]);
         let count = groups.iter().map(|group| group.len as usize).sum();
         Chunk {
-            root,
+            root: KeptRoot::from(root),
             count,
             groups,
             through,

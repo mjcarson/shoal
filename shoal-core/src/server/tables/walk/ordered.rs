@@ -317,8 +317,9 @@ impl OrderedChunks {
         crate::server::faults::stretch_chunk_place();
         let (root, count) = self.serialize()?;
         serialized(root.len() as u64);
+        // an ordered page's root is not kept by its thread: only a page in rows is (O230)
         let placed = Chunk {
-            root,
+            root: super::kept_roots::KeptRoot::from(root),
             count,
             groups: &self.groups,
             through: None,

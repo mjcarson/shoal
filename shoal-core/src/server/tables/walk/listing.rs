@@ -221,9 +221,9 @@ async fn flush(
     // the entries let go before the chunk is placed, which may wait for room and yield a step
     let GetRows { rows, groups } = got;
     drop(rows);
-    // placed into the body as a chunk of entries
+    // placed into the body as a chunk of entries, its root not kept by its thread: only a page in rows is (O230)
     let placed = Chunk {
-        root,
+        root: super::kept_roots::KeptRoot::from(root),
         count,
         groups: &groups,
         through,
