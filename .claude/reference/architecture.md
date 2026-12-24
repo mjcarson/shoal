@@ -224,7 +224,7 @@ go through `shoal`.**
     as its page ends (since [O202](docs/src/appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps)
     an encode step's copies too, `StepCopy`: **a kept copy is emptied before it is written again, and kept only by
     the thread it came from**, at most 4 MiB a thread and no buffer past a step's 64 KiB; one leaving in a
-    connection's frames leaves its thread's keeping, `RecordBytes::into_chunk`), the delta's values are `Rc<Change>` a copy shares, and **a scan's start copies the delta and
+    connection's frames leaves its thread's keeping, `RecordBytes::into_chunk`; since [O230](docs/src/appendix/optimizations.md#o230-a-paced-scans-shards-still-purge-what-its-pages-free-outside-its-encode-steps) a page in rows' chunk roots too, `KeptRoot`: **a kept root goes back, emptied, to the room of the thread that made it, from whichever thread drops it**, under that room's lock, a refused one freed after the lock is let go, and **a root is reserved at what its rows hold where they lie, up to a step's bytes (`Gathering::root_room`), never at its size in line alone**, or rkyv grows it a doubling at a time into a class no root asks for and its room fills and refuses), the delta's values are `Rc<Change>` a copy shares, and **a scan's start copies the delta and
     takes the runs, its cursors made at its first read over the runs as they stood at its start**, never later.
     Since [F134](docs/src/features/walked-records-uncopied.md) every walk's archive read fills a buffer of the
     heap's (`read_run_shared`, `read_record_shared`) and a record whose every row is live is handed out where

@@ -756,6 +756,11 @@ scan handed out every row once, no cell operation failed, and both hosts matched
 - **The shards still purge, half as often as before**, and above the unpaced scan's 21.1 [9.0, 23.4] a second: what
   a paced page frees outside its encode steps, filed as
   [O230](../../appendix/optimizations.md#o230-a-paced-scans-shards-still-purge-what-its-pages-free-outside-its-encode-steps).
+  ~~Open~~ Applied on 2026-12-24 ([the record](../../../../shoal-spike-scan/results/o230/README.md)): it was a page in
+  rows' chunk roots, freed on the connection's shard after the paced write, now kept by their shard's thread. On titan,
+  at a deployed node's allocator setting, a paced scan's shards called `madvise(MADV_DONTNEED)` 6.2 [5.5, 8.1] times a
+  second against 35.2 [33.1, 37.0] before, under the unpaced scan's 12.6 [9.2, 13.8], and faulted 189 [183, 198] times
+  against 2,301 [2,257, 2,403].
 - **The cell saw nothing move**, and no node evicted for the room kept: every resident set stayed near 2 GiB of 6.
 
 So the purge's part of O180's remainder is gone from the steps. The softirq part, TCP's pacing timer's sends on a

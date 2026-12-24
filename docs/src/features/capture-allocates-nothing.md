@@ -102,6 +102,8 @@ semantics need, in a buffer that is already there.
   [O202](../appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps) (2026-12-13) a
   planned partition's encode step writes its copies into room its thread keeps too (`StepCopy`), given
   back when its page is done with them, so a warmed step asks the allocator for none of them. Since
+  [O230](../appendix/optimizations.md#o230-a-paced-scans-shards-still-purge-what-its-pages-free-outside-its-encode-steps) (2026-12-24) a page in rows writes each chunk's root into room
+  its thread keeps as well (`KeptRoot`), given back to that room by whichever thread drops the page's answer. Since
   [O205](../appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions) a scan page's capture step also encodes its small tablets' planned partitions after its
   captures: their copies in the same room, each tablet's answers in a deque its thread keeps (`HeldAnswers`),
   and their keys and answers in its shard's own scratch.

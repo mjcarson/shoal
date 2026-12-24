@@ -71,7 +71,9 @@ M24's exit harness with sides (`m24-exit-lab.sh`, `PACE_ONLY=1`, `AB_ORDER="A B"
   - So something its pages free outside its encode steps still lies empty past the delay. Candidates are the rows
     path's chunks, made fresh for each page and freed on the connection's shard after the paced write. Nothing
     traced them.
-  - Filed as [O230](../../../docs/src/appendix/optimizations.md#o230-a-paced-scans-shards-still-purge-what-its-pages-free-outside-its-encode-steps).
+  - Filed as [O230](../../../docs/src/appendix/optimizations.md#o230-a-paced-scans-shards-still-purge-what-its-pages-free-outside-its-encode-steps),
+    applied on 2026-12-24 ([its record](../o230/README.md)): a page in rows' chunk roots, now kept by their shard's
+    thread, after which a paced scan's shards purge and fault less than beside an unpaced one.
 - **The room kept is small.**
   - No node evicted or checked its floor over any scan.
   - Every resident set stayed near 2 GiB of its 6, B's no higher than A's.

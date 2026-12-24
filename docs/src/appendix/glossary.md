@@ -487,6 +487,14 @@ fold over pieces and the page's encoder, reads it where it lies. A resident reco
 load's validation the same way (`SharedRecord`). A `Look` is a table's view of a record through what was kept
 ([O173](optimizations.md#o173-a-record-is-validated-up-to-three-times-on-a-page-that-cuts-it)).
 
+**Kept root** (scan page) — A chunk's root a page in rows writes into room its shard's thread keeps (`KeptRoot`,
+[O230](optimizations.md#o230-a-paced-scans-shards-still-purge-what-its-pages-free-outside-its-encode-steps)): the smallest emptied buffer of its class or above that the thread
+kept, reserved at what its rows hold where they lie up to a step's bytes (`Gathering::root_room`), and given back to
+that thread's room, emptied, by whichever thread drops it, most often its connection's shard once its page is written.
+A thread keeps at most 4 MiB of roots and none past a step's 64 KiB, as it keeps for its encode steps' copies
+(`StepCopy`, [O202](optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps)), whose room
+only its own thread gives back to.
+
 **Kept records** (scan page) — The verified records a scan page's walks read on past their own tablets, each in a
 buffer of its own with the permits that cover exactly its bytes, kept by the page between its walks
 (`KeptRecords`). A walk is handed only its own tablet's, and takes one only where its own view names that very place,

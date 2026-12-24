@@ -467,7 +467,9 @@ It is kept apart as decided with the user, and its box is green. The purge's par
 [O202](../../appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps), ~~optional, any time~~
 applied on 2026-12-13: an encode step's copies drawn from room its shard keeps. On titan a paced scan's long encode
 steps fell to a tenth and every row's step cost a quarter less; what its shards still purge is
-[O230](../../appendix/optimizations.md#o230-a-paced-scans-shards-still-purge-what-its-pages-free-outside-its-encode-steps).
+[O230](../../appendix/optimizations.md#o230-a-paced-scans-shards-still-purge-what-its-pages-free-outside-its-encode-steps),
+~~optional, any time~~ applied on 2026-12-24: a page in rows' chunk roots kept by their shard's thread, after which a
+paced scan's shards purge and fault less often than beside an unpaced one.
 
 ```reef
 focus = "m24steps"

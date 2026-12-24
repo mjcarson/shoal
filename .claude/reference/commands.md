@@ -2397,7 +2397,7 @@ SHOAL_O177_DIR=/optane/o177 SHOAL_O177_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 
 # chunk gathering into the vectors the last left; a page in partitions read into rows once (into_projected); shoalctl's
 # scan view kept to 10,000 rows, each drawn once (ScanView::push_page). Its rows (scan_copies failing on the tree
 # before, 4.01 allocations a row in partitions against 2.01 in rows; --nocapture prints both)
-cargo test -p shoal-core --lib -- a_chunks_root_is_a_gets_answer_of_its_rows a_warmed_chunk_allocates_only_its_root
+cargo test -p shoal-core --lib -- a_chunks_root_is_a_gets_answer_of_its_rows a_warmed_chunk_allocates_nothing   # a_warmed_chunk_allocates_only_its_root until O230
 cargo test -p shoal --test scan_copies -- --nocapture
 cargo test -p shoalctl --test scan_view
 # item 480 (2026-12-03): a tab's view past 65,535 lines scrolled back and never reached its end; its row, failing on
@@ -2888,6 +2888,26 @@ MERGE_HOLD_NODE_MEMORY=4GiB NAME=pressed SIDES=d100,b50 ROUNDS=2 \
 # since 2026-12-19 every unit shoaladm renders sets MIMALLOC_PURGE_BUDGET=50 (the user's "deploy at 50 µs"), so side A's
 # "today's unit" carries the budget: an A/B against none names AB_A_ENV="MIMALLOC_PURGE_BUDGET=0" (0 is mimalloc's own purge)
 reef test -p shoaladm --lib deploy::unit   # every_unit_spends_its_allocators_purges_from_a_budget
+# O230, a chunk's root written into room its shard's thread keeps (2026-12-24, KeptRoot, walk/kept_roots.rs). Its harness:
+# M24's exit harness in its pace sweep at a deployed node's allocator setting (ALLOC=node: MIMALLOC_PURGE_BUDGET=50 and
+# MIMALLOC_GENERIC_COLLECT=1000000 beside the purge delay), and an arm traced by o230-frees.bt (freestrace=1): a page
+# retired by its own thread's free, a block freed across threads, a page handed back to its segment, each by stack and
+# block size, on the shards' cpus. Its stacks need frame pointers (RUSTFLAGS_EXTRA="-C force-frame-pointers=yes" and
+# CFLAGS=-fno-omit-frame-pointer); its arm's purge counts are not read. Each lab's settings are a sourced env.sh:
+# target/lab/o230 (the attribution at 7aa7b930, two rounds), target/lab/o230-fpb (side B traced, one round) and
+# target/lab/o230-ab (A b682c74d, B 44fa9d44, four rounds, one codegen unit), each worktree with glommio, openraft,
+# base2histogram and libmimalloc-sys linked beside it. fetch copies JSON alone, so each capture's .alloc, .perf and .frees
+# go to OUT/captures by hand; the reports are copied back beside the record. The record is
+# shoal-spike-scan/results/o230/README.md, its predictions o230/predictions.md
+reef test -p shoal-core --lib -- tables::walk::kept_roots a_warmed_chunk_allocates_nothing a_chunk_of_rows_held_out_of_line
+. target/lab/o230-ab/env.sh
+sh shoal-spike-scan/results/m24-exit-lab.sh snapshot
+BUILD=$AB_A sh shoal-spike-scan/results/m24-exit-lab.sh build; BUILD=$AB_B sh shoal-spike-scan/results/m24-exit-lab.sh build
+sh shoal-spike-scan/results/m24-exit-lab.sh check
+QUICK=1 sh shoal-spike-scan/results/m24-exit-lab.sh start    # then fetch, and move $LAB/captures aside
+sh shoal-spike-scan/results/m24-exit-lab.sh start            # then status, stop, fetch, verify
+python3 -I shoal-spike-scan/results/o230/lab-report.py $OUT/arms.json > shoal-spike-scan/results/o230/ab-lab-report.md
+python3 -I shoal-spike-scan/results/o230/frees-report.py $OUT/captures p25f none > shoal-spike-scan/results/o230/ab-frees-report.md
 ```
 
 ## 13. Other stores' S3 endpoints and the store comparison

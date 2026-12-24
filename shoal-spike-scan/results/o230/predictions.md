@@ -47,7 +47,7 @@ beside a scan of them in rows from europa:
    So few such pages are handed back. The roots that empty pages are those the connection's shard read itself and
    freed after its paced write, retired by a free whose stack is the writer's drop of a range.
 4. **Across threads the roots lead.** The bytes freed across threads beside `p25f` are led by the writer's drop of a
-   range (`RangeParts`, `ChunkBytes`), at about four in five of a scan's chunk roots, the shards but the
+   range ([`RangeParts`](code:shoal-core/src/server/objects/range.rs::RangeParts), [`ChunkBytes`](code:shoal-proto/src/shared/protocol/peer/chunk.rs::ChunkBytes)), at about four in five of a scan's chunk roots, the shards but the
    connection's own.
 
 ## How each is read
@@ -82,7 +82,7 @@ the record is [README.md](README.md)):
 4. **Held.** 22.4 of the 24.4 MiB a second freed across threads beside `p25f` was the writer's drop of a range
    (`drop_glue<RangeParts>` in `client_tx_relay`), at the roots' block size.
 
-The gate opened, and step 3 was built: 535863a2, `KeptRoot` (`shoal-core/src/server/tables/walk/kept_roots.rs`).
+The gate opened, and step 3 was built: 535863a2, [`KeptRoot`](code:shoal-core/src/server/tables/walk/kept_roots.rs::KeptRoot) (`shoal-core/src/server/tables/walk/kept_roots.rs`).
 
 **Side B moved to 44fa9d44 before any round.** The A/B's first quick pass (`target/lab/o230-ab/captures-quick-535863a2`)
 found 535863a2's side still freeing the roots' block size across threads as side A did. One round of 535863a2
@@ -91,7 +91,7 @@ reserved at its size in line, which counts only its rows' archived shapes, so a 
 held out of line asked for a few kibibytes. rkyv grew it a doubling at a time to 64 KiB (75 MiB of pages retired a
 second), and it went home filed under the step's class, which no root asked for again. A thread's room filled to
 its bound and refused every root after it. 44fa9d44 reserves a root at what its rows hold, up to a step's bytes
-(`Gathering::root_room`), and takes the smallest kept room that holds it. Its quick pass emptied none of that
+([`Gathering::root_room`](code:shoal-core/src/server/tables/walk/rows.rs::Gathering::root_room)), and takes the smallest kept room that holds it. Its quick pass emptied none of that
 block size. The predictions below were written for 535863a2 and stand for 44fa9d44 unchanged.
 
 ## The A/B
@@ -109,7 +109,7 @@ stacks not), and the control, the cell alone.
    B's `none` range. That is O230's criterion 1.
 2. **The roots' block size stops emptying.** In `p25f`, side B's 65,536 B emptied back to its segments falls below
    2 MiB a second, from A's 18 or more, and its 65,536 B freed across threads below 2 MiB a second, from A's 19 or
-   more. A root goes home through `KeptRoot`'s drop and frees nothing; what is left of that block size is a root a
+   more. A root goes home through [`KeptRoot`](code:shoal-core/src/server/tables/walk/kept_roots.rs::KeptRoot)'s drop and frees nothing; what is left of that block size is a root a
    thread's room refused or one its serializer grew past a step.
 3. **Nothing else moves.** No node evicts, and B's paced peak resident set is no more than A's and five shards' new
    kept room (4 MiB a shard, 20 MiB). The cell's read p99 beside the paced scan is not above A's. The scan's seconds
@@ -119,3 +119,22 @@ stacks not), and the control, the cell alone.
 
 - 1 and 3: `lab-report.py` over the run's `arms.json`, its criteria 1 to 3.
 - 2: `frees-report.py`'s tables by block size, side against side (`frees-report.py <captures> p25f none`).
+
+## The run's result (2026-12-24)
+
+Four rounds, 02:14 to 05:17 UTC, every scan whole, no cell operation failed, and both hosts identical to their
+snapshots after (`../../../../shoal-benchmarks/shoal-spike-scan/results/o230/ab`; [ab-lab-report.md](ab-lab-report.md),
+[ab-frees-report.md](ab-frees-report.md)):
+
+1. **Held.** B's `p25` `MADV_DONTNEED` a second 6.2 [5.5, 8.1], from A's 35.2 [33.1, 37.0], under B's `none`
+   12.6 [9.2, 13.8]. Its faults a second 189 [183, 198], from A's 2,301 [2,257, 2,403], under B's `none` 244 [213,
+   275] rather than within it, as predicted. Criterion 1 is met.
+2. **Held.** In `p25f` side B emptied none of the 65,536 B block size back to its segments, from A's 17.7 [17.4,
+   18.3] MiB a second, and freed none of it across threads, from A's 24.6 [23.6, 25.0]. Everything B freed across
+   threads came to 2.05 MiB a second, from A's 27.6.
+3. **Held.** No node evicted. B's paced peak was 1,994 [1,987, 2,002] MiB against A's 1,992 [1,987, 1,998], and its
+   median resident set 1,984 against 1,980. The cell's read p99 beside the paced scan was 926 [876, 1,325] µs against
+   A's 1,014 [961, 1,343]. The scan took 33.3 s on both sides.
+
+Not predicted: B's unpaced scan faults a third as often as A's (244 [213, 275] against 827 [515, 1,458], disjoint),
+and its shards' system calls past 100 µs beside the paced scan fell from 10.85 a second to 0.05.
