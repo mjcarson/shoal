@@ -553,4 +553,118 @@ mod tests {
             println!("| {named} | u64 | {line:.2} | {looked:.2} | {built:.2} |");
         }
     }
+
+    /// A row as a resident partition holds it: its title an allocation of its own apart from the rest of
+    /// the row
+    /// ([O234](../../../docs/src/appendix/optimizations.md#o234-a-string-filters-lookup-costs-a-resident-row-about-four-times-what-it-costs-in-isolation))
+    struct ResidentRow {
+        /// The row's key
+        id: u64,
+        /// Its kind, one of a hundred
+        kind: u32,
+        /// Its title, an allocation of its own, which a lookup reads to hash it
+        title: String,
+        /// Its body, so a row has a size
+        body: String,
+    }
+
+    /// Time a line search and a lookup of some titles over resident rows, in the order a scan reads them,
+    /// as ns a row, each the median of five runs
+    ///
+    /// # Arguments
+    ///
+    /// * `values` - The filter's titles
+    /// * `rows` - The rows, in the order a scan reads them
+    fn resident_costs(values: &[String], rows: &[&ResidentRow]) -> (f64, f64) {
+        let count = rows.len() as f64;
+        let mut line = Vec::new();
+        let mut looked = Vec::new();
+        // the lookup built once, as a scan's page builds it
+        let lookup = Lookup::new(values).expect("a lookup");
+        for _ in 0..5 {
+            // the derive's line search, over every row's own title
+            let started = Instant::now();
+            let kept = rows
+                .iter()
+                .filter(|row| values.iter().any(|value| &row.title == value))
+                .count();
+            line.push(started.elapsed().as_nanos() as f64 / count);
+            std::hint::black_box(kept);
+            // and the lookup, over every row's own title
+            let started = Instant::now();
+            let kept = rows
+                .iter()
+                .filter(|row| lookup.holds(values, &row.title))
+                .count();
+            looked.push(started.elapsed().as_nanos() as f64 / count);
+            std::hint::black_box(kept);
+        }
+        (median(line), median(looked))
+    }
+
+    /// What a filter's line search and its lookup cost a resident row, by how many titles it names, of
+    /// the rows' length and of a length they lack
+    /// ([O234](../../../docs/src/appendix/optimizations.md#o234-a-string-filters-lookup-costs-a-resident-row-about-four-times-what-it-costs-in-isolation)):
+    /// the rows as a resident scan holds them, each boxed with its title an allocation apart from it, read
+    /// in a scattered order, so a lookup's hash reads bytes a line search passes over by their length. The
+    /// figures `String`'s `LISTED_MOST` is set from since O234. A measurement, not a check: run it in
+    /// release on a quiet cpu.
+    ///
+    /// `taskset -c 8 cargo test --release -p shoal-proto --lib -- --ignored --nocapture what_a_resident_lookup_costs`
+    #[test]
+    #[ignore = "a measurement of what a filter's lookup costs a resident row, printed rather than judged"]
+    fn what_a_resident_lookup_costs() {
+        // the rows, and a prime stride their count is no multiple of, which reads every row once in a
+        // scattered order
+        const ROWS: usize = 200_000;
+        const STRIDE: usize = 7_919;
+        assert_ne!(ROWS % STRIDE, 0, "the stride reads every row once");
+        // every title allocated first, in id order, so each lies apart from its row, as mimalloc's size
+        // classes keep a node's: `item 100000` to `item 299999`, eleven bytes each
+        let titles: Vec<String> = (0..ROWS as u64)
+            .map(|at| format!("item {}", 100_000 + at))
+            .collect();
+        // then every row in id order, boxed with its body, its title moved in and its bytes left where
+        // they lie
+        let rows: Vec<Box<ResidentRow>> = titles
+            .into_iter()
+            .zip(100_000u64..)
+            .map(|(title, id)| {
+                // truncation cannot happen: the remainder is under a hundred
+                #[allow(clippy::cast_possible_truncation)]
+                let kind = (id % 100) as u32;
+                Box::new(ResidentRow {
+                    id,
+                    kind,
+                    title,
+                    body: "i".repeat(64),
+                })
+            })
+            .collect();
+        // read in a scattered order, as a scan reads a table's partitions by their hash
+        let scattered: Vec<&ResidentRow> = (0..ROWS).map(|at| &*rows[at * STRIDE % ROWS]).collect();
+        // every row's own fields read once, so none of them is built for nothing
+        let held: u64 = scattered
+            .iter()
+            .map(|row| row.id + u64::from(row.kind) + row.body.len() as u64)
+            .sum();
+        std::hint::black_box(held);
+        println!("| values | titles | line, ns a row | lookup, ns a row |");
+        println!("| --- | --- | --- | --- |");
+        for named in [1usize, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32, 256, 3_000] {
+            // titles of the rows' eleven bytes, none of which a row holds, so a line search compares every
+            // one's bytes
+            let of_rows: Vec<String> = (0..named as u64)
+                .map(|id| format!("item {}", 300_000 + id))
+                .collect();
+            let (line, looked) = resident_costs(&of_rows, &scattered);
+            println!("| {named} | of the rows' length | {line:.2} | {looked:.2} |");
+            // titles of twelve bytes, a length no row has, so a line search compares only their lengths
+            let lacked: Vec<String> = (0..named as u64)
+                .map(|id| format!("item {}", 3_000_000 + id))
+                .collect();
+            let (line, looked) = resident_costs(&lacked, &scattered);
+            println!("| {named} | of a length the rows lack | {line:.2} | {looked:.2} |");
+        }
+    }
 }

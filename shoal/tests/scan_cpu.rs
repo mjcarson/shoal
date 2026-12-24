@@ -192,7 +192,33 @@ pub struct Event {
     pub body: String,
 }
 
-/// A schema of the items, and since O188 the events beside them
+/// A title of a type the derive does not know by name, so a filter of it is always searched in a line
+/// ([O234](../../docs/src/appendix/optimizations.md#o234-a-string-filters-lookup-costs-a-resident-row-about-four-times-what-it-costs-in-isolation))
+pub type LineTitle = String;
+
+/// An item laid out as an [`Item`] is, its title of a type the derive never looks up, so a filter of its
+/// titles is searched in a line however many it names: the line search's cost in place, beside the
+/// items' lookup
+/// ([O234](../../docs/src/appendix/optimizations.md#o234-a-string-filters-lookup-costs-a-resident-row-about-four-times-what-it-costs-in-isolation))
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, Eq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "ExecDb")]
+pub struct LineItem {
+    /// The partition key
+    #[shoal(partition)]
+    pub id: u64,
+    /// One of a hundred kinds, as an item's
+    #[shoal(filter, aggregate)]
+    pub kind: u32,
+    /// Its title, an alias of a `String`, which a filter searches in a line
+    #[shoal(filter)]
+    pub title: LineTitle,
+    /// Some bytes, so a row has a size
+    pub body: String,
+}
+
+/// A schema of the items, since O188 the events beside them, and since O234 the items' twin whose titles
+/// are searched in a line
 #[db]
 pub struct ExecDb {
     /// The table the scans read
@@ -200,6 +226,8 @@ pub struct ExecDb {
     pub items: PersistentUnsortedTable<Item, FileSystem>,
     /// Many rows a partition, which O188's harness scans beside the items (O188)
     pub events: PersistentSortedTable<Event, FileSystem>,
+    /// The items' twin, which O234's harness fills alone (O234)
+    pub line_items: PersistentUnsortedTable<LineItem, FileSystem>,
 }
 
 /// An item of a kind its id gives, a hundred kinds in turn
@@ -1944,5 +1972,247 @@ async fn what_a_merge_costs() -> Result<(), TestError> {
         pool.exit()?;
         drop(client);
     }
+    Ok(())
+}
+
+/// The lengths of the titles no row holds that one of O234's filters names
+/// ([O234](../../docs/src/appendix/optimizations.md#o234-a-string-filters-lookup-costs-a-resident-row-about-four-times-what-it-costs-in-isolation))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TitleShape {
+    /// Titles of eleven and ten bytes in turn, the lengths nearly every row's title has, so a lookup's
+    /// lengths let nearly every row through to its hash
+    RowsLengths,
+    /// Titles of twelve bytes, a length no row's title has
+    LengthsLacked,
+}
+
+impl TitleShape {
+    /// The shape's name in a run's JSON line
+    fn name(self) -> &'static str {
+        // each by the lengths its absent titles take
+        match self {
+            TitleShape::RowsLengths => "rows' lengths",
+            TitleShape::LengthsLacked => "lengths lacked",
+        }
+    }
+}
+
+/// Which of O234's twin tables a way scans
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TitleTable {
+    /// The items, whose titles a filter looks up past its cut-over
+    Items,
+    /// The line items, whose titles a filter always searches in a line
+    LineItems,
+}
+
+impl TitleTable {
+    /// The table's name in a run's JSON line
+    fn name(self) -> &'static str {
+        // each by how its filter of titles is matched
+        match self {
+            TitleTable::Items => "items",
+            TitleTable::LineItems => "line items",
+        }
+    }
+}
+
+/// How many titles O234's filters name: 3, which every build searches in a line, and counts past O207's
+/// cut-over of 4
+const TITLE_COUNTS: [usize; 5] = [3, 5, 10, 20, 30];
+
+/// The titles one of O234's filters names: the three titles the table holds that O207's filters of titles
+/// alone name, then titles no row holds, of the rows' lengths or of a length they lack
+///
+/// # Arguments
+///
+/// * `shape` - The lengths of the titles no row holds
+/// * `named` - How many titles the filter names
+/// * `count` - The rows the table holds
+fn titles_of_shape(shape: TitleShape, named: usize, count: u64) -> Vec<String> {
+    // the held titles, one in a hundred from the kind, as `spec_filter` names them
+    let held = (u64::from(SPEC_KIND)..count)
+        .step_by(100)
+        .take(SPEC_HELD_TITLES)
+        .map(|id| format!("item {id}"));
+    // then titles no row holds
+    let absent = (0u64..).map(move |at| match shape {
+        // eleven bytes past the table's last item, and ten no item's title takes, in turn
+        TitleShape::RowsLengths if at % 2 == 0 => format!("item {}", count + at),
+        TitleShape::RowsLengths => format!("itemx{at:05}"),
+        // twelve bytes, past every item's
+        TitleShape::LengthsLacked => format!("item {}", 2_000_000 + at),
+    });
+    held.chain(absent).take(named).collect()
+}
+
+/// A line item twin to an item: the same key, kind, title and body
+///
+/// # Arguments
+///
+/// * `item` - The item
+fn line_item_of(item: &Item) -> LineItem {
+    LineItem {
+        id: item.id,
+        kind: item.kind,
+        title: item.title.clone(),
+        body: item.body.clone(),
+    }
+}
+
+/// Write line items through the client, a bundle at a time, as `insert_items` writes items
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `rows` - The line items
+async fn insert_line_items(client: &Shoal<ExecDbClient>, rows: &[LineItem]) -> Result<(), TestError> {
+    for chunk in rows.chunks(500) {
+        let mut bundle = client.query();
+        for row in chunk {
+            bundle = bundle.add(row.clone());
+        }
+        let mut answers = client.send(bundle).await?;
+        while let Some(answer) = answers.next().await? {
+            assert!(answer.error().is_none(), "a write failed");
+        }
+    }
+    Ok(())
+}
+
+/// Scan one of O234's twin tables whole by a filter of titles alone through the client, over its
+/// connection to the node, and say what the run cost the node, as one JSON line
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `pool` - The node
+/// * `labels` - The table, the shape of its titles, how many it names, and the run's number
+/// * `count` - The rows the table holds
+async fn title_run(
+    client: &Shoal<ExecDbClient>,
+    pool: &ShoalPool<ExecDb>,
+    labels: (TitleTable, TitleShape, usize, usize),
+    count: u64,
+) -> Result<serde_json::Value, TestError> {
+    let (table, shape, named, run) = labels;
+    let titles = titles_of_shape(shape, named, count);
+    // the rows it keeps: the items its titles name, an item's title its id's
+    let kept = titles
+        .iter()
+        .filter(|title| {
+            title
+                .strip_prefix("item ")
+                .and_then(|id| id.parse::<u64>().ok())
+                .is_some_and(|id| id < count)
+        })
+        .count() as u64;
+    // the scan its table asks, built before the run so it times only the scan
+    let (items_ask, line_ask) = match table {
+        TitleTable::Items => (Some(ItemScan::new().filters(ItemFilter { kind: None, title: Some(titles) })), None),
+        TitleTable::LineItems => (
+            None,
+            Some(LineItemScan::new().filters(LineItemFilter { kind: None, title: Some(titles) })),
+        ),
+    };
+    let before = walks(pool);
+    let cpu_before = shards_cpu();
+    let started = Instant::now();
+    // every row the filter keeps, handed out a page at a time
+    let read = match (items_ask, line_ask) {
+        (Some(ask), _) => rows_of!(client.scan(ask).start().await?),
+        (None, Some(ask)) => rows_of!(client.scan(ask).start().await?),
+        (None, None) => unreachable!("every table asks a scan"),
+    };
+    let took = started.elapsed();
+    let cpu = shards_cpu().saturating_sub(cpu_before);
+    let after = walks(pool);
+    assert_eq!(read, kept, "{} by {named} titles of the {} kept {read} rows", table.name(), shape.name());
+    // the scan class's own figures, the later less the earlier
+    let (was, now) = (&before.scan, &after.scan);
+    let steps = |figures: &ScanFigures| figures.scan.captures.all.cpu_ns + figures.scan.encodes.all.cpu_ns;
+    Ok(serde_json::json!({
+        "way": format!("{}, {named} titles, {}", table.name(), shape.name()),
+        "table": table.name(),
+        "shape": shape.name(),
+        "titles": named,
+        "run": run,
+        "allocator": allocator_name(),
+        "seconds": took.as_secs_f64(),
+        "rows": read,
+        "pages": after.client.answered - before.client.answered,
+        "walks": now.pages - was.pages,
+        "resident": now.resident - was.resident,
+        "reads": now.reads - was.reads,
+        "shards_cpu_ns": cpu,
+        "steps_cpu_ns": steps(&after) - steps(&before),
+        "task_cpu_ns": now.task_cpu_ns - was.task_cpu_ns,
+    }))
+}
+
+/// What a filter of titles alone costs a resident scan looked up, against the same filter searched in a
+/// line
+/// ([O234](../../docs/src/appendix/optimizations.md#o234-a-string-filters-lookup-costs-a-resident-row-about-four-times-what-it-costs-in-isolation)):
+/// unsorted items of 64 bytes, one a partition, on one shard, and the same rows again as line items,
+/// whose titles are of a type the derive never looks up. Each table is scanned whole in rows at a page's
+/// default bounds by 3, 5, 10, 20 and 30 titles alone: the three O207's filters of titles alone name,
+/// which every way keeps, then titles no row holds, of the rows' lengths (eleven and ten bytes in turn)
+/// or of a length they lack (twelve). By 3 titles both tables search in a line, so the two are held to
+/// costing alike; past the items' cut-over the items look their titles up and the line items search.
+///
+/// Each run's wall time, its pages and the node's shard thread's cpu, three runs a way taken in turn, a
+/// JSON line each. A measurement, not a check: run it on a quiet host in release, its shard placed by
+/// the physical cores it keeps off. `SHOAL_O234_ROWS` sets each table's rows (200,000), for a quick run,
+/// and `SHOAL_SCAN_CPU_ALLOCATOR=mimalloc` runs it on the node's allocator rather than the system's
+///
+/// `SHOAL_SCAN_CPU_ALLOCATOR=mimalloc SHOAL_O234_DIR=/optane/o234 SHOAL_O234_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal --test scan_cpu -- --ignored --nocapture --exact what_a_title_lookup_costs`
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement of what a filter of titles costs looked up and searched, printed rather than judged"]
+async fn what_a_title_lookup_costs() -> Result<(), TestError> {
+    // each table's rows, and the physical cores the shard keeps off: a taskset places only the client's
+    // threads
+    let count: u64 = std::env::var("SHOAL_O234_ROWS")
+        .ok()
+        .and_then(|rows| rows.parse().ok())
+        .unwrap_or(200_000);
+    let exclude: Vec<usize> = std::env::var("SHOAL_O234_EXCLUDE_CORES")
+        .map(|list| list.split(',').filter_map(|core| core.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    // a node of its own, under the directory named or cargo's own
+    let temp_dir = match std::env::var("SHOAL_O234_DIR") {
+        Ok(dir) => {
+            std::fs::create_dir_all(&dir)?;
+            tempfile::TempDir::new_in(dir)?
+        }
+        Err(_) => utils::test_dir(),
+    };
+    // one shard with room for both tables' rows resident
+    let mut conf = utils::build_single_shard_config(&temp_dir);
+    conf.resources.memory = 2 << 30;
+    conf.resources.exclude_cores.clone_from(&exclude);
+    // the cores named, or else cores nothing else pins, said where (item 472)
+    utils::place_timing(&mut conf);
+    let (client, pool) = start(conf).await?;
+    utils::report_placement(pool.shard_cpus());
+    // the items, then their twins, the same rows in the same order
+    let rows: Vec<Item> = (0..count).map(|id| sized_item(id, 64)).collect();
+    insert_items(&client, &rows).await?;
+    let lines: Vec<LineItem> = rows.iter().map(line_item_of).collect();
+    drop(rows);
+    insert_line_items(&client, &lines).await?;
+    drop(lines);
+    // every way once a run, taken in turn, three runs
+    for run in 0..3 {
+        for named in TITLE_COUNTS {
+            for shape in [TitleShape::RowsLengths, TitleShape::LengthsLacked] {
+                for table in [TitleTable::Items, TitleTable::LineItems] {
+                    let line = title_run(&client, &pool, (table, shape, named, run), count).await?;
+                    println!("{line}");
+                }
+            }
+        }
+    }
+    pool.exit()?;
+    drop(client);
     Ok(())
 }
