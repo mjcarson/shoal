@@ -74,6 +74,18 @@ pace 81 µs and Bulk 102 MiB a second; beside Bulk unpaced 149 µs and 2.2 GiB a
 depth 4, Bulk at idle, 128 µs and 581 MiB a second, the gate contended 49% of the time. It is not a guide: its
 files were a sixteenth of the run's, and it ran once. It informed predictions 2 and 4.
 
+*Noted after leg 2's quick pass, before any full round (2026-12-24).* The quick pass ran every arm once for a second
+on titan's and hyperion's 970 EVOs and disks. Two things changed how the leg is run; no prediction is changed:
+- **A 970 EVO's WAL runs back to back.** A 16 KiB write and its `fdatasync` took about 3.3 ms at the median and
+  6.2 ms at p99, so the WAL's one writer reached about 300 syncs a second, not the 600 asked, and the drive was
+  flushing throughout. Every Standard read waited behind its flushes, about 1.5 ms at the median even at 100 a
+  second alone, and the gate was contended the whole of every arm. X44's 500 to 675 flushes a second were two
+  shards' WALs, each as busy. The run keeps one writer at 600 a second, which is a drive that never stops flushing.
+- **Standard with no WAL.** So the gate is priced where it can open, each SSD round adds Standard at 1,000 a second
+  with no WAL beside it: alone, beside today's pace, beside Bulk unpaced, and under the gate at every hold and
+  depths of 1, 4 and 16. A round runs the WAL's arms straight after its warm-up, the order reversed and the two parts
+  swapped every second round.
+
 ## Predictions
 
 ### Leg 2, a device

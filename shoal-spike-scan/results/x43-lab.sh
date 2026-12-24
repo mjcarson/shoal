@@ -21,7 +21,9 @@
 #     cell) beside every arm with a Standard stream; Standard at 100, 1,000 and 10,000 a second, each alone, beside
 #     today's pace, beside Bulk unpaced and beside the gate at every hold of 0.5 to 20 ms and depth of 1 to 16; then
 #     Bulk alone unpaced, at today's pace and under the gate. The round opens with the WAL alone for 100 s, past a
-#     970 EVO's change of flush (Resolved #351), so every arm finds its drive loaded.
+#     970 EVO's change of flush (Resolved #351), so every arm finds its drive loaded. Then Standard at 1,000 a second
+#     with no WAL, alone, beside today's pace, beside Bulk unpaced and under the gate at every hold and depths of 1, 4
+#     and 16: a 970 EVO's flushes hold its WAL near 300 syncs a second back to back, and its gate shut throughout.
 #   - a disk's: no WAL, since every lab layout keeps the WAL on an SSD; Standard at 10, 40 and 100 a second, since
 #     a disk serves 150 to 200 random reads a second, with the same Bulk arms, and Bulk unpaced and at today's pace
 #     at `ioprio` idle under its `mq-deadline`.
@@ -228,42 +230,62 @@ cmd_check() {
 # ---------------------------------------------------------------------------------------------
 # the device's leg
 
-# a kind's arms for a round, one a line, every second round reversed after its warm-up
+# a kind's arms for a round, one a line: those beside a WAL after its warm-up, then those with none; every second
+# round each part reversed and the parts swapped, so a WAL's arms always follow its warm-up
 arms_of() {
     ar_kind=$1; ar_round=$2
     ar_time="secs=$ARM_SECS warm=$ARM_WARM"
     if [ "$ar_kind" = disk ]; then ar_rates="10 40 100"; ar_wal=""; else ar_rates="100 1000 10000"; ar_wal="wal=600 wal_bytes=16384"; fi
-    [ -n "$ar_wal" ] && echo "tag=warm-wal $ar_wal secs=$WAL_WARM warm=0"
-    {
-        if [ -n "${PRIO_ONLY:-}" ]; then
-            for r in $ar_rates; do
+    ar_order=cat; [ $((ar_round % 2)) -eq 0 ] && ar_order=tac
+    # the arms beside the WAL, on an SSD, or every Standard arm on a disk
+    ar_first=$(
+        for r in $ar_rates; do
+            if [ -n "${PRIO_ONLY:-}" ]; then
                 echo "tag=p$r-alone std=$r $ar_wal $ar_time"
                 echo "tag=p$r-unpaced-idle std=$r $ar_wal bulk=unpaced bulk_prio=24576 $ar_time"
                 echo "tag=p$r-pace-idle std=$r $ar_wal bulk=pace bulk_prio=24576 $ar_time"
                 for cell in $CELLS; do
                     echo "tag=p$r-g${cell%,*}-d${cell#*,}-idle std=$r $ar_wal bulk=gate hold_us=${cell%,*} depth=${cell#*,} bulk_prio=24576 $ar_time"
                 done
+                continue
+            fi
+            echo "tag=s$r-alone std=$r $ar_wal $ar_time"
+            echo "tag=s$r-pace std=$r $ar_wal bulk=pace $ar_time"
+            echo "tag=s$r-unpaced std=$r $ar_wal bulk=unpaced $ar_time"
+            for hold in 500 1000 2000 5000 10000 20000; do
+                for depth in 1 2 4 8 16; do
+                    echo "tag=s$r-g$hold-d$depth std=$r $ar_wal bulk=gate hold_us=$hold depth=$depth $ar_time"
+                done
             done
-        else
-            for r in $ar_rates; do
-                echo "tag=s$r-alone std=$r $ar_wal $ar_time"
-                echo "tag=s$r-pace std=$r $ar_wal bulk=pace $ar_time"
-                echo "tag=s$r-unpaced std=$r $ar_wal bulk=unpaced $ar_time"
+            if [ "$ar_kind" = disk ]; then
+                echo "tag=s$r-unpaced-idle std=$r bulk=unpaced bulk_prio=24576 $ar_time"
+                echo "tag=s$r-pace-idle std=$r bulk=pace bulk_prio=24576 $ar_time"
+            fi
+        done | $ar_order
+    )
+    # an SSD's reads at 1,000 a second with no WAL beside them, where the gate can open between them, and Bulk alone
+    ar_second=$(
+        if [ -z "${PRIO_ONLY:-}" ]; then
+            if [ "$ar_kind" != disk ]; then
+                echo "tag=n1000-alone std=1000 $ar_time"
+                echo "tag=n1000-pace std=1000 bulk=pace $ar_time"
+                echo "tag=n1000-unpaced std=1000 bulk=unpaced $ar_time"
                 for hold in 500 1000 2000 5000 10000 20000; do
-                    for depth in 1 2 4 8 16; do
-                        echo "tag=s$r-g$hold-d$depth std=$r $ar_wal bulk=gate hold_us=$hold depth=$depth $ar_time"
+                    for depth in 1 4 16; do
+                        echo "tag=n1000-g$hold-d$depth std=1000 bulk=gate hold_us=$hold depth=$depth $ar_time"
                     done
                 done
-                if [ "$ar_kind" = disk ]; then
-                    echo "tag=s$r-unpaced-idle std=$r bulk=unpaced bulk_prio=24576 $ar_time"
-                    echo "tag=s$r-pace-idle std=$r bulk=pace bulk_prio=24576 $ar_time"
-                fi
-            done
+            fi
             echo "tag=bulk-unpaced bulk=unpaced $ar_time"
             echo "tag=bulk-pace bulk=pace $ar_time"
             echo "tag=bulk-gate bulk=gate hold_us=5000 depth=1 $ar_time"
-        fi
-    } | if [ $((ar_round % 2)) -eq 0 ]; then tac; else cat; fi
+        fi | $ar_order
+    )
+    if [ $((ar_round % 2)) -eq 0 ] && [ -n "$ar_second" ]; then echo "$ar_second"; fi
+    [ -n "$ar_wal" ] && echo "tag=warm-wal $ar_wal secs=$WAL_WARM warm=0"
+    echo "$ar_first"
+    if [ $((ar_round % 2)) -eq 1 ] && [ -n "$ar_second" ]; then echo "$ar_second"; fi
+    return 0
 }
 
 # the NVMe of each device host switched to mq-deadline for the priorities' pass, recorded to be put back
@@ -300,6 +322,8 @@ dirs_clean() {
 device_host() {
     dh_host=$1
     devices_of "$dh_host" | while read -r dh_kind dh_dir dh_rot dh_cpu dh_dev; do
+        # the priorities' pass is the NVMe's alone: every disk round has its Bulk at idle already
+        [ -n "${PRIO_ONLY:-}" ] && [ "$dh_rot" = 1 ] && continue
         dh_gib=16; [ "$dh_rot" = 1 ] && dh_gib=8
         dh_flags=""; [ "$dh_rot" = 1 ] && dh_flags="--rotational"
         dh_r=$ROUND_FROM
