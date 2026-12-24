@@ -1,9 +1,10 @@
 //! The files several sessions share, each opened under its lock and replaced whole
 //!
 //! A file that is replaced is another file under the same name, so whoever waited for the lock of the one before holds nobody's.
-//! [`locked`] looks for that, and is the only way such a file is opened to be written.
+//! [`locked`] looks for that, and is the only way such a file is opened to be written. [`try_locked`] is for a lock that is held for as
+//! long as a session is open, which nobody waits for.
 
-use std::fs::{File, Permissions};
+use std::fs::{File, Permissions, TryLockError};
 use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
@@ -27,6 +28,33 @@ pub(crate) fn locked(path: &Path, mode: u32) -> io::Result<File> {
         let ours = file.metadata()?;
         if std::fs::metadata(path).is_ok_and(|named| (named.dev(), named.ino()) == (ours.dev(), ours.ino())) {
             return Ok(file);
+        }
+    }
+}
+
+/// Open a file and lock it, making it and its directory if they are not there, unless somebody holds its lock
+///
+/// It is locked until it is closed, and its holder may remove it before that.
+///
+/// # Arguments
+///
+/// * `path` - Where the file is
+/// * `mode` - Who may read and write it, if it is made
+pub(crate) fn try_locked(path: &Path, mode: u32) -> io::Result<Option<File>> {
+    if let Some(parent) = path.parent() {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+    }
+    loop {
+        let file = File::options().read(true).append(true).create(true).mode(mode).open(path)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => return Ok(None),
+            Err(TryLockError::Error(error)) => return Err(error),
+        }
+        // the one who held it removed it as this was opened, so the lock is of a file nobody else will find
+        let ours = file.metadata()?;
+        if std::fs::metadata(path).is_ok_and(|named| (named.dev(), named.ino()) == (ours.dev(), ours.ino())) {
+            return Ok(Some(file));
         }
     }
 }

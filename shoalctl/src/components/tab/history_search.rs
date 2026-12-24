@@ -166,7 +166,7 @@ impl HistorySearch {
     /// * `width` - The columns there are
     fn row(&self, ran: &Ran, chosen: bool, now: u64, width: usize) -> Line<'static> {
         // what is said of each query is lined up on the right, where there is room for both
-        let said = format!("  {:>8}  {}", ago(ran, now), pad(cut(&outcome(ran), false, 14), 14, false));
+        let said = format!("  {:>8}  {}", ago(ran.at, now), pad(cut(&outcome(ran), false, 14), 14, false));
         let said = if width >= NARROWEST + said.width() { said } else { String::new() };
         let room = width - said.width();
         let base = match chosen {
@@ -222,15 +222,15 @@ pub(super) fn fitted(typed: &str, text: &str, room: usize, base: Style) -> Vec<S
     spans
 }
 
-/// How long ago a query ran, in the largest unit it fills
+/// How long ago something was, in the largest unit it fills
 ///
 /// # Arguments
 ///
-/// * `ran` - The query
-/// * `now` - The time now, in milliseconds since 1970
-fn ago(ran: &Ran, now: u64) -> String {
-    // a clock that was set back since says it ran just now
-    let seconds = now.saturating_sub(ran.at) / 1_000;
+/// * `at` - When it was, in milliseconds since 1970
+/// * `now` - The time now
+pub(super) fn ago(at: u64, now: u64) -> String {
+    // a clock that was set back since says it was just now
+    let seconds = now.saturating_sub(at) / 1_000;
     match seconds {
         0..60 => "just now".to_owned(),
         60..3_600 => format!("{}m ago", seconds / 60),
@@ -265,7 +265,7 @@ fn outcome(ran: &Ran) -> String {
 /// * `ran` - The query
 /// * `now` - The time now, in milliseconds since 1970
 fn told(ran: &Ran, now: u64) -> String {
-    let ago = ago(ran, now);
+    let ago = ago(ran.at, now);
     let Some(ended) = &ran.ended else {
         return format!("ran {ago}, and is running or never said how it ended");
     };

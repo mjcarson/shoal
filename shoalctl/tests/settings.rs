@@ -6,6 +6,7 @@ use ratatui::style::Color;
 use shoalctl::clipboard::ClipboardLimit;
 use shoalctl::guard::{Access, WRITES_ACCENT, WriteKind};
 use shoalctl::history::HistoryCap;
+use shoalctl::resume::SessionCap;
 use shoalctl::keymap::{Action, Context, Keymap, KeysConfig, Preset, Resolved};
 use shoalctl::log::LogLevel;
 use shoal::shared::protocol::read::ReadLevel;
@@ -128,6 +129,11 @@ fn an_unknown_key_or_bad_value_is_refused_by_name() {
         ("{log_level: loud}", "`loud` is not a level"),
         ("{history: some}", "history"),
         ("{history: -1}", "history"),
+        ("{sessions: {keep: some}}", "keep"),
+        ("{sessions: {kept: 5}}", "kept"),
+        ("{sessions: {max_age: 30}}", "`30` is no age"),
+        ("{sessions: {max_age: 0d}}", "`0d` is no age"),
+        ("{sessions: {max_age: 99999999999999999999d}}", "is no age"),
         ("{clipboard_limit: lots}", "clipboard_limit"),
         // a colour is checked where it would not be drawn too
         ("{read_only: true, accent: mauvish}", "mauvish"),
@@ -224,6 +230,17 @@ fn a_cluster_keeps_as_many_queries_as_it_says() {
     assert_eq!(file.clone().for_cluster(Some("lab")).history, HistoryCap(50));
     assert_eq!(file.for_cluster(None).history, HistoryCap(50));
     assert_eq!(read("shoalctl: {}\n").for_cluster(None).history, HistoryCap(10_000));
+}
+
+/// As many of a cluster's sessions are kept as its entry says, and for as long, each of the two the file's where it does not
+#[test]
+fn a_cluster_keeps_as_many_sessions_as_it_says() {
+    let hours = |hours: u64| Some(Duration::from_secs(hours * 3_600));
+    let file = read("shoalctl: {sessions: {keep: 20, max_age: 30d}, inventories: {prod: {sessions: {max_age: 36h}}, lab: {sessions: {keep: 0}}}}\n");
+    assert_eq!(file.clone().for_cluster(Some("prod")).sessions, SessionCap { keep: 20, max_age: hours(36) });
+    assert_eq!(file.clone().for_cluster(Some("lab")).sessions, SessionCap { keep: 0, max_age: hours(720) });
+    assert_eq!(file.for_cluster(None).sessions, SessionCap { keep: 20, max_age: hours(720) });
+    assert_eq!(read("shoalctl: {}\n").for_cluster(None).sessions, SessionCap { keep: 100, max_age: None });
 }
 
 /// A terminal is sent as much to copy as a cluster's entry says, or the file, or 100,000 bytes where neither does

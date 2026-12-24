@@ -11,6 +11,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
+use serde::{Deserialize, Serialize};
 use shoal::client::scans::{PageFacts, Scan, ScanBuilder};
 use shoal::client::{Errors, ListedObject, SendOptions, Shoal};
 use shoal::shared::aggregates::Partial;
@@ -43,6 +44,7 @@ use crate::imports::Import;
 use crate::keymap::Action;
 use crate::log::LogLines;
 use crate::notices::{Finished, Outcome};
+use crate::resume::KeptTab;
 use crate::script::{self, Halt, Script, Shown, Transcript};
 use crate::session::{Session, Set};
 use crate::tasks;
@@ -76,6 +78,7 @@ mod route;
 mod running;
 mod save_prompt;
 mod saved_list;
+mod session_list;
 mod sort;
 mod statement;
 mod stats_view;
@@ -113,6 +116,7 @@ use statement::{WATCH_EVERY, explains, watches};
 pub use query_bar::{QueryLayout, QueryRow, TabQueryBar, layout_query};
 pub use save_prompt::{SaveKeys, SavePrompt};
 pub use saved_list::{SavedKeys, SavedList};
+pub use session_list::{SessionKeys, SessionList};
 pub use statement::{Statement, WATCH_ROWS};
 pub use watching::Watch;
 use watching::{Changes, Out};
@@ -132,8 +136,21 @@ pub(crate) use typed::path_typed;
 use typed::{word_after, word_before};
 use undo::{Held, Undo};
 
+/// The label of the tab a UI opens with
+const FIRST_LABEL: &str = "¯\\_(ツ)_/¯";
+
+/// The label of a tab nobody gave one
+const NEW_LABEL: &str = "New Tab";
+
+/// What the label of a tab that holds a copy of another's rows ends with
+const HELD: &str = " (held)";
+
+/// What a resumed tab says where its rows would be
+const NOT_RUN: &str = "not run since this session was resumed: Enter in the query box runs it";
+
 /// What a tab is for
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TabKind {
     /// Queries against the schema, which is what every tab was before F50
     Query,
@@ -3330,7 +3347,7 @@ where
     pub fn held_copy(&self) -> Option<Self> {
         let grid = self.grid.as_ref()?;
         // a copy of a copy is called what the first is
-        let mut held = Tab::new(format!("{} (held)", self.label.trim_end_matches(" (held)")));
+        let mut held = Tab::new(format!("{}{HELD}", self.label.trim_end_matches(HELD)));
         held.grid = Some(grid.held_copy());
         // whether more was to come is as it was, but for a scan that read on, which this does not
         held.held = Some(match self.paging() {
@@ -3344,6 +3361,42 @@ where
         held.query_cursor = held.query.len();
         held.asked.clone_from(&self.asked);
         Some(held)
+    }
+
+    /// What is kept of this tab for its session to be resumed: what was typed, and none of the rows it was answered with
+    #[must_use]
+    pub fn kept(&self) -> KeptTab {
+        // a copy of rows is resumed as the statement they answered
+        let label = self.label.trim_end_matches(HELD);
+        // a label nobody gave says nothing of the tab, where the table its query names does
+        let given = (label != FIRST_LABEL && label != NEW_LABEL).then(|| label.to_owned());
+        let named = || Some(self.query.as_str()).filter(|query| !query.trim().is_empty()).and_then(named_table::<S>).map(str::to_owned);
+        KeptTab {
+            kind: self.kind,
+            label: label.to_owned(),
+            about: given.or_else(named),
+            query: self.query.clone(),
+            cursor: self.query_cursor,
+            rows_as: self.rows_as,
+        }
+    }
+
+    /// Put what was kept of a tab in this one, running nothing
+    ///
+    /// # Arguments
+    ///
+    /// * `kept` - What was kept
+    pub fn resume(&mut self, kept: &KeptTab) {
+        self.label.clone_from(&kept.label);
+        self.query.clone_from(&kept.query);
+        // a file somebody edited may name a place inside a character
+        self.query_cursor = Some(kept.cursor).filter(|at| self.query.is_char_boundary(*at)).unwrap_or(self.query.len());
+        self.show_rows_as(kept.rows_as);
+        // nothing is offered over a whole query, so the next Enter is the query's
+        self.completion.close();
+        if self.kind == TabKind::Query && !self.query.trim().is_empty() {
+            self.content = NOT_RUN.to_owned();
+        }
     }
 
     /// Get the byte offset of the character before the cursor
@@ -5049,7 +5102,7 @@ where
     fn default() -> Self {
         // create a default Tab state
         TabState {
-            tabs: vec![Tab::new("¯\\_(ツ)_/¯")],
+            tabs: vec![Tab::new(FIRST_LABEL)],
             active: 0,
             viewport_height: 0,
             viewport_width: 0,
@@ -5104,7 +5157,7 @@ where
     /// Add a new tab and make it active
     pub fn add_tab(&mut self) {
         // add a new generic tab
-        self.tabs.push(Tab::new("New Tab"));
+        self.tabs.push(Tab::new(NEW_LABEL));
         // set this new tab as active
         self.active = self.tabs.len() - 1;
     }

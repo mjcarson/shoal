@@ -74,6 +74,7 @@ pub mod log;
 pub mod notices;
 mod password;
 mod reads;
+pub mod resume;
 mod same;
 pub mod saved;
 pub mod script;
@@ -105,6 +106,7 @@ use editor::{Editor, Tty};
 use history::History;
 use images::Images;
 use log::{Log, LogLines};
+use resume::{Resume, Sessions};
 use saved::Files;
 use session::Session;
 use settings::Settings;
@@ -237,6 +239,18 @@ pub enum AppEvent<S: QuerySupport> {
         /// What came of it, or why it was not saved
         outcome: Result<saved::Kept, String>,
     },
+    /// The sessions kept were read, or why none could be
+    SessionsRead {
+        /// What they were asked for under, which tells them from those no longer waited for
+        sent: Uuid,
+        /// What was read
+        read: Result<resume::Read, String>,
+    },
+    /// A session to be resumed is this process's, or why it is not
+    SessionClaimed {
+        /// The session
+        claimed: Result<resume::Claimed, String>,
+    },
     /// A download, an upload, a delete of objects or an export ended, whichever tab it was started from
     Transferred {
         /// The transfer
@@ -347,10 +361,13 @@ pub enum AppEvent<S: QuerySupport> {
 /// * `images` - How images are drawn in the terminal
 /// * `history` - The queries run before, which those run now are kept with
 /// * `files` - Where the saved queries are
+/// * `sessions` - The sessions before this one, which it is kept with
+/// * `resume` - The one of them to resume, if one is to be
 ///
 /// # Returns
 ///
-/// * `Ok(paths)` - The application exited normally, leaving these objects written in part by an upload
+/// * `Ok((paths, id))` - The application exited normally, leaving these objects written in part by an upload, and this session to
+///   be resumed if it was kept
 /// * `Err(_)` - An I/O error occurred during rendering or event handling
 async fn run_app<S>(
     terminal: &mut DefaultTerminal,
@@ -360,7 +377,9 @@ async fn run_app<S>(
     images: Images,
     history: History,
     files: Files,
-) -> std::io::Result<Vec<String>>
+    sessions: Sessions,
+    resume: Option<Resume>,
+) -> std::io::Result<(Vec<String>, Option<Uuid>)>
 where
     S: QuerySupport + Send + Sync + 'static,
     S::TableNames: Send,
@@ -390,16 +409,17 @@ where
         .remembering(history)
         .saving(files)
         .copying_to(clipboard)
-        .editing_with(Editor::from_env(), Box::new(Tty));
+        .editing_with(Editor::from_env(), Box::new(Tty))
+        .keeping(sessions, resume);
     // start handling events in shoalctl
     app.start(terminal).await?;
-    Ok(app.transfers.left_in_part())
+    Ok((app.transfers.left_in_part(), app.kept()))
 }
 
 /// Run the shoalctl TUI application
 ///
 /// Every setting is its default: nothing is read from the user's config, which [`cli::run`] does, the queries run are
-/// forgotten as it exits, and none can be saved. A program that installed no `tracing` subscriber has the UI's own log
+/// forgotten as it exits, none can be saved, and no session is kept to be resumed. A program that installed no `tracing` subscriber has the UI's own log
 /// started for it.
 ///
 /// # Arguments
@@ -434,7 +454,8 @@ where
     let settings = Settings::default();
     let log = log::start(settings.log_level);
     let session = Session::new(shoal, settings.reads);
-    run_with(session, settings, &log, History::default(), Files::default()).await
+    run_with(session, settings, &log, History::default(), Files::default(), Sessions::default(), None).await?;
+    Ok(())
 }
 
 /// Have errors and panics reported with their context, by color-eyre
@@ -459,10 +480,12 @@ pub(crate) fn report_errors() {
 /// * `log` - The log to show, which [`log::start`] starts, ideally before anything was connected to
 /// * `history` - The queries run before, which [`History::open`] reads, and which those run now are kept with
 /// * `files` - Where the saved queries are, which [`Files::open`] finds
+/// * `sessions` - The sessions before this one, which [`Sessions::open`] finds, and which this one is kept with
+/// * `resume` - The one of them to resume, if one is to be, none of whose queries are run
 ///
 /// # Returns
 ///
-/// * `Ok(())` - The application ran and exited successfully
+/// * `Ok(id)` - The application ran and exited successfully, and this session can be resumed by this id if it was kept
 /// * `Err(_)` - An error occurred during initialization or execution
 pub async fn run_with<S>(
     session: Session<S>,
@@ -470,7 +493,9 @@ pub async fn run_with<S>(
     log: &Log,
     history: History,
     files: Files,
-) -> color_eyre::Result<()>
+    sessions: Sessions,
+    resume: Option<Resume>,
+) -> color_eyre::Result<Option<Uuid>>
 where
     S: QuerySupport + Send + Sync + 'static,
     S::TableNames: Send,
@@ -503,7 +528,7 @@ where
     let captured = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste);
     // start our app
     let result = match captured {
-        Ok(()) => tasks::on_ui(run_app(&mut terminal, session, settings, log.lines(), images, history, files)).await,
+        Ok(()) => tasks::on_ui(run_app(&mut terminal, session, settings, log.lines(), images, history, files, sessions, resume)).await,
         Err(error) => Err(error),
     };
     // restore the terminal to its original state
@@ -516,10 +541,11 @@ where
     }
     // handle any errors here instead of returning it so it can be converted
     // to a nice eyre error
-    for path in result? {
+    let (left, kept) = result?;
+    for path in left {
         eprintln!("{path} was being uploaded, and is left half written");
     }
-    Ok(())
+    Ok(kept)
 }
 
 #[cfg(test)]

@@ -421,6 +421,7 @@ fn every_key_handled_today_reaches_its_action() {
         (Char('w'), Action::ClearQuery),
         (Char('c'), Action::OpenClusterTab),
         (Char('l'), Action::OpenLogTab),
+        (Char('u'), Action::OpenSessions),
         (Char('j'), Action::OpenNotice),
         (Char('p'), Action::CloseTab),
         (Esc, Action::CancelKeys),
@@ -911,6 +912,7 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                     "Open a cluster tab" => app.tabs.tabs.len() == 2 && app.query_focused,
                     "Show or hide the schema" => app.sidebar_focused && !app.query_focused,
                     "List the saved queries" => app.contexts() == [Context::Saved],
+                    "List the sessions kept, to resume one" => app.contexts() == [Context::Sessions],
                     "Find an action, a table or a saved query" => app.contexts() == [Context::Palette],
                     "Open the log" => {
                         app.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Log) && !app.query_focused

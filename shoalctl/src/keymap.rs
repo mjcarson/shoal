@@ -93,6 +93,13 @@ actions! {
     KeepQuery, "keep_query", "Save it under this name";
     SwitchWhose, "switch_whose", "Save to your own queries, or the project's";
     CloseSave, "close_save", "Close without saving";
+    OpenSessions, "open_sessions", "List the sessions kept, to resume one";
+    ResumeSession, "resume_session", "Resume the session, running nothing";
+    DescribeSession, "describe_session", "Say what the session is for";
+    DeleteSession, "delete_session", "Delete the session, asked twice";
+    CloseSessions, "close_sessions", "Close the sessions";
+    KeepDescription, "keep_description", "Keep what the session is for";
+    LeaveDescription, "leave_description", "Leave what the session is for as it was";
     OpenPalette, "open_palette", "Find an action, a table or a saved query";
     ChooseFound, "choose_found", "Run or open what was found";
     ClosePalette, "close_palette", "Close the palette";
@@ -250,6 +257,10 @@ pub enum Context {
     Saved,
     /// The name to save a query under is being typed
     SaveQuery,
+    /// The sessions kept are listed
+    Sessions,
+    /// What a session is for is being typed
+    DescribeSession,
     /// The palette is open, over whatever its actions are done to
     Palette,
     /// The menu of what can be done to a cell is open
@@ -301,6 +312,8 @@ impl Context {
         Context::HistorySearch,
         Context::Saved,
         Context::SaveQuery,
+        Context::Sessions,
+        Context::DescribeSession,
         Context::Palette,
         Context::Menu,
         Context::History,
@@ -331,6 +344,8 @@ impl Context {
             Context::HistorySearch => "history_search",
             Context::Saved => "saved",
             Context::SaveQuery => "save_query",
+            Context::Sessions => "sessions",
+            Context::DescribeSession => "describe_session",
             Context::Palette => "palette",
             Context::Menu => "menu",
             Context::History => "history",
@@ -374,6 +389,8 @@ impl Context {
             Context::HistorySearch
                 | Context::Saved
                 | Context::SaveQuery
+                | Context::Sessions
+                | Context::DescribeSession
                 | Context::Palette
                 | Context::History
                 | Context::Completion
@@ -651,6 +668,26 @@ const SHARED: &[PresetBinding] = &[
     (Context::SaveQuery, Action::CursorRight, &["right"]),
     (Context::SaveQuery, Action::CursorStart, &["home"]),
     (Context::SaveQuery, Action::CursorEnd, &["end"]),
+    (Context::Sessions, Action::ResumeSession, &["enter"]),
+    (Context::Sessions, Action::DescribeSession, &["ctrl-e"]),
+    (Context::Sessions, Action::DeleteSession, &["ctrl-d"]),
+    (Context::Sessions, Action::CloseSessions, &["esc", "ctrl-c"]),
+    (Context::Sessions, Action::MoveDown, &["down", "ctrl-n"]),
+    (Context::Sessions, Action::MoveUp, &["up", "ctrl-p"]),
+    (Context::Sessions, Action::DeleteBefore, &["backspace"]),
+    (Context::Sessions, Action::DeleteAt, &["delete"]),
+    (Context::Sessions, Action::CursorLeft, &["left"]),
+    (Context::Sessions, Action::CursorRight, &["right"]),
+    (Context::Sessions, Action::CursorStart, &["home"]),
+    (Context::Sessions, Action::CursorEnd, &["end"]),
+    (Context::DescribeSession, Action::KeepDescription, &["enter"]),
+    (Context::DescribeSession, Action::LeaveDescription, &["esc", "ctrl-c"]),
+    (Context::DescribeSession, Action::DeleteBefore, &["backspace"]),
+    (Context::DescribeSession, Action::DeleteAt, &["delete"]),
+    (Context::DescribeSession, Action::CursorLeft, &["left"]),
+    (Context::DescribeSession, Action::CursorRight, &["right"]),
+    (Context::DescribeSession, Action::CursorStart, &["home"]),
+    (Context::DescribeSession, Action::CursorEnd, &["end"]),
     (Context::Palette, Action::ChooseFound, &["enter"]),
     (Context::Palette, Action::ClosePalette, &["esc", "ctrl-c"]),
     (Context::Palette, Action::MoveDown, &["down", "ctrl-n"]),
@@ -812,6 +849,7 @@ const SHARED: &[PresetBinding] = &[
     (Context::Normal, Action::CloseTab, &["space p"]),
     (Context::Normal, Action::OpenClusterTab, &["space c"]),
     (Context::Normal, Action::OpenSaved, &["space g"]),
+    (Context::Normal, Action::OpenSessions, &["space u"]),
     (Context::Normal, Action::OpenLogTab, &["space l"]),
     (Context::Normal, Action::OpenNotice, &["space j"]),
     (Context::Normal, Action::ToggleSidebar, &["space b"]),

@@ -19,6 +19,7 @@ shoalctl -i lab.yml     # a deployed cluster, connected to as its admin
 shoalctl --addr 10.0.0.1:12000   # a node, connected to as nobody
 shoalctl --addr 10.0.0.1:12000 --user admin --ca ca.pem   # logged in to over TLS, its password asked for
 shoalctl --read-only    # any of them, with every write refused
+shoalctl resume         # the tabs an earlier session had, picked from a list, with none of them run
 shoalctl -e 'SCAN COUNT(*) FROM Movie'   # no UI: the answer on stdout
 shoalctl -f nightly.shql                 # a file of statements, or stdin for `-`
 ```
@@ -260,6 +261,8 @@ pub enum AppEvent<S: QuerySupport> {
     AdminOutcome { tab_id: Uuid, outcome: Result<Vec<String>, String>, follow: Option<(Uuid, cluster::Follow)> },
     ScriptRead { tab_id: Uuid, alive: Arc<AtomicBool>, read: Result<Sourced, String> },
     ScriptEnded { tab_id: Uuid, alive: Arc<AtomicBool>, ended: Result<(), String> },
+    SessionsRead { sent: Uuid, read: Result<resume::Read, String> },
+    SessionClaimed { claimed: Result<resume::Claimed, String> },
 }
 ```
 
@@ -300,7 +303,8 @@ shoalctl:
     lab:
       accent: yellow               # what a session that can write is marked in
       log_level: debug             # how much of what the client does is logged
-      history: 0                   # none of the queries run kept on disk
+      history: 0                   # none of the queries run kept on disk, and no session
+  sessions: {keep: 20, max_age: 30d}   # the newest 20 to resume, none older than a month
 ```
 
 | Setting | What it is |
@@ -311,7 +315,8 @@ shoalctl:
 | `accent` | The colour a session that can write is marked in: a name such as `yellow`, `#rrggbb`, or an index of the terminal's 256. `magenta` if absent, and drawn nowhere in a read-only session |
 | `log_level` | How much is [logged](#the-log): `off`, `error`, `warn`, `info`, `debug` or `trace`. `info` if absent |
 | `clipboard_limit` | The most bytes the terminal is sent to [copy a selection](#copying-to-the-clipboard), 100,000 if absent. `0` copies nothing |
-| `history` | How many of the [queries run](#the-query-history) are kept, the oldest let go of first. 10,000 if absent, and `0` keeps none on disk |
+| `history` | How many of the [queries run](#the-query-history) are kept, the oldest let go of first. 10,000 if absent, and `0` keeps none on disk, nor any session |
+| `sessions.keep`, `sessions.max_age` | How many [sessions](#resuming-a-session) are kept, 100 if absent and none for `0`, and for how long after one changed last: `36h`, `30d`, or as long as there is room if absent. An entry of `inventories` may give either alone |
 | `level`, `page`, `copies`, `deadline`, `node` | [How a session reads](#how-a-session-reads) until a `SET` says otherwise, each with the values its `SET` takes; but for `page`, `default` lifts the section's for one cluster. A `node` that is no member stops shoalctl, naming those that are |
 | `inventories` | Any of the settings above, for one cluster |
 
@@ -337,13 +342,15 @@ Caused by:
 
 `shoaladm` carries the section without reading it, so a mistake there stops no command of its own. `shoalctl::run` reads
 no config either: a program with a client of its own passes [`Settings`](code:shoalctl/src/settings.rs::Settings), the log it started
-with [`log::start`](code:shoalctl/src/log.rs::start), the [`History`](code:shoalctl/src/history.rs::History) it opened and the
-[`Files`](code:shoalctl/src/saved.rs::Files) of [its saved queries](#saved-queries) to `shoalctl::run_with`, with
+with [`log::start`](code:shoalctl/src/log.rs::start), the [`History`](code:shoalctl/src/history.rs::History) it opened, the
+[`Files`](code:shoalctl/src/saved.rs::Files) of [its saved queries](#saved-queries) and the
+[`Sessions`](code:shoalctl/src/resume.rs::Sessions) [before it](#resuming-a-session) to `shoalctl::run_with`, with
 the [`Session`](code:shoalctl/src/session.rs::Session) that [`Session::open`](code:shoalctl/src/session.rs::Session::open) made of its client.
 
 What the UI keeps between runs is under `~/.local/state/shoal` (`$XDG_STATE_HOME/shoal` when that is set).
 ~~Nothing is written there yet, and the directory is not made until something is.~~ Since 2026-12-22 its [log](#the-log) is, and
-since 2026-12-23 [the queries run](#the-query-history) and [those you saved](#saved-queries).
+since 2026-12-23 [the queries run](#the-query-history) and [those you saved](#saved-queries), and since 2026-12-24
+[the sessions](#resuming-a-session).
 
 ## What a tab is running
 
@@ -554,6 +561,49 @@ Since 2026-12-23 a query is saved under a name, to your own list or to the proje
   loop. One that cannot be read is said in the list's title, and the other's queries are still listed.
 - `shoalctl::run`, which reads no config, has no saved queries.
 
+## Resuming a session
+
+Since 2026-12-24 the tabs a session has are kept, and opened again by `shoalctl resume` ([`Sessions`](code:shoalctl/src/resume.rs::Sessions)).
+**None of their queries is run by it.** shoalctl by itself still starts with one empty tab.
+
+```bash
+shoalctl resume               # pick one from a list, the one changed last first
+shoalctl resume 343c2ce3      # that one, by its id or the start of it
+shoalctl -i lab.yml resume    # another cluster's; the flags may follow `resume` too
+```
+
+```text
+┌ Sessions (2 found) ───────────────────────────────────────────────────────────────────────────┐
+│search:                                                                                        │
+│SELECT * FROM Movie WHERE id = 603  · 4 tabs in 2 panes: Movie, MovieByKeyword            5m ago│
+│SCAN COUNT(*) FROM Movie  · the monthly count                                     open     2d ago│
+│4 tabs in 2 panes: Movie, MovieByKeyword, created 3h ago, id 343c2ce3                          │
+│enter resumes it, running nothing, ctrl-e says what it is for, ctrl-d deletes it, esc goes on w…│
+└───────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **A session is named by the query that was open last**, and described by its tabs until you say what it is for with `Ctrl-e`. An
+  empty description goes back to the one its tabs make. The search is over both.
+- **What comes back** is each tab with its label, its query, the cursor in it and [how its rows were shown](#a-row-shown-whole), the order
+  of the tabs, [the panes](#results-side-by-side) and [the sidebar](#the-schemas-sidebar) with their sizes. A tab says it was not run, and
+  `Enter` in its query box runs it. A cluster tab, [the log](#the-log) and [the stats tab](#the-stats-tab) open again and read what they
+  show, as they do when they are opened by hand.
+- **What does not** is every row, a staged edit, [an undo](#editing-a-query), [a watch](#watching-a-query)'s runs, a pairing of two panes,
+  and what a `SET` changed. A held copy comes back as the statement its rows answered.
+- **It is written half a second after it changes, and as shoalctl exits**, on a thread of its own, so one that is killed or loses its
+  terminal is kept too. A session in which nothing was typed is not kept. Exiting prints the command that resumes it.
+- **One shoalctl has a session at a time.** One that is open elsewhere is marked `open`, and resuming it opens a copy, which has an id of its
+  own once it changes. It is neither deleted nor described from elsewhere.
+- **`Space u` lists them in a running UI.** Where nothing was typed yet, the one chosen is gone on with. Anywhere else its tabs are added
+  after those open, whose panes, rows, edits and running queries stay as they are.
+- **The newest 100 are kept for each inventory**, or as [`sessions`](#settings) says, in
+  `~/.local/state/shoal/sessions/clusters/<name>.d/<id>.json`, or under `sessions/addresses/` for a node named by its address. Room is made
+  as a new one is first written, and one that is open is never let go of. The files hold the values your queries held, so you alone may
+  read them, and `history: 0` keeps none.
+- **One that cannot be read is passed over** and said in [the log](#the-log), as is one a later shoalctl wrote.
+- `resume` is refused with `-e` and `-f`, which open no UI, and an id that names no session, or several, is said before anything is
+  connected to. `shoalctl::run`, which reads no config, keeps none.
+
 ## The palette
 
 Since 2026-12-24 `Ctrl-k` opens a palette of everything there is to do or to open: every action with its keys, every table and
@@ -651,6 +701,7 @@ the only file that names a key.
 - in the query box: `history` while it is empty or holds [a query run before](#the-query-history), `completion` while its menu is open, `preview` while an operation waits to be sent, then `query_box`;
 - while the queries run are searched: `history_search` alone;
 - while [the saved queries](#saved-queries) are listed: `saved` alone, and while one is given its name: `save_query` alone;
+- while [the sessions](#resuming-a-session) are listed: `sessions` alone, and while one is said what it is for: `describe_session` alone;
 - while [the palette](#the-palette) is open: `palette` alone;
 - while [the menu of a cell](#the-menu-of-a-cell) is open: `menu` alone;
 - while a cell is edited: `cell_edit`;
@@ -698,6 +749,7 @@ Outside the query box:
 | `Space l` | `Space l` | Go to [the log](#the-log), opening its tab if there is none |
 | `Space s` | `Space S` | Go to [the cluster's figures](#the-stats-tab), opening their tab if there is none. In plain, `Space s` sorts a bucket or [an answer's rows](#sorting-the-rows-loaded) |
 | `Space g` | `Space g` | List [the saved queries](#saved-queries) |
+| `Space u` | `Space u` | List [the sessions kept](#resuming-a-session), to resume one |
 | `Ctrl-k` / `Space ?` | `Ctrl-k` / `Space ?` | Open [the palette](#the-palette): any action, table, bucket or saved query. `Ctrl-k` opens it in the query box, the sidebar and whatever else is typed in too |
 | `Space j` | `Space j` | Go to the tab where work ended last, out of sight ([Notices](#notices)) |
 | `Space b` | `Space b` | Show [the schema's sidebar](#the-schemas-sidebar) and go to it, or hide it |
@@ -837,6 +889,18 @@ While the saved queries are listed:
 | `Tab` | Put it in the query box |
 | `Ctrl-d` | Delete it, the second time in a row |
 | `Esc` / `Ctrl-c` | Close the list |
+| `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
+
+While the sessions are listed:
+
+| Key | Action |
+| --- | --- |
+| `Down` / `Ctrl-n` | Next session found |
+| `Up` / `Ctrl-p` | Previous session found |
+| `Enter` | Resume it, running nothing; while its description is typed, keep that |
+| `Ctrl-e` | Say what it is for |
+| `Ctrl-d` | Delete it, the second time in a row |
+| `Esc` / `Ctrl-c` | Close the list; while a description is typed, leave the one there was |
 | `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
 
 While the palette is open:
@@ -2388,7 +2452,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -2446,9 +2510,12 @@ rows.
 - [The stats tab](#the-stats-tab)'s charts have a gap for the time it was hidden, since nothing was read. Shown beside
   [the sidebar](#the-schemas-sidebar), each reads the figures for itself. A chart's right edge moves as an answer comes, every two seconds,
   where `shoaladm stats` moves it every second. What it has read is gone once it is closed.
-- [Panes](#results-side-by-side) are not kept once the UI is closed, and no key goes to the next difference. The cursor's own keys go over the rows of the
+- ~~[Panes](#results-side-by-side) are not kept once the UI is closed~~ [Panes](#results-side-by-side) are kept with [their session](#resuming-a-session)
+  since 2026-12-24, and no key goes to the next difference. The cursor's own keys go over the rows of the
   pane they are in, so a run of rows only the other has is gone past by a page, the wheel, or from the other pane. Two stacked panes of unequal height
   may be some lines apart, so that the cursor's line is on the screen in both.
+- [A session](#resuming-a-session) keeps no rows, no staged edit and nothing a `SET` changed. Its tabs are not resumed one at a time. What exiting
+  prints names `shoalctl`, also from a program that has the UI as a command of its own.
 - [The mouse](#the-mouse) drags no selection, and a column's name has no menu. [A bucket's tree](#browsing-a-bucket) takes only the wheel. While
   the mouse is captured, the terminal selects text only with its own key held, often `Shift`.
 - [A copy](#copying-to-the-clipboard) is said once it is sent, since no terminal answers whether it took it. One with OSC 52 turned off drops it, and so does a tmux

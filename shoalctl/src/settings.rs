@@ -25,13 +25,42 @@ use serde::Deserialize;
 use shoaladm::config::Config;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use crate::clipboard::ClipboardLimit;
 use crate::guard::{Access, WRITES_ACCENT};
 use crate::keymap::{Keymap, KeysConfig};
 use crate::history::HistoryCap;
 use crate::log::LogLevel;
+use crate::resume::SessionCap;
 use crate::session::{Reads, read_copies, read_deadline, read_level, read_page};
+
+/// How many sessions are kept and for how long, each absent where it is not given
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+struct SessionsConfig {
+    /// The most sessions kept, none at all where this is 0
+    keep: Option<usize>,
+    /// How long one is kept after it changed last: `36h`, `30d`, or `default` for as long as there is room
+    max_age: Option<String>,
+}
+
+/// Read how long a session is kept
+///
+/// # Arguments
+///
+/// * `text` - The time, such as `36h` or `30d`
+///
+/// # Errors
+///
+/// How one is written, where this is not.
+fn read_age(text: &str) -> Result<Duration, String> {
+    let hours = text.strip_suffix('h').map(|number| (number, 1)).or_else(|| text.strip_suffix('d').map(|number| (number, 24)));
+    let read = hours.and_then(|(number, each)| number.parse::<u64>().ok()?.checked_mul(each * 3_600));
+    // one of none would let go of every session as the next began
+    let seconds = read.filter(|seconds| *seconds > 0);
+    seconds.map(Duration::from_secs).ok_or_else(|| format!("`{text}` is no age: write one such as 36h or 30d"))
+}
 
 /// The settings that can be given for every cluster and for one, each absent where it is not given
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -47,6 +76,8 @@ struct Overrides {
     log_level: Option<LogLevel>,
     /// How many of the queries run are kept
     history: Option<HistoryCap>,
+    /// How many sessions are kept, and for how long
+    sessions: Option<SessionsConfig>,
     /// The longest sequence the terminal is sent to copy a selection, in bytes
     clipboard_limit: Option<ClipboardLimit>,
     /// The level reads are served at: `one`, `quorum`, or `default` for each table's own
@@ -78,6 +109,8 @@ struct Section {
     log_level: Option<LogLevel>,
     /// How many of the queries run are kept
     history: Option<HistoryCap>,
+    /// How many sessions are kept, and for how long
+    sessions: Option<SessionsConfig>,
     /// The longest sequence the terminal is sent to copy a selection, in bytes
     clipboard_limit: Option<ClipboardLimit>,
     /// The level reads are served at: `one`, `quorum`, or `default` for each table's own
@@ -115,6 +148,8 @@ pub struct Settings {
     pub log_level: LogLevel,
     /// How many of the queries run are kept
     pub history: HistoryCap,
+    /// How many sessions are kept, and for how long
+    pub sessions: SessionCap,
     /// The longest sequence the terminal is sent to copy a selection
     pub clipboard_limit: ClipboardLimit,
     /// How the session's statements are read until a `SET` says otherwise
@@ -173,6 +208,7 @@ impl SettingsFile {
             accent: section.accent,
             log_level: section.log_level,
             history: section.history,
+            sessions: section.sessions,
             clipboard_limit: section.clipboard_limit,
             level: section.level,
             page: section.page,
@@ -296,6 +332,10 @@ impl Settings {
         let log_level = layers.iter().rev().find_map(|(_, layer)| layer.log_level);
         // and so does the last that says how many queries are kept
         let history = layers.iter().rev().find_map(|(_, layer)| layer.history);
+        // the sessions' two are each the last layer's to give it
+        let mut sessions = SessionCap::default();
+        sessions.keep = layers.iter().rev().find_map(|(_, layer)| layer.sessions.as_ref()?.keep).unwrap_or(sessions.keep);
+        sessions.max_age = last(layers, "sessions: max_age", |layer| layer.sessions.as_ref()?.max_age.as_deref(), read_age)?;
         // and the last that says how much a terminal is sent to copy
         let clipboard_limit = layers.iter().rev().find_map(|(_, layer)| layer.clipboard_limit);
         // how the session reads: each checked in every layer that gives it, the last deciding
@@ -314,6 +354,7 @@ impl Settings {
             access,
             log_level: log_level.unwrap_or_default(),
             history: history.unwrap_or_default(),
+            sessions,
             clipboard_limit: clipboard_limit.unwrap_or_default(),
             reads,
             // any member is none in particular

@@ -28,7 +28,7 @@ use uuid::Uuid;
 use crate::AppEvent;
 use crate::clipboard::{Clipboard, CopyAs};
 use crate::components::{
-    CompletionMenu, Cost, DeleteKeys, Drill, ErrorBar, ExportKeys, Folded, FoldedSlot, Found, Grid, HelpOverlay, HistorySearch, Hit, ListingState, Menu, Opened, Paging, Palette, PaletteAction, PaletteKeys, Preview, PreviewKeys, PromptKeys, QueryError, Reach, RowsAs, SaveKeys, SavePrompt, SavedKeys, SavedList, ScanRead, Sidebar, SidebarKeys, Sourced, Statement, StatsView, StatusBar, Tab, TabContent, TabKind,
+    CompletionMenu, Cost, DeleteKeys, Drill, ErrorBar, ExportKeys, Folded, FoldedSlot, Found, Grid, HelpOverlay, HistorySearch, Hit, ListingState, Menu, Opened, Paging, Palette, PaletteAction, PaletteKeys, Preview, PreviewKeys, PromptKeys, QueryError, Reach, RowsAs, SaveKeys, SavePrompt, SavedKeys, SavedList, SessionKeys, SessionList, ScanRead, Sidebar, SidebarKeys, Sourced, Statement, StatsView, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState, UploadKeys, count,
 };
 use crate::guard::{Access, WriteKind};
@@ -40,6 +40,7 @@ use crate::images::Images;
 use crate::link::{self, Following, Link};
 use crate::log::LogLines;
 use crate::notices::{Finished, Notices, Outcome};
+use crate::resume::{self, Claimed, Keeper, KeptTab, Layout, Open, Resume, Sessions};
 use crate::saved::{Files, Kept, Read};
 use crate::session::{Pinned, Session, Set};
 use crate::settings::Settings;
@@ -131,6 +132,8 @@ enum Over {
     Saved(SavedList),
     /// The name to save a query under
     Save(SavePrompt),
+    /// The sessions kept
+    Sessions(SessionList),
     /// The actions, the tables, the buckets and the saved queries
     Palette(Palette),
     /// What can be done to a cell, which is over the rows rather than under the query box
@@ -249,6 +252,8 @@ pub struct App<S: QuerySupport + Send + Sync> {
     history: History,
     /// The files the saved queries are in
     files: Files,
+    /// Keeps the tabs this app has open, for them to be resumed
+    keeper: Keeper,
     /// The search, list or prompt that is open under the query box, if one is
     over: Option<Over>,
     /// How images are drawn in the terminal
@@ -371,7 +376,7 @@ where
     /// * `settings` - The user's other settings
     pub fn with_session(session: Session<S>, settings: Settings) -> Self {
         // the log, the history and the session are opened by whoever opens the UI, as these say
-        let Settings { keymap, access, log_level: _, history: _, reads: _, node: _, skip_bad_rows, clipboard_limit: _ } = settings;
+        let Settings { keymap, access, log_level: _, history: _, sessions: _, reads: _, node: _, skip_bad_rows, clipboard_limit: _ } = settings;
         // create the channel for app events we need to handle
         let (app_tx, app_rx) = kanal::unbounded_async::<AppEvent<S>>();
         // create the initial tab state so we can grab the first tab's UUID
@@ -420,6 +425,7 @@ where
             log: LogLines::default(),
             history: History::default(),
             files: Files::default(),
+            keeper: Keeper::default(),
             over: None,
             images: Images::default(),
             clipboard: Clipboard::default(),
@@ -506,6 +512,33 @@ where
         self
     }
 
+    /// Keep the tabs this app has open with the sessions before it, and take up one of those if one is to be resumed
+    ///
+    /// Nothing that a resumed session has open is run.
+    ///
+    /// # Arguments
+    ///
+    /// * `sessions` - The inventory's sessions
+    /// * `resume` - What to resume, if anything
+    #[must_use]
+    pub fn keeping(mut self, sessions: Sessions, resume: Option<Resume>) -> Self
+    where
+        S: 'static,
+    {
+        self.keeper = Keeper::new(sessions);
+        match resume {
+            Some(Resume::One(claimed)) => self.take_up(*claimed),
+            Some(Resume::Pick) => self.list_sessions(),
+            None => {}
+        }
+        self
+    }
+
+    /// Write what is left of this session to be, and hand back its id if it can be resumed
+    pub fn kept(&mut self) -> Option<Uuid> {
+        self.keeper.finish()
+    }
+
     /// The queries run, oldest first, and where they are kept
     pub fn history(&self) -> &History {
         &self.history
@@ -565,6 +598,17 @@ where
                 Action::SwitchWhose => prompt.switch(),
                 _ => return prompt.edit(action),
             },
+            Some(Over::Sessions(list)) => match action {
+                Action::CloseSessions => self.over = None,
+                Action::ResumeSession => self.resume_session(),
+                Action::DeleteSession => self.delete_session(),
+                Action::DescribeSession => list.describe(),
+                Action::KeepDescription => self.keep_description(),
+                Action::LeaveDescription => list.leave_description(),
+                Action::MoveDown => list.step(1),
+                Action::MoveUp => list.step(-1),
+                _ => return list.edit(action),
+            },
             Some(Over::Palette(palette)) => match action {
                 Action::ClosePalette => self.over = None,
                 Action::ChooseFound => self.choose_found(),
@@ -599,7 +643,24 @@ where
         W: FnOnce(&Files) -> T + Send + 'static,
         E: FnOnce(Result<T, String>) -> AppEvent<S> + Clone + Send + 'static,
     {
-        let (files, app_tx) = (self.files.clone(), self.app_tx.clone());
+        self.on_disk(self.files.clone(), work, event);
+    }
+
+    /// Read or change some files on a thread that may wait for the disk, and post what came of it
+    ///
+    /// # Arguments
+    ///
+    /// * `files` - The files
+    /// * `work` - What to do with them
+    /// * `event` - The event what came of it is posted as, or why the work was lost
+    fn on_disk<F, T, W, E>(&self, files: F, work: W, event: E)
+    where
+        F: Send + 'static,
+        T: Send + 'static,
+        W: FnOnce(&F) -> T + Send + 'static,
+        E: FnOnce(Result<T, String>) -> AppEvent<S> + Clone + Send + 'static,
+    {
+        let app_tx = self.app_tx.clone();
         let lost = (event.clone(), app_tx.clone());
         let done = async move {
             let came = tokio::task::spawn_blocking(move || work(&files)).await;
@@ -610,6 +671,268 @@ where
             let (event, app_tx) = lost;
             let _ = app_tx.send(event(Err(said))).await;
         });
+    }
+
+    /// List the sessions kept, reading them again, so that those of other shoalctls are there
+    fn list_sessions(&mut self) {
+        let sent = Uuid::new_v4();
+        self.over = Some(Over::Sessions(SessionList::new(self.keeper.id(), sent)));
+        self.on_disk(self.keeper.sessions().clone(), Sessions::read, move |read| AppEvent::SessionsRead { sent, read });
+    }
+
+    /// Have the session under the list's cursor claimed, to be taken up once it is
+    fn resume_session(&mut self) {
+        let Some(Over::Sessions(list)) = &self.over else { return };
+        let Some(id) = list.found().map(|listed| listed.session.id) else { return };
+        // this one is what is open already
+        if id == self.keeper.id() {
+            self.over = None;
+            return;
+        }
+        let claim = move |sessions: &Sessions| sessions.claim(id);
+        self.on_disk(self.keeper.sessions().clone(), claim, |claimed| AppEvent::SessionClaimed { claimed: claimed.and_then(|it| it) });
+    }
+
+    /// Delete the session under the list's cursor once it was asked for twice, then read them again
+    fn delete_session(&mut self) {
+        let Some(Over::Sessions(list)) = &mut self.over else { return };
+        let sent = Uuid::new_v4();
+        let Some(id) = list.delete(sent) else { return };
+        self.change_sessions(sent, move |sessions| sessions.remove(id));
+    }
+
+    /// Keep what was typed of what the session under the list's cursor is for, then read them again
+    fn keep_description(&mut self) {
+        let Some(Over::Sessions(list)) = &mut self.over else { return };
+        let sent = Uuid::new_v4();
+        let Some((id, description)) = list.enter_description(sent) else { return };
+        // this session's file is written by its keeper alone
+        if id == self.keeper.id() {
+            self.keeper.describe(description);
+            self.list_sessions();
+            return;
+        }
+        self.change_sessions(sent, move |sessions| sessions.describe(id, description));
+    }
+
+    /// Change a session that is not this one, then read them all again for their list
+    ///
+    /// # Arguments
+    ///
+    /// * `sent` - What they are asked for under
+    /// * `change` - What to do
+    fn change_sessions(&self, sent: Uuid, change: impl FnOnce(&Sessions) -> Result<(), String> + Send + 'static) {
+        let work = move |sessions: &Sessions| {
+            let changed = change(sessions);
+            let mut read = sessions.read();
+            // why it is as it was is said with why anything else is not
+            read.problems.extend(changed.err());
+            read
+        };
+        self.on_disk(self.keeper.sessions().clone(), work, move |read| AppEvent::SessionsRead { sent, read });
+    }
+
+    /// Show the sessions that were read, if their list is still open
+    ///
+    /// # Arguments
+    ///
+    /// * `sent` - What they were asked for under
+    /// * `read` - What was read, or why nothing was
+    fn handle_sessions_read(&mut self, sent: Uuid, read: Result<resume::Read, String>) {
+        let read = read.unwrap_or_else(|why| resume::Read { sessions: Vec::new(), problems: vec![why] });
+        if let Some(Over::Sessions(list)) = &mut self.over {
+            list.settle(sent, read);
+        }
+    }
+
+    /// Take up the session that was claimed, if the list it was chosen in is still open
+    ///
+    /// # Arguments
+    ///
+    /// * `claimed` - The session, or why it could not be claimed
+    fn handle_claimed(&mut self, claimed: Result<Claimed, String>)
+    where
+        S: 'static,
+    {
+        // one that is no longer wanted is let go of as it is dropped
+        let Some(Over::Sessions(list)) = &mut self.over else { return };
+        match claimed {
+            Ok(claimed) => {
+                self.over = None;
+                self.take_up(claimed);
+            }
+            Err(why) => list.refuse(why),
+        }
+    }
+
+    /// Open what a session had open, running none of it
+    ///
+    /// Where nothing was done here yet this goes on as that session. Otherwise its tabs are added to those open, whose panes, rows
+    /// and running queries stay as they are, and this stays the session it is.
+    ///
+    /// # Arguments
+    ///
+    /// * `claimed` - The session
+    fn take_up(&mut self, claimed: Claimed)
+    where
+        S: 'static,
+    {
+        let fresh = !self.keeper.begun() && self.focused_before.is_empty() && self.tabs.tabs.iter().all(Tab::untouched);
+        let open = match fresh {
+            true => self.keeper.take_up(claimed),
+            false => claimed.session.open,
+        };
+        if fresh {
+            self.tabs.tabs.clear();
+        }
+        let mut opened = Vec::with_capacity(open.tabs.len());
+        for kept in &open.tabs {
+            // an empty one is only worth its place in the panes
+            let empty = kept.kind == TabKind::Query && kept.query.trim().is_empty();
+            opened.push((fresh || !empty).then(|| self.open_kept(kept)));
+        }
+        // a file somebody edited may hold no tab at all
+        if self.tabs.tabs.is_empty() {
+            self.tabs.add_tab();
+        }
+        let active = opened.get(open.active).copied().flatten().or_else(|| opened.iter().copied().flatten().last());
+        if let Some(at) = self.tabs.tabs.iter().position(|tab| Some(tab.id) == active) {
+            self.tabs.set_active(at);
+        }
+        if fresh {
+            self.lay_out_kept(&open, &opened);
+        }
+        self.sync_focused_pane_tab();
+        // the keys go where the query that was open is, whose next Enter runs it
+        self.blur_query();
+        self.focus_query();
+        if let Some(tab) = self.tabs.get_active_mut() {
+            tab.completion.close();
+        }
+    }
+
+    /// Open one tab of a session, and hand back which it is
+    ///
+    /// # Arguments
+    ///
+    /// * `kept` - What was kept of it
+    fn open_kept(&mut self, kept: &KeptTab) -> Uuid
+    where
+        S: 'static,
+    {
+        match kept.kind {
+            TabKind::Query => self.tabs.add_tab(),
+            TabKind::Cluster => self.tabs.add_cluster_tab(self.session.routed(), &self.app_tx),
+            // there is one of each of these at most, which is gone to where it is open already
+            TabKind::Log => self.tabs.show_log(&self.log),
+            TabKind::Stats => self.open_stats(),
+        }
+        let tab = &mut self.tabs.tabs[self.tabs.active];
+        tab.resume(kept);
+        tab.id
+    }
+
+    /// Lay the panes out as a session had them, or leave one where its layout does not fit its tabs
+    ///
+    /// # Arguments
+    ///
+    /// * `open` - What the session had open
+    /// * `opened` - Each of its tabs
+    fn lay_out_kept(&mut self, open: &Open, opened: &[Option<Uuid>]) {
+        // the sidebar goes back around them
+        let shown = self.sidebar_pane.is_some();
+        self.hide_sidebar();
+        self.panes.clear();
+        if open.layout.fits(opened.len(), open.active) {
+            let mut panes = Vec::new();
+            let root = self.panes_of(&open.layout, opened, &mut panes);
+            // the active tab's pane has the keys, and the others are gone back to in their order
+            let (focused, others): (Vec<_>, Vec<_>) = panes.into_iter().partition(|(tab, _)| *tab == open.active);
+            if let [(_, pane)] = focused[..] {
+                self.focused_content_pane = pane;
+                self.focused_before = others.into_iter().map(|(_, pane)| pane).rev().collect();
+                self.lay_out(root);
+            }
+        }
+        if let Some(ratio) = open.sidebar.filter(|ratio| *ratio > 0.0 && *ratio < 1.0) {
+            self.sidebar_ratio = ratio;
+        }
+        if shown || open.sidebar.is_some() {
+            self.show_sidebar();
+        }
+    }
+
+    /// Make the panes of a layout, each showing its tab
+    ///
+    /// # Arguments
+    ///
+    /// * `layout` - The layout
+    /// * `opened` - The tabs
+    /// * `made` - Where each pane made goes, with the place of its tab
+    fn panes_of(&mut self, layout: &Layout, opened: &[Option<Uuid>], made: &mut Vec<(usize, PaneId)>) -> Node {
+        match layout {
+            Layout::Pane(tab) => {
+                let pane = self.hypertile.state_mut().allocate_pane_id();
+                if let Some(id) = opened[*tab] {
+                    self.panes.insert(pane, PaneKind::Content(id));
+                }
+                made.push((*tab, pane));
+                Node::Pane(pane)
+            }
+            Layout::Split { beside, ratio, first, second } => Node::Split {
+                direction: if *beside { Direction::Horizontal } else { Direction::Vertical },
+                ratio: *ratio,
+                first: Box::new(self.panes_of(first, opened, made)),
+                second: Box::new(self.panes_of(second, opened, made)),
+            },
+        }
+    }
+
+    /// How some panes are laid out, by the places of their tabs, or none where they show none
+    ///
+    /// # Arguments
+    ///
+    /// * `node` - The panes
+    fn layout_of(&self, node: &Node) -> Option<Layout> {
+        match node {
+            Node::Pane(pane) => {
+                let shown = self.tab_in(*pane)?;
+                self.tabs.tabs.iter().position(|tab| tab.id == shown).map(Layout::Pane)
+            }
+            Node::Split { direction, ratio, first, second } => match (self.layout_of(first), self.layout_of(second)) {
+                (Some(first), Some(second)) => Some(Layout::Split {
+                    beside: *direction == Direction::Horizontal,
+                    ratio: *ratio,
+                    first: Box::new(first),
+                    second: Box::new(second),
+                }),
+                // the sidebar shows no tab, so what it is beside has the whole
+                (one, other) => one.or(other),
+            },
+        }
+    }
+
+    /// Keep what is open now, if it is not what was kept last
+    fn keep_session(&mut self) {
+        let Some(active) = self.tabs.get_active() else { return };
+        // a session is called by the query that was open last, which an empty box or a tab with none leaves as it was
+        let typed = |tab: &Tab<S>| Some(tab.query.trim()).filter(|query| !query.is_empty()).map(str::to_owned);
+        let name = typed(active).or_else(|| self.keeper.name().map(str::to_owned)).or_else(|| self.tabs.tabs.iter().find_map(typed));
+        // nothing was typed anywhere yet
+        let Some(name) = name else { return };
+        let root = self.hypertile.root();
+        let sidebar = match root {
+            Node::Split { ratio, .. } if self.sidebar_pane.is_some() => Some(*ratio),
+            _ => None,
+        };
+        let open = Open {
+            name,
+            tabs: self.tabs.tabs.iter().map(Tab::kept).collect(),
+            active: self.tabs.active,
+            layout: self.layout_of(root).unwrap_or(Layout::Pane(self.tabs.active)),
+            sidebar,
+        };
+        self.keeper.keep(open);
     }
 
     /// List the saved queries, reading them again, so that what a team changed since is there
@@ -1377,6 +1700,7 @@ where
             Some(Over::History(search)) => return search.type_char(c, &self.history),
             Some(Over::Saved(list)) => return list.type_char(c),
             Some(Over::Save(prompt)) => return prompt.type_char(c),
+            Some(Over::Sessions(list)) => return list.type_char(c),
             Some(Over::Palette(palette)) => return palette.type_char(c),
             Some(Over::Menu(_)) => return,
             None => {}
@@ -1422,6 +1746,8 @@ where
             Some(Over::History(_)) => return vec![Context::HistorySearch],
             Some(Over::Saved(_)) => return vec![Context::Saved],
             Some(Over::Save(_)) => return vec![Context::SaveQuery],
+            Some(Over::Sessions(list)) if list.describing() => return vec![Context::DescribeSession],
+            Some(Over::Sessions(_)) => return vec![Context::Sessions],
             Some(Over::Palette(_)) => return vec![Context::Palette],
             Some(Over::Menu(_)) => return vec![Context::Menu],
             None => {}
@@ -1527,6 +1853,8 @@ where
             // list the saved queries, or save the one in the box
             Action::OpenSaved => self.list_saved(),
             Action::SaveQuery if self.query_focused => self.ask_name(),
+            // list the sessions kept, to resume one
+            Action::OpenSessions => self.list_sessions(),
             // find anything there is to do or to open
             Action::OpenPalette => self.open_palette(),
             // hand the query to the user's editor, which the event loop does once this is handled
@@ -2923,12 +3251,21 @@ where
             keep: self.key_of(Context::SaveQuery, Action::KeepQuery),
             switch: self.key_of(Context::SaveQuery, Action::SwitchWhose),
         };
+        let sessions = SessionKeys {
+            resume: self.key_of(Context::Sessions, Action::ResumeSession),
+            describe: self.key_of(Context::Sessions, Action::DescribeSession),
+            delete: self.key_of(Context::Sessions, Action::DeleteSession),
+            close: self.key_of(Context::Sessions, Action::CloseSessions),
+            keep: self.key_of(Context::DescribeSession, Action::KeepDescription),
+            leave: self.key_of(Context::DescribeSession, Action::LeaveDescription),
+        };
         let palette = PaletteKeys { choose: self.key_of(Context::Palette, Action::ChooseFound) };
         self.completion_menu.put_away();
         match &mut self.over {
             Some(Over::History(search)) => search.draw(frame, chunks[1], &self.history),
             Some(Over::Saved(list)) => list.draw(frame, chunks[1], &saved),
             Some(Over::Save(prompt)) => prompt.draw(frame, chunks[1], &self.files, &save),
+            Some(Over::Sessions(list)) => list.draw(frame, chunks[1], &sessions),
             Some(Over::Palette(open)) => open.draw(frame, chunks[1], &palette),
             Some(Over::Menu(menu)) => menu.draw(frame),
             None => {
@@ -3035,6 +3372,7 @@ where
         // what is still running ends here
         self.tabs.tabs.iter_mut().for_each(Tab::leave_run);
         self.remember();
+        self.keep_session();
         Ok(())
     }
 
@@ -3048,6 +3386,8 @@ where
         let Ok(event) = self.app_rx.recv().await else {
             return Ok(false);
         };
+        // time that passes changes nothing that is kept
+        let ticked = matches!(event, AppEvent::Tick);
         match event {
             // there is nothing to do for it but the drawing below
             AppEvent::Tick => self.ticking = false,
@@ -3114,6 +3454,8 @@ where
             }
             AppEvent::SavedRead { sent, read } => self.handle_saved_read(sent, read),
             AppEvent::SavedWritten { sent, outcome } => self.handle_saved_written(sent, outcome),
+            AppEvent::SessionsRead { sent, read } => self.handle_sessions_read(sent, read),
+            AppEvent::SessionClaimed { claimed } => self.handle_claimed(claimed),
             AppEvent::Transferred { id, outcome } => self.settle_transfer(id, outcome),
             AppEvent::EditOutcome { tab_id, round, row, outcome } => {
                 // a tab closed since has nobody to tell
@@ -3146,6 +3488,10 @@ where
         // what an answer ended is kept, and said where nobody would see it
         self.remember();
         self.raise_notices();
+        // and what is open now is kept, for however this ends
+        if !ticked {
+            self.keep_session();
+        }
         // a script's text is taken once a frame, however much of it there is
         let height = usize::from(self.tabs.viewport_height);
         self.tabs.tabs.iter_mut().for_each(|tab| tab.follow_script(height));

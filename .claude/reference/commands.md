@@ -2542,6 +2542,10 @@ cargo test -p shoalctl --test scan_pages watched
 # `films`, `shelf` and `stub`. By hand, `SCAN COUNT(*)` over 150,000 rows, and another tab clicked before it ends
 cargo test -p shoalctl --lib notices
 cargo test -p shoalctl --test notices
+# a session resumed (2026-12-24): its tabs back and none run, one open elsewhere copied, the oldest let go of. By hand, on a standalone node with
+# `XDG_STATE_HOME` and `XDG_CONFIG_HOME` in a scratch directory: quit and `resume`, `kill -9` and `resume <id>`, and one session opened twice
+cargo test -p shoalctl --lib resume
+cargo test -p shoalctl --test resume
 # the clipboard (2026-12-24): each format decoded out of the OSC 52 sent, and what is refused. By hand, the example `bucket_browser` in a
 # `tmux -L <name>` of its own with `set -s set-clipboard on`, whose `show-buffer` is what was copied
 cargo test -p shoalctl --lib clipboard
