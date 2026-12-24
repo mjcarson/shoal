@@ -421,6 +421,7 @@ fn every_key_handled_today_reaches_its_action() {
         (Char('w'), Action::ClearQuery),
         (Char('c'), Action::OpenClusterTab),
         (Char('l'), Action::OpenLogTab),
+        (Char('j'), Action::OpenNotice),
         (Char('p'), Action::CloseTab),
         (Esc, Action::CancelKeys),
     ];
@@ -913,6 +914,10 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                     "Find an action, a table or a saved query" => app.contexts() == [Context::Palette],
                     "Open the log" => {
                         app.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Log) && !app.query_focused
+                    }
+                    // nothing ended out of sight, which is said
+                    "Go to the tab where work ended last, out of sight" => {
+                        grid.note.as_ref().is_some_and(|note| note.problem && note.text.contains("nothing ended"))
                     }
                     "Open the cluster's figures" => {
                         app.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Stats) && !app.query_focused

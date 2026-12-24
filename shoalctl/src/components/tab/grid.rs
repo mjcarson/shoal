@@ -2435,7 +2435,7 @@ fn width_of(text: &str, quoted: bool) -> usize {
 /// * `text` - The text
 /// * `quoted` - Whether it is the inside of a quoted string
 /// * `width` - The width to cut it to
-pub(super) fn cut(text: &str, quoted: bool, width: usize) -> String {
+pub(crate) fn cut(text: &str, quoted: bool, width: usize) -> String {
     let mut out = String::new();
     let mut used = 0;
     // how much of it fits with an ellipsis after it, in bytes

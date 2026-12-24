@@ -2538,6 +2538,10 @@ cargo test -p shoalctl --test panes -- --ignored --nocapture
 cargo test -p shoalctl --lib watching
 cargo test -p shoalctl --test watch
 cargo test -p shoalctl --test scan_pages watched
+# notices of what ended in a tab not shown (2026-12-24): what raises one, what does not, and what puts it away, over the stub nodes of
+# `films`, `shelf` and `stub`. By hand, `SCAN COUNT(*)` over 150,000 rows, and another tab clicked before it ends
+cargo test -p shoalctl --lib notices
+cargo test -p shoalctl --test notices
 # the clipboard (2026-12-24): each format decoded out of the OSC 52 sent, and what is refused. By hand, the example `bucket_browser` in a
 # `tmux -L <name>` of its own with `set -s set-clipboard on`, whose `show-buffer` is what was copied
 cargo test -p shoalctl --lib clipboard

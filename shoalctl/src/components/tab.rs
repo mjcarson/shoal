@@ -42,6 +42,7 @@ use crate::images::{Drawn, Images};
 use crate::imports::Import;
 use crate::keymap::Action;
 use crate::log::LogLines;
+use crate::notices::{Finished, Outcome};
 use crate::script::{self, Halt, Script, Shown, Transcript};
 use crate::session::{Session, Set};
 use crate::tasks;
@@ -121,7 +122,7 @@ pub use typed::TypedText;
 pub use upload::{UploadKeys, UploadPreview, UploadPrompt};
 pub use value::ValueEditor;
 pub(crate) use browser::{counted, cut_start};
-pub(crate) use grid::{drawn_chars, pad, read_value};
+pub(crate) use grid::{cut, drawn_chars, pad, read_value};
 pub(crate) use preview::refusal;
 pub(crate) use progress::{count, grouped};
 pub(crate) use route::explained;
@@ -168,6 +169,8 @@ pub struct ClusterState {
     pub reading: bool,
     /// The lines the follow-up last rendered, drawn under the model
     pub outcome: Vec<String>,
+    /// The line of the operation that was sent last, which is what its end is said of
+    pub sent: String,
     /// Whether the poller should keep going; cleared when the tab closes
     pub alive: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -1174,10 +1177,21 @@ enum Opening {
 struct Run {
     /// What the history knows it by
     id: Uuid,
+    /// Its text
+    query: String,
     /// The rows or objects it handed out so far, or those its total counts, if it has any to
     rows: Option<u64>,
     /// How long its answers so far were waited for, which leaves out the time its reader took over them
     waited: Duration,
+}
+
+impl Run {
+    /// How many rows or objects it handed out, as it is said, if it has any to
+    fn handed_out(&self) -> Option<String> {
+        // a listing hands out a bucket's objects
+        let lists = self.query.split_whitespace().next().is_some_and(|word| word.eq_ignore_ascii_case("LIST"));
+        self.rows.map(|rows| count(rows, if lists { "object" } else { "row" }))
+    }
 }
 
 /// A query of the history that the query box holds as it was run
@@ -1264,6 +1278,10 @@ pub struct Tab<S: QuerySupport> {
     run: Option<Run>,
     /// What happened to this tab's queries that the history has yet to be told
     ran: Vec<history::Event>,
+    /// What ended here, or stopped to wait for its reader, since the UI last asked, whichever kind of work it was
+    finished: Vec<Finished>,
+    /// How the work stands that ended here last, and when it did, while this tab has yet to be shown since
+    pub unseen: Option<(Outcome, Instant)>,
     /// The query of the box that was run last, which the rows shown next answer
     asked: Option<String>,
     /// The query this tab runs again on a timer, while it does
@@ -1565,8 +1583,10 @@ impl<S: QuerySupport> Tab<S> {
         }
         self.scan.progress.rows += objects.len() as u64;
         self.count_run(objects.len() as u64);
-        if state == ListingState::Done {
-            self.end_run(How::Done);
+        match state {
+            ListingState::Done => self.end_run(How::Done),
+            ListingState::Paused => self.pause_run(),
+            _ => {}
         }
         self.error = None;
         if let Some(browser) = &mut self.browser {
@@ -1790,8 +1810,8 @@ impl<S: QuerySupport> Tab<S> {
         let id = Uuid::new_v4();
         let query = query.trim().to_owned();
         self.asked = Some(query.clone());
-        self.ran.push(history::Event::Started { id, at: history::now(), query });
-        self.run = Some(Run { id, rows: None, waited: Duration::ZERO });
+        self.ran.push(history::Event::Started { id, at: history::now(), query: query.clone() });
+        self.run = Some(Run { id, query, rows: None, waited: Duration::ZERO });
         // one that was recalled is the newest now, so the one before it is looked for from there
         if let Some(recalled) = &mut self.recalled {
             recalled.id = id;
@@ -1833,6 +1853,10 @@ impl<S: QuerySupport> Tab<S> {
         let id = Uuid::new_v4();
         self.ran.push(history::Event::Started { id, at: history::now(), query: query.trim().to_owned() });
         self.ran.push(history::Event::Ended { id, ended: Ended { how, rows: None, ms: 0 } });
+        match &came {
+            Ok(()) => self.finish(Outcome::Done, query, "set"),
+            Err(why) => self.finish(Outcome::Failed, query, why.lines().next().unwrap_or_default()),
+        }
         self.error = came.err().map(QueryError::plain);
         self.completion.close();
     }
@@ -1849,7 +1873,40 @@ impl<S: QuerySupport> Tab<S> {
         // what it was still waiting for counts too
         let waited = run.waited + self.scan.since.map_or(Duration::ZERO, |since| since.elapsed());
         let ms = u64::try_from(waited.as_millis()).unwrap_or(u64::MAX);
+        match &how {
+            How::Done => {
+                let took = running::took(waited);
+                let said = run.handed_out().map_or_else(|| format!("done in {took}"), |rows| format!("{rows} in {took}"));
+                self.finish(Outcome::Done, &run.query, &said);
+            }
+            How::Failed(why) => self.finish(Outcome::Failed, &run.query, why),
+            // whoever stopped it was here to do so
+            How::Stopped | How::Unknown => {}
+        }
         self.ran.push(history::Event::Ended { id: run.id, ended: Ended { how, rows: run.rows, ms } });
+    }
+
+    /// Say that work of this tab ended, or stopped to wait for its reader, for a notice to be raised if nobody sees it
+    ///
+    /// # Arguments
+    ///
+    /// * `outcome` - How it stands
+    /// * `what` - What it was
+    /// * `how` - What came of it
+    pub(crate) fn finish(&mut self, outcome: Outcome, what: &str, how: &str) {
+        self.finished.push(Finished::new(outcome, what, how));
+    }
+
+    /// Say that the query running stopped to wait for its reader, with rows to be read
+    fn pause_run(&mut self) {
+        let Some(run) = &self.run else { return };
+        let said = run.handed_out().map_or_else(|| "more to read".to_owned(), |rows| format!("{rows} so far, more to read"));
+        self.finished.push(Finished::new(Outcome::Paused, &run.query, &said));
+    }
+
+    /// Take what ended here since the UI last asked, the latest last
+    pub(crate) fn take_finished(&mut self) -> Vec<Finished> {
+        std::mem::take(&mut self.finished)
     }
 
     /// Give up on the query running, as closing this tab or running another query in it does
@@ -2707,6 +2764,9 @@ impl<S: QuerySupport> Tab<S> {
                 } else if self.watch.is_some() {
                     // a watched query's runs are each read to their end, and the first is no other
                     self.scan.more();
+                } else if self.scan.pages == 1 {
+                    // its reader may have left before there was anything to read
+                    self.pause_run();
                 }
             }
             // the rows handed out so far stay, under the refusal that ended the scan
@@ -3037,12 +3097,15 @@ impl<S: QuerySupport> Tab<S> {
     pub fn settle_insert(&mut self, sent: Uuid, outcome: EditOutcome) {
         // an outcome nobody waits for any more is of a form that says so already
         let Some(form) = self.form.as_mut().filter(|form| form.waits_for(sent)) else { return };
+        let table = form.table().to_owned();
+        let what = format!("INSERT INTO {table}");
         if let EditOutcome::Failed(why) = outcome {
-            form.refuse(why);
+            form.refuse(why.clone());
+            self.finish(Outcome::Failed, &what, why.lines().next().unwrap_or_default());
             return;
         }
-        let table = form.table().to_owned();
         let said = format!("inserted one row into {table}");
+        self.finish(Outcome::Done, &what, &said);
         self.form = None;
         // what is still being read is of the rows this one takes the place of
         self.halt();
@@ -3112,7 +3175,9 @@ impl<S: QuerySupport> Tab<S> {
             grid.edits.drop_row(row);
         }
         if let Some((said, problem)) = grid.deletes.settle(row, outcome) {
-            grid.say(said, problem);
+            let what = format!("deletes of {}", grid.table.as_deref().unwrap_or("rows"));
+            grid.say(said.clone(), problem);
+            self.finish(if problem { Outcome::Failed } else { Outcome::Done }, &what, &said);
         }
     }
 
@@ -3239,6 +3304,8 @@ where
             writing: None,
             run: None,
             ran: Vec::new(),
+            finished: Vec::new(),
+            unseen: None,
             asked: None,
             watch: None,
             export_prompt: None,
@@ -4367,7 +4434,9 @@ where
             grid.set_row(row, headers, values);
         }
         if let Some((said, problem)) = grid.edits.settle(row, outcome) {
-            grid.say(said, problem);
+            let what = format!("edits of {}", grid.table.as_deref().unwrap_or("rows"));
+            grid.say(said.clone(), problem);
+            self.finish(if problem { Outcome::Failed } else { Outcome::Done }, &what, &said);
         }
     }
 
@@ -4638,6 +4707,7 @@ where
             action
         };
         self.undo.record(&self.query, self.query_cursor);
+        self.cluster.sent = line;
         self.query.clear();
         self.query_cursor = 0;
         // a node that cannot decode a kind closes the connection, so a kind the model says the
@@ -4888,11 +4958,13 @@ impl TabSelector {
         let mut x = area.x + 1;
         // build each tab span
         for (index, tab) in tabs.tabs.iter().enumerate() {
-            // add padding around the label, and a spinner while the tab is running something, or a mark while it watches a query
-            let label = match tab.elapsed() {
-                Some(ran) => format!(" {} {} ", running::spinner(ran), tab.label),
-                None if tab.watch.is_some() => format!(" ↻ {} ", tab.label),
-                None => format!(" {} ", tab.label),
+            // add padding around the label, and a spinner while the tab is running something, how what ended there stands until
+            // it is shown, or a mark while it watches a query
+            let label = match (tab.elapsed(), tab.unseen) {
+                (Some(ran), _) => format!(" {} {} ", running::spinner(ran), tab.label),
+                (None, Some((outcome, _))) => format!(" {} {} ", outcome.mark(), tab.label),
+                (None, None) if tab.watch.is_some() => format!(" ↻ {} ", tab.label),
+                (None, None) => format!(" {} ", tab.label),
             };
             let label_len = label.width() as u16;
             // track this tab's position
@@ -4903,6 +4975,9 @@ impl TabSelector {
                     .fg(Color::Black)
                     .bg(Color::Blue)
                     .add_modifier(Modifier::BOLD)
+            } else if let (None, Some((outcome, _))) = (tab.elapsed(), tab.unseen) {
+                // the whole label has its colour, since one character of it is easily missed
+                Style::default().fg(Color::Black).bg(outcome.colour())
             } else {
                 Style::default().fg(Color::White).bg(Color::DarkGray)
             };

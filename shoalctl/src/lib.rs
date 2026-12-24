@@ -71,6 +71,7 @@ pub mod imports;
 pub mod keymap;
 pub mod link;
 pub mod log;
+pub mod notices;
 mod password;
 mod reads;
 mod same;
@@ -318,8 +319,8 @@ pub enum AppEvent<S: QuerySupport> {
         tab_id: Uuid,
         /// The operation
         op: Uuid,
-        /// The lines to show and whether the record is done, or why it could not be read
-        record: Result<(Vec<String>, bool), String>,
+        /// What the record said, or why it could not be read
+        record: Result<shoaladm::cluster::FollowedRecord, String>,
     },
     /// What an operation a cluster tab submitted came to
     AdminOutcome {

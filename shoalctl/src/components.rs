@@ -17,4 +17,4 @@ pub use tab::{
     SelectedRow, Selection, Shape, SortBy, Sourced, Statement, StatsView, Summary, Tab, TabContent, TabKind, TabQueryBar, TabSelector, TabState, TypedText, UploadKeys, UploadPreview, UploadPrompt, ValueEditor, WATCH_ROWS, Watch, Written,
     layout_query, read_debug, select_row,
 };
-pub(crate) use tab::{count, counted, cut_start, drawn_chars, explained, found_none, grouped, pad, path_typed, read_value, refusal, spinner, time_taken, written_key};
+pub(crate) use tab::{count, counted, cut, cut_start, drawn_chars, explained, found_none, grouped, pad, path_typed, read_value, refusal, spinner, time_taken, written_key};

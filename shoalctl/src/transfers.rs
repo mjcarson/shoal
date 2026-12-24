@@ -31,6 +31,7 @@ use tokio::task::AbortHandle;
 use tracing::{Level, event};
 use uuid::Uuid;
 
+use crate::notices::{Finished, Outcome};
 use crate::components::{PickedObject, count, counted, cut_start, grouped, spinner, time_taken};
 use crate::{deletes, downloads, uploads};
 
@@ -359,10 +360,21 @@ enum Ended {
     Failed(String),
 }
 
+/// The tab a transfer was started from, which it may outlive
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    /// The tab
+    pub tab: Uuid,
+    /// What it was called as the transfer was started
+    pub name: String,
+}
+
 /// What a transfer is of, as it is started
 pub(crate) struct Started {
     /// What tells its end from another's
     pub id: Uuid,
+    /// The tab it was started from
+    pub from: Origin,
     /// The bucket it reads or writes, which an export has none of
     pub bucket: Option<BucketId>,
     /// Where it goes, as it is shown
@@ -464,6 +476,41 @@ impl Transfer {
         said
     }
 
+    /// What came of it in one line, once it has ended: the mark it is given, what is said, and the colour of both
+    fn result(&self) -> Option<(char, String, Color)> {
+        let load = |count: &AtomicU64| count.load(Ordering::Relaxed);
+        let (progress, way) = (&self.of.progress, self.of.progress.way);
+        let (landed, same, refused) = (load(&progress.landed), load(&progress.same), load(&progress.refused));
+        let (ended, took) = self.ended.as_ref()?;
+        let done = match way {
+            Way::Export => format!("{} {}", count(landed, "row"), way.past()),
+            _ => format!("{} {}", counted(landed), way.past()),
+        };
+        let mut said = match ended {
+            Ended::Done => done,
+            // an export that did not end left no file, so nothing of it was exported
+            Ended::Cancelled if way == Way::Export => format!("cancelled after {}, no file left", count(landed, "row")),
+            Ended::Failed(why) if way == Way::Export => format!("{why}, no file written"),
+            Ended::Cancelled => format!("cancelled with {done}"),
+            Ended::Failed(why) => format!("{why}, with {done}"),
+        };
+        if same > 0 {
+            said += &format!(", {same} {}", way.already());
+        }
+        if refused > 0 {
+            said += &format!(", {refused} refused");
+        }
+        // of a file that is not there, how much was written of it says nothing
+        if way != Way::Export || matches!(ended, Ended::Done) {
+            said += &format!(", {} {} in {}", human_bytes(load(&progress.moved)), way.moved(), time_taken(*took));
+        }
+        Some(match ended {
+            Ended::Done if refused == 0 => ('✓', said, Color::Green),
+            Ended::Failed(_) => ('✗', said, Color::Red),
+            Ended::Done | Ended::Cancelled => ('!', said, Color::Yellow),
+        })
+    }
+
     /// The lines this is drawn as: how far it has got or what came of it, then each object named that could not be moved
     ///
     /// # Arguments
@@ -472,8 +519,9 @@ impl Transfer {
     fn lines(&self, width: usize) -> Vec<Line<'static>> {
         let load = |count: &AtomicU64| count.load(Ordering::Relaxed);
         let (progress, way) = (&self.of.progress, self.of.progress.way);
-        let (landed, same, refused) = (load(&progress.landed), load(&progress.same), load(&progress.refused));
-        let (mark, said, colour) = match &self.ended {
+        let refused = load(&progress.refused);
+        let (mark, said, colour) = match self.result() {
+            Some(result) => result,
             None if self.stopping => {
                 let said = match way {
                     Way::Delete => "cancelling: the deletes that were sent are waited for",
@@ -501,35 +549,6 @@ impl Transfer {
                     }
                 }
                 (spinner(self.since.elapsed()), said, Color::White)
-            }
-            Some((ended, took)) => {
-                let done = match way {
-                    Way::Export => format!("{} {}", count(landed, "row"), way.past()),
-                    _ => format!("{} {}", counted(landed), way.past()),
-                };
-                let mut said = match ended {
-                    Ended::Done => done,
-                    // an export that did not end left no file, so nothing of it was exported
-                    Ended::Cancelled if way == Way::Export => format!("cancelled after {}, no file left", count(landed, "row")),
-                    Ended::Failed(why) if way == Way::Export => format!("{why}, no file written"),
-                    Ended::Cancelled => format!("cancelled with {done}"),
-                    Ended::Failed(why) => format!("{why}, with {done}"),
-                };
-                if same > 0 {
-                    said += &format!(", {same} {}", way.already());
-                }
-                if refused > 0 {
-                    said += &format!(", {refused} refused");
-                }
-                // of a file that is not there, how much was written of it says nothing
-                if way != Way::Export || matches!(ended, Ended::Done) {
-                    said += &format!(", {} {} in {}", human_bytes(load(&progress.moved)), way.moved(), time_taken(*took));
-                }
-                match ended {
-                    Ended::Done if refused == 0 => ('✓', said, Color::Green),
-                    Ended::Failed(_) => ('✗', said, Color::Red),
-                    Ended::Done | Ended::Cancelled => ('!', said, Color::Yellow),
-                }
             }
         };
         // the path gives way to what is said of it
@@ -602,21 +621,33 @@ impl Transfers {
         });
     }
 
-    /// Note the end of a transfer, unless it was cancelled first
+    /// Note the end of a transfer, unless it was cancelled first, and hand back what to say of it to whoever started it
+    ///
+    /// There is nothing to say of one that was cancelled, which its user did.
     ///
     /// # Arguments
     ///
     /// * `id` - The transfer
     /// * `outcome` - Why it could not go on, if it could not
-    pub fn settle(&mut self, id: Uuid, outcome: Result<(), String>) {
-        if let Some(transfer) = self.all.iter_mut().find(|transfer| transfer.of.id == id) {
-            let ended = match outcome {
-                Ok(()) if transfer.stopping => Ended::Cancelled,
-                Ok(()) => Ended::Done,
-                Err(why) => Ended::Failed(why),
-            };
-            transfer.end(ended);
+    pub fn settle(&mut self, id: Uuid, outcome: Result<(), String>) -> Option<(Origin, Finished)> {
+        let transfer = self.all.iter_mut().find(|transfer| transfer.of.id == id && transfer.running())?;
+        let ended = match outcome {
+            Ok(()) if transfer.stopping => Ended::Cancelled,
+            Ok(()) => Ended::Done,
+            Err(why) => Ended::Failed(why),
+        };
+        let (cancelled, failed) = (ended == Ended::Cancelled, matches!(ended, Ended::Failed(_)));
+        transfer.end(ended);
+        if cancelled {
+            return None;
         }
+        // an object that was refused is not where it was to go, whatever became of the others
+        let progress = &transfer.of.progress;
+        let whole = !failed && progress.refused.load(Ordering::Relaxed) == 0;
+        let (_, said, _) = transfer.result()?;
+        let what = format!("{} {}", progress.way.name(), transfer.of.target);
+        let outcome = if whole { Outcome::Done } else { Outcome::Failed };
+        Some((transfer.of.from.clone(), Finished::new(outcome, &what, &said)))
     }
 
     /// Cancel the latest transfer that is running and was not asked to stop, returning whether one was

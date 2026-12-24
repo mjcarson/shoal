@@ -39,11 +39,12 @@ use crate::history::History;
 use crate::images::Images;
 use crate::link::{self, Following, Link};
 use crate::log::LogLines;
+use crate::notices::{Finished, Notices, Outcome};
 use crate::saved::{Files, Kept, Read};
 use crate::session::{Pinned, Session, Set};
 use crate::settings::Settings;
 use crate::tasks;
-use crate::transfers::Transfers;
+use crate::transfers::{Origin, Transfers};
 
 /// The longest between two clicks that make a double click
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
@@ -256,6 +257,8 @@ pub struct App<S: QuerySupport + Send + Sync> {
     clipboard: Clipboard,
     /// The objects being downloaded or deleted, the files being uploaded and the rows being exported, which are no tab's
     pub transfers: Transfers,
+    /// What ended in tabs that are not shown, until it fades
+    pub notices: Notices,
     /// What takes the answers the terminal still owes out of the keys, if it owes any
     late: Option<Late>,
     /// Where a click went to a cell and when, until another is made or it is too late for one to make it a double click
@@ -421,6 +424,7 @@ where
             images: Images::default(),
             clipboard: Clipboard::default(),
             transfers: Transfers::default(),
+            notices: Notices::default(),
             leaving: false,
             late: None,
             clicked: None,
@@ -893,16 +897,106 @@ where
         if pane == self.focused_content_pane {
             return true;
         }
-        if let Some(grid) = self.tabs.get_active_mut().and_then(|tab| tab.grid.as_mut())
-            && grid.editor.is_some()
-        {
-            grid.stage();
-            if grid.editor.is_some() {
-                return false;
-            }
+        if !self.leave_cell() {
+            return false;
         }
         self.go_to_pane(pane);
         true
+    }
+
+    /// Stage a cell half typed in the active tab's rows, returning whether the tab can be left, none being typed any more
+    fn leave_cell(&mut self) -> bool {
+        let Some(grid) = self.tabs.get_active_mut().and_then(|tab| tab.grid.as_mut()) else { return true };
+        if grid.editor.is_some() {
+            grid.stage();
+        }
+        grid.editor.is_none()
+    }
+
+    /// What a tab is called where it is named away from the tab bar: its place there and its label, which others may have too
+    ///
+    /// # Arguments
+    ///
+    /// * `tab_id` - The tab
+    fn name_of(&self, tab_id: Uuid) -> Option<String> {
+        let at = self.tabs.tabs.iter().position(|tab| tab.id == tab_id)?;
+        Some(format!("{} · {}", at + 1, self.tabs.tabs[at].label))
+    }
+
+    /// The active tab, as a transfer started from it names it
+    fn origin(&self) -> Origin {
+        let tab = self.tabs.get_active().map(|tab| tab.id).unwrap_or_default();
+        Origin { tab, name: self.name_of(tab).unwrap_or_default() }
+    }
+
+    /// Raise a notice of whatever ended in each tab, and mark that tab
+    ///
+    /// Those of the tabs that a pane shows are put away before anything is drawn, by [`App::settle_notices`] alone.
+    fn raise_notices(&mut self) {
+        let now = Instant::now();
+        for at in 0..self.tabs.tabs.len() {
+            let tab = &mut self.tabs.tabs[at];
+            let (id, finished) = (tab.id, tab.take_finished());
+            // of several that ended at once the last is said, as it would take the place of the others
+            let Some(last) = finished.into_iter().next_back() else { continue };
+            self.tabs.tabs[at].unseen = Some((last.outcome, now));
+            let name = self.name_of(id).unwrap_or_default();
+            self.notices.raise(id, name, last, now);
+        }
+    }
+
+    /// Put away the notices whose time is over, and the notice and the mark of every tab a pane shows
+    ///
+    /// Each frame begins with this, so what ends in a tab that is shown is never said a second time, and going to a tab in
+    /// any way puts away what was said of it.
+    fn settle_notices(&mut self) {
+        self.notices.expire(Instant::now());
+        let shown: Vec<Uuid> = self.panes.keys().filter_map(|pane| self.tab_in(*pane)).collect();
+        for tab in self.tabs.tabs.iter_mut().filter(|tab| shown.contains(&tab.id)) {
+            tab.unseen = None;
+            self.notices.drop_of(tab.id);
+        }
+    }
+
+    /// Note the end of a transfer, and have it said by the tab it was started from, or by a notice alone if that was closed
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The transfer
+    /// * `outcome` - Why it could not go on, if it could not
+    fn settle_transfer(&mut self, id: Uuid, outcome: Result<(), String>) {
+        let Some((from, finished)) = self.transfers.settle(id, outcome) else { return };
+        match self.tabs.tabs.iter_mut().find(|tab| tab.id == from.tab) {
+            Some(tab) => {
+                let Finished { outcome, what, how } = finished;
+                tab.finish(outcome, &what, &how);
+            }
+            None => self.notices.raise(from.tab, format!("{} (closed)", from.name), finished, Instant::now()),
+        }
+    }
+
+    /// Go to the tab a notice is of, or to the one where work ended last if none is up, and put the notice away
+    ///
+    /// # Arguments
+    ///
+    /// * `clicked` - The tab of the notice that was clicked, none for the newest
+    fn open_notice(&mut self, clicked: Option<Uuid>) {
+        // a mark outlives its notice
+        let marked = self.tabs.tabs.iter().filter_map(|tab| Some((tab.unseen?.1, tab.id))).max().map(|(_, id)| id);
+        let Some(id) = clicked.or_else(|| self.notices.newest()).or(marked) else {
+            return self.refuse("nothing ended in a tab that is not shown".to_owned());
+        };
+        // a cell half typed that cannot be staged keeps the keys, and the notice stays up
+        if !self.leave_cell() {
+            return;
+        }
+        self.notices.drop_of(id);
+        // the tab a transfer was started from may be closed, which leaves nothing to go to
+        let Some(at) = self.tabs.tabs.iter().position(|tab| tab.id == id) else { return };
+        self.sidebar_focused = false;
+        self.blur_query();
+        self.tabs.set_active(at);
+        self.sync_focused_pane_tab();
     }
 
     /// The content pane drawn at a place on the screen, if one is
@@ -1491,7 +1585,8 @@ where
             }
             Action::StartExport => {
                 if let Some(export) = self.tabs.get_active_mut().and_then(Tab::take_export) {
-                    self.transfers.export(&self.session, &self.app_tx, export);
+                    let from = self.origin();
+                    self.transfers.export(&self.session, &self.app_tx, from, export);
                 }
             }
             Action::CloseExport => {
@@ -1649,6 +1744,8 @@ where
                 self.tabs.show_log(&self.log);
                 self.sync_focused_pane_tab();
             }
+            // go to where work ended last while it was out of sight
+            Action::OpenNotice => self.open_notice(None),
             // go to the cluster's figures, whose tab has none either
             Action::OpenStatsTab => {
                 self.blur_query();
@@ -1772,7 +1869,8 @@ where
         let entered = self.tabs.get_active_mut().and_then(|tab| tab.enter_upload(&self.access));
         // nothing is begun that would only be waited for on the way out
         if let Some((upload, target)) = entered.filter(|_| !self.leaving) {
-            self.transfers.upload(self.session.routed(), &self.app_tx, upload, target);
+            let from = self.origin();
+            self.transfers.upload(self.session.routed(), &self.app_tx, from, upload, target);
         }
     }
 
@@ -1786,7 +1884,8 @@ where
         let entered = self.tabs.get_active_mut().and_then(|tab| tab.enter_delete(&self.access));
         // nothing is begun on the way out, which would only cut it short
         if let Some((picked, target)) = entered.filter(|_| !self.leaving) {
-            self.transfers.delete(self.session.routed(), &self.app_tx, picked, target);
+            let from = self.origin();
+            self.transfers.delete(self.session.routed(), &self.app_tx, from, picked, target);
         }
     }
 
@@ -1810,7 +1909,8 @@ where
         };
         browser.prompt = None;
         browser.act(Action::DropMarks);
-        self.transfers.download(self.session.routed(), &self.app_tx, picked, target, replace);
+        let from = self.origin();
+        self.transfers.download(self.session.routed(), &self.app_tx, from, picked, target, replace);
     }
 
     /// Submit what the active tab's query box holds
@@ -2409,7 +2509,7 @@ where
             };
             let read = post.clone();
             tasks::spawn(
-                async move { read(shoaladm::cluster::follow_once::<S>(&shoal, op, follow).await).await },
+                async move { read(shoaladm::cluster::follow_record::<S>(&shoal, op, follow).await).await },
                 move |said| post(Err(said)),
             );
         }
@@ -2422,8 +2522,8 @@ where
     ///
     /// * `tab_id` - The tab
     /// * `op` - The operation the record is of
-    /// * `record` - The lines to show and whether the record is done, or why it could not be read
-    fn handle_followed(&mut self, tab_id: Uuid, op: Uuid, record: Result<(Vec<String>, bool), String>) {
+    /// * `record` - What the record said, or why it could not be read
+    fn handle_followed(&mut self, tab_id: Uuid, op: Uuid, record: Result<shoaladm::cluster::FollowedRecord, String>) {
         let Some(tab) = self.tabs.tabs.iter_mut().find(|t| t.id == tab_id) else {
             return;
         };
@@ -2433,10 +2533,17 @@ where
             return;
         }
         match record {
-            Ok((lines, done)) => {
-                tab.cluster.outcome = lines;
-                if done {
+            Ok(record) => {
+                tab.cluster.outcome = record.lines;
+                if record.done {
                     tab.cluster.following = None;
+                    // its record is done whether it did what was asked or not
+                    let (outcome, how) = match &record.trouble {
+                        Some(why) => (Outcome::Failed, why.as_str()),
+                        None => (Outcome::Done, "the operation is done"),
+                    };
+                    let what = tab.cluster.sent.clone();
+                    tab.finish(outcome, &what, how);
                 }
             }
             Err(error) => tab.cluster.outcome = vec![format!("following {op}: {error}")],
@@ -2460,13 +2567,19 @@ where
         let Some(tab) = self.tabs.tabs.iter_mut().find(|t| t.id == tab_id) else {
             return;
         };
+        let what = tab.cluster.sent.clone();
         match outcome {
             Ok(lines) => {
+                // one that is followed ends once its record is done
+                if follow.is_none() {
+                    tab.finish(Outcome::Done, &what, lines.first().map_or("", String::as_str));
+                }
                 tab.cluster.outcome = lines;
                 tab.cluster.following = follow;
                 tab.error = None;
             }
             Err(error) => {
+                tab.finish(Outcome::Failed, &what, error.lines().next().unwrap_or_default());
                 tab.cluster.outcome.clear();
                 tab.error = Some(QueryError::plain(format!("Error: {error}")));
             }
@@ -2504,6 +2617,11 @@ where
         }
         // what hangs over the rows is clicked in their place, and is only put away by it
         let hung = self.over.is_some() || self.completion_menu.covers(at);
+        // a notice is over everything but that
+        if let Some(tab) = self.notices.at(at).filter(|_| !hung) {
+            self.open_notice(Some(tab));
+            return;
+        }
         // Check if the click was on the query input area
         if let Some(query_area) = self.query_area {
             if x >= query_area.x
@@ -2569,7 +2687,8 @@ where
                 self.over = None;
                 false
             }
-            over => over.is_some() || self.completion_menu.covers(at),
+            // no menu is of a cell that a notice hides
+            over => over.is_some() || self.completion_menu.covers(at) || self.notices.at(at).is_some(),
         };
         let pane = self.pane_at(at).unwrap_or(self.focused_content_pane);
         let shown = self.tab_in(pane);
@@ -2647,6 +2766,8 @@ where
 
         // two results scrolled together are matched before anything is said of either
         self.match_pair();
+        // what is about to be drawn is seen, so nothing is left to say of it
+        self.settle_notices();
         // the query box is only as tall as its query, so measure it before laying anything out
         // a log or a stats tab has none, so it is not drawn there either
         let querying = self.tabs.get_active().filter(|tab| tab.kind.has_query_box());
@@ -2728,7 +2849,7 @@ where
 
         // an image under the cells has to know of what is about to be drawn over it
         for tab in &mut self.tabs.tabs {
-            let covered = !self.pending.is_empty() || self.over.is_some() || (self.query_focused && tab.completion.is_open());
+            let covered = !self.pending.is_empty() || self.over.is_some() || !self.notices.is_empty() || (self.query_focused && tab.completion.is_open());
             if let Some(preview) = tab.preview_mut() {
                 preview.before_frame(covered);
             }
@@ -2786,6 +2907,10 @@ where
                 None => {}
             }
         }
+
+        // what ended out of sight is said over the panes, and under whatever the user opens
+        let opens = self.key_of(Context::Normal, Action::OpenNotice);
+        self.notices.draw(frame, chunks[3], opens.as_deref(), Instant::now());
 
         // what is open under the query box is drawn in the completion menu's place, which is dropped under the cursor only
         // while the box it belongs to is focused, since it can be open on a query that has not been typed in yet
@@ -2989,7 +3114,7 @@ where
             }
             AppEvent::SavedRead { sent, read } => self.handle_saved_read(sent, read),
             AppEvent::SavedWritten { sent, outcome } => self.handle_saved_written(sent, outcome),
-            AppEvent::Transferred { id, outcome } => self.transfers.settle(id, outcome),
+            AppEvent::Transferred { id, outcome } => self.settle_transfer(id, outcome),
             AppEvent::EditOutcome { tab_id, round, row, outcome } => {
                 // a tab closed since has nobody to tell
                 if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
@@ -3018,8 +3143,9 @@ where
         }
         // a `SET NODE` may have been among it
         self.relink();
-        // what an answer ended is kept
+        // what an answer ended is kept, and said where nobody would see it
         self.remember();
+        self.raise_notices();
         // a script's text is taken once a frame, however much of it there is
         let height = usize::from(self.tabs.viewport_height);
         self.tabs.tabs.iter_mut().for_each(|tab| tab.follow_script(height));
@@ -3048,14 +3174,14 @@ where
     }
 
     /// Have the loop draw again shortly if any tab is running something or a transfer is, whose time moves with no event, the
-    /// connection is lost or came back, whose time does too, the log is on screen, whose lines come with none, or an image is, which
-    /// the terminal may paint only once more is written
+    /// connection is lost or came back, whose time does too, the log is on screen, whose lines come with none, a notice is up, which
+    /// fades with none, or an image is, which the terminal may paint only once more is written
     ///
     /// It is an event like any other, so the loop waits on its channel alone, and an idle UI is sent none.
     fn tick(&mut self) {
         let unpainted = self.tabs.get_active_mut().and_then(|tab| tab.preview_mut()).is_some_and(|it| it.wants_a_frame());
         let transferring = self.transfers.running() > 0;
-        let moving = unpainted || transferring || self.link.moving() || self.on_log() || self.tabs.tabs.iter().any(|tab| tab.elapsed().or(tab.watching_for()).is_some());
+        let moving = unpainted || transferring || self.link.moving() || self.on_log() || !self.notices.is_empty() || self.tabs.tabs.iter().any(|tab| tab.elapsed().or(tab.watching_for()).is_some());
         if self.ticking || !moving {
             return;
         }

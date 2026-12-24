@@ -219,6 +219,7 @@ actions! {
     CompareResults, "compare_results", "Mark what differs from the pane left last, or stop";
     ScrollTogether, "scroll_together", "Scroll with the pane left last, or stop";
     ToggleWatch, "toggle_watch", "Run these rows' query again every 2s, or stop";
+    OpenNotice, "open_notice", "Go to the tab where work ended last, out of sight";
     Quit, "quit", "Quit";
 }
 
@@ -812,6 +813,7 @@ const SHARED: &[PresetBinding] = &[
     (Context::Normal, Action::OpenClusterTab, &["space c"]),
     (Context::Normal, Action::OpenSaved, &["space g"]),
     (Context::Normal, Action::OpenLogTab, &["space l"]),
+    (Context::Normal, Action::OpenNotice, &["space j"]),
     (Context::Normal, Action::ToggleSidebar, &["space b"]),
     (Context::Normal, Action::FocusSidebar, &["tab"]),
     (Context::Normal, Action::GrowPane, &["]"]),

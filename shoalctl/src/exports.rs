@@ -33,7 +33,7 @@ use crate::downloads::temporary;
 use crate::reads::{ROWS_AT_ONCE, RowSink, read_get, read_pages};
 use crate::session::Session;
 use crate::tasks;
-use crate::transfers::{Progress, Started, Stop, Transfers, Way};
+use crate::transfers::{Origin, Progress, Started, Stop, Transfers, Way};
 
 /// What rows are written as
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -507,8 +507,9 @@ impl Transfers {
     ///
     /// * `session` - What to read through, and how
     /// * `app_tx` - Where its end goes
+    /// * `from` - The tab it is started from
     /// * `export` - What to export, and where to
-    pub fn export<S>(&mut self, session: &Session<S>, app_tx: &AsyncSender<AppEvent<S>>, export: Export<S>)
+    pub fn export<S>(&mut self, session: &Session<S>, app_tx: &AsyncSender<AppEvent<S>>, from: Origin, export: Export<S>)
     where
         S: QuerySupport + Send + Sync + 'static,
         S::TableNames: Send,
@@ -538,7 +539,7 @@ impl Transfers {
         let running = run(session.clone(), export, progress.clone());
         let answered = post.clone();
         let task = tasks::spawn(async move { answered(running.await).await }, move |said| post(Err(said)));
-        self.begin(Started { id, bucket: None, target, progress, stop: Stop::Drop(task) });
+        self.begin(Started { id, from, bucket: None, target, progress, stop: Stop::Drop(task) });
     }
 
     /// Whether any export is running, or has ended and was not cleared away

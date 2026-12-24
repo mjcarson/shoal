@@ -253,7 +253,7 @@ pub enum AppEvent<S: QuerySupport> {
     Transferred { id: Uuid, outcome: Result<(), String> },
     ClusterFrame { tab_id: Uuid, model: Result<cluster::ClusterModel, String> },
     Stats { tab_id: Uuid, answer: Result<StatsModel, String> },
-    Followed { tab_id: Uuid, op: Uuid, record: Result<(Vec<String>, bool), String> },
+    Followed { tab_id: Uuid, op: Uuid, record: Result<FollowedRecord, String> },
     EditOutcome { tab_id: Uuid, round: Uuid, row: u64, outcome: EditOutcome },
     InsertOutcome { tab_id: Uuid, sent: Uuid, outcome: EditOutcome },
     DeleteOutcome { tab_id: Uuid, round: Uuid, row: u64, outcome: Result<(), String> },
@@ -269,7 +269,7 @@ Terminal input, query results and the cluster tab's frames and outcomes arrive o
 Queries run as background tokio tasks and post results back tagged with the tab's `Uuid`, and with the query's own
 flag, so an answer to a query the tab has since replaced is dropped. While one runs, the rows before it stay up under
 ~~`Results (reading Movie...)`~~ `Results (reading Movie... ⠙ 3.2s)`. `Tick` is sent only while something runs, to
-[draw that time again](#what-a-tab-is-running) or the progress of a [download](#downloading-objects), an [upload](#uploading-objects), a [delete of objects](#deleting-objects) or an [export](#exporting-rows), while [the log](#the-log) is on screen, whose lines come with no event, or until kitty has [painted an image](#images). A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
+[draw that time again](#what-a-tab-is-running) or the progress of a [download](#downloading-objects), an [upload](#uploading-objects), a [delete of objects](#deleting-objects) or an [export](#exporting-rows), while [the log](#the-log) is on screen, whose lines come with no event, until kitty has [painted an image](#images), or while a [notice](#notices) is up. A panic in a task is shown as its tab's error, and its report is [logged](#the-log), and printed once the UI exits
 (`shoalctl/src/tasks.rs`).
 
 Panes are managed by `ratatui-hypertile`, ~~giving a tiling layout with multiple independent
@@ -349,7 +349,7 @@ since 2026-12-23 [the queries run](#the-query-history) and [those you saved](#sa
 
 Since 2026-12-22 a tab waiting for an answer, an aggregate's total or a scan's page says so in the title of its results,
 with a spinner and how long it has waited. Its label in the tab bar has the spinner too, so a tab left running in the
-background is seen:
+background is seen. What ends there [raises a notice](#notices):
 
 ```text
 ┌Results (scanning MovieByKeyword... ⠹ 2.2s)───────────
@@ -381,6 +381,39 @@ runs nothing it cancels the latest [download](#downloading-objects) or [export](
   deleted](#inserting-and-deleting-rows), whose form and rows are.
 
 The time is drawn again every 100 ms while any tab runs something, and an idle UI draws nothing.
+
+## Notices
+
+Since 2026-12-24 work that ends in a tab no pane shows raises a notice in the bottom right corner, naming the tab by its place and its label
+([`Notices`](code:shoalctl/src/notices.rs::Notices)):
+
+```text
+┌ 1 · New Tab ─────────────────────────────────────────┐
+│✓ SCAN COUNT(*) FROM Movie                            │
+│  150,000 rows in 192ms                               │
+└──────────────────────────────────────────────────────┘
+┌ 2 · New Tab ─────────────────────────────────────────┐
+│… SCAN Movie                                          │
+│  1,000 rows so far, more to read                     │
+└──────────────────────────────────── space j opens it ┘
+```
+
+| Mark | Colour | What it says |
+| --- | --- | --- |
+| `✓` | Green | It ran to its end |
+| `…` | Yellow | It stopped before its end and waits for you: a `SCAN` or a `LIST` whose first rows are in, with more to read |
+| `✗` | Red | It failed, and the first line of why |
+
+- **`Space j`, or a click on a notice, goes to its tab.** The key goes to the newest, then to the one before it. A cell half typed that
+  cannot be staged keeps the keys, and the notice stays up.
+- **It fades after 8 s, and the tab keeps its mark** and colour in the tab bar until it is shown. `Space j` with no notice up goes to the tab marked last.
+- **Showing the tab by any way puts both away.** A tab shown in any pane raises none, whichever pane has the keys.
+- **Every end counts, however short the work was**: a query, a write, a round of edits or of deletes, a download, an upload, an export, a delete of objects and a
+  cluster operation. An operation that is followed ends once its record is done, and has failed if that says so.
+- **What you stopped raises none**, and neither do the later runs of a [watched query](#watching-a-query): its first answer is its end.
+- **A tab has one notice**, the newest, and the newest three are drawn. A small screen draws none, and the marks still show.
+- **A transfer whose tab was closed raises one too**, with `(closed)` after the tab's name. Opening it only puts it away.
+- **Files gathered for an upload raise none**, since they stop at a preview before anything is sent.
 
 ## The log
 
@@ -666,6 +699,7 @@ Outside the query box:
 | `Space s` | `Space S` | Go to [the cluster's figures](#the-stats-tab), opening their tab if there is none. In plain, `Space s` sorts a bucket or [an answer's rows](#sorting-the-rows-loaded) |
 | `Space g` | `Space g` | List [the saved queries](#saved-queries) |
 | `Ctrl-k` / `Space ?` | `Ctrl-k` / `Space ?` | Open [the palette](#the-palette): any action, table, bucket or saved query. `Ctrl-k` opens it in the query box, the sidebar and whatever else is typed in too |
+| `Space j` | `Space j` | Go to the tab where work ended last, out of sight ([Notices](#notices)) |
 | `Space b` | `Space b` | Show [the schema's sidebar](#the-schemas-sidebar) and go to it, or hide it |
 
 Over an answer's rows, these move the cursor further than a cell, or show a row whole:
@@ -871,6 +905,7 @@ what is under it. Since 2026-12-24 an answer's rows take it too ([`Grid::hit`](c
   told by the place and not the cell, since the first may scroll a cut column into view under the pointer.
 - **A column you drag keeps its width**, whatever values come after, from 3 up to what the pane has room for. That is past the 40 a
   column is given by itself. A new query's columns start over.
+- **A click on a [notice](#notices) goes to its tab**, unless a menu or an open list is over it.
 - **What is drawn over the rows takes the click**: a preview, a form, an export's path, or an open list, which a click outside the box closes.
 
 ### The menu of a cell
@@ -2353,7 +2388,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -2383,6 +2418,7 @@ rows.
   after `EXPLAIN`, and a tree has no pane of its listing's pages.
 - [A watch](#watching-a-query) asks for its whole answer each time, since no node tells a client what changed. An unordered `SCAN` held to a limit reads the same
   rows each run only while the tablets before it stay as they are. A bucket is watched as rows and not as its tree.
+- [A notice](#notices) is drawn in the terminal alone: it rings no bell and sends no desktop notification. How long it is up cannot be set.
 - [A script](#running-a-script) has no variables and no transaction, and sends one statement at a time. A `SELECT` of a projection that finds
   no row writes no line of names in CSV, since the client is not told a projection's columns until a row comes.
 - ~~The schema must be written into the shoalctl binary as well as the server's.~~ The UI is

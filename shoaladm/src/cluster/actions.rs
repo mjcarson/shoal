@@ -1282,6 +1282,33 @@ impl Follow {
         }
     }
 
+    /// What a record says went wrong, if it says anything did
+    ///
+    /// A record that is done says only that nothing more will happen, and a plan or a group of it may have failed all the same.
+    ///
+    /// # Arguments
+    ///
+    /// * `record` - The record read
+    #[must_use]
+    pub fn trouble(self, record: &Value) -> Option<String> {
+        // an outcome is named by its only key, which holds why where there is a reason
+        let failed = |outcome: &Value| {
+            let why = |name: &str| outcome.get(name).map(|held| held["reason"].as_str().unwrap_or("unresolved").to_string());
+            why("Failed").or_else(|| why("Unresolved"))
+        };
+        match self {
+            Follow::Plan => failed(&record["outcome"]),
+            Follow::Repair | Follow::Backup | Follow::Restore | Follow::Move => {
+                let groups = record["groups"].as_object()?;
+                let wrong: Vec<String> = groups.values().filter_map(|group| failed(&group["outcome"])).collect();
+                // the first says why, and the record's own lines have the rest
+                wrong.first().map(|why| format!("{} of {} groups failed: {why}", wrong.len(), groups.len()))
+            }
+            // a scrub's figures are of what it found and not of how it went
+            Follow::Scrub(_) | Follow::None => None,
+        }
+    }
+
     /// A record as the lines the tab draws while following it
     ///
     /// # Arguments
@@ -1397,6 +1424,24 @@ mod tests {
         assert_eq!(ClusterAction::Buckets { bucket: None }.needs(), ("bucket_stats", true));
         assert!(ClusterAction::parse("resolve-stripe Posters a 3 lost").is_err());
         assert!(ClusterAction::parse("resolve-stripe Posters a 3 maybe 9").is_err());
+    }
+
+    /// A record that is done says what went wrong where a plan or a group of it failed, and nothing where none did
+    #[test]
+    fn a_done_record_says_what_failed() {
+        let plan = json!({"outcome": {"Failed": {"reason": "no room"}}});
+        assert!(Follow::Plan.is_done(&plan));
+        assert_eq!(Follow::Plan.trouble(&plan).as_deref(), Some("no room"));
+        assert_eq!(Follow::Plan.trouble(&json!({"outcome": {"Completed": {"moved": 1, "bytes": 2}}})), None);
+        assert_eq!(Follow::Plan.trouble(&json!({"outcome": null})), None);
+        let backup = json!({"groups": {
+            "a": {"phase": "Done", "outcome": {"Written": {"file": "a"}}},
+            "b": {"phase": "Done", "outcome": {"Failed": {"reason": "disk full"}}},
+        }});
+        assert!(Follow::Backup.is_done(&backup));
+        assert_eq!(Follow::Backup.trouble(&backup).as_deref(), Some("1 of 2 groups failed: disk full"));
+        let moved = json!({"phase": "Done", "groups": {"a": {"phase": "Done", "outcome": "Moved"}}});
+        assert_eq!(Follow::Move.trouble(&moved), None);
     }
 
     /// The `bucket_stats` read is drawn a line a bucket and a line an operation kind (F93)
