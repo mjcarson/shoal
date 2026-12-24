@@ -149,6 +149,17 @@ impl KeptCopies {
         Some(taken)
     }
 
+    /// Take the smallest emptied buffer of a class or any above it, if the thread kept one, so room kept in a
+    /// class nothing asks for again is still used (O230)
+    ///
+    /// # Arguments
+    ///
+    /// * `class` - The least class that holds what is asked for
+    pub(super) fn take_at_least(&mut self, class: usize) -> Option<AlignedVec> {
+        // the class asked for first, then each above it in turn
+        (class..STEP_COPY_CLASSES).find_map(|class| self.take(class))
+    }
+
     /// Keep an emptied buffer under the greatest class it holds, while the thread keeps less than its
     /// bound; one past it is handed back to be freed
     ///

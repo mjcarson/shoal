@@ -37,7 +37,8 @@
 //! it** ([O230](../../../../../docs/src/appendix/optimizations.md#o230-a-paced-scans-shards-still-purge-what-its-pages-free-outside-its-encode-steps)).
 //! A page's answer is written and dropped by its connection's shard, most often another thread, after a wait a scan
 //! paced to its link makes past the allocator's purge delay; a root kept in use between pages leaves nothing of it
-//! empty for a purge to find ([`KeptRoot`]).
+//! empty for a purge to find ([`KeptRoot`]). Its room is reserved at what its rows hold, out of line too, so a full
+//! chunk's root is written into a kept step's buffer and never grown ([`Gathering::root_room`]).
 
 use std::sync::Arc;
 
@@ -487,6 +488,21 @@ impl<'a, P: Rearchive> Gathering<'a, P> {
             + padding
     }
 
+    /// The room its root is reserved at: its size in line, or what its rows hold where they lie up to a step's bytes
+    /// where that is more (O230)
+    ///
+    /// A root of rows that hold nothing out of line comes to no more than its size in line. Rows that hold their
+    /// bytes out of line, a string or a vector, come to about what they hold where they lie, which a chunk counts
+    /// as it gathers them; a root reserved at its size in line alone was grown, a doubling at a time, to the
+    /// power of two past it. A chunk's rows hold a step's bytes when it is full, so its room is capped there, the
+    /// largest a thread keeps: a full chunk's root takes a kept step's buffer, and one that comes to more is grown
+    /// once and freed where it is dropped.
+    fn root_room(&self) -> usize {
+        // what its rows hold where they lie, no more than a step's bytes, and never less than its size in line
+        let held = usize::try_from(self.bytes).unwrap_or(usize::MAX).min(STEP);
+        self.inline_bytes().max(held)
+    }
+
     /// Serialize the chunk as its root, a get's answer of its rows, from where they lie and into room reserved at
     /// least at the root's size in line
     /// ([O177](../../../../../docs/src/appendix/optimizations.md#o177-small-copies-a-chunk-and-a-row-in-a-scans-answer-and-shoalctl-formats-every-row-again-at-each-page)),
@@ -500,9 +516,9 @@ impl<'a, P: Rearchive> Gathering<'a, P> {
     where
         for<'b> P: Serialize<RootSerializer<'b>>,
     {
-        // the room reserved before anything is written, so a root of rows held in line is never grown, and taken
-        // from its thread's kept room where it can be
-        let reserved = KeptRoot::with_room(self.inline_bytes());
+        // the room reserved before anything is written, at what its rows hold, so a root is grown only past a
+        // step's bytes, and taken from its thread's kept room where it can be
+        let reserved = KeptRoot::with_room(self.root_room());
         reserved.write(|buffer| rkyv::api::high::to_bytes_in::<_, rkyv::rancor::Error>(&RowsRef { chunk: self }, buffer))
     }
 }
@@ -1037,6 +1053,7 @@ impl RowsBody {
 
 #[cfg(test)]
 mod tests {
+    use super::super::kept_roots::KEPT_ROOT_MOST;
     use super::{held_bytes, Chunk, Found, Gathering, KeptRoot, RowsBody};
     use crate::server::budget::Budget;
     use crate::shared::protocol::scan::{padding_of, ChunkKind, CHUNK_HEAD_LEN};
@@ -1141,6 +1158,52 @@ mod tests {
             root.capacity()
         );
         // the bytes a get of the same rows makes
+        let owned = GetRows { rows: rows.clone(), groups: chunk.groups.clone() };
+        assert_eq!(root.as_slice(), rkyv::to_bytes::<rkyv::rancor::Error>(&owned).expect("serializes").as_slice());
+    }
+
+    /// A chunk of rows that hold their bytes out of line is reserved at what they hold where they lie, so its root
+    /// is never grown, and once a root before it went back to its thread's room it is written into that room and
+    /// asks the allocator for nothing (O230)
+    #[test]
+    fn a_chunk_of_rows_held_out_of_line_is_written_into_kept_room_and_never_grown() {
+        // sixty rows of about a kibibyte each, every one held out of line, ten a partition
+        let rows: Vec<String> = (0..60).map(|at| format!("{at:04}{}", "x".repeat(1_000))).collect();
+        let archive = archive_of(&rows);
+        let lies = archived(&archive);
+        // what the rows hold where they lie, which the encoder counts as it gathers them
+        let held: u64 = rows.iter().map(|row| row.len() as u64 + 8).sum();
+        // the thread's serializer warmed by an answer of the same rows, as a shard's is after its first page, and
+        // nothing kept in its room yet
+        let owned = GetRows { rows: rows.clone(), groups: vec![RowGroup { partition: 0, len: 60 }] };
+        rkyv::to_bytes::<rkyv::rancor::Error>(&owned).expect("an answer serializes");
+        // and its room made, as a shard's thread's is by its first root, holding only a room too small to take
+        drop(KeptRoot::with_room(1));
+        // a first chunk, its root's room made once at what its rows hold and never grown, then given back to it
+        let mut spare = None;
+        let mut chunk = Gathering::take(&mut spare);
+        gather(&mut chunk, lies);
+        chunk.bytes = held;
+        let (first, made) = crate::server::alloc_count::allocations_of(|| chunk.serialize().expect("a chunk serializes"));
+        assert_eq!(made, 1, "a cold chunk of rows held out of line allocated {made} times, its root's room once");
+        assert!(first.len() > chunk.inline_bytes(), "the rows were held in line");
+        assert!(
+            first.capacity() >= first.len() && first.capacity() <= KEPT_ROOT_MOST,
+            "a root of {} bytes was given {}",
+            first.len(),
+            first.capacity()
+        );
+        let at = first.as_slice().as_ptr();
+        drop(first);
+        chunk.recycle(&mut spare);
+        // the next chunk of the same rows is written into the room the first left, allocating nothing
+        let mut chunk = Gathering::take(&mut spare);
+        gather(&mut chunk, lies);
+        chunk.bytes = held;
+        let (root, made) = crate::server::alloc_count::allocations_of(|| chunk.serialize().expect("a chunk serializes"));
+        assert_eq!(made, 0, "a warmed chunk of rows held out of line allocated {made} times");
+        assert_eq!(root.as_slice().as_ptr(), at, "the root was not written into the room the one before it left");
+        // and its bytes are a get's answer of the same rows
         let owned = GetRows { rows: rows.clone(), groups: chunk.groups.clone() };
         assert_eq!(root.as_slice(), rkyv::to_bytes::<rkyv::rancor::Error>(&owned).expect("serializes").as_slice());
     }

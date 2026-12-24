@@ -74,8 +74,9 @@ pub struct KeptRoot {
 }
 
 impl KeptRoot {
-    /// Room for a root: an emptied buffer its thread kept of the class that holds it, else one made at that class's
-    /// room; a root past the most a thread keeps is made at what it asks, and never kept
+    /// Room for a root: the smallest emptied buffer its thread kept of the class that holds it or any above it,
+    /// else one made at that class's room; a root past the most a thread keeps is made at what it asks, and never
+    /// kept
     ///
     /// # Arguments
     ///
@@ -86,9 +87,13 @@ impl KeptRoot {
         let Some(class) = class_holding(bytes) else {
             return KeptRoot::from(AlignedVec::with_capacity(bytes));
         };
-        // the thread's kept buffer of its class, or room of that class made for it to keep after
+        // the thread's smallest kept buffer that holds it, or room of its class made for it to keep after
         let taken = ROOT_HOME.try_with(|home| {
-            let kept = home.kept.lock().ok().and_then(|mut kept| kept.take(class));
+            let kept = home
+                .kept
+                .lock()
+                .ok()
+                .and_then(|mut kept| kept.take_at_least(class));
             (Arc::clone(home), kept)
         });
         match taken {
@@ -286,5 +291,41 @@ mod tests {
             (KEPT_ROOTS_BYTES / KEPT_ROOT_MOST, KEPT_ROOTS_BYTES),
             "an unkept root was kept"
         );
+    }
+
+    /// A root takes the smallest room its thread kept that holds it, of its class or any above it, so room kept in
+    /// a class nothing asks for again is still used, and room is made only where none kept holds it
+    #[test]
+    fn a_root_takes_the_smallest_kept_room_that_holds_it() {
+        // rooms of three sizes, given back
+        let rooms: Vec<KeptRoot> = [2_000, 20_000, KEPT_ROOT_MOST]
+            .into_iter()
+            .map(KeptRoot::with_room)
+            .collect();
+        let capacities: Vec<usize> = rooms.iter().map(KeptRoot::capacity).collect();
+        drop(rooms);
+        assert_eq!(kept_roots().0, 3, "a room given back was not kept");
+        // a root of 10,000 bytes takes the room of 20,000, the smallest that holds it
+        let middle = KeptRoot::with_room(10_000);
+        assert_eq!(
+            middle.capacity(),
+            capacities[1],
+            "a root did not take the smallest kept room that holds it"
+        );
+        // one of 30,000 takes the step's room, the only one left that holds it
+        let large = KeptRoot::with_room(30_000);
+        assert_eq!(
+            large.capacity(),
+            capacities[2],
+            "a root did not take a larger kept room"
+        );
+        // and one no kept room holds is made at its class's room, the smallest room left as it was
+        let made = KeptRoot::with_room(40_000);
+        assert!(
+            (40_000..=50_000).contains(&made.capacity()),
+            "a root of 40,000 bytes was made with {}",
+            made.capacity()
+        );
+        assert_eq!(kept_roots().0, 1, "the smallest kept room was taken");
     }
 }
