@@ -919,6 +919,7 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                     }
                     "Show the row whole beside the rows, or put it away" => grid.rows_as == RowsAs::Detail,
                     "Draw the column's values as a histogram, or put it away" => grid.rows_as == RowsAs::Histogram,
+                    "Show where the row is held and the pages came from, or put it away" => grid.rows_as == RowsAs::Route,
                     "Show every row a field a line, or as cells" => grid.rows_as == RowsAs::Expanded,
                     // the cursor was on the second row, and is on the one the selection began on
                     "Swap which end of the selection moves" => grid.cursor() == (1, 0),

@@ -337,6 +337,8 @@ fn page(start: Instant, times: (u64, u64), node: &str, rows: u64, finished: std:
         sent: start + Duration::from_millis(times.0),
         answered: start + Duration::from_millis(times.1),
         rows,
+        bytes: rows * 100,
+        tablets: Some((finished.start, finished.end - 1)),
         finished: finished.collect(),
     }
 }
@@ -361,12 +363,12 @@ fn the_progress_line_counts_a_scan_of_10000_rows() {
     // 10,000 rows in five pairs of 10 ms; 4,090 of the 4,096 tablets read
     let progress = &state.tabs[0].scan.progress;
     assert_eq!((progress.rows, progress.pages, progress.rate()), (10_000, 10, Some(200_000)));
-    let line = "99% · 10,000 rows · 10 pages · 200,000 rows/s · 10.0.0.2:12000 ×2, 10.0.0.1:12000 ×8";
-    assert_eq!(progress.line(100).as_deref(), Some(line));
+    let line = "99% · 10,000 rows · 10 pages · 976.6 KiB · 200,000 rows/s · 50ms · 10.0.0.2:12000 ×2, 10.0.0.1:12000 ×8";
+    assert_eq!(progress.line(110).as_deref(), Some(line));
     // it is drawn under how many rows there are, in a line of its own that takes one row's place
     let shown = drawn(&mut state);
     assert_eq!(shown[SHOWN as usize - 2], "10,000 rows so far, more as you move down");
-    assert_eq!(shown[SHOWN as usize - 1], "99% · 10,000 rows · 10 pages · 200,000 rows/s · 2 nodes");
+    assert_eq!(shown[SHOWN as usize - 1], "99% · 10,000 rows · 10 pages · 976.6 KiB · 50ms · 2 nodes");
     assert_eq!(rows_drawn(&mut state).len(), SHOWN as usize - 3);
 }
 
@@ -388,7 +390,7 @@ fn a_total_is_not_paged_by_the_cursor() {
     assert!(title.starts_with("Results (reading the table... "), "{title}");
     let shown = drawn(&mut state);
     assert!(shown.contains(&"running total".to_owned()), "{shown:#?}");
-    assert!(shown.contains(&"50% · 5,000 rows · 1 page · 2,000 rows/s · 2.5s · 1 node".to_owned()), "{shown:#?}");
+    assert!(shown.contains(&"50% · 5,000 rows · 1 page · 488.3 KiB · 2.5s · 1 node".to_owned()), "{shown:#?}");
     // the next takes its place, and nothing is waited for once it is final
     state.tabs[0].show_total(vec!["9000".to_owned()], 9_000, true);
     assert_eq!((state.tabs[0].grid.as_ref().map(Grid::last), state.tabs[0].elapsed()), (Some(1), None));
@@ -409,7 +411,7 @@ fn pages_of_no_rows_are_counted_and_not_shown() {
     state.tabs[0].show_scan_page(Ok(Vec::new()), true);
     let shown = drawn(&mut state);
     assert!(shown.contains(&"0 rows, everything was read".to_owned()), "{shown:#?}");
-    assert!(shown.contains(&"25% · 0 rows · 3 pages · 0 rows/s · this node ×3".to_owned()), "{shown:#?}");
+    assert!(shown.contains(&"25% · 0 rows · 3 pages · 0 rows/s · 3.0ms · this node ×3".to_owned()), "{shown:#?}");
 }
 
 /// A scan that ends says why: it read everything, met its `LIMIT`, was cancelled, or was refused, by name

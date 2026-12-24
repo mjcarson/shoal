@@ -823,6 +823,8 @@ pub struct PageFacts {
     pub sent: Instant,
     /// When its whole answer was in, however long after that its scan's reader came for it
     pub answered: Instant,
+    /// The bytes its answer's body held, as [`ScanStats::bytes`] counts them
+    pub bytes: u64,
     /// The floors it carried
     pub floors: Vec<ScanFloor>,
     /// Each group it read and the boundary it read it at, none on a standalone node
@@ -2594,7 +2596,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             self.cursors.remove(&tablet);
         }
         // asked when its floors were held, which an oracle reads its floor by (Resolved #411)
-        let facts = facts_of(&page, &answer, (ask.asked, sent), answered, Some((ask.node, ask.slot)), ask.taken, |tablet| {
+        let facts = facts_of(&page, &answer, (ask.asked, sent), answered, bytes, Some((ask.node, ask.slot)), ask.taken, |tablet| {
             groups.get(&tablet).copied()
         });
         if let Some(cursor) = cursor {
@@ -2709,7 +2711,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
         let moved = !finished.is_empty()
             || elsewhere > 0
             || cursor.as_ref() != cursor.as_ref().and_then(|at| self.cursors.get(&at.tablet()));
-        let facts = facts_of(&page, &answer, (at, at), answered, None, 0, |_| None);
+        let facts = facts_of(&page, &answer, (at, at), answered, bytes, None, 0, |_| None);
         for tablet in finished.iter() {
             stream.tablets.remove(tablet);
             self.cursors.remove(&tablet);
@@ -2765,14 +2767,17 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
 /// * `answer` - Its answer
 /// * `asked` - When it was asked, and when it began to be sent
 /// * `answered` - When its whole answer was in
+/// * `bytes` - The bytes its body held
 /// * `place` - The node and slot it was asked of, on a cluster
 /// * `taken` - How many of its tablets its stream took from another member's lane
 /// * `group_of` - The group each tablet was read in, as the scan knows it
+#[allow(clippy::too_many_arguments)]
 fn facts_of(
     page: &ScanPage,
     answer: &ScanAnswer,
     (asked, sent): (Instant, Instant),
     answered: Instant,
+    bytes: u64,
     place: Option<(NodeId, u16)>,
     taken: usize,
     group_of: impl Fn(u16) -> Option<u64>,
@@ -2805,6 +2810,7 @@ fn facts_of(
         asked,
         sent,
         answered,
+        bytes,
         floors: page.floors.clone(),
         groups: answer.groups.clone(),
         tablets,

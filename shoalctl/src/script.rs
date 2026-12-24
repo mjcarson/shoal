@@ -30,7 +30,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
 use crate::app::{outcome, write_failure};
-use crate::components::{Grid, QueryError, Statement};
+use crate::components::{Grid, QueryError, Statement, explained};
 use crate::exports::{Field, Format, RowWriter};
 use crate::guard::WriteKind;
 use crate::imports::{self, Checked, Import, Progress};
@@ -620,7 +620,7 @@ where
             let fields = Grid::of_rows::<S, _>(ordered.table_name, &ordered.headers).fields::<S>();
             (fields, Vec::new(), Some(Statement::Ordered(ordered)))
         }
-        Statement::Write(..) | Statement::Source(_) | Statement::Import(_) | Statement::Set(_) => return Err(("it is no read".to_owned(), false)),
+        Statement::Write(..) | Statement::Source(_) | Statement::Import(_) | Statement::Set(_) | Statement::Explain { .. } => return Err(("it is no read".to_owned(), false)),
     };
     let mut sink = Sink::new(shown, fields, out);
     let written = async {
@@ -747,6 +747,8 @@ where
                 }
                 out.note(&said);
             }
+            // nothing of it is sent, whatever it is of
+            Statement::Explain { statement, query } => out.note(&explained(&session, &statement, &query)),
             Statement::Set(Set::Show) => out.note(session.listed().trim_end()),
             Statement::Set(set) => {
                 // a member is connected to before anything after it is sent

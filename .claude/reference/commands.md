@@ -2504,6 +2504,12 @@ cargo test -p tmdb-dataset --test shoalctl_imports -- --nocapture   # prints how
 cargo test -p shoalctl --lib session
 cargo test -p shoalctl --test session
 cargo test -p shoal --test cluster_fixture -- a_client_pinned_from_another
+# what a query cost and where it went (2026-12-24): the line under an answer, the route pane and `EXPLAIN`, over three stub nodes; the client's
+# `Shoal::route_of` held to the route table; and on a cluster of three, held to the member that answered
+cargo test -p shoalctl --lib components::tab::progress
+cargo test -p shoalctl --test route
+cargo test -p shoal-client --lib routing
+cargo test -p shoal --test cluster_fixture -- a_route_names_the_member
 # saved queries (2026-12-23): a user's own and a project's, run, saved and deleted, those that no longer parse, and their files
 cargo test -p shoalctl --test saved
 cargo test -p shoal-proto --features shql-complete,chrono --lib time::types

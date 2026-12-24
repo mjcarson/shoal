@@ -161,6 +161,8 @@ pub enum AppEvent<S: QuerySupport> {
         alive: Arc<std::sync::atomic::AtomicBool>,
         /// The objects read since the last of these, or the refusal that ended the listing
         objects: Result<Vec<shoal::client::ListedObject>, String>,
+        /// What the pages they came in were
+        read: components::ScanRead,
         /// How far the listing has got
         state: components::ListingState,
     },

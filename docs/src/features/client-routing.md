@@ -189,6 +189,13 @@ as three metrics in its queries tab - `forwarded/s`, `proposal hops/s`, `barrier
 `Shoal::routing()` says which kind of client this is, and `Shoal::node_connections()` lists the
 pools it opened.
 
+**`Shoal::route_of(query, level)`** says where a query would be sent, since 2026-12-24
+([`Shoal::route_of`](code:shoal-client/src/client.rs::Shoal::route_of)): the member, and each of its keys' tablet, group, copies with whether
+each is up or quarantined, and leader with whether a write's answer named it. It is what `plan` decides by, so the two cannot disagree, and it
+sends nothing and takes no turn: where reads go to the members in turn it names the one the next is sent to. It answers none on a standalone
+node, before a topology came, and for a client that sends through its endpoints alone. shoalctl's
+[`EXPLAIN` and route pane](../operations/shoalctl.md#what-a-query-cost-and-where-it-went) draw it.
+
 ### Choosing it
 
 | Caller | Routing |
@@ -434,6 +441,8 @@ routed in the routing pass. No run lost a row.
 | `shoal-proto` `admin::tests::admin_bodies_round_trip` | the frame's two new fields, and a frame from before them decoding |
 | `shoal-client` `routing::tests::a_bundle_is_cut_into_runs_that_keep_their_offsets` | runs that cover the bundle once, in order, at their own offsets |
 | `shoal-client` `routing::tests::reads_at_one_stick_to_their_run` | a bundle of reads at `One` sent as one frame, its home turning |
+| `shoal-client` `routing::tests::{a_path_is_what_the_topology_says_of_a_key, a_path_follows_a_hinted_leader, a_path_names_the_copies_that_cannot_serve, a_path_takes_no_turn}` | `route_of`'s answer is not the route table's for some tablet, passes over a fresh hint, hides a copy that cannot serve, or takes the turn of the query after it |
+| `a_route_names_the_member_that_answers` (`cluster_fixture.rs`) | a get at `Quorum` is answered by another member than `route_of` named, by each node's own figures |
 | `a_client_pinned_from_another_is_answered_by_that_member` (`cluster_fixture.rs`) | a pinned client's gets are answered by another member, by each node's own figures, or it cannot sign in |
 | `shoal-client` `routing::tests::writes_go_to_the_leader_and_fall_back_to_a_holder` | the weighted leader, a holder when it cannot be routed to, the endpoints when nothing can |
 | `shoal-client` `routing::tests::a_multi_key_get_goes_whole_to_the_member_holding_most` | a query never split |

@@ -13,9 +13,11 @@ use ratatui::{
 };
 use rkyv::Archive;
 use shoal::traits::QuerySupport;
+use std::time::Instant;
 use unicode_width::UnicodeWidthChar;
 
 use super::Tab;
+use super::progress::Cost;
 use crate::app::QueryResult;
 use crate::session::Session;
 
@@ -50,13 +52,15 @@ where
             >,
         >,
 {
-    // execute this query and wrap the result
+    // execute this query and wrap the result, timed from here since the loop may be a while taking its answer
+    let sent = Instant::now();
     let answer = match writes {
         true => session.write(query).await,
         false => session.read(query).await,
     };
+    let took = sent.elapsed();
     match answer {
-        Ok(response) => QueryResult::Response(response),
+        Ok(response) => QueryResult::Response { cost: Cost { took, bytes: response.wire_bytes() }, response },
         Err(error) => QueryResult::Error(error),
     }
 }

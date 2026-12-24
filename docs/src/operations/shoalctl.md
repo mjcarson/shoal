@@ -587,6 +587,7 @@ Over an answer's rows, these move the cursor further than a cell, or show a row 
 | `Ctrl-b` / `PageUp` | `PageUp` | Up a screen |
 | `r` / `R` | `Space i` / `Space x` | [Show the row whole](#a-row-shown-whole) beside the rows, or every row so |
 | `H` | `Space h` | [Draw the column's values as a histogram](#a-columns-histogram) beside the rows |
+| `t` | `Space n` | [Show where the row is held and the pages came from](#what-a-query-cost-and-where-it-went) beside the rows |
 | `J` / `K` | `Alt-Down` / `Alt-Up` | Scroll what those show by half a screen |
 | `E` | `Ctrl-e` | [Export the rows](#exporting-rows) to a file, or a bucket's listing over its tree |
 | `G` / `g e` | `Ctrl-End` | To the last row held, asking a running scan for [its next page](#paging-a-scan) and going on to the end of that |
@@ -1210,6 +1211,8 @@ answer with no rows in it, is still scrolled by its lines.
 2 rows
 ```
 
+- **The line under the rows of a `SELECT` says what they cost** beside how many there are, since 2026-12-24
+  ([below](#what-a-query-cost-and-where-it-went)).
 - **Only what is on screen is formatted.** The rows are held as the values they came as, and a frame
   formats the rows and columns it shows, however many are held.
 - **The header and the row numbers stay in view** as the cursor moves down and right. The columns move a
@@ -1382,7 +1385,8 @@ MariaDB's `\G` do it ([`RowsAs`](code:shoalctl/src/components/tab/detail.rs::Row
 - **What is typed, staged or deleted is seen in both**, as it is in the cells. A value is typed in the expanded rows where it is, on one
   line, and in its cell while the pane is up.
 - **A tab keeps the way it shows rows** from one query to the next, and a new tab starts with the cells. The pane, the expanded rows and
-  [the histogram](#a-columns-histogram) are one choice, so one at most is up.
+  [the histogram](#a-columns-histogram) are one choice, so one at most is up, and so is [the route](#what-a-query-cost-and-where-it-went)
+  since 2026-12-24.
 - **Only the rows on screen are laid out**, and a scan's [next page](#paging-a-scan) is asked for as it is from the cells: by a move or a scroll
   down to within a screen of the last row.
 
@@ -1399,14 +1403,17 @@ Under the rows, a line says how many there are and whether more will come, and a
 ([`Progress`](code:shoalctl/src/components/tab/progress.rs::Progress)):
 
 ```text
-801 rows so far, more as you move down
-7% · 801 rows · 5 pages · 12,969 rows/s · 10.0.0.1:12000 ×2, 10.0.0.2:12000 ×2, 10.0.0.3:12000 ×1
+472 rows so far, more as you move down
+7% · 472 rows · 5 pages · 164.2 KiB · 31,545 rows/s · 14ms · 3 nodes
 ```
 
 - **The percent is of the 4,096 tablets read to their end.** They hold about as many keys each, so it is close to the share of the
   rows, and not exactly it. An ordered scan has none, since it reads its tablets side by side.
 - **The rows a second are the nodes' and the network's, not yours.** They are the rows the pages handed out over the time any page was being
-  read: two read at once are counted once, and the time you took between pages not at all.
+  read: two read at once are counted once, and the time you took between pages not at all. That time is drawn after them. Where there is no
+  room for the whole line, the rate is left out first.
+- **The bytes are those of the pages' bodies**, since 2026-12-24, as the client counts a scan's. An aggregate's pages have none, what they came
+  to being in their heads, so its line says none.
 - **Each node is named by the address clients reach it at**, with the pages that came from it: `this node` for a standalone one. Those there is
   no room for are counted.
 - **An ordered scan's pages are its tablets' own**, often more rows each than the 200 the grid takes at a time, so it counts fewer pages than were asked for.
@@ -1434,7 +1441,7 @@ long count looked like a hang.~~ Since 2026-12-23 the total is drawn again at ea
 - **A key writes a count**: [`Ctrl-t`](#the-schemas-sidebar) on a table in the sidebar, and [`f c`](#from-a-value-to-a-query) on a filter value.
 - **The line under the total says how much it is of**: `running total` until the table is read, then `final total`. It is
   `partial total, cancelled` after `Ctrl-c`, and `partial total, refused:` with the refusal's name if a page was refused, the total got to left up.
-- **The line below is [a scan's](#paging-a-scan)**, with how long pages have been read for as well. Its rows are those counted, so with a
+- **The line below is [a scan's](#paging-a-scan)**~~, with how long pages have been read for as well~~, whose time every scan has since 2026-12-24. Its rows are those counted, so with a
   `WHERE` they are the rows it kept, and its rows a second are of those too.
 - **A running `MIN`, `MAX` or `AVG` is of the pages read so far**, and may still move either way it can. Only a final one answers the statement.
 - **Nothing has to be pressed.** Moving over the total asks for nothing, and the title's time is of the whole count.
@@ -1499,6 +1506,62 @@ Since 2026-12-23 a selection of more than the cell under the cursor is summed in
 - **A frame costs nothing for it** while the selection and its rows are as they were
   ([`Grid::summary`](code:shoalctl/src/components/tab/grid.rs::Grid::summary)). Folding a column of 10,000 rows, the most a scan's grid keeps, took
   0.42 to 0.64 ms by its type (the median of 201, a release build on jove, 2026-12-23).
+
+### What a query cost and where it went
+
+Since 2026-12-24 every answer says what it cost, measured where the client received it:
+
+| What ran | What is said of it |
+| --- | --- |
+| A `SELECT` | `3 rows · 1.0 KiB · 2.2ms` under its rows: the answer's bytes on the wire, and how long it was waited for |
+| A write from the query box | `inserted one row into Movie`, then the same two |
+| A `SCAN`, a total, a `LIST` | [The scan's line](#paging-a-scan): its rows, pages, bytes and rate, and how long pages were being read for |
+| A bucket's tree | The same line at the foot of the tree, of the listing's pages |
+
+`t` (`Space n`) opens a pane beside the rows that says where the row under the cursor is held, and follows the cursor
+([`Routed`](code:shoalctl/src/components/tab/route.rs::Routed)). Under that are the pages the rows came in. `t` or `Esc` puts it away, and
+`J` and `K` scroll it.
+
+```text
+┌Route────────────────────────────────────────────────────────────────────┐
+│SELECT * FROM Movie WHERE id = 3926                                      │
+│would be sent to 127.0.0.1:23000, which holds a copy, as a read at ONE   │
+│needs                                                                    │
+│                                                                         │
+│tablet 1229 of 4,096 · group ec4a8174c1fa228e                            │
+│  127.0.0.1:23020 · slot 0 · leader                                      │
+│  127.0.0.1:23000 · slot 0                                               │
+│                                                                         │
+│by the client's topology 12, nothing was sent                            │
+│                                                                         │
+│pages by member                                                          │
+│  127.0.0.1:23010                                                        │
+│    1 page · 91 rows · 31.6 KiB · 64 tablets · 6.7ms · slowest 6.7ms     │
+│  127.0.0.1:23020                                                        │
+│    2 pages · 202 rows · 70.2 KiB · 128 tablets · 14ms · slowest 7.7ms   │
+│  127.0.0.1:23000                                                        │
+│    2 pages · 179 rows · 62.4 KiB · 128 tablets · 13ms · slowest 7.7ms   │
+│                                                                         │
+│every page, the newest first                                             │
+│  #5 7.0ms · 97 rows · 33.8 KiB · 127.0.0.1:23020 · tablets 7 to 196     │
+│  #4 6.0ms · 82 rows · 28.8 KiB · 127.0.0.1:23000 · tablets 1040 to 1229 │
+```
+
+It was driven by hand on jove on 2026-12-24, over 6,000 movies on three nodes of a debug build on one machine, placed at a factor of two. The
+figures measure nothing. A page's tablets are the first and the last it read any of, with others between them that it did not.
+
+`EXPLAIN <SELECT or write>` says the same of a query before it is sent, in the query box and in [a script](#running-a-script). It is
+shoalctl's own statement, as `SET` is.
+
+- **It says where a query would be sent, never which node answered.** An answer names no node, and the topology may have changed since.
+- **Nothing is sent for either.** The route is the client's own ([`Shoal::route_of`](code:shoal-client/src/client.rs::Shoal::route_of)), so
+  looking moves no turn: where members take reads in turn, it names the one the next read goes to. So a read-only session may `EXPLAIN` a write.
+- **It follows the session.** `SET LEVEL QUORUM` sends a read to the leader, and `SET NODE` sends everything to the member it names.
+- **A leader is the one the weights prefer**, or the one a write was told of, which it says.
+- **The latest 1,000 pages are kept**, and each member's totals are of every page. A page's time is from when it was sent to when its whole
+  answer was in, and a member's leaves out what two of its pages overlap.
+- **`EXPLAIN` of a `SCAN` or a `LIST` is refused by name**, since they read tablets of every member, and so is one of a `SET` or a `SOURCE`.
+- **On a standalone node** a key has its tablet and no members.
 
 ### A column's histogram
 
@@ -1965,7 +2028,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -1991,6 +2054,9 @@ rows.
   given `--addr`.
 - [A deadline](#how-a-session-reads) is no part of finding the cluster's map as a scan starts, up to 5 s. A page asks its node for half of the deadline,
   so one too short for a page's queue refuses scans that would have run. Nothing completes a `SET`.
+- [A route](#what-a-query-cost-and-where-it-went) is the client's guess and not a trace: it names no node that answered a `SELECT`, no hop between
+  nodes and no time spent on one. A script's output, a form's insert and an edit say no time or bytes. Nothing completes the statement
+  after `EXPLAIN`, and a tree has no pane of its listing's pages.
 - [A script](#running-a-script) has no variables and no transaction, and sends one statement at a time. A `SELECT` of a projection that finds
   no row writes no line of names in CSV, since the client is not told a projection's columns until a row comes.
 - ~~The schema must be written into the shoalctl binary as well as the server's.~~ The UI is

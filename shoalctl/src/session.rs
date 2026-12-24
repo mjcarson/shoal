@@ -325,6 +325,12 @@ impl<S: QuerySupport> Session<S> {
         &self.routed
     }
 
+    /// The address of the one member everything is sent to, while the session is pinned
+    #[must_use]
+    pub fn pinned_to(&self) -> Option<&str> {
+        self.pinned.as_ref().map(|pinned| pinned.name.as_str())
+    }
+
     /// Send everything to one member from now on, or to whichever serves it
     ///
     /// # Arguments

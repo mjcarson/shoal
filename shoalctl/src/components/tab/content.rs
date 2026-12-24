@@ -150,7 +150,7 @@ impl TabContent {
             }
             // and a bucket's objects as a directory of its tree
             if let Some(browser) = &mut tab.browser {
-                browser.draw(frame, area, &title, self.border);
+                browser.draw(frame, area, &title, &tab.scan.progress, self.border);
                 return;
             }
             self.render_text(frame, area, Some(tab));

@@ -25,7 +25,8 @@ use super::detail::{Detail, Expanded, RowsAs};
 use super::edits::{CellEditor, Edit, EditState, Edits};
 use super::histogram::{Chart, Histogram, Unheld};
 use super::laid::beside;
-use super::progress::{Progress, count, grouped};
+use super::progress::{BETWEEN, Cost, Progress, count, grouped};
+use super::route::RoutePane;
 use super::summary::{Holds, Loaded, Summary};
 use super::value::ValueEditor;
 use crate::components::sidebar::described;
@@ -241,6 +242,8 @@ pub struct Grid {
     pub folded: u64,
     /// The pane that draws the cursor's column as a histogram, while there is one
     chart: Chart,
+    /// The pane that says where the cursor's row is held and the pages came from, while there is one
+    pub(super) route: RoutePane,
     /// The histogram drawn last, and what it was folded from
     histogram: Option<(Folded, Histogram)>,
     /// How many times a column has been folded into a histogram, over every frame
@@ -253,6 +256,8 @@ pub struct Grid {
     pub statement: Option<String>,
     /// When the rows came, or the total they are was final, which how old they are is told by
     pub answered: Instant,
+    /// What the rows cost, for an answer that came whole
+    pub cost: Option<Cost>,
     /// The `LIMIT` of the statement the rows answer, if it had one
     pub limit: Option<u64>,
     /// The edits staged on the rows, drawn over them
@@ -298,12 +303,14 @@ impl Grid {
             summary: None,
             folded: 0,
             chart: Chart::default(),
+            route: RoutePane::default(),
             histogram: None,
             charted: 0,
             counts: None,
             table: None,
             statement: None,
             answered: Instant::now(),
+            cost: None,
             limit: None,
             edits: Edits::default(),
             deletes: Deletes::default(),
@@ -845,7 +852,7 @@ impl Grid {
         // a field a line, the cells are in another order
         let (down, right) = match self.rows_as {
             RowsAs::Expanded => self.over_fields(down, right),
-            RowsAs::Grid | RowsAs::Detail | RowsAs::Histogram => (down, right),
+            RowsAs::Grid | RowsAs::Detail | RowsAs::Histogram | RowsAs::Route => (down, right),
         };
         // where the cursor would land were there rows and columns enough
         let row = self.cursor.row.saturating_add_signed(down);
@@ -975,21 +982,26 @@ impl Grid {
                 self.chart.scroll(signed(self.chart.half()));
                 false
             }
+            RowsAs::Route => {
+                self.route.scroll(signed(self.route.half()));
+                false
+            }
             RowsAs::Expanded => self.scroll(signed(self.expanded.half()) as i64, 0),
         }
     }
 
-    /// Where the row shown whole, or the histogram, beside the cells was drawn last, while it is shown
+    /// Where the pane beside the cells was drawn last, while it is shown
     #[must_use]
     pub fn detail_area(&self) -> Option<Rect> {
         match self.rows_as {
             RowsAs::Detail => Some(self.detail.area),
             RowsAs::Histogram => Some(self.chart.area),
+            RowsAs::Route => Some(self.route.area),
             RowsAs::Grid | RowsAs::Expanded => None,
         }
     }
 
-    /// Scroll the row shown whole, or the histogram, beside the cells
+    /// Scroll the pane beside the cells
     ///
     /// # Arguments
     ///
@@ -997,6 +1009,7 @@ impl Grid {
     pub fn scroll_detail(&mut self, down: isize) {
         match self.rows_as {
             RowsAs::Histogram => self.chart.scroll(down),
+            RowsAs::Route => self.route.scroll(down),
             _ => self.detail.scroll(down),
         }
     }
@@ -1127,6 +1140,11 @@ impl Grid {
             RowsAs::Histogram => {
                 let [cells, chart] = beside(area);
                 self.draw_histogram(frame, chart, paging, progress.rows, border);
+                cells
+            }
+            RowsAs::Route => {
+                let [cells, route] = beside(area);
+                self.route.draw(frame, route, progress, border);
                 cells
             }
             RowsAs::Expanded => {
@@ -1342,7 +1360,11 @@ impl Grid {
         // every row handed out is counted, held or not
         let total = count(self.last(), "row");
         let mut footer = match paging {
-            Paging::Whole => total,
+            // an answer that came whole says here what it cost, and a scan's pages in a line of their own
+            Paging::Whole => match &self.cost {
+                Some(cost) => format!("{total}{BETWEEN}{}", cost.said()),
+                None => total,
+            },
             Paging::Running => format!("{total} so far, more as you move down"),
             Paging::Ended(End::Done) => format!("{total}, everything was read"),
             Paging::Ended(End::Limit) => format!("{total}, its LIMIT was reached"),

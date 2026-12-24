@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::AppEvent;
 use crate::components::{
-    CompletionMenu, DeleteKeys, Drill, ErrorBar, ExportKeys, Folded, FoldedSlot, HelpOverlay, HistorySearch, ListingState, Opened, Preview, PreviewKeys, PromptKeys, QueryError, RowsAs, SaveKeys, SavePrompt, SavedKeys, SavedList, ScanRead, Sidebar, SidebarKeys, Sourced, Statement, StatusBar, Tab, TabContent, TabKind,
+    CompletionMenu, Cost, DeleteKeys, Drill, ErrorBar, ExportKeys, Folded, FoldedSlot, HelpOverlay, HistorySearch, ListingState, Opened, Preview, PreviewKeys, PromptKeys, QueryError, RowsAs, SaveKeys, SavePrompt, SavedKeys, SavedList, ScanRead, Sidebar, SidebarKeys, Sourced, Statement, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState, UploadKeys,
 };
 use crate::guard::{Access, WriteKind};
@@ -53,7 +53,12 @@ const SIDEBAR_RATIO: f32 = 0.3;
 /// The result of a query execution
 pub enum QueryResult<S: QuerySupport> {
     /// A response from a query
-    Response(ShoalResponse<S>),
+    Response {
+        /// The response
+        response: ShoalResponse<S>,
+        /// How long it was waited for and how large it was
+        cost: Cost,
+    },
     /// Query failed with an error
     Error(Errors),
     /// The query's own task panicked, and what it said
@@ -1550,15 +1555,22 @@ where
             let writing = tab.writing();
             match result {
                 // a write that worked has no rows, so it is said in words
-                QueryResult::Response(_) if let Some(kind) = writing => tab.show_text(outcome(kind, table)),
+                QueryResult::Response { cost, .. } if let Some(kind) = writing => {
+                    tab.show_text(format!("{} · {}", outcome(kind, table), cost.said()));
+                }
                 // and one that did not is told by what stopped it
                 QueryResult::Error(error) if let Some(kind) = writing => {
                     tab.show_failure(&write_failure(kind, table, &error));
                 }
-                QueryResult::Response(response) => {
+                QueryResult::Response { response, cost } => {
                     // rows go in a grid, and anything else is shown as it reads
                     match response.format_response() {
-                        Some((headers, rows)) => tab.show_rows(table, &headers, rows),
+                        Some((headers, rows)) => {
+                            tab.show_rows(table, &headers, rows);
+                            if let Some(grid) = &mut tab.grid {
+                                grid.cost = Some(cost);
+                            }
+                        }
                         None => tab.show_text(format!("[{table}] {response:?}")),
                     }
                 }
@@ -1698,12 +1710,14 @@ where
     /// * `tab_id` - The tab
     /// * `alive` - The flag of the listing the objects are of
     /// * `objects` - The objects, or the refusal that ended the listing
+    /// * `read` - What the pages they came in were
     /// * `state` - How far the listing has got
     pub fn handle_bucket_page(
         &mut self,
         tab_id: Uuid,
         alive: &Arc<std::sync::atomic::AtomicBool>,
         objects: Result<Vec<ListedObject>, String>,
+        read: ScanRead,
         state: ListingState,
     ) {
         // the key that reads on is whatever the user has it bound to
@@ -1712,6 +1726,7 @@ where
         let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id && tab.runs(alive)) else {
             return;
         };
+        tab.scan.take(read);
         tab.show_bucket_page(objects, state);
         if let Some(browser) = &mut tab.browser {
             browser.reads_on = reads_on;
@@ -1975,7 +1990,11 @@ where
                         }
                         area = tree;
                     }
-                    let tab = self.tabs.tabs.iter_mut().find(|t| t.id == tab_id);
+                    let mut tab = self.tabs.tabs.iter_mut().find(|t| t.id == tab_id);
+                    // looked up anew each frame, so a lead that moves is seen to
+                    if let Some(tab) = &mut tab {
+                        tab.find_route(&self.session);
+                    }
                     self.content_component.render(frame, area, tab);
                 }
                 Some(PaneKind::Sidebar) => {
@@ -2149,8 +2168,9 @@ where
                 tab_id,
                 alive,
                 objects,
+                read,
                 state,
-            } => self.handle_bucket_page(tab_id, &alive, objects, state),
+            } => self.handle_bucket_page(tab_id, &alive, objects, read, state),
             AppEvent::Previewed { tab_id, sent, outcome } => {
                 if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
                     tab.settle_preview(sent, outcome, self.session.routed(), &self.app_tx);

@@ -23,7 +23,7 @@ use shoal::shared::protocol::stream::{self, CLIENT_CAP_STREAMS};
 use shoal::shared::protocol::{self, Flags, Header, MessageType};
 use shoal::traits::QuerySupport;
 use shoalctl::app::App;
-use shoalctl::components::ListingState;
+use shoalctl::components::{ListingState, ScanRead};
 use shoalctl::guard::Access;
 use shoalctl::keymap::{Keymap, KeysConfig, Preset};
 use shoalctl::settings::Settings;
@@ -449,7 +449,7 @@ impl Screen {
         screen.press(KeyCode::Enter);
         screen.app.query_focused = false;
         let (id, alive) = (screen.app.tabs.tabs[0].id, screen.app.tabs.tabs[0].scan.alive.clone());
-        screen.app.handle_bucket_page(id, &alive, Ok(listed), ListingState::Done);
+        screen.app.handle_bucket_page(id, &alive, Ok(listed), ScanRead::default(), ListingState::Done);
         // and that task ended before it runs, since this node grants no listing
         let listing = screen.app.tabs.tabs[0].scan.task.take().expect("the listing's task");
         listing.abort();

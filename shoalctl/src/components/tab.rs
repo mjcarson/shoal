@@ -67,6 +67,7 @@ mod preview;
 mod progress;
 mod query_bar;
 mod round;
+mod route;
 mod running;
 mod save_prompt;
 mod saved_list;
@@ -95,7 +96,9 @@ pub use histogram::{Bar, Histogram, Rest};
 pub use history_search::HistorySearch;
 pub use log_view::LogView;
 pub use preview::{PREVIEW_BOUND, Preview, PreviewKeys, Previewed};
-pub use progress::{PageRead, Progress};
+pub use progress::{Cost, LATEST_PAGES, NodeRead, PageLine, PageRead, Progress};
+use route::Routed;
+use statement::explains;
 pub use query_bar::{QueryLayout, QueryRow, TabQueryBar, layout_query};
 pub use save_prompt::{SaveKeys, SavePrompt};
 pub use saved_list::{SavedKeys, SavedList};
@@ -108,6 +111,7 @@ pub(crate) use browser::{counted, cut_start};
 pub(crate) use grid::{drawn_chars, pad, read_value};
 pub(crate) use preview::refusal;
 pub(crate) use progress::{count, grouped};
+pub(crate) use route::explained;
 pub(crate) use running::{spinner, time as time_taken};
 pub(crate) use typed::path_typed;
 use typed::{word_after, word_before};
@@ -313,6 +317,25 @@ const SCAN_VIEW_POLL: std::time::Duration = std::time::Duration::from_millis(50)
 /// How long pages that hand out no row are gathered for between two posts of how far their scan has got
 const PROGRESS_POST: Duration = Duration::from_millis(100);
 
+/// How the nodes a scan's pages came from are said, each looked up once
+#[derive(Default)]
+struct Names(HashMap<NodeId, String>);
+
+impl Names {
+    /// How the node a page came from is said
+    ///
+    /// # Arguments
+    ///
+    /// * `shoal` - The client, which holds the topology
+    /// * `node` - The node, or none for a standalone one, whose pages name none
+    fn of<S: QuerySupport>(&mut self, shoal: &Shoal<S>, node: Option<NodeId>) -> String {
+        match node {
+            None => "this node".to_owned(),
+            Some(node) => self.0.entry(node).or_insert_with(|| address_of(shoal, node)).clone(),
+        }
+    }
+}
+
 /// What a tab's scan is sent to its app through, a page at a time
 struct Pager<S: QuerySupport> {
     /// What it reads through and how, whose client knows its nodes' addresses
@@ -323,8 +346,8 @@ struct Pager<S: QuerySupport> {
     view: ScanView,
     /// Where the pages go
     app_tx: AsyncSender<AppEvent<S>>,
-    /// The address of each node a page came from
-    nodes: HashMap<NodeId, String>,
+    /// How each node a page came from is said
+    nodes: Names,
     /// What was read and not sent yet
     read: ScanRead,
     /// When any of it last was
@@ -343,7 +366,7 @@ impl<S: QuerySupport> Pager<S> {
     /// * `view` - The tab's view of the scan
     /// * `app_tx` - Where the pages go
     fn new(session: Session<S>, tab_id: Uuid, view: ScanView, app_tx: AsyncSender<AppEvent<S>>) -> Self {
-        let (nodes, read, posted) = (HashMap::new(), ScanRead::default(), Instant::now());
+        let (nodes, read, posted) = (Names::default(), ScanRead::default(), Instant::now());
         Pager { session, tab_id, view, app_tx, nodes, read, posted, folded: FoldedSlot::default() }
     }
 
@@ -354,11 +377,7 @@ impl<S: QuerySupport> Pager<S> {
     /// * `rows` - The rows it handed the scan
     /// * `facts` - What it was
     fn count(&mut self, rows: u64, facts: &PageFacts) {
-        let node = match facts.node {
-            // a standalone node's pages name none
-            None => "this node".to_owned(),
-            Some(node) => self.nodes.entry(node).or_insert_with(|| address_of(self.session.routed(), node)).clone(),
-        };
+        let node = self.nodes.of(self.session.routed(), facts.node);
         self.read.pages.push(PageRead::of(node, rows, facts));
     }
 
@@ -715,34 +734,36 @@ async fn run_browse<S>(
     S: QuerySupport + Send + Sync + 'static,
 {
     // what was read sent to the app, false once nobody takes it
-    let send = |objects: Result<Vec<ListedObject>, String>, state: ListingState| {
+    let send = |objects: Result<Vec<ListedObject>, String>, read: ScanRead, state: ListingState| {
         let (app_tx, alive) = (app_tx.clone(), view.alive.clone());
-        async move { app_tx.send(AppEvent::BucketPage { tab_id, alive, objects, state }).await.is_ok() }
+        async move { app_tx.send(AppEvent::BucketPage { tab_id, alive, objects, read, state }).await.is_ok() }
     };
     let mut running = match started(session.scan(|shoal| shoal.listing(bucket))).await {
         Ok(running) => running,
         Err(error) => {
-            send(Err(format!("{error:?}")), ListingState::Stopped).await;
+            send(Err(format!("{error:?}")), ScanRead::default(), ListingState::Stopped).await;
             return;
         }
     };
     let mut gathered = Vec::new();
+    let (mut read, mut nodes) = (ScanRead::default(), Names::default());
     let (mut served, mut unpaused) = (0u64, 0u64);
     let mut posted: Option<Instant> = None;
     loop {
-        match running.next_page().await {
+        match running.next_page_with_facts().await {
             None => {
-                send(Ok(gathered), ListingState::Done).await;
+                send(Ok(gathered), read, ListingState::Done).await;
                 return;
             }
             Some(Err(error)) => {
                 // what was read before the refusal is shown under it, and nothing read leaves up what was shown before
-                if gathered.is_empty() || send(Ok(gathered), ListingState::Reading).await {
-                    send(Err(format!("{error:?}")), ListingState::Stopped).await;
+                if gathered.is_empty() || send(Ok(gathered), std::mem::take(&mut read), ListingState::Reading).await {
+                    send(Err(format!("{error:?}")), read, ListingState::Stopped).await;
                 }
                 return;
             }
-            Some(Ok(objects)) => {
+            Some(Ok((objects, facts))) => {
+                read.pages.push(PageRead::of(nodes.of(session.routed(), facts.node), objects.len() as u64, &facts));
                 unpaused += objects.len() as u64;
                 gathered.extend(objects);
             }
@@ -754,7 +775,7 @@ async fn run_browse<S>(
             continue;
         }
         let state = if paused { ListingState::Paused } else { ListingState::Reading };
-        if !send(Ok(std::mem::take(&mut gathered)), state).await {
+        if !send(Ok(std::mem::take(&mut gathered)), std::mem::take(&mut read), state).await {
             return;
         }
         served += 1;
@@ -1283,6 +1304,23 @@ impl<S: QuerySupport> Tab<S> {
         self.grid.as_ref().filter(|_| !covered)?.detail_area()
     }
 
+    /// Look up where the row under the cursor is held, for the pane that says so, while it is shown
+    ///
+    /// # Arguments
+    ///
+    /// * `session` - The session a query of the row would be sent through
+    pub(crate) fn find_route(&mut self, session: &Session<S>) {
+        let Some(grid) = self.grid.as_mut().filter(|grid| grid.rows_as == RowsAs::Route) else { return };
+        let (number, _) = grid.cursor();
+        grid.route.routed = match grid.rows.is_empty() {
+            true => None,
+            false => Some(drill::partition_of::<S>(grid, number).and_then(|statement| {
+                let query = S::parse(&statement).map_err(|error| format!("SHQL refuses {statement}: {}", error.message))?;
+                Ok(Routed::of(session, statement, &query))
+            })),
+        };
+    }
+
     /// Show text in place of whatever this tab showed
     ///
     /// # Arguments
@@ -1316,7 +1354,7 @@ impl<S: QuerySupport> Tab<S> {
         self.open(grid, format!("scanning {}...", scan.table_name), scan.limit);
         self.scan.totals = scan.aggregate.is_some();
         // it reads every tablet, so what is left of it can be told
-        self.scan.progress = if self.scan.totals { Progress::of_a_total() } else { Progress::of_every_tablet() };
+        self.scan.progress = Progress::of_every_tablet();
     }
 
     /// Start showing a listing of a bucket ([F160](../../../docs/src/features/shql-list.md))
@@ -1337,6 +1375,7 @@ impl<S: QuerySupport> Tab<S> {
     pub fn open_bucket(&mut self, list: &shoal::shared::queries::ShqlList) {
         self.wait(format!("listing {}...", list.bucket_name));
         self.opening = Some(Opening::Bucket(Browser::new(list.bucket, list.bucket_name)));
+        self.scan.progress = Progress::of_objects();
     }
 
     /// Add what was read of a bucket to its tree, or show the refusal that ended its listing over the tree so far
@@ -1366,6 +1405,7 @@ impl<S: QuerySupport> Tab<S> {
         if state != ListingState::Reading {
             self.answered();
         }
+        self.scan.progress.rows += objects.len() as u64;
         self.count_run(objects.len() as u64);
         if state == ListingState::Done {
             self.end_run(How::Done);
@@ -2934,7 +2974,8 @@ where
             return;
         }
         // a `SET` is no query either, and `SET` is letters of `SELECT`, which an Enter would take in its place
-        if Set::parse(&self.query).is_some() {
+        // and nothing is offered of a statement being explained
+        if Set::parse(&self.query).is_some() || explains(&self.query).is_some() {
             self.completion.close();
             return;
         }
@@ -3157,6 +3198,11 @@ where
             Statement::Set(Set::Show) => {
                 self.begin_run();
                 self.show_text(session.listed());
+            }
+            // where a statement would be sent is looked up, and none of it is
+            Statement::Explain { statement, query } => {
+                self.begin_run();
+                self.show_text(explained(session, &statement, &query));
             }
             // the app changes the session itself, before a tab is asked anything
             Statement::Set(_) => {}
@@ -3732,7 +3778,7 @@ where
         move |said| {
             Box::pin(async move {
                 let state = ListingState::Stopped;
-                let _ = app_tx.send(AppEvent::BucketPage { tab_id, alive, objects: Err(said), state }).await;
+                let _ = app_tx.send(AppEvent::BucketPage { tab_id, alive, objects: Err(said), read: ScanRead::default(), state }).await;
             })
         }
     }
@@ -4429,11 +4475,12 @@ where
             Action::MoveLeft => self.move_cursor(0, -1),
             Action::MoveRight => self.move_cursor(0, 1),
             Action::PageDown | Action::PageUp => self.jump(|grid| grid.page(action == Action::PageDown)),
-            // show the row under the cursor whole beside the cells, every row so, or its column's values counted
-            Action::ToggleDetail | Action::ToggleExpanded | Action::ToggleHistogram => {
+            // show the row under the cursor whole beside the cells, every row so, its column's values counted, or where it is held
+            Action::ToggleDetail | Action::ToggleExpanded | Action::ToggleHistogram | Action::ToggleRoute => {
                 let rows_as = match action {
                     Action::ToggleDetail => RowsAs::Detail,
                     Action::ToggleExpanded => RowsAs::Expanded,
+                    Action::ToggleRoute => RowsAs::Route,
                     _ => RowsAs::Histogram,
                 };
                 if let Some(tab) = self.get_active_mut() {

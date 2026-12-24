@@ -139,6 +139,55 @@ pub(crate) struct QueryRoute<'a> {
     pub leader_bound: bool,
 }
 
+/// Where a query would be sent if it were sent now, and what holds the partitions it names
+///
+/// It is read from the topology the client holds and its writes' hints, with nothing sent, by
+/// [`Shoal::route_of`](super::Shoal::route_of). A guess as every route is: the node it names forwards what it
+/// does not serve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryPath {
+    /// The version of the topology it was read from
+    pub version: u64,
+    /// The member it would be sent to, or none for the client's endpoints
+    pub target: Option<NodeId>,
+    /// Whether it is bound for its groups' leaders: a write, or a read that waits on a leader's barrier
+    pub leader_bound: bool,
+    /// The tablet of each partition it names, in the query's order
+    pub tablets: Vec<TabletPath>,
+}
+
+/// What serves one partition of a query
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabletPath {
+    /// The partition's key, as its hash
+    pub key: u64,
+    /// The tablet it is in
+    pub tablet: u16,
+    /// The group its table has over the tablet, if the topology names the table
+    pub group: Option<GroupId>,
+    /// The member leading that group as far as the client knows
+    pub leader: Option<NodeId>,
+    /// Whether that is who a write was answered with, rather than the member the weights prefer
+    pub hinted: bool,
+    /// Every copy, the primary first, those that cannot serve among them
+    pub copies: Vec<CopyPath>,
+}
+
+/// One copy of a tablet
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyPath {
+    /// The node it is on
+    pub node: NodeId,
+    /// Where clients reach that node, or none for one the topology does not list
+    pub client: Option<String>,
+    /// The slot of the node it is on
+    pub slot: u16,
+    /// Whether the control group has the node up
+    pub up: bool,
+    /// Whether the node's copy of the tablet is quarantined, so that none is read from it
+    pub quarantined: bool,
+}
+
 /// A run of adjacent queries of one bundle bound for one target
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Run {
@@ -869,11 +918,24 @@ impl Router {
     /// * `usable` - Whether each member can be routed to now, by index
     /// * `homes` - The members that are the client's own endpoints, by index
     pub(crate) fn home(&self, routes: &RouteTable, usable: &[bool], homes: &[u16]) -> Option<u16> {
+        // a turn is taken by every bundle, and only by one that is sent
+        let start = self.next_home.fetch_add(1, Ordering::Relaxed);
+        Self::home_at(routes, usable, homes, start)
+    }
+
+    /// The member a bundle whose turn it is starts at, as [`Router::home`] says
+    ///
+    /// # Arguments
+    ///
+    /// * `routes` - The route table
+    /// * `usable` - Whether each member can be routed to now, by index
+    /// * `homes` - The members that are the client's own endpoints, by index
+    /// * `start` - The turn
+    fn home_at(routes: &RouteTable, usable: &[bool], homes: &[u16], start: usize) -> Option<u16> {
         let count = routes.members.len();
         if count == 0 {
             return None;
         }
-        let start = self.next_home.fetch_add(1, Ordering::Relaxed);
         // the client's own endpoints first, in turn among those that can serve
         let own: Vec<u16> = homes
             .iter()
@@ -953,37 +1015,85 @@ impl Router {
         routes: &RouteTable,
         described: &[QueryRoute<'_>],
     ) -> Vec<(Option<NodeId>, usize, usize)> {
-        // whether each member can be routed to, judged once a bundle rather than once a key
-        let judged: Vec<bool> = (0..routes.members.len())
+        let judged = self.judged(routes);
+        let homes = self.homes(routes);
+        let home = self.home(routes, &judged, &homes);
+        self.runs_from(routes, described, &judged, home)
+    }
+
+    /// Whether each member can be routed to now, by index
+    ///
+    /// # Arguments
+    ///
+    /// * `routes` - The route table
+    fn judged(&self, routes: &RouteTable) -> Vec<bool> {
+        (0..routes.members.len())
             .map(|at| {
                 // truncation cannot happen: the table indexes its members by u16
                 #[allow(clippy::cast_possible_truncation)]
                 let member = at as u16;
-                self.usable(&routes, member)
+                self.usable(routes, member)
             })
-            .collect();
+            .collect()
+    }
+
+    /// The member leading a table's tablet as far as the client knows, and whether a write was told so
+    ///
+    /// It is the one the group's writes were last answered with while that hint is fresh and that member can
+    /// be routed to, else the one its weights prefer.
+    ///
+    /// # Arguments
+    ///
+    /// * `routes` - The route table
+    /// * `judged` - Whether each member can be routed to now, by index
+    /// * `table` - The table
+    /// * `tablet` - The tablet
+    /// * `now` - The time a hint is judged at, read once a bundle
+    fn leader_at(
+        &self,
+        routes: &RouteTable,
+        judged: &[bool],
+        table: TableId,
+        tablet: usize,
+        now: Instant,
+    ) -> Option<(u16, bool)> {
+        let hinted = routes
+            .group(table, tablet)
+            .and_then(|group| self.hints.leader(group, now))
+            .and_then(|node| routes.member_of(node))
+            .filter(|member| judged[usize::from(*member)] && routes.members[usize::from(*member)].up);
+        match hinted {
+            Some(member) => Some((member, true)),
+            None => routes
+                .leader(table, tablet)
+                .and_then(|leader| routes.member_of(leader.node))
+                .map(|member| (member, false)),
+        }
+    }
+
+    /// Plan described queries into runs from a home, each with the node it goes to
+    ///
+    /// # Arguments
+    ///
+    /// * `routes` - The route table
+    /// * `described` - What routing each query needs to know about it
+    /// * `judged` - Whether each member can be routed to now, by index
+    /// * `home` - The bundle's home member, if it has one
+    fn runs_from(
+        &self,
+        routes: &RouteTable,
+        described: &[QueryRoute<'_>],
+        judged: &[bool],
+        home: Option<u16>,
+    ) -> Vec<(Option<NodeId>, usize, usize)> {
         let usable = |member: u16| judged.get(usize::from(member)).copied().unwrap_or(false);
-        // a group's leader: the one its writes were last answered with while that hint is fresh
-        // and that member can be routed to, else the one its weights prefer
         let now = Instant::now();
-        let leader = |table: TableId, tablet: usize| {
-            let hinted = routes
-                .group(table, tablet)
-                .and_then(|group| self.hints.leader(group, now))
-                .and_then(|node| routes.member_of(node))
-                .filter(|member| usable(*member) && routes.members[usize::from(*member)].up);
-            hinted.or_else(|| {
-                routes
-                    .leader(table, tablet)
-                    .and_then(|leader| routes.member_of(leader.node))
-            })
-        };
+        let leader =
+            |table: TableId, tablet: usize| self.leader_at(routes, judged, table, tablet, now).map(|(member, _)| member);
         let judge = Judge {
             usable: &usable,
             leader: &leader,
         };
-        let homes = self.homes(routes);
-        let home = self.home(routes, &judged, &homes);
         let runs = plan_runs(routes, described, home, &judge);
         // the runs by node rather than by member index, which is stable across tables
         runs.into_iter()
@@ -994,6 +1104,65 @@ impl Router {
                 (node, run.start, run.len)
             })
             .collect()
+    }
+
+    /// Where a query would be sent if it were the next bundle, and what holds what it names, sending nothing
+    ///
+    /// The turn the next bundle takes is looked at and never taken, so asking changes nothing about what is
+    /// sent after it.
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The query
+    /// * `read` - The level it would be read at, if one is named
+    pub(crate) fn path_of<S: QuerySupport>(&self, query: &S::QueryKinds, read: Option<ReadLevel>) -> Option<QueryPath> {
+        let routes = self.routes()?;
+        let described = query_routes::<S>(&routes, std::slice::from_ref(query), read);
+        self.path(&routes, described.first()?)
+    }
+
+    /// Where a described query would be sent, and what holds what it names
+    ///
+    /// # Arguments
+    ///
+    /// * `routes` - The route table
+    /// * `query` - What routing it needs to know about it
+    fn path(&self, routes: &RouteTable, query: &QueryRoute<'_>) -> Option<QueryPath> {
+        let judged = self.judged(routes);
+        let homes = self.homes(routes);
+        let home = Self::home_at(routes, &judged, &homes, self.next_home.load(Ordering::Relaxed));
+        let target = self.runs_from(routes, std::slice::from_ref(query), &judged, home).first()?.0;
+        let now = Instant::now();
+        let tablets = query
+            .keys
+            .iter()
+            .map(|key| {
+                let tablet = RouteTable::tablet_of(*key);
+                let leader = self.leader_at(routes, &judged, query.table, tablet, now);
+                let copies = routes.replicas(tablet).iter().map(|copy| {
+                    let at = routes.member_of(copy.node);
+                    let member = at.map(|at| &routes.members[usize::from(at)]);
+                    CopyPath {
+                        node: copy.node,
+                        client: member.map(|member| member.client.clone()),
+                        slot: copy.shard,
+                        up: member.is_some_and(|member| member.up),
+                        quarantined: at.is_some_and(|at| routes.is_quarantined(at, tablet)),
+                    }
+                });
+                TabletPath {
+                    key: *key,
+                    // truncation cannot happen: a tablet id is twelve bits
+                    #[allow(clippy::cast_possible_truncation)]
+                    tablet: tablet as u16,
+                    group: routes.group(query.table, tablet),
+                    leader: leader.map(|(member, _)| routes.members[usize::from(member)].node),
+                    hinted: leader.is_some_and(|(_, hinted)| hinted),
+                    copies: copies.collect(),
+                }
+            })
+            .collect();
+        Some(QueryPath { version: routes.version, target, leader_bound: query.leader_bound, tablets })
     }
 
     /// Whether a node can be routed to now, by the newest route table
@@ -1191,7 +1360,7 @@ mod tests {
     use super::{plan_runs, Judge, QueryRoute, Run, Suspects};
     use shoal_proto::shared::identity::{ClusterId, NodeId, TableId};
     use shoal_proto::shared::placement::TABLET_COUNT;
-    use shoal_proto::shared::protocol::admin::{TopologyFrame, TopologyMember};
+    use shoal_proto::shared::protocol::admin::{QuarantinedMember, TopologyFrame, TopologyMember};
     use shoal_proto::shared::routes::RouteTable;
     use std::time::{Duration, Instant};
 
@@ -1543,15 +1712,17 @@ mod tests {
         );
     }
 
-    /// A bundle's home is the client's own endpoint when it is a member, and any member in turn
-    /// once that one cannot be routed to, so reads at `One` stay where the client was pointed
-    #[test]
-    fn the_home_is_the_clients_own_endpoint() {
+    /// A router of a client given one endpoint and pushed a frame
+    ///
+    /// # Arguments
+    ///
+    /// * `frame` - The frame
+    /// * `endpoint` - The endpoint
+    fn router(frame: TopologyFrame, endpoint: &str) -> super::Router {
         use super::super::{ShoalConnectionManager, StreamConfig, TopologyState};
         use super::{PoolConfig, Router};
         use std::sync::Arc;
-        // a client pointed at the second of three members
-        let endpoint: std::net::SocketAddr = "10.0.0.2:12000".parse().expect("an address");
+        let endpoint: std::net::SocketAddr = endpoint.parse().expect("an address");
         let (proxy_tx, _proxy_rx) = kanal::unbounded_async();
         let manager = ShoalConnectionManager::new(
             vec![endpoint],
@@ -1568,8 +1739,8 @@ mod tests {
         )
         .expect("a manager");
         let topology = Arc::new(TopologyState::new());
-        topology.install(frame(3, 3, &[]));
-        let router = Router::new(
+        topology.install(frame);
+        Router::new(
             topology,
             manager,
             PoolConfig::per_node(),
@@ -1578,7 +1749,94 @@ mod tests {
             &[endpoint],
             Arc::new(Suspects::default()),
             Arc::new(super::LeaderHints::default()),
-        );
+        )
+    }
+
+    /// A query's path names the tablet, the group, the copies and the leader the topology gives for each key, and
+    /// the member a send would go to, at every tablet
+    #[test]
+    fn a_path_is_what_the_topology_says_of_a_key() {
+        let router = router(frame(4, 3, &[]), "10.0.0.2:12000");
+        let routes = router.routes().expect("a placed frame");
+        let table = TableId::of("Notes");
+        for tablet in 0..TABLET_COUNT {
+            let keys = [key(tablet)];
+            let path = router.path(&routes, &write(&keys)).expect("a path");
+            assert_eq!((path.version, path.leader_bound), (3, true));
+            let [held] = path.tablets.as_slice() else { panic!("one key is in one tablet") };
+            assert_eq!((held.key, usize::from(held.tablet)), (keys[0], tablet));
+            assert_eq!(held.group, routes.group(table, tablet));
+            let copies: Vec<_> = held.copies.iter().map(|copy| (copy.node, copy.slot)).collect();
+            let replicas: Vec<_> = routes.replicas(tablet).iter().map(|copy| (copy.node, copy.shard)).collect();
+            assert_eq!(copies, replicas);
+            for copy in &held.copies {
+                let member = &routes.members[usize::from(routes.member_of(copy.node).expect("a member"))];
+                assert_eq!(copy.client.as_deref(), Some(member.client.as_str()));
+                assert!(copy.up && !copy.quarantined);
+            }
+            // a write goes to the leader its weights prefer, and is what a send plans too
+            let leader = routes.leader(table, tablet).map(|leader| leader.node);
+            assert_eq!((held.leader, held.hinted, path.target), (leader, false, leader));
+            assert_eq!(router.node_for(table, keys[0], true), path.target);
+        }
+    }
+
+    /// A leader a write was answered with is the one a path names, and says it was told of
+    #[test]
+    fn a_path_follows_a_hinted_leader() {
+        let router = router(frame(3, 3, &[]), "10.0.0.2:12000");
+        let routes = router.routes().expect("a placed frame");
+        let table = TableId::of("Notes");
+        let keys = [key(0)];
+        let preferred = routes.leader(table, 0).expect("a leader").node;
+        let other = routes.members.iter().map(|member| member.node).find(|node| *node != preferred).expect("another");
+        router.hints.note(routes.group(table, 0).expect("a group"), other);
+        let path = router.path(&routes, &write(&keys)).expect("a path");
+        assert_eq!((path.tablets[0].leader, path.tablets[0].hinted, path.target), (Some(other), true, Some(other)));
+    }
+
+    /// A copy that is down or quarantined is still named, and says so, and nothing is sent to it
+    #[test]
+    fn a_path_names_the_copies_that_cannot_serve() {
+        let mut frame = frame(3, 3, &[]);
+        frame.members[0].health = "down".to_string();
+        frame.members[1].quarantined =
+            vec![QuarantinedMember { table: TableId::of("Notes"), group: 0, tablets: vec![0], reason: "a test".to_string() }];
+        let router = router(frame, "10.0.0.2:12000");
+        let routes = router.routes().expect("a placed frame");
+        let path = router.path(&routes, &read(&[key(0)])).expect("a path");
+        let mut said: Vec<_> =
+            path.tablets[0].copies.iter().map(|copy| (copy.node, copy.up, copy.quarantined)).collect();
+        said.sort_by_key(|(node, ..)| routes.member_of(*node));
+        let nodes: Vec<NodeId> = routes.members.iter().map(|member| member.node).collect();
+        assert_eq!(said, [(nodes[0], false, false), (nodes[1], true, true), (nodes[2], true, false)]);
+        assert_eq!((path.target, path.leader_bound), (Some(nodes[2]), false));
+    }
+
+    /// Asking for a path takes no turn: it names the member the next send goes to, however often it is asked
+    #[test]
+    fn a_path_takes_no_turn() {
+        // an endpoint that is no member, so a read at `One` goes to the members in turn
+        let router = router(frame(3, 3, &[]), "10.0.0.9:12000");
+        let routes = router.routes().expect("a placed frame");
+        let keys = [key(0)];
+        let mut sent = std::collections::BTreeSet::new();
+        for _ in 0..6 {
+            let asked: Vec<_> =
+                (0..4).map(|_| router.path(&routes, &read(&keys)).expect("a path").target).collect();
+            let next = router.node_for(TableId::of("Notes"), keys[0], false);
+            assert!(asked.iter().all(|target| *target == next), "{asked:?} before {next:?}");
+            sent.insert(routes.member_of(next.expect("a member")));
+        }
+        assert_eq!(sent.len(), 3, "the turn went round no more than {sent:?}");
+    }
+
+    /// A bundle's home is the client's own endpoint when it is a member, and any member in turn
+    /// once that one cannot be routed to, so reads at `One` stay where the client was pointed
+    #[test]
+    fn the_home_is_the_clients_own_endpoint() {
+        // a client pointed at the second of three members
+        let router = router(frame(3, 3, &[]), "10.0.0.2:12000");
         let routes = router.routes().expect("a placed frame");
         assert_eq!(router.homes(&routes), vec![1]);
         // every bundle starts there while it can be routed to

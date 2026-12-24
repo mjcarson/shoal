@@ -59,7 +59,7 @@ pub mod tls;
 
 pub use builder::{Deadlines, PoolConfig, ShoalBuilder, StreamConfig};
 use cancel::{Canceller, ConnShared, RecentCancels, ScanPlace, Writers};
-pub use routing::Routing;
+pub use routing::{CopyPath, QueryPath, Routing, TabletPath};
 use routing::{LeaderHints, NodePools, Router, Suspects};
 use shoal_proto::shared::identity::NodeId;
 use shoal_proto::shared::routes::RouteTable;
@@ -1892,6 +1892,22 @@ impl<S: QuerySupport> Shoal<S> {
         } else {
             Routing::Endpoints
         }
+    }
+
+    /// Where a query would be sent if it were sent now, and what holds the partitions it names, with nothing sent
+    /// ([F74](../../../docs/src/features/client-routing.md))
+    ///
+    /// None where there is nothing to route by: a standalone node, a client told of no topology yet, or one that
+    /// sends through its endpoints alone ([`Routing::Endpoints`]). It is what the next query would do, so for a read
+    /// at `One` that no endpoint of the client's holds it names the member whose turn it is, and takes no turn.
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The query
+    /// * `read` - The level it would be read at, or none for its table's own policy
+    #[must_use]
+    pub fn route_of(&self, query: &S::QueryKinds, read: Option<ReadLevel>) -> Option<QueryPath> {
+        self.router.as_ref()?.path_of::<S>(query, read)
     }
 
     /// The connections this client holds to each node it has routed a query to, shared and set

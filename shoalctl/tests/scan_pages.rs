@@ -307,7 +307,8 @@ async fn a_tab_counts_the_pages_its_node_read() {
     let progress = &tab.scan.progress;
     assert_eq!((progress.rows, progress.pages, progress.percent()), (0, 13, Some(100)));
     let line = progress.line(100).expect("pages were read");
-    assert!(line.starts_with("100% · 0 rows · 13 pages · 0 rows/s · this node ×13"), "{line}");
+    assert!(line.starts_with("100% · 0 rows · 13 pages · 0 rows/s · "), "{line}");
+    assert!(line.ends_with(" · this node ×13"), "{line}");
 }
 
 /// A UI whose first tab was just asked for a count of every movie
