@@ -17,6 +17,7 @@ use shoalctl::guard::Access;
 use shoalctl::history::{History, HistoryCap, How, Place};
 use shoalctl::keymap::Action;
 use shoalctl::script::{self, Failure, Halt, Output, Script, Shown};
+use shoalctl::session::{Reads, Session as Reading};
 use shoalctl::settings::Settings;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
@@ -175,11 +176,12 @@ impl Output for Kept {
 async fn a_scan_is_written_whole() {
     let screen = shelf::Screen::over(12_500).await;
     let shoal = Shoal::<shelf::ShelfDbClient>::new(&screen.addr).await.expect("failed to connect");
+    let reading = Reading::new(std::sync::Arc::new(shoal), Reads::default());
     let texts = [("-e".to_owned(), "SCAN Book; SCAN COUNT(*) FROM Book".to_owned())];
     let script = Script::parse::<shelf::ShelfDbClient>(&texts, false).expect("it parses");
     let (_asks, stop) = watch::channel(false);
     let mut kept = Kept::default();
-    assert_eq!(script::run(&shoal, &script, Shown::Ndjson, &mut kept, stop.clone()).await, Ok(()));
+    assert_eq!(script::run(&reading, &script, Shown::Ndjson, &mut kept, stop.clone()).await, Ok(()));
     let mut lines: Vec<&str> = kept.text.lines().collect();
     assert_eq!(lines.pop(), Some("{\"COUNT(*)\":12500}"));
     assert_eq!(lines.len(), 12_500);
@@ -188,7 +190,7 @@ async fn a_scan_is_written_whole() {
     // closed at its third page, no more is asked than was read ahead, and the count is never sent
     let before = screen.node.pages.load(std::sync::atomic::Ordering::SeqCst);
     let mut kept = Kept { closes: 3, ..Kept::default() };
-    assert_eq!(script::run(&shoal, &script, Shown::Csv, &mut kept, stop).await, Err(Halt::Closed));
+    assert_eq!(script::run(&reading, &script, Shown::Csv, &mut kept, stop).await, Err(Halt::Closed));
     assert_eq!(kept.writes, 3);
     let after = screen.node.pages.load(std::sync::atomic::Ordering::SeqCst);
     assert!(after - before < before / 2, "{before} pages, then {}", after - before);

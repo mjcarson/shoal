@@ -73,6 +73,7 @@ mod reads;
 mod same;
 pub mod saved;
 pub mod script;
+pub mod session;
 pub mod settings;
 mod source;
 pub mod table;
@@ -100,6 +101,7 @@ use history::History;
 use images::Images;
 use log::{Log, LogLines};
 use saved::Files;
+use session::Session;
 use settings::Settings;
 
 /// Events that can be received by the main event loop
@@ -170,6 +172,17 @@ pub enum AppEvent<S: QuerySupport> {
         sent: Uuid,
         /// What was read of the object so far, or the refusal of its read
         outcome: Result<components::Previewed, String>,
+    },
+    /// The member a `SET NODE` names was connected to, or why it could not be
+    Pinned {
+        /// The tab
+        tab_id: Uuid,
+        /// What it was asked for under, which tells it from one no longer waited for
+        sent: Uuid,
+        /// The statement
+        query: String,
+        /// The member, or why the session is not pinned to it
+        outcome: Result<session::Pinned<S>, String>,
     },
     /// The image of an object a tab previews, or why it could not be drawn
     Drawn {
@@ -300,7 +313,7 @@ pub enum AppEvent<S: QuerySupport> {
 /// # Arguments
 ///
 /// * `terminal` - The terminal backend to render our app on
-/// * `shoal` - The Shoal client to use for queries
+/// * `session` - What to send queries through, and how
 /// * `settings` - The user's settings
 /// * `log` - The lines the log tab shows
 /// * `images` - How images are drawn in the terminal
@@ -313,7 +326,7 @@ pub enum AppEvent<S: QuerySupport> {
 /// * `Err(_)` - An I/O error occurred during rendering or event handling
 async fn run_app<S>(
     terminal: &mut DefaultTerminal,
-    shoal: Arc<Shoal<S>>,
+    session: Session<S>,
     settings: Settings,
     log: LogLines,
     images: Images,
@@ -341,7 +354,7 @@ where
         >,
 {
     // Create our app with the request channel and the user's own settings
-    let mut app = App::with_settings(shoal, settings)
+    let mut app = App::with_session(session, settings)
         .logged(log)
         .drawing(images)
         .remembering(history)
@@ -389,7 +402,8 @@ where
 {
     let settings = Settings::default();
     let log = log::start(settings.log_level);
-    run_with(shoal, settings, &log, History::default(), Files::default()).await
+    let session = Session::new(shoal, settings.reads);
+    run_with(session, settings, &log, History::default(), Files::default()).await
 }
 
 /// Run the shoalctl TUI application with a user's settings
@@ -399,9 +413,9 @@ where
 ///
 /// # Arguments
 ///
-/// * `shoal` - An Arc-wrapped Shoal client for the target database
+/// * `session` - What to send queries through, and how, which [`Session::open`] opens
 /// * `settings` - The user's settings
-/// * `log` - The log to show, which [`log::start`] starts, ideally before `shoal` was connected
+/// * `log` - The log to show, which [`log::start`] starts, ideally before anything was connected to
 /// * `history` - The queries run before, which [`History::open`] reads, and which those run now are kept with
 /// * `files` - Where the saved queries are, which [`Files::open`] finds
 ///
@@ -410,7 +424,7 @@ where
 /// * `Ok(())` - The application ran and exited successfully
 /// * `Err(_)` - An error occurred during initialization or execution
 pub async fn run_with<S>(
-    shoal: Arc<Shoal<S>>,
+    session: Session<S>,
     settings: Settings,
     log: &Log,
     history: History,
@@ -448,7 +462,7 @@ where
     let captured = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste);
     // start our app
     let result = match captured {
-        Ok(()) => tasks::on_ui(run_app(&mut terminal, shoal, settings, log.lines(), images, history, files)).await,
+        Ok(()) => tasks::on_ui(run_app(&mut terminal, session, settings, log.lines(), images, history, files)).await,
         Err(error) => Err(error),
     };
     // restore the terminal to its original state

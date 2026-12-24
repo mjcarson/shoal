@@ -1345,6 +1345,8 @@ pub struct Shoal<S: QuerySupport> {
     /// The congestion control a connection runs under once it carries an object operation, if one
     /// is named ([F112](../../../docs/src/features/object-congestion.md))
     object_congestion: Option<String>,
+    /// What this client was built from, for one that [`Shoal::pinned`] builds beside it
+    parts: Arc<Parts>,
     /// The database kind we are querying
     phantom: PhantomData<S>,
 }
@@ -1353,6 +1355,7 @@ pub struct Shoal<S: QuerySupport> {
 ///
 /// One struct rather than eight arguments to [`Shoal::connect`], with every default the three
 /// shorthand constructors take.
+#[derive(Clone)]
 pub(crate) struct Parts {
     /// The addresses of the servers to connect to, already resolved
     pub(crate) endpoints: Vec<SocketAddr>,
@@ -1610,6 +1613,8 @@ impl<S: QuerySupport> Shoal<S> {
                 >,
             >,
     {
+        // kept whole, since a client pinned to one member is built from the same
+        let kept = Arc::new(parts.clone());
         let Parts {
             endpoints,
             options,
@@ -1751,9 +1756,69 @@ impl<S: QuerySupport> Shoal<S> {
             object_attempt: deadlines.object_attempt,
             // and the congestion control a connection takes once it carries an object (F112)
             object_congestion,
+            parts: kept,
             phantom: PhantomData,
         };
         Ok(shoal)
+    }
+
+    /// Build a client that sends everything it is asked to one member of this client's cluster
+    ///
+    /// It proves and encrypts what this client does, and is told the same of its deadlines, its streams and its reads,
+    /// so a tool that was handed a client needs nothing else to ask one node. It sends through that member alone
+    /// ([`Routing::Endpoints`]): the member answers a read it holds a copy for, and forwards what it does not. So it
+    /// scans no cluster, whose scan reads every member's copies
+    /// ([F74](../../../docs/src/features/client-routing.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `node` - The member
+    ///
+    /// # Errors
+    ///
+    /// Fails if this client's topology, as it was last pushed, has no such member, if its address resolves to none this
+    /// client could dial, or if it cannot be connected to.
+    #[instrument(name = "Shoal::pinned", skip_all, err(Debug))]
+    pub async fn pinned(&self, node: NodeId) -> Result<Self, Errors>
+    where
+        for<'a> <<S as QuerySupport>::ResponseKinds as Archive>::Archived:
+            rkyv::bytecheck::CheckBytes<
+                Strategy<
+                    rkyv::validation::Validator<
+                        rkyv::validation::archive::ArchiveValidator<'a>,
+                        rkyv::validation::shared::SharedValidator,
+                    >,
+                    rkyv::rancor::Error,
+                >,
+            >,
+    {
+        // where the topology says clients reach it
+        let members = self.topology().map(|topology| topology.members).unwrap_or_default();
+        let Some(member) = members.into_iter().find(|member| member.node == node) else {
+            return Err(Errors::Config(format!("node {} is no member of the cluster this client knows", node.0)));
+        };
+        let resolved = tokio::net::lookup_host(&member.client)
+            .await
+            .map_err(|error| Errors::DnsResolution(format!("failed to resolve {}: {error}", member.client)))?;
+        // an address that would reach another host, this one for a start, is never dialled for it
+        let loopback = self.parts.endpoints.iter().all(|seed| seed.ip().is_loopback());
+        let endpoints: Vec<SocketAddr> = resolved.filter(|addr| routing::dialable(addr, loopback)).collect();
+        if endpoints.is_empty() {
+            return Err(Errors::Config(format!(
+                "node {} is advertised at {}, which this client cannot dial",
+                node.0, member.client
+            )));
+        }
+        let mut parts = Parts::clone(&self.parts);
+        // its certificate is asked for the name it advertises, unless the caller named one
+        if let Some(tls) = parts.options.tls.as_mut().filter(|tls| tls.server_name.is_none()) {
+            tls.server_name = routing::advertised_name(&member.client);
+        }
+        parts.endpoints = endpoints;
+        // it is one node's pool, sized as those this client keeps to each node are
+        parts.pool = parts.node_pool;
+        parts.routing = Routing::Endpoints;
+        Self::connect(parts).await
     }
 
     /// Refuse a query or an object operation on a client that presents an ancestor's fingerprint

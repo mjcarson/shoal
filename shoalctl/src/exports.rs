@@ -15,7 +15,6 @@
 
 use kanal::AsyncSender;
 use rkyv::Archive;
-use shoal::client::Shoal;
 use shoal::client::scans::PageFacts;
 use shoal::serde_json::{self, Value};
 use shoal::shared::placement::TABLET_COUNT;
@@ -32,6 +31,7 @@ use crate::AppEvent;
 use crate::components::{Statement, Written, read_debug};
 use crate::downloads::temporary;
 use crate::reads::{ROWS_AT_ONCE, RowSink, read_get, read_pages};
+use crate::session::Session;
 use crate::tasks;
 use crate::transfers::{Progress, Started, Stop, Transfers, Way};
 
@@ -339,7 +339,7 @@ impl<S: QuerySupport> Source<S> {
     /// When it no longer parses, or is a write or a script.
     pub fn again(statement: &str) -> Result<Self, String> {
         match Statement::parse(statement) {
-            Ok(Statement::Write(..) | Statement::Source(_) | Statement::Import(_)) => {
+            Ok(Statement::Write(..) | Statement::Source(_) | Statement::Import(_) | Statement::Set(_)) => {
                 Err("a write or a script is never run again to export what it answered".to_owned())
             }
             Ok(statement) => Ok(Source::Again(statement)),
@@ -427,10 +427,10 @@ impl RowSink for Sink {
 ///
 /// # Arguments
 ///
-/// * `shoal` - The client to read through
+/// * `session` - What to read through, and how
 /// * `export` - What to export, and where to
 /// * `progress` - What to count its rows in
-async fn run<S>(shoal: Arc<Shoal<S>>, export: Export<S>, progress: Arc<Progress>) -> Result<(), String>
+async fn run<S>(session: Session<S>, export: Export<S>, progress: Arc<Progress>) -> Result<(), String>
 where
     S: QuerySupport + Send + Sync + 'static,
     S::TableNames: Send,
@@ -468,10 +468,10 @@ where
         Source::Held(rows) => sink.rows(&rows).await?,
         Source::Again(Statement::Get(query)) => {
             // one that finds nothing leaves the file it would have replaced as it was
-            let (_, rows) = read_get(&shoal, query).await?.ok_or("run again, it found no row")?;
+            let (_, rows) = read_get(&session, query).await?.ok_or("run again, it found no row")?;
             sink.rows(&rows).await?;
         }
-        Source::Again(statement) => read_pages(&shoal, statement, &mut sink).await?,
+        Source::Again(statement) => read_pages(&session, statement, &mut sink).await?,
     }
     sink.writer.end(&mut sink.buffer);
     sink.flush().await?;
@@ -491,10 +491,10 @@ impl Transfers {
     ///
     /// # Arguments
     ///
-    /// * `shoal` - The client to read through
+    /// * `session` - What to read through, and how
     /// * `app_tx` - Where its end goes
     /// * `export` - What to export, and where to
-    pub fn export<S>(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>, export: Export<S>)
+    pub fn export<S>(&mut self, session: &Session<S>, app_tx: &AsyncSender<AppEvent<S>>, export: Export<S>)
     where
         S: QuerySupport + Send + Sync + 'static,
         S::TableNames: Send,
@@ -521,7 +521,7 @@ impl Transfers {
             // with the UI gone there is nobody to tell
             let _ = app_tx.send(AppEvent::Transferred { id, outcome }).await;
         };
-        let running = run(shoal.clone(), export, progress.clone());
+        let running = run(session.clone(), export, progress.clone());
         let answered = post.clone();
         let task = tasks::spawn(async move { answered(running.await).await }, move |said| post(Err(said)));
         self.begin(Started { id, bucket: None, target, progress, stop: Stop::Drop(task) });

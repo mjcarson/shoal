@@ -148,6 +148,14 @@ fails is tried again after a backoff (`routing::REBUILD_AFTER`, one second, doub
 failure to `REBUILD_AFTER_MOST`, thirty), and nothing asks the resolver for it meanwhile
 ([Resolved #416](../appendix/resolved/member-lookups-retried.md)).
 
+### One member alone
+
+`Shoal::pinned(node)` builds a second client that sends everything to one member (2026-12-24). It takes the member's address from the topology,
+and proves and encrypts what the client it was made from does, so a tool that was handed a client needs nothing else to ask one node.
+It routes by `Routing::Endpoints`: the member answers a read it holds a copy for and forwards what it does not, and it scans no cluster.
+A node that is no member is refused by name, and so is a member advertised at an address this client could not dial.
+[shoalctl's `SET NODE`](../operations/shoalctl.md#how-a-session-reads) sends through it.
+
 ### When a guess is wrong
 
 - **A node that cannot give a connection** - its address does not resolve within the checkout or
@@ -426,6 +434,7 @@ routed in the routing pass. No run lost a row.
 | `shoal-proto` `admin::tests::admin_bodies_round_trip` | the frame's two new fields, and a frame from before them decoding |
 | `shoal-client` `routing::tests::a_bundle_is_cut_into_runs_that_keep_their_offsets` | runs that cover the bundle once, in order, at their own offsets |
 | `shoal-client` `routing::tests::reads_at_one_stick_to_their_run` | a bundle of reads at `One` sent as one frame, its home turning |
+| `a_client_pinned_from_another_is_answered_by_that_member` (`cluster_fixture.rs`) | a pinned client's gets are answered by another member, by each node's own figures, or it cannot sign in |
 | `shoal-client` `routing::tests::writes_go_to_the_leader_and_fall_back_to_a_holder` | the weighted leader, a holder when it cannot be routed to, the endpoints when nothing can |
 | `shoal-client` `routing::tests::a_multi_key_get_goes_whole_to_the_member_holding_most` | a query never split |
 | `shoal-client` `routing::tests::writes_follow_a_hinted_leader` | a write planned to the leader a hint names over its preferred one, and the newest hint kept by group |

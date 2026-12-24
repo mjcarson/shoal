@@ -77,10 +77,11 @@ impl StatusBar {
     ///
     /// * `width` - The width of the status bar
     /// * `mode` - The current application mode
+    /// * `set` - What will be said of how the session is set, if anything
     /// * `transfers` - What will be said of the transfers, if anything
-    pub fn room(&self, width: u16, mode: Mode, transfers: Option<&str>) -> usize {
+    pub fn room(&self, width: u16, mode: Mode, set: Option<&str>, transfers: Option<&str>) -> usize {
         // each part is set apart from the one before it by the gap it is drawn after
-        let said = transfers.map_or(0, |transfers| GAP.width() + transfers.width());
+        let said: usize = [set, transfers].into_iter().flatten().map(|said| GAP.width() + said.width()).sum();
         let opening: usize = self.opening(mode).iter().map(Span::width).sum();
         usize::from(width).saturating_sub(opening + GAP.width() + said)
     }
@@ -94,12 +95,25 @@ impl StatusBar {
     /// * `frame` - The frame to render to
     /// * `area` - The area to render the status bar in
     /// * `mode` - The current application mode
+    /// * `set` - How the session's statements are read, where any of it was set
     /// * `summary` - What the selected rows of the active tab come to, if any are
     /// * `transfers` - What to say of the downloads, uploads, deletes and exports that are running, if any is
-    pub fn render(&self, frame: &mut Frame, area: Rect, mode: Mode, summary: Option<String>, transfers: Option<String>) {
+    pub fn render(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        mode: Mode,
+        set: Option<String>,
+        summary: Option<String>,
+        transfers: Option<String>,
+    ) {
         // build the status line
         let mut spans = self.opening(mode);
-        // the summary goes first, since it was made to fit beside the transfers but for the rows it says it is of
+        // how every statement is read is said beside the mode, since it holds in every tab
+        if let Some(set) = set {
+            spans.push(Span::styled(format!("{GAP}{set}"), Style::default().fg(Color::Magenta)));
+        }
+        // the summary goes before the transfers, since it was made to fit beside the transfers but for the rows it says it is of
         if let Some(summary) = summary {
             spans.push(Span::raw(format!("{GAP}{summary}")));
         }

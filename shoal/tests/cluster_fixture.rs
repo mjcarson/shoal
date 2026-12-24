@@ -22751,6 +22751,84 @@ async fn a_followers_client_reads_the_leaders_figures_signed_in() -> Result<(), 
     Ok(())
 }
 
+/// A client pinned from another to one member has every get answered by that member, and holds connections to no other
+///
+/// It is built from a client that signed in and was given another node, so what it proves itself with is that client's own.
+/// This is what shoalctl's `SET NODE` sends through.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_pinned_from_another_is_answered_by_that_member() -> Result<(), FixtureError> {
+    use shoal::shared::auth::Credentials;
+    use shoal::shared::identity::NodeId;
+    const GETS: u64 = 12;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .auth("alice", "alpha")
+        .admins(vec!["alice".to_string()])
+        .start()
+        .await?;
+    cluster.wait_leader_among(0, &[0, 1, 2], Duration::from_secs(30))?;
+    cluster.settle_leaders(&[0, 1, 2], Duration::from_secs(30));
+    let ids = cluster.node_ids();
+    // a client as shoalctl's is: signed in, routing by the topology, and given the first node
+    let routed = Shoal::<TestDbClient>::builder()
+        .endpoint(cluster.node(0).endpoints.client)
+        .credentials(Credentials::scram("alice", "alpha"))
+        .build()
+        .await?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while routed.topology().is_none_or(|topology| topology.members.len() < 3) {
+        assert!(Instant::now() < deadline, "the client heard of no cluster of three");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // each member in turn, so none is asked because it happens to lead
+    for (at, id) in ids.iter().enumerate() {
+        let node = NodeId(id.parse().expect("a node's id"));
+        let pinned = routed.pinned(node).await?;
+        assert_eq!(pinned.routing(), Routing::Endpoints);
+        let before: Vec<u64> = own_gets(&mut cluster, &ids)?;
+        for key in 0..GETS {
+            // a key nobody wrote is answered all the same, by whichever node was asked
+            match pinned.send_one(NoteGet::new(vec![61_000 + key])).await {
+                Ok(_) | Err(shoal::client::Errors::QueryDidNotSucceed { .. }) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        // its own figures count what it answered, once its shards next report them
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let now = own_gets(&mut cluster, &ids)?;
+            let answered: Vec<u64> = now.iter().zip(&before).map(|(now, before)| now - before).collect();
+            let mut wanted = vec![0; ids.len()];
+            wanted[at] = GETS;
+            if answered == wanted {
+                break;
+            }
+            assert!(Instant::now() < deadline, "pinned to node {at}, the nodes answered {answered:?}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(pinned.node_connections().is_empty(), "{:?}", pinned.node_connections());
+    }
+    // a node the cluster does not have is refused by name
+    let nobody = NodeId(uuid::Uuid::new_v4());
+    let refused = routed.pinned(nobody).await.map(|_| ()).expect_err("no such member");
+    assert!(format!("{refused:?}").contains(&nobody.0.to_string()), "{refused:?}");
+    Ok(())
+}
+
+/// How many gets each node says it answered, by its own figures
+///
+/// # Arguments
+///
+/// * `cluster` - The cluster
+/// * `ids` - Its nodes' ids, in order
+fn own_gets(cluster: &mut Cluster, ids: &[String]) -> Result<Vec<u64>, FixtureError> {
+    ids.iter()
+        .enumerate()
+        .map(|(at, id)| Ok(member_answers(&stats_via(cluster, at, None)?, id, "get")))
+        .collect()
+}
+
 /// One figure of a node's total, as a stats view carries it, or zero if it has none
 ///
 /// # Arguments

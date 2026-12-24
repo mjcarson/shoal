@@ -11,7 +11,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
-use shoal::client::scans::{PageFacts, Scan};
+use shoal::client::scans::{PageFacts, Scan, ScanBuilder};
 use shoal::client::{Errors, ListedObject, SendOptions, Shoal};
 use shoal::shared::aggregates::Partial;
 use shoal::shared::groups::{GroupKey, Groups};
@@ -42,6 +42,7 @@ use crate::imports::Import;
 use crate::keymap::Action;
 use crate::log::LogLines;
 use crate::script::{self, Halt, Script, Shown, Transcript};
+use crate::session::{Session, Set};
 use crate::tasks;
 use crate::uploads::{self, Gathered, Upload};
 use shoaladm::cluster::{ClusterAction, ClusterModel, Follow};
@@ -314,8 +315,8 @@ const PROGRESS_POST: Duration = Duration::from_millis(100);
 
 /// What a tab's scan is sent to its app through, a page at a time
 struct Pager<S: QuerySupport> {
-    /// The client it reads through, which knows its nodes' addresses
-    shoal: Arc<Shoal<S>>,
+    /// What it reads through and how, whose client knows its nodes' addresses
+    session: Session<S>,
     /// The tab the pages are shown in
     tab_id: Uuid,
     /// The tab's view of the scan: whether it is still wanted, and how many pages are
@@ -337,13 +338,13 @@ impl<S: QuerySupport> Pager<S> {
     ///
     /// # Arguments
     ///
-    /// * `shoal` - The client it reads through
+    /// * `session` - What it reads through, and how
     /// * `tab_id` - The tab
     /// * `view` - The tab's view of the scan
     /// * `app_tx` - Where the pages go
-    fn new(shoal: Arc<Shoal<S>>, tab_id: Uuid, view: ScanView, app_tx: AsyncSender<AppEvent<S>>) -> Self {
+    fn new(session: Session<S>, tab_id: Uuid, view: ScanView, app_tx: AsyncSender<AppEvent<S>>) -> Self {
         let (nodes, read, posted) = (HashMap::new(), ScanRead::default(), Instant::now());
-        Pager { shoal, tab_id, view, app_tx, nodes, read, posted, folded: FoldedSlot::default() }
+        Pager { session, tab_id, view, app_tx, nodes, read, posted, folded: FoldedSlot::default() }
     }
 
     /// Count a page its scan read
@@ -356,7 +357,7 @@ impl<S: QuerySupport> Pager<S> {
         let node = match facts.node {
             // a standalone node's pages name none
             None => "this node".to_owned(),
-            Some(node) => self.nodes.entry(node).or_insert_with(|| address_of(&self.shoal, node)).clone(),
+            Some(node) => self.nodes.entry(node).or_insert_with(|| address_of(self.session.routed(), node)).clone(),
         };
         self.read.pages.push(PageRead::of(node, rows, facts));
     }
@@ -476,6 +477,22 @@ fn address_of<S: QuerySupport>(shoal: &Shoal<S>, node: NodeId) -> String {
     members.into_iter().find(|member| member.node == node).map_or_else(|| node.to_string(), |member| member.client)
 }
 
+/// Start a scan, unless the session refused to make it
+///
+/// # Arguments
+///
+/// * `made` - The scan, or why it was refused
+///
+/// # Errors
+///
+/// Why the session refused it, or why it could not start.
+async fn started<S, T>(made: Result<ScanBuilder<'_, S, T>, Errors>) -> Result<Scan<'_, S, T>, Errors>
+where
+    S: QuerySupport + Send + Sync + 'static,
+{
+    made?.start().await
+}
+
 /// Run a tab's scan: a page, then another each time the view asks, until it ends or is stopped
 ///
 /// # Arguments
@@ -486,17 +503,17 @@ async fn run_scan<S>(mut pager: Pager<S>, scan: shoal::shared::queries::ShqlScan
 where
     S: QuerySupport + Send + Sync + 'static,
 {
-    let shoal = pager.shoal.clone();
+    let session = pager.session.clone();
     // an aggregate is folded here and drawn as one row of its total so far (F156)
     if let Some(aggregate) = scan.aggregate.clone() {
         // one by group, or of a count that is not of rows, folds groups and is drawn a row a group (F175)
         let folded = if aggregate.group.is_some() {
-            match shoal.groups_shql(scan).start().await {
+            match started(session.scan(|shoal| shoal.groups_shql(scan))).await {
                 Ok(running) => run_groups(&mut pager, &aggregate, running).await,
                 Err(error) => Err(error),
             }
         } else {
-            match shoal.aggregate_shql(scan).start().await {
+            match started(session.scan(|shoal| shoal.aggregate_shql(scan))).await {
                 Ok(running) => run_total(&mut pager, &aggregate, running).await,
                 Err(error) => Err(error),
             }
@@ -506,7 +523,7 @@ where
         }
         return;
     }
-    match shoal.scan_shql(scan).start().await {
+    match started(session.scan(|shoal| shoal.scan_shql(scan))).await {
         Ok(running) => pager.show(running).await,
         Err(error) => drop(pager.send(Err(error), true).await),
     }
@@ -663,8 +680,8 @@ async fn run_list<S>(mut pager: Pager<S>, list: shoal::shared::queries::ShqlList
 where
     S: QuerySupport + Send + Sync + 'static,
 {
-    let shoal = pager.shoal.clone();
-    match shoal.list_shql(list).start().await {
+    let session = pager.session.clone();
+    match started(session.scan(|shoal| shoal.list_shql(list))).await {
         Ok(running) => pager.show(running).await,
         Err(error) => drop(pager.send(Err(error), true).await),
     }
@@ -681,14 +698,14 @@ const BROWSE_POST: Duration = Duration::from_millis(100);
 ///
 /// # Arguments
 ///
-/// * `shoal` - The client to list through
+/// * `session` - What to list through, and how
 /// * `tab_id` - The tab whose tree the objects go in
 /// * `bucket` - The bucket
 /// * `pause` - How many objects to read before each wait
 /// * `view` - The tab's view of it: whether it is still wanted, and how many posts are
 /// * `app_tx` - Where the objects go
 async fn run_browse<S>(
-    shoal: Arc<Shoal<S>>,
+    session: Session<S>,
     tab_id: Uuid,
     bucket: BucketId,
     pause: u64,
@@ -702,7 +719,7 @@ async fn run_browse<S>(
         let (app_tx, alive) = (app_tx.clone(), view.alive.clone());
         async move { app_tx.send(AppEvent::BucketPage { tab_id, alive, objects, state }).await.is_ok() }
     };
-    let mut running = match shoal.objects(bucket).list().start().await {
+    let mut running = match started(session.scan(|shoal| shoal.listing(bucket))).await {
         Ok(running) => running,
         Err(error) => {
             send(Err(format!("{error:?}")), ListingState::Stopped).await;
@@ -766,11 +783,14 @@ async fn run_ordered<S>(mut pager: Pager<S>, query: String)
 where
     S: QuerySupport + Send + Sync + 'static,
 {
-    let shoal = pager.shoal.clone();
-    let started = match shoal.ordered_text(&query) {
-        Ok((ordered, _)) => ordered.start().await,
+    let session = pager.session.clone();
+    let bound = S::parse_ordered(&query).map_err(|error| Errors::Config(error.to_string()));
+    let started = match bound.and_then(|ordered| session.ordered(|shoal| shoal.ordered_shql(ordered))) {
+        Ok(ordered) => ordered.start().await,
         Err(error) => Err(error),
     };
+    // a page of the view is as large as the pages it is merged from, where that was said
+    let most = session.reads.page.map_or(ORDERED_VIEW_PAGE, |rows| rows as usize);
     let mut running = match started {
         Ok(running) => running,
         Err(error) => {
@@ -782,7 +802,7 @@ where
     running.keep_page_facts();
     let mut served = 0u64;
     while pager.wanted(served).await {
-        let page = running.next_page(ORDERED_VIEW_PAGE).await;
+        let page = running.next_page(most).await;
         for read in running.take_page_facts() {
             pager.count(read.rows, &read.facts);
         }
@@ -931,7 +951,7 @@ fn open_cell<S: QuerySupport>(grid: &Grid) -> Result<CellEditor, String> {
 ///
 /// # Arguments
 ///
-/// * `shoal` - The client to send through
+/// * `session` - What to send through
 /// * `kind` - What the write is
 /// * `table` - The name of the row's table
 /// * `write` - The write, bound
@@ -939,7 +959,7 @@ fn open_cell<S: QuerySupport>(grid: &Grid) -> Result<CellEditor, String> {
 /// # Errors
 ///
 /// Why it did not land, or is not known to have.
-async fn send_write<S>(shoal: &Shoal<S>, kind: WriteKind, table: &str, write: S::QueryKinds) -> Result<SendOptions, String>
+async fn send_write<S>(session: &Session<S>, kind: WriteKind, table: &str, write: S::QueryKinds) -> Result<SendOptions, String>
 where
     S: QuerySupport + Send + Sync + 'static,
     S::QueryKinds: Send,
@@ -958,7 +978,7 @@ where
         >,
 {
     // a refusal is told as a typed write's is
-    let response = shoal.send_one(write).await.map_err(|error| write_failure(kind, table, &error))?;
+    let response = session.write(write).await.map_err(|error| write_failure(kind, table, &error))?;
     let options = SendOptions::new().read(ReadLevel::One);
     Ok(match response.session_token() {
         Some(token) => options.token(token),
@@ -970,13 +990,13 @@ where
 ///
 /// # Arguments
 ///
-/// * `shoal` - The client to send through
+/// * `session` - What to send through
 /// * `kind` - What the write is
 /// * `table` - The name of the row's table
 /// * `key` - The row's whole key
 /// * `write` - The write, bound
 async fn write_and_read<S>(
-    shoal: Arc<Shoal<S>>,
+    session: Session<S>,
     kind: WriteKind,
     table: String,
     key: Vec<WriteField>,
@@ -999,7 +1019,7 @@ where
             rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>,
         >,
 {
-    let options = match send_write(&shoal, kind, &table, write).await {
+    let options = match send_write(&session, kind, &table, write).await {
         Ok(options) => options,
         Err(why) => return EditOutcome::Failed(why),
     };
@@ -1008,7 +1028,7 @@ where
         Ok(query) => query,
         Err(error) => return EditOutcome::Unread(error.to_string()),
     };
-    match shoal.send_one_with(query, &options).await {
+    match session.client().send_one_with(query, &options).await {
         Ok(response) => match response.format_response() {
             Some((headers, mut rows)) if !rows.is_empty() => EditOutcome::Read {
                 headers: headers.into_iter().map(str::to_owned).collect(),
@@ -1594,6 +1614,25 @@ impl<S: QuerySupport> Tab<S> {
         {
             run.waited += since.elapsed();
         }
+    }
+
+    /// Take in a `SET` the app did for what the box holds, leaving whatever this tab shows and runs as it is
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The statement
+    /// * `came` - What came of it: nothing, or why it could not be done
+    pub(crate) fn settle_set(&mut self, query: &str, came: Result<(), String>) {
+        let how = match &came {
+            Ok(()) => How::Done,
+            Err(why) => How::Failed(why.lines().next().unwrap_or_default().to_owned()),
+        };
+        // it is a query of its own to the history, whatever this tab is running
+        let id = Uuid::new_v4();
+        self.ran.push(history::Event::Started { id, at: history::now(), query: query.trim().to_owned() });
+        self.ran.push(history::Event::Ended { id, ended: Ended { how, rows: None, ms: 0 } });
+        self.error = came.err().map(QueryError::plain);
+        self.completion.close();
     }
 
     /// Tell the history how the query running ended, if one of the box's is and it was not told already
@@ -2894,6 +2933,11 @@ where
             self.completion.close();
             return;
         }
+        // a `SET` is no query either, and `SET` is letters of `SELECT`, which an Enter would take in its place
+        if Set::parse(&self.query).is_some() {
+            self.completion.close();
+            return;
+        }
         // ask the client what could be typed at our cursor
         let completions = parser::suggest::<S>(&self.query, self.query_cursor);
         // hand those to the menu, which decides whether they are worth showing
@@ -2997,13 +3041,13 @@ where
     ///
     /// # Arguments
     ///
-    /// * `shoal` - The client to send through
+    /// * `session` - What to send through
     /// * `app_tx` - Where the answer goes
     /// * `access` - Whether the session may write
     /// * `skip_bad_rows` - Whether an import skips the rows it cannot read
     pub fn submit_query(
         &mut self,
-        shoal: &Arc<Shoal<S>>,
+        session: &Session<S>,
         app_tx: &AsyncSender<AppEvent<S>>,
         access: &Access,
         skip_bad_rows: bool,
@@ -3018,7 +3062,7 @@ where
         }
         // a cluster tab's line is an operation, previewed once and sent on the second Enter
         if self.kind == TabKind::Cluster {
-            self.submit_action(shoal, app_tx, access);
+            self.submit_action(session.routed(), app_tx, access);
             return;
         }
         // a write still out is waited for, since running anything else would lose what became of it
@@ -3049,8 +3093,10 @@ where
             self.error = Some(QueryError::plain(said.to_owned()));
             return;
         }
-        // anything but a write ends what this tab was running, whether or not it parses
-        if !parser::is_write(&self.query) {
+        // anything but a write ends what this tab was running, whether or not it parses, and so does a `SET` only where
+        // it shows what is set
+        let sets = Set::parse(&self.query).is_some_and(|set| !matches!(set, Ok(Set::Show)));
+        if !parser::is_write(&self.query) && !sets {
             self.preview = None;
             self.halt();
         }
@@ -3066,13 +3112,13 @@ where
         };
         match statement {
             // an INSERT, UPDATE or DELETE is previewed once and sent on the second Enter (F172)
-            Statement::Write(write, query) => self.submit_write(write, query, shoal, app_tx, access),
+            Statement::Write(write, query) => self.submit_write(write, query, session, app_tx, access),
             // a whole bucket is browsed as a tree of its paths, and one held to a limit is its first objects as rows (F160)
             Statement::List(list) if list.limit.is_none() => {
                 self.open_bucket(&list);
                 self.begin_run();
                 let reading = run_browse::<S>(
-                    shoal.clone(),
+                    session.clone(),
                     self.id,
                     list.bucket,
                     self.bucket_pause,
@@ -3084,7 +3130,7 @@ where
             Statement::List(list) => {
                 self.open_list(&list);
                 self.begin_run();
-                let pager = Pager::new(shoal.clone(), self.id, self.scan.clone(), app_tx.clone());
+                let pager = Pager::new(session.clone(), self.id, self.scan.clone(), app_tx.clone());
                 let pages = run_list::<S>(pager, list);
                 self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
             }
@@ -3092,7 +3138,7 @@ where
             Statement::Ordered(ordered) => {
                 self.open_ordered(&ordered);
                 self.begin_run();
-                let pager = Pager::new(shoal.clone(), self.id, self.scan.clone(), app_tx.clone());
+                let pager = Pager::new(session.clone(), self.id, self.scan.clone(), app_tx.clone());
                 let pages = run_ordered::<S>(pager, self.query.clone());
                 self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
             }
@@ -3100,17 +3146,24 @@ where
             Statement::Scan(scan) => {
                 self.open_scan(&scan);
                 self.begin_run();
-                let pager = Pager::new(shoal.clone(), self.id, self.scan.clone(), app_tx.clone());
+                let pager = Pager::new(session.clone(), self.id, self.scan.clone(), app_tx.clone());
                 let pages = run_scan::<S>(pager, scan);
                 self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
             }
             // a file is read, and then run at once if nothing in it writes
-            Statement::Source(path) => self.submit_source(path, shoal, app_tx, access, skip_bad_rows),
-            Statement::Import(import) => self.submit_import(import, shoal, app_tx, access, skip_bad_rows),
+            Statement::Source(path) => self.submit_source(path, session, app_tx, access, skip_bad_rows),
+            Statement::Import(import) => self.submit_import(import, session, app_tx, access, skip_bad_rows),
+            // how the session is set, which is an answer of text as any other is
+            Statement::Set(Set::Show) => {
+                self.begin_run();
+                self.show_text(session.listed());
+            }
+            // the app changes the session itself, before a tab is asked anything
+            Statement::Set(_) => {}
             Statement::Get(query) => {
                 // run it off the loop, which draws and takes keys meanwhile
                 let table = S::query_table_name(&query).to_string();
-                self.start_query(table, query_bar::run::<S>(shoal.clone(), query), app_tx);
+                self.start_query(table, query_bar::run::<S>(session.clone(), query, false), app_tx);
                 self.begin_run();
                 // its rows are held to the limit that ran, whatever is typed in the box by the time they come
                 let select = ParsedSelect::new(&self.query).ok();
@@ -3127,14 +3180,14 @@ where
     ///
     /// * `write` - The write
     /// * `query` - The query it was bound to
-    /// * `shoal` - The client to send through
+    /// * `session` - What to send through
     /// * `app_tx` - Where the outcome goes
     /// * `access` - Whether the session may write
     fn submit_write(
         &mut self,
         write: ParsedWrite,
         query: S::QueryKinds,
-        shoal: &Arc<Shoal<S>>,
+        session: &Session<S>,
         app_tx: &AsyncSender<AppEvent<S>>,
         access: &Access,
     ) where
@@ -3152,7 +3205,7 @@ where
         };
         match guard::enter(access, kind, &mut self.preview, write) {
             Ok(Step::Send(_)) => {
-                self.start(waiting, table, query_bar::run::<S>(shoal.clone(), query), app_tx);
+                self.start(waiting, table, query_bar::run::<S>(session.clone(), query, true), app_tx);
                 self.writing = Some(kind);
                 self.begin_run();
                 // its handle is not kept, so nothing that stops this tab stops a write already entered
@@ -3173,14 +3226,14 @@ where
     /// # Arguments
     ///
     /// * `path` - The file
-    /// * `shoal` - The client to run it through
+    /// * `session` - What to run it through
     /// * `app_tx` - Where the file's statements, or what came of them, go
     /// * `access` - Whether the session may write
     /// * `skip_bad_rows` - Whether an import in it skips the rows it cannot read
     fn submit_source(
         &mut self,
         path: PathBuf,
-        shoal: &Arc<Shoal<S>>,
+        session: &Session<S>,
         app_tx: &AsyncSender<AppEvent<S>>,
         access: &Access,
         skip_bad_rows: bool,
@@ -3191,7 +3244,7 @@ where
     {
         // what was previewed is what is sent, so the file is not read again
         if let Some(sourced) = self.script_preview.clone().filter(|sourced| sourced.query == self.query) {
-            self.enter_script(sourced, shoal, app_tx, access);
+            self.enter_script(sourced, session, app_tx, access);
             return;
         }
         let name = path.display().to_string();
@@ -3207,14 +3260,14 @@ where
     /// # Arguments
     ///
     /// * `import` - What it was read as
-    /// * `shoal` - The client to send them through
+    /// * `session` - What to send them through
     /// * `app_tx` - Where what the file holds, or what came of it, goes
     /// * `access` - Whether the session may write
     /// * `skip_bad_rows` - Whether it skips the rows it cannot read
     fn submit_import(
         &mut self,
         import: Import,
-        shoal: &Arc<Shoal<S>>,
+        session: &Session<S>,
         app_tx: &AsyncSender<AppEvent<S>>,
         access: &Access,
         skip_bad_rows: bool,
@@ -3230,7 +3283,7 @@ where
         }
         // its file is not read again to be sent unless it is the one that was previewed
         if let Some(sourced) = self.script_preview.clone().filter(|sourced| sourced.query == self.query) {
-            self.enter_script(sourced, shoal, app_tx, access);
+            self.enter_script(sourced, session, app_tx, access);
             return;
         }
         let (name, query) = (import.path.display().to_string(), self.query.clone());
@@ -3274,13 +3327,13 @@ where
     /// # Arguments
     ///
     /// * `read` - The statements, or why there are none to run
-    /// * `shoal` - The client to run them through
+    /// * `session` - What to run them through
     /// * `app_tx` - Where what comes of them goes
     /// * `access` - Whether the session may write
     pub(crate) fn settle_source(
         &mut self,
         read: Result<Sourced, String>,
-        shoal: &Arc<Shoal<S>>,
+        session: &Session<S>,
         app_tx: &AsyncSender<AppEvent<S>>,
         access: &Access,
     ) -> bool
@@ -3295,8 +3348,8 @@ where
             Err(why) => self.error = Some(QueryError::plain(why.lines().next().unwrap_or_default().to_owned())),
             // the box holds something else by now, which is what the next Enter is of
             Ok(sourced) if sourced.query != self.query => {}
-            Ok(sourced) if sourced.script.writes() == 0 => self.start_script(sourced, shoal, app_tx),
-            Ok(sourced) => self.enter_script(sourced, shoal, app_tx, access),
+            Ok(sourced) if sourced.script.writes() == 0 => self.start_script(sourced, session, app_tx),
+            Ok(sourced) => self.enter_script(sourced, session, app_tx, access),
         }
         self.script_preview.is_some()
     }
@@ -3306,13 +3359,13 @@ where
     /// # Arguments
     ///
     /// * `sourced` - The script
-    /// * `shoal` - The client to run it through
+    /// * `session` - What to run it through
     /// * `app_tx` - Where what comes of it goes
     /// * `access` - Whether the session may write
     fn enter_script(
         &mut self,
         sourced: Sourced,
-        shoal: &Arc<Shoal<S>>,
+        session: &Session<S>,
         app_tx: &AsyncSender<AppEvent<S>>,
         access: &Access,
     ) where
@@ -3321,7 +3374,7 @@ where
         S::ResponseKinds: Send,
     {
         match guard::enter(access, sourced.script.kind(), &mut self.script_preview, sourced) {
-            Ok(Step::Send(sourced)) => self.start_script(sourced, shoal, app_tx),
+            Ok(Step::Send(sourced)) => self.start_script(sourced, session, app_tx),
             Ok(Step::Previewed) => {
                 self.error = None;
                 self.preview_scroll = 0;
@@ -3336,9 +3389,9 @@ where
     /// # Arguments
     ///
     /// * `sourced` - The script
-    /// * `shoal` - The client to run it through
+    /// * `session` - What to run it through
     /// * `app_tx` - Where its end goes
-    fn start_script(&mut self, sourced: Sourced, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>)
+    fn start_script(&mut self, sourced: Sourced, session: &Session<S>, app_tx: &AsyncSender<AppEvent<S>>)
     where
         S: 'static,
         S::QueryKinds: Send,
@@ -3363,9 +3416,9 @@ where
             // with the UI gone there is nobody to tell
             let _ = app_tx.send(AppEvent::ScriptEnded { tab_id, alive, ended }).await;
         };
-        let (answered, shoal, mut out) = (post.clone(), shoal.clone(), transcript);
+        let (answered, session, mut out) = (post.clone(), session.clone(), transcript);
         let running = async move {
-            let ran = script::run(&shoal, &script, Shown::Table, &mut out, stop).await;
+            let ran = script::run(&session, &script, Shown::Table, &mut out, stop).await;
             answered(match ran {
                 // the one statement there is needs no place in a file
                 Err(Halt::Failed(failure)) if script.kind() == WriteKind::Import => Err(failure.why),
@@ -3384,10 +3437,10 @@ where
     ///
     /// # Arguments
     ///
-    /// * `shoal` - The client to send through
+    /// * `session` - What to send through
     /// * `app_tx` - Where each row's outcome goes
     /// * `access` - Whether the session may write
-    pub fn commit_edits(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>, access: &Access)
+    pub fn commit_edits(&mut self, session: &Session<S>, app_tx: &AsyncSender<AppEvent<S>>, access: &Access)
     where
         S: 'static,
         S::QueryKinds: Send,
@@ -3431,7 +3484,7 @@ where
         let round = grid.edits.sent(rows.len());
         let tab_id = self.id;
         let sending = rows.into_iter().zip(bound).map(|(row, update)| {
-            let work = write_and_read::<S>(shoal.clone(), WriteKind::Update, row.table, row.key, update);
+            let work = write_and_read::<S>(session.clone(), WriteKind::Update, row.table, row.key, update);
             (row.number, work)
         });
         send_rows(
@@ -3449,10 +3502,10 @@ where
     ///
     /// # Arguments
     ///
-    /// * `shoal` - The client to send through
+    /// * `session` - What to send through
     /// * `app_tx` - Where each row's outcome goes
     /// * `access` - Whether the session may write
-    pub fn delete_rows(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>, access: &Access)
+    pub fn delete_rows(&mut self, session: &Session<S>, app_tx: &AsyncSender<AppEvent<S>>, access: &Access)
     where
         S: 'static,
         S::QueryKinds: Send,
@@ -3498,9 +3551,9 @@ where
         let round = grid.deletes.sent(&numbers);
         let tab_id = self.id;
         let sending = rows.into_iter().zip(bound).map(|(row, delete)| {
-            let shoal = shoal.clone();
+            let session = session.clone();
             // a row that is gone is not read back
-            let work = async move { send_write(&shoal, WriteKind::Delete, &row.table, delete).await.map(|_| ()) };
+            let work = async move { send_write(&session, WriteKind::Delete, &row.table, delete).await.map(|_| ()) };
             (row.number, work)
         });
         send_rows(
@@ -3515,10 +3568,10 @@ where
     ///
     /// # Arguments
     ///
-    /// * `shoal` - The client to send through
+    /// * `session` - What to send through
     /// * `app_tx` - Where its outcome goes
     /// * `access` - Whether the session may write
-    pub fn submit_form(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>, access: &Access)
+    pub fn submit_form(&mut self, session: &Session<S>, app_tx: &AsyncSender<AppEvent<S>>, access: &Access)
     where
         S: 'static,
         S::QueryKinds: Send,
@@ -3554,7 +3607,7 @@ where
             }
         }
         let (tab_id, sent) = (self.id, form.sent());
-        let work = write_and_read::<S>(shoal.clone(), WriteKind::Insert, form.table().to_owned(), form.key(), bound);
+        let work = write_and_read::<S>(session.clone(), WriteKind::Insert, form.table().to_owned(), form.key(), bound);
         // it has no row's number yet
         send_rows(
             app_tx,
@@ -3568,10 +3621,10 @@ where
     ///
     /// # Arguments
     ///
-    /// * `shoal` - The client to send through
+    /// * `session` - What to send through
     /// * `app_tx` - Where what comes of them goes
     /// * `access` - Whether the session may write
-    pub fn send_previewed(&mut self, shoal: &Arc<Shoal<S>>, app_tx: &AsyncSender<AppEvent<S>>, access: &Access)
+    pub fn send_previewed(&mut self, session: &Session<S>, app_tx: &AsyncSender<AppEvent<S>>, access: &Access)
     where
         S: 'static,
         S::QueryKinds: Send,
@@ -3579,9 +3632,9 @@ where
     {
         // they are all of one kind, so the first says which
         match self.rows_preview.as_ref().and_then(|writes| writes.first()) {
-            Some(ParsedWrite::Insert(_)) => self.submit_form(shoal, app_tx, access),
-            Some(ParsedWrite::Update(_)) => self.commit_edits(shoal, app_tx, access),
-            Some(ParsedWrite::Delete(_)) => self.delete_rows(shoal, app_tx, access),
+            Some(ParsedWrite::Insert(_)) => self.submit_form(session, app_tx, access),
+            Some(ParsedWrite::Update(_)) => self.commit_edits(session, app_tx, access),
+            Some(ParsedWrite::Delete(_)) => self.delete_rows(session, app_tx, access),
             None => {}
         }
     }

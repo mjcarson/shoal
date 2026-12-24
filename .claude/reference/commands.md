@@ -2499,6 +2499,11 @@ cargo test -p tmdb-dataset --test shoalctl_scripts
 cargo test -p shoalctl --lib imports
 cargo test -p shoalctl --test imports
 cargo test -p tmdb-dataset --test shoalctl_imports -- --nocapture   # prints how long the 100,000 took
+# how a session reads (2026-12-24): `SET`'s level, page, deadline and node, over stub nodes that keep each query's options and every page; and
+# `Shoal::pinned` on a cluster of three
+cargo test -p shoalctl --lib session
+cargo test -p shoalctl --test session
+cargo test -p shoal --test cluster_fixture -- a_client_pinned_from_another
 # saved queries (2026-12-23): a user's own and a project's, run, saved and deleted, those that no longer parse, and their files
 cargo test -p shoalctl --test saved
 cargo test -p shoal-proto --features shql-complete,chrono --lib time::types

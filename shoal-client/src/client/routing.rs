@@ -569,8 +569,18 @@ pub(crate) struct Router {
 ///
 /// * `addr` - The address a member advertised
 /// * `seeds_loopback` - Whether every endpoint the client was given is on this host
-fn dialable(addr: &SocketAddr, seeds_loopback: bool) -> bool {
+pub(crate) fn dialable(addr: &SocketAddr, seeds_loopback: bool) -> bool {
     !addr.ip().is_unspecified() && addr.port() != 0 && (seeds_loopback || !addr.ip().is_loopback())
+}
+
+/// The name to ask a member's certificate for: the host it advertises, or none where that is an address
+///
+/// # Arguments
+///
+/// * `addr` - Where clients reach it, as advertised
+pub(crate) fn advertised_name(addr: &str) -> Option<String> {
+    let host = addr.rsplit_once(':').map_or(addr, |(host, _)| host);
+    host.parse::<IpAddr>().is_err().then(|| host.to_string())
 }
 
 /// What a test armed a lookup of one address to do in place of the resolver
@@ -1112,8 +1122,7 @@ impl Router {
             return Ok(NodePools::Endpoints);
         }
         // ask for the member's own name when it advertised one and the caller named none
-        let host = addr.rsplit_once(':').map_or(addr, |(host, _)| host);
-        let server_name = (host.parse::<IpAddr>().is_err()).then(|| host.to_string());
+        let server_name = advertised_name(addr);
         let manager = self.template.for_node(node, resolved, server_name);
         // the shared pool, filled in the background so this send never waits on it
         let pool = bb8::Pool::builder()

@@ -92,6 +92,8 @@ pub struct OrderedBuilder<'a, S: QuerySupport, T> {
     page: (u32, u32, u32),
     /// How long it goes on asking with no page answered, or a scan's default
     patience: Option<Duration>,
+    /// How long any one page of its tablets' scans may take, if that was said
+    page_deadline: Option<Duration>,
     /// The writes it is held after, each by its session token
     tokens: Vec<SessionToken>,
     /// The checkpoint it goes on from, if it resumes one
@@ -142,6 +144,18 @@ impl<S: QuerySupport, T> OrderedBuilder<'_, S, T> {
     #[must_use]
     pub fn patience(mut self, patience: Duration) -> Self {
         self.patience = Some(patience);
+        self
+    }
+
+    /// Give each page of its tablets' scans this long, however long the whole scan takes, as
+    /// [`ScanBuilder::deadline`](super::ScanBuilder::deadline) does
+    ///
+    /// # Arguments
+    ///
+    /// * `deadline` - How long
+    #[must_use]
+    pub fn deadline(mut self, deadline: Duration) -> Self {
+        self.page_deadline = Some(deadline);
         self
     }
 
@@ -302,6 +316,9 @@ impl<'a, S: QuerySupport, T> OrderedBuilder<'a, S, T> {
             }
             if let Some(patience) = self.patience {
                 builder.patience = patience;
+            }
+            if let Some(deadline) = self.page_deadline {
+                builder = builder.deadline(deadline);
             }
             builder.tokens = self.tokens.clone();
             // a resumed scan's floors, and the cluster its token was taken in, which its start holds it to
@@ -732,6 +749,7 @@ impl<S: QuerySupport> Shoal<S> {
             prefer: None,
             page: (0, 0, 0),
             patience: None,
+            page_deadline: None,
             tokens: Vec::new(),
             resumed: None,
         }
@@ -772,6 +790,7 @@ impl<S: QuerySupport> Shoal<S> {
             prefer: None,
             page: (0, 0, 0),
             patience: None,
+            page_deadline: None,
             tokens: Vec::new(),
             resumed: None,
         })
@@ -797,6 +816,7 @@ impl<S: QuerySupport> Shoal<S> {
             prefer: None,
             page: (0, 0, 0),
             patience: None,
+            page_deadline: None,
             tokens: Vec::new(),
             resumed: None,
         }

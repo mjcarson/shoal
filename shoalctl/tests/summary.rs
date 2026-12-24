@@ -357,6 +357,8 @@ async fn figures_that_do_not_fit_are_left_out_whole() {
     assert_eq!(bar(&mut ui), format!("{head} · …"));
     // and in the room a transfer's line leaves, which is there after it
     let bar = shoalctl::components::StatusBar::new(shoalctl::settings::Settings::default().access);
-    let room = bar.room(100, shoalctl::app::Mode::Normal, None);
-    assert_eq!(bar.room(100, shoalctl::app::Mode::Normal, Some("1 upload, 40%")), room - 15);
+    let room = bar.room(100, shoalctl::app::Mode::Normal, None, None);
+    assert_eq!(bar.room(100, shoalctl::app::Mode::Normal, None, Some("1 upload, 40%")), room - 15);
+    // as it is in what how the session is set leaves
+    assert_eq!(bar.room(100, shoalctl::app::Mode::Normal, Some("QUORUM"), None), room - 8);
 }

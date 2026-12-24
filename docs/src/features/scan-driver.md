@@ -41,6 +41,7 @@ handed out as, `ScanBuilder<'a, S, T>`, and a scan parsed from SHQL runs on the 
 | `tablets(set)` | Reads only some tablets |
 | `split(n)` | Cuts the scan into `n` builders over disjoint ranges of tablets |
 | `patience(time)` | How long the scan goes on asking with no page moving it on, a minute unless named |
+| `deadline(time)` | Gives each page that long, however long the whole scan takes, and is its patience too (2026-12-24). A page still out then is cancelled there and ends the scan `Timeout`; without one, a page is waited for up to 45 s, or 15 s on a cluster, and asked again. A page asks its shard for half of the time, so a slow one answers with what it read. `OrderedBuilder` has it too |
 | `reads()` | The tablets the scan reads |
 
 | On the scan | Does |

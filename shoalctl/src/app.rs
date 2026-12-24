@@ -38,6 +38,7 @@ use crate::history::History;
 use crate::images::Images;
 use crate::log::LogLines;
 use crate::saved::{Files, Kept, Read};
+use crate::session::{Pinned, Session, Set};
 use crate::settings::Settings;
 use crate::tasks;
 use crate::transfers::Transfers;
@@ -155,8 +156,10 @@ async fn terminal_event_forwarder<S: QuerySupport>(event_tx: AsyncSender<AppEven
 
 /// The main application state, generic over the client type
 pub struct App<S: QuerySupport + Send + Sync> {
-    /// A client to shoal
-    shoal: Arc<Shoal<S>>,
+    /// What statements are sent through and how they are read, which a `SET` changes
+    session: Session<S>,
+    /// The member being connected to for the session to be pinned to, and what it was asked for under
+    pinning: Option<(Uuid, String)>,
     /// A channel to send App events over
     app_tx: AsyncSender<AppEvent<S>>,
     /// A channel to receive App events over
@@ -295,8 +298,19 @@ where
     /// * `shoal` - The client to send queries through
     /// * `settings` - The user's settings
     pub fn with_settings(shoal: Arc<Shoal<S>>, settings: Settings) -> Self {
-        // the log and the history are opened by whoever opens the UI, as these say
-        let Settings { keymap, access, log_level: _, history: _, skip_bad_rows } = settings;
+        let session = Session::new(shoal, settings.reads);
+        Self::with_session(session, settings)
+    }
+
+    /// Create a new application instance with a user's settings, on a session that was opened already
+    ///
+    /// # Arguments
+    ///
+    /// * `session` - What to send queries through, and how
+    /// * `settings` - The user's other settings
+    pub fn with_session(session: Session<S>, settings: Settings) -> Self {
+        // the log, the history and the session are opened by whoever opens the UI, as these say
+        let Settings { keymap, access, log_level: _, history: _, reads: _, node: _, skip_bad_rows } = settings;
         // create the channel for app events we need to handle
         let (app_tx, app_rx) = kanal::unbounded_async::<AppEvent<S>>();
         // create the initial tab state so we can grab the first tab's UUID
@@ -319,7 +333,8 @@ where
         };
         // create our app
         Self {
-            shoal,
+            session,
+            pinning: None,
             app_tx,
             app_rx,
             mode: Mode::Normal,
@@ -948,7 +963,7 @@ where
             }
             Action::StartExport => {
                 if let Some(export) = self.tabs.get_active_mut().and_then(Tab::take_export) {
-                    self.transfers.export(&self.shoal, &self.app_tx, export);
+                    self.transfers.export(&self.session, &self.app_tx, export);
                 }
             }
             Action::CloseExport => {
@@ -1030,12 +1045,12 @@ where
                     up: self.bucket_key(Action::PreviewUp),
                 };
                 if let Some(tab) = self.tabs.get_active_mut() {
-                    tab.open_entry(&self.shoal, &self.app_tx, keys);
+                    tab.open_entry(self.session.routed(), &self.app_tx, keys);
                 }
             }
             Action::ReadFurther => {
                 if let Some(tab) = self.tabs.get_active_mut() {
-                    tab.read_further(&self.shoal, &self.app_tx);
+                    tab.read_further(self.session.routed(), &self.app_tx);
                 }
             }
             // preview the staged edits
@@ -1043,7 +1058,7 @@ where
             // the writes previewed over the rows are sent from there, where no query box is
             Action::SendPreviewed if !self.query_focused => {
                 if let Some(tab) = self.tabs.get_active_mut() {
-                    tab.send_previewed(&self.shoal, &self.app_tx, &self.access);
+                    tab.send_previewed(&self.session, &self.app_tx, &self.access);
                 }
             }
             // fill in a row, or a copy of one, if the session may write
@@ -1060,12 +1075,12 @@ where
             // preview the insert of the row filled in, or the deletes of those selected
             Action::PreviewInsert => {
                 if let Some(tab) = self.tabs.get_active_mut() {
-                    tab.submit_form(&self.shoal, &self.app_tx, &self.access);
+                    tab.submit_form(&self.session, &self.app_tx, &self.access);
                 }
             }
             Action::DeleteRows => {
                 if let Some(tab) = self.tabs.get_active_mut() {
-                    tab.delete_rows(&self.shoal, &self.app_tx, &self.access);
+                    tab.delete_rows(&self.session, &self.app_tx, &self.access);
                 }
             }
             // a write or an operation is only sent if one was previewed
@@ -1081,7 +1096,7 @@ where
             }
             // open a cluster tab ([F50](../../docs/src/features/cluster-operations.md))
             Action::OpenClusterTab => {
-                self.tabs.add_cluster_tab(&self.shoal, &self.app_tx);
+                self.tabs.add_cluster_tab(self.session.routed(), &self.app_tx);
                 self.sync_focused_pane_tab();
                 self.focus_query();
             }
@@ -1168,7 +1183,7 @@ where
         let entered = self.tabs.get_active_mut().and_then(|tab| tab.enter_upload(&self.access));
         // nothing is begun that would only be waited for on the way out
         if let Some((upload, target)) = entered.filter(|_| !self.leaving) {
-            self.transfers.upload(&self.shoal, &self.app_tx, upload, target);
+            self.transfers.upload(self.session.routed(), &self.app_tx, upload, target);
         }
     }
 
@@ -1182,7 +1197,7 @@ where
         let entered = self.tabs.get_active_mut().and_then(|tab| tab.enter_delete(&self.access));
         // nothing is begun on the way out, which would only cut it short
         if let Some((picked, target)) = entered.filter(|_| !self.leaving) {
-            self.transfers.delete(&self.shoal, &self.app_tx, picked, target);
+            self.transfers.delete(self.session.routed(), &self.app_tx, picked, target);
         }
     }
 
@@ -1206,21 +1221,91 @@ where
         };
         browser.prompt = None;
         browser.act(Action::DropMarks);
-        self.transfers.download(&self.shoal, &self.app_tx, picked, target, replace);
+        self.transfers.download(self.session.routed(), &self.app_tx, picked, target, replace);
     }
 
     /// Submit what the active tab's query box holds
     fn submit(&mut self) {
+        // a `SET` is the app's to do, since every tab's statements are read by it
+        let asked = self.tabs.get_active().filter(|tab| tab.kind != TabKind::Cluster).map(|tab| tab.query.clone());
+        if let Some(query) = asked
+            && let Some(Ok(set)) = Set::parse(&query)
+            && set != Set::Show
+        {
+            self.set(&query, set);
+            self.remember();
+            return;
+        }
         if let Some(tab) = self.tabs.get_active_mut() {
-            tab.submit_query(&self.shoal, &self.app_tx, &self.access, self.skip_bad_rows);
+            tab.submit_query(&self.session, &self.app_tx, &self.access, self.skip_bad_rows);
         }
         self.remember();
+    }
+
+    /// Set how the session's statements are read from now on, or begin to connect to the member it is to be pinned to
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The statement
+    /// * `set` - What it sets
+    fn set(&mut self, query: &str, set: Set) {
+        // whichever node was named last is the one meant
+        if matches!(set, Set::Node(_)) {
+            self.pinning = None;
+        }
+        let Some(name) = self.session.set(set) else {
+            if let Some(tab) = self.tabs.get_active_mut() {
+                tab.settle_set(query, Ok(()));
+            }
+            return;
+        };
+        let Some(tab) = self.tabs.get_active_mut() else { return };
+        // the session stays as it is until the member is connected to, and what is sent meanwhile goes as it did
+        tab.error = None;
+        let (tab_id, sent, query) = (tab.id, Uuid::new_v4(), query.to_owned());
+        self.pinning = Some((sent, name.clone()));
+        let (session, app_tx) = (self.session.clone(), self.app_tx.clone());
+        let (lost_tx, lost_query) = (self.app_tx.clone(), query.clone());
+        let connecting = async move {
+            let outcome = session.connect(&name).await;
+            let _ = app_tx.send(AppEvent::Pinned { tab_id, sent, query, outcome }).await;
+        };
+        tasks::spawn(connecting, move |said| async move {
+            let _ = lost_tx.send(AppEvent::Pinned { tab_id, sent, query: lost_query, outcome: Err(said) }).await;
+        });
+    }
+
+    /// Pin the session to the member that was connected to, or say why it could not be
+    ///
+    /// # Arguments
+    ///
+    /// * `tab_id` - The tab whose `SET` it was
+    /// * `sent` - What it was asked for under
+    /// * `query` - The statement
+    /// * `outcome` - The member, or why it could not be connected to
+    fn handle_pinned(&mut self, tab_id: Uuid, sent: Uuid, query: &str, outcome: Result<Pinned<S>, String>) {
+        // a node named since is the one meant
+        if self.pinning.as_ref().is_none_or(|(waited, _)| *waited != sent) {
+            return;
+        }
+        self.pinning = None;
+        let came = outcome.map(|pinned| self.session.pin(Some(pinned)));
+        if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            tab.settle_set(query, came);
+        }
+    }
+
+    /// What the status bar says of how the session is set, if any of it is
+    fn set_said(&self) -> Option<String> {
+        let pinning = self.pinning.as_ref().map(|(_, name)| format!("connecting to {name}"));
+        let said: Vec<String> = self.session.said().into_iter().chain(pinning).collect();
+        (!said.is_empty()).then(|| said.join(", "))
     }
 
     /// Preview the active tab's staged edits, or send those previewed
     fn commit_edits(&mut self) {
         if let Some(tab) = self.tabs.get_active_mut() {
-            tab.commit_edits(&self.shoal, &self.app_tx, &self.access);
+            tab.commit_edits(&self.session, &self.app_tx, &self.access);
         }
     }
 
@@ -1326,7 +1411,7 @@ where
         let panicked = move |said| async move {
             let _ = lost.send(AppEvent::Figures { read: Err(said) }).await;
         };
-        tasks::spawn(figures::poll(self.shoal.clone(), watching, self.app_tx.clone()), panicked);
+        tasks::spawn(figures::poll(self.session.routed().clone(), watching, self.app_tx.clone()), panicked);
     }
 
     /// Put the schema's sidebar away, keeping its filter, its width and what is unfolded
@@ -1557,7 +1642,7 @@ where
         let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id && tab.runs(alive)) else {
             return;
         };
-        let previewed = tab.settle_source(read, &self.shoal, &self.app_tx, &self.access);
+        let previewed = tab.settle_source(read, &self.session, &self.app_tx, &self.access);
         // it is sent from the query box, where one opened from elsewhere may not be
         if previewed && active && !self.query_focused && self.over.is_none() && !self.sidebar_focused {
             self.focus_query();
@@ -1660,7 +1745,7 @@ where
             && !tab.cluster.reading
         {
             tab.cluster.reading = true;
-            let shoal = self.shoal.clone();
+            let shoal = self.session.routed().clone();
             // what posts the record, or a panic reading it
             let app_tx = self.app_tx.clone();
             let post = move |record| async move {
@@ -1837,10 +1922,11 @@ where
         self.error_bar
             .render(frame, chunks[2], self.tabs.get_active());
         // what is selected comes to is said beside the mode, in the room the transfers leave
-        let room = self.status_bar.room(chunks[4].width, mode, transfers.as_deref());
+        let set = self.set_said();
+        let room = self.status_bar.room(chunks[4].width, mode, set.as_deref(), transfers.as_deref());
         let active = self.tabs.active;
         let summary = self.tabs.tabs.get_mut(active).and_then(|tab| tab.summary_line(room));
-        self.status_bar.render(frame, chunks[4], mode, summary, transfers);
+        self.status_bar.render(frame, chunks[4], mode, set, summary, transfers);
 
         // Compute pane rectangles for the content section
         self.hypertile.compute_layout(chunks[3]);
@@ -2067,9 +2153,10 @@ where
             } => self.handle_bucket_page(tab_id, &alive, objects, state),
             AppEvent::Previewed { tab_id, sent, outcome } => {
                 if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
-                    tab.settle_preview(sent, outcome, &self.shoal, &self.app_tx);
+                    tab.settle_preview(sent, outcome, self.session.routed(), &self.app_tx);
                 }
             }
+            AppEvent::Pinned { tab_id, sent, query, outcome } => self.handle_pinned(tab_id, sent, &query, outcome),
             AppEvent::Drawn { tab_id, sent, outcome } => {
                 if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
                     tab.settle_drawn(sent, outcome);

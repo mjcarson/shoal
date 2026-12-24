@@ -7,8 +7,12 @@ use shoalctl::guard::{Access, WRITES_ACCENT, WriteKind};
 use shoalctl::history::HistoryCap;
 use shoalctl::keymap::{Action, Context, Keymap, KeysConfig, Preset, Resolved};
 use shoalctl::log::LogLevel;
+use shoal::shared::protocol::read::ReadLevel;
+use shoal::shared::scan_lanes::Prefer;
+use shoalctl::session::Reads;
 use shoalctl::settings::{Settings, SettingsFile};
 use std::path::PathBuf;
+use std::time::Duration;
 use tempfile::TempDir;
 
 /// Write a config file somewhere it can be thrown away
@@ -218,4 +222,44 @@ fn a_cluster_keeps_as_many_queries_as_it_says() {
     assert_eq!(file.clone().for_cluster(Some("lab")).history, HistoryCap(50));
     assert_eq!(file.for_cluster(None).history, HistoryCap(50));
     assert_eq!(read("shoalctl: {}\n").for_cluster(None).history, HistoryCap(10_000));
+}
+
+/// A cluster's own level, page, copies, deadline and node are laid over the file's, one at a time, and `default` lifts one
+#[test]
+fn how_a_session_reads_is_given_a_cluster_at_a_time() {
+    let file = read(
+        "shoalctl:\n\
+         \x20 level: quorum\n\
+         \x20 page: 200\n\
+         \x20 deadline: 5s\n\
+         \x20 node: titan:12000\n\
+         \x20 inventories:\n\
+         \x20   prod: {level: default, copies: leaders, deadline: 500ms, node: any}\n",
+    );
+    let other = file.clone().for_cluster(Some("lab"));
+    let own = Reads { level: Some(ReadLevel::Quorum), page: Some(200), copies: None, deadline: Some(Duration::from_secs(5)) };
+    assert_eq!((other.reads, other.node.as_deref()), (own, Some("titan:12000")));
+    let prod = file.for_cluster(Some("prod"));
+    let laid =
+        Reads { level: None, page: Some(200), copies: Some(Prefer::Leaders), deadline: Some(Duration::from_millis(500)) };
+    assert_eq!((prod.reads, prod.node), (laid, None));
+}
+
+/// A value one of them cannot have is refused by its name, in the entry of a cluster not opened too
+#[test]
+fn a_wrong_way_to_read_is_refused_by_name() {
+    for (setting, named) in [
+        ("level: most", "level: `most`"),
+        ("page: 0", "page: `0`"),
+        ("page: 10001", "page: `10001`"),
+        ("copies: some", "copies: `some`"),
+        ("deadline: soon", "deadline: `soon`"),
+        ("deadline: 5h", "deadline: `5h`"),
+    ] {
+        for contents in [format!("shoalctl: {{{setting}}}\n"), format!("shoalctl: {{inventories: {{prod: {{{setting}}}}}}}\n")] {
+            let (_dir, path) = config(&contents);
+            let refused = SettingsFile::read(&path).expect_err(setting);
+            assert!(format!("{refused:#}").contains(named), "{refused:#}");
+        }
+    }
 }

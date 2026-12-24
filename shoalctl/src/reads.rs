@@ -5,13 +5,14 @@
 
 use rkyv::Archive;
 use shoal::client::scans::{PageFacts, Scan};
-use shoal::client::{Errors, Shoal};
+use shoal::client::Errors;
 use shoal::shared::aggregates::Partial;
 use shoal::shared::groups::Groups;
 use shoal::shared::queries::{ShqlAggregate, ShqlScan};
 use shoal::traits::QuerySupport;
 
 use crate::components::{Statement, refusal, written_key};
+use crate::session::Session;
 
 /// How many rows are taken at a time of an answer held whole, and asked for at a time of an ordered scan
 pub(crate) const ROWS_AT_ONCE: usize = 1_000;
@@ -59,11 +60,11 @@ where
 ///
 /// # Arguments
 ///
-/// * `shoal` - The client to read through
+/// * `session` - What to read through, and how
 /// * `scan` - The statement
 /// * `aggregate` - What it asks
 /// * `sink` - Where its total goes
-async fn total<S, K>(shoal: &Shoal<S>, scan: ShqlScan, aggregate: &ShqlAggregate, sink: &mut K) -> Result<(), String>
+async fn total<S, K>(session: &Session<S>, scan: ShqlScan, aggregate: &ShqlAggregate, sink: &mut K) -> Result<(), String>
 where
     S: QuerySupport + Send + Sync + 'static,
     K: RowSink,
@@ -71,7 +72,7 @@ where
     let said = |error: Errors| refusal(&error);
     // one by group, or of a count that is not of rows, folds groups
     let rows = if aggregate.group.is_some() {
-        let mut running: Scan<'_, S, Groups> = shoal.groups_shql(scan).start().await.map_err(said)?;
+        let mut running: Scan<'_, S, Groups> = session.scan(|shoal| shoal.groups_shql(scan)).map_err(said)?.start().await.map_err(said)?;
         let mut total = running.no_groups().map_err(said)?;
         while let Some(page) = running.next_page_with_facts().await {
             let (pages, facts) = page.map_err(said)?;
@@ -82,7 +83,7 @@ where
         }
         aggregate.rows_keyed(&total, None, written_key)
     } else {
-        let mut running: Scan<'_, S, Partial> = shoal.aggregate_shql(scan).start().await.map_err(said)?;
+        let mut running: Scan<'_, S, Partial> = session.scan(|shoal| shoal.aggregate_shql(scan)).map_err(said)?.start().await.map_err(said)?;
         let mut total = Partial::empty(running.terms());
         while let Some(page) = running.next_page_with_facts().await {
             let (partials, facts) = page.map_err(said)?;
@@ -100,14 +101,14 @@ where
 ///
 /// # Arguments
 ///
-/// * `shoal` - The client to read through
+/// * `session` - What to read through, and how
 /// * `statement` - The statement
 /// * `sink` - Where its rows go
 ///
 /// # Errors
 ///
 /// What it was refused as, why its rows were not taken, or that it is a statement of another kind.
-pub(crate) async fn read_pages<S, K>(shoal: &Shoal<S>, statement: Statement<S>, sink: &mut K) -> Result<(), String>
+pub(crate) async fn read_pages<S, K>(session: &Session<S>, statement: Statement<S>, sink: &mut K) -> Result<(), String>
 where
     S: QuerySupport + Send + Sync + 'static,
     K: RowSink,
@@ -115,19 +116,19 @@ where
     let said = |error: Errors| refusal(&error);
     match statement {
         Statement::Scan(scan) => match scan.aggregate.clone() {
-            Some(aggregate) => total(shoal, scan, &aggregate, sink).await,
-            None => pages(shoal.scan_shql(scan).start().await.map_err(said)?, sink).await,
+            Some(aggregate) => total(session, scan, &aggregate, sink).await,
+            None => pages(session.scan(|shoal| shoal.scan_shql(scan)).map_err(said)?.start().await.map_err(said)?, sink).await,
         },
-        Statement::List(list) => pages(shoal.list_shql(list).start().await.map_err(said)?, sink).await,
+        Statement::List(list) => pages(session.scan(|shoal| shoal.list_shql(list)).map_err(said)?.start().await.map_err(said)?, sink).await,
         Statement::Ordered(ordered) => {
-            let mut running = shoal.ordered_shql(ordered).start().await.map_err(said)?;
+            let mut running = session.ordered(|shoal| shoal.ordered_shql(ordered)).map_err(said)?.start().await.map_err(said)?;
             while let Some(rows) = running.next_page(ROWS_AT_ONCE).await {
                 sink.rows(&rows.map_err(said)?).await?;
             }
             Ok(())
         }
         // a SELECT is answered whole, and nothing else reads
-        Statement::Get(_) | Statement::Write(..) | Statement::Source(_) | Statement::Import(_) => {
+        Statement::Get(_) | Statement::Write(..) | Statement::Source(_) | Statement::Import(_) | Statement::Set(_) => {
             Err("only a SCAN or a LIST is read a page at a time".to_owned())
         }
     }
@@ -137,13 +138,13 @@ where
 ///
 /// # Arguments
 ///
-/// * `shoal` - The client to read through
+/// * `session` - What to read through, and how
 /// * `query` - The query
 ///
 /// # Errors
 ///
 /// What it was refused as.
-pub(crate) async fn read_get<S>(shoal: &Shoal<S>, query: S::QueryKinds) -> Result<Option<Answer>, String>
+pub(crate) async fn read_get<S>(session: &Session<S>, query: S::QueryKinds) -> Result<Option<Answer>, String>
 where
     S: QuerySupport + Send + Sync + 'static,
     S::QueryKinds: Send,
@@ -160,7 +161,7 @@ where
             >,
         >,
 {
-    match shoal.send_one(query).await {
+    match session.read(query).await {
         Ok(response) => response.format_response().ok_or_else(|| "it was answered with no rows".to_owned()).map(Some),
         // one that finds nothing is an error of the client's
         Err(Errors::QueryDidNotSucceed { .. }) => Ok(None),

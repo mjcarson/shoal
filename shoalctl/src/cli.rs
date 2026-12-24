@@ -43,6 +43,7 @@ use crate::history::{History, Place};
 use crate::log;
 use crate::saved::Files;
 use crate::script::{self, Halt, Script, Shown, Streams};
+use crate::session::Session;
 use crate::settings::SettingsFile;
 
 /// The address the terminal UI connects to when nothing names a cluster
@@ -188,7 +189,7 @@ where
 ///
 /// # Arguments
 ///
-/// * `shoal` - The client to run it through
+/// * `session` - What to run it through
 /// * `access` - Whether it may write
 /// * `script` - The script
 /// * `format` - What its rows are written as, if that was said
@@ -196,7 +197,7 @@ where
 /// # Errors
 ///
 /// What to say of why it did not run to its end, which is nothing where whatever read its rows had enough.
-async fn run_script<S>(shoal: &Shoal<S>, access: &Access, script: &Script, format: Option<Shown>) -> Result<(), String>
+async fn run_script<S>(session: &Session<S>, access: &Access, script: &Script, format: Option<Shown>) -> Result<(), String>
 where
     S: QuerySupport + Send + Sync + 'static,
     S::TableNames: Send,
@@ -224,7 +225,7 @@ where
     let shown = format.unwrap_or_else(|| Shown::unless_told(std::io::stdout().is_terminal()));
     // nothing asks it to stop: a key that interrupts it ends the process
     let (_asks, stop) = watch::channel(false);
-    match script::run(shoal, script, shown, &mut Streams::default(), stop).await {
+    match script::run(session, script, shown, &mut Streams::default(), stop).await {
         Ok(()) => Ok(()),
         Err(Halt::Failed(failure)) => Err(failure.to_string()),
         Err(Halt::Closed | Halt::Stopped) => Err(String::new()),
@@ -309,8 +310,11 @@ where
         }
         None => connect::<S>(addr).await?,
     };
+    // a member it is to begin pinned to is connected to before anything is asked
+    let session = Session::open(shoal, settings.reads, settings.node.as_deref()).await;
+    let session = session.map_err(|why| color_eyre::eyre::eyre!("node: {why}"))?;
     if let Some(script) = script {
-        let ran = run_script(&shoal, &settings.access, &script, args.format).await;
+        let ran = run_script(&session, &settings.access, &script, args.format).await;
         // what is still to be logged is written before the process ends
         drop(log);
         return ran.map_err(|why| fail(&why));
@@ -320,7 +324,7 @@ where
     let history = History::open(place, settings.history);
     // and so are the queries the user saved, a project's being in the directory its inventory would be
     let files = Files::open(place, project.dir().map_err(|error| error.to_string()));
-    crate::run_with(shoal, settings, &log, history, files).await
+    crate::run_with(session, settings, &log, history, files).await
 }
 
 /// Which inventory the UI opens: the flag, the project's file or the config's default, or none

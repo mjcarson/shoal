@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 use super::typed::path_typed;
 use crate::imports::Import;
+use crate::session::Set;
 
 /// A statement that a schema can be asked
 pub enum Statement<S: QuerySupport> {
@@ -29,6 +30,8 @@ pub enum Statement<S: QuerySupport> {
     Source(PathBuf),
     /// An `IMPORT` of a file's rows, which is shoalctl's own too
     Import(Import),
+    /// A `SET` of how the session's statements are read, which is shoalctl's own too
+    Set(Set),
 }
 
 /// The word a statement that runs a file begins with
@@ -106,6 +109,9 @@ impl<S: QuerySupport> Statement<S> {
         }
         if let Some(import) = Import::parse::<S>(query) {
             return import.map(Statement::Import);
+        }
+        if let Some(set) = Set::parse(query) {
+            return set.map(Statement::Set);
         }
         S::parse(query).map(Statement::Get)
     }

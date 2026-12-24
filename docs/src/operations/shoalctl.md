@@ -67,6 +67,7 @@ generate | shoalctl --format ndjson -f - | jq .title
   refuses a script that holds any write, before any of it is sent.
 - **`--` begins a comment** that runs to the end of its line, outside a string. That is a script's alone: [SHQL](../api/shql.md) has none.
 
+- **A [`SET`](#how-a-session-reads) holds for what is after it.** The config's settings hold from the start.
 - **An [`IMPORT`](#importing-rows) is a statement here too.** Its file is read with the script, so one that cannot be imported refuses the
   script before anything is sent. One of whose rows a node refused any fails, once every row was tried.
 
@@ -245,6 +246,8 @@ shoalctl:
     prod:                          # the cluster's name, as its inventory gives it
       keys: {preset: plain}
       read_only: true              # every write refused
+      level: quorum                # how its statements are read until a SET says otherwise
+      deadline: 30s
     lab:
       accent: yellow               # what a session that can write is marked in
       log_level: debug             # how much of what the client does is logged
@@ -259,6 +262,7 @@ shoalctl:
 | `accent` | The colour a session that can write is marked in: a name such as `yellow`, `#rrggbb`, or an index of the terminal's 256. `magenta` if absent, and drawn nowhere in a read-only session |
 | `log_level` | How much is [logged](#the-log): `off`, `error`, `warn`, `info`, `debug` or `trace`. `info` if absent |
 | `history` | How many of the [queries run](#the-query-history) are kept, the oldest let go of first. 10,000 if absent, and `0` keeps none on disk |
+| `level`, `page`, `copies`, `deadline`, `node` | [How a session reads](#how-a-session-reads) until a `SET` says otherwise, each with the values its `SET` takes; but for `page`, `default` lifts the section's for one cluster. A `node` that is no member stops shoalctl, naming those that are |
 | `inventories` | Any of the settings above, for one cluster |
 
 **A binding goes from the action to its keys.** The contexts are named [below](#keys), and the actions in `actions!` in
@@ -284,7 +288,8 @@ Caused by:
 `shoaladm` carries the section without reading it, so a mistake there stops no command of its own. `shoalctl::run` reads
 no config either: a program with a client of its own passes [`Settings`](code:shoalctl/src/settings.rs::Settings), the log it started
 with [`log::start`](code:shoalctl/src/log.rs::start), the [`History`](code:shoalctl/src/history.rs::History) it opened and the
-[`Files`](code:shoalctl/src/saved.rs::Files) of [its saved queries](#saved-queries) to `shoalctl::run_with`.
+[`Files`](code:shoalctl/src/saved.rs::Files) of [its saved queries](#saved-queries) to `shoalctl::run_with`, with
+the [`Session`](code:shoalctl/src/session.rs::Session) that [`Session::open`](code:shoalctl/src/session.rs::Session::open) made of its client.
 
 What the UI keeps between runs is under `~/.local/state/shoal` (`$XDG_STATE_HOME/shoal` when that is set).
 ~~Nothing is written there yet, and the directory is not made until something is.~~ Since 2026-12-22 its [log](#the-log) is, and
@@ -464,6 +469,32 @@ Since 2026-12-23 a query is saved under a name, to your own list or to the proje
 - **The files are read each time the list is opened**, so what a `git pull` brought is there. They are read and written off the UI's
   loop. One that cannot be read is said in the list's title, and the other's queries are still listed.
 - `shoalctl::run`, which reads no config, has no saved queries.
+
+## How a session reads
+
+`SET` chooses how the statements after it are read. It is shoalctl's own and never reaches a node:
+
+| Statement | Values | What it holds for |
+| --- | --- | --- |
+| `SET LEVEL` | `ONE`, `QUORUM` | `SELECT`, `SCAN` and `LIST` |
+| `SET PAGE` | 1 to 10,000 rows | A scan's pages, and an ordered scan's page of the view |
+| `SET COPIES` | `FOLLOWERS`, `LEADERS`, `ANY` | Which copies a scan reads first |
+| `SET DEADLINE` | `500ms`, `5s`, `2m` | A `SELECT` or a write in all, and each page of a scan |
+| `SET NODE` | A member's address or id, or `ANY` | `SELECT`, writes, edits, scripts and imports |
+
+`DEFAULT` puts any of them back, and `SET` alone shows all five. The status bar says what is set in every tab. A `SET` leaves the rows below
+it, and a scan that is running, as they are. It lasts until shoalctl exits; the [config](#settings) says what a session begins with.
+
+- **A deadline is each page's, never the whole scan's.** A scan runs as long as its pages come. A page still out at the deadline is cancelled
+  there and then, and ends the scan. The time you take to scroll is no part of it.
+- **A `SELECT` is given up on at its deadline and cancelled.** A write is told its deadline and still waited for, since one given up on may land
+  all the same.
+- **`SET NODE` sends everything to one member**, which forwards what it holds no copy for. It holds once that member is connected to, and what is
+  sent before then goes as it did. A name that is no member's is refused with those that are.
+- **A scan is refused while a node is set**, since it reads every member's copies. `SET NODE ANY` lifts it.
+- **In a script a `SET` holds for the rest of that script**, a `SOURCE`d one's too, and never changes the session.
+- **What it does not reach:** previewing and transferring objects, the sidebar's figures and the cluster tab. An import takes the node and not
+  the deadline, having retries of its own, and the read back after an edit stays at `ONE`, held after its write.
 
 ## A session that may not write
 
@@ -804,7 +835,7 @@ What is offered depends on where the cursor sits in the grammar:
 
 | Position | Suggestions |
 | --- | --- |
-| Start of a query | `SELECT`, `INSERT`, `UPDATE` and `DELETE`; after `SELECT`, `*` and every projection in the database, then `FROM` |
+| Start of a query | `SELECT`, `INSERT`, `UPDATE` and `DELETE`, and nothing once it is a [`SET`](#how-a-session-reads); after `SELECT`, `*` and every projection in the database, then `FROM` |
 | After `FROM` | Every table in the schema |
 | After a table | `WHERE`, then its fields |
 | After `WHERE`, `AND`, or `OR` | The table's fields, partition keys first, annotated with role and type |
@@ -1934,7 +1965,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -1958,6 +1989,8 @@ rows.
 - The UI does not start where nothing names an inventory, `--addr` or not
   ([item 496](../appendix/known-issues.md#496-shoalctl-does-not-start-where-nothing-names-an-inventory)). `-e` and `-f` run there,
   given `--addr`.
+- [A deadline](#how-a-session-reads) is no part of finding the cluster's map as a scan starts, up to 5 s. A page asks its node for half of the deadline,
+  so one too short for a page's queue refuses scans that would have run. Nothing completes a `SET`.
 - [A script](#running-a-script) has no variables and no transaction, and sends one statement at a time. A `SELECT` of a projection that finds
   no row writes no line of names in CSV, since the client is not told a projection's columns until a row comes.
 - ~~The schema must be written into the shoalctl binary as well as the server's.~~ The UI is

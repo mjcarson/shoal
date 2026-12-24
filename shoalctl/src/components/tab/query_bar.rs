@@ -12,13 +12,12 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 use rkyv::Archive;
-use shoal::client::Shoal;
 use shoal::traits::QuerySupport;
-use std::sync::Arc;
 use unicode_width::UnicodeWidthChar;
 
 use super::Tab;
 use crate::app::QueryResult;
+use crate::session::Session;
 
 /// The most rows of text the query box will grow to before it starts scrolling
 const MAX_QUERY_ROWS: usize = 10;
@@ -27,9 +26,10 @@ const MAX_QUERY_ROWS: usize = 10;
 ///
 /// # Arguments
 ///
-/// * `shoal` - The client to send through
+/// * `session` - What to send it through
 /// * `query` - The query
-pub async fn run<S: QuerySupport>(shoal: Arc<Shoal<S>>, query: S::QueryKinds) -> QueryResult<S>
+/// * `writes` - Whether it is a write
+pub async fn run<S: QuerySupport>(session: Session<S>, query: S::QueryKinds, writes: bool) -> QueryResult<S>
 where
     S: QuerySupport + Send + Sync + 'static,
     S::TableNames: Send,
@@ -51,7 +51,11 @@ where
         >,
 {
     // execute this query and wrap the result
-    match shoal.send_one(query).await {
+    let answer = match writes {
+        true => session.write(query).await,
+        false => session.read(query).await,
+    };
+    match answer {
         Ok(response) => QueryResult::Response(response),
         Err(error) => QueryResult::Error(error),
     }

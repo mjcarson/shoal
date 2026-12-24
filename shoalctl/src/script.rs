@@ -20,7 +20,6 @@
 //! it is sent.
 
 use rkyv::Archive;
-use shoal::client::Shoal;
 use shoal::shared::queries::parser::{ParsedSelect, ParsedWrite};
 use shoal::traits::QuerySupport;
 use std::collections::{BTreeMap, VecDeque};
@@ -36,6 +35,7 @@ use crate::exports::{Field, Format, RowWriter};
 use crate::guard::WriteKind;
 use crate::imports::{self, Checked, Import, Progress};
 use crate::reads::{ROWS_AT_ONCE, RowSink, read_get, read_pages};
+use crate::session::{Session, Set};
 use crate::table::TableWriter;
 
 /// The most characters of a statement that are said where it failed
@@ -87,6 +87,7 @@ impl Piece {
             }
             Ok(Statement::Import(import)) => Ok(Does::Import(import)),
             Ok(Statement::Write(..)) => Ok(Does::Write),
+            Ok(Statement::Set(_)) => Ok(Does::Set),
             Ok(_) => Ok(Does::Read),
             Err(error) => {
                 // what is wrong may be lines below where the statement begins
@@ -104,6 +105,8 @@ enum Does {
     Read,
     /// It writes a row
     Write,
+    /// It says how what is after it is read
+    Set,
     /// It imports a file, which is yet to be looked at
     Import(Import),
 }
@@ -207,7 +210,7 @@ impl Script {
         let does = pieces.iter().map(Piece::check::<S>).collect::<Result<Vec<_>, _>>()?;
         let (mut writes, mut files) = (0, BTreeMap::new());
         for (at, (piece, does)) in pieces.iter().zip(does).enumerate() {
-            writes += usize::from(!matches!(does, Does::Read));
+            writes += usize::from(!matches!(does, Does::Read | Does::Set));
             if let Does::Import(import) = does {
                 let checked = imports::check::<S>(&import, skip_bad_rows);
                 files.insert(at, checked.map_err(|why| piece.failed(piece.line, why))?);
@@ -569,7 +572,7 @@ fn columns_of<S: QuerySupport>(query: &str, table: &str) -> Vec<Field> {
 ///
 /// # Arguments
 ///
-/// * `shoal` - The client to read through
+/// * `session` - What to read through, and how
 /// * `text` - The statement's text
 /// * `statement` - The statement
 /// * `shown` - What to write its rows as
@@ -579,7 +582,7 @@ fn columns_of<S: QuerySupport>(query: &str, table: &str) -> Vec<Field> {
 ///
 /// Why it failed, and whether that is only that what it writes to was closed.
 async fn read<S, O>(
-    shoal: &Shoal<S>,
+    session: &Session<S>,
     text: &str,
     statement: Statement<S>,
     shown: Shown,
@@ -606,7 +609,7 @@ where
     let (fields, held, pages) = match statement {
         Statement::Get(query) => {
             let table = S::query_table_name(&query).to_string();
-            match read_get(shoal, query).await.map_err(|why| (why, false))? {
+            match read_get(session, query).await.map_err(|why| (why, false))? {
                 Some((headers, rows)) => (Grid::of_rows::<S, _>(&table, &headers).fields::<S>(), rows, None),
                 None => (columns_of::<S>(text, &table), Vec::new(), None),
             }
@@ -617,13 +620,13 @@ where
             let fields = Grid::of_rows::<S, _>(ordered.table_name, &ordered.headers).fields::<S>();
             (fields, Vec::new(), Some(Statement::Ordered(ordered)))
         }
-        Statement::Write(..) | Statement::Source(_) | Statement::Import(_) => return Err(("it is no read".to_owned(), false)),
+        Statement::Write(..) | Statement::Source(_) | Statement::Import(_) | Statement::Set(_) => return Err(("it is no read".to_owned(), false)),
     };
     let mut sink = Sink::new(shown, fields, out);
     let written = async {
         sink.rows(&held).await?;
         if let Some(statement) = pages {
-            read_pages(shoal, statement, &mut sink).await?;
+            read_pages(session, statement, &mut sink).await?;
         }
         sink.end().await
     }
@@ -635,14 +638,14 @@ where
 ///
 /// # Arguments
 ///
-/// * `shoal` - The client to send through
+/// * `session` - What to send through
 /// * `write` - The write
 /// * `query` - The query it was bound to
 ///
 /// # Errors
 ///
 /// Why it did nothing, or as much as is known where it failed.
-async fn send<S>(shoal: &Shoal<S>, write: &ParsedWrite, query: S::QueryKinds) -> Result<String, String>
+async fn send<S>(session: &Session<S>, write: &ParsedWrite, query: S::QueryKinds) -> Result<String, String>
 where
     S: QuerySupport + Send + Sync + 'static,
     S::QueryKinds: Send,
@@ -660,7 +663,7 @@ where
         >,
 {
     let (kind, table) = (WriteKind::of(write), &write.table().name);
-    match shoal.send_one(query).await {
+    match session.write(query).await {
         Ok(_) => Ok(outcome(kind, table)),
         Err(error) => Err(write_failure(kind, table, &error)),
     }
@@ -682,7 +685,7 @@ pub(crate) async fn asked(stop: &mut watch::Receiver<bool>) {
 ///
 /// # Arguments
 ///
-/// * `shoal` - The client to run them through
+/// * `session` - What to run them through, which a `SET` of theirs changes for those after it and for nobody else
 /// * `script` - The script
 /// * `shown` - What to write the rows of its reads as
 /// * `out` - Where what comes of it goes
@@ -692,7 +695,7 @@ pub(crate) async fn asked(stop: &mut watch::Receiver<bool>) {
 ///
 /// Why it did not run to its end.
 pub async fn run<S, O>(
-    shoal: &Shoal<S>,
+    session: &Session<S>,
     script: &Script,
     shown: Shown,
     out: &mut O,
@@ -716,6 +719,7 @@ where
         >,
     O: Output,
 {
+    let mut session = session.clone();
     for (at, piece) in script.pieces.iter().enumerate() {
         if *stop.borrow() {
             return Err(Halt::Stopped);
@@ -727,7 +731,7 @@ where
         match statement {
             // a write that was sent is waited for whatever is asked meanwhile
             Statement::Write(write, query) => {
-                let did = send(shoal, &write, query).await.map_err(failed)?;
+                let did = send(&session, &write, query).await.map_err(failed)?;
                 out.note(&did);
             }
             // what was checked is what is sent, and its bundles that were sent are waited for too
@@ -735,7 +739,7 @@ where
                 let checked = script.import(at).ok_or_else(|| failed("its file was never checked".to_owned()))?;
                 let progress = Arc::new(Progress::of(checked.rows));
                 out.importing(progress.clone());
-                let came = imports::run(shoal, checked, &progress, stop.clone()).await;
+                let came = imports::run(session.client(), checked, &progress, stop.clone()).await;
                 let said = came.said(&checked.import.table);
                 // a row that was refused fails the script, and one that was skipped as asked does not
                 if came.failed.is_some() || came.refused > 0 {
@@ -743,8 +747,20 @@ where
                 }
                 out.note(&said);
             }
+            Statement::Set(Set::Show) => out.note(session.listed().trim_end()),
+            Statement::Set(set) => {
+                // a member is connected to before anything after it is sent
+                if let Some(name) = session.set(set) {
+                    let connected = tokio::select! {
+                        connected = session.connect(&name) => connected,
+                        () = asked(&mut stop) => return Err(Halt::Stopped),
+                    };
+                    let pinned = connected.map_err(failed)?;
+                    session.pin(Some(pinned));
+                }
+            }
             statement => {
-                let reading = read(shoal, &piece.text, statement, shown, out);
+                let reading = read(&session, &piece.text, statement, shown, out);
                 let read = tokio::select! {
                     read = reading => read,
                     () = asked(&mut stop) => return Err(Halt::Stopped),
