@@ -72,6 +72,7 @@ mod running;
 mod save_prompt;
 mod saved_list;
 mod statement;
+mod stats_view;
 mod summary;
 mod typed;
 mod undo;
@@ -103,6 +104,7 @@ pub use query_bar::{QueryLayout, QueryRow, TabQueryBar, layout_query};
 pub use save_prompt::{SaveKeys, SavePrompt};
 pub use saved_list::{SavedKeys, SavedList};
 pub use statement::Statement;
+pub use stats_view::StatsView;
 pub use summary::{Holds, Loaded, Number, Summary};
 pub use typed::TypedText;
 pub use upload::{UploadKeys, UploadPreview, UploadPrompt};
@@ -127,6 +129,16 @@ pub enum TabKind {
     Cluster,
     /// The latest lines the UI logged, with no query box
     Log,
+    /// The cluster's figures over time, as `shoaladm stats` draws them, with no query box
+    Stats,
+}
+
+impl TabKind {
+    /// Whether a tab of this kind has a query box
+    #[must_use]
+    pub fn has_query_box(self) -> bool {
+        !matches!(self, TabKind::Log | TabKind::Stats)
+    }
 }
 
 /// What a cluster tab holds beside its content
@@ -1166,6 +1178,8 @@ pub struct Tab<S: QuerySupport> {
     pub cluster: ClusterState,
     /// The view of the log, on a log tab
     pub log: Option<LogView>,
+    /// The cluster's figures, on a stats tab
+    pub stats: Option<StatsView>,
     /// The scan this tab shows, when its query was one
     pub scan: ScanView,
     /// The display label for this tab
@@ -2759,6 +2773,7 @@ where
             kind: TabKind::Query,
             cluster: ClusterState::default(),
             log: None,
+            stats: None,
             scan: ScanView::default(),
             label: label.into(),
             grid: None,
@@ -4378,6 +4393,26 @@ where
         self.active = self.tabs.len() - 1;
     }
 
+    /// Go to the stats tab, opening it if there is none, and return its id if it was opened
+    ///
+    /// # Arguments
+    ///
+    /// * `view` - Makes what it shows
+    pub fn show_stats(&mut self, view: impl FnOnce() -> StatsView) -> Option<Uuid> {
+        // one is enough, since each would read the same figures again
+        if let Some(open) = self.tabs.iter().position(|tab| tab.kind == TabKind::Stats) {
+            self.active = open;
+            return None;
+        }
+        let mut tab = Tab::new("Stats");
+        tab.kind = TabKind::Stats;
+        tab.stats = Some(view());
+        let id = tab.id;
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+        Some(id)
+    }
+
     /// Close our currently active tab
     pub fn close_active_tab(&mut self) -> bool {
         // the last may be closed already, while an upload cleans up before the UI exits
@@ -4610,6 +4645,11 @@ where
         // and so is a row being filled in, whose fields are moved over
         if let Some(form) = &mut tab.form {
             form.step(isize::from(dy.signum()));
+            return;
+        }
+        // the figures' help page scrolls, and their charts are moved over
+        if let Some(stats) = &mut tab.stats {
+            stats.scroll(dy);
             return;
         }
         // a log's window moves over its lines, and right as far as the widest of those it shows

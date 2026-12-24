@@ -2510,6 +2510,10 @@ cargo test -p shoalctl --lib components::tab::progress
 cargo test -p shoalctl --test route
 cargo test -p shoal-client --lib routing
 cargo test -p shoal --test cluster_fixture -- a_route_names_the_member
+# the cluster's figures as a tab (2026-12-24): its cells held to `shoaladm stats`' own, when it is read, and its keys, over
+# `shoalctl/tests/stats_node/mod.rs`, a stub node that counts its `Stats` reads
+cargo test -p shoalctl --test stats
+cargo test -p shoaladm --lib stats
 # a login by address, and a connection that comes back (2026-12-24): the bar and the redial over a stub node; the client's `Shoal::link` and
 # `Shoal::redial`; and a real node restarted under the UI, with a login over TLS typed at a pty
 cargo test -p shoalctl --lib -- link password

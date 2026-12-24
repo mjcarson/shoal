@@ -36,6 +36,7 @@ use shoal::traits::QuerySupport;
 use shoaladm::cli::ProjectArgs;
 use shoaladm::config::{self, Config};
 use shoaladm::deploy::Deployment;
+use shoaladm::deploy::ops::record_names;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -48,7 +49,7 @@ use crate::log;
 use crate::password::password;
 use crate::saved::Files;
 use crate::script::{self, Halt, Script, Shown, Streams};
-use crate::session::Session;
+use crate::session::{Deployed, Session};
 use crate::settings::SettingsFile;
 
 /// The address the terminal UI connects to when nothing names a cluster
@@ -343,19 +344,21 @@ where
     let log = log::start(settings.log_level);
     let addr = args.addr.as_deref().unwrap_or(DEFAULT_ADDR);
     // a deployed cluster is connected to as its admin, and an address as whoever was named
-    let shoal = match &deployment {
+    let (shoal, deployed) = match &deployment {
         Some(deployment) => {
             let record = deployment.state.record()?;
-            deployment.any_member::<S>(&record).await?
+            // what the inventory calls the cluster and its nodes, which the figures are drawn under
+            let deployed = Deployed { name: deployment.inventory.name.clone(), nodes: record_names(&record) };
+            (deployment.any_member::<S>(&record).await?, Some(deployed))
         }
         None => {
             let options = args.options(addr).unwrap_or_else(|why| fail(&why));
-            connect::<S>(addr, options).await.unwrap_or_else(|why| fail(&format!("{addr}: {why}")))
+            (connect::<S>(addr, options).await.unwrap_or_else(|why| fail(&format!("{addr}: {why}"))), None)
         }
     };
     // a member it is to begin pinned to is connected to before anything is asked
     let session = Session::open(shoal, settings.reads, settings.node.as_deref()).await;
-    let session = session.map_err(|why| color_eyre::eyre::eyre!("node: {why}"))?;
+    let session = session.map_err(|why| color_eyre::eyre::eyre!("node: {why}"))?.of_deployed(deployed);
     if let Some(script) = script {
         let ran = run_script(&session, &settings.access, &script, args.format).await;
         // what is still to be logged is written before the process ends

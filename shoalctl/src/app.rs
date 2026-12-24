@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::AppEvent;
 use crate::components::{
-    CompletionMenu, Cost, DeleteKeys, Drill, ErrorBar, ExportKeys, Folded, FoldedSlot, HelpOverlay, HistorySearch, ListingState, Opened, Preview, PreviewKeys, PromptKeys, QueryError, RowsAs, SaveKeys, SavePrompt, SavedKeys, SavedList, ScanRead, Sidebar, SidebarKeys, Sourced, Statement, StatusBar, Tab, TabContent, TabKind,
+    CompletionMenu, Cost, DeleteKeys, Drill, ErrorBar, ExportKeys, Folded, FoldedSlot, HelpOverlay, HistorySearch, ListingState, Opened, Preview, PreviewKeys, PromptKeys, QueryError, RowsAs, SaveKeys, SavePrompt, SavedKeys, SavedList, ScanRead, Sidebar, SidebarKeys, Sourced, Statement, StatsView, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState, UploadKeys,
 };
 use crate::guard::{Access, WriteKind};
@@ -897,6 +897,10 @@ where
             if tab.is_some_and(|tab| tab.kind == TabKind::Cluster) {
                 contexts.push(Context::ClusterTab);
             }
+            // and one showing the cluster's figures has the keys `shoaladm stats` has
+            if tab.is_some_and(|tab| tab.stats.is_some()) {
+                contexts.push(Context::Stats);
+            }
             contexts.push(Context::Normal);
         }
         contexts
@@ -914,6 +918,10 @@ where
         }
         // and the sidebar moves, folds and filters before any tab does
         if self.sidebar_focused && self.sidebar.act(action) {
+            return;
+        }
+        // and the figures' screens are moved over where they are what the active tab shows
+        if self.tabs.get_active_mut().and_then(|tab| tab.stats.as_mut()).is_some_and(|stats| stats.act(action)) {
             return;
         }
         match action {
@@ -1120,6 +1128,12 @@ where
             Action::OpenLogTab => {
                 self.blur_query();
                 self.tabs.show_log(&self.log);
+                self.sync_focused_pane_tab();
+            }
+            // go to the cluster's figures, whose tab has none either
+            Action::OpenStatsTab => {
+                self.blur_query();
+                self.open_stats();
                 self.sync_focused_pane_tab();
             }
             // close the current tab, and the application with its last
@@ -1530,6 +1544,34 @@ where
         }
     }
 
+    /// Go to the stats tab, starting what reads its figures if there was none
+    fn open_stats(&mut self) {
+        // it is called what the inventory calls it, or by the address that was connected to
+        let title = match self.session.deployed() {
+            Some(deployed) => deployed.name.clone(),
+            None => {
+                let latest = self.session.routed().link().borrow().latest.clone();
+                latest.map_or_else(|| "cluster".to_owned(), |facts| facts.addr.to_string())
+            }
+        };
+        let (view, watching) = StatsView::new(title, &self.keymap);
+        let Some(tab_id) = self.tabs.show_stats(|| view) else { return };
+        let nodes = self.session.deployed().map(|deployed| deployed.nodes.clone()).unwrap_or_default();
+        // one that panicked reads no more, which the tab says over the last figures
+        let lost = self.app_tx.clone();
+        let panicked = move |said| async move {
+            let _ = lost.send(AppEvent::Stats { tab_id, answer: Err(said) }).await;
+        };
+        // every member's figures are the leader's to answer, wherever the session is pinned
+        let shoal = self.session.routed().clone();
+        tasks::spawn(figures::poll_stats(shoal, nodes, tab_id, watching, self.app_tx.clone()), panicked);
+    }
+
+    /// Whether the active tab has a query box, as all but a log and a stats tab do
+    fn has_query_box(&self) -> bool {
+        self.tabs.get_active().is_none_or(|tab| tab.kind.has_query_box())
+    }
+
     /// Whether the active tab shows the log
     fn on_log(&self) -> bool {
         self.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Log)
@@ -1537,8 +1579,8 @@ where
 
     /// Focus the query box, bringing up the completions for whatever it already holds
     fn focus_query(&mut self) {
-        // a log tab has none
-        if self.on_log() {
+        // a log or a stats tab has none
+        if !self.has_query_box() {
             return;
         }
         self.query_focused = true;
@@ -1936,11 +1978,11 @@ where
         use ratatui::layout::{Constraint, Layout};
 
         // the query box is only as tall as its query, so measure it before laying anything out
-        // a log tab has none, so it is not drawn there either
-        let querying = self.tabs.get_active().filter(|tab| tab.kind != TabKind::Log);
-        let query_height = match self.on_log() {
-            true => 0,
-            false => TabQueryBar::height(querying, frame.area().width),
+        // a log or a stats tab has none, so it is not drawn there either
+        let querying = self.tabs.get_active().filter(|tab| tab.kind.has_query_box());
+        let query_height = match self.has_query_box() {
+            false => 0,
+            true => TabQueryBar::height(querying, frame.area().width),
         };
         // the error box is only there while there is an error, so it usually measures zero
         let error_height = ErrorBar::height(self.tabs.get_active(), frame.area().width);
@@ -1999,6 +2041,14 @@ where
                     self.tabs.viewport_width = snap.rect.width.saturating_sub(2);
                 }
                 _ => {}
+            }
+        }
+
+        // the cluster's figures are read only for a tab that is about to be drawn
+        let drawn = |id: Uuid| snapshots.iter().any(|snap| matches!(self.panes.get(&snap.id), Some(PaneKind::Content(tab)) if *tab == id));
+        for tab in &self.tabs.tabs {
+            if let Some(stats) = &tab.stats {
+                stats.show(drawn(tab.id));
             }
         }
 
@@ -2198,6 +2248,12 @@ where
                 result,
             } => self.handle_result(tab_id, &alive, &table, result),
             AppEvent::Figures { read } => self.sidebar.figures.settle(read),
+            AppEvent::Stats { tab_id, answer } => {
+                // a tab closed since has nobody to tell
+                if let Some(stats) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id).and_then(|tab| tab.stats.as_mut()) {
+                    stats.observe(answer);
+                }
+            }
             AppEvent::ClusterFrame { tab_id, model } => self.handle_cluster_frame(tab_id, model),
             AppEvent::Followed { tab_id, op, record } => self.handle_followed(tab_id, op, record),
             AppEvent::ScanPage {

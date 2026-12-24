@@ -251,6 +251,7 @@ pub enum AppEvent<S: QuerySupport> {
     Gathered { tab_id: Uuid, sent: Uuid, outcome: Result<uploads::Gathered, String> },
     Transferred { id: Uuid, outcome: Result<(), String> },
     ClusterFrame { tab_id: Uuid, model: Result<cluster::ClusterModel, String> },
+    Stats { tab_id: Uuid, answer: Result<StatsModel, String> },
     Followed { tab_id: Uuid, op: Uuid, record: Result<(Vec<String>, bool), String> },
     EditOutcome { tab_id: Uuid, round: Uuid, row: u64, outcome: EditOutcome },
     InsertOutcome { tab_id: Uuid, sent: Uuid, outcome: EditOutcome },
@@ -590,7 +591,7 @@ the only file that names a key.
 - while the edits, the deletes or the insert of a tab's rows are previewed: `edit_preview`, then `normal`;
 - in [the schema's sidebar](#the-schemas-sidebar): `sidebar` alone, since every character is typed into its filter;
 - in insert mode, outside the query box: `insert`;
-- anywhere else: `grid` where the tab shows rows, `bucket` where it shows [a bucket's tree](#browsing-a-bucket), `cluster_tab` where it shows a cluster, then `normal`;
+- anywhere else: `grid` where the tab shows rows, `bucket` where it shows [a bucket's tree](#browsing-a-bucket), `cluster_tab` where it shows a cluster, `stats` where it shows [the cluster's figures](#the-stats-tab), then `normal`;
 - `sequence`, while a binding of more than one key waits for its next.
 
 **A binding may take more than one key**, such as `Space q` or `g n`. Once its first is pressed, a window lists the keys that
@@ -622,6 +623,7 @@ Outside the query box:
 | `Space p` | `Space p` | Close the tab |
 | `Space c` | `Space c` | Open a cluster tab ([below](#the-cluster-tab)) |
 | `Space l` | `Space l` | Go to [the log](#the-log), opening its tab if there is none |
+| `Space s` | `Space S` | Go to [the cluster's figures](#the-stats-tab), opening their tab if there is none. In plain, `Space s` sorts a bucket |
 | `Space g` | `Space g` | List [the saved queries](#saved-queries) |
 | `Space b` | `Space b` | Show [the schema's sidebar](#the-schemas-sidebar) and go to it, or hide it |
 
@@ -654,7 +656,7 @@ And these select. Vim's are Helix's ([`Grid::select`](code:shoalctl/src/componen
 
 What is selected is [summed](#a-selected-columns-summary) in the status bar.
 
-Over a bucket's tree the keys are [its own](#browsing-a-bucket), and so are those of [a download's path](#downloading-objects), [an export's](#exporting-rows)
+Over a bucket's tree the keys are [its own](#browsing-a-bucket), and so are those of [the stats tab](#the-stats-tab), [a download's path](#downloading-objects), [an export's](#exporting-rows)
 and of [the schema's sidebar](#the-schemas-sidebar).
 
 And these ask [the query a value implies](#from-a-value-to-a-query), in a tab of its own:
@@ -857,6 +859,39 @@ only to a node whose `Members` frame lists it in `admin_mutations`. The model dr
 section, a line a pool from `pool_status` - its readiness and what it is short of, its devices
 serving, its free bytes, its moves and the placement groups still to move, its stale positions,
 and when its light and deep scrubs last finished - and ends the wire line with the schema the cluster committed.
+
+## The stats tab
+
+Since 2026-12-24, `Space s` (plain `Space S`) opens a tab that draws what
+[`shoaladm stats`](../features/stats-tui.md#a-full-screen-view-and---basic) draws: the [home tab](../features/query-figures-home-tab.md),
+a screen for each group of metrics, a chart on its own and the page that explains them. The screens are `shoaladm`'s own code
+([`Screen`](code:shoaladm/src/cluster/stats/screen.rs::Screen) and [`render`](code:shoaladm/src/cluster/stats/view.rs::render)), so a
+figure is drawn the same in both, inside this tab's border. There is one such tab: the key goes back to it if it is open. It has no query box.
+
+**It is read only while it is shown**, every two seconds, as `shoaladm stats` is. Behind another tab it asks nothing, and shown
+again it asks at once. Whether it is shown is what the last frame drew, so every way of leaving a tab counts. The read is of the
+control leader over the connections the session has, signed in as it is, wherever `SET NODE` pins its queries. One that failed is said
+over the last figures, and one unanswered for ten seconds is said to be and waited for, with no other sent.
+
+**It is titled** by the inventory's name for the cluster, and by the address where `--addr` opened it. A member with no hostname is
+called what the inventory called it, or by its id where there is none.
+
+**Its keys are `shoaladm stats`' own** in both presets, while the tab has the keys. They are the keymap's `stats` context, so
+[settings](#settings) change them, and the foot and the help page name them as they are bound:
+
+| Key | Action |
+| --- | --- |
+| `Tab` / `Shift-Tab` | The next or previous screen. In any other tab `Tab` goes to [the sidebar](#the-schemas-sidebar), which `Space b` still does here |
+| `1` to `9` | A screen by its number, home first |
+| arrows / `h` `j` `k` `l` | Select a chart, or with one on its own show the previous or next |
+| `Space f` | The selected chart on its own, and every one again |
+| `[` `-` / `]` `+` `=` | A shorter or a longer window: 1, 5, 15 or 30 minutes |
+| `p` | Freeze the picture, or let it move |
+| `?` / `F1` | Explain the view and every figure |
+| `PageUp` / `PageDown`, `Home` / `End`, the wheel | Scroll that page. The wheel selects a chart where it is closed |
+| `Esc` | Close that page, or the chart on its own |
+
+So `-` closes no tab here, as it does elsewhere in vim: `Space p` does.
 
 ## Autocompletion
 
@@ -2074,7 +2109,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -2126,6 +2161,9 @@ rows.
   ordered `SCAN <table> UNDER ..` pages a declared order's placement value the same way since
   [F169](../features/shql-ordered-scan.md), 200 entries or rows a page, uncompleted ~~and undriven by hand~~ too. All three were paged by hand
   to their ends on 2026-12-23, on a standalone node and on a cluster of three on one machine (jove), whose `openraft` was the published one, without Shoal's patches.
+- [The stats tab](#the-stats-tab)'s charts have a gap for the time it was hidden, since nothing was read. Shown beside
+  [the sidebar](#the-schemas-sidebar), each reads the figures for itself. A chart's right edge moves as an answer comes, every two seconds,
+  where `shoaladm stats` moves it every second. What it has read is gone once it is closed.
 - [A selection's summary](#a-selected-columns-summary) has no least or greatest of a time or an enum, whose text need not sort as
   it does.
 - [A histogram](#a-columns-histogram) puts only numbers in buckets: a time is drawn by its most common values, as a string is. Its bars

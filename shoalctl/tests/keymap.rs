@@ -902,6 +902,9 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                     "Open the log" => {
                         app.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Log) && !app.query_focused
                     }
+                    "Open the cluster's figures" => {
+                        app.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Stats) && !app.query_focused
+                    }
                     "Select the row, then the next" | "Widen the selection to whole rows" => {
                         selection.shape == Shape::Rows
                     }

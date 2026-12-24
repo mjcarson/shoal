@@ -28,7 +28,7 @@ use super::metrics::{
     GROUPS, METRICS, Metric, Reader, TERM_SECTIONS, TERMS, Unit, all_answers, row_bytes,
 };
 use super::bench::{BenchPane, Status};
-use super::screen::{Screen, TABS, tab_name};
+use super::screen::{KeyText, Screen, TABS, tab_name};
 use super::{StatsModel, age, byte_rate, live, rate, short, state};
 use crate::cluster::model::bytes;
 
@@ -81,10 +81,6 @@ const HOME_COLUMNS: [&str; 13] = [
     "rows/budget",
     "resident",
 ];
-
-/// The keys the foot reminds of
-const KEYS: &str =
-    "tab next tab  ←↑↓→ select  space f full screen  [ ] window  p freeze  ? help  q quit";
 
 /// The keys the foot reminds of while a benchmark is drawn
 const BENCH_KEYS: &str =
@@ -255,10 +251,10 @@ pub fn scroll(first: usize, selected: usize, grid: Grid) -> usize {
 /// # Arguments
 ///
 /// * `frame` - The frame to draw on
+/// * `area` - Where to draw, which is all of the frame for `shoaladm stats`
 /// * `screen` - What to draw
 /// * `now` - The time now
-pub fn render(frame: &mut Frame, screen: &mut Screen, now: Instant) {
-    let area = frame.area();
+pub fn render(frame: &mut Frame, area: Rect, screen: &mut Screen, now: Instant) {
     // the help page covers everything while it is open
     if screen.help.is_some() {
         render_help(frame, area, screen);
@@ -309,7 +305,7 @@ pub fn render(frame: &mut Frame, screen: &mut Screen, now: Instant) {
         )),
         Some(pane) if pane.finished() => lines.push(Line::styled("the benchmark is over: q leaves", dim_style())),
         Some(_) => lines.push(Line::styled(BENCH_KEYS, dim_style())),
-        None => lines.push(Line::styled(KEYS, dim_style())),
+        None => lines.push(Line::styled(screen.keys.foot.clone(), dim_style())),
     }
     frame.render_widget(Paragraph::new(lines), footer);
     // the shortcut space started, over everything
@@ -905,8 +901,9 @@ fn render_cell(
     // the selected chart's border stands out, and a full screen one says how to go back
     let title = if full {
         format!(
-            " {name} · last {} · space f back ",
-            span_label(screen.window().as_secs())
+            " {name} · last {} · {} back ",
+            span_label(screen.window().as_secs()),
+            screen.keys.fill
         )
     } else {
         format!(" {name} ")
@@ -1454,8 +1451,9 @@ fn entry(name: String, text: &str, width: usize) -> Vec<Line<'static>> {
 ///
 /// * `width` - The widest a line may be
 /// * `every` - How often the figures are read
+/// * `keys` - The keys it lists
 #[must_use]
-pub fn help_lines(width: usize, every: Duration) -> Vec<Line<'static>> {
+pub fn help_lines(width: usize, every: Duration, keys: &KeyText) -> Vec<Line<'static>> {
     // a heading wraps like any other text, so a narrow terminal loses none of it
     let heading = |text: &str| {
         wrap(text, width)
@@ -1476,10 +1474,11 @@ pub fn help_lines(width: usize, every: Duration) -> Vec<Line<'static>> {
          member sends them. Each tab holds one group of metrics, and each metric is charted on \
          its own: a line per member, or one line for the cluster, over the window shown beside \
          the tabs. Under each chart, each line's name in its color gives its newest value and \
-         its low, mean and high over the window. Space then f shows the selected chart on its \
-         own, and again brings the grid back. The line under the title gives each member's \
+         its low, mean and high over the window. Press {} to show the selected chart on its \
+         own, and again to bring the grid back. The line under the title gives each member's \
          state, with the age of its figures when they are stale.",
-        span_label(every.as_secs().max(1))
+        span_label(every.as_secs().max(1)),
+        keys.fill
     )));
     lines.push(Line::default());
     lines.extend(para(
@@ -1528,20 +1527,11 @@ pub fn help_lines(width: usize, every: Duration) -> Vec<Line<'static>> {
     // and the keys
     lines.push(Line::default());
     lines.extend(heading("Keys"));
-    for (keys, what) in [
-        ("tab, shift-tab, 1-8", "show the next, the previous or a numbered tab; 1 is home"),
-        ("← ↑ ↓ → or h k j l", "select a chart; with one chart shown, show the previous or next"),
-        ("space f", "show the selected chart on its own, and the grid again"),
-        ("[ ] or - +", "show a shorter or a longer window: 1m, 5m, 15m, 30m"),
-        ("p", "freeze the picture; the figures keep being read underneath"),
-        ("? or F1", "open and close this page"),
-        ("PgUp PgDn Home End", "scroll this page"),
-        ("q, Esc or ctrl-c", "leave; Esc closes this page or a chart shown on its own first"),
-    ] {
+    for (keys, what) in &keys.rows {
         // the keys in a column of their own, and what they do wrapped beside them
         let text = wrap(what, width.saturating_sub(KEY_COLUMN));
         for (index, line) in text.into_iter().enumerate() {
-            let keys = if index == 0 { keys } else { "" };
+            let keys = if index == 0 { keys.as_str() } else { "" };
             lines.push(Line::from(vec![
                 Span::styled(format!("  {keys:<width$}", width = KEY_COLUMN - 2), heading_style()),
                 Span::raw(line),
@@ -1576,9 +1566,9 @@ fn metric_entry(metric: &Metric, width: usize) -> Vec<Line<'static>> {
 fn render_help(frame: &mut Frame, area: Rect, screen: &mut Screen) {
     let block = Block::bordered()
         .title(" shoaladm stats: what the figures mean ")
-        .title_bottom(" ↑↓ PgUp PgDn scroll · Esc or ? closes · q quits ");
+        .title_bottom(format!(" {} ", screen.keys.help_foot));
     let inner = block.inner(area);
-    let lines = help_lines(usize::from(inner.width), screen.every);
+    let lines = help_lines(usize::from(inner.width), screen.every, &screen.keys);
     // the page never scrolls past its last line
     let most = u16::try_from(lines.len().saturating_sub(usize::from(inner.height)))
         .unwrap_or(u16::MAX);
@@ -1660,7 +1650,7 @@ mod tests {
         press(&mut screen, KeyCode::Char('4'));
         let mut terminal = Terminal::new(TestBackend::new(160, 44)).expect("a terminal");
         terminal
-            .draw(|frame| render(frame, &mut screen, now))
+            .draw(|frame| render(frame, frame.area(), &mut screen, now))
             .expect("the view draws");
         let drawn = text(&terminal);
         // the title, and each member's state with the stale one's age
@@ -1694,10 +1684,10 @@ mod tests {
         // space shows its shortcut, and f fills the body with the selected chart
         press(&mut screen, KeyCode::Right);
         press(&mut screen, KeyCode::Char(' '));
-        terminal.draw(|frame| render(frame, &mut screen, now)).expect("the shortcut draws");
+        terminal.draw(|frame| render(frame, frame.area(), &mut screen, now)).expect("the shortcut draws");
         assert!(text(&terminal).contains("full screen / back"));
         press(&mut screen, KeyCode::Char('f'));
-        terminal.draw(|frame| render(frame, &mut screen, now)).expect("one chart draws");
+        terminal.draw(|frame| render(frame, frame.area(), &mut screen, now)).expect("one chart draws");
         let full = text(&terminal);
         assert!(full.contains("inserts/s · last 5m · space f back"), "{full}");
         assert!(!full.contains("misses/s"), "{full}");
@@ -1705,14 +1695,14 @@ mod tests {
         // the help page opens over everything and scrolls no further than its end
         press(&mut screen, KeyCode::Char('?'));
         press(&mut screen, KeyCode::End);
-        terminal.draw(|frame| render(frame, &mut screen, now)).expect("the help page draws");
-        let most = help_lines(158, screen.every).len() - 42;
+        terminal.draw(|frame| render(frame, frame.area(), &mut screen, now)).expect("the help page draws");
+        let most = help_lines(158, screen.every, &screen.keys).len() - 42;
         assert_eq!(screen.help, Some(u16::try_from(most).unwrap()));
         let helped = text(&terminal);
         assert!(helped.contains("what the figures mean"), "{helped}");
         assert!(helped.contains("space f"), "{helped}");
         // every metric and every term is on the page, with its unit where it has one
-        let page = help_lines(100, screen.every)
+        let page = help_lines(100, screen.every, &screen.keys)
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()
@@ -1725,7 +1715,57 @@ mod tests {
         }
         assert!(page.contains("inserts/s (per second)"), "{page}");
         // and no line is wider than the page
-        assert!(help_lines(60, screen.every).iter().all(|line| line.width() <= 60));
+        assert!(help_lines(60, screen.every, &screen.keys).iter().all(|line| line.width() <= 60));
+    }
+
+    /// The view draws the same cells wherever its area is, inside it alone, and reminds of the keys it was given
+    #[test]
+    fn the_view_is_drawn_where_it_is_told() {
+        let start = Instant::now();
+        let now = start + Duration::from_secs(2);
+        let mut screen = Screen::new("lab", Duration::from_secs(2));
+        screen.observe(Ok(home_answer(1000)), start);
+        screen.observe(Ok(home_answer(3000)), now);
+        screen.keys = KeyText {
+            foot: "X more".to_string(),
+            fill: "Z".to_string(),
+            help_foot: "Y closes".to_string(),
+            rows: vec![("W".to_string(), "freezes".to_string())],
+        };
+        // home, a group's grid, the shortcut over it, one chart filled, and the help page's end
+        let steps: [(&[KeyCode], &str); 5] = [
+            (&[], "X more"),
+            (&[KeyCode::Char('4')], "X more"),
+            (&[KeyCode::Char(' ')], "full screen / back"),
+            (&[KeyCode::Char('f')], "· Z back"),
+            (&[KeyCode::Char('?'), KeyCode::End], "Y closes"),
+        ];
+        for (keys, says) in steps {
+            for code in keys {
+                screen.handle_key(KeyEvent::from(*code), now);
+            }
+            let mut whole = Terminal::new(TestBackend::new(140, 40)).expect("a terminal");
+            whole.draw(|frame| render(frame, frame.area(), &mut screen, now)).expect("the view draws");
+            assert!(text(&whole).contains(says), "{}", text(&whole));
+            // the same size again, set into a larger terminal
+            let area = Rect::new(7, 3, 140, 40);
+            let mut inset = Terminal::new(TestBackend::new(155, 50)).expect("a terminal");
+            inset.draw(|frame| render(frame, area, &mut screen, now)).expect("the view draws");
+            let (whole, inset) = (whole.backend().buffer(), inset.backend().buffer());
+            for position in inset.area.positions() {
+                let drawn = &inset[position];
+                match area.contains(position) {
+                    true => assert_eq!(drawn, &whole[(position.x - 7, position.y - 3)], "{says} at {position}"),
+                    false => assert_eq!(drawn.symbol(), " ", "{says} at {position}"),
+                }
+            }
+        }
+        // and the keys listed are those alone
+        let page = help_lines(100, screen.every, &screen.keys).iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert!(page.last().is_some_and(|line| line.contains("W") && line.contains("freezes")), "{page:?}");
+        // a sentence may be wrapped anywhere
+        let page = page.join(" ").split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(page.contains("Press Z to show") && !page.contains("space f"), "{page}");
     }
 
     /// An answer for the home tab: hyperion answering gets, inserts and a few failures with its
@@ -1796,7 +1836,7 @@ mod tests {
         // the home tab is what the view opens on
         let mut terminal = Terminal::new(TestBackend::new(160, 44)).expect("a terminal");
         terminal
-            .draw(|frame| render(frame, &mut screen, now))
+            .draw(|frame| render(frame, frame.area(), &mut screen, now))
             .expect("the home tab draws");
         let drawn = text(&terminal);
         assert!(drawn.contains("1 home   2 queries   3 cluster"), "{drawn}");
@@ -1838,7 +1878,7 @@ mod tests {
         let press = |screen: &mut Screen, code: KeyCode| screen.handle_key(KeyEvent::from(code), now);
         press(&mut screen, KeyCode::Char(' '));
         press(&mut screen, KeyCode::Char('f'));
-        terminal.draw(|frame| render(frame, &mut screen, now)).expect("one chart draws");
+        terminal.draw(|frame| render(frame, frame.area(), &mut screen, now)).expect("one chart draws");
         let full = text(&terminal);
         assert!(full.contains("ops/s by kind · last 5m · space f back"), "{full}");
         let ops = crate::cluster::stats::metrics::index_of("ops_by_kind").expect("the kinds metric");
@@ -1852,7 +1892,7 @@ mod tests {
         // a short, narrow terminal still draws it, scrolling the charts
         press(&mut screen, KeyCode::Esc);
         let mut small = Terminal::new(TestBackend::new(100, 30)).expect("a terminal");
-        small.draw(|frame| render(frame, &mut screen, now)).expect("a small home tab draws");
+        small.draw(|frame| render(frame, frame.area(), &mut screen, now)).expect("a small home tab draws");
         let drawn = text(&small);
         assert!(drawn.contains("rows 1-"), "{drawn}");
         // its table leaves out the least needed columns rather than cutting a name short
@@ -1951,7 +1991,7 @@ mod tests {
         let now = start + Duration::from_secs(5);
         let mut terminal = Terminal::new(TestBackend::new(170, 48)).expect("a terminal");
         // the home tab has the strip over the cluster's figures, and the bench tab is listed
-        terminal.draw(|frame| render(frame, &mut screen, now)).expect("drawn");
+        terminal.draw(|frame| render(frame, frame.area(), &mut screen, now)).expect("drawn");
         let home = text(&terminal);
         assert!(home.contains("bench nightly · arm 3/4 rw50/b16/none run 0 · measure"), "{home}");
         assert!(home.contains("client (from send): read 1004/s"), "{home}");
@@ -1959,7 +1999,7 @@ mod tests {
         assert!(home.contains("q stop"), "{home}");
         // the bench tab lists the arms and charts the arm with its mark in the log
         screen.handle_key(KeyEvent::from(KeyCode::Char('b')), now);
-        terminal.draw(|frame| render(frame, &mut screen, now)).expect("drawn");
+        terminal.draw(|frame| render(frame, frame.area(), &mut screen, now)).expect("drawn");
         let tab = text(&terminal);
         assert!(tab.contains("read100/b16/none"), "{tab}");
         assert!(tab.contains("client ops/s (from send)"), "{tab}");
@@ -1967,7 +2007,7 @@ mod tests {
         assert!(tab.contains("kill at 2.0s: titan"), "{tab}");
         // a quit asks first
         screen.handle_key(KeyEvent::from(KeyCode::Char('q')), now);
-        terminal.draw(|frame| render(frame, &mut screen, now)).expect("drawn");
+        terminal.draw(|frame| render(frame, frame.area(), &mut screen, now)).expect("drawn");
         assert!(text(&terminal).contains("stop the benchmark?"));
     }
 
@@ -2173,7 +2213,7 @@ mod tests {
         // the home tab: every chart's legend has a value, and no member cell is a dash
         let mut terminal = Terminal::new(TestBackend::new(160, 44)).expect("a terminal");
         terminal
-            .draw(|frame| render(frame, &mut screen, now))
+            .draw(|frame| render(frame, frame.area(), &mut screen, now))
             .expect("the home tab draws");
         let drawn = text(&terminal);
         assert!(!drawn.contains("waiting"), "{drawn}");
@@ -2186,7 +2226,7 @@ mod tests {
         // and every other tab draws each of its charts with no wait
         for tab in 1..=GROUPS.len() {
             screen.tab = tab;
-            terminal.draw(|frame| render(frame, &mut screen, now)).expect("a tab draws");
+            terminal.draw(|frame| render(frame, frame.area(), &mut screen, now)).expect("a tab draws");
             let drawn = text(&terminal);
             assert!(!drawn.contains("waiting"), "tab {tab}: {drawn}");
         }

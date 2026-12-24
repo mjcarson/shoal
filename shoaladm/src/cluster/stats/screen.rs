@@ -63,8 +63,85 @@ pub enum Outcome {
     Abort,
 }
 
+/// Something the stats view does, whichever key asked for it
+///
+/// [`Screen::handle_key`] binds `shoaladm stats`' own keys to these. A program that draws the view inside a UI with keys of its
+/// own, as `shoalctl`'s stats tab is, gives them to [`Screen::apply`] itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    /// Show the next tab
+    NextTab,
+    /// Show the tab before
+    PreviousTab,
+    /// Show a tab by its index, home being zero
+    Tab(usize),
+    /// Select the chart to the left
+    Left,
+    /// Select the chart to the right
+    Right,
+    /// Select the chart above, or scroll the help page up
+    Up,
+    /// Select the chart below, or scroll the help page down
+    Down,
+    /// Scroll the help page up a page
+    PageUp,
+    /// Scroll the help page down a page
+    PageDown,
+    /// Go to the help page's top
+    Start,
+    /// Go to the help page's end
+    End,
+    /// Fill the screen with the selected chart, or bring the grid back
+    Fill,
+    /// Chart a shorter window
+    Shorter,
+    /// Chart a longer window
+    Longer,
+    /// Freeze the picture, or let it move again
+    Freeze,
+    /// Open the help page, or close it
+    Help,
+    /// Close the help page, or else bring the grid back
+    Close,
+}
+
+/// The keys the view reminds of, as whoever draws it has them bound
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyText {
+    /// The line at the foot
+    pub foot: String,
+    /// What fills the screen with a chart and brings the grid back
+    pub fill: String,
+    /// The line at the help page's foot
+    pub help_foot: String,
+    /// The help page's list: the keys, then what they do
+    pub rows: Vec<(String, String)>,
+}
+
+impl Default for KeyText {
+    /// `shoaladm stats`' own keys, which [`Screen::handle_key`] takes
+    fn default() -> Self {
+        let rows = [
+            ("tab, shift-tab, 1-9", "show the next, the previous or a numbered tab; 1 is home"),
+            ("← ↑ ↓ → or h k j l", "select a chart; with one chart shown, show the previous or next"),
+            ("space f", "show the selected chart on its own, and the grid again"),
+            ("[ ] or - +", "show a shorter or a longer window: 1m, 5m, 15m, 30m"),
+            ("p", "freeze the picture; the figures keep being read underneath"),
+            ("? or F1", "open and close this page"),
+            ("PgUp PgDn Home End", "scroll this page"),
+            ("q, Esc or ctrl-c", "leave; Esc closes this page or a chart shown on its own first"),
+        ];
+        KeyText {
+            foot: "tab next tab  ←↑↓→ select  space f full screen  [ ] window  p freeze  ? help  q quit".to_string(),
+            fill: "space f".to_string(),
+            help_foot: "↑↓ PgUp PgDn scroll · Esc or ? closes · q quits".to_string(),
+            rows: rows.map(|(keys, what)| (keys.to_string(), what.to_string())).to_vec(),
+        }
+    }
+}
+
 /// Everything the stats view shows
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Screen {
     /// The cluster's name, for the title
     pub title: String,
@@ -96,6 +173,8 @@ pub struct Screen {
     pub paused_at: Option<Instant>,
     /// The benchmark drawn beside the figures, if one is running
     pub bench: Option<BenchPane>,
+    /// The keys the view reminds of
+    pub keys: KeyText,
 }
 
 impl Screen {
@@ -123,6 +202,7 @@ impl Screen {
             help: None,
             paused_at: None,
             bench: None,
+            keys: KeyText::default(),
         }
     }
 
@@ -311,67 +391,106 @@ impl Screen {
         if ctrl_c {
             return Outcome::Quit;
         }
-        // the help page takes the keys while it is open
-        if let Some(scroll) = self.help {
-            self.help = match key.code {
-                KeyCode::Char('q') => return Outcome::Quit,
-                KeyCode::Esc | KeyCode::Char('?') | KeyCode::F(1) => None,
-                KeyCode::Up | KeyCode::Char('k') => Some(scroll.saturating_sub(1)),
-                KeyCode::Down | KeyCode::Char('j') => Some(scroll.saturating_add(1)),
-                KeyCode::PageUp => Some(scroll.saturating_sub(HELP_PAGE)),
-                KeyCode::PageDown | KeyCode::Char(' ') => Some(scroll.saturating_add(HELP_PAGE)),
-                KeyCode::Home => Some(0),
-                KeyCode::End => Some(u16::MAX),
-                _ => Some(scroll),
-            };
-            return Outcome::Continue;
-        }
         // after space, the next key is a shortcut and nothing else, whatever it is
         if self.leader {
             self.leader = false;
-            if key.code == KeyCode::Char('f') && !self.is_bench() {
-                self.fullscreen = !self.fullscreen;
+            if key.code == KeyCode::Char('f') {
+                self.apply(Command::Fill, now);
             }
             return Outcome::Continue;
         }
-        match key.code {
+        let command = match key.code {
             KeyCode::Char('q') => return Outcome::Quit,
-            // Esc brings the grid back before it leaves
-            KeyCode::Esc if self.fullscreen => self.fullscreen = false,
-            KeyCode::Esc => return Outcome::Quit,
-            KeyCode::Char(' ') => self.leader = true,
-            // the tabs wrap both ways, and a number jumps to one
-            KeyCode::Tab => self.show_tab(self.tab + 1),
-            KeyCode::BackTab => self.show_tab(self.tab + self.tab_count() - 1),
+            // Esc closes the help page or brings the grid back before it leaves
+            KeyCode::Esc => {
+                return match self.apply(Command::Close, now) {
+                    true => Outcome::Continue,
+                    false => Outcome::Quit,
+                };
+            }
+            // space scrolls the help page, and starts a shortcut anywhere else
+            KeyCode::Char(' ') if self.help.is_some() => Command::PageDown,
+            KeyCode::Char(' ') => {
+                self.leader = true;
+                return Outcome::Continue;
+            }
+            KeyCode::Tab => Command::NextTab,
+            KeyCode::BackTab => Command::PreviousTab,
             // a benchmark's tab is 0, or b
-            KeyCode::Char('0' | 'b') if self.bench.is_some() => self.show_tab(TABS),
-            KeyCode::Char(digit @ '1'..='9') => {
-                let tab = digit as usize - '1' as usize;
-                if tab < TABS {
-                    self.show_tab(tab);
-                }
-            }
+            KeyCode::Char('0' | 'b') if self.bench.is_some() => Command::Tab(TABS),
+            KeyCode::Char(digit @ '1'..='9') => Command::Tab(digit as usize - '1' as usize),
             // the arrows and their vi keys move the selection
-            KeyCode::Left | KeyCode::Char('h') => self.step(KeyCode::Left),
-            KeyCode::Right | KeyCode::Char('l') => self.step(KeyCode::Right),
-            KeyCode::Up | KeyCode::Char('k') => self.step(KeyCode::Up),
-            KeyCode::Down | KeyCode::Char('j') => self.step(KeyCode::Down),
+            KeyCode::Left | KeyCode::Char('h') => Command::Left,
+            KeyCode::Right | KeyCode::Char('l') => Command::Right,
+            KeyCode::Up | KeyCode::Char('k') => Command::Up,
+            KeyCode::Down | KeyCode::Char('j') => Command::Down,
+            KeyCode::PageUp => Command::PageUp,
+            KeyCode::PageDown => Command::PageDown,
+            KeyCode::Home => Command::Start,
+            KeyCode::End => Command::End,
+            KeyCode::Char('[' | '-') => Command::Shorter,
+            KeyCode::Char(']' | '+' | '=') => Command::Longer,
+            KeyCode::Char('?') | KeyCode::F(1) => Command::Help,
+            KeyCode::Char('p') => Command::Freeze,
+            _ => return Outcome::Continue,
+        };
+        self.apply(command, now);
+        Outcome::Continue
+    }
+
+    /// Do what a command says, returning whether it did anything to what is open over the grid
+    ///
+    /// While the help page is open it takes every command, and those that do not scroll or close it do nothing. No
+    /// command leaves the view: [`Command::Close`] returns false where there was nothing left to close.
+    ///
+    /// # Arguments
+    ///
+    /// * `command` - What to do
+    /// * `now` - When it was asked for, which a freeze holds the picture at
+    pub fn apply(&mut self, command: Command, now: Instant) -> bool {
+        // the help page takes the commands while it is open
+        if let Some(scroll) = self.help {
+            self.help = match command {
+                Command::Close | Command::Help => None,
+                Command::Up => Some(scroll.saturating_sub(1)),
+                Command::Down => Some(scroll.saturating_add(1)),
+                Command::PageUp => Some(scroll.saturating_sub(HELP_PAGE)),
+                Command::PageDown => Some(scroll.saturating_add(HELP_PAGE)),
+                Command::Start => Some(0),
+                Command::End => Some(u16::MAX),
+                _ => Some(scroll),
+            };
+            return true;
+        }
+        match command {
+            // the tabs wrap both ways, and one past the last is no tab
+            Command::NextTab => self.show_tab(self.tab + 1),
+            Command::PreviousTab => self.show_tab(self.tab + self.tab_count() - 1),
+            Command::Tab(tab) if tab < self.tab_count() => self.show_tab(tab),
+            Command::Tab(_) => (),
+            Command::Left => self.step(KeyCode::Left),
+            Command::Right => self.step(KeyCode::Right),
+            Command::Up => self.step(KeyCode::Up),
+            Command::Down => self.step(KeyCode::Down),
+            // only the help page scrolls
+            Command::PageUp | Command::PageDown | Command::Start | Command::End => (),
+            // a benchmark's tab has no chart to fill the screen with
+            Command::Fill if self.is_bench() => (),
+            Command::Fill => self.fullscreen = !self.fullscreen,
             // the windows stop at both ends
-            KeyCode::Char('[' | '-') => self.window = self.window.saturating_sub(1),
-            KeyCode::Char(']' | '+' | '=') => {
-                self.window = (self.window + 1).min(WINDOWS.len() - 1);
-            }
-            KeyCode::Char('?') | KeyCode::F(1) => self.help = Some(0),
-            // a freeze holds the picture at the moment it was pressed
-            KeyCode::Char('p') => {
+            Command::Shorter => self.window = self.window.saturating_sub(1),
+            Command::Longer => self.window = (self.window + 1).min(WINDOWS.len() - 1),
+            // a freeze holds the picture at the moment it was asked for
+            Command::Freeze => {
                 self.paused_at = match self.paused_at {
                     Some(_) => None,
                     None => Some(now),
                 };
             }
-            _ => (),
+            Command::Help => self.help = Some(0),
+            Command::Close => return std::mem::take(&mut self.fullscreen),
         }
-        Outcome::Continue
+        true
     }
 }
 
@@ -548,6 +667,49 @@ mod tests {
             ..key(KeyCode::Char('c'))
         };
         assert_eq!(screen.handle_key(ctrl_c, now), Outcome::Quit);
+    }
+
+    /// A command does what its key does, closes what is over the grid one at a time, and never leaves the view
+    #[test]
+    fn commands_do_what_their_keys_do() {
+        let now = Instant::now();
+        let (mut keyed, mut told) = (Screen::new("lab", Duration::from_secs(2)), Screen::new("lab", Duration::from_secs(2)));
+        // each key beside its command, over the grid, a filled chart and the help page
+        for (code, command) in [
+            (KeyCode::Char('4'), Command::Tab(3)),
+            (KeyCode::Char('l'), Command::Right),
+            (KeyCode::Down, Command::Down),
+            (KeyCode::Up, Command::Up),
+            (KeyCode::Left, Command::Left),
+            (KeyCode::Tab, Command::NextTab),
+            (KeyCode::BackTab, Command::PreviousTab),
+            (KeyCode::Char(']'), Command::Longer),
+            (KeyCode::Char('-'), Command::Shorter),
+            (KeyCode::Char('p'), Command::Freeze),
+            (KeyCode::Char('?'), Command::Help),
+            (KeyCode::PageDown, Command::PageDown),
+            (KeyCode::Char('9'), Command::Tab(8)),
+            (KeyCode::PageUp, Command::PageUp),
+            (KeyCode::End, Command::End),
+            (KeyCode::Home, Command::Start),
+            (KeyCode::F(1), Command::Help),
+        ] {
+            assert_eq!(keyed.handle_key(key(code), now), Outcome::Continue);
+            told.apply(command, now);
+            let state = |screen: &Screen| {
+                (screen.tab, screen.selected, screen.window, screen.help, screen.paused_at, screen.fullscreen)
+            };
+            assert_eq!(state(&keyed), state(&told), "{command:?}");
+        }
+        // the page is closed before the chart, and with neither there is nothing to close
+        told.apply(Command::Fill, now);
+        told.apply(Command::Help, now);
+        assert!(told.apply(Command::Close, now) && told.help.is_none() && told.fullscreen);
+        assert!(told.apply(Command::Close, now) && !told.fullscreen);
+        assert!(!told.apply(Command::Close, now));
+        // one past the last tab is no tab
+        told.apply(Command::Tab(TABS), now);
+        assert_eq!(told.tab, 3);
     }
 
     /// A benchmark adds its tab after the rest, and a quit stops it only when pressed twice

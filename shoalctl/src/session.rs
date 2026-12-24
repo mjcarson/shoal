@@ -18,10 +18,12 @@ use rkyv::Archive;
 use shoal::client::scans::ScanBuilder;
 use shoal::client::scans::ordered::OrderedBuilder;
 use shoal::client::{Errors, ReadLevel, SendOptions, Shoal, ShoalResponse, ShqlParseError};
+use shoal::shared::identity::NodeId;
 use shoal::shared::protocol::error::ErrorCode;
 use shoal::shared::protocol::scan::SCAN_MAX_ROWS;
 use shoal::shared::scan_lanes::Prefer;
 use shoal::traits::QuerySupport;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -261,12 +263,28 @@ pub struct Session<S: QuerySupport> {
     pinned: Option<Pinned<S>>,
     /// How they are read
     pub reads: Reads,
+    /// The deployed cluster it is a session of, if it was opened by an inventory
+    deployed: Option<Arc<Deployed>>,
+}
+
+/// What an inventory calls the cluster it deployed, and each of its nodes
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Deployed {
+    /// The cluster's name
+    pub name: String,
+    /// Each node's name, by the id it claimed
+    pub nodes: BTreeMap<NodeId, String>,
 }
 
 impl<S: QuerySupport> Clone for Session<S> {
     /// The session as it is now
     fn clone(&self) -> Self {
-        Session { routed: self.routed.clone(), pinned: self.pinned.clone(), reads: self.reads }
+        Session {
+            routed: self.routed.clone(),
+            pinned: self.pinned.clone(),
+            reads: self.reads,
+            deployed: self.deployed.clone(),
+        }
     }
 }
 
@@ -279,7 +297,24 @@ impl<S: QuerySupport> Session<S> {
     /// * `reads` - How its statements are read
     #[must_use]
     pub fn new(shoal: Arc<Shoal<S>>, reads: Reads) -> Self {
-        Session { routed: shoal, pinned: None, reads }
+        Session { routed: shoal, pinned: None, reads, deployed: None }
+    }
+
+    /// This session, with what an inventory calls the cluster it is of
+    ///
+    /// # Arguments
+    ///
+    /// * `deployed` - The names, or none where no inventory was named
+    #[must_use]
+    pub fn of_deployed(mut self, deployed: Option<Deployed>) -> Self {
+        self.deployed = deployed.map(Arc::new);
+        self
+    }
+
+    /// What an inventory calls the cluster this is a session of, if one opened it
+    #[must_use]
+    pub fn deployed(&self) -> Option<&Deployed> {
+        self.deployed.as_deref()
     }
 
     /// A session as the settings say it begins, pinned to a member if they name one

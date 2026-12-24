@@ -180,6 +180,24 @@ actions! {
     PreviousTab, "previous_tab", "Previous tab";
     OpenClusterTab, "open_cluster_tab", "Open a cluster tab";
     OpenLogTab, "open_log_tab", "Open the log";
+    OpenStatsTab, "open_stats_tab", "Open the cluster's figures";
+    NextScreen, "next_screen", "Show the figures' next screen";
+    PreviousScreen, "previous_screen", "Show the figures' previous screen";
+    ShowScreen1, "show_screen_1", "Show the figures' screen 1";
+    ShowScreen2, "show_screen_2", "Show the figures' screen 2";
+    ShowScreen3, "show_screen_3", "Show the figures' screen 3";
+    ShowScreen4, "show_screen_4", "Show the figures' screen 4";
+    ShowScreen5, "show_screen_5", "Show the figures' screen 5";
+    ShowScreen6, "show_screen_6", "Show the figures' screen 6";
+    ShowScreen7, "show_screen_7", "Show the figures' screen 7";
+    ShowScreen8, "show_screen_8", "Show the figures' screen 8";
+    ShowScreen9, "show_screen_9", "Show the figures' screen 9";
+    FillScreen, "fill_screen", "Show the chart on its own, or every one";
+    ShorterWindow, "shorter_window", "Chart a shorter time";
+    LongerWindow, "longer_window", "Chart a longer time";
+    FreezeStats, "freeze_stats", "Freeze the figures, or let them move";
+    StatsHelp, "stats_help", "Explain the figures, or stop";
+    CloseStatsHelp, "close_stats_help", "Close the explanation, or the chart on its own";
     GrowPane, "grow_pane", "Grow the pane";
     ShrinkPane, "shrink_pane", "Shrink the pane";
     Quit, "quit", "Quit";
@@ -244,6 +262,8 @@ pub enum Context {
     Bucket,
     /// The tab shows a cluster
     ClusterTab,
+    /// The tab shows the cluster's figures
+    Stats,
     /// The schema's sidebar is focused, where a character is typed into its filter
     Sidebar,
     /// Anywhere outside the query box and insert mode
@@ -273,6 +293,7 @@ impl Context {
         Context::Grid,
         Context::Bucket,
         Context::ClusterTab,
+        Context::Stats,
         Context::Sidebar,
         Context::Normal,
     ];
@@ -300,6 +321,7 @@ impl Context {
             Context::Grid => "grid",
             Context::Bucket => "bucket",
             Context::ClusterTab => "cluster_tab",
+            Context::Stats => "stats",
             Context::Sidebar => "sidebar",
             Context::Normal => "normal",
         }
@@ -690,6 +712,32 @@ const SHARED: &[PresetBinding] = &[
     (Context::Grid, Action::ClearSelection, &["esc"]),
     (Context::Bucket, Action::ClosePreview, &["esc"]),
     (Context::ClusterTab, Action::ForgetPreview, &["esc"]),
+    // the keys of `shoaladm stats`, whichever the preset, since it is the same view
+    (Context::Stats, Action::NextScreen, &["tab"]),
+    (Context::Stats, Action::PreviousScreen, &["shift-tab"]),
+    (Context::Stats, Action::ShowScreen1, &["1"]),
+    (Context::Stats, Action::ShowScreen2, &["2"]),
+    (Context::Stats, Action::ShowScreen3, &["3"]),
+    (Context::Stats, Action::ShowScreen4, &["4"]),
+    (Context::Stats, Action::ShowScreen5, &["5"]),
+    (Context::Stats, Action::ShowScreen6, &["6"]),
+    (Context::Stats, Action::ShowScreen7, &["7"]),
+    (Context::Stats, Action::ShowScreen8, &["8"]),
+    (Context::Stats, Action::ShowScreen9, &["9"]),
+    (Context::Stats, Action::MoveLeft, &["left", "h"]),
+    (Context::Stats, Action::MoveUp, &["up", "k"]),
+    (Context::Stats, Action::MoveDown, &["down", "j"]),
+    (Context::Stats, Action::MoveRight, &["right", "l"]),
+    (Context::Stats, Action::PageUp, &["pageup"]),
+    (Context::Stats, Action::PageDown, &["pagedown"]),
+    (Context::Stats, Action::GoToStart, &["home"]),
+    (Context::Stats, Action::GoToEnd, &["end"]),
+    (Context::Stats, Action::FillScreen, &["space f"]),
+    (Context::Stats, Action::ShorterWindow, &["[", "-"]),
+    (Context::Stats, Action::LongerWindow, &["]", "+", "="]),
+    (Context::Stats, Action::FreezeStats, &["p"]),
+    (Context::Stats, Action::StatsHelp, &["?", "f1"]),
+    (Context::Stats, Action::CloseStatsHelp, &["esc"]),
     (Context::Sidebar, Action::MoveDown, &["down"]),
     (Context::Sidebar, Action::MoveUp, &["up"]),
     (Context::Sidebar, Action::UnfoldEntry, &["right"]),
@@ -775,6 +823,7 @@ const VIM: &[PresetBinding] = &[
     (Context::Normal, Action::CloseTab, &["-"]),
     (Context::Normal, Action::NextTab, &["g n"]),
     (Context::Normal, Action::PreviousTab, &["g p"]),
+    (Context::Normal, Action::OpenStatsTab, &["space s"]),
     (Context::Normal, Action::Quit, &["q"]),
 ];
 
@@ -839,6 +888,8 @@ const PLAIN: &[PresetBinding] = &[
     (Context::Normal, Action::CloseTab, &["ctrl-w"]),
     (Context::Normal, Action::NextTab, &["ctrl-pagedown"]),
     (Context::Normal, Action::PreviousTab, &["ctrl-pageup"]),
+    // `space s` sorts a bucket here
+    (Context::Normal, Action::OpenStatsTab, &["space S"]),
     (Context::Normal, Action::Quit, &["ctrl-q"]),
 ];
 

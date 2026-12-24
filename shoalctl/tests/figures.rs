@@ -12,20 +12,17 @@ use ratatui::style::Color;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::client::Shoal;
 use shoal::serde_json::{self, Value, json};
-use shoal::shared::identity::NodeId;
-use shoal::shared::protocol::admin::{self, AdminKind, AdminOutcome, AdminRequest, AdminResponse, TopologyFrame};
-use shoal::shared::protocol::handshake::{self, HelloAck, RefusalReason};
-use shoal::shared::protocol::{self, Flags, Header, MessageType};
-use shoal::traits::QuerySupport;
 use shoal::{ShoalSortedTable, ShoalUnsortedTable};
 use shoalctl::AppEvent;
 use shoalctl::app::App;
 use shoalctl::figures::Read;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
+
+mod stats_node;
+
+use stats_node::{Node, id, start};
 
 /// A table with figures
 #[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf)]
@@ -67,26 +64,6 @@ pub struct SizedDb {
     pub posters: Bucket<Posters>,
 }
 
-/// A stub node: what it answers, and what it was asked
-#[derive(Default)]
-struct Node {
-    /// The topology it pushes
-    topology: Option<TopologyFrame>,
-    /// Its answer to a `Stats` read, or none to say nothing
-    stats: Option<Value>,
-    /// How many `Stats` reads it was sent
-    asked: usize,
-}
-
-/// The id of a stub node
-///
-/// # Arguments
-///
-/// * `at` - Which
-fn id(at: u128) -> NodeId {
-    NodeId(Uuid::from_u128(at))
-}
-
 /// The answer of a leader that is the whole cluster
 ///
 /// # Arguments
@@ -104,78 +81,6 @@ fn view(partitions: u64) -> Value {
             }
         }]
     })
-}
-
-/// Accept one connection's handshake, then answer each `Stats` read sent on it
-///
-/// # Arguments
-///
-/// * `sock` - The connection a client opened
-/// * `node` - The node
-async fn serve(mut sock: TcpStream, node: Arc<Mutex<Node>>) -> std::io::Result<()> {
-    let max = protocol::DEFAULT_MAX_FRAME_BYTES;
-    // read the client's hello and accept it, asking nothing of it
-    let mut hello = [0u8; handshake::HANDSHAKE_FRAME_LEN];
-    sock.read_exact(&mut hello).await?;
-    let ack = HelloAck {
-        schema_fingerprint: SizedDbClient::SCHEMA_FINGERPRINT,
-        max_frame_bytes: max,
-        reason: RefusalReason::Accepted,
-        mechanism: None,
-        caps: 0,
-        max_body_log2: 0,
-    };
-    sock.write_all(&ack.frame(max).expect("an ack frame")).await?;
-    let mut head = [0u8; protocol::HEADER_LEN];
-    loop {
-        sock.read_exact(&mut head).await?;
-        let header = Header::decode(&head, max).expect("a frame's header");
-        let mut body = vec![0u8; header.body_len()];
-        sock.read_exact(&mut body).await?;
-        // what it answers is decided under the lock, and written outside it
-        let answer = match header.kind {
-            MessageType::Topology => node.lock().unwrap().topology.as_ref().map(|topology| {
-                (MessageType::Topology, admin::encode_body(&Uuid::nil(), topology).expect("a topology's body"))
-            }),
-            MessageType::Admin => {
-                let (id_bytes, rest) = body.split_at(protocol::QUERY_ID_LEN);
-                let request: AdminRequest = admin::decode_rest(rest).expect("an admin request");
-                assert!(matches!(request.kind, AdminKind::Stats { table: None }), "{:?}", request.kind);
-                let mut node = node.lock().unwrap();
-                node.asked += 1;
-                node.stats.clone().map(|stats| {
-                    let response =
-                        AdminResponse { node: id(1), topology_version: 1, outcome: Ok(AdminOutcome::Read(stats)) };
-                    let asked = Uuid::from_slice(id_bytes).expect("a request's id");
-                    (MessageType::AdminResponse, admin::encode_body(&asked, &response).expect("an answer's body"))
-                })
-            }
-            _ => None,
-        };
-        if let Some((kind, body)) = answer {
-            let header = Header::new(kind, Flags::NONE, body.len(), max).expect("an answer's header");
-            sock.write_all(&[header.encode().as_slice(), &body].concat()).await?;
-        }
-    }
-}
-
-/// Start a stub node, returning it and where it listens
-///
-/// # Arguments
-///
-/// * `node` - The node
-async fn start(node: Node) -> (Arc<Mutex<Node>>, String) {
-    // listen on whatever port the kernel hands out
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("failed to bind a listener");
-    let addr = listener.local_addr().expect("a bound listener has an address").to_string();
-    let node = Arc::new(Mutex::new(node));
-    let serving = node.clone();
-    tokio::spawn(async move {
-        while let Ok((sock, _)) = listener.accept().await {
-            tokio::spawn(serve(sock, serving.clone()));
-        }
-    });
-    (node, addr)
 }
 
 /// A UI outside its query box and the terminal it is drawn on
@@ -257,7 +162,7 @@ impl Screen {
 /// Each entry's line has what it holds at its right and the foot has it whole, and a read that fails leaves them, marked
 #[tokio::test]
 async fn the_sidebar_shows_what_each_entry_holds() {
-    let (_, addr) = start(Node { stats: Some(view(1_234_567)), ..Node::default() }).await;
+    let (_, addr) = start::<SizedDbClient>(Node { stats: Some(view(1_234_567)), ..Node::default() }).await;
     let mut screen = Screen::open(&addr, 120).await;
     screen.toggle();
     assert!(screen.line("reading figures").is_some());
@@ -297,7 +202,7 @@ async fn what_is_not_counted_yet_is_no_zero() {
     let stats = &mut uncounted["members"][0]["stats"];
     stats["tables"][0]["bytes_led"] = json!(0);
     stats["buckets"]["Posters"] = json!({ "objects": 0, "bytes": 0 });
-    let (_, addr) = start(Node { stats: Some(uncounted), ..Node::default() }).await;
+    let (_, addr) = start::<SizedDbClient>(Node { stats: Some(uncounted), ..Node::default() }).await;
     let mut screen = Screen::open(&addr, 120).await;
     screen.toggle();
     screen.until("nothing counted yet").await;
@@ -310,7 +215,7 @@ async fn what_is_not_counted_yet_is_no_zero() {
 /// A sidebar with no room for the figures drops the bytes, then the count, and never any of a name
 #[tokio::test]
 async fn a_narrow_sidebar_keeps_the_names() {
-    let (_, addr) = start(Node { stats: Some(view(1_234_567)), ..Node::default() }).await;
+    let (_, addr) = start::<SizedDbClient>(Node { stats: Some(view(1_234_567)), ..Node::default() }).await;
     let mut seen = Vec::new();
     for width in [120, 70, 40] {
         let mut screen = Screen::open(&addr, width).await;
@@ -324,7 +229,7 @@ async fn a_narrow_sidebar_keeps_the_names() {
 /// Nothing is asked for a sidebar that is hidden, and it is asked again once the sidebar is shown again
 #[tokio::test]
 async fn a_hidden_sidebar_asks_nothing() {
-    let (node, addr) = start(Node { stats: Some(view(7)), ..Node::default() }).await;
+    let (node, addr) = start::<SizedDbClient>(Node { stats: Some(view(7)), ..Node::default() }).await;
     let mut screen = Screen::open(&addr, 120).await;
     let asked = || node.lock().unwrap().asked;
     screen.drawn();
@@ -349,7 +254,7 @@ async fn a_hidden_sidebar_asks_nothing() {
 /// A node that goes silent has the figures marked stale, and is sent no second read while it owes the first
 #[tokio::test]
 async fn a_silent_node_is_waited_for() {
-    let (node, addr) = start(Node::default()).await;
+    let (node, addr) = start::<SizedDbClient>(Node::default()).await;
     let mut screen = Screen::open(&addr, 120).await;
     screen.toggle();
     screen.until("no figures: no answer in 10s").await;
@@ -360,12 +265,12 @@ async fn a_silent_node_is_waited_for() {
 /// A UI on a node that does not lead shows the leader's figures, read over the client's own connections
 #[tokio::test]
 async fn the_leader_is_asked_when_the_node_reached_does_not_lead() {
-    let (leader, leads) = start(Node { stats: Some(view(41)), ..Node::default() }).await;
+    let (leader, leads) = start::<SizedDbClient>(Node { stats: Some(view(41)), ..Node::default() }).await;
     // the follower has its own figures alone, and names the leader by its id
     let mut own = view(3);
     own["source"] = json!("local");
     own["answered_by"] = json!(id(2));
-    let (follower, addr) = start(Node { stats: Some(own), ..Node::default() }).await;
+    let (follower, addr) = start::<SizedDbClient>(Node { stats: Some(own), ..Node::default() }).await;
     let member = |at: u128, client: &str| {
         json!({
             "node": id(at), "client": client, "data": client, "control": client, "shards": 1, "role": "voter",

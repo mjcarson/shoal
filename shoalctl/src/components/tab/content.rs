@@ -113,6 +113,11 @@ impl TabContent {
                 log.draw(frame, area, self.border, tab.scroll_x);
                 return;
             }
+            // nor does a stats tab
+            if let Some(stats) = &mut tab.stats {
+                stats.draw(frame, area, self.border);
+                return;
+            }
             // a previewed write is drawn over whatever is shown, which comes back once it is sent or forgotten
             if let Some(write) = &tab.preview {
                 self.render_preview(frame, area, write);

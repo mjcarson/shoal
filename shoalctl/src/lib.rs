@@ -288,6 +288,13 @@ pub enum AppEvent<S: QuerySupport> {
         /// The sums, or why there are none
         read: Result<figures::Read, String>,
     },
+    /// A stats tab's figures were read again, or why they could not be
+    Stats {
+        /// The tab
+        tab_id: Uuid,
+        /// The answer, or why there is none
+        answer: Result<shoaladm::cluster::StatsModel, String>,
+    },
     /// A cluster tab's frames polled again, or why they could not be
     /// ([F50](../../docs/src/features/cluster-operations.md))
     ClusterFrame {

@@ -42,7 +42,7 @@ pub enum Series {
 }
 
 /// Every sample the view has taken, by metric and line
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct History {
     /// When the first sample was taken, which every point is placed after
     started: Option<Instant>,
