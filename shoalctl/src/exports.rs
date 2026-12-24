@@ -174,7 +174,7 @@ impl Field {
 ///
 /// * `text` - The value
 /// * `out` - Where to
-fn csv_value(text: &str, out: &mut Vec<u8>) {
+pub(crate) fn csv_value(text: &str, out: &mut Vec<u8>) {
     // nothing at all is a null, so text that is empty is told from it by its quotes
     if !text.is_empty() && !text.contains([',', '"', '\n', '\r']) {
         out.extend_from_slice(text.as_bytes());
@@ -339,7 +339,7 @@ impl<S: QuerySupport> Source<S> {
     /// When it no longer parses, or is a write or a script.
     pub fn again(statement: &str) -> Result<Self, String> {
         match Statement::parse(statement) {
-            Ok(Statement::Write(..) | Statement::Source(_)) => {
+            Ok(Statement::Write(..) | Statement::Source(_) | Statement::Import(_)) => {
                 Err("a write or a script is never run again to export what it answered".to_owned())
             }
             Ok(statement) => Ok(Source::Again(statement)),

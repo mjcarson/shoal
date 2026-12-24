@@ -3,83 +3,24 @@
 //! A command's streams and its status are a process's, so those tests run themselves again as a child that is one, over a stub node
 //! in the parent. The same is done on a node in `examples/tmdb_dataset/tests/shoalctl_scripts.rs`.
 
+mod command;
 mod films;
 mod shelf;
 
-use clap::Parser;
+use command::{command, shoalctl};
 use crossterm::event::{Event, KeyCode, KeyModifiers, MouseEvent, MouseEventKind};
 use films::{EditDbClient, Film, PATIENCE, QUIET, Session, film};
 use shoal::client::Shoal;
 use shoalctl::AppEvent;
 use shoalctl::app::App;
-use shoalctl::cli::{self, Cli};
 use shoalctl::guard::Access;
 use shoalctl::history::{History, HistoryCap, How, Place};
 use shoalctl::keymap::Action;
 use shoalctl::script::{self, Failure, Halt, Output, Script, Shown};
 use shoalctl::settings::Settings;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use tempfile::TempDir;
 use tokio::sync::{Semaphore, watch};
-
-/// Set in the child a test runs itself again as, to the arguments of the command it is
-const CHILD: &str = "SHOALCTL_SCRIPT_CHILD";
-
-/// What the child writes before the command begins, since the test harness writes to stdout too
-const BEGINS: &str = "=== the command begins ===\n";
-
-/// What parts one argument from the next
-const PART: &str = "\u{1f}";
-
-/// What a command came to
-struct Came {
-    /// Its exit status
-    status: Option<i32>,
-    /// What it wrote to stdout
-    stdout: String,
-    /// What it wrote to stderr
-    stderr: String,
-}
-
-/// Be the command, if this is the child
-async fn command() {
-    let Ok(args) = std::env::var(CHILD) else { return };
-    let cli = Cli::parse_from(std::iter::once("shoalctl").chain(args.split(PART)));
-    print!("{BEGINS}");
-    std::io::Write::flush(&mut std::io::stdout()).expect("stdout is open");
-    cli::run::<EditDbClient>(&cli.project, cli.tui).await.expect("it ran");
-    // the harness is given no chance to say that the test passed
-    std::process::exit(0);
-}
-
-/// Run a test of this file again as a command
-///
-/// # Arguments
-///
-/// * `test` - The test
-/// * `addr` - The node to connect to
-/// * `args` - The command's arguments
-/// * `stdin` - What it is given on stdin
-async fn shoalctl(test: &str, addr: &str, args: &[&str], stdin: &str) -> Came {
-    let home = TempDir::new().expect("a directory");
-    let given = home.path().join("stdin");
-    std::fs::write(&given, stdin).expect("a file");
-    let args = [&["--addr", addr], args].concat().join(PART);
-    let mut child = Command::new(std::env::current_exe().expect("this program"));
-    child
-        .args(["--exact", test, "--nocapture", "--test-threads", "1"])
-        .env(CHILD, args)
-        // a config or a history of the user's own is none of the test's
-        .envs(["XDG_STATE_HOME", "XDG_CONFIG_HOME", "HOME"].map(|name| (name, home.path())))
-        .stdin(Stdio::from(std::fs::File::open(&given).expect("the file")));
-    // the node is this process's, so waiting for the child must not hold a thread of the runtime
-    let ran = tokio::task::spawn_blocking(move || child.output()).await.expect("no panic").expect("it ran");
-    let stdout = String::from_utf8(ran.stdout).expect("text");
-    let stderr = String::from_utf8(ran.stderr).expect("text");
-    let (_, stdout) = stdout.split_once(BEGINS).unwrap_or_else(|| panic!("it never began: {stdout}{stderr}"));
-    Came { status: ran.status.code(), stdout: stdout.to_owned(), stderr }
-}
 
 /// An `INSERT` of a film
 ///
@@ -235,7 +176,7 @@ async fn a_scan_is_written_whole() {
     let screen = shelf::Screen::over(12_500).await;
     let shoal = Shoal::<shelf::ShelfDbClient>::new(&screen.addr).await.expect("failed to connect");
     let texts = [("-e".to_owned(), "SCAN Book; SCAN COUNT(*) FROM Book".to_owned())];
-    let script = Script::parse::<shelf::ShelfDbClient>(&texts).expect("it parses");
+    let script = Script::parse::<shelf::ShelfDbClient>(&texts, false).expect("it parses");
     let (_asks, stop) = watch::channel(false);
     let mut kept = Kept::default();
     assert_eq!(script::run(&shoal, &script, Shown::Ndjson, &mut kept, stop.clone()).await, Ok(()));
@@ -257,7 +198,7 @@ async fn a_scan_is_written_whole() {
 #[test]
 fn a_script_runs_no_other() {
     let texts = [("a.shql".to_owned(), "\nSOURCE b.shql;".to_owned())];
-    let Failure { line, why, .. } = Script::parse::<EditDbClient>(&texts).expect_err("it was taken");
+    let Failure { line, why, .. } = Script::parse::<EditDbClient>(&texts, false).expect_err("it was taken");
     assert!(line == 2 && why.contains("cannot run another"), "{line}: {why}");
 }
 

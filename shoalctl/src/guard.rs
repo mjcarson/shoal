@@ -89,6 +89,8 @@ pub enum WriteKind {
     Operation,
     /// A script that holds any write
     Script,
+    /// A file's rows inserted
+    Import,
 }
 
 impl WriteKind {
@@ -101,6 +103,7 @@ impl WriteKind {
         WriteKind::DeleteObject,
         WriteKind::Operation,
         WriteKind::Script,
+        WriteKind::Import,
     ];
 
     /// What a statement of SHQL's writes is
@@ -128,6 +131,7 @@ impl WriteKind {
             WriteKind::DeleteObject => "object delete",
             WriteKind::Operation => "operation",
             WriteKind::Script => "script",
+            WriteKind::Import => "import",
         }
     }
 }

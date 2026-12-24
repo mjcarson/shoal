@@ -88,6 +88,8 @@ pub struct Settings {
     pub log_level: LogLevel,
     /// How many of the queries run are kept
     pub history: HistoryCap,
+    /// Whether an import skips the rows it cannot read, which only an argument says
+    pub skip_bad_rows: bool,
 }
 
 /// The settings a config file gives, for every cluster and for each it names
@@ -176,6 +178,17 @@ impl Settings {
         self
     }
 
+    /// These settings, an import skipping the rows it cannot read if `--skip-bad-rows` was given
+    ///
+    /// # Arguments
+    ///
+    /// * `skip` - Whether it was
+    #[must_use]
+    pub fn skip_bad_rows(mut self, skip: bool) -> Self {
+        self.skip_bad_rows = skip;
+        self
+    }
+
     /// Resolve every setting from the layers that may give it
     ///
     /// # Arguments
@@ -220,6 +233,8 @@ impl Settings {
             access,
             log_level: log_level.unwrap_or_default(),
             history: history.unwrap_or_default(),
+            // no config says this, since a file's bad rows are for whoever imports it to judge
+            skip_bad_rows: false,
         })
     }
 }

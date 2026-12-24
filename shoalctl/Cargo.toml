@@ -22,8 +22,8 @@ clap = { version = "4.2", features = ["derive"] }
 # the `shoalctl` section of the config file, and a user's own keys in it
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
-# judges whether an object being previewed is JSON
-serde_json = "1"
+# judges whether an object being previewed is JSON, and keeps the values of a file being imported as they were written
+serde_json = { version = "1", features = ["raw_value"] }
 # an object's image drawn in the terminal (X45). the drawing crate's default features link libchafa, a C library an
 # operator would have to install, and the decoder's bring one for every format there is
 ratatui-image = { version = "=12.0.0", default-features = false, features = ["crossterm"] }

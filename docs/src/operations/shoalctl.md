@@ -45,6 +45,7 @@ generate | shoalctl --format ndjson -f - | jq .title
 | `-e`, `--execute <STATEMENTS>` | Runs these, a `;` between each. It may be given more than once |
 | `-f`, `--file <FILE>` | Runs a file's, or stdin's for `-`. Not with `-e` |
 | `--format <FORMAT>` | `table`, `csv`, `json` or `ndjson`. If not given, a table to a terminal and CSV to anything else |
+| `--skip-bad-rows` | An [`IMPORT`](#importing-rows) sends the rows it can read, rather than refusing the file. It holds in the UI too |
 
 - **Every statement is parsed before any is sent**, and before a node is connected to. A mistyped word on the last line refuses the file,
   naming that line, with nothing written.
@@ -65,6 +66,9 @@ generate | shoalctl --format ndjson -f - | jq .title
 - **A write is sent with no preview**, since naming it is what a second `Enter` is. A [read-only session](#a-session-that-may-not-write)
   refuses a script that holds any write, before any of it is sent.
 - **`--` begins a comment** that runs to the end of its line, outside a string. That is a script's alone: [SHQL](../api/shql.md) has none.
+
+- **An [`IMPORT`](#importing-rows) is a statement here too.** Its file is read with the script, so one that cannot be imported refuses the
+  script before anything is sent. One of whose rows a node refused any fails, once every row was tried.
 
 `SOURCE <file>` runs such a file [in the UI](#running-a-file-in-the-ui).
 
@@ -481,7 +485,7 @@ What the UI writes ~~today is a cluster tab's operations~~ is a cluster tab's op
 [F172](../features/shql-writes.md), the query box's [`INSERT`, `UPDATE` and `DELETE`](#writing-rows), a [cell's
 edits](#editing-a-cell), whose cells do not open in a read-only session, and [a row's insert and
 deletes](#inserting-and-deleting-rows), whose form does not open in one either, and the [upload](#uploading-objects) and
-[delete](#deleting-objects) of a bucket's objects, and a [script](#running-a-script) that holds any write, refused whole. Every operation that is previewed is refused, `backup` and
+[delete](#deleting-objects) of a bucket's objects, and a [script](#running-a-script) that holds any write, refused whole, and an [import](#importing-rows). Every operation that is previewed is refused, `backup` and
 `repair <table> verify` among them. `status`, `grants`, `pools`, `devices`, `buckets` and `help` still answer.
 
 **Every write is previewed on the first `Enter` and sent on the second.** One edited since is another write, and is
@@ -1005,7 +1009,7 @@ word, `~` for the home directory, or is quoted as a string is. It is shoalctl's 
   ([`Transcript`](code:shoalctl/src/script.rs::Transcript)). It follows its end until it is scrolled up.
 - **It stops at the first statement that fails**, which the error box names by its line.
 - **`Ctrl-c` stops it** in the middle of a read, or once the write it is at is answered. Nothing after that is sent.
-- **A script holds no `SOURCE`**, so none can run itself.
+- **A script holds no `SOURCE`**, so none can run itself. It may hold an [`IMPORT`](#importing-rows), whose preview says what the file has.
 
 It is one query of the [history](#the-query-history), and may be [saved](#saved-queries) under a name.
 
@@ -1252,6 +1256,65 @@ CSV begins with a line of the columns' names. JSON is one array with a row a lin
 the second time.
 
 A hundred thousand movies, 49.2 MiB as NDJSON, took 3.6 s (jove, 2026-12-24, two runs by hand, the node and the UI in one debug build).
+
+An [`IMPORT`](#importing-rows) reads any of the three back.
+
+### Importing rows
+
+Since 2026-12-24 `IMPORT` inserts the rows of a file, in the query box, in `-e` and `-f`, and in a file that is
+[`SOURCE`d](#running-a-file-in-the-ui) ([`imports::run`](code:shoalctl/src/imports.rs::run)). It is shoalctl's own statement and never
+reaches a node:
+
+```text
+IMPORT ./movies.csv INTO Movie
+IMPORT '/data/it''s new.ndjson' INTO Movie IF NOT EXISTS
+```
+
+A row takes the place of the one with its key, as an `INSERT` does. With `IF NOT EXISTS` it is refused instead. The path is quoted as a
+string is, or is all there is up to the last `INTO`. **Its extension is the format**: `.csv`, `.json` holding one array of objects, and
+`.ndjson` or `.jsonl`. A CSV file's first line names its columns, in any order, and each JSON object names its own.
+
+**The whole file is read before any of it is sent.** These refuse it, naming the line:
+
+- a column that is no field of the table or comes twice, and a field left out that is not optional;
+- CSV or JSON that is broken, or text that is not UTF-8;
+- **a row whose value is not one of its field's type.** The first three are named and the rest counted. With `--skip-bad-rows` the other
+  rows are sent, and these go to the refused file. It lifts nothing else on this list.
+
+In the query box the first `Enter` reads the file and previews what it holds, and the second sends it. A file that has changed since, by its length or
+when it was written, is refused.
+
+What a CSV value is read as:
+
+| Value | Read as |
+| --- | --- |
+| Nothing between the commas | No value for an optional field, and an empty string for a string that is not |
+| `""` | An empty string |
+| Anything, for a string | Its text as it is, `1917` and `[Rec]` too |
+| Anything, for any other type | JSON, such as a number, `true` or a list, or else a string, as a date or a UUID is written |
+
+**Rows are sent in bundles of 100, with 32 in flight.** A bundle ends at 1 MiB of the file too, and at most 64 MiB is in flight. The title
+says how many rows are done, of how many, and how many a second. Two rows of one key are never in flight together, so the later in the file is the one that stays.
+(One key spelled two ways is found where only case and punctuation differ. A time written in two offsets is not.)
+
+What becomes of a row that does not land:
+
+| Its answer | What is done |
+| --- | --- |
+| It was refused, as by `IF NOT EXISTS`, or is too large | It goes to the refused file, and the import goes on |
+| The node did not run it: it was shedding, had no leader or no quorum | It is sent again, for up to 30 s |
+| Nobody knows: the connection was lost, or the write timed out | It is sent again where rows replace, which is safe. With `IF NOT EXISTS` a second try could be refused for the first's row, so it goes to the refused file as one that *may have been inserted*, and the import stops |
+| Anything else, such as no [grant](../features/authorization.md) | It goes to the refused file, and the import stops |
+
+**The refused file is beside the source**, `movies.refused.csv` for `movies.csv`, or `movies.refused-2.csv` if that is there. It has the source's
+format and columns and one more, `refusal`, with the line each row was on and why. `IMPORT` passes over that column, so the file is put right and imported
+as it is. It is written as rows are refused, so an import that stops leaves it. (In a table with a field named `refusal` the column is `refusal (2)`.)
+
+**An import that stops says where**: how many rows landed, and the line of the first that was not sent. `Ctrl-c` stops one once the
+bundles in flight are answered.
+
+A hundred thousand keyword rows took 3.0 s to be checked and imported, 0.4 s of it the check (jove, 2026-12-24, the median of three runs,
+the node and shoalctl both debug builds). With 8 bundles in flight it took as long.
 
 ### A row shown whole
 
@@ -1871,7 +1934,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes
@@ -1924,7 +1987,9 @@ rows.
 - [A histogram](#a-columns-histogram) puts only numbers in buckets: a time is drawn by its most common values, as a string is. Its bars
   are linear, with no logarithmic scale for a column whose values are mostly in one bucket.
 - [An export](#exporting-rows) of a scan is no snapshot: a row written while it runs may be in it or not. A count by group is held whole
-  while it is folded, as it is on the screen. An ordered scan's has no percent. Nothing reads such a file back in.
+  while it is folded, as it is on the screen. An ordered scan's has no percent. ~~Nothing reads such a file back in.~~ An [import](#importing-rows) does.
+- [An import](#importing-rows) is no transaction: what landed stays, whatever ends it. Its pace is fixed, and does not follow the cluster's load. It
+  reads a file twice, so it takes none from stdin. It writes a bucket's tables no more than an `INSERT` does. Closing its tab stops it.
 - [A download](#downloading-objects) is one task, so its checksums take one core at most. Its files are not synced to disk
   before it says they are done, and a shoalctl that is killed leaves its `.part` files. An object's content type, metadata and
   times are not kept with its file.

@@ -222,7 +222,7 @@ fn a_read_only_session_refuses_every_write_by_name() {
     // each is told from the others
     let names: std::collections::HashSet<_> =
         WriteKind::ALL.iter().map(|kind| kind.name()).collect();
-    assert_eq!(names.len(), 7);
+    assert_eq!(names.len(), 8);
 }
 
 /// A write is sent on the second entry of the one previewed, and never one that was not shown

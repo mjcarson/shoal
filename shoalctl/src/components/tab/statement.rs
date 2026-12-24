@@ -10,6 +10,7 @@ use shoal::traits::QuerySupport;
 use std::path::PathBuf;
 
 use super::typed::path_typed;
+use crate::imports::Import;
 
 /// A statement that a schema can be asked
 pub enum Statement<S: QuerySupport> {
@@ -26,6 +27,8 @@ pub enum Statement<S: QuerySupport> {
     Get(S::QueryKinds),
     /// A `SOURCE` of a file of statements, which is shoalctl's own and no node's
     Source(PathBuf),
+    /// An `IMPORT` of a file's rows, which is shoalctl's own too
+    Import(Import),
 }
 
 /// The word a statement that runs a file begins with
@@ -100,6 +103,9 @@ impl<S: QuerySupport> Statement<S> {
         }
         if let Some(path) = sourced(query) {
             return path.map(Statement::Source);
+        }
+        if let Some(import) = Import::parse::<S>(query) {
+            return import.map(Statement::Import);
         }
         S::parse(query).map(Statement::Get)
     }

@@ -38,6 +38,7 @@ use crate::exports::{Export, Field, Source};
 use crate::guard::{self, Access, Step, WriteKind};
 use crate::history::{self, Ended, History, How};
 use crate::images::{Drawn, Images};
+use crate::imports::Import;
 use crate::keymap::Action;
 use crate::log::LogLines;
 use crate::script::{self, Halt, Script, Shown, Transcript};
@@ -1758,6 +1759,10 @@ impl<S: QuerySupport> Tab<S> {
             Some(WriteKind::Script) => {
                 format!("{what} was cancelled{after}: the statement it was at may still be applied, and none after it is sent")
             }
+            // its end is said under this once those are answered
+            Some(WriteKind::Import) => {
+                format!("{what} was cancelled{after}: the rows already sent are waited for, and none after them is sent")
+            }
             Some(kind) => format!("stopped waiting{after}: the {} may still be applied", kind.name()),
             None => format!("{what} was cancelled{after}"),
         };
@@ -2088,7 +2093,9 @@ impl<S: QuerySupport> Tab<S> {
                 let sending = self.sending().filter(|_| self.scan.since.is_none()).map(|(_, said)| said);
                 let paging = match self.browser {
                     Some(_) => "reading the listing...",
-                    None if let Some(ran) = &self.ran_script => &format!("running {}...", ran.name),
+                    None if let Some(ran) = &self.ran_script => {
+                        &ran.transcript.importing().unwrap_or_else(|| format!("running {}...", ran.name))
+                    }
                     // an aggregate is waited for to its end, and not a page at a time
                     None if self.scan.totals => "reading the table...",
                     None => "reading the next page...",
@@ -2993,11 +3000,13 @@ where
     /// * `shoal` - The client to send through
     /// * `app_tx` - Where the answer goes
     /// * `access` - Whether the session may write
+    /// * `skip_bad_rows` - Whether an import skips the rows it cannot read
     pub fn submit_query(
         &mut self,
         shoal: &Arc<Shoal<S>>,
         app_tx: &AsyncSender<AppEvent<S>>,
         access: &Access,
+        skip_bad_rows: bool,
     ) where
         S: 'static,
         S::QueryKinds: Send,
@@ -3096,7 +3105,8 @@ where
                 self.scan.task = Some(tasks::spawn(pages, self.lost_pages(app_tx)));
             }
             // a file is read, and then run at once if nothing in it writes
-            Statement::Source(path) => self.submit_source(path, shoal, app_tx, access),
+            Statement::Source(path) => self.submit_source(path, shoal, app_tx, access, skip_bad_rows),
+            Statement::Import(import) => self.submit_import(import, shoal, app_tx, access, skip_bad_rows),
             Statement::Get(query) => {
                 // run it off the loop, which draws and takes keys meanwhile
                 let table = S::query_table_name(&query).to_string();
@@ -3166,12 +3176,14 @@ where
     /// * `shoal` - The client to run it through
     /// * `app_tx` - Where the file's statements, or what came of them, go
     /// * `access` - Whether the session may write
+    /// * `skip_bad_rows` - Whether an import in it skips the rows it cannot read
     fn submit_source(
         &mut self,
         path: PathBuf,
         shoal: &Arc<Shoal<S>>,
         app_tx: &AsyncSender<AppEvent<S>>,
         access: &Access,
+        skip_bad_rows: bool,
     ) where
         S: 'static,
         S::QueryKinds: Send,
@@ -3183,6 +3195,62 @@ where
             return;
         }
         let name = path.display().to_string();
+        let place = name.clone();
+        self.read_script(name, app_tx, move || {
+            let text = std::fs::read_to_string(&path).map_err(|error| format!("{place}: {error}"))?;
+            Script::parse::<S>(&[(place, text)], skip_bad_rows).map_err(|failure| failure.to_string())
+        });
+    }
+
+    /// Take an `IMPORT`: send the rows that were previewed, or read the file it names
+    ///
+    /// # Arguments
+    ///
+    /// * `import` - What it was read as
+    /// * `shoal` - The client to send them through
+    /// * `app_tx` - Where what the file holds, or what came of it, goes
+    /// * `access` - Whether the session may write
+    /// * `skip_bad_rows` - Whether it skips the rows it cannot read
+    fn submit_import(
+        &mut self,
+        import: Import,
+        shoal: &Arc<Shoal<S>>,
+        app_tx: &AsyncSender<AppEvent<S>>,
+        access: &Access,
+        skip_bad_rows: bool,
+    ) where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+    {
+        // one that would be refused is not read first, which may take long
+        if let Err(refused) = access.check(WriteKind::Import) {
+            self.error = Some(QueryError::plain(refused.to_string()));
+            return;
+        }
+        // its file is not read again to be sent unless it is the one that was previewed
+        if let Some(sourced) = self.script_preview.clone().filter(|sourced| sourced.query == self.query) {
+            self.enter_script(sourced, shoal, app_tx, access);
+            return;
+        }
+        let (name, query) = (import.path.display().to_string(), self.query.clone());
+        self.read_script(name, app_tx, move || Script::of_import::<S>(&query, &import, skip_bad_rows));
+    }
+
+    /// Read a script where a long file holds up nothing, and post what it holds
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The file, as it is named to the user
+    /// * `app_tx` - Where the script, or why there is none, goes
+    /// * `read` - What reads it
+    fn read_script<R>(&mut self, name: String, app_tx: &AsyncSender<AppEvent<S>>, read: R)
+    where
+        S: 'static,
+        S::QueryKinds: Send,
+        S::ResponseKinds: Send,
+        R: FnOnce() -> Result<Script, String> + Send + 'static,
+    {
         self.wait(format!("reading {name}..."));
         // what posts its statements, or why there are none
         let (tab_id, alive, app_tx) = (self.id, self.scan.alive.clone(), app_tx.clone());
@@ -3192,10 +3260,8 @@ where
         };
         let (answered, query) = (post.clone(), self.query.clone());
         let reading = async move {
-            let read = match tokio::fs::read_to_string(&path).await {
-                Ok(text) => Script::parse::<S>(&[(name.clone(), text)]).map_err(|failure| failure.to_string()),
-                Err(error) => Err(format!("{name}: {error}")),
-            };
+            let read = tokio::task::spawn_blocking(read).await;
+            let read = read.unwrap_or_else(|error| Err(format!("{name}: shoalctl failed reading it: {error}")));
             answered(read.map(|script| Sourced { query, name, script: Arc::new(script) })).await;
         };
         self.scan.task = Some(tasks::spawn(reading, move |said| post(Err(said))));
@@ -3254,7 +3320,7 @@ where
         S::QueryKinds: Send,
         S::ResponseKinds: Send,
     {
-        match guard::enter(access, WriteKind::Script, &mut self.script_preview, sourced) {
+        match guard::enter(access, sourced.script.kind(), &mut self.script_preview, sourced) {
             Ok(Step::Send(sourced)) => self.start_script(sourced, shoal, app_tx),
             Ok(Step::Previewed) => {
                 self.error = None;
@@ -3285,7 +3351,7 @@ where
         self.grid = None;
         self.browser = None;
         self.export_prompt = None;
-        self.writing = (script.writes() > 0).then_some(WriteKind::Script);
+        self.writing = (script.writes() > 0).then_some(script.kind());
         self.begin_run();
         let transcript = Transcript::default();
         self.ran_script = Some(Ran { name, transcript: transcript.clone(), running: true });
@@ -3301,6 +3367,8 @@ where
         let running = async move {
             let ran = script::run(&shoal, &script, Shown::Table, &mut out, stop).await;
             answered(match ran {
+                // the one statement there is needs no place in a file
+                Err(Halt::Failed(failure)) if script.kind() == WriteKind::Import => Err(failure.why),
                 Err(Halt::Failed(failure)) => Err(failure.to_string()),
                 // one that was stopped is no longer this tab's, and a transcript is never closed
                 Ok(()) | Err(Halt::Stopped | Halt::Closed) => Ok(()),

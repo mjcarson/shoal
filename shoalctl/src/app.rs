@@ -105,7 +105,7 @@ pub(crate) fn outcome(kind: WriteKind, table: &str) -> String {
         WriteKind::Update => format!("updated one row of {table}"),
         WriteKind::Delete => format!("deleted one row of {table}"),
         // no other write is of one row
-        WriteKind::Upload | WriteKind::DeleteObject | WriteKind::Operation | WriteKind::Script => {
+        WriteKind::Upload | WriteKind::DeleteObject | WriteKind::Operation | WriteKind::Script | WriteKind::Import => {
             format!("the {} was done", kind.name())
         }
     }
@@ -187,6 +187,8 @@ pub struct App<S: QuerySupport + Send + Sync> {
     keymap: Keymap,
     /// Whether the session may write
     access: Access,
+    /// Whether an import skips the rows it cannot read
+    skip_bad_rows: bool,
     /// The lines the log tab shows
     log: LogLines,
     /// The queries run
@@ -294,7 +296,7 @@ where
     /// * `settings` - The user's settings
     pub fn with_settings(shoal: Arc<Shoal<S>>, settings: Settings) -> Self {
         // the log and the history are opened by whoever opens the UI, as these say
-        let Settings { keymap, access, log_level: _, history: _ } = settings;
+        let Settings { keymap, access, log_level: _, history: _, skip_bad_rows } = settings;
         // create the channel for app events we need to handle
         let (app_tx, app_rx) = kanal::unbounded_async::<AppEvent<S>>();
         // create the initial tab state so we can grab the first tab's UUID
@@ -333,6 +335,7 @@ where
             completion_menu: CompletionMenu::new(),
             keymap,
             access,
+            skip_bad_rows,
             log: LogLines::default(),
             history: History::default(),
             files: Files::default(),
@@ -1209,7 +1212,7 @@ where
     /// Submit what the active tab's query box holds
     fn submit(&mut self) {
         if let Some(tab) = self.tabs.get_active_mut() {
-            tab.submit_query(&self.shoal, &self.app_tx, &self.access);
+            tab.submit_query(&self.shoal, &self.app_tx, &self.access, self.skip_bad_rows);
         }
         self.remember();
     }

@@ -13,6 +13,9 @@
 //! **A write that was sent is waited for.** A stop is taken between statements and while one reads, never while one writes, so what
 //! became of each write is known.
 //!
+//! **An `IMPORT`'s file is read whole with the statements**, so one that cannot be imported refuses the script before any of it is
+//! sent.
+//!
 //! **A script that writes is held to the session's [`Access`](crate::guard::Access) by whoever runs it**, as a whole and before any of
 //! it is sent.
 
@@ -20,7 +23,7 @@ use rkyv::Archive;
 use shoal::client::Shoal;
 use shoal::shared::queries::parser::{ParsedSelect, ParsedWrite};
 use shoal::traits::QuerySupport;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::io::{ErrorKind, Write};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -31,6 +34,7 @@ use crate::app::{outcome, write_failure};
 use crate::components::{Grid, QueryError, Statement};
 use crate::exports::{Field, Format, RowWriter};
 use crate::guard::WriteKind;
+use crate::imports::{self, Checked, Import, Progress};
 use crate::reads::{ROWS_AT_ONCE, RowSink, read_get, read_pages};
 use crate::table::TableWriter;
 
@@ -75,13 +79,15 @@ impl Piece {
     ///
     /// # Errors
     ///
-    /// When it does not parse against the schema, or is a `SOURCE`. Otherwise this is whether it writes.
-    fn check<S: QuerySupport>(&self) -> Result<bool, Failure> {
+    /// When it does not parse against the schema, or is a `SOURCE`.
+    fn check<S: QuerySupport>(&self) -> Result<Does, Failure> {
         match Statement::<S>::parse(&self.text) {
             Ok(Statement::Source(_)) => {
                 Err(self.failed(self.line, "a script cannot run another: SOURCE is only for the query box".to_owned()))
             }
-            Ok(statement) => Ok(matches!(statement, Statement::Write(..))),
+            Ok(Statement::Import(import)) => Ok(Does::Import(import)),
+            Ok(Statement::Write(..)) => Ok(Does::Write),
+            Ok(_) => Ok(Does::Read),
             Err(error) => {
                 // what is wrong may be lines below where the statement begins
                 let before = &self.text.as_bytes()[..error.start.min(self.text.len())];
@@ -90,6 +96,16 @@ impl Piece {
             }
         }
     }
+}
+
+/// What a statement of a script does
+enum Does {
+    /// It reads
+    Read,
+    /// It writes a row
+    Write,
+    /// It imports a file, which is yet to be looked at
+    Import(Import),
 }
 
 /// A statement of a script that failed, and why
@@ -169,6 +185,8 @@ pub struct Script {
     pieces: Vec<Piece>,
     /// How many of them write
     writes: usize,
+    /// The files of those that import one, by the statement's place among them
+    imports: BTreeMap<usize, Checked>,
 }
 
 impl Script {
@@ -177,18 +195,61 @@ impl Script {
     /// # Arguments
     ///
     /// * `texts` - Where each text came from, and the text
+    /// * `skip_bad_rows` - Whether an import skips the rows it cannot read
     ///
     /// # Errors
     ///
-    /// The first statement that does not parse, or that no script may hold.
-    pub fn parse<S: QuerySupport>(texts: &[(String, String)]) -> Result<Self, Failure> {
+    /// The first statement that does not parse, that no script may hold, or whose file cannot be imported.
+    pub fn parse<S: QuerySupport>(texts: &[(String, String)], skip_bad_rows: bool) -> Result<Self, Failure> {
         let pieces: Vec<Piece> =
             texts.iter().flat_map(|(place, text)| split(&Arc::from(place.as_str()), text)).collect();
-        let mut writes = 0;
-        for piece in &pieces {
-            writes += usize::from(piece.check::<S>()?);
+        // every statement is parsed before a file is read, which may take long
+        let does = pieces.iter().map(Piece::check::<S>).collect::<Result<Vec<_>, _>>()?;
+        let (mut writes, mut files) = (0, BTreeMap::new());
+        for (at, (piece, does)) in pieces.iter().zip(does).enumerate() {
+            writes += usize::from(!matches!(does, Does::Read));
+            if let Does::Import(import) = does {
+                let checked = imports::check::<S>(&import, skip_bad_rows);
+                files.insert(at, checked.map_err(|why| piece.failed(piece.line, why))?);
+            }
         }
-        Ok(Script { pieces, writes })
+        Ok(Script { pieces, writes, imports: files })
+    }
+
+    /// The script of one `IMPORT`, as the query box runs it
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The statement
+    /// * `import` - What it was read as
+    /// * `skip_bad_rows` - Whether it skips the rows it cannot read
+    ///
+    /// # Errors
+    ///
+    /// Why its file cannot be imported.
+    pub fn of_import<S: QuerySupport>(query: &str, import: &Import, skip_bad_rows: bool) -> Result<Self, String> {
+        let checked = imports::check::<S>(import, skip_bad_rows)?;
+        let piece = Piece { place: Arc::from("IMPORT"), line: 1, text: query.trim().to_owned() };
+        Ok(Script { pieces: vec![piece], writes: 1, imports: BTreeMap::from([(0, checked)]) })
+    }
+
+    /// What it is as a write: an import where that is all it is
+    #[must_use]
+    pub fn kind(&self) -> WriteKind {
+        match (self.pieces.len(), self.imports.len()) {
+            (1, 1) => WriteKind::Import,
+            _ => WriteKind::Script,
+        }
+    }
+
+    /// The file that one of its statements imports, if it does
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The statement's place among them
+    #[must_use]
+    pub fn import(&self, at: usize) -> Option<&Checked> {
+        self.imports.get(&at)
     }
 
     /// Its statements, in the order they run
@@ -251,6 +312,13 @@ pub trait Output: Send {
     ///
     /// * `said` - What it did
     fn note(&mut self, said: &str);
+
+    /// Hear that an import begins, and where to read how far it has got
+    ///
+    /// # Arguments
+    ///
+    /// * `progress` - How far it has got
+    fn importing(&mut self, _progress: Arc<Progress>) {}
 }
 
 /// The process's own streams: results on stdout, and everything else on stderr
@@ -296,6 +364,8 @@ struct Lines {
     dropped: usize,
     /// Whether there is anything to take
     changed: bool,
+    /// How far the import it is at has got, if it is at one
+    import: Option<Arc<Progress>>,
 }
 
 /// What a script came to so far as one text, its latest [`TRANSCRIPT_LINES`] lines
@@ -330,6 +400,13 @@ impl Transcript {
         let text = lines.kept.iter().fold(String::new(), |text, line| text + line + "\n");
         Some((text, std::mem::take(&mut lines.dropped)))
     }
+
+    /// How far the import it is at has got, if it is at one
+    #[must_use]
+    pub fn importing(&self) -> Option<String> {
+        let lines = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        lines.import.as_ref().map(|progress| progress.said())
+    }
 }
 
 impl Output for Transcript {
@@ -339,6 +416,7 @@ impl Output for Transcript {
     ///
     /// * `piece` - The statement
     fn begin(&mut self, piece: &Piece) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).import = None;
         self.add(&format!("> {}", piece.said()));
     }
 
@@ -359,6 +437,15 @@ impl Output for Transcript {
     /// * `said` - What it did
     fn note(&mut self, said: &str) {
         self.add(said);
+    }
+
+    /// Keep where to read how far an import has got
+    ///
+    /// # Arguments
+    ///
+    /// * `progress` - How far it has got
+    fn importing(&mut self, progress: Arc<Progress>) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).import = Some(progress);
     }
 }
 
@@ -530,7 +617,7 @@ where
             let fields = Grid::of_rows::<S, _>(ordered.table_name, &ordered.headers).fields::<S>();
             (fields, Vec::new(), Some(Statement::Ordered(ordered)))
         }
-        Statement::Write(..) | Statement::Source(_) => return Err(("it is no read".to_owned(), false)),
+        Statement::Write(..) | Statement::Source(_) | Statement::Import(_) => return Err(("it is no read".to_owned(), false)),
     };
     let mut sink = Sink::new(shown, fields, out);
     let written = async {
@@ -584,7 +671,7 @@ where
 /// # Arguments
 ///
 /// * `stop` - Whether it was
-async fn asked(stop: &mut watch::Receiver<bool>) {
+pub(crate) async fn asked(stop: &mut watch::Receiver<bool>) {
     // whoever could ask has gone, so nobody will
     if stop.wait_for(|stop| *stop).await.is_err() {
         std::future::pending::<()>().await;
@@ -629,7 +716,7 @@ where
         >,
     O: Output,
 {
-    for piece in &script.pieces {
+    for (at, piece) in script.pieces.iter().enumerate() {
         if *stop.borrow() {
             return Err(Halt::Stopped);
         }
@@ -642,6 +729,19 @@ where
             Statement::Write(write, query) => {
                 let did = send(shoal, &write, query).await.map_err(failed)?;
                 out.note(&did);
+            }
+            // what was checked is what is sent, and its bundles that were sent are waited for too
+            Statement::Import(_) => {
+                let checked = script.import(at).ok_or_else(|| failed("its file was never checked".to_owned()))?;
+                let progress = Arc::new(Progress::of(checked.rows));
+                out.importing(progress.clone());
+                let came = imports::run(shoal, checked, &progress, stop.clone()).await;
+                let said = came.said(&checked.import.table);
+                // a row that was refused fails the script, and one that was skipped as asked does not
+                if came.failed.is_some() || came.refused > 0 {
+                    return Err(failed(said));
+                }
+                out.note(&said);
             }
             statement => {
                 let reading = read(shoal, &piece.text, statement, shown, out);

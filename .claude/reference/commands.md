@@ -2494,6 +2494,11 @@ cargo test -p shoalctl --lib script
 cargo test -p shoalctl --lib table
 cargo test -p shoalctl --test script
 cargo test -p tmdb-dataset --test shoalctl_scripts
+# rows imported (2026-12-24): the readers of CSV and JSON and the refused file; what refuses a file, what is sent again, a cancel and the
+# preview, over `shoalctl/tests/films/mod.rs`, whose node fails the inserts a test names; and 100,000 rows and a round trip on a node
+cargo test -p shoalctl --lib imports
+cargo test -p shoalctl --test imports
+cargo test -p tmdb-dataset --test shoalctl_imports -- --nocapture   # prints how long the 100,000 took
 # saved queries (2026-12-23): a user's own and a project's, run, saved and deleted, those that no longer parse, and their files
 cargo test -p shoalctl --test saved
 cargo test -p shoal-proto --features shql-complete,chrono --lib time::types

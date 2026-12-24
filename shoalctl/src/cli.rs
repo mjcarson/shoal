@@ -38,7 +38,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::watch;
 
-use crate::guard::{Access, WriteKind};
+use crate::guard::Access;
 use crate::history::{History, Place};
 use crate::log;
 use crate::saved::Files;
@@ -81,6 +81,9 @@ pub struct TuiArgs {
     /// What the rows of `-e` and `-f` are written as; a table to a terminal and CSV to anything else if not given
     #[clap(long, value_enum)]
     pub format: Option<Shown>,
+    /// Have an IMPORT send the rows it can read and write the others to its refused file, rather than refuse the whole file
+    #[clap(long)]
+    pub skip_bad_rows: bool,
 }
 
 impl TuiArgs {
@@ -110,7 +113,7 @@ impl TuiArgs {
                 self.execute.iter().enumerate().map(|(at, text)| (place(at), text.clone())).collect()
             }
         };
-        Script::parse::<S>(&texts).map(Some).map_err(|failure| failure.to_string())
+        Script::parse::<S>(&texts, self.skip_bad_rows).map(Some).map_err(|failure| failure.to_string())
     }
 }
 
@@ -216,7 +219,7 @@ where
 {
     // naming a write here is what a second Enter is in the UI, but a read-only session takes none of it
     if script.writes() > 0 {
-        access.check(WriteKind::Script).map_err(|refused| refused.to_string())?;
+        access.check(script.kind()).map_err(|refused| refused.to_string())?;
     }
     let shown = format.unwrap_or_else(|| Shown::unless_told(std::io::stdout().is_terminal()));
     // nothing asks it to stop: a key that interrupts it ends the process
@@ -291,7 +294,7 @@ where
     };
     // the flag goes over whatever the cluster was given, and only takes writing away
     let cluster = deployment.as_ref().map(|deployment| deployment.inventory.name.as_str());
-    let mut settings = settings.for_cluster(cluster);
+    let mut settings = settings.for_cluster(cluster).skip_bad_rows(args.skip_bad_rows);
     if args.read_only {
         settings = settings.read_only();
     }

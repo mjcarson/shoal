@@ -15,6 +15,8 @@ use shoal::traits::QuerySupport;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::{ExportPrompt, Sourced, Tab, count, grouped};
+use crate::guard::WriteKind;
+use crate::imports::Checked;
 
 /// Fold a line to a width, after a space where there is one to fold after
 ///
@@ -261,16 +263,26 @@ impl TabContent {
         let pieces = sourced.script.pieces();
         let (all, writes) = (count(pieces.len() as u64, "statement"), sourced.script.writes());
         let s = if writes == 1 { "s" } else { "" };
+        const ASKS: &str = "--- preview: Enter submits, Esc forgets ---";
+        // an import is said by its file, and its statement is in the box above
+        if sourced.script.kind() == WriteKind::Import {
+            let mut lines = vec![ASKS.to_owned(), String::new()];
+            lines.extend(sourced.script.import(0).map(Checked::lines).unwrap_or_default());
+            return self.render_folded(frame, area, &lines, scroll);
+        }
         let mut lines = vec![
-            "--- preview: Enter submits, Esc forgets ---".to_owned(),
+            ASKS.to_owned(),
             String::new(),
             format!("{} has {all}, {} of which write{s}: they run in order", sourced.name, grouped(writes as u64)),
             "it stops at the first that fails, and what ran before that stays done".to_owned(),
         ];
-        for piece in pieces {
+        for (at, piece) in pieces.iter().enumerate() {
             // a statement may be written over several lines
             lines.extend([String::new(), format!("line {}:", piece.line)]);
             lines.extend(piece.text.lines().map(|line| line.trim_end().to_owned()));
+            // and what an import would send is only in its file
+            let import = sourced.script.import(at).map(Checked::lines).unwrap_or_default();
+            lines.extend(import.into_iter().map(|line| format!("  {line}")));
         }
         self.render_folded(frame, area, &lines, scroll)
     }

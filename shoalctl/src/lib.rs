@@ -66,6 +66,7 @@ mod files;
 pub mod guard;
 pub mod history;
 pub mod images;
+pub mod imports;
 pub mod keymap;
 pub mod log;
 mod reads;
