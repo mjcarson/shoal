@@ -25,7 +25,8 @@ use shoalctl::log::{self, LogLevel};
 use shoalctl::resume::{SessionCap, Sessions};
 use shoalctl::saved::{Files, PROJECT_FILE};
 use shoalctl::settings::Settings;
-use shoalctl::theme::{Builtin, Depth, Role, Theme};
+use shoalctl::notices::{LINGER, Of};
+use shoalctl::theme::{Builtin, Choice, Depth, Role, Theme, Themes};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -882,7 +883,18 @@ async fn a_theme_is_taken_up_at_the_next_frame() {
 /// * `theme` - The theme
 /// * `what` - What is drawn on it
 fn within(terminal: &Terminal<TestBackend>, theme: Builtin, what: &str) {
-    let colours = Role::ALL.map(|role| theme.theme().colour(role));
+    drawn_in(terminal, &theme.theme(), &format!("{what} in {}", theme.name()));
+}
+
+/// Hold every cell of a screen to the colours of any theme, a user's own among them
+///
+/// # Arguments
+///
+/// * `terminal` - The screen
+/// * `theme` - The theme
+/// * `what` - What the screen is, for a failure to name
+fn drawn_in(terminal: &Terminal<TestBackend>, theme: &Theme, what: &str) {
+    let colours = Role::ALL.map(|role| theme.colour(role));
     let buffer = terminal.backend().buffer();
     for (at, cell) in buffer.content().iter().enumerate() {
         // the second half of a wide character is the terminal's to draw, and is never sent to it
@@ -890,7 +902,7 @@ fn within(terminal: &Terminal<TestBackend>, theme: Builtin, what: &str) {
             continue;
         }
         for found in [cell.fg, cell.bg] {
-            assert!(colours.contains(&found), "{what} in {}: {found} of {:?} at {:?}", theme.name(), cell.symbol(), buffer.pos_of(at));
+            assert!(colours.contains(&found), "{what}: {found} of {:?} at {:?}", cell.symbol(), buffer.pos_of(at));
         }
     }
 }
@@ -950,7 +962,7 @@ async fn themes_are_drawn_as_they_are() {
     shot!(ui, "themes");
     typed(&mut ui, "latte");
     shot!(ui, "themes-latte");
-    let light = Settings { theme: Builtin::Light, ..Settings::default() };
+    let light = Settings { theme: Builtin::Light.into(), ..Settings::default() };
     ui.reopen(App::with_settings(ui.shoal.clone(), light));
     ui.app.perform(Action::SelectRow);
     shot!(ui, "theme-light");
@@ -962,6 +974,147 @@ async fn themes_are_drawn_as_they_are() {
     shot!(ui, "themes-none");
 }
 
+/// A UI over some films in a user's own theme, whose files are followed as they are while it runs
+///
+/// # Arguments
+///
+/// * `dir` - The directory of the themes
+async fn in_prod(dir: &Path) -> Session {
+    let mut ui = over_films().await;
+    let settings = Settings { theme: Choice::Own("prod".to_owned()), ..Settings::default() };
+    ui.reopen(App::with_settings(ui.shoal.clone(), settings).wearing(Themes::read(dir)));
+    ui.app.follow_themes();
+    ui.drawn();
+    ui
+}
+
+/// Run a UI until it is drawn in a theme, and hand back how long that took
+///
+/// # Arguments
+///
+/// * `ui` - The UI
+/// * `theme` - The theme every colour of the screen is to be of
+async fn until_drawn(ui: &mut Session, theme: &Theme) -> Duration {
+    let since = Instant::now();
+    let stepping = async {
+        while ui.app.theme != *theme {
+            ui.app.step(&mut ui.terminal).await.expect("failed to draw");
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), stepping).await.expect("the theme was never taken up");
+    let took = since.elapsed();
+    // the frame that took it up is drawn in it whole
+    drawn_in(&ui.terminal, theme, "the frame that took it up");
+    took
+}
+
+/// A theme's file that is saved is what everything is drawn in within a second, written in its place or renamed over it
+#[tokio::test(flavor = "multi_thread")]
+async fn a_saved_theme_is_drawn_within_a_second() {
+    let home = tempfile::tempdir().expect("a directory");
+    let path = home.path().join("prod.yaml");
+    std::fs::write(&path, "extends: nord").expect("a theme");
+    let mut ui = in_prod(home.path()).await;
+    assert_eq!(ui.app.theme, Builtin::Nord.theme());
+    for (at, base) in [Builtin::Dracula, Builtin::Light, Builtin::GruvboxDark, Builtin::Nord].into_iter().enumerate() {
+        let text = format!("extends: {}\nroles: {{header: \"#0102{at:02}\"}}", base.name());
+        // as one editor saves, then as another does
+        if at % 2 == 0 {
+            std::fs::write(&path, text).expect("a save");
+        } else {
+            std::fs::write(home.path().join("prod.yaml~"), text).expect("a save");
+            std::fs::rename(home.path().join("prod.yaml~"), &path).expect("a save");
+        }
+        let hex = u8::from_str_radix(&format!("{at:02}"), 16).expect("a byte");
+        let took = until_drawn(&mut ui, &base.theme().with(Role::Header, Color::Rgb(1, 2, hex))).await;
+        assert!(took < Duration::from_secs(1), "{} took {took:?}", base.name());
+    }
+    assert!(ui.app.notices.is_empty());
+}
+
+/// What is wrong with the theme's file is said until it is right, over what it draws, and an idle UI is sent nothing for it
+#[tokio::test(flavor = "multi_thread")]
+async fn a_themes_mistakes_are_shown_until_they_are_put_right() {
+    let home = tempfile::tempdir().expect("a directory");
+    let path = home.path().join("prod.yaml");
+    std::fs::write(&path, "extends: nord\nroles: {eror: red, header: yelow, border: 208}").expect("a theme");
+    let mut ui = in_prod(home.path()).await;
+    // the role that is right is taken, and the two that are not are said from the first frame on
+    let drawn = ui.drawn();
+    assert_eq!(ui.app.theme, Builtin::Nord.theme().with(Role::Border, Color::Indexed(208)));
+    assert!(drawn.contains("Theme prod") && drawn.contains("its file has 2 mistakes") && drawn.contains("`eror` is no role"), "{drawn}");
+    shot!(ui, "theme-mistakes");
+    // nothing fades, so nothing is drawn again for it, nor for files that are as they were
+    ui.app.notices.expire(Instant::now() + LINGER * 10);
+    ui.app.events().send(AppEvent::Tick).await.expect("the UI is up");
+    ui.app.step(&mut ui.terminal).await.expect("failed to draw");
+    let idle = tokio::time::timeout(Duration::from_millis(1300), ui.app.step(&mut ui.terminal)).await;
+    assert!(idle.is_err(), "an idle UI was sent an event");
+    // opened, it is the list on that theme, with each mistake
+    typed(&mut ui, " j");
+    let drawn = ui.drawn();
+    assert!(drawn.contains("Themes (11 found)") && drawn.contains("header: `yelow` is not a colour"), "{drawn}");
+    assert!(ui.app.notices.is_empty());
+    shot!(ui, "themes-mistakes");
+    // half put right with the list open, the list and the notice have the one that is left
+    std::fs::write(&path, "extends: nord\nroles: {eror: red, header: yellow}").expect("a save");
+    until_drawn(&mut ui, &Builtin::Nord.theme().with(Role::Header, Color::Yellow)).await;
+    let drawn = ui.drawn();
+    assert!(drawn.contains("with a mistake") && !drawn.contains("yelow") && ui.app.notices.newest() == Some(Of::Theme), "{drawn}");
+    ui.press(KeyCode::Esc);
+    // one there is nothing to draw of is drawn as it was, and said
+    std::fs::write(&path, "extends: norde").expect("a save");
+    let stepping = async {
+        while !ui.drawn().contains("norde") {
+            ui.app.step(&mut ui.terminal).await.expect("failed to draw");
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), stepping).await.expect("it was never said");
+    assert_eq!(ui.app.theme, Builtin::Nord.theme().with(Role::Header, Color::Yellow));
+    // and right, nothing is said
+    std::fs::write(&path, "extends: dracula").expect("a save");
+    until_drawn(&mut ui, &Builtin::Dracula.theme()).await;
+    assert!(ui.app.notices.is_empty());
+    // gone, it is drawn as it was and said to be
+    std::fs::remove_file(&path).expect("a remove");
+    let stepping = async {
+        while ui.app.notices.is_empty() {
+            ui.app.step(&mut ui.terminal).await.expect("failed to draw");
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), stepping).await.expect("it was never said");
+    assert!(ui.drawn().contains("its file is gone") && ui.app.theme == Builtin::Dracula.theme());
+}
+
+/// A user's own theme is listed after those that come with the UI, drawn as the cursor comes to it, and kept, unless it cannot be drawn
+#[tokio::test(flavor = "multi_thread")]
+async fn a_users_theme_is_taken_up_from_the_list() {
+    let home = tempfile::tempdir().expect("a directory");
+    std::fs::write(home.path().join("mine.yaml"), "extends: light\nroles: {header: red}").expect("a theme");
+    std::fs::write(home.path().join("nord.yaml"), "extends: nord").expect("a theme");
+    let mut ui = over_films().await;
+    ui.reopen(App::new(ui.shoal.clone()).wearing(Themes::read(home.path())));
+    let mine = Builtin::Light.theme().with(Role::Header, Color::Red);
+    typed(&mut ui, " amine");
+    ui.drawn();
+    assert_eq!(ui.app.theme, mine);
+    ui.press(KeyCode::Esc);
+    ui.drawn();
+    assert_eq!(ui.app.theme, Theme::default());
+    // one with a built-in's name is there to say why it is not taken, and is neither drawn nor kept
+    ui.app.perform(Action::OpenThemes);
+    (0..11).for_each(|_| ui.press(KeyCode::Down));
+    let drawn = ui.drawn();
+    assert!(drawn.contains("is the name of a theme that comes with shoalctl") && drawn.contains("cannot be drawn"), "{drawn}");
+    ui.press(KeyCode::Enter);
+    ui.drawn();
+    assert_eq!(ui.app.theme, Theme::default());
+    ui.press(KeyCode::Up);
+    ui.press(KeyCode::Enter);
+    let drawn = ui.drawn();
+    assert!(!drawn.contains("Themes (") && ui.app.theme == mine && ui.app.notices.is_empty(), "{drawn}");
+}
+
 /// With no colour to draw in nothing has one, and the cursor, a selection, a chosen entry and what has the keys are told by bold and reverse
 #[tokio::test(flavor = "multi_thread")]
 async fn without_colour_the_modifiers_tell() {
@@ -969,7 +1122,7 @@ async fn without_colour_the_modifiers_tell() {
         let mut ui = over_films().await;
         // the user's own colour for a session that can write is one too
         let access = Access::Writes { accent: Some(Color::Rgb(255, 136, 0)) };
-        let settings = Settings { theme, access, ..Settings::default() };
+        let settings = Settings { theme: theme.into(), access, ..Settings::default() };
         let app = App::with_settings(ui.shoal.clone(), settings).at_depth(Depth::None);
         ui.reopen(app);
         ui.app.perform(Action::SelectRow);

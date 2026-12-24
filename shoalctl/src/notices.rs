@@ -2,6 +2,8 @@
 //!
 //! A [`Tab`](crate::components::Tab) queues a [`Finished`] for whatever ends in it, and [`App`](crate::app::App) raises the ones of
 //! tabs no pane shows. A notice fades by itself. The mark its tab is given in the tab bar stays until that tab is shown.
+//!
+//! What is wrong with the file of the user's own theme is a notice too, and that one stays until the file is right or it is put away.
 
 use ratatui::{
     Frame,
@@ -92,26 +94,46 @@ impl Finished {
     }
 }
 
+/// What a notice is of, which opening it goes to
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Of {
+    /// A tab, by its id
+    Tab(Uuid),
+    /// The user's own theme, whose file has mistakes
+    Theme,
+}
+
+impl From<Uuid> for Of {
+    /// A tab's notice
+    ///
+    /// # Arguments
+    ///
+    /// * `tab` - The tab
+    fn from(tab: Uuid) -> Self {
+        Of::Tab(tab)
+    }
+}
+
 /// A notice that is up
 #[derive(Debug, Clone)]
 pub struct Notice {
-    /// The tab it is of
-    pub tab: Uuid,
-    /// What that tab is called
+    /// What it is of
+    pub of: Of,
+    /// What that is called
     pub name: String,
-    /// What ended there
+    /// What ended there, or what is wrong
     pub finished: Finished,
     /// When it was raised
     since: Instant,
 }
 
-/// The notices that are up, the newest last, and one a tab at most
+/// The notices that are up, the newest last, and one at most of anything
 #[derive(Debug)]
 pub struct Notices {
     /// The notices
     all: Vec<Notice>,
-    /// Where each was drawn last, with the tab it is of
-    drawn: Vec<(Rect, Uuid)>,
+    /// Where each was drawn last, with what it is of
+    drawn: Vec<(Rect, Of)>,
     /// How long each is up
     pub linger: Duration,
 }
@@ -124,36 +146,38 @@ impl Default for Notices {
 }
 
 impl Notices {
-    /// Raise a notice, in place of any that is up of the same tab
+    /// Raise a notice, in place of any that is up of the same
     ///
     /// # Arguments
     ///
-    /// * `tab` - The tab it is of
-    /// * `name` - What that tab is called
+    /// * `of` - What it is of
+    /// * `name` - What that is called
     /// * `finished` - What ended there
     /// * `now` - The time it is
-    pub fn raise(&mut self, tab: Uuid, name: String, finished: Finished, now: Instant) {
-        self.drop_of(tab);
-        self.all.push(Notice { tab, name, finished, since: now });
+    pub fn raise(&mut self, of: impl Into<Of>, name: String, finished: Finished, now: Instant) {
+        let of = of.into();
+        self.drop_of(of);
+        self.all.push(Notice { of, name, finished, since: now });
     }
 
-    /// Put away the notice of a tab, if one is up
+    /// Put away the notice of a tab or of the theme, if one is up
     ///
     /// # Arguments
     ///
-    /// * `tab` - The tab
-    pub fn drop_of(&mut self, tab: Uuid) {
-        self.all.retain(|notice| notice.tab != tab);
+    /// * `of` - Which
+    pub fn drop_of(&mut self, of: impl Into<Of>) {
+        let of = of.into();
+        self.all.retain(|notice| notice.of != of);
     }
 
-    /// Put away every notice that has been up for as long as one is
+    /// Put away every notice that has been up for as long as one is, but for the theme's, which is there until its file is right
     ///
     /// # Arguments
     ///
     /// * `now` - The time it is
     pub fn expire(&mut self, now: Instant) {
         let linger = self.linger;
-        self.all.retain(|notice| now.saturating_duration_since(notice.since) < linger);
+        self.all.retain(|notice| notice.of == Of::Theme || now.saturating_duration_since(notice.since) < linger);
     }
 
     /// The notices that are up, the newest last
@@ -168,20 +192,26 @@ impl Notices {
         self.all.is_empty()
     }
 
-    /// The tab of the newest notice, if one is up
+    /// Whether any is up that fades, and so is to be drawn again with nothing else to draw
     #[must_use]
-    pub fn newest(&self) -> Option<Uuid> {
-        self.all.last().map(|notice| notice.tab)
+    pub fn fading(&self) -> bool {
+        self.all.iter().any(|notice| notice.of != Of::Theme)
     }
 
-    /// The tab of the notice drawn at a place on the screen, if one is
+    /// What the newest notice is of, if one is up
+    #[must_use]
+    pub fn newest(&self) -> Option<Of> {
+        self.all.last().map(|notice| notice.of)
+    }
+
+    /// What the notice is of that is drawn at a place on the screen, if one is
     ///
     /// # Arguments
     ///
     /// * `at` - The place
     #[must_use]
-    pub fn at(&self, at: Position) -> Option<Uuid> {
-        self.drawn.iter().find(|(area, _)| area.contains(at)).map(|(_, tab)| *tab)
+    pub fn at(&self, at: Position) -> Option<Of> {
+        self.drawn.iter().find(|(area, _)| area.contains(at)).map(|(_, of)| *of)
     }
 
     /// Draw the newest notices in the bottom right corner of an area, the newest lowest
@@ -208,7 +238,7 @@ impl Notices {
             let place = Rect::new(area.right() - width - 1, area.bottom().saturating_sub(lifted), width, HEIGHT);
             // the last quarter of its time is drawn dimmed, so that it is seen to go
             let age = now.saturating_duration_since(notice.since);
-            let faded = if age * 4 >= self.linger * 3 { Modifier::DIM } else { Modifier::empty() };
+            let faded = if notice.of != Of::Theme && age * 4 >= self.linger * 3 { Modifier::DIM } else { Modifier::empty() };
             let colour = theme.colour(notice.finished.outcome.role());
             let base = Style::default().add_modifier(faded);
             let mut block = Block::default()
@@ -231,7 +261,7 @@ impl Notices {
             ];
             frame.render_widget(Clear, place);
             frame.render_widget(Paragraph::new(lines).block(block), place);
-            self.drawn.push((place, notice.tab));
+            self.drawn.push((place, notice.of));
         }
     }
 }
@@ -255,9 +285,23 @@ mod tests {
         notices.expire(start + LINGER - Duration::from_millis(1));
         assert_eq!(notices.up().len(), 2);
         notices.expire(start + LINGER);
-        assert_eq!(notices.newest(), Some(second));
+        assert_eq!(notices.newest(), Some(second.into()));
         assert_eq!(notices.up().len(), 1);
         notices.expire(start + LINGER * 2);
+        assert!(notices.is_empty());
+    }
+
+    /// The theme's notice stays for as long as it is not put away, and asks for no frame of its own
+    #[test]
+    fn the_themes_notice_does_not_fade() {
+        let (mut notices, start) = (Notices::default(), Instant::now());
+        notices.raise(Of::Theme, "Theme prod".to_owned(), done(), start);
+        assert!(!notices.fading());
+        notices.raise(Uuid::new_v4(), "1".to_owned(), done(), start);
+        assert!(notices.fading());
+        notices.expire(start + LINGER * 100);
+        assert_eq!((notices.newest(), notices.up().len(), notices.fading()), (Some(Of::Theme), 1, false));
+        notices.drop_of(Of::Theme);
         assert!(notices.is_empty());
     }
 
@@ -270,7 +314,7 @@ mod tests {
         notices.raise(second, "2".to_owned(), done(), start);
         notices.raise(first, "1".to_owned(), Finished::new(Outcome::Failed, "SCAN Film", "no\nnode"), start);
         assert_eq!(notices.up().len(), 2);
-        assert_eq!(notices.newest(), Some(first));
+        assert_eq!(notices.newest(), Some(first.into()));
         assert_eq!(notices.up()[1].finished.how, "no node");
         assert_eq!(notices.up()[0].finished.what, "SCAN Film");
     }

@@ -38,13 +38,13 @@ use crate::history::History;
 use crate::images::Images;
 use crate::link::{self, Following, Link};
 use crate::log::LogLines;
-use crate::notices::{Finished, Notices, Outcome};
+use crate::notices::{Finished, Notices, Of, Outcome};
 use crate::resume::{self, Claimed, Keeper, KeptTab, Layout, Open, Resume, Sessions};
 use crate::saved::{Files, Kept, Read};
 use crate::session::{Pinned, Session, Set};
 use crate::settings::Settings;
 use crate::tasks;
-use crate::theme::{Builtin, Depth, Role, Theme};
+use crate::theme::{self, Choice, Depth, Role, Theme, Themes};
 use crate::transfers::{Origin, Transfers};
 
 /// The longest between two clicks that make a double click
@@ -299,9 +299,11 @@ pub struct App<S: QuerySupport + Send + Sync> {
     /// The colours everything is drawn in, a colour changed here being drawn at the next frame
     pub theme: Theme,
     /// The theme that is kept, whichever the list of them is on
-    kept_theme: Builtin,
-    /// The theme those colours were last made from, and how many the terminal was taken to have
-    worn: (Builtin, Depth),
+    kept_theme: Choice,
+    /// The user's own themes, as their files were when they were last read
+    themes: Themes,
+    /// The theme those colours were last made from, and how many the terminal was taken to have, none where they are to be made anew
+    worn: Option<(Choice, Depth)>,
     /// How many colours the terminal has
     depth: Depth,
     /// What the sidebar's border is drawn as while it is focused, which is the results'
@@ -405,7 +407,8 @@ where
         let sidebar_border = access.marked().unwrap_or(Role::Focus);
         let content_component = TabContent::new().bordered(sidebar_border);
         // which is the user's own, where their settings name one
-        let theme = kept_theme.worn(access.accent(), Depth::default());
+        let themes = Themes::default();
+        let theme = themes.worn(&kept_theme, access.accent(), Depth::default());
         // create our app
         let linked = session.client().clone();
         Self {
@@ -457,7 +460,8 @@ where
             sidebar_focused: false,
             theme,
             kept_theme,
-            worn: (kept_theme, Depth::default()),
+            themes,
+            worn: None,
             depth: Depth::default(),
             sidebar_border,
             figures_shown: None,
@@ -629,6 +633,8 @@ where
                     if let Some(found) = list.found() {
                         self.kept_theme = found;
                         self.over = None;
+                        // what is wrong with it is said for as long as it is drawn in
+                        self.tell_theme();
                     }
                 }
                 Action::MoveDown => list.step(1),
@@ -707,11 +713,74 @@ where
             Some(Over::Themes(list)) => list.found(),
             _ => None,
         };
-        let wanted = (shown.unwrap_or(self.kept_theme), self.depth);
-        if self.worn != wanted {
-            self.worn = wanted;
-            self.theme = wanted.0.worn(self.access.accent(), wanted.1);
+        let wanted = (shown.unwrap_or_else(|| self.kept_theme.clone()), self.depth);
+        if self.worn.as_ref() != Some(&wanted) {
+            self.theme = self.themes.worn(&wanted.0, self.access.accent(), wanted.1);
+            self.worn = Some(wanted);
         }
+    }
+
+    /// Have the user's own themes read again whenever a file of theirs changes, for as long as the UI is up
+    pub fn follow_themes(&mut self) {
+        // with nowhere to look there is nothing to follow
+        if !self.themes.looked_for() {
+            return;
+        }
+        // one that panicked reads no more, which is said
+        let lost = self.app_tx.clone();
+        let panicked = move |said| async move {
+            let _ = lost.send(AppEvent::Themes { read: Err(said) }).await;
+        };
+        tasks::spawn(theme::watch(self.themes.clone(), self.app_tx.clone()), panicked);
+    }
+
+    /// Take up the user's own themes as they were read again, and say what is wrong with the one that is kept
+    ///
+    /// # Arguments
+    ///
+    /// * `read` - What was read, or why they are read no more
+    fn handle_themes(&mut self, read: Result<Themes, String>) {
+        let read = match read {
+            Ok(read) => read,
+            Err(why) => {
+                let finished = Finished::new(Outcome::Failed, "the theme files are read no more", &why);
+                return self.notices.raise(Of::Theme, "Themes".to_owned(), finished, Instant::now());
+            }
+        };
+        let changed = self.themes.succeed(read, &self.kept_theme);
+        // whichever is drawn may be the one that changed
+        self.worn = None;
+        if let Some(Over::Themes(list)) = &mut self.over {
+            list.renew(&self.themes);
+        }
+        // another's file says nothing of this one, whose notice may have been put away
+        if changed {
+            self.tell_theme();
+        }
+    }
+
+    /// Say what is wrong with the file of the theme that is kept, or put away what was said once nothing is
+    fn tell_theme(&mut self) {
+        let own = self.themes.own(&self.kept_theme);
+        let mistakes = own.map(|own| own.mistakes()).unwrap_or_default();
+        let Some(first) = mistakes.first() else { return self.notices.drop_of(Of::Theme) };
+        let name = self.kept_theme.name();
+        // the log has them all, however short the notice is
+        for mistake in mistakes {
+            tracing::warn!(theme = name, mistake = mistake.as_str(), "a theme's file has a mistake");
+        }
+        let finished = match mistakes.len() {
+            // a file that is gone has none, and what is drawn is as it was
+            _ if own.is_some_and(|own| own.gone()) => Finished::new(Outcome::Failed, "its file is gone", "it is drawn as it was last"),
+            1 => Finished::new(Outcome::Failed, "its file has a mistake", first),
+            some => Finished::new(Outcome::Failed, &format!("its file has {some} mistakes"), first),
+        };
+        self.notices.raise(Of::Theme, format!("Theme {name}"), finished, Instant::now());
+    }
+
+    /// List the themes, the one that is kept under the cursor
+    fn list_themes(&mut self) {
+        self.over = Some(Over::Themes(ThemeList::new(&self.kept_theme, &self.themes)));
     }
 
     /// List the sessions kept, reading them again, so that those of other shoalctls are there
@@ -1187,6 +1256,19 @@ where
         self
     }
 
+    /// Draw in the user's own themes too, and say what is wrong with the file of the one that is chosen
+    ///
+    /// # Arguments
+    ///
+    /// * `themes` - Those themes
+    #[must_use]
+    pub fn wearing(mut self, themes: Themes) -> Self {
+        self.themes = themes;
+        self.worn = None;
+        self.tell_theme();
+        self
+    }
+
     /// Draw images as the terminal this app is in can, rather than in half blocks
     ///
     /// # Arguments
@@ -1350,22 +1432,26 @@ where
         }
     }
 
-    /// Go to the tab a notice is of, or to the one where work ended last if none is up, and put the notice away
+    /// Go to the tab a notice is of, or to the list of the themes for a theme's, or to the one where work ended last if none is up, and put the notice away
     ///
     /// # Arguments
     ///
-    /// * `clicked` - The tab of the notice that was clicked, none for the newest
-    fn open_notice(&mut self, clicked: Option<Uuid>) {
+    /// * `clicked` - What the notice that was clicked is of, none for the newest
+    fn open_notice(&mut self, clicked: Option<Of>) {
         // a mark outlives its notice
         let marked = self.tabs.tabs.iter().filter_map(|tab| Some((tab.unseen?.1, tab.id))).max().map(|(_, id)| id);
-        let Some(id) = clicked.or_else(|| self.notices.newest()).or(marked) else {
+        let Some(of) = clicked.or_else(|| self.notices.newest()).or(marked.map(Of::Tab)) else {
             return self.refuse("nothing ended in a tab that is not shown".to_owned());
         };
         // a cell half typed that cannot be staged keeps the keys, and the notice stays up
         if !self.leave_cell() {
             return;
         }
-        self.notices.drop_of(id);
+        self.notices.drop_of(of);
+        // the list has every mistake, the one in use under its cursor
+        let Of::Tab(id) = of else {
+            return self.list_themes();
+        };
         // the tab a transfer was started from may be closed, which leaves nothing to go to
         let Some(at) = self.tabs.tabs.iter().position(|tab| tab.id == id) else { return };
         self.sidebar_focused = false;
@@ -1909,7 +1995,7 @@ where
             Action::SaveQuery if self.query_focused => self.ask_name(),
             // list the sessions kept, to resume one
             Action::OpenSessions => self.list_sessions(),
-            Action::OpenThemes => self.over = Some(Over::Themes(ThemeList::new(self.kept_theme))),
+            Action::OpenThemes => self.list_themes(),
             // find anything there is to do or to open
             Action::OpenPalette => self.open_palette(),
             // hand the query to the user's editor, which the event loop does once this is handled
@@ -3001,8 +3087,8 @@ where
         // what hangs over the rows is clicked in their place, and is only put away by it
         let hung = self.over.is_some() || self.completion_menu.covers(at);
         // a notice is over everything but that
-        if let Some(tab) = self.notices.at(at).filter(|_| !hung) {
-            self.open_notice(Some(tab));
+        if let Some(of) = self.notices.at(at).filter(|_| !hung) {
+            self.open_notice(Some(of));
             return;
         }
         // Check if the click was on the query input area
@@ -3427,6 +3513,7 @@ where
     /// * `terminal` - The terminal to draw on
     pub async fn drive<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<(), B::Error> {
         self.follow_link();
+        self.follow_themes();
         // draw an initial frame until we get an event to handle
         terminal.draw(|frame| self.render(frame))?;
         self.draw_images();
@@ -3462,6 +3549,7 @@ where
                 table,
                 result,
             } => self.handle_result(tab_id, &alive, &table, result),
+            AppEvent::Themes { read } => self.handle_themes(read),
             AppEvent::Figures { read } => self.sidebar.figures.settle(read),
             AppEvent::Stats { tab_id, answer } => {
                 // a tab closed since has nobody to tell
@@ -3591,7 +3679,7 @@ where
     fn tick(&mut self) {
         let unpainted = self.tabs.get_active_mut().and_then(|tab| tab.preview_mut()).is_some_and(|it| it.wants_a_frame());
         let transferring = self.transfers.running() > 0;
-        let moving = unpainted || transferring || self.link.moving() || self.on_log() || !self.notices.is_empty() || self.tabs.tabs.iter().any(|tab| tab.elapsed().or(tab.watching_for()).is_some());
+        let moving = unpainted || transferring || self.link.moving() || self.on_log() || self.notices.fading() || self.tabs.tabs.iter().any(|tab| tab.elapsed().or(tab.watching_for()).is_some());
         if self.ticking || !moving {
             return;
         }

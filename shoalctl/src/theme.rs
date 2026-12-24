@@ -8,7 +8,7 @@
 //!
 //! Two things that mean something else are two roles even where they are one colour today, so that a theme can part them.
 //!
-//! The themes there are is [`Builtin`]'s to say, and how many colours the terminal has is [`Depth`]'s. A theme is brought to that depth
+//! The themes there are is [`Builtin`]'s to say, and a user's own are [`Themes`]', each of them a [`Choice`]. How many colours the terminal has is [`Depth`]'s. A theme is brought to that depth
 //! once, as it is taken up, and what draws never asks.
 //!
 //! **What was drawn in no colour gets the theme's at the end of the frame**, by [`Theme::settle`], so a theme with a background of its own
@@ -16,9 +16,11 @@
 
 mod builtin;
 mod depth;
+mod own;
 
 pub use builtin::Builtin;
 pub use depth::Depth;
+pub use own::{Choice, DIRECTORY, LOOK, Own, Themes, watch};
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -221,6 +223,16 @@ impl Role {
         }
     }
 
+    /// Find one by its name
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - The name
+    #[must_use]
+    pub fn named(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|role| role.name() == name)
+    }
+
     /// The colour it has in the theme the UI starts with
     fn usual(self) -> Color {
         match self {
@@ -405,6 +417,21 @@ impl Theme {
         self.colours[role as usize] = colour;
         self
     }
+
+    /// The same theme as it is drawn: with the user's own for what marks a session that can write, in the colours the terminal has
+    ///
+    /// # Arguments
+    ///
+    /// * `accent` - The user's own, if their settings name one
+    /// * `depth` - How many colours the terminal has
+    #[must_use]
+    pub fn worn(self, accent: Option<Color>, depth: Depth) -> Self {
+        let theme = match accent {
+            Some(accent) => self.with(Role::Writes, accent),
+            None => self,
+        };
+        theme.at(depth)
+    }
 }
 
 #[cfg(test)]
@@ -417,7 +444,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     /// The files that may name a colour: the theme's, the two the `accent` setting is read and kept in, and the tests of images' pixels
-    const MAY: [&str; 6] = ["theme.rs", "theme/builtin.rs", "theme/depth.rs", "guard.rs", "settings.rs", "images.rs"];
+    const MAY: [&str; 7] = ["theme.rs", "theme/builtin.rs", "theme/depth.rs", "theme/own.rs", "guard.rs", "settings.rs", "images.rs"];
 
     /// The methods ratatui has for a colour by name, each also with `on_` before it
     const NAMED: [&str; 16] = [

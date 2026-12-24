@@ -305,7 +305,7 @@ shoalctl:
       accent: yellow               # what a session that can write is marked in
       log_level: debug             # how much of what the client does is logged
       history: 0                   # none of the queries run kept on disk, and no session
-  theme: gruvbox-dark              # what every cluster is drawn in
+  theme: gruvbox-dark              # what every cluster is drawn in, one of those built in or of your own
   sessions: {keep: 20, max_age: 30d}   # the newest 20 to resume, none older than a month
 ```
 
@@ -315,7 +315,7 @@ shoalctl:
 | `keys.bindings` | A context, an action in it, and the keys that action has there |
 | `read_only` | Whether every write is [refused](#a-session-that-may-not-write), `false` if absent |
 | `accent` | The colour a session that can write is marked in: a name such as `yellow`, `#rrggbb`, or an index of the terminal's 256. The [theme](#themes)'s own if absent, magenta in `dark`, and drawn nowhere in a read-only session |
-| `theme` | The [theme](#themes) the UI is drawn in, `dark` if absent. `--theme` is over it |
+| `theme` | The [theme](#themes) the UI is drawn in, `dark` if absent: one that is built in, or [one of your own](#a-theme-of-your-own). `--theme` is over it |
 | `log_level` | How much is [logged](#the-log): `off`, `error`, `warn`, `info`, `debug` or `trace`. `info` if absent |
 | `clipboard_limit` | The most bytes the terminal is sent to [copy a selection](#copying-to-the-clipboard), 100,000 if absent. `0` copies nothing |
 | `history` | How many of the [queries run](#the-query-history) are kept, the oldest let go of first. 10,000 if absent, and `0` keeps none on disk, nor any session |
@@ -357,7 +357,7 @@ since 2026-12-23 [the queries run](#the-query-history) and [those you saved](#sa
 
 ## Themes
 
-Since 2026-12-24 the UI is drawn in one of ten themes ([`Builtin`](code:shoalctl/src/theme/builtin.rs::Builtin)):
+Since 2026-12-24 the UI is drawn in one of ten themes ([`Builtin`](code:shoalctl/src/theme/builtin.rs::Builtin)), or in [one of your own](#a-theme-of-your-own):
 
 | Theme | What it is |
 | --- | --- |
@@ -369,7 +369,7 @@ Since 2026-12-24 the UI is drawn in one of ten themes ([`Builtin`](code:shoalctl
 | `nord`, `dracula`, `one-dark` | [Nord](https://github.com/nordtheme/nord)'s, [Dracula](https://github.com/dracula/dracula-theme)'s and Atom's One Dark |
 
 - **Three ways to choose one, the later over the earlier**: `theme` in the [settings](#settings), for every cluster or for one;
-  `--theme <NAME>`; and `Space a`. A name that is no theme's stops shoalctl before it connects, naming the ten.
+  `--theme <NAME>`; and `Space a`. A name that is no theme's stops shoalctl before it connects, naming ~~the ten~~ those there are, your own among them.
 - **`Space a` lists them, and each is drawn as the cursor comes to it**, over every pane. Typing searches the list. `Enter` keeps the theme for
   this session, and anything else that closes the list puts back the one there was. Nothing is written to the config.
 - **Every theme but `dark` paints its own background**, so a light one is light on a dark terminal. [The stats tab](#the-stats-tab), which
@@ -391,6 +391,54 @@ With sixteen colours most palettes come near one another, and `dark` is the one 
 
 What only a colour tells apart, such as the parts of a JSON object's preview, is not told apart under `NO_COLOR`, and an [image](#images) in half
 blocks is refused, being nothing else.
+
+### A theme of your own
+
+Since 2026-12-24 a file in `~/.config/shoal/themes/` (`$XDG_CONFIG_HOME/shoal/themes/` when that is set) is a theme of its name, chosen as any other is
+([`Themes`](code:shoalctl/src/theme/own.rs::Themes)). It names a built-in theme to start from and the roles it changes, and every other role is as that theme has it.
+`prod.yaml`:
+
+```yaml
+extends: nord            # a built-in theme, dark if absent
+roles:
+  border: "#bf616a"      # "#rrggbb", in quotes
+  header: yellow         # one of the terminal's sixteen, by name
+  bar: 208               # or one of its 256, by index
+```
+
+With `theme: prod` in the entry of `inventories` for a cluster, that cluster alone is drawn in it.
+
+- **A save is drawn within a second**, in every tab, with nothing pressed. The files are looked at twice a second, and read only when one changed.
+- **A mistake costs its own role alone.** A role or a colour that is misspelt leaves that role as the theme extended has it, and the rest of the file is taken.
+- **Every mistake is shown.** A [notice](#notices) says what is wrong with the theme in use, and stays until the file is right or you put it away. `Space j` opens the list,
+  which has a line for each mistake under the theme the cursor is on, up to four. [The log](#the-log) has them all.
+- **A file with nothing to draw is drawn as it was last**, or in `dark` if it was never right: one that is no YAML, extends no built-in theme, is empty or is gone.
+  It stops no start. Only a name with no file does.
+- **A colour that begins with `#` is written in quotes**, since YAML reads the rest of the line after a bare one as a comment.
+- **A built-in theme's name is not yours to take.** `nord.yaml` is listed with that said, and `nord` is the built-in one. A theme extends a built-in one alone, not another file.
+- **Your colours are drawn as you wrote them**, brought to the terminal's depth but not moved to be read, as a built-in palette's are. `accent` is over a `writes` of yours.
+- Files end in `.yaml` or `.yml`. One whose name begins with a dot is left alone.
+
+| Roles | What they colour |
+| --- | --- |
+| `background`, `text`, `muted` | What is behind everything, what is read, and what is said beside it: a hint, a type, a count |
+| `focus`, `border` | The border of what has the keys, and of what has not |
+| `overlay`, `overlay_border` | Behind the keys that could come next and the completions, and the border of those keys and of a menu |
+| `header`, `null` | The name of a column or a field, and a value there is none of |
+| `cursor`, `on_cursor` | Behind the cell, row or entry the cursor is on, and the text there |
+| `selection`, `on_selection` | Behind a selected cell, and a null or a hint on one |
+| `chosen`, `match`, `keys` | Behind the chosen entry of an open list, the letters that matched, and a key that could come next |
+| `error`, `warning`, `success` | What failed, what is to be looked at, and what went as it was to |
+| `typed` | A value being typed, and the border of a box that asks for one |
+| `normal_mode`, `insert_mode`, `on_badge` | Behind each mode's name, and the text of it and of the tab that is shown |
+| `active_tab`, `other_tab`, `new_tab` | Behind the name of the tab that is shown, of each other, and the button that opens one |
+| `setting`, `transfer`, `writes` | What a `SET` left, the transfers that run, and what marks a session that can write |
+| `changed`, `trail`, `differs` | A cell a watched query changed, the bars of what it was, and a cell not in the result compared with |
+| `staged`, `refused` | An edit that has not landed, and one that was refused |
+| `marked`, `directory`, `characters` | A marked object, a directory of a bucket, and the characters beside an object's bytes |
+| `bar` | The bars of a histogram |
+| `json_key`, `json_text`, `json_number`, `json_literal` | The parts of a JSON object's preview |
+| `partition_key`, `sort_key`, `filter` | Nothing yet |
 
 ## What a tab is running
 
@@ -461,6 +509,8 @@ Since 2026-12-24 work that ends in a tab no pane shows raises a notice in the bo
 - **A tab has one notice**, the newest, and the newest three are drawn. A small screen draws none, and the marks still show.
 - **A transfer whose tab was closed raises one too**, with `(closed)` after the tab's name. Opening it only puts it away.
 - **Files gathered for an upload raise none**, since they stop at a preview before anything is sent.
+- **What is wrong with [your theme's file](#a-theme-of-your-own) raises one that does not fade**, and that opens the list of the themes. While it is up, a sixel or iTerm2
+  [image](#images) is not drawn, as under any notice.
 
 ## The log
 
@@ -951,7 +1001,7 @@ While the themes are listed:
 | --- | --- |
 | `Down` / `Ctrl-n` | Next theme found, drawn at once |
 | `Up` / `Ctrl-p` | Previous theme found, drawn at once |
-| `Enter` | Keep it for this session |
+| `Enter` | Keep it for this session, unless its file has nothing to draw |
 | `Esc` / `Ctrl-c` | Close the list, and go back to the theme there was |
 | `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
 

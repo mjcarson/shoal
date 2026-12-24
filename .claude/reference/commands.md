@@ -2555,6 +2555,10 @@ SHOALCTL_SCREENS=write cargo test -p shoalctl --test theme
 # `--theme <name>` under `COLORTERM=truecolor`, `TERM=xterm-256color`, `TERM=xterm` and `NO_COLOR=1`, and `space a` over rows and the stats tab
 cargo test -p shoalctl --lib theme::
 cargo test -p shoalctl --test theme theme
+# a user's own theme (2026-12-24): its file read, its mistakes said, and a save drawn within a second. By hand, on a standalone node with
+# `XDG_CONFIG_HOME` in a scratch directory and `shoal/themes/prod.yaml` in it: `--theme prod`, then save it with a role changed, one misspelt and none
+cargo test -p shoalctl --lib theme::own
+cargo test -p shoalctl --test theme -- a_saved_theme a_themes_mistakes a_users_theme
 # the clipboard (2026-12-24): each format decoded out of the OSC 52 sent, and what is refused. By hand, the example `bucket_browser` in a
 # `tmux -L <name>` of its own with `set -s set-clipboard on`, whose `show-buffer` is what was copied
 cargo test -p shoalctl --lib clipboard

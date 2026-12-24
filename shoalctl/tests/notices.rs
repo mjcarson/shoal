@@ -136,7 +136,7 @@ fn place(drawn: &str, text: &str) -> (u16, u16) {
 async fn a_scan_ending_out_of_sight_raises_a_notice() {
     let mut ui = noticed(SHORT).await;
     let notice = ui.app.notices.up()[0].clone();
-    assert_eq!((notice.tab, notice.finished.outcome), (ui.app.tabs.tabs[0].id, Outcome::Done));
+    assert_eq!((notice.of, notice.finished.outcome), (ui.app.tabs.tabs[0].id.into(), Outcome::Done));
     assert_eq!(notice.finished.what, SHORT);
     assert!(notice.finished.how.starts_with("5 rows in "), "{}", notice.finished.how);
     let drawn = ui.drawn();
@@ -293,7 +293,7 @@ async fn the_newest_are_drawn_and_none_on_a_small_screen() {
     let drawn = ui.drawn();
     assert_eq!(drawn.matches("✓ SCAN Book").count(), 3, "{drawn}");
     let newest = ui.app.notices.newest().expect("a notice");
-    let at = ui.app.tabs.tabs.iter().position(|tab| tab.id == newest).expect("its tab");
+    let at = ui.app.tabs.tabs.iter().position(|tab| newest == tab.id.into()).expect("its tab");
     let (_, line) = place(&drawn, "opens it");
     let (_, named) = place(&drawn, &format!(" {} · ", at + 1));
     assert_eq!(line, named + 3, "{drawn}");
@@ -360,7 +360,7 @@ async fn an_export_raises_one() {
     answer(&ui);
     until!(ui, |app: &shoalctl::app::App<_>| !app.notices.is_empty());
     let notice = ui.app.notices.up()[0].clone();
-    assert_eq!((notice.tab, notice.finished.outcome), (ui.app.tabs.tabs[0].id, Outcome::Done));
+    assert_eq!((notice.of, notice.finished.outcome), (ui.app.tabs.tabs[0].id.into(), Outcome::Done));
     assert_eq!(notice.finished.what, format!("export {}", path.display()));
     assert!(notice.finished.how.starts_with("2,000 rows exported"), "{}", notice.finished.how);
 }
@@ -400,7 +400,7 @@ async fn a_download_raises_one_though_its_tab_was_closed() {
         screen.node.lock().unwrap().holds_from = None;
         until!(screen, |app: &shoalctl::app::App<_>| !app.notices.is_empty());
         let notice = screen.app.notices.up()[0].clone();
-        assert_eq!((notice.tab, notice.finished.outcome), (first, Outcome::Done), "{:?}", notice.finished);
+        assert_eq!((notice.of, notice.finished.outcome), (first.into(), Outcome::Done), "{:?}", notice.finished);
         assert!(notice.finished.how.starts_with("1 object downloaded"), "{}", notice.finished.how);
         assert_eq!(notice.name.ends_with("(closed)"), closed, "{}", notice.name);
         // with no tab to go to it is only put away

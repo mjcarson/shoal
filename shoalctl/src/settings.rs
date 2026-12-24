@@ -35,7 +35,7 @@ use crate::history::HistoryCap;
 use crate::log::LogLevel;
 use crate::resume::SessionCap;
 use crate::session::{Reads, read_copies, read_deadline, read_level, read_page};
-use crate::theme::Builtin;
+use crate::theme::{Choice, DIRECTORY, Themes};
 
 /// How many sessions are kept and for how long, each absent where it is not given
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -151,7 +151,7 @@ pub struct Settings {
     /// Whether the session may write, and the colour it is marked in if so
     pub access: Access,
     /// The theme the UI is drawn in
-    pub theme: Builtin,
+    pub theme: Choice,
     /// How much is logged
     pub log_level: LogLevel,
     /// How many of the queries run are kept
@@ -175,6 +175,8 @@ pub struct SettingsFile {
     base: Settings,
     /// The settings of each cluster it does, with the file's own already under them
     inventories: BTreeMap<String, Settings>,
+    /// The user's own themes, in the directory beside the file
+    themes: Themes,
 }
 
 impl SettingsFile {
@@ -187,7 +189,7 @@ impl SettingsFile {
         Self::read(&Config::path()?)
     }
 
-    /// Read the settings of a config file, or the defaults if there is none
+    /// Read the settings of a config file, or the defaults if there is none, and the user's own themes beside it
     ///
     /// # Arguments
     ///
@@ -200,8 +202,10 @@ impl SettingsFile {
     pub fn read(path: &Path) -> color_eyre::Result<Self> {
         // shoaladm's half first, which refuses a key that is neither's
         let config = Config::read(path)?;
+        // the themes are there with no config too, since an argument may name one
+        let themes = path.parent().map(|dir| Themes::read(&dir.join(DIRECTORY))).unwrap_or_default();
         if config.shoalctl.is_none() {
-            return Ok(Self::default());
+            return Ok(Self { themes, ..Self::default() });
         }
         // the section is read from the text, since an error then says which line it is on
         let raw = std::fs::read_to_string(path)
@@ -227,16 +231,22 @@ impl SettingsFile {
         };
         // each layer goes by where it is written, for a refusal to name
         let place = format!("{}: shoalctl", path.display());
-        let base = Settings::resolve(&[(&place, &own)]).wrap_err_with(|| place.clone())?;
+        let base = Settings::resolve(&[(&place, &own)], &themes).wrap_err_with(|| place.clone())?;
         let mut inventories = BTreeMap::new();
         for (name, overrides) in section.inventories.unwrap_or_default() {
             let entry = format!("{place}: inventories: {name}");
             let overrides = overrides.unwrap_or_default();
-            let settings = Settings::resolve(&[(&place, &own), (&entry, &overrides)])
+            let settings = Settings::resolve(&[(&place, &own), (&entry, &overrides)], &themes)
                 .wrap_err_with(|| entry.clone())?;
             inventories.insert(name, settings);
         }
-        Ok(Self { base, inventories })
+        Ok(Self { base, inventories, themes })
+    }
+
+    /// The user's own themes, as their files were when the settings were read
+    #[must_use]
+    pub fn themes(&self) -> &Themes {
+        &self.themes
     }
 
     /// The settings to open a cluster with
@@ -295,11 +305,17 @@ impl Settings {
     ///
     /// # Arguments
     ///
-    /// * `theme` - The theme
-    #[must_use]
-    pub fn themed(mut self, theme: Option<Builtin>) -> Self {
-        self.theme = theme.unwrap_or(self.theme);
-        self
+    /// * `theme` - The theme's name
+    /// * `themes` - The user's own themes
+    ///
+    /// # Errors
+    ///
+    /// The names there are, where this is none of them.
+    pub fn themed(mut self, theme: Option<&str>, themes: &Themes) -> Result<Self, String> {
+        if let Some(name) = theme {
+            self.theme = themes.named(name)?;
+        }
+        Ok(self)
     }
 
     /// These settings, an import skipping the rows it cannot read if `--skip-bad-rows` was given
@@ -318,11 +334,12 @@ impl Settings {
     /// # Arguments
     ///
     /// * `layers` - The layers and where each is written, each over the ones before it
+    /// * `themes` - The user's own themes
     ///
     /// # Errors
     ///
     /// When a layer gives a setting a value it cannot have.
-    fn resolve(layers: &[(&str, &Overrides)]) -> color_eyre::Result<Self> {
+    fn resolve(layers: &[(&str, &Overrides)], themes: &Themes) -> color_eyre::Result<Self> {
         // the keys are laid action by action, rather than the last layer's taken whole
         let keys: Vec<&KeysConfig> = layers
             .iter()
@@ -337,9 +354,9 @@ impl Settings {
             }
         }
         // and so is a theme there is none of
-        let mut theme = Builtin::default();
+        let mut theme = Choice::default();
         for name in layers.iter().filter_map(|(_, layer)| layer.theme.as_ref()) {
-            theme = Builtin::named(name).map_err(|why| eyre!("theme: {why}"))?;
+            theme = themes.named(name).map_err(|why| eyre!("theme: {why}"))?;
         }
         // the last layer that says whether the session may write decides it, and is what a refusal names
         let decided = layers

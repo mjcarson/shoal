@@ -111,7 +111,7 @@ use resume::{Resume, Sessions};
 use saved::Files;
 use session::Session;
 use settings::Settings;
-use theme::Depth;
+use theme::{Depth, Themes};
 
 /// Events that can be received by the main event loop
 pub enum AppEvent<S: QuerySupport> {
@@ -309,6 +309,11 @@ pub enum AppEvent<S: QuerySupport> {
         /// Whether it landed, or why it did not
         outcome: Result<(), String>,
     },
+    /// The user's own themes were read again, a file of them not being as it was, or why they are read no more
+    Themes {
+        /// What was read
+        read: Result<Themes, String>,
+    },
     /// What each table and bucket holds was read again, or why it could not be
     Figures {
         /// The sums, or why there are none
@@ -359,6 +364,7 @@ pub enum AppEvent<S: QuerySupport> {
 /// * `terminal` - The terminal backend to render our app on
 /// * `session` - What to send queries through, and how
 /// * `settings` - The user's settings
+/// * `themes` - The user's own themes
 /// * `log` - The lines the log tab shows
 /// * `images` - How images are drawn in the terminal
 /// * `history` - The queries run before, which those run now are kept with
@@ -375,6 +381,7 @@ async fn run_app<S>(
     terminal: &mut DefaultTerminal,
     session: Session<S>,
     settings: Settings,
+    themes: Themes,
     log: LogLines,
     images: Images,
     history: History,
@@ -411,6 +418,7 @@ where
         .logged(log)
         .drawing(images.at(depth))
         .at_depth(depth)
+        .wearing(themes)
         .remembering(history)
         .saving(files)
         .copying_to(clipboard)
@@ -459,7 +467,7 @@ where
     let settings = Settings::default();
     let log = log::start(settings.log_level);
     let session = Session::new(shoal, settings.reads);
-    run_with(session, settings, &log, History::default(), Files::default(), Sessions::default(), None).await?;
+    run_with(session, settings, Themes::default(), &log, History::default(), Files::default(), Sessions::default(), None).await?;
     Ok(())
 }
 
@@ -482,6 +490,7 @@ pub(crate) fn report_errors() {
 ///
 /// * `session` - What to send queries through, and how, which [`Session::open`] opens
 /// * `settings` - The user's settings
+/// * `themes` - The user's own themes, which [`Themes::read`] reads, and which are read again as their files change
 /// * `log` - The log to show, which [`log::start`] starts, ideally before anything was connected to
 /// * `history` - The queries run before, which [`History::open`] reads, and which those run now are kept with
 /// * `files` - Where the saved queries are, which [`Files::open`] finds
@@ -495,6 +504,7 @@ pub(crate) fn report_errors() {
 pub async fn run_with<S>(
     session: Session<S>,
     settings: Settings,
+    themes: Themes,
     log: &Log,
     history: History,
     files: Files,
@@ -533,7 +543,7 @@ where
     let captured = execute!(stdout(), EnableMouseCapture, EnableBracketedPaste);
     // start our app
     let result = match captured {
-        Ok(()) => tasks::on_ui(run_app(&mut terminal, session, settings, log.lines(), images, history, files, sessions, resume)).await,
+        Ok(()) => tasks::on_ui(run_app(&mut terminal, session, settings, themes, log.lines(), images, history, files, sessions, resume)).await,
         Err(error) => Err(error),
     };
     // restore the terminal to its original state

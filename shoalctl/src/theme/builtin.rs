@@ -14,7 +14,7 @@
 use ratatui::style::Color;
 
 use super::depth::{READ, SEEN, contrast, parts};
-use super::{Depth, Role, Theme};
+use super::{Role, Theme};
 
 /// A theme that comes with the UI
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -304,27 +304,12 @@ impl Builtin {
         };
         palette.theme()
     }
-
-    /// Its colours as they are drawn: with the user's own for what marks a session that can write, in those the terminal has
-    ///
-    /// # Arguments
-    ///
-    /// * `accent` - The user's own, if their settings name one
-    /// * `depth` - How many colours the terminal has
-    #[must_use]
-    pub fn worn(self, accent: Option<Color>, depth: Depth) -> Theme {
-        let theme = self.theme();
-        let theme = match accent {
-            Some(accent) => theme.with(Role::Writes, accent),
-            None => theme,
-        };
-        theme.at(depth)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::Depth;
 
     /// The roles that are behind text rather than text, but for the background
     const BEHIND: [Role; 4] = [Role::Overlay, Role::Chosen, Role::Selection, Role::OtherTab];
@@ -408,9 +393,9 @@ mod tests {
     fn the_accent_is_over_every_theme() {
         let accent = Color::Rgb(255, 0, 0);
         for theme in Builtin::ALL {
-            assert_eq!(theme.worn(Some(accent), Depth::True).colour(Role::Writes), accent);
-            assert_eq!(theme.worn(Some(accent), Depth::Indexed).colour(Role::Writes), Color::Indexed(196));
-            assert_eq!(theme.worn(None, Depth::True), theme.theme());
+            assert_eq!(theme.theme().worn(Some(accent), Depth::True).colour(Role::Writes), accent);
+            assert_eq!(theme.theme().worn(Some(accent), Depth::Indexed).colour(Role::Writes), Color::Indexed(196));
+            assert_eq!(theme.theme().worn(None, Depth::True), theme.theme());
         }
     }
 }

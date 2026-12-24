@@ -13,7 +13,7 @@ use shoal::shared::protocol::read::ReadLevel;
 use shoal::shared::scan_lanes::Prefer;
 use shoalctl::session::Reads;
 use shoalctl::settings::{Settings, SettingsFile};
-use shoalctl::theme::Builtin;
+use shoalctl::theme::{Builtin, Choice};
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -76,12 +76,30 @@ fn no_config_file_is_todays_keymap() {
     }
 }
 
+/// A user's own theme beside the config is named as any other, for every cluster or one, whatever is wrong with it
+#[test]
+fn a_users_own_theme_is_named() {
+    let (dir, path) = config("shoalctl:\n  theme: mine\n  inventories:\n    prod: {theme: red}\n");
+    let refused = format!("{:#}", SettingsFile::read(&path).expect_err("there are none"));
+    assert!(refused.contains("theme: `mine`") && refused.contains("none of your own in"), "{refused}");
+    std::fs::create_dir(dir.path().join("themes")).expect("the themes' directory");
+    std::fs::write(dir.path().join("themes/mine.yaml"), "extends: nord").expect("a theme");
+    std::fs::write(dir.path().join("themes/red.yaml"), "roles: {bordr: red}").expect("a theme");
+    let file = SettingsFile::read(&path).expect("the settings were refused");
+    for (cluster, theme) in [(None, "mine"), (Some("lab"), "mine"), (Some("prod"), "red")] {
+        assert_eq!(file.clone().for_cluster(cluster).theme, Choice::Own(theme.to_owned()), "{cluster:?}");
+    }
+    // they are there for an argument to name with no config at all
+    std::fs::remove_file(&path).expect("a remove");
+    assert_eq!(SettingsFile::read(&path).expect("no file was refused").themes().all().len(), 2);
+}
+
 /// A cluster's theme is over the file's, and one there is none of is refused by name with those there are, whichever would be drawn
 #[test]
 fn a_clusters_theme_is_over_the_files() {
     let file = read("shoalctl:\n  theme: nord\n  inventories:\n    prod: {theme: high-contrast}\n    lab: {read_only: true}\n");
     for (cluster, theme) in [(None, Builtin::Nord), (Some("lab"), Builtin::Nord), (Some("prod"), Builtin::HighContrast)] {
-        assert_eq!(file.clone().for_cluster(cluster).theme, theme, "{cluster:?}");
+        assert_eq!(file.clone().for_cluster(cluster).theme, theme.into(), "{cluster:?}");
     }
     for wrong in ["shoalctl:\n  theme: solarised\n", "shoalctl:\n  theme: solarised\n  inventories:\n    prod: {theme: nord}\n"] {
         let (_dir, path) = config(wrong);

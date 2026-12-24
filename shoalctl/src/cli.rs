@@ -56,7 +56,6 @@ use crate::saved::Files;
 use crate::script::{self, Halt, Script, Shown, Streams};
 use crate::session::{Deployed, Session};
 use crate::settings::SettingsFile;
-use crate::theme::Builtin;
 
 /// The address the terminal UI connects to when nothing names a cluster
 pub const DEFAULT_ADDR: &str = "127.0.0.1:12000";
@@ -104,9 +103,9 @@ pub struct TuiArgs {
     /// Refuse every write, whatever the config says
     #[clap(long, global = true)]
     pub read_only: bool,
-    /// The theme to draw the UI in, over the config's: dark, light, high-contrast or one of the palettes a wrong name lists
-    #[clap(long, global = true, value_name = "NAME", value_parser = Builtin::named)]
-    pub theme: Option<Builtin>,
+    /// The theme to draw the UI in, over the config's: dark, light, one of your own in the config's themes/, or any other a wrong name lists
+    #[clap(long, global = true, value_name = "NAME")]
+    pub theme: Option<String>,
     /// Run these statements, a `;` between each, and exit without opening the UI; may be given more than once
     #[clap(long, short, value_name = "STATEMENTS", allow_hyphen_values = true, conflicts_with = "file")]
     pub execute: Vec<String>,
@@ -400,7 +399,9 @@ where
     };
     // the flag goes over whatever the cluster was given, and only takes writing away
     let cluster = deployment.as_ref().map(|deployment| deployment.inventory.name.as_str());
-    let mut settings = settings.for_cluster(cluster).skip_bad_rows(args.skip_bad_rows).themed(args.theme);
+    let themes = settings.themes().clone();
+    let settings = settings.for_cluster(cluster).skip_bad_rows(args.skip_bad_rows);
+    let mut settings = settings.themed(args.theme.as_deref(), &themes).unwrap_or_else(|why| fail(&format!("--theme: {why}")));
     if args.read_only {
         settings = settings.read_only();
     }
@@ -442,7 +443,7 @@ where
     let history = History::open(place, settings.history);
     // and so are the queries the user saved, a project's being in the directory its inventory would be
     let files = Files::open(place, project.dir().map_err(|error| error.to_string()));
-    if let Some(id) = crate::run_with(session, settings, &log, history, files, sessions, resume).await? {
+    if let Some(id) = crate::run_with(session, settings, themes, &log, history, files, sessions, resume).await? {
         println!("resume this session with: {}", args.resumes(id));
     }
     Ok(())
@@ -508,6 +509,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::{Builtin, Choice, Themes};
 
     /// Parse a terminal UI command line
     ///
@@ -549,19 +551,24 @@ mod tests {
         assert!(parse(&["--read-only=false"]).is_err());
     }
 
-    /// A theme is named wherever it connects, over the config's, and one there is none of is refused with those there are
+    /// A theme is named wherever it connects, over the config's, one of the user's own too, and one there is none of is refused with those there are
     #[test]
     fn a_theme_is_named() {
         assert_eq!(parse(&[]).unwrap().tui.theme, None);
         for args in [&["--theme", "nord"][..], &["-i", "lab.yml", "resume", "--theme", "nord"]] {
-            assert_eq!(parse(args).unwrap().tui.theme, Some(Builtin::Nord), "{args:?}");
+            assert_eq!(parse(args).unwrap().tui.theme, Some("nord".to_owned()), "{args:?}");
         }
-        let refused = parse(&["--theme", "norde"]).unwrap_err().to_string();
-        assert!(refused.contains("norde") && refused.contains("high-contrast"), "{refused}");
         // with none given the config's is kept
-        let light = crate::settings::Settings { theme: Builtin::Light, ..Default::default() };
-        assert_eq!(light.clone().themed(None).theme, Builtin::Light);
-        assert_eq!(light.themed(Some(Builtin::Nord)).theme, Builtin::Nord);
+        let home = tempfile::tempdir().expect("a directory");
+        std::fs::write(home.path().join("prod.yaml"), "extends: nord").expect("a theme");
+        let themes = Themes::read(home.path());
+        let light = crate::settings::Settings { theme: Builtin::Light.into(), ..Default::default() };
+        let themed = |name| light.clone().themed(name, &themes).map(|settings| settings.theme);
+        assert_eq!(themed(None), Ok(Builtin::Light.into()));
+        assert_eq!(themed(Some("nord")), Ok(Builtin::Nord.into()));
+        assert_eq!(themed(Some("prod")), Ok(Choice::Own("prod".to_owned())));
+        let refused = themed(Some("norde")).unwrap_err();
+        assert!(refused.contains("norde") && refused.contains("high-contrast") && refused.contains("prod"), "{refused}");
     }
 
     /// A user, a CA and a server name are of an address alone, and nothing takes a password
