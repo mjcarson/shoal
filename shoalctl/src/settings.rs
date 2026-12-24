@@ -4,6 +4,7 @@
 //! default_inventory: /home/me/db/inventory.yml
 //! shoalctl:
 //!   keys: {preset: vim, bindings: {grid: {select_row: [x, V]}}}
+//!   theme: nord
 //!   log_level: info
 //!   deadline: 30s
 //!   inventories:
@@ -34,6 +35,7 @@ use crate::history::HistoryCap;
 use crate::log::LogLevel;
 use crate::resume::SessionCap;
 use crate::session::{Reads, read_copies, read_deadline, read_level, read_page};
+use crate::theme::Builtin;
 
 /// How many sessions are kept and for how long, each absent where it is not given
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -70,6 +72,8 @@ struct Overrides {
     keys: Option<KeysConfig>,
     /// Whether every write is refused
     read_only: Option<bool>,
+    /// The theme the UI is drawn in
+    theme: Option<String>,
     /// The colour a session that can write is marked in
     accent: Option<String>,
     /// How much is logged
@@ -103,6 +107,8 @@ struct Section {
     keys: Option<KeysConfig>,
     /// Whether every write is refused
     read_only: Option<bool>,
+    /// The theme the UI is drawn in
+    theme: Option<String>,
     /// The colour a session that can write is marked in
     accent: Option<String>,
     /// How much is logged
@@ -144,6 +150,8 @@ pub struct Settings {
     pub keymap: Keymap,
     /// Whether the session may write, and the colour it is marked in if so
     pub access: Access,
+    /// The theme the UI is drawn in
+    pub theme: Builtin,
     /// How much is logged
     pub log_level: LogLevel,
     /// How many of the queries run are kept
@@ -205,6 +213,7 @@ impl SettingsFile {
         let own = Overrides {
             keys: section.keys,
             read_only: section.read_only,
+            theme: section.theme,
             accent: section.accent,
             log_level: section.log_level,
             history: section.history,
@@ -282,6 +291,17 @@ impl Settings {
         self
     }
 
+    /// These settings with the theme `--theme` named, over the config's, if it was given
+    ///
+    /// # Arguments
+    ///
+    /// * `theme` - The theme
+    #[must_use]
+    pub fn themed(mut self, theme: Option<Builtin>) -> Self {
+        self.theme = theme.unwrap_or(self.theme);
+        self
+    }
+
     /// These settings, an import skipping the rows it cannot read if `--skip-bad-rows` was given
     ///
     /// # Arguments
@@ -315,6 +335,11 @@ impl Settings {
                 let colour = name.parse::<Color>().map_err(|_| eyre!("accent: `{name}` is not a colour"))?;
                 accent = Some(colour);
             }
+        }
+        // and so is a theme there is none of
+        let mut theme = Builtin::default();
+        for name in layers.iter().filter_map(|(_, layer)| layer.theme.as_ref()) {
+            theme = Builtin::named(name).map_err(|why| eyre!("theme: {why}"))?;
         }
         // the last layer that says whether the session may write decides it, and is what a refusal names
         let decided = layers
@@ -351,6 +376,7 @@ impl Settings {
         Ok(Self {
             keymap: Keymap::layered(&keys)?,
             access,
+            theme,
             log_level: log_level.unwrap_or_default(),
             history: history.unwrap_or_default(),
             sessions,

@@ -116,6 +116,8 @@ impl StatsView {
         let inner = block.inner(area);
         frame.render_widget(block, area);
         view::render(frame, inner, &mut self.screen, Instant::now());
+        // it is `shoaladm stats`' own, which draws in the terminal's sixteen and knows of no theme
+        theme.translate(frame.buffer_mut(), inner);
     }
 }
 

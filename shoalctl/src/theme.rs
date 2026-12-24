@@ -7,12 +7,28 @@
 //! it would be in the old theme's after another was taken up: keep what a thing is, and style it as it is drawn.
 //!
 //! Two things that mean something else are two roles even where they are one colour today, so that a theme can part them.
+//!
+//! The themes there are is [`Builtin`]'s to say, and how many colours the terminal has is [`Depth`]'s. A theme is brought to that depth
+//! once, as it is taken up, and what draws never asks.
+//!
+//! **What was drawn in no colour gets the theme's at the end of the frame**, by [`Theme::settle`], so a theme with a background of its own
+//! needs nothing of what draws.
 
-use ratatui::style::{Color, Style};
+mod builtin;
+mod depth;
+
+pub use builtin::Builtin;
+pub use depth::Depth;
+
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
 
 /// What a colour is for
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Role {
+    /// What is behind everything, which is the terminal's own where a theme has none
+    Background,
     /// What is read: a value, a query, a line of text
     Text,
     /// What is said beside it: a hint, a type, a count, a rule between two columns
@@ -105,7 +121,8 @@ pub enum Role {
 
 impl Role {
     /// Every role, in the order they are declared in
-    pub const ALL: [Role; 44] = [
+    pub const ALL: [Role; 45] = [
+        Role::Background,
         Role::Text,
         Role::Muted,
         Role::Focus,
@@ -156,6 +173,7 @@ impl Role {
     #[must_use]
     pub fn name(self) -> &'static str {
         match self {
+            Role::Background => "background",
             Role::Text => "text",
             Role::Muted => "muted",
             Role::Focus => "focus",
@@ -206,6 +224,7 @@ impl Role {
     /// The colour it has in the theme the UI starts with
     fn usual(self) -> Color {
         match self {
+            Role::Background => Color::Reset,
             Role::Text => Color::White,
             Role::Muted => Color::DarkGray,
             Role::Focus => Color::Cyan,
@@ -259,12 +278,16 @@ impl Role {
 pub struct Theme {
     /// The colours, each at its role's place
     colours: [Color; Role::ALL.len()],
+    /// What the terminal's own sixteen are drawn as, in the order it numbers them, or as they are if there is none
+    terminal: Option<[Color; 16]>,
+    /// Whether nothing is drawn in colour, so that what one would tell apart is told by bold and reverse
+    colourless: bool,
 }
 
 impl Default for Theme {
     /// The colours for a dark terminal, which are its own sixteen but for what is behind an overlay and a chosen entry
     fn default() -> Self {
-        Self { colours: Role::ALL.map(Role::usual) }
+        Self { colours: Role::ALL.map(Role::usual), terminal: None, colourless: false }
     }
 }
 
@@ -279,6 +302,12 @@ impl Theme {
         self.colours[role as usize]
     }
 
+    /// Whether nothing is drawn in colour
+    #[must_use]
+    pub fn colourless(&self) -> bool {
+        self.colourless
+    }
+
     /// Text in the colour of a role
     ///
     /// # Arguments
@@ -286,7 +315,10 @@ impl Theme {
     /// * `role` - The text's role
     #[must_use]
     pub fn fg(&self, role: Role) -> Style {
-        Style::new().fg(self.colour(role))
+        let style = Style::new().fg(self.colour(role));
+        // with no colour, what stands out by one is bold: what has the keys, a name, a match and a key
+        let stands_out = matches!(role, Role::Focus | Role::Writes | Role::Typed | Role::Header | Role::Match | Role::Keys);
+        if self.colourless && stands_out { style.add_modifier(Modifier::BOLD) } else { style }
     }
 
     /// Text in the colour of one role on that of another
@@ -297,7 +329,69 @@ impl Theme {
     /// * `behind` - The role of what is behind it
     #[must_use]
     pub fn on(&self, text: Role, behind: Role) -> Style {
-        self.fg(text).bg(self.colour(behind))
+        self.behind(Style::new().fg(self.colour(text)), behind)
+    }
+
+    /// A style with the colour of a role behind it
+    ///
+    /// # Arguments
+    ///
+    /// * `style` - The style
+    /// * `role` - The role of what is behind it
+    #[must_use]
+    pub fn behind(&self, style: Style, role: Role) -> Style {
+        let style = style.bg(self.colour(role));
+        match role {
+            _ if !self.colourless => style,
+            // what is only set off from the rest has a border, or a neighbour that is marked
+            Role::Background | Role::Overlay | Role::OtherTab => style,
+            // the cursor is told from what is selected around it
+            Role::Selection => style.add_modifier(Modifier::REVERSED),
+            _ => style.add_modifier(Modifier::REVERSED | Modifier::BOLD),
+        }
+    }
+
+    /// Give what was drawn in no colour the theme's own text and background, once everything of a frame is drawn
+    ///
+    /// # Arguments
+    ///
+    /// * `buffer` - What was drawn
+    pub fn settle(&self, buffer: &mut Buffer) {
+        let (text, background) = (self.colour(Role::Text), self.colour(Role::Background));
+        // the terminal's own background has the terminal's own text on it
+        if background == Color::Reset && !self.colourless {
+            return;
+        }
+        for cell in &mut buffer.content {
+            // with no colour both are none, whatever something drew in one
+            if self.colourless || cell.fg == Color::Reset {
+                cell.fg = text;
+            }
+            if self.colourless || cell.bg == Color::Reset {
+                cell.bg = background;
+            }
+        }
+    }
+
+    /// Draw what was drawn in the terminal's own sixteen colours in the theme's, for what knows of no theme
+    ///
+    /// # Arguments
+    ///
+    /// * `buffer` - What was drawn
+    /// * `area` - Where that is
+    pub fn translate(&self, buffer: &mut Buffer, area: Rect) {
+        let own = |colour: Color| match (self.terminal, depth::place(colour)) {
+            (Some(terminal), Some(place)) => terminal[place],
+            _ => colour,
+        };
+        for at in area.intersection(buffer.area).positions() {
+            let cell = &mut buffer[at];
+            // a bar of colour is told by reverse where there is none
+            if self.colourless && cell.bg != Color::Reset {
+                cell.modifier |= Modifier::REVERSED;
+            }
+            (cell.fg, cell.bg) = (own(cell.fg), own(cell.bg));
+        }
     }
 
     /// The same theme with another colour for a role
@@ -315,13 +409,15 @@ impl Theme {
 
 #[cfg(test)]
 mod tests {
-    use super::{Role, Theme};
-    use ratatui::style::Color;
+    use super::{Builtin, Depth, Role, Theme};
+    use ratatui::buffer::Buffer;
+    use ratatui::layout::Rect;
+    use ratatui::style::{Color, Modifier};
     use std::collections::HashSet;
     use std::path::{Path, PathBuf};
 
-    /// The files that may name a colour: this one, the two the `accent` setting is read and kept in, and the tests of images' pixels
-    const MAY: [&str; 4] = ["theme.rs", "guard.rs", "settings.rs", "images.rs"];
+    /// The files that may name a colour: the theme's, the two the `accent` setting is read and kept in, and the tests of images' pixels
+    const MAY: [&str; 6] = ["theme.rs", "theme/builtin.rs", "theme/depth.rs", "guard.rs", "settings.rs", "images.rs"];
 
     /// The methods ratatui has for a colour by name, each also with `on_` before it
     const NAMED: [&str; 16] = [
@@ -390,6 +486,39 @@ mod tests {
             assert_eq!(role as usize, at, "{}", role.name());
         }
         assert_eq!(Role::ALL.map(Role::name).into_iter().collect::<HashSet<_>>().len(), Role::ALL.len());
+    }
+
+    /// What is drawn in no colour is given the theme's, and what is drawn in the terminal's sixteen its own of them, where asked to
+    #[test]
+    fn what_knows_of_no_theme_is_drawn_in_it() {
+        let area = Rect::new(0, 0, 3, 1);
+        let drawn = || {
+            let mut buffer = Buffer::empty(area);
+            buffer[(0, 0)].set_fg(Color::Cyan);
+            buffer[(1, 0)].set_fg(Color::Black).set_bg(Color::LightRed);
+            buffer
+        };
+        let nord = Builtin::Nord.theme();
+        let (text, background) = (nord.colour(Role::Text), nord.colour(Role::Background));
+        let mut buffer = drawn();
+        nord.translate(&mut buffer, area);
+        nord.settle(&mut buffer);
+        assert_eq!((buffer[(0, 0)].fg, buffer[(0, 0)].bg), (nord.colour(Role::Header), background));
+        assert_eq!(buffer[(1, 0)].fg, background);
+        assert!(matches!(buffer[(1, 0)].bg, Color::Rgb(..)) && buffer[(1, 0)].bg != background);
+        assert_eq!((buffer[(2, 0)].fg, buffer[(2, 0)].bg), (text, background));
+        // the default is the terminal's own, and leaves both as they are
+        let mut buffer = drawn();
+        Theme::default().translate(&mut buffer, area);
+        Theme::default().settle(&mut buffer);
+        assert_eq!(buffer, drawn());
+        // with no colour a bar of one is reversed
+        let mut buffer = drawn();
+        let none = Theme::default().at(Depth::None);
+        none.translate(&mut buffer, area);
+        none.settle(&mut buffer);
+        assert!(buffer.content.iter().all(|cell| (cell.fg, cell.bg) == (Color::Reset, Color::Reset)));
+        assert_eq!([0, 1, 2].map(|x| buffer[(x, 0)].modifier.contains(Modifier::REVERSED)), [false, true, false]);
     }
 
     /// A theme with another colour for a role has every other role's as it was

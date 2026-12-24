@@ -81,7 +81,7 @@ impl HelpOverlay {
             .title_alignment(Alignment::Center)
             .borders(Borders::ALL)
             .border_style(theme.fg(Role::OverlayBorder))
-            .style(Style::default().bg(theme.colour(Role::Overlay)));
+            .style(theme.behind(Style::default(), Role::Overlay));
         let paragraph = Paragraph::new(lines)
             .block(block)
             .style(theme.on(Role::Text, Role::Overlay));

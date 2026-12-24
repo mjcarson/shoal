@@ -19,6 +19,7 @@ shoalctl -i lab.yml     # a deployed cluster, connected to as its admin
 shoalctl --addr 10.0.0.1:12000   # a node, connected to as nobody
 shoalctl --addr 10.0.0.1:12000 --user admin --ca ca.pem   # logged in to over TLS, its password asked for
 shoalctl --read-only    # any of them, with every write refused
+shoalctl --theme nord   # any of them, in one of its themes
 shoalctl resume         # the tabs an earlier session had, picked from a list, with none of them run
 shoalctl -e 'SCAN COUNT(*) FROM Movie'   # no UI: the answer on stdout
 shoalctl -f nightly.shql                 # a file of statements, or stdin for `-`
@@ -304,6 +305,7 @@ shoalctl:
       accent: yellow               # what a session that can write is marked in
       log_level: debug             # how much of what the client does is logged
       history: 0                   # none of the queries run kept on disk, and no session
+  theme: gruvbox-dark              # what every cluster is drawn in
   sessions: {keep: 20, max_age: 30d}   # the newest 20 to resume, none older than a month
 ```
 
@@ -312,7 +314,8 @@ shoalctl:
 | `keys.preset` | The [keys](#keys) to start from, `vim` if absent |
 | `keys.bindings` | A context, an action in it, and the keys that action has there |
 | `read_only` | Whether every write is [refused](#a-session-that-may-not-write), `false` if absent |
-| `accent` | The colour a session that can write is marked in: a name such as `yellow`, `#rrggbb`, or an index of the terminal's 256. `magenta` if absent, and drawn nowhere in a read-only session |
+| `accent` | The colour a session that can write is marked in: a name such as `yellow`, `#rrggbb`, or an index of the terminal's 256. The [theme](#themes)'s own if absent, magenta in `dark`, and drawn nowhere in a read-only session |
+| `theme` | The [theme](#themes) the UI is drawn in, `dark` if absent. `--theme` is over it |
 | `log_level` | How much is [logged](#the-log): `off`, `error`, `warn`, `info`, `debug` or `trace`. `info` if absent |
 | `clipboard_limit` | The most bytes the terminal is sent to [copy a selection](#copying-to-the-clipboard), 100,000 if absent. `0` copies nothing |
 | `history` | How many of the [queries run](#the-query-history) are kept, the oldest let go of first. 10,000 if absent, and `0` keeps none on disk, nor any session |
@@ -351,6 +354,43 @@ What the UI keeps between runs is under `~/.local/state/shoal` (`$XDG_STATE_HOME
 ~~Nothing is written there yet, and the directory is not made until something is.~~ Since 2026-12-22 its [log](#the-log) is, and
 since 2026-12-23 [the queries run](#the-query-history) and [those you saved](#saved-queries), and since 2026-12-24
 [the sessions](#resuming-a-session).
+
+## Themes
+
+Since 2026-12-24 the UI is drawn in one of ten themes ([`Builtin`](code:shoalctl/src/theme/builtin.rs::Builtin)):
+
+| Theme | What it is |
+| --- | --- |
+| `dark` | The default, and the colours the UI always had: the terminal's own sixteen and a few greys, on the terminal's own background |
+| `light` | Dark on white |
+| `high-contrast` | White on black, every colour of text at 7 to 1 or more |
+| `catppuccin-mocha`, `catppuccin-latte` | [Catppuccin](https://github.com/catppuccin/palette)'s, dark and light |
+| `gruvbox-dark`, `gruvbox-light` | [Gruvbox](https://github.com/morhetz/gruvbox)'s |
+| `nord`, `dracula`, `one-dark` | [Nord](https://github.com/nordtheme/nord)'s, [Dracula](https://github.com/dracula/dracula-theme)'s and Atom's One Dark |
+
+- **Three ways to choose one, the later over the earlier**: `theme` in the [settings](#settings), for every cluster or for one;
+  `--theme <NAME>`; and `Space a`. A name that is no theme's stops shoalctl before it connects, naming the ten.
+- **`Space a` lists them, and each is drawn as the cursor comes to it**, over every pane. Typing searches the list. `Enter` keeps the theme for
+  this session, and anything else that closes the list puts back the one there was. Nothing is written to the config.
+- **Every theme but `dark` paints its own background**, so a light one is light on a dark terminal. [The stats tab](#the-stats-tab), which
+  `shoaladm` draws in the terminal's sixteen, is drawn in the theme's own sixteen.
+- **A palette's colour too faint to read on its background is moved towards the text until it can be.** Text is at 4.5 to 1 on what is behind
+  it and everything else at 3 to 1, held by a test. `dark` is held to its text alone, since its colours are the terminal's.
+- **[`accent`](#settings) is over every theme**, so a cluster marked in red is red in all of them.
+
+**A theme is drawn in as many colours as the terminal has** ([`Depth`](code:shoalctl/src/theme/depth.rs::Depth)), told by the environment:
+
+| The environment | Drawn in |
+| --- | --- |
+| `NO_COLOR` set to anything but nothing | No colour. The cursor, a chosen entry and a badge are bold and reversed, a selection is reversed, and the border with the keys is bold |
+| `COLORTERM` with `truecolor` or `24bit`, or a `TERM` that ends in `-direct` | The theme's own |
+| `256color` in either | The nearest of the 240 a user does not redefine |
+| anything else | The nearest of the sixteen, but that text is never one colour with what is behind it, nor a chosen entry red |
+
+With sixteen colours most palettes come near one another, and `dark` is the one made for them.
+
+What only a colour tells apart, such as the parts of a JSON object's preview, is not told apart under `NO_COLOR`, and an [image](#images) in half
+blocks is refused, being nothing else.
 
 ## What a tab is running
 
@@ -668,7 +708,7 @@ for its cluster or for every one. Any other can write. An entry's `read_only: fa
 but **no argument lifts what the config says**: the file is changed instead.
 
 **A session that can write is marked.** Its mode badge, the rule over the status bar and the border of the results are in
-its accent, magenta unless `accent` names another. A read-only one has the colours the UI always had, and its status bar
+its accent, magenta unless `accent` names another or the [theme](#themes) has one of its own. A read-only one is marked in none, and its status bar
 says `READ-ONLY`.
 
 **A read-only session refuses a write before it is previewed**, with nothing sent, and names the setting to change:
@@ -702,6 +742,7 @@ the only file that names a key.
 - while the queries run are searched: `history_search` alone;
 - while [the saved queries](#saved-queries) are listed: `saved` alone, and while one is given its name: `save_query` alone;
 - while [the sessions](#resuming-a-session) are listed: `sessions` alone, and while one is said what it is for: `describe_session` alone;
+- while [the themes](#themes) are listed: `themes` alone;
 - while [the palette](#the-palette) is open: `palette` alone;
 - while [the menu of a cell](#the-menu-of-a-cell) is open: `menu` alone;
 - while a cell is edited: `cell_edit`;
@@ -750,6 +791,7 @@ Outside the query box:
 | `Space s` | `Space S` | Go to [the cluster's figures](#the-stats-tab), opening their tab if there is none. In plain, `Space s` sorts a bucket or [an answer's rows](#sorting-the-rows-loaded) |
 | `Space g` | `Space g` | List [the saved queries](#saved-queries) |
 | `Space u` | `Space u` | List [the sessions kept](#resuming-a-session), to resume one |
+| `Space a` | `Space a` | List [the themes](#themes), each drawn as the cursor comes to it |
 | `Ctrl-k` / `Space ?` | `Ctrl-k` / `Space ?` | Open [the palette](#the-palette): any action, table, bucket or saved query. `Ctrl-k` opens it in the query box, the sidebar and whatever else is typed in too |
 | `Space j` | `Space j` | Go to the tab where work ended last, out of sight ([Notices](#notices)) |
 | `Space b` | `Space b` | Show [the schema's sidebar](#the-schemas-sidebar) and go to it, or hide it |
@@ -901,6 +943,16 @@ While the sessions are listed:
 | `Ctrl-e` | Say what it is for |
 | `Ctrl-d` | Delete it, the second time in a row |
 | `Esc` / `Ctrl-c` | Close the list; while a description is typed, leave the one there was |
+| `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
+
+While the themes are listed:
+
+| Key | Action |
+| --- | --- |
+| `Down` / `Ctrl-n` | Next theme found, drawn at once |
+| `Up` / `Ctrl-p` | Previous theme found, drawn at once |
+| `Enter` | Keep it for this session |
+| `Esc` / `Ctrl-c` | Close the list, and go back to the theme there was |
 | `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
 
 While the palette is open:
@@ -2396,7 +2448,8 @@ say they have a protocol they cannot draw, so the terminal is asked its name too
 | Konsole | half blocks |
 | any other, or one that gives no name | sixel if it says it has it, else half blocks |
 
-Half blocks are two pixels a character, coarse, and need only 24-bit colour.
+Half blocks are two pixels a character, coarse, and need only 24-bit colour. Under `NO_COLOR` they are refused by name and the object is
+shown as hex, since they are nothing else ([Themes](#themes)). A terminal with a protocol still draws the image.
 
 - **An image is read whole**, since a part of one can't be drawn: its first 64 KiB, then the rest with no key pressed.
 - **One larger than 16 MiB ([`IMAGE_BOUND`](code:shoalctl/src/images.rs::IMAGE_BOUND)) or of more than 128 million pixels
@@ -2452,7 +2505,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 24, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes

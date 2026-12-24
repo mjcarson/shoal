@@ -100,6 +100,9 @@ actions! {
     CloseSessions, "close_sessions", "Close the sessions";
     KeepDescription, "keep_description", "Keep what the session is for";
     LeaveDescription, "leave_description", "Leave what the session is for as it was";
+    OpenThemes, "open_themes", "List the themes, each drawn as the cursor comes to it";
+    KeepTheme, "keep_theme", "Keep the theme for this session";
+    CloseThemes, "close_themes", "Go back to the theme there was";
     OpenPalette, "open_palette", "Find an action, a table or a saved query";
     ChooseFound, "choose_found", "Run or open what was found";
     ClosePalette, "close_palette", "Close the palette";
@@ -261,6 +264,8 @@ pub enum Context {
     Sessions,
     /// What a session is for is being typed
     DescribeSession,
+    /// The themes are listed
+    Themes,
     /// The palette is open, over whatever its actions are done to
     Palette,
     /// The menu of what can be done to a cell is open
@@ -314,6 +319,7 @@ impl Context {
         Context::SaveQuery,
         Context::Sessions,
         Context::DescribeSession,
+        Context::Themes,
         Context::Palette,
         Context::Menu,
         Context::History,
@@ -346,6 +352,7 @@ impl Context {
             Context::SaveQuery => "save_query",
             Context::Sessions => "sessions",
             Context::DescribeSession => "describe_session",
+            Context::Themes => "themes",
             Context::Palette => "palette",
             Context::Menu => "menu",
             Context::History => "history",
@@ -391,6 +398,7 @@ impl Context {
                 | Context::SaveQuery
                 | Context::Sessions
                 | Context::DescribeSession
+                | Context::Themes
                 | Context::Palette
                 | Context::History
                 | Context::Completion
@@ -688,6 +696,16 @@ const SHARED: &[PresetBinding] = &[
     (Context::DescribeSession, Action::CursorRight, &["right"]),
     (Context::DescribeSession, Action::CursorStart, &["home"]),
     (Context::DescribeSession, Action::CursorEnd, &["end"]),
+    (Context::Themes, Action::KeepTheme, &["enter"]),
+    (Context::Themes, Action::CloseThemes, &["esc", "ctrl-c"]),
+    (Context::Themes, Action::MoveDown, &["down", "ctrl-n"]),
+    (Context::Themes, Action::MoveUp, &["up", "ctrl-p"]),
+    (Context::Themes, Action::DeleteBefore, &["backspace"]),
+    (Context::Themes, Action::DeleteAt, &["delete"]),
+    (Context::Themes, Action::CursorLeft, &["left"]),
+    (Context::Themes, Action::CursorRight, &["right"]),
+    (Context::Themes, Action::CursorStart, &["home"]),
+    (Context::Themes, Action::CursorEnd, &["end"]),
     (Context::Palette, Action::ChooseFound, &["enter"]),
     (Context::Palette, Action::ClosePalette, &["esc", "ctrl-c"]),
     (Context::Palette, Action::MoveDown, &["down", "ctrl-n"]),
@@ -850,6 +868,7 @@ const SHARED: &[PresetBinding] = &[
     (Context::Normal, Action::OpenClusterTab, &["space c"]),
     (Context::Normal, Action::OpenSaved, &["space g"]),
     (Context::Normal, Action::OpenSessions, &["space u"]),
+    (Context::Normal, Action::OpenThemes, &["space a"]),
     (Context::Normal, Action::OpenLogTab, &["space l"]),
     (Context::Normal, Action::OpenNotice, &["space j"]),
     (Context::Normal, Action::ToggleSidebar, &["space b"]),

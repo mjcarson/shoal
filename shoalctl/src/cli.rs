@@ -56,6 +56,7 @@ use crate::saved::Files;
 use crate::script::{self, Halt, Script, Shown, Streams};
 use crate::session::{Deployed, Session};
 use crate::settings::SettingsFile;
+use crate::theme::Builtin;
 
 /// The address the terminal UI connects to when nothing names a cluster
 pub const DEFAULT_ADDR: &str = "127.0.0.1:12000";
@@ -103,6 +104,9 @@ pub struct TuiArgs {
     /// Refuse every write, whatever the config says
     #[clap(long, global = true)]
     pub read_only: bool,
+    /// The theme to draw the UI in, over the config's: dark, light, high-contrast or one of the palettes a wrong name lists
+    #[clap(long, global = true, value_name = "NAME", value_parser = Builtin::named)]
+    pub theme: Option<Builtin>,
     /// Run these statements, a `;` between each, and exit without opening the UI; may be given more than once
     #[clap(long, short, value_name = "STATEMENTS", allow_hyphen_values = true, conflicts_with = "file")]
     pub execute: Vec<String>,
@@ -396,7 +400,7 @@ where
     };
     // the flag goes over whatever the cluster was given, and only takes writing away
     let cluster = deployment.as_ref().map(|deployment| deployment.inventory.name.as_str());
-    let mut settings = settings.for_cluster(cluster).skip_bad_rows(args.skip_bad_rows);
+    let mut settings = settings.for_cluster(cluster).skip_bad_rows(args.skip_bad_rows).themed(args.theme);
     if args.read_only {
         settings = settings.read_only();
     }
@@ -543,6 +547,21 @@ mod tests {
         }
         // it takes no value, so it cannot be used to lift a config's setting
         assert!(parse(&["--read-only=false"]).is_err());
+    }
+
+    /// A theme is named wherever it connects, over the config's, and one there is none of is refused with those there are
+    #[test]
+    fn a_theme_is_named() {
+        assert_eq!(parse(&[]).unwrap().tui.theme, None);
+        for args in [&["--theme", "nord"][..], &["-i", "lab.yml", "resume", "--theme", "nord"]] {
+            assert_eq!(parse(args).unwrap().tui.theme, Some(Builtin::Nord), "{args:?}");
+        }
+        let refused = parse(&["--theme", "norde"]).unwrap_err().to_string();
+        assert!(refused.contains("norde") && refused.contains("high-contrast"), "{refused}");
+        // with none given the config's is kept
+        let light = crate::settings::Settings { theme: Builtin::Light, ..Default::default() };
+        assert_eq!(light.clone().themed(None).theme, Builtin::Light);
+        assert_eq!(light.themed(Some(Builtin::Nord)).theme, Builtin::Nord);
     }
 
     /// A user, a CA and a server name are of an address alone, and nothing takes a password

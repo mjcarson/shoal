@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[BOLD | REVERSED] ¯\_(ツ[] [BOLD | REVERSED])_/¯ [] [BOLD | REVERSED] + [] │
+[]└─┘
+[]┌[BOLD] Query []─┐
+[]│ │
+[]└─┘
+[BOLD]┌Results─┐
+[BOLD]│[]# │ [BOLD] id[] │ [BOLD]title[] │ [BOLD]overview [] │ [BOLD]score[] │ [BOLD]tagline [] │ [BOLD]runtime[] [BOLD]│
+[BOLD]│[]# │ [REVERSED]#[] │ [REVERSED]Heat [] │ [REVERSED]overview # [] │ [REVERSED] #[] │ [REVERSED]It's "on"[] │ [REVERSED] #[] [BOLD]│
+[BOLD]│[]# │ [BOLD | REVERSED]#[] │ [REVERSED]Ronin[] │ [REVERSED]{"cut": "final", "minutes": # "tags"…[] │ [REVERSED] #[] │ [ITALIC | REVERSED]NULL [] │ [REVERSED] #[] [BOLD]│
+[BOLD]│[]# │ # │ Stale │ overview # │ # │ It's "on" │ # [BOLD]│
+[BOLD]│[]# │ # │ Alien │ overview # │ # │ It's "on" │ # [BOLD]│
+[BOLD]│[]# rows [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]│[] [BOLD]│
+[BOLD]└─┘
+[BOLD]─
+[BOLD | REVERSED] NORMAL [] id, # of # rows loaded · sum # · mean #e# · least # · greatest # · # values · # nulls · …

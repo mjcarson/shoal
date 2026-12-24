@@ -286,12 +286,13 @@ impl Node {
                 continue;
             }
             // a get counts as asked while it is held back
-            let held_back = matches!(first, Write::Read(_)) && self.reads_gate.available_permits() == 0;
-            if held_back {
-                self.asked.lock().unwrap().waiting += 1;
-            }
             if matches!(first, Write::Read(_)) {
-                self.reads_gate.acquire().await.expect("the gate is never closed").forget();
+                // whether it is held is asked by taking one, since a test may hold them back between a look and a take
+                let taken = self.reads_gate.try_acquire().map(tokio::sync::SemaphorePermit::forget);
+                if taken.is_err() {
+                    self.asked.lock().unwrap().waiting += 1;
+                    self.reads_gate.acquire().await.expect("the gate is never closed").forget();
+                }
             }
             // what it was asked is kept, and neither lock is held over what is waited for below
             let data = {

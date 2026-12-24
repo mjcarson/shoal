@@ -111,6 +111,7 @@ use resume::{Resume, Sessions};
 use saved::Files;
 use session::Session;
 use settings::Settings;
+use theme::Depth;
 
 /// Events that can be received by the main event loop
 pub enum AppEvent<S: QuerySupport> {
@@ -403,10 +404,13 @@ where
 {
     // what is copied goes to the clipboard of the terminal this is drawn on
     let clipboard = Clipboard::of_terminal(settings.clipboard_limit);
+    // in no more colours than that terminal has, as its environment says
+    let depth = Depth::of_terminal();
     // Create our app with the request channel and the user's own settings
     let mut app = App::with_session(session, settings)
         .logged(log)
-        .drawing(images)
+        .drawing(images.at(depth))
+        .at_depth(depth)
         .remembering(history)
         .saving(files)
         .copying_to(clipboard)

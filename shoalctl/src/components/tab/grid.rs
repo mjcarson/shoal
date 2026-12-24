@@ -2254,8 +2254,8 @@ pub(super) fn cell_style(kind: CellKind, at_cursor: bool, selected: bool, theme:
     };
     // a null's own grey can't be seen on the selection's
     match (selected, kind) {
-        (true, CellKind::Null) => style.fg(theme.colour(Role::OnSelection)).bg(theme.colour(Role::Selection)),
-        (true, _) => style.bg(theme.colour(Role::Selection)),
+        (true, CellKind::Null) => theme.behind(style.fg(theme.colour(Role::OnSelection)), Role::Selection),
+        (true, _) => theme.behind(style, Role::Selection),
         (false, _) => style,
     }
 }

@@ -2551,6 +2551,10 @@ cargo test -p shoalctl --test resume
 cargo test -p shoalctl --lib theme
 cargo test -p shoalctl --test theme
 SHOALCTL_SCREENS=write cargo test -p shoalctl --test theme
+# the themes to choose from (2026-12-24): contrast, the nearest of 256 and of sixteen, no colour, and the list. By hand, on a standalone node,
+# `--theme <name>` under `COLORTERM=truecolor`, `TERM=xterm-256color`, `TERM=xterm` and `NO_COLOR=1`, and `space a` over rows and the stats tab
+cargo test -p shoalctl --lib theme::
+cargo test -p shoalctl --test theme theme
 # the clipboard (2026-12-24): each format decoded out of the OSC 52 sent, and what is refused. By hand, the example `bucket_browser` in a
 # `tmux -L <name>` of its own with `set -s set-clipboard on`, whose `show-buffer` is what was copied
 cargo test -p shoalctl --lib clipboard

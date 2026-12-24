@@ -28,7 +28,7 @@ use crate::AppEvent;
 use crate::clipboard::{Clipboard, CopyAs};
 use crate::components::{
     CompletionMenu, Cost, DeleteKeys, Drill, ErrorBar, ExportKeys, Folded, FoldedSlot, Found, Grid, HelpOverlay, HistorySearch, Hit, ListingState, Menu, Opened, Paging, Palette, PaletteAction, PaletteKeys, Preview, PreviewKeys, PromptKeys, QueryError, Reach, RowsAs, SaveKeys, SavePrompt, SavedKeys, SavedList, SessionKeys, SessionList, ScanRead, Sidebar, SidebarKeys, Sourced, Statement, StatsView, StatusBar, Tab, TabContent, TabKind,
-    TabQueryBar, TabSelector, TabState, UploadKeys, count,
+    TabQueryBar, TabSelector, TabState, ThemeKeys, ThemeList, UploadKeys, count,
 };
 use crate::guard::{Access, WriteKind};
 use crate::keymap::{Action, Chord, Context, Keymap, Late, Resolved, written};
@@ -44,7 +44,7 @@ use crate::saved::{Files, Kept, Read};
 use crate::session::{Pinned, Session, Set};
 use crate::settings::Settings;
 use crate::tasks;
-use crate::theme::{Role, Theme};
+use crate::theme::{Builtin, Depth, Role, Theme};
 use crate::transfers::{Origin, Transfers};
 
 /// The longest between two clicks that make a double click
@@ -134,6 +134,8 @@ enum Over {
     Save(SavePrompt),
     /// The sessions kept
     Sessions(SessionList),
+    /// The themes
+    Themes(ThemeList),
     /// The actions, the tables, the buckets and the saved queries
     Palette(Palette),
     /// What can be done to a cell, which is over the rows rather than under the query box
@@ -296,6 +298,12 @@ pub struct App<S: QuerySupport + Send + Sync> {
     pub sidebar_focused: bool,
     /// The colours everything is drawn in, a colour changed here being drawn at the next frame
     pub theme: Theme,
+    /// The theme that is kept, whichever the list of them is on
+    kept_theme: Builtin,
+    /// The theme those colours were last made from, and how many the terminal was taken to have
+    worn: (Builtin, Depth),
+    /// How many colours the terminal has
+    depth: Depth,
     /// What the sidebar's border is drawn as while it is focused, which is the results'
     sidebar_border: Role,
     /// Tells what reads the figures the sidebar shows whether it is shown, once it has been
@@ -378,7 +386,7 @@ where
     /// * `settings` - The user's other settings
     pub fn with_session(session: Session<S>, settings: Settings) -> Self {
         // the log, the history and the session are opened by whoever opens the UI, as these say
-        let Settings { keymap, access, log_level: _, history: _, sessions: _, reads: _, node: _, skip_bad_rows, clipboard_limit: _ } = settings;
+        let Settings { keymap, access, theme: kept_theme, log_level: _, history: _, sessions: _, reads: _, node: _, skip_bad_rows, clipboard_limit: _ } = settings;
         // create the channel for app events we need to handle
         let (app_tx, app_rx) = kanal::unbounded_async::<AppEvent<S>>();
         // create the initial tab state so we can grab the first tab's UUID
@@ -397,10 +405,7 @@ where
         let sidebar_border = access.marked().unwrap_or(Role::Focus);
         let content_component = TabContent::new().bordered(sidebar_border);
         // which is the user's own, where their settings name one
-        let theme = match access.accent() {
-            Some(accent) => Theme::default().with(Role::Writes, accent),
-            None => Theme::default(),
-        };
+        let theme = kept_theme.worn(access.accent(), Depth::default());
         // create our app
         let linked = session.client().clone();
         Self {
@@ -451,6 +456,9 @@ where
             sidebar_ratio: SIDEBAR_RATIO,
             sidebar_focused: false,
             theme,
+            kept_theme,
+            worn: (kept_theme, Depth::default()),
+            depth: Depth::default(),
             sidebar_border,
             figures_shown: None,
             editor: Editor::default(),
@@ -614,6 +622,19 @@ where
                 Action::MoveUp => list.step(-1),
                 _ => return list.edit(action),
             },
+            Some(Over::Themes(list)) => match action {
+                Action::CloseThemes => self.over = None,
+                // with none under the cursor there is none to keep
+                Action::KeepTheme => {
+                    if let Some(found) = list.found() {
+                        self.kept_theme = found;
+                        self.over = None;
+                    }
+                }
+                Action::MoveDown => list.step(1),
+                Action::MoveUp => list.step(-1),
+                _ => return list.edit(action),
+            },
             Some(Over::Palette(palette)) => match action {
                 Action::ClosePalette => self.over = None,
                 Action::ChooseFound => self.choose_found(),
@@ -676,6 +697,21 @@ where
             let (event, app_tx) = lost;
             let _ = app_tx.send(event(Err(said))).await;
         });
+    }
+
+    /// Draw in the theme under the cursor of the list of them, or in the one that is kept while that is not open
+    ///
+    /// It is asked as each frame begins, so the list may be closed in any way and leaves nothing to put back.
+    fn wear(&mut self) {
+        let shown = match &self.over {
+            Some(Over::Themes(list)) => list.found(),
+            _ => None,
+        };
+        let wanted = (shown.unwrap_or(self.kept_theme), self.depth);
+        if self.worn != wanted {
+            self.worn = wanted;
+            self.theme = wanted.0.worn(self.access.accent(), wanted.1);
+        }
     }
 
     /// List the sessions kept, reading them again, so that those of other shoalctls are there
@@ -1138,6 +1174,17 @@ where
         if !tab.step_history(&self.history, older) && tab.completion.is_open() {
             tab.edit(if older { Action::PreviousCompletion } else { Action::NextCompletion });
         }
+    }
+
+    /// Draw in the colours the terminal has, rather than in any
+    ///
+    /// # Arguments
+    ///
+    /// * `depth` - How many those are
+    #[must_use]
+    pub fn at_depth(mut self, depth: Depth) -> Self {
+        self.depth = depth;
+        self
     }
 
     /// Draw images as the terminal this app is in can, rather than in half blocks
@@ -1706,6 +1753,7 @@ where
             Some(Over::Saved(list)) => return list.type_char(c),
             Some(Over::Save(prompt)) => return prompt.type_char(c),
             Some(Over::Sessions(list)) => return list.type_char(c),
+            Some(Over::Themes(list)) => return list.type_char(c),
             Some(Over::Palette(palette)) => return palette.type_char(c),
             Some(Over::Menu(_)) => return,
             None => {}
@@ -1753,6 +1801,7 @@ where
             Some(Over::Save(_)) => return vec![Context::SaveQuery],
             Some(Over::Sessions(list)) if list.describing() => return vec![Context::DescribeSession],
             Some(Over::Sessions(_)) => return vec![Context::Sessions],
+            Some(Over::Themes(_)) => return vec![Context::Themes],
             Some(Over::Palette(_)) => return vec![Context::Palette],
             Some(Over::Menu(_)) => return vec![Context::Menu],
             None => {}
@@ -1860,6 +1909,7 @@ where
             Action::SaveQuery if self.query_focused => self.ask_name(),
             // list the sessions kept, to resume one
             Action::OpenSessions => self.list_sessions(),
+            Action::OpenThemes => self.over = Some(Over::Themes(ThemeList::new(self.kept_theme))),
             // find anything there is to do or to open
             Action::OpenPalette => self.open_palette(),
             // hand the query to the user's editor, which the event loop does once this is handled
@@ -3097,6 +3147,8 @@ where
     pub fn render(&mut self, frame: &mut Frame) {
         use ratatui::layout::{Constraint, Layout};
 
+        // a theme that was come to in the list of them is what all of this is drawn in
+        self.wear();
         // two results scrolled together are matched before anything is said of either
         self.match_pair();
         // what is about to be drawn is seen, so nothing is left to say of it
@@ -3264,6 +3316,10 @@ where
             keep: self.key_of(Context::DescribeSession, Action::KeepDescription),
             leave: self.key_of(Context::DescribeSession, Action::LeaveDescription),
         };
+        let themes = ThemeKeys {
+            keep: self.key_of(Context::Themes, Action::KeepTheme),
+            close: self.key_of(Context::Themes, Action::CloseThemes),
+        };
         let palette = PaletteKeys { choose: self.key_of(Context::Palette, Action::ChooseFound) };
         self.completion_menu.put_away();
         match &mut self.over {
@@ -3271,6 +3327,7 @@ where
             Some(Over::Saved(list)) => list.draw(frame, chunks[1], &saved, &self.theme),
             Some(Over::Save(prompt)) => prompt.draw(frame, chunks[1], &self.files, &save, &self.theme),
             Some(Over::Sessions(list)) => list.draw(frame, chunks[1], &sessions, &self.theme),
+            Some(Over::Themes(list)) => list.draw(frame, chunks[1], &themes, &self.theme),
             Some(Over::Palette(open)) => open.draw(frame, chunks[1], &palette, &self.theme),
             Some(Over::Menu(menu)) => menu.draw(frame, &self.theme),
             None => {
@@ -3290,6 +3347,8 @@ where
             self.help_overlay
                 .render(frame, frame.area(), &written(&self.pending), &[&next, &completion, &cancel], &self.theme);
         }
+        // whatever was drawn in no colour is the theme's too
+        self.theme.settle(frame.buffer_mut());
     }
 
     /// Start handling events and updating our tui

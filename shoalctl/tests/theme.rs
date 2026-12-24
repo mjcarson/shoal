@@ -25,12 +25,13 @@ use shoalctl::log::{self, LogLevel};
 use shoalctl::resume::{SessionCap, Sessions};
 use shoalctl::saved::{Files, PROJECT_FILE};
 use shoalctl::settings::Settings;
-use shoalctl::theme::{Role, Theme};
+use shoalctl::theme::{Builtin, Depth, Role, Theme};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
+use unicode_width::UnicodeWidthStr;
 
 mod films;
 mod shelf;
@@ -871,6 +872,131 @@ async fn a_theme_is_taken_up_at_the_next_frame() {
     ui.app.theme = theme;
     ui.terminal.draw(|frame| ui.app.render(frame)).expect("failed to draw");
     only(&ui.terminal, one, "an object");
+}
+
+/// Hold every cell of a screen to the colours of a theme, none of them the terminal's own
+///
+/// # Arguments
+///
+/// * `terminal` - The terminal
+/// * `theme` - The theme
+/// * `what` - What is drawn on it
+fn within(terminal: &Terminal<TestBackend>, theme: Builtin, what: &str) {
+    let colours = Role::ALL.map(|role| theme.theme().colour(role));
+    let buffer = terminal.backend().buffer();
+    for (at, cell) in buffer.content().iter().enumerate() {
+        // the second half of a wide character is the terminal's to draw, and is never sent to it
+        if at > 0 && UnicodeWidthStr::width(buffer.content()[at - 1].symbol()) > 1 {
+            continue;
+        }
+        for found in [cell.fg, cell.bg] {
+            assert!(colours.contains(&found), "{what} in {}: {found} of {:?} at {:?}", theme.name(), cell.symbol(), buffer.pos_of(at));
+        }
+    }
+}
+
+/// Every tab is drawn whole in the theme its list is on, at the next frame, and in the one there was once that is left
+#[tokio::test(flavor = "multi_thread")]
+async fn a_theme_is_taken_up_from_the_list() {
+    // rows, a copy of them beside them, the log and the stats, each drawn in the first theme before any other
+    let mut ui = over_films().await;
+    ui.drawn();
+    ui.app.perform(Action::SplitBeside);
+    ui.app.perform(Action::OpenLogTab);
+    ui.app.perform(Action::OpenStatsTab);
+    let tabs = ui.app.tabs.tabs.len();
+    assert_eq!(tabs, 4);
+    for _ in 0..tabs {
+        ui.app.perform(Action::NextTab);
+        ui.drawn();
+    }
+    let mut before = Builtin::Dark;
+    for theme in Builtin::ALL.into_iter().skip(1) {
+        // the list opens on the theme there is, and the next is under the cursor after one key
+        typed(&mut ui, " a");
+        ui.press(KeyCode::Down);
+        let drawn = ui.drawn();
+        assert!(drawn.contains("Themes (10 found)"), "{drawn}");
+        within(&ui.terminal, theme, "the list");
+        // left, it is as it was
+        ui.press(KeyCode::Esc);
+        ui.drawn();
+        assert_eq!(ui.app.theme, before.theme(), "{} was not put back", before.name());
+        typed(&mut ui, " a");
+        ui.press(KeyCode::Down);
+        ui.press(KeyCode::Enter);
+        for _ in 0..tabs {
+            ui.app.perform(Action::NextTab);
+            ui.drawn();
+            within(&ui.terminal, theme, &format!("tab {}", ui.app.tabs.active));
+        }
+        before = theme;
+    }
+    // what is typed finds one, and with none found it is the one that is kept
+    typed(&mut ui, " adracula");
+    ui.drawn();
+    within(&ui.terminal, Builtin::Dracula, "the list");
+    typed(&mut ui, "zzz");
+    ui.press(KeyCode::Enter);
+    ui.drawn();
+    within(&ui.terminal, before, "a list with nothing in it");
+}
+
+/// The list as it opens and with a theme come to, a light screen, and one in no colour
+#[tokio::test(flavor = "multi_thread")]
+async fn themes_are_drawn_as_they_are() {
+    let mut ui = over_films().await;
+    ui.app.perform(Action::OpenThemes);
+    shot!(ui, "themes");
+    typed(&mut ui, "latte");
+    shot!(ui, "themes-latte");
+    let light = Settings { theme: Builtin::Light, ..Settings::default() };
+    ui.reopen(App::with_settings(ui.shoal.clone(), light));
+    ui.app.perform(Action::SelectRow);
+    shot!(ui, "theme-light");
+    let app = App::new(ui.shoal.clone()).at_depth(Depth::None);
+    ui.reopen(app);
+    ui.app.perform(Action::SelectRow);
+    shot!(ui, "theme-none");
+    ui.app.perform(Action::OpenThemes);
+    shot!(ui, "themes-none");
+}
+
+/// With no colour to draw in nothing has one, and the cursor, a selection, a chosen entry and what has the keys are told by bold and reverse
+#[tokio::test(flavor = "multi_thread")]
+async fn without_colour_the_modifiers_tell() {
+    for theme in Builtin::ALL {
+        let mut ui = over_films().await;
+        // the user's own colour for a session that can write is one too
+        let access = Access::Writes { accent: Some(Color::Rgb(255, 136, 0)) };
+        let settings = Settings { theme, access, ..Settings::default() };
+        let app = App::with_settings(ui.shoal.clone(), settings).at_depth(Depth::None);
+        ui.reopen(app);
+        ui.app.perform(Action::SelectRow);
+        ui.drawn();
+        // the cells of the row that is selected, and of the one the cursor is on
+        let count = |ui: &Session, wanted: Modifier| {
+            let cells = ui.terminal.backend().buffer().content().iter();
+            cells.filter(|cell| cell.modifier.intersection(Modifier::BOLD | Modifier::REVERSED) == wanted).count()
+        };
+        assert!(count(&ui, Modifier::REVERSED) > 5, "no selection is seen");
+        assert!(count(&ui, Modifier::REVERSED | Modifier::BOLD) > 1, "no cursor is seen");
+        ui.app.perform(Action::SplitBeside);
+        ui.drawn();
+        // the pane with the keys has a bold corner, and the one beside it has not
+        let corners: Vec<bool> = {
+            let cells = ui.terminal.backend().buffer().content().iter();
+            cells.filter(|cell| cell.symbol() == "└").map(|cell| cell.modifier.contains(Modifier::BOLD)).collect()
+        };
+        assert!(corners.contains(&true) && corners.contains(&false), "{corners:?}");
+        for action in [Action::ToggleSidebar, Action::ToggleHistogram, Action::OpenThemes, Action::OpenPalette, Action::OpenLogTab, Action::OpenStatsTab] {
+            ui.app.sidebar_focused = false;
+            ui.app.perform(action);
+            ui.drawn();
+            let coloured = ui.terminal.backend().buffer().content().iter().find(|cell| (cell.fg, cell.bg) != (Color::Reset, Color::Reset));
+            assert_eq!(coloured, None, "{} is drawn in colour", action.name());
+        }
+    }
 }
 
 /// The status bar in each mode and kind of session, and as its node is lost and comes back

@@ -528,7 +528,7 @@ impl Sidebar {
             // the cursor is the grid's while the sidebar has the keys, and faint while it does not
             let style = match (row == self.cursor, focused) {
                 (true, true) => style.patch(theme.on(Role::OnCursor, Role::Cursor)),
-                (true, false) => style.bg(theme.colour(Role::Selection)),
+                (true, false) => theme.behind(style, Role::Selection),
                 (false, _) => style,
             };
             let entry = &self.entries[*at];

@@ -13,6 +13,7 @@ use shoal::shared::protocol::read::ReadLevel;
 use shoal::shared::scan_lanes::Prefer;
 use shoalctl::session::Reads;
 use shoalctl::settings::{Settings, SettingsFile};
+use shoalctl::theme::Builtin;
 use std::path::PathBuf;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -72,6 +73,20 @@ fn no_config_file_is_todays_keymap() {
             assert_eq!(settings, Settings::default());
             assert_eq!(settings.keymap, Keymap::default());
         }
+    }
+}
+
+/// A cluster's theme is over the file's, and one there is none of is refused by name with those there are, whichever would be drawn
+#[test]
+fn a_clusters_theme_is_over_the_files() {
+    let file = read("shoalctl:\n  theme: nord\n  inventories:\n    prod: {theme: high-contrast}\n    lab: {read_only: true}\n");
+    for (cluster, theme) in [(None, Builtin::Nord), (Some("lab"), Builtin::Nord), (Some("prod"), Builtin::HighContrast)] {
+        assert_eq!(file.clone().for_cluster(cluster).theme, theme, "{cluster:?}");
+    }
+    for wrong in ["shoalctl:\n  theme: solarised\n", "shoalctl:\n  theme: solarised\n  inventories:\n    prod: {theme: nord}\n"] {
+        let (_dir, path) = config(wrong);
+        let refused = format!("{:#}", SettingsFile::read(&path).expect_err("it is no theme"));
+        assert!(refused.contains("theme: `solarised`") && refused.contains("gruvbox-light"), "{refused}");
     }
 }
 
