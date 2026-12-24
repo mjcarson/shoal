@@ -408,6 +408,16 @@ where
     run_with(session, settings, &log, History::default(), Files::default()).await
 }
 
+/// Have errors and panics reported with their context, by color-eyre
+///
+/// One that is already installed is no failure: a program may have installed its own, and the first error eyre builds
+/// fixes its default in place for good. So this is called before anything that can build one
+/// ([Resolved #496](../../docs/src/appendix/resolved/shoalctl-starts-with-no-inventory.md)).
+pub(crate) fn report_errors() {
+    // it fails for nothing but a hook that is there already, and errors are then reported by that
+    let _ = color_eyre::install();
+}
+
 /// Run the shoalctl TUI application with a user's settings
 ///
 /// This function initializes the terminal, enables mouse capture, runs the main
@@ -452,8 +462,8 @@ where
             >,
         >,
 {
-    // setup eyre so it can help us have nice errors
-    color_eyre::install()?;
+    // setup eyre so it can help us have nice errors, where the command line has not already
+    report_errors();
     // initialize the terminal
     let mut terminal = ratatui::init();
     // that restores the terminal on any thread's panic, so keep it to the UI's own
@@ -481,4 +491,18 @@ where
         eprintln!("{path} was being uploaded, and is left half written");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// Errors reported by something else already, a program's own hook or eyre's default, stop nothing
+    #[test]
+    fn a_hook_in_place_stops_nothing() {
+        // the first error built puts eyre's default hook in place, which no other can then replace
+        let error = color_eyre::eyre::eyre!("nothing names an inventory");
+        super::report_errors();
+        super::report_errors();
+        assert_eq!(error.to_string(), "nothing names an inventory");
+        assert!(color_eyre::install().is_err());
+    }
 }

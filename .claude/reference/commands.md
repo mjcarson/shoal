@@ -2493,7 +2493,7 @@ cargo test -p tmdb-dataset --test shoalctl_exports
 cargo test -p shoalctl --lib script
 cargo test -p shoalctl --lib table
 cargo test -p shoalctl --test script
-cargo test -p tmdb-dataset --test shoalctl_scripts
+cargo test -p tmdb-dataset --test shoalctl_scripts   # and the UI opened in a pty where nothing names an inventory (Resolved #496)
 # rows imported (2026-12-24): the readers of CSV and JSON and the refused file; what refuses a file, what is sent again, a cancel and the
 # preview, over `shoalctl/tests/films/mod.rs`, whose node fails the inserts a test names; and 100,000 rows and a round trip on a node
 cargo test -p shoalctl --lib imports

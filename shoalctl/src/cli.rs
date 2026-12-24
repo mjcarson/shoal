@@ -278,6 +278,8 @@ where
             >,
         >,
 {
+    // before anything can build an error, since the first one built fixes how every other is reported
+    crate::report_errors();
     // the statements are read first, and a format for rows that nothing will write is refused
     let script = match args.script::<S>() {
         Ok(None) if args.format.is_some() => fail("--format is of the rows of -e or -f, and neither was given"),

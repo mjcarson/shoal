@@ -4,8 +4,9 @@
 //! what a script writes is on the node, that what it reads back is what was written, and that a statement the node refuses ends it.
 
 use shoal::ShoalPool;
+use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::Duration;
 use tempfile::TempDir;
 use tmdb_dataset::Tmdb;
@@ -89,5 +90,72 @@ fn a_script_writes_and_reads_a_node() {
     let ran = tui(home.path(), &addr, &["-f", path]);
     assert_eq!((ran.status.code(), text(&ran.stdout)), (Some(1), ""));
     assert!(text(&ran.stderr).starts_with(&format!("{path}:1: the insert was refused, RowExists")), "{}", text(&ran.stderr));
+    pool.exit().expect("the node stopped");
+}
+
+/// Open the loader's `tui` in a terminal, press `q` once it draws, and return what it wrote and whether it ended well
+///
+/// # Arguments
+///
+/// * `home` - A home with no config of the user's in it, which is the working directory too
+/// * `args` - The arguments after `tui`
+fn opened(home: &Path, args: &str) -> (String, bool) {
+    let program = env!("CARGO_BIN_EXE_tmdb-dataset-loader");
+    // util-linux's `script` is a terminal for whatever it runs, and ends as that did; one that never leaves is stopped
+    let mut command = Command::new("script");
+    command.args(["-qec", &format!("stty rows 40 cols 120; exec timeout --foreground 30 '{program}' tui {args}"), "/dev/null"]);
+    command.envs(["HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME"].map(|name| (name, home))).env("TERM", "xterm-256color");
+    let command = command.current_dir(home).stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = command.spawn().expect("util-linux's script runs");
+    let mut keys = child.stdin.take().expect("its keys");
+    let mut screen = child.stdout.take().expect("its screen");
+    let mut wrote = Vec::new();
+    let mut some = [0u8; 4096];
+    // until it exits, which it does once its status bar is drawn and it is told to
+    while let Ok(read @ 1..) = screen.read(&mut some) {
+        let before = wrote.len();
+        wrote.extend_from_slice(&some[..read]);
+        let drawn = |wrote: &[u8]| wrote.windows(6).any(|part| part == b"NORMAL" || part == b"INSERT");
+        if drawn(&wrote) && !drawn(&wrote[..before]) {
+            // out of the query box first, where a `q` would only be typed: one escape closes its menu, and the next leaves it
+            for key in [b"\x1b", b"\x1b", b"q"] {
+                std::thread::sleep(Duration::from_millis(300));
+                keys.write_all(key).expect("a key");
+            }
+        }
+    }
+    let ended = child.wait().expect("it ended");
+    (String::from_utf8_lossy(&wrote).into_owned(), ended.success())
+}
+
+/// The UI opens on a node named by its address where no project and no config names an inventory (item 496)
+#[test]
+fn the_ui_opens_where_nothing_names_an_inventory() {
+    let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("a directory for the node");
+    let home = TempDir::new().expect("a home");
+    let mut pool = ShoalPool::<Tmdb>::start(posters::conf(dir.path())).expect("the node started");
+    let addr = pool.ready(PATIENCE).expect("the node is ready").to_string();
+    let (wrote, well) = opened(home.path(), &format!("--addr {addr}"));
+    assert!(well && !wrote.contains("Error"), "{wrote}");
+    pool.exit().expect("the node stopped");
+}
+
+/// And on the default address, with nothing named at all
+///
+/// That port is fixed, so where something has it already this says so and tests nothing.
+#[test]
+fn the_ui_opens_on_the_default_address() {
+    if std::net::TcpListener::bind("127.0.0.1:12000").is_err() {
+        eprintln!("SKIPPING the_ui_opens_on_the_default_address: port 12000 is taken");
+        return;
+    }
+    let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("a directory for the node");
+    let home = TempDir::new().expect("a home");
+    let mut conf = posters::conf(dir.path());
+    conf.networking = conf.networking.port(12000);
+    let mut pool = ShoalPool::<Tmdb>::start(conf).expect("the node started");
+    pool.ready(PATIENCE).expect("the node is ready");
+    let (wrote, well) = opened(home.path(), "");
+    assert!(well && !wrote.contains("Error"), "{wrote}");
     pool.exit().expect("the node stopped");
 }

@@ -2049,9 +2049,8 @@ rows.
 
 ## Limitations
 
-- The UI does not start where nothing names an inventory, `--addr` or not
-  ([item 496](../appendix/known-issues.md#496-shoalctl-does-not-start-where-nothing-names-an-inventory)). `-e` and `-f` run there,
-  given `--addr`.
+- ~~The UI does not start where nothing names an inventory, `--addr` or not.~~ It does since
+  [Resolved #496](../appendix/resolved/shoalctl-starts-with-no-inventory.md).
 - [A deadline](#how-a-session-reads) is no part of finding the cluster's map as a scan starts, up to 5 s. A page asks its node for half of the deadline,
   so one too short for a page's queue refuses scans that would have run. Nothing completes a `SET`.
 - [A route](#what-a-query-cost-and-where-it-went) is the client's guess and not a trace: it names no node that answered a `SELECT`, no hop between

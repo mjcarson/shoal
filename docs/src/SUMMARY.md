@@ -819,6 +819,7 @@
   - [482. Standalone updates judged in turn](appendix/resolved/updates-judged-in-turn.md)
   - [483. An upgrade judged against the others](appendix/resolved/upgrade-judged-against-the-others.md)
   - [484. An order index's page reads counted](appendix/resolved/order-index-page-reads-counted.md)
+  - [496. shoalctl where nothing names an inventory](appendix/resolved/shoalctl-starts-with-no-inventory.md)
   - [497. Closing the first tab](appendix/resolved/closing-the-first-tab.md)
   - [499. An open object on a task](appendix/resolved/an-open-object-on-a-task.md)
   - [500. A stale range of an open object](appendix/resolved/a-stale-range-of-an-open-object.md)
