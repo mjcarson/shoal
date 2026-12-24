@@ -28,7 +28,7 @@ steps, and takes out the part of it that a node's allocator shows.
 
 ## How it was measured
 
-- **The harness** (`1c4bbea0`): `what_a_count_of_small_partitions_costs` (`shoal/tests/scan_aggregates.rs`, ignored)
+- **The harness** (`1c4bbea0`): [`what_a_count_of_small_partitions_costs`](code:shoal/tests/scan_aggregates.rs::what_a_count_of_small_partitions_costs) (`shoal/tests/scan_aggregates.rs`, ignored)
   prints, besides each way's row over its runs, a line for every run in the order it ran: its seconds; its node's
   shard threads' cpu, run-queue wait and minor faults, from `/proc/self/task/<tid>/schedstat` and `stat`; the
   process's minor faults and system and user time (`getrusage`); and its walks' figures. `SHOAL_AGGREGATE_ALLOCATOR`
@@ -91,10 +91,10 @@ nothing a doubling at a time: about 8 MiB a walk on the shard, which the aggrega
 Decided with the user (2026-12-24, "Fold counts as running"): a partition a count's walk counts and does not copy,
 at its capture ([O184](../../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy))
 or from its entry ([O185](../../../docs/src/appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)),
-adds its live rows to `WalkRows::counted` (`CountedPartitions`) and pushes nothing. A count's walk reserves room only
+adds its live rows to [`WalkRows::counted`](code:shoal-core/src/server/tables/walk.rs::WalkRows::counted) ([`CountedPartitions`](code:shoal-core/src/server/tables/walk.rs::CountedPartitions)) and pushes nothing. A count's walk reserves room only
 for the resident partitions it hands out. The walk's bound of partitions, a wave's plan and a count's figures count
 the counted ones as they counted them; the scan's aggregate folds the count as it folded those partitions
-(`AggregateBody::fold_counted`), and a page answered in rows or partitions that is handed any is refused as internal.
+([`AggregateBody::fold_counted`](code:shoal-core/src/server/tables/walk/aggregate.rs::AggregateBody::fold_counted)), and a page answered in rows or partitions that is handed any is refused as internal.
 
 [The predictions](predictions.md) were written before it was built (`eb50d83a`).
 
@@ -131,7 +131,7 @@ The archived tick count, twelve rounds a side:
 A frame-pointer build of side C (`-C force-frame-pointers=yes`, `target/lab/o231-ab/target-fp`) ran one round on the
 system's malloc under `perf record -e minor-faults -c 1 -g`, every minor fault with its stack (the runbook is in
 `commands.md` under O231). Its archived count faulted 38,413, 23,562 and 23,562 pages on its shards in its three
-runs, 85,537 in all. The profile puts **85,539 shard faults in `PendingWalk::plan_reads`**:
+runs, 85,537 in all. The profile puts **85,539 shard faults in [`PendingWalk::plan_reads`](code:shoal-core/src/server/tables/walk/reads.rs::PendingWalk::plan_reads)**:
 - 74,374 in `VecDeque<Ahead>::grow` called from `plan_reads`, as the copy of each doubling touches its new room;
 - 11,165 in `plan_reads` itself, writing each new `Ahead` into it.
 
