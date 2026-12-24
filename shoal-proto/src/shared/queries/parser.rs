@@ -191,6 +191,8 @@ use crate::client::ShqlParseError;
 use crate::shared::traits::TableSchemaSupport;
 
 mod complete;
+#[cfg(feature = "shql-complete")]
+mod hint;
 mod write;
 
 #[cfg(test)]
@@ -207,6 +209,8 @@ pub use write::{
 
 #[cfg(feature = "shql-complete")]
 pub use complete::{suggest, Completions, Suggestion, SuggestionKind};
+#[cfg(feature = "shql-complete")]
+pub use hint::{schema_hint, HintField, Need, SchemaHint};
 
 /// One literal in a where clause, and the span it occupied in the query
 #[derive(Debug, Clone)]

@@ -3,7 +3,7 @@
 []└─┘
 [Cyan]┌[Cyan BOLD] Query [Cyan]─┐
 [Cyan]│[White]SCAN Film LIMIT # [Cyan]│
-[Cyan]└─┘
+[Cyan]└ [Cyan BOLD]Film[DarkGray] · filter [Green]title[DarkGray] String[Cyan] ─┘
 [Red]┌ Saved queries (# found, /tmp/shoalctl-screens-#/saved-project/queries.yml: did not find expected node content at line # column # while parsing a flow node) ─┐
 [Red]│[DarkGray]search: [] [Red]│
 [Red]│[DarkGray]no query was saved yet[] [Red]│

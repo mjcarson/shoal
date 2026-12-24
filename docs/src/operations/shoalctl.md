@@ -1310,6 +1310,36 @@ What is offered depends on where the cursor sits in the grammar:
 Only fields that can appear in a `WHERE` clause are offered. A field marked `#[shoal(update)]`
 and nothing else has no role, so the parser rejects it — and the menu never suggests it.
 
+### What a query may say
+
+Since 2026-12-24 the query box's bottom rule names the statement's table, what the statement still needs, and the fields it may name by role with
+their types:
+
+```text
+┌ Query ──────────────────────────────────────────────────────────────────────┐
+│SELECT * FROM Movie WHERE title = 'Heat'                                     │
+└ Movie · needs id · partition id u64 · filter title String ──────────────────┘
+```
+
+It follows the query as it is typed and asks the server nothing: it is [`schema_hint`](code:shoal-proto/src/shared/queries/parser/hint.rs::schema_hint)'s,
+from the client's own schema. It takes no row, so nothing moves as it comes and goes. An open completion menu covers the part of it that is under the menu, which
+is why what is needed comes first.
+
+| Statement | What it needs | The fields named |
+| --- | --- | --- |
+| `SELECT` | Every partition field, and the rest of a composite sort key once part of it is named | Partition, sort and filter fields |
+| `SCAN` | Nothing | Filter fields, and aggregate fields where it asks for aggregates |
+| `SCAN .. UNDER` | Every placement field, and the rest of the order's once a bound names part of them | Placement and order fields |
+| `INSERT` | Every column that is not optional | Every column, those it cannot do without first |
+| `UPDATE` | A field to `SET`, and the whole key | The key's, those `SET` may set, then the others its `IF` may name, after `if` |
+| `DELETE` | The whole key | The key's, then those its `IF` may name |
+
+- **A field is needed until it has a value**, not only a name. A partition key given a range is still needed, since a partition is found by its exact key.
+- **Each field is named once**, under all its roles that matter in the statement, and muted once the query names it. `?` after a type says it may be null.
+- Fields that do not fit are left out from the end, and `+3` says three were. Past three needs the rest are counted the same way.
+- An `EXPLAIN` or a `WATCH` is hinted by the statement it is of. A `LIST`, a `SOURCE`, a `SET`, an import and an operation in the cluster tab have no hint.
+- `GROUP BY` and `COUNT(<field>)` take fields of any role, or of none, that the line does not name.
+
 ## Writing queries
 
 Queries are typed as [SHQL](../api/shql.md), so the UI inherits its limits: whole rows or one
@@ -1500,6 +1530,8 @@ word, `~` for the home directory, or is quoted as a string is. It is shoalctl's 
 It is one query of the [history](#the-query-history), and may be [saved](#saved-queries) under a name.
 
 ### Five rules that catch people out
+
+The line under the query says [what it still needs](#what-a-query-may-say) before it is run.
 
 **The name after `FROM` is the Rust struct name.** It is `Movie`, not the `movies` field on the
 schema struct and not a snake_cased table name. Keywords are case-insensitive but this
@@ -2592,7 +2624,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `hints.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 27, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `hints.rs`, 10, `schema_hint.rs`, 8, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 27, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes

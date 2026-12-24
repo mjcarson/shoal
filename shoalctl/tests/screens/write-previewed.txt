@@ -3,7 +3,7 @@
 []└─┘
 [Cyan]┌[Cyan BOLD] Query [Cyan]─┐
 [Cyan]│[White]INSERT INTO Film (id, title, overview, score, runtime) VALUES (# 'Alien', 'x', # #) [Cyan]│
-[Cyan]└─┘
+[Cyan]└ [Cyan BOLD]Film[DarkGray] · partition id u# · filter title String · update overview String, score u# · runtime u# · update [White]tagline[DarkGray] String?[Cyan] ─┘
 [Magenta]┌Preview─┐
 [Magenta]│[White]--- preview: Enter submits, Esc forgets --- [Magenta]│
 [Magenta]│[White] [Magenta]│

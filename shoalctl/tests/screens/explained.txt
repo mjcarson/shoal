@@ -3,7 +3,7 @@
 []└─┘
 [Cyan]┌[Cyan BOLD] Query [Cyan]─┐
 [Cyan]│[White]EXPLAIN SELECT * FROM Film WHERE id = # [Cyan]│
-[Cyan]└─┘
+[Cyan]└ [Cyan BOLD]Film[DarkGray] · partition id u# · filter [Green]title[DarkGray] String[Cyan] ─┘
 [Magenta]┌Results─┐
 [Magenta]│[White]SELECT * FROM Film WHERE id = # [Magenta]│
 [Magenta]│[White]this client has been told of no topology yet [Magenta]│

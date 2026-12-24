@@ -515,6 +515,8 @@ fn no_key_is_handled_outside_the_keymap() {
             );
         }
     }
+    // a directory lists its files in no order
+    naming.sort();
     assert_eq!(naming, ["keymap.rs", "password.rs"], "a key is handled outside the keymap");
 }
 

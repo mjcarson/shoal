@@ -111,11 +111,11 @@ pub enum Role {
     JsonNumber,
     /// `true`, `false` and `null` in JSON
     JsonLiteral,
-    /// A field of a table's partition key, which nothing draws yet
+    /// A field of a table's partition key
     PartitionKey,
-    /// A field of its sort key, which nothing draws yet
+    /// A field of its sort key
     SortKey,
-    /// A field a query may filter by, which nothing draws yet
+    /// A field a query may filter by
     Filter,
     /// What marks a session that can write
     Writes,

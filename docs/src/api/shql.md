@@ -677,6 +677,11 @@ so offering one there would walk a user straight into an error the menu could se
 
 `shoalctl` renders the result; see [its docs](../operations/shoalctl.md#autocompletion).
 
+`schema_hint::<Client>(query)`, behind the same feature since 2026-12-24, answers for the statement whole rather than for the cursor: the table it
+names, the fields it may name, and what it would be refused for leaving out. It reads the same coarse tokens, since a statement being typed almost never
+parses, so **a clause added to the grammar has to be added to `parser/hint.rs` too**. `shoalctl/tests/schema_hint.rs` holds what it says is needed to
+what the binder refuses. `shoalctl` draws it [under the query](../operations/shoalctl.md#what-a-query-may-say).
+
 ## Testing
 
 Stage 1 is covered by `shoal-core/src/shared/queries/parser/tests.rs` — the grammar, each

@@ -16,8 +16,8 @@ use shoal::traits::QuerySupport;
 use std::time::Instant;
 use unicode_width::UnicodeWidthChar;
 
-use super::Tab;
 use super::progress::Cost;
+use super::{Tab, TabKind, schema_hint};
 use crate::app::QueryResult;
 use crate::session::Session;
 use crate::theme::{Role, Theme};
@@ -420,16 +420,21 @@ impl TabQueryBar {
             .take(visible)
             .map(|row| Self::row_line(row, highlight, theme))
             .collect();
+        // the box, which says whose it is
+        let mut block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(theme.fg(border))
+            .title(Line::from(" Query ").style(theme.fg(border).add_modifier(Modifier::BOLD)));
+        // and in its bottom rule what the query may say, but for a cluster tab's, whose line is an operation
+        let hint = match tab.kind {
+            TabKind::Query => schema_hint::line::<S>(&tab.query, usize::from(Self::inner_width(area.width)), theme),
+            _ => None,
+        };
+        if let Some(hint) = hint {
+            block = block.title_bottom(hint);
+        }
         // build the input widget
-        let input = Paragraph::new(lines)
-            .style(theme.fg(Role::Text))
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(theme.fg(border))
-                    .title(" Query ")
-                    .title_style(theme.fg(border).add_modifier(Modifier::BOLD)),
-            );
+        let input = Paragraph::new(lines).style(theme.fg(Role::Text)).block(block);
         // render the input
         frame.render_widget(input, area);
         // work out where the cursor ended up, accounting for the border and any scrolling

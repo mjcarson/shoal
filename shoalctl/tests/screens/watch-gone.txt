@@ -3,7 +3,7 @@
 []└─┘
 [DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
 [DarkGray]│[White]WATCH #t SELECT * FROM Film WHERE id IN (#, #, #, #, #) [DarkGray]│
-[DarkGray]└─┘
+[DarkGray]└ [Cyan BOLD]Film[DarkGray] · partition id u# · filter [Green]title[DarkGray] String ─┘
 [Magenta]┌Results (watching every #t · run #)─┐
 [Magenta]│[DarkGray] # │ [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [DarkGray] │ [Cyan BOLD]score[DarkGray] │ [Cyan BOLD]tagline [DarkGray] │ [Cyan BOLD]runtime[] [Magenta]│
 [Magenta]│[Green BOLD]* [DarkGray]# │ [Black on Cyan]#[DarkGray] │ [White]Heat [DarkGray] │ [White]overview # [DarkGray] │ [Green BOLD] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Magenta]│

@@ -2531,6 +2531,9 @@ cargo test --release -p shoalctl --test mouse -- --ignored --nocapture
 # the keys that work where the cursor is (2026-12-24): the status bar's hints, the overlay after a prefix, and the list of every key.
 # By hand, `Space`, `?` and `F1` in the example `bucket_browser`
 cargo test -p shoalctl --test hints
+# the line that names what a query may say (2026-12-24), held to what the binder refuses. A new statement or clause needs an arm in
+# `parser/hint.rs` and a row in `the_hint_agrees_with_the_binder`. By hand, a query typed in the example `bucket_browser`
+cargo test -p shoalctl --test schema_hint
 # results side by side (2026-12-24): a held copy, two scrolled together aligned by key, and what differs marked, over the stub node of
 # `edits`; the ignored one times a match of 10,000 rows. By hand, `Ctrl-w v` then `D` in the example `bucket_browser`
 cargo test -p shoalctl --lib compare

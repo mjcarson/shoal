@@ -80,6 +80,7 @@ mod route;
 mod running;
 mod save_prompt;
 mod saved_list;
+mod schema_hint;
 mod session_list;
 mod sort;
 mod statement;

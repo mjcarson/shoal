@@ -188,7 +188,7 @@ pub struct CompletionContext {
 /// This is far coarser than the real grammar on purpose — it only needs to be good enough to
 /// track which clause we are in, and it must never fail on text that is still being typed.
 #[derive(Debug, PartialEq, Eq)]
-enum Token {
+pub(super) enum Token {
     /// An identifier or a keyword
     Ident(String),
     /// The `*` projection
@@ -221,7 +221,7 @@ enum Token {
 ///
 /// * `token` - The token to compare
 /// * `keyword` - The keyword to compare it against
-fn is_keyword(token: &str, keyword: &str) -> bool {
+pub(super) fn is_keyword(token: &str, keyword: &str) -> bool {
     token.eq_ignore_ascii_case(keyword)
 }
 
@@ -267,7 +267,7 @@ fn in_string_literal(head: &str) -> bool {
 /// # Arguments
 ///
 /// * `head` - The text before the word under the cursor
-fn tokenize(head: &str) -> Vec<Token> {
+pub(super) fn tokenize(head: &str) -> Vec<Token> {
     // build the tokens we find in this text
     let mut tokens = Vec::new();
     // step through our text a character at a time
