@@ -1055,7 +1055,9 @@ impl CountedPartitions {
     ///
     /// * `rows` - Its live rows
     pub fn add(&mut self, rows: u32) {
+        // one more partition counted
         self.partitions = self.partitions.saturating_add(1);
+        // and its live rows with every one before it
         self.rows = self.rows.saturating_add(u64::from(rows));
     }
 }
@@ -1146,6 +1148,7 @@ impl WalkRows {
     /// its bound of partitions counts as it counts any (O231)
     #[must_use]
     pub fn handed(&self) -> usize {
+        // those handed out as partitions and those counted by their rows alone
         self.partitions.len().saturating_add(self.counted.partitions as usize)
     }
 }

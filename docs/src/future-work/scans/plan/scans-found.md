@@ -3338,6 +3338,17 @@ nodes:
       details: "Found by O230 (2026-12-24, `shoal-spike-scan/results/o230/README.md`). By reading, not traced: a page in partitions lays its heads, small roots and padding into buffers of a step's bytes (`Laying`, `LAID_BUFFER`, walk/body.rs) and its larger copies leave their thread's keeping (`RecordBytes::into_chunk`); an ordered page's chunk roots (`OrderedChunks`, walk/ordered.rs) and a bucket listing's (walk/listing.rs) are wrapped unkept (`KeptRoot::from`). All are freed where the connection's shard drops the range, after a paced scan's wait. First step: o230-frees.bt beside each kind of page, paced against unpaced."
     acceptance:
       - perf: "A paced resident scan in partitions makes its shards call madvise(MADV_DONTNEED) and fault at most as often as an unpaced one, on titan, by o180-alloc.bt"
+  - id: "O248"
+    title: "O248 A count's wave looks ahead through every partition its entries count"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o248-a-counts-wave-looks-ahead-through-every-partition-its-entries-count"]
+    description:
+      why: "A count's wave looks ahead through partitions counted from their entries with nothing but the page's limit to stop it, so each 65,536-entry walk grows a VecDeque of about 10 MiB on its shard, which the system's malloc faults in again every walk."
+      what: "A count's wave looks through a bounded window of partitions counted from their entries and plans again when its merge reaches the window's end, so a count's walk holds a window of look-ahead, not its whole walk."
+      details: "Found by O231 (2026-12-24, `shoal-spike-scan/results/o231/README.md`). A partition counted from its entry (O185, O203) takes `ReadState::Counted` in `PendingWalk::plan_reads` and plans no read, so the wave's `planned` stays at nothing and its bound of a device's second never applies; since O204 only `AGGREGATE_WALK_LIMIT` (65,536) stops it. A frame-pointer profile of every minor fault of O231's fixed side put all its archived-count shard faults, 85,539 of 85,537, in `plan_reads`. On the system's malloc the archived tick count's slowest run stays 1.054 times the commit before O204's, disjoint; on mimalloc nothing faults. Left by O231 under the user's rule to change the engine only for a cost a node's allocator shows."
+    acceptance:
+      - unit: "A count's walk over more partitions counted from their entries than its window holds no more than the window looked ahead to at once, and counts every one"
+      - perf: "In process, on the system's malloc, an archived count of 400,000 ticks has its slowest run of three no slower than the commit before O204's, the ranges overlapping, its shards faulting no page after the first run (tick-count-slowest-seconds-archived)"
   - id: "O226"
     title: "O226 A get of archived partitions loads 2.2 times slower in a debug build than at Resolved #338, about 15% in release"
     status: "done"
@@ -3500,15 +3511,56 @@ nodes:
       - integration: { text: "A scan in rows hands out every row once with its chunks' roots kept, a shed page included", test: "shoal/tests/scan_rows.rs", status: met }
   - id: "O231"
     title: "O231 A count's walk of 65,536 small archived partitions now and then runs slow"
+    status: "done"
     optional: true
     needs: ["O204"]
     docs: ["../../../appendix/optimizations.md#o231-a-counts-walk-of-65536-small-archived-partitions-now-and-then-runs-slow"]
     description:
       why: "Since O204 an archived count of ticks walks 65,536 entries at a time and takes its median time in 10 walks for 18, but its slowest run of three takes 1.107 times the commit before's, disjoint, waiting on no device and spending no more shard cpu."
-      what: "What holds a count's slow run is placed, and taken out where it is worth it, so its slowest run of a count of small archived partitions is no slower than before O204."
-      details: "Found by O204's in-process A/B (2026-12-14, shoal-spike-scan/results/o204/README.md), filed as decided with the user. In six rounds a side the archived tick count's slowest run took 0.1445 s [0.142, 0.157] against 0.1305 [0.129, 0.132], and in other sets a round's median now and then (0.132, 0.135, 0.158) where every side-A round took 0.120 to 0.123. Ruled out: a wait for its device's pace, which fell to a fifth; a wait for a place among its device's reads in flight, none either side; its shards' cpu, within 2% over a profiled run a side. First step: print every run's time to see whether the slow run is the cold first one after the rows scan, then an off-cpu profile of it."
+      what: "A count's walk folds each partition it counts at its capture or from its entry as a running count and makes no partition of it, so a count's slow run of small archived partitions is gone on mimalloc; what is left on the system's malloc is O248's."
+      details: "Found by O204's in-process A/B (2026-12-14, shoal-spike-scan/results/o204/README.md), filed as decided with the user. In six rounds a side the archived tick count's slowest run took 0.1445 s [0.142, 0.157] against 0.1305 [0.129, 0.132], and in other sets a round's median now and then (0.132, 0.135, 0.158) where every side-A round took 0.120 to 0.123. Ruled out: a wait for its device's pace, which fell to a fifth; a wait for a place among its device's reads in flight, none either side. ~~Its shards' cpu, within 2% over a profiled run a side~~: a profile of the whole harness hid it. Placed (2026-12-24, shoal-spike-scan/results/o231/README.md): the slow run is each round's first, on the shards' cpu; on the system's malloc two allocations of a walk's 65,536 entries, grown on the shard and dropped after it, were faulted in again every walk, about 23,560 pages a run against none on side A: the page's vector of a WalkedPartition for each counted partition (about 8 MiB a walk) and a wave's look-ahead, VecDeque<Ahead> in PendingWalk::plan_reads (about 10 MiB a walk). On mimalloc the vector cost the shards 19% more cpu a run. Applied as decided with the user (9f83a701): a counted partition adds its live rows to the walk's running count (CountedPartitions) and pushes nothing, and the aggregate folds the count (AggregateBody::fold_counted). On mimalloc its slowest run overlaps the commit before O204's and its shards' cpu is that commit's again; on the system's malloc it is 1.054 times, disjoint, every fault left the look-ahead's, filed as O248 under the user's rule to change the engine only for a cost mimalloc shows."
     acceptance:
-      - performance: "In process, an archived count of 400,000 ticks has its slowest run of three no slower than the commit before O204's, the ranges overlapping (tick-count-slowest-seconds-archived)"
+      - performance: { text: "In process, an archived count of 400,000 ticks has its slowest run of three no slower than the commit before O204's, the ranges overlapping (tick-count-slowest-seconds-archived), on the system's malloc, as O204 measured it; within side A's range, at most 0.131 s", metric: "tick-count-slowest-seconds-archived", at-most: 0.131 }
+    performance:
+      labels: ["The commit before O204", "O231's fold"]
+      note: "In process on europa (`what_a_count_of_small_partitions_costs`, release, 2026-12-24), 400,000 ticks in four tablets on the Optane XFS, two shards on cpus 8 and 9, the client under `taskset -c 12-14`, the tmdb node held, `powersave`. Twelve rounds a side, each three runs a way, of A (032831ad, the commit before O204 with O231's harness), B (1c4bbea0) and C (9f83a701), each side in each place of a three equally often; on the system's malloc, the criterion's set, and again on mimalloc at a node's setting. B, the harness at the tip before the fix, took 0.1425 s [0.140, 0.156] slowest and 152.1 ms [146.8, 173.5] of shard cpu on the system's malloc, and 0.129 [0.127, 0.132] and 124.3 [122.4, 127.6] on mimalloc. C's shards fault 23,560 pages a run after the first on the system's malloc, as B's, against none on A; that is O248's."
+      metrics:
+        - name: "an archived count of 400,000 ticks, slowest run of three, seconds, system malloc"
+          key: tick-count-slowest-seconds-archived
+          unit: "s"
+          better: lower
+          before: [0.129, 0.128, 0.131]
+          after: [0.136, 0.135, 0.148]
+        - name: "an archived count of 400,000 ticks, median run, seconds, system malloc"
+          key: tick-count-seconds-archived
+          unit: "s"
+          better: lower
+          before: [0.121, 0.12, 0.122]
+          after: [0.1165, 0.115, 0.13]
+        - name: "an archived count of 400,000 ticks, slowest run of three, seconds, mimalloc"
+          key: tick-count-slowest-seconds-archived-mimalloc
+          unit: "s"
+          better: lower
+          before: [0.127, 0.125, 0.128]
+          after: [0.125, 0.124, 0.127]
+        - name: "an archived count of 400,000 ticks, median run, seconds, mimalloc"
+          key: tick-count-seconds-archived-mimalloc
+          unit: "s"
+          better: lower
+          before: [0.119, 0.116, 0.12]
+          after: [0.114, 0.113, 0.115]
+        - name: "an archived count of 400,000 ticks, its shards' cpu in a run after the first, ms, system malloc"
+          key: count-shard-cpu-ms-archived
+          unit: "ms"
+          better: lower
+          before: [105.2, 102.2, 107.4]
+          after: [136.9, 134.3, 162.3]
+        - name: "an archived count of 400,000 ticks, its shards' cpu in a run after the first, ms, mimalloc"
+          key: count-shard-cpu-ms-archived-mimalloc
+          unit: "ms"
+          better: lower
+          before: [104.6, 103.2, 110.1]
+          after: [107.8, 107.3, 109.7]
   - id: "O232"
     title: "O232 A resident kibibyte scan in partitions at the largest page still costs its encode steps more"
     optional: true

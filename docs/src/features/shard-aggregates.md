@@ -165,16 +165,23 @@ encode step takes the counted overlays after its partition as it takes planned o
 So a count's overlays take no more steps than a page of rows's did. Where the merge then finds one with no archived
 record, it hands out the count, lets the step's answer go, and gives back what the step drew for it.
 
-A counted partition is handed out by its rows alone, no bytes. Its archive is never read. It stands in the page's
-bounds and work at the size its table counts, as its encoded copy did.
+~~A counted partition is handed out by its rows alone, no bytes.~~ Since
+[O231](../appendix/optimizations.md#o231-a-counts-walk-of-65536-small-archived-partitions-now-and-then-runs-slow) a
+counted partition is handed out as no partition at all: the walk adds its live rows to a running count on its page
+(`WalkRows::counted`, `CountedPartitions`), which the aggregate folds as it folded each such partition, read and its
+rows counted (`AggregateBody::fold_counted`). The walk's bound of partitions counts it as any. So a walk of 65,536 of
+them allocates nothing for them, where it grew a vector of about 8 MiB. A page answered in rows or partitions never
+counts a partition by its rows, and one handed any is refused as internal. Its archive is never read. It stands in
+the page's bounds and work at the size its table counts, as its encoded copy did.
 
 **An unsorted table's archived partition is counted from its index entry.** Since
 [O185](../appendix/optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows) a count's
 walk takes such a partition's one row from the entry its page's view holds, with nothing resident over it
 (`EntryRows`, `ReadState::Counted`). An unsorted partition is one row, never fragments or pieces. A merge prunes one
 whose row was deleted and never archives its tombstone, so every entry the map names is one live row. The entry
-goes into no wave: nothing is drawn, paced or read for it. It is handed out by its row, no bytes, and stands in its
-page's bound at its record's size, so a count's pages end where they did. Its index pages are read as before. A
+goes into no wave: nothing is drawn, paced or read for it. It is ~~handed out by its row, no bytes~~ counted into the
+walk's running count, as a partition counted at its capture is (O231), and stands in its page's bound at its
+record's size, so a count's pages end where they did. Its index pages are read as before. A
 sorted table's archived partitions are still read, since no slot keeps a chain's rows
 ([O203](../appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)).
 
@@ -413,12 +420,28 @@ is sized by its work. The same harness, which since O204 also packs 44,000 sales
 side against the commit before, again at one codegen unit, and six more with its devices' waits (2026-12-14,
 [the record](../../../shoal-spike-scan/results/o204/README.md)):
 - the archived tick count took 10 walks a run against 18 and the same median time, 0.121 s against 0.1215, but its
-  slowest run of three 1.107 times side A's, not placed and waiting on no device
-  ([O231](../appendix/optimizations.md#o231-a-counts-walk-of-65536-small-archived-partitions-now-and-then-runs-slow));
+  slowest run of three 1.107 times side A's, ~~not placed and~~ waiting on no device, placed since by
+  [O231](../appendix/optimizations.md#o231-a-counts-walk-of-65536-small-archived-partitions-now-and-then-runs-slow);
 - the archived sales count took 6 walks against 18 and 0.70 times as long, 0.014 s against 0.020, disjoint;
 - the resident sales count took 11 walks against 20, each capture 358 µs of its own cpu against 197, its time
   unmoved;
 - every sum kept its walks, and every other way its walks, captures and time.
+
+**Since [O231](../appendix/optimizations.md#o231-a-counts-walk-of-65536-small-archived-partitions-now-and-then-runs-slow)**
+a counted partition is folded into its walk's running count, no partition made for it. The same harness, which since
+O231 prints every run with its shards' cpu and faults, ran twelve rounds a side of the commit before O204 (A), the
+harness at the tip (B) and the fix (C), on the system's malloc and on mimalloc (2026-12-24,
+[the record](../../../shoal-spike-scan/results/o231/README.md)):
+- the archived tick count's slow run is each round's first, and on its shards' cpu: on the system's malloc B's shards
+  fault about 23,560 pages a run against none on A, two allocations of a walk's 65,536 entries faulted in again every
+  walk;
+- on mimalloc C's slowest run is 0.125 s [0.124, 0.127] against A's 0.127 [0.125, 0.128], its median 0.958 times A's,
+  disjoint, and its shards' cpu A's again, 0.867 times B's, disjoint;
+- on the system's malloc C's slowest run is 0.136 s [0.135, 0.148] against A's 0.129 [0.128, 0.131], disjoint, at
+  half of B's excess: every fault left is a wave's look-ahead
+  ([O248](../appendix/optimizations.md#o248-a-counts-wave-looks-ahead-through-every-partition-its-entries-count));
+- a count's fold costs its task 0.07 ms a run against 2.4, and a resident tick count runs 0.927 times as long as B's,
+  disjoint; every other way is within B's range.
 
 ### The reference cell on titan
 
@@ -582,6 +605,8 @@ capture. No scan arm of any round had one.
   of its answer bound.
 - [O204](../appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer), a count's walk sized
   by its work, and [O231](../appendix/optimizations.md#o231-a-counts-walk-of-65536-small-archived-partitions-now-and-then-runs-slow),
-  the slow tail it left on a count of small archived partitions.
+  the slow tail it left on a count of small archived partitions, placed and taken out on mimalloc, and
+  [O248](../appendix/optimizations.md#o248-a-counts-wave-looks-ahead-through-every-partition-its-entries-count), what
+  is left of it on the system's malloc.
 - [The scans plan](../future-work/scans/whats-left-todo.md#aggregates-pushed-to-the-shards), where its steps are
   drawn.

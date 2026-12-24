@@ -506,6 +506,7 @@ impl WalkPage {
     /// its bound of partitions counts as it counts any (O231)
     #[must_use]
     pub fn handed(&self) -> usize {
+        // those handed out as partitions and those counted by their rows alone
         self.partitions.len().saturating_add(self.counted.partitions as usize)
     }
 

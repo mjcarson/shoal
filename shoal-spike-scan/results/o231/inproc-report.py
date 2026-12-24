@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""O231's in-process A/B, side against side: each way's median and slowest seconds, and each run by its place.
+"""O231's in-process A/B (and C), side against side: each way's median and slowest seconds, and each run by its place.
 
 Reads the rounds `inproc.sh` wrote, one file a round named `r<n>-<side>.txt`, each holding the two tables
 `what_a_count_of_small_partitions_costs` prints since O231: a way's row over its runs, and each run's own line in the
 order it ran, with its node's shard threads' cpu, run-queue wait and faults and the process's faults and times; and
 after them the host's compaction and huge-page fault counters around the round. A figure's sides are its median over
-the side's rounds and its range; a difference is a result only when the ranges are disjoint.
+the side's rounds and its range; a difference is a result only when the ranges are disjoint. Where the rounds hold a
+side C (O231's fix), each figure sets C against A and against B as well as B against A.
 
 Usage: python3 -I inproc-report.py <dir of rounds>
 """
@@ -118,70 +119,106 @@ def summary(values):
     return f"{statistics.median(values):.4g} [{lo:.4g}, {hi:.4g}]", (lo, hi)
 
 
-def compare(a_values, b_values):
-    """Side A's and B's figures as a table's last four cells: each median and range, B/A, and whether disjoint.
+def pair(base_values, other_values):
+    """One side set against another as two cells: the ratio of their medians, and whether their ranges are disjoint.
 
     Arguments:
-        a_values: side A's figures
-        b_values: side B's figures
+        base_values: the figures of the side the ratio divides by
+        other_values: the other side's figures
     """
-    a_text, a_range = summary(a_values)
-    b_text, b_range = summary(b_values)
-    # the ratio of the medians, where side A's is not nothing
+    _, base_range = summary(base_values)
+    _, other_range = summary(other_values)
+    # the ratio of the medians, where the base's is not nothing
     ratio = "-"
-    if a_values and b_values and statistics.median(a_values) > 0:
-        ratio = f"{statistics.median(b_values) / statistics.median(a_values):.3f}"
+    if base_values and other_values and statistics.median(base_values) > 0:
+        ratio = f"{statistics.median(other_values) / statistics.median(base_values):.3f}"
     # a result only where the ranges do not meet
     disjoint = "-"
-    if a_range and b_range:
-        disjoint = "yes" if a_range[1] < b_range[0] or b_range[1] < a_range[0] else "no"
-    return f"{a_text} | {b_text} | {ratio} | {disjoint}"
+    if base_range and other_range:
+        disjoint = "yes" if base_range[1] < other_range[0] or other_range[1] < base_range[0] else "no"
+    return f"{ratio} | {disjoint}"
+
+
+def compare(values, order, pairs):
+    """Every side's figures as a table's last cells: each side's median and range, then each pair's ratio and whether
+    disjoint.
+
+    Arguments:
+        values: each side's figures, by its name
+        order: the sides, in the order their cells go
+        pairs: each pair set against each other, as (other, base)
+    """
+    # each side's median and range
+    cells = [summary(values[side])[0] for side in order]
+    # and each pair's ratio and whether disjoint
+    cells += [pair(values[base], values[other]) for other, base in pairs]
+    return " | ".join(cells)
+
+
+def header(order, pairs):
+    """The cells a table's header gives the sides and their pairs, and its separator's.
+
+    Arguments:
+        order: the sides, in the order their cells go
+        pairs: each pair set against each other, as (other, base)
+    """
+    # a side's median and range, then each pair's ratio and whether its ranges are disjoint
+    names = [f"{side}, median [range]" for side in order]
+    names += [cell for other, base in pairs for cell in (f"{other}/{base}", f"{other}-{base} disjoint")]
+    return " | ".join(names), " | ".join("---" for _ in names)
 
 
 def main():
+    """Print the report of the rounds in the directory the first argument names."""
     root = Path(sys.argv[1])
-    sides = {"A": [], "B": []}
-    names = {"A": [], "B": []}
+    sides = {"A": [], "B": [], "C": []}
+    names = {"A": [], "B": [], "C": []}
     # every round, by its side, in its order
     paths = sorted(root.glob("r*-*.txt"), key=lambda path: int(re.match(r"r(\d+)", path.name).group(1)))
     for path in paths:
-        match = re.match(r"r(\d+)-([AB])\.txt", path.name)
+        match = re.match(r"r(\d+)-([ABC])\.txt", path.name)
         if match:
             sides[match.group(2)].append(read_round(path))
             names[match.group(2)].append(path.name)
+    # the sides the rounds hold, and each pair set against each other: B against A, and C against both
+    order = [side for side in ("A", "B", "C") if sides[side]]
+    pairs = [(other, base) for other, base in (("B", "A"), ("C", "A"), ("C", "B")) if sides[other] and sides[base]]
+    every = [one for side in order for one in sides[side]]
+    head, rule = header(order, pairs)
     # the ways in the order the benchmark printed them
     keys = []
-    for one in sides["A"] + sides["B"]:
+    for one in every:
         for key in one["ways"]:
             if key not in keys:
                 keys.append(key)
-    print(f"Rounds: A {len(sides['A'])}, B {len(sides['B'])}\n")
+    print("Rounds: " + ", ".join(f"{side} {len(sides[side])}" for side in order) + "\n")
     print("## Each way over its runs\n")
-    print("| State | Way | Figure | A, median [range] | B, median [range] | B/A | Disjoint |")
-    print("| --- | --- | --- | --- | --- | --- | --- |")
+    print(f"| State | Way | Figure | {head} |")
+    print(f"| --- | --- | --- | {rule} |")
     for key in keys:
         for column, name in FIGURES:
-            a_values = [float(one["ways"][key][column]) for one in sides["A"] if key in one["ways"]]
-            b_values = [float(one["ways"][key][column]) for one in sides["B"] if key in one["ways"]]
-            if a_values or b_values:
-                print(f"| {key[0]} | {key[1]} | {name} | {compare(a_values, b_values)} |")
+            values = {side: [float(one["ways"][key][column]) for one in sides[side] if key in one["ways"]] for side in order}
+            if any(values.values()):
+                print(f"| {key[0]} | {key[1]} | {name} | {compare(values, order, pairs)} |")
     print("\n## Each run by its place\n")
     print("A run's place is its turn among its way's runs, the first right after the way before it.\n")
-    print("| State | Way | Figure | Run | A, median [range] | B, median [range] | B/A | Disjoint |")
-    print("| --- | --- | --- | ---: | --- | --- | --- | --- |")
+    print(f"| State | Way | Figure | Run | {head} |")
+    print(f"| --- | --- | --- | ---: | {rule} |")
     for key in keys:
-        places = max((len(one["runs"].get(key, [])) for one in sides["A"] + sides["B"]), default=0)
+        places = max((len(one["runs"].get(key, [])) for one in every), default=0)
         for column, name in RUN_FIGURES:
             for place in range(places):
-                a_values = [float(one["runs"][key][place][column]) for one in sides["A"] if len(one["runs"].get(key, [])) > place]
-                b_values = [float(one["runs"][key][place][column]) for one in sides["B"] if len(one["runs"].get(key, [])) > place]
-                if a_values or b_values:
-                    print(f"| {key[0]} | {key[1]} | {name} | {place + 1} | {compare(a_values, b_values)} |")
+                values = {
+                    side: [float(one["runs"][key][place][column]) for one in sides[side] if len(one["runs"].get(key, [])) > place]
+                    for side in order
+                }
+                if any(values.values()):
+                    print(f"| {key[0]} | {key[1]} | {name} | {place + 1} | {compare(values, order, pairs)} |")
     print("\n## Which run was each round's slowest\n")
     print("| State | Way | Side | Rounds whose slowest run was the first, second, ... |")
     print("| --- | --- | --- | --- |")
     for key in keys:
-        for side in ("A", "B"):
+        for side in order:
             counts = {}
             for one in sides[side]:
                 runs = one["runs"].get(key, [])
@@ -193,7 +230,7 @@ def main():
     print("\n## The host around each round\n")
     print("| Round | Free 2 MiB blocks before | " + " | ".join(VMSTAT) + " |")
     print("| --- | ---: | " + " | ".join("---:" for _ in VMSTAT) + " |")
-    for side in ("A", "B"):
+    for side in order:
         for name, one in zip(names[side], sides[side]):
             host = one["host"]
             moved = [

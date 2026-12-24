@@ -657,7 +657,9 @@ resident partition is counted at its capture
 unsorted table's archived one from its index entry, its record never read
 ([O185](optimizations.md#o185-a-count-from-an-archives-row-counts-without-reading-its-rows)), and a sorted table's from
 the live rows its index slot keeps
-([O203](optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)).
+([O203](optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)), each folded into its walk's
+running count with no partition made for it
+([O231](optimizations.md#o231-a-counts-walk-of-65536-small-archived-partitions-now-and-then-runs-slow)).
 
 **Scan class** — A table shard's third task queue, `ScanPriority:{shard}`, 100 shares at a 100 µs
 goal, below its high and medium queues, where a scan's page reads in *steps* of 64 KiB of work that

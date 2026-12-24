@@ -2285,6 +2285,30 @@ cargo test -p shoal --test scan_rows -- a_filtered_page_reads_its_tablet_to_its_
 # side-rounds ABBA twice, run from copies of the scripts in a unit of its own (sudo systemd-run, RefuseManualStop)
 sh target/lab/f156-lab/run/chain.sh
 python3 -I shoal-spike-scan/results/ab-report.py big shoal-spike-scan/results/f156-lab/big/m23
+# O231 (2026-12-24): a count's walk folds each partition it counts at its capture or from its entry as a running count
+# (`CountedPartitions`, `AggregateBody::fold_counted`), no `WalkedPartition` made for it; the look-ahead it left is O248
+cargo test -p shoal-core --lib -- a_counts_walk_counts_its_counted_partitions_and_hands_none_out a_count_folds_its_walks
+# its measurement in process (shoal-spike-scan/results/o231/README.md): the count harness prints every run with its
+# shards' cpu, run-queue wait and faults; SHOAL_AGGREGATE_ALLOCATOR=system|mimalloc picks the binary's allocator and
+# SHOAL_AGGREGATE_RUNS its runs a way. Each side is a release test binary in a worktree under target/lab/o231-ab/
+# (A wt-before, B wt-head, C wt-fix), built one after the other into its own target dir and its log named for inproc.sh:
+#   cargo test --release -p shoal --test scan_aggregates --no-run > target/lab/o231-ab/build-<side>.log 2>&1
+# The rounds hold europa's tmdb node and start it again on every way out, never reef.service
+bash shoal-spike-scan/results/o231/run-inproc.sh > target/lab/o231-ab/inproc.log 2>&1        # A and B, both allocators
+ABC=1 bash shoal-spike-scan/results/o231/run-inproc.sh > target/lab/o231-ab/abc.log 2>&1      # A, B and C
+QUICK=1 SETS=system bash shoal-spike-scan/results/o231/run-inproc.sh                          # each side once
+python3 -I shoal-spike-scan/results/o231/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o231/abc-system \
+    > shoal-spike-scan/results/o231/abc-system-report.md
+# every minor fault with its stack, one round of a frame-pointer build of a side; the script's text runs to 600 MB, so
+# aggregate it by its shard threads' first engine frame, never read it whole
+cd target/lab/o231-ab/wt-fix && CARGO_TARGET_DIR=../target-fp RUSTFLAGS="-C target-cpu=native -C force-frame-pointers=yes" \
+    cargo test --release -p shoal --test scan_aggregates --no-run
+sudo -n perf record -e minor-faults -c 1 -g -o target/lab/o231-ab/perf/faults-C.data -- sudo -n -u mcarson env \
+    SHOAL_AGGREGATE_ALLOCATOR=system SHOAL_AGGREGATE_DIR=/optane/o231 SHOAL_AGGREGATE_EXCLUDE_CORES=0,1,2,3,4,5,6,7 \
+    taskset -c 12-14 <the frame-pointer binary> --ignored --nocapture --exact what_a_count_of_small_partitions_costs
+sudo -n perf script -i target/lab/o231-ab/perf/faults-C.data -F comm,tid,ip,sym > target/lab/o231-ab/perf/faults-C.script
+python3 -I shoal-spike-scan/results/o231/faults-by-frame.py target/lab/o231-ab/perf/faults-C.script 20
+python3 -I shoal-spike-scan/results/o231/faults-by-frame.py target/lab/o231-ab/perf/faults-C.script --callers '<frame>'
 # O185 (2026-12-02): a count of an unsorted table takes each archived partition's one row from its index entry
 # (`EntryRows`, `ReadState::Counted`), never reading, drawing or pacing its record; reproduced first on the tree before it
 # (1,249 archive reads for 1,500 archived sales). The sorted half is O203, filed and not built

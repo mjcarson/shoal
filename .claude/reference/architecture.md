@@ -297,7 +297,11 @@ go through `shoal`.**
     such a count takes an unsorted table's archived partition's one row from its index entry (`EntryRows`,
     `ReadState::Counted`), never reading, drawing or pacing its record: **an entry's count is only ever the live rows a
     read would hand out**, which holds for an unsorted table only while a merge prunes a deleted partition rather
-    than archiving its tombstone. And since Resolved #429 **a page reads a tablet on, a walk at a time, while each
+    than archiving its tombstone. Since [O231](docs/src/appendix/optimizations.md#o231-a-counts-walk-of-65536-small-archived-partitions-now-and-then-runs-slow)
+    **a partition a count's walk counts, at its capture or from its entry, is no `WalkedPartition`**: its rows go into
+    `WalkRows::counted` (`CountedPartitions`), which `AggregateBody::fold_counted` folds and the walk's bound of
+    partitions counts (`handed()`); **a page answered in rows or partitions handed any is refused as internal**. And
+    since Resolved #429 **a page reads a tablet on, a walk at a time, while each
     walk stops at its own bound and the page meets none of its own, its progress moved before each walk**, so a later
     walk's refusal ends the page at the last key it covered and never names a tablet it read part of
   - `pub use shoal_proto::shared` - so the whole of `server/` names the protocol unchanged.
