@@ -443,7 +443,9 @@ type's syntax. A field is searched in a line, too, while its set holds no lookup
 **Who builds it.**
 
 - A scan builds it once a page, as its spec is read (`HeldSpec`).
-- A get builds it once on each shard it reaches (`filter_set_for`).
+- A get builds it once on each shard it reaches (`filter_set_for`). A get or a sorted exists parked on a partition's
+  read keeps it, so every replay reads the same lookup
+  ([O233](../appendix/optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition)).
 - A get of one row, an unsorted exists and a conditional write never build it. A lookup built
   for one row never pays for itself, so they call `is_filtered`, a set holding nothing.
 

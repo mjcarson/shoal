@@ -70,7 +70,8 @@ Three fields do the asynchrony bookkeeping — `pending` (awaiting durability), 
 (awaiting a disk read), `pending_data` (partial results for a multi-partition get) — all
 described in [Query Execution](query-execution.md). `pending_data` holds its rows type-erased,
 because a parked get can be waiting for whole rows or for any of this table's projections
-([F2](../features/projections.md#design-choices)).
+([F2](../features/projections.md#design-choices)), and beside them the lookup of the get's filter its first
+execution built ([O233](../appendix/optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition)).
 
 ### What "sorted" buys you
 

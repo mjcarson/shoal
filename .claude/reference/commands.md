@@ -2944,6 +2944,17 @@ sh shoal-spike-scan/results/o232/build-a.sh; sh shoal-spike-scan/results/o232/bu
 bash shoal-spike-scan/results/o232/run-count.sh > target/lab/o232-ab/count.log 2>&1
 bash shoal-spike-scan/results/o232/run-inproc.sh > target/lab/o232-ab/inproc.log 2>&1
 python3 -I shoal-spike-scan/results/o232/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o232/inproc-cgu1
+# O233 (2026-12-24, applied): a get parked on a partition it must read copied its whole filter, and each replay built
+# its lookup again. what_a_parked_get_costs (scan_cpu, ignored): 200,000 unsorted 64 B items on one shard, twenty gets a
+# run by 3 titles and by 3,000, resident (10,000 items a get) and archived (1,000 items a get, each a park). The A/B:
+# side A e6c864aa against side B 085e402d, each built at one codegen unit into /optane/shoal-target/o233-ab/target-<a|b>
+# from target/lab/o233-ab/wt-<a|b>, four rounds A B B A B A A B on mimalloc. run-inproc.sh holds europa's tmdb node and
+# never touches reef.service. The record is shoal-spike-scan/results/o233/README.md, its rule and predictions
+# o233/predictions.md
+SHOAL_O233_ROWS=5000 reef test -p shoal --test scan_cpu -- --ignored --nocapture --exact what_a_parked_get_costs   # debug smoke
+sh shoal-spike-scan/results/o233/build-a.sh; sh shoal-spike-scan/results/o233/build-b.sh   # one after the other
+bash shoal-spike-scan/results/o233/run-inproc.sh > target/lab/o233-ab/inproc.log 2>&1
+python3 -I shoal-spike-scan/results/o233/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o233/inproc-cgu1
 ```
 
 ## 13. Other stores' S3 endpoints and the store comparison

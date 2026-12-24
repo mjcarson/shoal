@@ -213,8 +213,9 @@ and it belongs with O18.
   unprojected read pays for a feature it does not use. Both are now off the hot path for an
   unprojected get entirely ([F28](rearchived-rows.md)) and remain the fallback every other path
   uses — a parked get, a share of a split get, and every projection.
-- **A parked get resumes with the projection it started with.** `PendingGets::resume::<P>`
-  downcasts, and panics rather than silently starting fresh, because starting fresh would discard
+- **A parked get resumes with the projection it started with.** ~~`PendingGets::resume::<P>`~~
+  `PendingGets::resume::<P, S>` (`S` the table's filter set, [O233](../appendix/optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition))
+  downcasts, and ~~panics~~ refuses the get ([Resolved #16](../appendix/resolved/hot-path-panics.md)) rather than silently starting fresh, because starting fresh would discard
   the rows already found. This holds because the query parked on a partition is a copy of the one
   that parked it, and dispatch reads the projection off that copy.
 - ~~**A projection hashes its partition key the way its row does.**~~ **No longer load bearing** —

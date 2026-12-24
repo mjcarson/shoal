@@ -176,9 +176,14 @@ the two shapes differ in exactly the thing this feature is about.
 
 **A fan-out get is deserialized once per shard it lands on, not once.** Before, the coordinator
 deserialized a split get once and `for_partitions` cloned its filter set per destination. Now each
-destination deserializes it. That is close to a wash — a filter-set clone and a filter-set
+destination deserializes it. ~~That is close to a wash — a filter-set clone and a filter-set
 deserialize are the same allocations — and it happens on *N* cores rather than one, but it is not
-a saving, and for a get with a very large filter set against many shards it could be a loss. The
+a saving, and for a get with a very large filter set against many shards it could be a loss.~~
+It was close to a wash when this was written, a filter-set clone and a filter-set deserialize being the same
+allocations. Since [O233](../appendix/optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition) a narrowed copy shares its filter, so a clone costs a
+count, and the old way would now save every destination but one its filter's allocations. Each destination's
+deserialize still makes them, once a shard and on *N* cores rather than one, so for a get with a very large filter set
+against many shards it is a loss. The
 arms that carry bytes are unaffected: a write is always single-destination by construction.
 
 **Sort-key normalization moved, and happens more often.** `SortedGet::for_partitions` documented

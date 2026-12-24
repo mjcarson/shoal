@@ -64,7 +64,7 @@ are still missing. It terminates when every slot is filled.
 
 `pending_data` is keyed by `(query id, index)` — the pair that uniquely identifies one query
 within one bundle. What it holds is type-erased, because a parked get can be waiting for whole rows
-or for any of its table's projections. `resume::<P>` downcasts back to the type the query named, and
+or for any of its table's projections. ~~`resume::<P>`~~ `resume::<P, S>` downcasts back to the type the query named, and
 ~~panics~~ refuses the get rather than silently starting fresh, which would discard the rows already
 found ([F2](../features/projections.md#invariants-to-uphold)). A failed downcast is two gets
 sharing a client-chosen id and index, and the one that parked is put back to finish
@@ -77,14 +77,18 @@ Rows are not appended to one shared vec. `PendingGet` (`.../tables/persistent.rs
 partition the get named its own slot, in the order the query named them:
 
 ```rust
-struct PendingGet<P> {
+struct PendingGet<P, S> {
     keys: Vec<u64>,
     slots: Vec<Option<Vec<P>>>,
     limit: Option<usize>,
+    set: Option<S>,
 }
 ```
 
 `P` is what this get asked to be answered with, which is the row type unless it named a projection.
+`S` is the table's filter set: the lookup of the get's filter its first execution built, which a parked get keeps,
+so every replay reads it rather than building its own or searching the filter in a line
+([O233](../appendix/optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition)).
 
 That is what makes the answer's order a function of the query. A partition read back from disk is
 replayed long after the ones already resident, and with a shared accumulator its rows landed
@@ -132,7 +136,8 @@ for row in rows {
 ```
 
 `set` is the get's filter with its long fields held for lookup, built once on the shard before
-its first partition (`filter_set_for`), so a filter of thousands of titles costs a row a hash and
+its first partition (`filter_set_for`) and kept with the get while it is parked
+([O233](../appendix/optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition)), so a filter of thousands of titles costs a row a hash and
 a probe rather than a compare with each
 ([O207](../appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row)).
 A get that reads one row at most holds nothing in it and searches in a line.
@@ -255,8 +260,10 @@ should answer now — in two cases, and they are different in kind:
   not be read is still on disk.
 
 `to_blocked` narrows the query to the single partition being waited on
-(`shared/queries/sorted.rs:91-98`), so when it resumes it does not redo work already
-accumulated in `pending_data`. Its names are narrowed with it, to the partition's own identity,
+(~~`shared/queries/sorted.rs:91-98`~~ `SortedGet::to_blocked`, `shared/queries/sorted.rs`), so when it resumes it does not redo work already
+accumulated in `pending_data`. It shares the get's filter rather than copying it: the filter is an `Arc`, archived
+inline by rkyv's `Unshare` so the wire form is unchanged, and a get parked on a thousand partitions under 3,000 titles
+holds one filter, not a thousand ([O233](../appendix/optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition)). Its names are narrowed with it, to the partition's own identity,
 found by a search of the query's names, which are in order of their identities: a get that parks
 each of a thousand partitions reads each one's names alone. Until
 [O226](../appendix/optimizations.md#o226-a-get-of-archived-partitions-loads-22-times-slower-in-a-debug-build-than-at-resolved-338-about-15-in-release)

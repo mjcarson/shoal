@@ -3586,14 +3586,25 @@ nodes:
       - performance: { text: "In process, on mimalloc, a resident scan in partitions of kibibyte one-row partitions at the largest page costs its shard no more than the same scan in rows, within its ranges (body-partitions-over-rows-kib-resident-max-mimalloc)", test: "shoal/tests/scan_cpu.rs::what_a_body_in_partitions_costs", status: "met" }
   - id: "O233"
     title: "O233 A get parked on a partition it must read copies its whole filter for that partition"
+    status: done
     optional: true
     docs: ["../../../appendix/optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition"]
     description:
       why: "A get parks once for each partition it must read from disk, and each park's copy of the get (`to_blocked`, through `for_partitions`) clones its whole filter, so a get naming N such partitions under V values clones N × V values: 3,000 titles over 8,000 partitions is 24 million strings a get."
-      what: "A parked get's copy shares the filter of the get it came from rather than owning a copy, so a long filter costs a parked get nothing more a partition it reads."
-      details: "Found by O207's harness (2026-12-14), by a debug smoke run and then by reading `UnsortedGet::to_blocked` (`shoal-proto/src/shared/queries/unsorted.rs`) and its sorted and exists twins. Not measured in release: in the debug smoke run, twenty gets of 10,000 items of a table holding 2,000 each parked 8,000 times, and took 98 s by 3,000 titles against 70 s by 3, about 175 µs more a park, what cloning 3,000 strings costs in a debug build. Nothing is built for it, and nothing waits on it."
+      what: "A parked get's copy shares the filter of the get it came from rather than owning a copy, and its replays read the lookup its first execution built, so a long filter costs a parked get nothing more a partition it reads."
+      details: "Found by O207's harness (2026-12-14), by a debug smoke run and then by reading `UnsortedGet::to_blocked` (`shoal-proto/src/shared/queries/unsorted.rs`) and its sorted and exists twins. The same defect as O12, filed first and argued only, which it closes too. In the debug smoke run, twenty gets of 10,000 items of a table holding 2,000 each parked 8,000 times, and took 98 s by 3,000 titles against 70 s by 3, about 175 µs more a park. **The harness** (e6c864aa): `what_a_parked_get_costs`, twenty gets a run of 1,000 archived items each, so 1,000 parks a get, by 3 titles and by 3,000, beside resident gets that never park. **The change** (085e402d): a get's and an exists's filter is an `Arc`, archived inline by rkyv's `Unshare` so the wire form is unchanged (`queries_and_intents_archive_to_frozen_bytes` unchanged), and `PendingGet` and a sorted exists's park (`ParkedExists`) keep the filter's lookup for their replays. **The A/B** (four rounds a side, one codegen unit, mimalloc): an archived get by 3,000 titles cost its shard 46.7 ms before, 37.4 µs a park more than by 3, and 9.24 ms after, 1.015 times one by 3, overlapping; no way slower. **Applied** (2026-12-24), by a rule set with the user before either side ran. The record is `shoal-spike-scan/results/o233/README.md`."
+    performance:
+      labels: ["Side A, the tree before (e6c864aa)", "Side B, O233 (085e402d)"]
+      metrics:
+        - { name: "an archived get of 1,000 items by 3,000 titles, the shard's cpu, ms a get", key: "parked-get-cpu-archived-3000-titles", unit: "ms", better: lower, before: [46.728, 46.220, 47.719], after: [9.240, 9.156, 9.276] }
+        - { name: "an archived get of 1,000 items by 3 titles, the shard's cpu, ms a get", key: "parked-get-cpu-archived-3-titles", unit: "ms", better: lower, before: [9.306, 9.225, 9.380], after: [9.106, 9.054, 9.173] }
+        - { name: "an archived get by 3,000 titles against one by 3, medians", key: "parked-get-long-over-short-archived", better: lower, before: 5.022, after: 1.015 }
+        - { name: "a run of twenty archived gets by 3,000 titles, wall time, s", key: "parked-get-wall-archived-3000-titles", unit: "s", better: lower, before: [0.9400, 0.9299, 0.9597], after: [0.1885, 0.1867, 0.1891] }
+        - { name: "a resident get of 10,000 items by 3 titles, the shard's cpu, ms a get", key: "parked-get-cpu-resident-3-titles", unit: "ms", better: lower, before: [3.924, 3.903, 3.939], after: [3.830, 3.739, 3.955] }
+        - { name: "a resident get of 10,000 items by 3,000 titles, the shard's cpu, ms a get", key: "parked-get-cpu-resident-3000-titles", unit: "ms", better: lower, before: [4.001, 3.859, 4.077], after: [3.878, 3.852, 4.053] }
+      note: "`what_a_parked_get_costs` (shoal/tests/scan_cpu.rs, ignored): an unsorted table of 200,000 64 B items on one shard. In process on europa, release at one codegen unit, mimalloc, the shard on cpu 8, the client on 12 to 14, storage on the Optane, the tmdb node stopped, governor powersave. e6c864aa against 085e402d, four rounds a side A B B A B A A B; a round's figure its median of three runs by the shard's cpu, each figure [median, lo, hi] over the rounds (2026-12-24)."
     acceptance:
-      - performance: { text: "A get naming many partitions its shard must read, under a filter of 3,000 values, costs its shard no more cpu a get than under 3 values, beyond the reads themselves, the ranges overlapping" }
+      - performance: { text: "A get naming many partitions its shard must read, under a filter of 3,000 values, costs its shard no more cpu a get than under 3 values, beyond the reads themselves, the ranges overlapping", test: "shoal/tests/scan_cpu.rs::what_a_parked_get_costs", status: "met" }
   - id: "O234"
     title: "O234 A string filter's lookup costs a resident row about four times what it costs in isolation"
     optional: true

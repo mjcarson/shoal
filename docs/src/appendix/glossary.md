@@ -62,7 +62,8 @@ fragment of one lone row, the newest holding its key, once its fold is done with
 filter field of a type the derive knows by name (`String`, the integer primitives) that names more
 values than its type's cut-over (`LookedUp::LISTED_MOST`), a **lookup**, an open addressed table of
 those values' positions, so a row's value is hashed and probed rather than compared with every value.
-A scan builds it once a page, a get once on each shard; a get of one row, an unsorted exists and a
+A scan builds it once a page, a get once on each shard, which a parked get keeps for its replays
+([O233](optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition)); a get of one row, an unsorted exists and a
 conditional write hold nothing in it and search in a line
 ([O207](optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row)).
 
