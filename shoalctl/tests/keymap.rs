@@ -446,7 +446,7 @@ fn every_key_handled_today_reaches_its_action() {
         Resolved::Typed('@')
     );
     assert_eq!(
-        means(&keymap, Context::QueryBox, Char('k'), control),
+        means(&keymap, Context::QueryBox, Char('l'), control),
         Resolved::Unbound
     );
 }
@@ -899,6 +899,7 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                     "Open a cluster tab" => app.tabs.tabs.len() == 2 && app.query_focused,
                     "Show or hide the schema" => app.sidebar_focused && !app.query_focused,
                     "List the saved queries" => app.contexts() == [Context::Saved],
+                    "Find an action, a table or a saved query" => app.contexts() == [Context::Palette],
                     "Open the log" => {
                         app.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Log) && !app.query_focused
                     }

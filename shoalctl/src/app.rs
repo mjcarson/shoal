@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::AppEvent;
 use crate::components::{
-    CompletionMenu, Cost, DeleteKeys, Drill, ErrorBar, ExportKeys, Folded, FoldedSlot, HelpOverlay, HistorySearch, ListingState, Opened, Preview, PreviewKeys, PromptKeys, QueryError, RowsAs, SaveKeys, SavePrompt, SavedKeys, SavedList, ScanRead, Sidebar, SidebarKeys, Sourced, Statement, StatsView, StatusBar, Tab, TabContent, TabKind,
+    CompletionMenu, Cost, DeleteKeys, Drill, ErrorBar, ExportKeys, Folded, FoldedSlot, Found, HelpOverlay, HistorySearch, ListingState, Opened, Palette, PaletteAction, PaletteKeys, Preview, PreviewKeys, PromptKeys, QueryError, Reach, RowsAs, SaveKeys, SavePrompt, SavedKeys, SavedList, ScanRead, Sidebar, SidebarKeys, Sourced, Statement, StatsView, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState, UploadKeys,
 };
 use crate::guard::{Access, WriteKind};
@@ -98,6 +98,8 @@ enum Over {
     Saved(SavedList),
     /// The name to save a query under
     Save(SavePrompt),
+    /// The actions, the tables, the buckets and the saved queries
+    Palette(Palette),
 }
 
 /// Say what a write that worked did
@@ -499,6 +501,13 @@ where
                 Action::SwitchWhose => prompt.switch(),
                 _ => return prompt.edit(action),
             },
+            Some(Over::Palette(palette)) => match action {
+                Action::ClosePalette => self.over = None,
+                Action::ChooseFound => self.choose_found(),
+                Action::MoveDown => palette.step(1),
+                Action::MoveUp => palette.step(-1),
+                _ => return palette.edit(action),
+            },
             None => return false,
         }
         true
@@ -549,12 +558,92 @@ where
             return;
         }
         let opened = Opened { label: saved.name.clone(), query: saved.query.clone(), cursor: saved.query.len(), runs };
+        self.open_found(opened);
+    }
+
+    /// Open a statement found in what is open under the query box, which is closed
+    ///
+    /// # Arguments
+    ///
+    /// * `opened` - The statement
+    fn open_found(&mut self, opened: Opened) {
         self.over = None;
         self.open_statement(opened);
         // nothing is offered over a whole query, so the next Enter is the query's
         if let Some(tab) = self.tabs.get_active_mut() {
             tab.completion.close();
         }
+    }
+
+    /// The palette, while it is open
+    #[must_use]
+    pub fn palette(&self) -> Option<&Palette> {
+        match &self.over {
+            Some(Over::Palette(palette)) => Some(palette),
+            _ => None,
+        }
+    }
+
+    /// Open the palette over every action, table and bucket, and have the saved queries read for it
+    fn open_palette(&mut self) {
+        // where a key would be pressed now, then outside whatever takes them, then in the query box
+        let here = self.contexts();
+        let boxed = self.query_focused && !self.sidebar_focused;
+        let leaves = boxed || self.sidebar_focused || here.contains(&Context::Insert);
+        let outside = if leaves { self.contexts_at(false, false, Mode::Normal) } else { Vec::new() };
+        // going to the box closes a cell or a path half typed, so it is not gone to from one
+        let free = self.sidebar_focused || here.contains(&Context::Insert) || here.contains(&Context::Normal);
+        let inside = if free && self.has_query_box() { self.contexts_at(true, false, self.mode) } else { Vec::new() };
+        let reaches = [(Reach::Here, here), (Reach::Outside, outside), (Reach::QueryBox, inside)]
+            .map(|(reach, contexts)| (reach, self.keymap.continuations(&contexts, &[]), contexts));
+        let actions = Action::ALL.iter().map(|action| {
+            let homes = self.keymap.homes(*action);
+            // the nearest of them that the action is of, the context there that it is of, and the keys that reach it
+            let reached = reaches.iter().find_map(|(reach, bound, contexts)| {
+                let context = contexts.iter().find(|context| homes.contains(context))?;
+                let keys = bound.iter().find(|(bound, _)| bound == action).map(|(_, keys)| keys.clone());
+                Some((*reach, *context, keys))
+            });
+            let reach = reached.as_ref().map(|(reach, ..)| *reach);
+            // one done nowhere from here, or whose keys another's take where it is, is told by the first keys it has anywhere
+            let (context, keys, pressed) = match reached {
+                Some((reach, context, Some(keys))) => (Some(context), keys, reach == Reach::Here),
+                _ => {
+                    let keys = |context: &Context| {
+                        let bound = self.keymap.bindings(*context).into_iter().find(|(bound, _)| bound == action);
+                        bound.map(|(_, keys)| (Some(*context), keys, false))
+                    };
+                    homes.iter().find_map(keys).unwrap_or_default()
+                }
+            };
+            PaletteAction { action: *action, reach, elsewhere: context.filter(|_| !pressed), homes, keys }
+        });
+        let sent = Uuid::new_v4();
+        let palette = Palette::new(sent, actions.collect(), self.sidebar.openings());
+        self.over = Some(Over::Palette(palette));
+        self.on_files(Files::read, move |read| AppEvent::SavedRead { sent, read });
+    }
+
+    /// Do the action, or open the table, the bucket or the saved query, that is under the palette's cursor
+    fn choose_found(&mut self) {
+        // one that cannot be done from here, or is broken, leaves the palette open to say so
+        let Some(found) = self.palette().and_then(Palette::found) else { return };
+        let (action, reach) = match found {
+            Found::Open(opened) => return self.open_found(opened),
+            Found::Action(action, reach) => (action, reach),
+        };
+        self.over = None;
+        // it is done as its key would do it, so the keys go to where that is first
+        match reach {
+            Reach::Here => {}
+            Reach::Outside => {
+                self.blur_query();
+                self.sidebar_focused = false;
+                self.mode = Mode::Normal;
+            }
+            Reach::QueryBox => self.focus_query(),
+        }
+        self.perform(action);
     }
 
     /// Delete the saved query under the list's cursor once it was asked for twice, then read them again
@@ -599,15 +688,18 @@ where
         self.on_files(work, move |outcome| AppEvent::SavedWritten { sent, outcome: outcome.and_then(|outcome| outcome) });
     }
 
-    /// Show the saved queries that were read, if their list is still open
+    /// Show the saved queries that were read, if their list or the palette they were read for is still open
     ///
     /// # Arguments
     ///
     /// * `sent` - What they were asked for under
     /// * `read` - What was read, or why nothing was
     fn handle_saved_read(&mut self, sent: Uuid, read: Result<Read, String>) {
-        if let Some(Over::Saved(list)) = &mut self.over {
-            list.settle::<S>(sent, read.unwrap_or_else(|why| Read { queries: Vec::new(), problems: vec![why] }));
+        let read = read.unwrap_or_else(|why| Read { queries: Vec::new(), problems: vec![why] });
+        match &mut self.over {
+            Some(Over::Saved(list)) => list.settle::<S>(sent, read),
+            Some(Over::Palette(palette)) => palette.settle::<S>(sent, read),
+            _ => {}
         }
     }
 
@@ -796,6 +888,7 @@ where
             Some(Over::History(search)) => return search.type_char(c, &self.history),
             Some(Over::Saved(list)) => return list.type_char(c),
             Some(Over::Save(prompt)) => return prompt.type_char(c),
+            Some(Over::Palette(palette)) => return palette.type_char(c),
             None => {}
         }
         // or the sidebar's filter, while it has the keys
@@ -839,15 +932,27 @@ where
             Some(Over::History(_)) => return vec![Context::HistorySearch],
             Some(Over::Saved(_)) => return vec![Context::Saved],
             Some(Over::Save(_)) => return vec![Context::SaveQuery],
+            Some(Over::Palette(_)) => return vec![Context::Palette],
             None => {}
         }
-        // and so does the sidebar
-        if self.sidebar_focused {
+        self.contexts_at(self.query_focused, self.sidebar_focused, self.mode)
+    }
+
+    /// Where a key would be pressed with the keys somewhere, innermost first, with nothing open under the query box
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - Whether the query box has them
+    /// * `sidebar` - Whether the sidebar has them, which the query box then has not
+    /// * `mode` - The mode
+    fn contexts_at(&self, query: bool, sidebar: bool, mode: Mode) -> Vec<Context> {
+        // the sidebar takes every key too
+        if sidebar {
             return vec![Context::Sidebar];
         }
         let tab = self.tabs.get_active();
         let mut contexts = Vec::new();
-        if self.query_focused {
+        if query {
             // the arrows step through the history where nothing being typed would be lost to it
             if tab.is_some_and(Tab::recalls) {
                 contexts.push(Context::History);
@@ -883,7 +988,7 @@ where
         } else if tab.is_some_and(|tab| tab.form.is_some()) {
             // a row being filled in takes every key too
             contexts.push(Context::Form);
-        } else if self.mode == Mode::Insert {
+        } else if mode == Mode::Insert {
             contexts.push(Context::Insert);
         } else {
             // a tab showing rows moves over them and selects them first
@@ -931,6 +1036,8 @@ where
             // list the saved queries, or save the one in the box
             Action::OpenSaved => self.list_saved(),
             Action::SaveQuery if self.query_focused => self.ask_name(),
+            // find anything there is to do or to open
+            Action::OpenPalette => self.open_palette(),
             // hand the query to the user's editor, which the event loop does once this is handled
             Action::EditQuery => {
                 self.editing = self.query_focused && self.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Query);
@@ -2116,10 +2223,12 @@ where
             keep: self.key_of(Context::SaveQuery, Action::KeepQuery),
             switch: self.key_of(Context::SaveQuery, Action::SwitchWhose),
         };
+        let palette = PaletteKeys { choose: self.key_of(Context::Palette, Action::ChooseFound) };
         match &mut self.over {
             Some(Over::History(search)) => search.draw(frame, chunks[1], &self.history),
             Some(Over::Saved(list)) => list.draw(frame, chunks[1], &saved),
             Some(Over::Save(prompt)) => prompt.draw(frame, chunks[1], &self.files, &save),
+            Some(Over::Palette(open)) => open.draw(frame, chunks[1], &palette),
             None => {
                 if let (true, Some(cursor), Some(tab)) = (self.query_focused, cursor, self.tabs.get_active()) {
                     self.completion_menu.render(frame, cursor, tab);

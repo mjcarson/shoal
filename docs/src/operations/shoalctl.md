@@ -517,6 +517,37 @@ Since 2026-12-23 a query is saved under a name, to your own list or to the proje
   loop. One that cannot be read is said in the list's title, and the other's queries are still listed.
 - `shoalctl::run`, which reads no config, has no saved queries.
 
+## The palette
+
+Since 2026-12-24 `Ctrl-k` opens a palette of everything there is to do or to open: every action with its keys, every table and
+bucket, and [the saved queries](#saved-queries). Type some of the letters of one, in order, and `Enter` does or opens what is under
+the cursor. `Space ?` opens it too, outside the query box:
+
+```text
+┌ Actions, tables and saved queries (2 found) ─────────────────────────────────┐
+│find: exprow                                                                  │
+│Export the rows, or the bucket's listing, to a file                E (grid)   │
+│Close the explanation, or the chart on its own                     esc (stats)│
+│enter does it, going to what is shown (`export`)                              │
+└──────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **An action is done as its key would do it, where that key works**
+  ([`Reach`](code:shoalctl/src/components/tab/palette.rs::Reach)). One that works where the palette was opened is just done. From the query
+  box, the sidebar or insert mode, one of what is shown under it leaves that first, and one of the query box goes to the box first. The
+  context of its keys is named beside them where it is not where you are, and the last line says where it goes, and the name that a
+  [config](#settings) binds it by.
+- **One that nothing here can be done to is listed last, faint**, and `Enter` leaves it be: the last line names the
+  [contexts](#keys) it is of. While a cell, a row or a path is typed that is most of them, so none that would lose what is typed is done.
+- **A table is scanned and a bucket browsed**, by the statements [the sidebar](#the-schemas-sidebar) opens them with
+  ([`Sidebar::openings`](code:shoalctl/src/components/sidebar.rs::Sidebar::openings)), in the tab that is open if nothing would be lost there
+  and else in a new one.
+- **A saved query is found by its name alone**, since the letters of a long query are in nearly anything. It is run as its own list runs
+  it: one that writes is only previewed, and one that no longer parses is not run. The files are read each time the palette is opened,
+  and queries that come late never move the cursor off what it is on.
+- An action whose every key there is another's, as `i` over rows edits a cell, is listed with the context its keys work in, and can
+  still be done.
+
 ## How a session reads
 
 `SET` chooses how the statements after it are read. It is shoalctl's own and never reaches a node:
@@ -583,6 +614,7 @@ the only file that names a key.
 - in the query box: `history` while it is empty or holds [a query run before](#the-query-history), `completion` while its menu is open, `preview` while an operation waits to be sent, then `query_box`;
 - while the queries run are searched: `history_search` alone;
 - while [the saved queries](#saved-queries) are listed: `saved` alone, and while one is given its name: `save_query` alone;
+- while [the palette](#the-palette) is open: `palette` alone;
 - while a cell is edited: `cell_edit`;
 - while a row to insert is filled in, outside the query box: `form`;
 - while the path of a [download](#downloading-objects) is typed: `download`, of an [upload](#uploading-objects): `upload`, and of an [export](#exporting-rows): `export`;
@@ -625,6 +657,7 @@ Outside the query box:
 | `Space l` | `Space l` | Go to [the log](#the-log), opening its tab if there is none |
 | `Space s` | `Space S` | Go to [the cluster's figures](#the-stats-tab), opening their tab if there is none. In plain, `Space s` sorts a bucket |
 | `Space g` | `Space g` | List [the saved queries](#saved-queries) |
+| `Ctrl-k` / `Space ?` | `Ctrl-k` / `Space ?` | Open [the palette](#the-palette): any action, table, bucket or saved query. `Ctrl-k` opens it in the query box, the sidebar and whatever else is typed in too |
 | `Space b` | `Space b` | Show [the schema's sidebar](#the-schemas-sidebar) and go to it, or hide it |
 
 Over an answer's rows, these move the cursor further than a cell, or show a row whole:
@@ -721,6 +754,7 @@ In the query box, in both presets:
 | `Ctrl-r` | [Search the queries run](#the-query-history) |
 | `Ctrl-o` | List [the saved queries](#saved-queries) |
 | `Ctrl-s` | [Save the query](#saved-queries) under a name |
+| `Ctrl-k` | Open [the palette](#the-palette) |
 | `Ctrl-c` | Cancel [what the tab is running](#what-a-tab-is-running) |
 | `Esc` | Forget a previewed write or operation, or else leave the query box |
 
@@ -757,6 +791,16 @@ While the saved queries are listed:
 | `Esc` / `Ctrl-c` | Close the list |
 | `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
 
+While the palette is open:
+
+| Key | Action |
+| --- | --- |
+| `Down` / `Ctrl-n` | Next found |
+| `Up` / `Ctrl-p` | Previous found |
+| `Enter` | Do the action, or open the table, the bucket or the saved query |
+| `Esc` / `Ctrl-c` | Close it |
+| `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete, as in the query box |
+
 While a query is given its name:
 
 | Key | Action |
@@ -768,7 +812,8 @@ While a query is given its name:
 
 ~~The query box has to be out of focus for any of the results' keys: click the results to leave it.~~ Since 2026-12-22 `Esc`
 leaves it too, once the menu is closed. Since then a letter pressed with `Ctrl` or `Alt` is no longer taken as the letter
-alone: ~~`Ctrl-j` types no `j`, and moves nothing~~ `Ctrl-k` types no `k`, and moves nothing. `Ctrl-j` starts a line.
+alone: ~~`Ctrl-j` types no `j`, and moves nothing~~ ~~`Ctrl-k` types no `k`, and moves nothing~~ `Ctrl-l` types no `l`, and moves nothing. `Ctrl-j` starts
+a line, and `Ctrl-k` opens [the palette](#the-palette).
 
 `Enter` only submits the query when the menu is closed, so how a query gets run depends on where
 it ends. `SELECT * FROM Movie WHERE id = 550` ends on a value that could be anything, which puts
@@ -2109,7 +2154,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes

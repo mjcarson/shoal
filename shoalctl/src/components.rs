@@ -13,7 +13,7 @@ pub use sidebar::{Opened, Sidebar, SidebarKeys};
 pub use status_bar::StatusBar;
 pub use tab::{
     BUCKET_PAUSE, Bar, Browser, COLUMN_CAP, CellEditor, CellKind, Chosen, ClusterState, Column, Cost, CompletionMenu, CompletionState, DeleteKeys, DeletePreview, DeleteState, Deletes, DownloadPrompt, Drill, ExportKeys, ExportPrompt, FRESH, Edit, EditOutcome, EditState,
-    EditedRow, Edits, End, ErrorBar, Folded, FoldedSlot, Form, FormField, Grid, Histogram, HistorySearch, Holds, LATEST_PAGES, ListingState, Loaded, LogView, NodeRead, Note, Number, PREVIEW_BOUND, PageLine, PageRead, Paging, Picked, PickedObject, Preview, PreviewKeys, Previewed, Progress, PromptKeys, QueryError, QueryLayout, QueryRow, Rest, RowsAs, SCAN_VIEW_ROWS, SaveKeys, SavePrompt, SavedKeys, SavedList, ScanRead, ScanView,
+    EditedRow, Edits, End, ErrorBar, Folded, FoldedSlot, Form, FormField, Found, Grid, Histogram, HistorySearch, Holds, LATEST_PAGES, ListingState, Loaded, LogView, NodeRead, Note, Number, PREVIEW_BOUND, PageLine, PageRead, Paging, Palette, PaletteAction, PaletteKeys, Picked, PickedObject, Preview, PreviewKeys, Previewed, Progress, PromptKeys, QueryError, QueryLayout, QueryRow, Reach, Rest, RowsAs, SCAN_VIEW_ROWS, SaveKeys, SavePrompt, SavedKeys, SavedList, ScanRead, ScanView,
     SelectedRow, Selection, Shape, SortBy, Sourced, Statement, StatsView, Summary, Tab, TabContent, TabKind, TabQueryBar, TabSelector, TabState, TypedText, UploadKeys, UploadPreview, UploadPrompt, ValueEditor, Written,
     layout_query, read_debug, select_row,
 };

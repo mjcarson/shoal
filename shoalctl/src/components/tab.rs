@@ -63,6 +63,7 @@ mod histogram;
 mod history_search;
 mod laid;
 mod log_view;
+mod palette;
 mod preview;
 mod progress;
 mod query_bar;
@@ -96,6 +97,7 @@ pub use grid::{COLUMN_CAP, CellKind, Column, End, Grid, Note, Paging, SCAN_VIEW_
 pub use histogram::{Bar, Histogram, Rest};
 pub use history_search::HistorySearch;
 pub use log_view::LogView;
+pub use palette::{Found, Palette, PaletteAction, PaletteKeys, Reach};
 pub use preview::{PREVIEW_BOUND, Preview, PreviewKeys, Previewed};
 pub use progress::{Cost, LATEST_PAGES, NodeRead, PageLine, PageRead, Progress};
 use route::Routed;

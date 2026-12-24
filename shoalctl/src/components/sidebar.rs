@@ -178,6 +178,15 @@ fn beside(holding: Holding, room: usize, (counts, bytes): (usize, usize)) -> Str
 }
 
 impl Entry {
+    /// The statement that opens this entry: a scan of a table, or a listing of a bucket
+    fn opened(&self) -> Opened {
+        let query = match self.kind {
+            Kind::Table { .. } => format!("SCAN {}", self.name),
+            Kind::Bucket => format!("LIST {}", self.name),
+        };
+        Opened { label: self.name.to_owned(), cursor: query.len(), query, runs: true }
+    }
+
     /// What this entry holds, if the figures say
     ///
     /// # Arguments
@@ -416,20 +425,23 @@ impl Sidebar {
     #[must_use]
     pub fn under_cursor(&self) -> Option<Opened> {
         let (at, part, _) = self.lines().get(self.cursor).copied()?;
-        let Entry { name, kind, .. } = &self.entries[at];
-        let label = (*name).to_owned();
-        let whole = |query: String| Opened { label: label.clone(), cursor: query.len(), query, runs: true };
+        let entry = &self.entries[at];
+        let Entry { name, kind, .. } = entry;
         Some(match (kind, part) {
-            (Kind::Bucket, _) => whole(format!("LIST {name}")),
             (Kind::Table { columns, .. }, Part::Order) => {
                 // each field that places a partition has to be named, the first written into first
                 let places: Vec<String> = places(columns).iter().map(|place| format!("{place} = ")).collect();
                 let head = format!("SCAN {name} UNDER ");
                 let cursor = head.len() + places.first().map_or(0, String::len);
-                Opened { query: format!("{head}{}", places.join(", ")), label, cursor, runs: false }
+                Opened { query: format!("{head}{}", places.join(", ")), label: (*name).to_owned(), cursor, runs: false }
             }
-            (Kind::Table { .. }, _) => whole(format!("SCAN {name}")),
+            _ => entry.opened(),
         })
+    }
+
+    /// The statement that opens each table and each bucket, whatever the filter, and whether it is a bucket's
+    pub fn openings(&self) -> impl Iterator<Item = (Opened, bool)> + '_ {
+        self.entries.iter().map(|entry| (entry.opened(), matches!(entry.kind, Kind::Bucket)))
     }
 
     /// The statement that counts the rows of the table the cursor is in, on whichever line of it

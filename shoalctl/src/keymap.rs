@@ -93,6 +93,9 @@ actions! {
     KeepQuery, "keep_query", "Save it under this name";
     SwitchWhose, "switch_whose", "Save to your own queries, or the project's";
     CloseSave, "close_save", "Close without saving";
+    OpenPalette, "open_palette", "Find an action, a table or a saved query";
+    ChooseFound, "choose_found", "Run or open what was found";
+    ClosePalette, "close_palette", "Close the palette";
     LeaveQueryBox, "leave_query_box", "Leave the query box";
     FocusQuery, "focus_query", "Focus the query box";
     ClearQuery, "clear_query", "Clear the query box";
@@ -230,6 +233,8 @@ pub enum Context {
     Saved,
     /// The name to save a query under is being typed
     SaveQuery,
+    /// The palette is open, over whatever its actions are done to
+    Palette,
     /// The query box is focused, and is empty or holds a query of the history as it was run
     History,
     /// The completion menu is open
@@ -277,6 +282,7 @@ impl Context {
         Context::HistorySearch,
         Context::Saved,
         Context::SaveQuery,
+        Context::Palette,
         Context::History,
         Context::Completion,
         Context::Preview,
@@ -305,6 +311,7 @@ impl Context {
             Context::HistorySearch => "history_search",
             Context::Saved => "saved",
             Context::SaveQuery => "save_query",
+            Context::Palette => "palette",
             Context::History => "history",
             Context::Completion => "completion",
             Context::Preview => "preview",
@@ -346,6 +353,7 @@ impl Context {
             Context::HistorySearch
                 | Context::Saved
                 | Context::SaveQuery
+                | Context::Palette
                 | Context::History
                 | Context::Completion
                 | Context::Preview
@@ -622,6 +630,26 @@ const SHARED: &[PresetBinding] = &[
     (Context::SaveQuery, Action::CursorRight, &["right"]),
     (Context::SaveQuery, Action::CursorStart, &["home"]),
     (Context::SaveQuery, Action::CursorEnd, &["end"]),
+    (Context::Palette, Action::ChooseFound, &["enter"]),
+    (Context::Palette, Action::ClosePalette, &["esc", "ctrl-c"]),
+    (Context::Palette, Action::MoveDown, &["down", "ctrl-n"]),
+    (Context::Palette, Action::MoveUp, &["up", "ctrl-p"]),
+    (Context::Palette, Action::DeleteBefore, &["backspace"]),
+    (Context::Palette, Action::DeleteAt, &["delete"]),
+    (Context::Palette, Action::CursorLeft, &["left"]),
+    (Context::Palette, Action::CursorRight, &["right"]),
+    (Context::Palette, Action::CursorStart, &["home"]),
+    (Context::Palette, Action::CursorEnd, &["end"]),
+    // one key opens it wherever there is anything to do, but over what is open under the query box
+    (Context::QueryBox, Action::OpenPalette, &["ctrl-k"]),
+    (Context::CellEdit, Action::OpenPalette, &["ctrl-k"]),
+    (Context::Form, Action::OpenPalette, &["ctrl-k"]),
+    (Context::Download, Action::OpenPalette, &["ctrl-k"]),
+    (Context::Export, Action::OpenPalette, &["ctrl-k"]),
+    (Context::Upload, Action::OpenPalette, &["ctrl-k"]),
+    (Context::Insert, Action::OpenPalette, &["ctrl-k"]),
+    (Context::Sidebar, Action::OpenPalette, &["ctrl-k"]),
+    (Context::Normal, Action::OpenPalette, &["ctrl-k", "space ?"]),
     (Context::History, Action::PreviousQuery, &["up"]),
     (Context::History, Action::NextQuery, &["down"]),
     (Context::Preview, Action::SendPreviewed, &["enter"]),
@@ -1156,7 +1184,7 @@ impl Keymap {
                     Context::Form => "form",
                     Context::Download | Context::Export | Context::Upload => "path",
                     Context::Sidebar => "filter",
-                    Context::HistorySearch => "search",
+                    Context::HistorySearch | Context::Palette => "search",
                     _ => "query",
                 };
                 Err(refuse(format!("'{first}' is typed into the {into} there")))
@@ -1262,6 +1290,26 @@ impl Keymap {
     /// * `context` - The context
     pub fn bindings(&self, context: Context) -> Vec<(Action, Vec<String>)> {
         self.continuations(&[context], &[])
+    }
+
+    /// The contexts an action is of: those either preset binds it in, then those the user does
+    ///
+    /// One the user has left without a key is still of the contexts it had one in.
+    ///
+    /// # Arguments
+    ///
+    /// * `action` - The action
+    #[must_use]
+    pub fn homes(&self, action: Action) -> Vec<Context> {
+        let presets = SHARED.iter().chain(VIM).chain(PLAIN).map(|(context, bound, _)| (*context, *bound));
+        let own = self.bindings.iter().map(|binding| (binding.context, binding.action));
+        let mut homes = Vec::new();
+        for (context, _) in presets.chain(own).filter(|(_, bound)| *bound == action) {
+            if !homes.contains(&context) {
+                homes.push(context);
+            }
+        }
+        homes
     }
 
     /// The actions that could follow the keys pressed so far, each with the keys left to press
