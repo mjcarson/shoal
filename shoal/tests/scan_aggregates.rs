@@ -17,10 +17,102 @@ use shoal::storage::FileSystem;
 use shoal::tables::{PersistentSortedTable, PersistentUnsortedTable};
 use shoal::ShoalPool;
 use shoal_derive::{db, ShoalSortedTable, ShoalUnsortedTable};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 mod utils;
 
 use utils::TestError;
+
+/// The allocator every allocation of this binary goes to, chosen once, at its first allocation
+/// ([O231](../../docs/src/appendix/optimizations.md#o231-a-counts-walk-of-65536-small-archived-partitions-now-and-then-runs-slow))
+struct Chosen;
+
+/// Which allocator was chosen: none yet, the system's, or mimalloc
+static CHOICE: AtomicU8 = AtomicU8::new(0);
+
+/// The choice standing for the system's allocator
+const SYSTEM: u8 = 1;
+
+/// The choice standing for mimalloc, a deployed node's allocator
+const MIMALLOC: u8 = 2;
+
+/// The allocator this binary's allocations go to, read from `SHOAL_AGGREGATE_ALLOCATOR` at the first
+/// of them and the same for every one after it
+fn choice() -> u8 {
+    // chosen already: one load
+    let chosen = CHOICE.load(Ordering::Relaxed);
+    if chosen != 0 {
+        return chosen;
+    }
+    // SAFETY: the name is a nul-terminated literal, and getenv reads the environment, allocating
+    // nothing, so it may be called from inside an allocation
+    let named = unsafe { libc::getenv(c"SHOAL_AGGREGATE_ALLOCATOR".as_ptr()) };
+    // SAFETY: a pointer getenv did not return null for is a nul-terminated string it holds
+    let picked = if !named.is_null() && unsafe { std::ffi::CStr::from_ptr(named) }.to_bytes() == b"mimalloc" {
+        MIMALLOC
+    } else {
+        SYSTEM
+    };
+    // the first thread to choose decides for every other, which would choose the same
+    match CHOICE.compare_exchange(0, picked, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => picked,
+        Err(chosen) => chosen,
+    }
+}
+
+// SAFETY: every call goes to one allocator, the one chosen at the first, so a block is always
+// freed or grown by the allocator that made it
+unsafe impl GlobalAlloc for Chosen {
+    /// A block from the chosen allocator
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's contract is passed on whole
+        unsafe {
+            match choice() {
+                MIMALLOC => mimalloc::MiMalloc.alloc(layout),
+                _ => System.alloc(layout),
+            }
+        }
+    }
+
+    /// A zeroed block from the chosen allocator
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        // SAFETY: the caller's contract is passed on whole
+        unsafe {
+            match choice() {
+                MIMALLOC => mimalloc::MiMalloc.alloc_zeroed(layout),
+                _ => System.alloc_zeroed(layout),
+            }
+        }
+    }
+
+    /// A block given back to the allocator that made it
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: the caller's contract is passed on whole, and the block was made by this choice
+        unsafe {
+            match choice() {
+                MIMALLOC => mimalloc::MiMalloc.dealloc(ptr, layout),
+                _ => System.dealloc(ptr, layout),
+            }
+        }
+    }
+
+    /// A block grown or shrunk by the allocator that made it
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: the caller's contract is passed on whole, and the block was made by this choice
+        unsafe {
+            match choice() {
+                MIMALLOC => mimalloc::MiMalloc.realloc(ptr, layout, new_size),
+                _ => System.realloc(ptr, layout, new_size),
+            }
+        }
+    }
+}
+
+/// Every allocation of this binary, the node's and the client's alike: the system's unless
+/// `SHOAL_AGGREGATE_ALLOCATOR=mimalloc` (O231)
+#[global_allocator]
+static GLOBAL: Chosen = Chosen;
 
 /// A sale, with numbers of every kind an aggregate folds
 #[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf)]
@@ -1703,6 +1795,235 @@ fn print_way(state: &str, way: &str, took: std::time::Duration, rows: u64, pages
 /// How many runs each way of [`what_a_count_of_small_partitions_costs`] takes, its median the one printed
 const TICK_RUNS: usize = 3;
 
+/// The runs each way of [`what_a_count_of_small_partitions_costs`] takes: `SHOAL_AGGREGATE_RUNS`, or
+/// [`TICK_RUNS`] unless it names at least one
+/// ([O231](../../docs/src/appendix/optimizations.md#o231-a-counts-walk-of-65536-small-archived-partitions-now-and-then-runs-slow))
+fn tick_runs() -> usize {
+    // the run's own count, or the three every capture before O231 took
+    std::env::var("SHOAL_AGGREGATE_RUNS")
+        .ok()
+        .and_then(|runs| runs.trim().parse::<usize>().ok())
+        .filter(|runs| *runs > 0)
+        .unwrap_or(TICK_RUNS)
+}
+
+/// What some threads of this process spent: their time on a cpu, their time runnable and waiting for one, and
+/// the minor faults they took (O231)
+#[derive(Debug, Clone, Copy, Default)]
+struct ThreadTimes {
+    /// Their time on a cpu, in nanoseconds (`schedstat`'s first field)
+    on_cpu_ns: u64,
+    /// Their time runnable and waiting in a run queue, in nanoseconds (`schedstat`'s second field)
+    waiting_ns: u64,
+    /// The minor faults they took (`stat`'s tenth field)
+    minor_faults: u64,
+}
+
+impl ThreadTimes {
+    /// Read what the threads named have spent since they started, a thread gone since counted as nothing
+    ///
+    /// # Arguments
+    ///
+    /// * `tids` - The threads of this process to read
+    fn read(tids: &[i32]) -> Self {
+        let mut times = ThreadTimes::default();
+        for tid in tids {
+            // its time on a cpu and waiting for one
+            if let Ok(schedstat) = std::fs::read_to_string(format!("/proc/self/task/{tid}/schedstat")) {
+                let mut fields = schedstat.split_whitespace().filter_map(|field| field.parse::<u64>().ok());
+                times.on_cpu_ns += fields.next().unwrap_or(0);
+                times.waiting_ns += fields.next().unwrap_or(0);
+            }
+            // its minor faults, the eighth field past its name, whose parentheses may hold anything
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")) {
+                if let Some((_, past_name)) = stat.rsplit_once(')') {
+                    times.minor_faults += past_name.split_whitespace().nth(7).and_then(|field| field.parse::<u64>().ok()).unwrap_or(0);
+                }
+            }
+        }
+        times
+    }
+
+    /// What was spent between an earlier reading and this one
+    ///
+    /// # Arguments
+    ///
+    /// * `before` - The earlier reading
+    fn since(&self, before: &ThreadTimes) -> Self {
+        ThreadTimes {
+            on_cpu_ns: self.on_cpu_ns.saturating_sub(before.on_cpu_ns),
+            waiting_ns: self.waiting_ns.saturating_sub(before.waiting_ns),
+            minor_faults: self.minor_faults.saturating_sub(before.minor_faults),
+        }
+    }
+}
+
+/// What this whole process spent, by `getrusage`: its minor faults and its user and system time (O231)
+#[derive(Debug, Clone, Copy, Default)]
+struct ProcessTimes {
+    /// The minor faults its threads took
+    minor_faults: u64,
+    /// Its threads' user time, in microseconds
+    user_us: u64,
+    /// Its threads' system time, in microseconds
+    system_us: u64,
+}
+
+impl ProcessTimes {
+    /// Read what this process has spent since it started
+    fn read() -> Self {
+        // SAFETY: a zeroed rusage is a valid one, and getrusage only writes the one it is handed
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        // SAFETY: the pointer is to a live rusage this frame owns
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } != 0 {
+            return ProcessTimes::default();
+        }
+        // a timeval in microseconds, neither field below zero for a process's own times
+        let micros = |time: libc::timeval| {
+            u64::try_from(time.tv_sec).unwrap_or(0) * 1_000_000 + u64::try_from(time.tv_usec).unwrap_or(0)
+        };
+        ProcessTimes {
+            minor_faults: u64::try_from(usage.ru_minflt).unwrap_or(0),
+            user_us: micros(usage.ru_utime),
+            system_us: micros(usage.ru_stime),
+        }
+    }
+
+    /// What was spent between an earlier reading and this one
+    ///
+    /// # Arguments
+    ///
+    /// * `before` - The earlier reading
+    fn since(&self, before: &ProcessTimes) -> Self {
+        ProcessTimes {
+            minor_faults: self.minor_faults.saturating_sub(before.minor_faults),
+            user_us: self.user_us.saturating_sub(before.user_us),
+            system_us: self.system_us.saturating_sub(before.system_us),
+        }
+    }
+}
+
+/// One run of a way of [`what_a_count_of_small_partitions_costs`]: its wall time, what its pages walked and held
+/// their shards' loops for, what its node's shard threads spent across it, and what the whole process did (O231)
+#[derive(Debug, Clone, Copy)]
+struct RunFigures {
+    /// The run's wall time
+    took: std::time::Duration,
+    /// What its pages walked, held their shards' loops for and read
+    steps: LoopSteps,
+    /// What the node's shard threads spent across it
+    shards: ThreadTimes,
+    /// What the whole process spent across it, the client's threads among them
+    process: ProcessTimes,
+}
+
+/// The threads of this process pinned within a node's shard cpus: its shards' executors, found again after every
+/// start, since a restart's shards are threads of their own (O231)
+///
+/// # Arguments
+///
+/// * `shard_cpus` - The cpus the node pinned its shards to (`ShoalPool::shard_cpus`)
+fn shard_threads(shard_cpus: &[usize]) -> Vec<i32> {
+    // this process's threads pinned to some of those cpus and to no other
+    let me = i32::try_from(std::process::id()).unwrap_or(i32::MAX);
+    let cpus: std::collections::BTreeSet<usize> = shard_cpus.iter().copied().collect();
+    utils::pinned_threads()
+        .into_iter()
+        .filter(|thread| thread.pid == me && !thread.cpus.is_empty() && thread.cpus.is_subset(&cpus))
+        .map(|thread| thread.tid)
+        .collect()
+}
+
+/// Run one way of [`what_a_count_of_small_partitions_costs`] some times in turn, keeping each run's figures in
+/// the order it ran, so a slow run can be told from the rest
+/// ([O231](../../docs/src/appendix/optimizations.md#o231-a-counts-walk-of-65536-small-archived-partitions-now-and-then-runs-slow))
+///
+/// # Arguments
+///
+/// * `node` - The node, whose walk figures are read around each run, outside its time
+/// * `shards` - Its shards' threads
+/// * `runs` - How many runs to take
+/// * `read` - One run, returning the pages its scan took and the bytes it answered
+///
+/// # Errors
+///
+/// Whatever a run returned.
+async fn figured_runs<F, Fut>(
+    node: &ShoalPool<TallyDb>,
+    shards: &[i32],
+    runs: usize,
+    mut read: F,
+) -> Result<(Vec<RunFigures>, u64), TestError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(u64, u64), TestError>>,
+{
+    let mut figures = Vec::with_capacity(runs);
+    let mut pages = 0;
+    for _ in 0..runs {
+        // what the node, its shards and the process stood at before the run
+        let walked = walks(node);
+        let threads = ThreadTimes::read(shards);
+        let process = ProcessTimes::read();
+        // the run itself, timed alone
+        let started = std::time::Instant::now();
+        pages = read().await?.0;
+        let took = started.elapsed();
+        // and what each spent across it
+        let process = ProcessTimes::read().since(&process);
+        let threads = ThreadTimes::read(shards).since(&threads);
+        let steps = LoopSteps::between(&walked, &walks(node));
+        figures.push(RunFigures {
+            took,
+            steps,
+            shards: threads,
+            process,
+        });
+    }
+    Ok((figures, pages))
+}
+
+/// Each run's line of [`what_a_count_of_small_partitions_costs`]'s second table, in the order the runs ran (O231)
+///
+/// # Arguments
+///
+/// * `state` - Whether the rows were resident or archived
+/// * `way` - How they were read
+/// * `figures` - Every run's figures, in the order it ran
+fn each_run_lines(state: &str, way: &str, figures: &[RunFigures]) -> Vec<String> {
+    // nanoseconds and microseconds as milliseconds
+    #[allow(clippy::cast_precision_loss)]
+    let ms = |ns: u64| ns as f64 / 1e6;
+    #[allow(clippy::cast_precision_loss)]
+    let us_ms = |us: u64| us as f64 / 1e3;
+    figures
+        .iter()
+        .enumerate()
+        .map(|(run, figures)| {
+            let (steps, shards, process) = (&figures.steps, &figures.shards, &figures.process);
+            format!(
+                "| {state} | {way} | {} | {:.4} | {:.2} | {:.2} | {} | {} | {:.2} | {:.2} | {:.2} | {:.2} | {} | {} | {} | {} | {} | {} |",
+                run + 1,
+                figures.took.as_secs_f64(),
+                ms(shards.on_cpu_ns),
+                ms(shards.waiting_ns),
+                shards.minor_faults,
+                process.minor_faults,
+                us_ms(process.system_us),
+                us_ms(process.user_us),
+                ms(steps.merge_cpu_ns),
+                ms(steps.task_cpu_ns),
+                steps.walks,
+                steps.map_reads,
+                steps.map_cached,
+                steps.take_waits.0,
+                steps.take_waits.1,
+                steps.busy_us
+            )
+        })
+        .collect()
+}
+
 /// What a count of small partitions costs, packed so a tablet holds more of them than one walk hands a page: the
 /// wall time of a scan handing every tick out, a count alone and a sum of every tick, resident and archived, with
 /// the walks of a tablet each way took a run, why each ended, and what they held their shards' loops for and read
@@ -1710,8 +2031,12 @@ const TICK_RUNS: usize = 3;
 /// since [O204](../../docs/src/appendix/optimizations.md#o204-an-aggregates-walk-sized-by-its-work-not-its-answer)
 /// the same of a count and a sum of 44,000 sales packed into four tablets, about 11,000 a tablet, more than a
 /// page's 4 MiB of work: a walk of an aggregate's 1 MiB answer bound holds about 2,200 of them in memory and 2,400
-/// archived. A
-/// measurement, not a check, run as [`what_an_aggregate_costs_beside_a_scan_of_rows`] is
+/// archived. Since
+/// [O231](../../docs/src/appendix/optimizations.md#o231-a-counts-walk-of-65536-small-archived-partitions-now-and-then-runs-slow)
+/// it prints each run's own line too, in the order the runs ran, with what its node's shard threads spent across it
+/// (time on a cpu, waiting for one, and minor faults) and what the process did, on the allocator
+/// `SHOAL_AGGREGATE_ALLOCATOR` names (`mimalloc`, a node's, or else the system's), `SHOAL_AGGREGATE_RUNS` runs a
+/// way (three unless named). A measurement, not a check, run as [`what_an_aggregate_costs_beside_a_scan_of_rows`] is
 ///
 /// `SHOAL_AGGREGATE_DIR=/optane/o186 SHOAL_AGGREGATE_EXCLUDE_CORES=0,1,2,3,4,5,6,7 taskset -c 12-14 cargo test --release -p shoal --test scan_aggregates -- --ignored --nocapture --exact what_a_count_of_small_partitions_costs`
 #[tokio::test(flavor = "multi_thread")]
@@ -1736,6 +2061,12 @@ async fn what_a_count_of_small_partitions_costs() -> Result<(), TestError> {
     utils::place_timing(&mut conf);
     let (client, pool) = utils::start_with_conf::<TallyDb>(conf.clone()).await?;
     utils::report_placement(pool.shard_cpus());
+    // the runs each way takes, and the allocator every allocation of the process went to (O231)
+    let runs = tick_runs();
+    println!(
+        "runs: {runs} a way; allocator: {}",
+        if choice() == MIMALLOC { "mimalloc" } else { "the system's" }
+    );
     // and archived after a restart that evicts what it archived
     conf.resources.memory = 1;
     // 400,000 ticks in four tablets, about 100,000 a tablet: ten walks' worth of partitions each
@@ -1754,6 +2085,8 @@ async fn what_a_count_of_small_partitions_costs() -> Result<(), TestError> {
     println!("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
     let mut pool = Some(pool);
     let mut client = Some(client);
+    // every run's line of the second table, printed once the first is whole (O231)
+    let mut each_run = Vec::new();
     for state in ["resident", "archived"] {
         // archived: after a restart, which compacted every log, and once eviction has let every tick go
         if state == "archived" {
@@ -1767,9 +2100,11 @@ async fn what_a_count_of_small_partitions_costs() -> Result<(), TestError> {
         }
         let client = client.as_ref().expect("a client");
         let node = pool.as_ref().expect("a node");
+        // this start's shard threads, whose cpu and faults each run reads (O231)
+        let shards = shard_threads(node.shard_cpus());
         // every tick handed out and decoded, the control: a page in rows keeps its walks' bound
         let before = walks(node);
-        let (took, pages, _) = timed_runs(TICK_RUNS, || async {
+        let (figures, pages) = figured_runs(node, &shards, runs, || async {
             let mut scan = client.scan(TickScan::new()).start().await?;
             let mut read = 0u64;
             while let Some(page) = scan.next_page().await {
@@ -1779,13 +2114,14 @@ async fn what_a_count_of_small_partitions_costs() -> Result<(), TestError> {
             Ok((scan.stats().pages, scan.stats().bytes))
         })
         .await?;
-        print_tick_way(state, "rows", &took, rows, pages, LoopSteps::between(&before, &walks(node)));
+        print_tick_way(state, "rows", &figures, rows, pages, LoopSteps::between(&before, &walks(node)));
+        each_run.extend(each_run_lines(state, "rows", &figures));
         // a count alone, and a sum of every tick
         let ways: [(&str, Aggregates<TickAggregate>); 2] =
             [("count", Aggregates::new()), ("sum", Aggregates::new().sum(TickAggregate::N))];
         for (way, asked) in ways {
             let before = walks(node);
-            let (took, pages, _) = timed_runs(TICK_RUNS, || {
+            let (figures, pages) = figured_runs(node, &shards, runs, || {
                 let asked = asked.clone();
                 async move {
                     let mut running = client.aggregate(TickScan::new(), asked).start().await?;
@@ -1799,7 +2135,8 @@ async fn what_a_count_of_small_partitions_costs() -> Result<(), TestError> {
                 }
             })
             .await?;
-            print_tick_way(state, way, &took, rows, pages, LoopSteps::between(&before, &walks(node)));
+            print_tick_way(state, way, &figures, rows, pages, LoopSteps::between(&before, &walks(node)));
+            each_run.extend(each_run_lines(state, way, &figures));
         }
         // a count alone and a sum of every sale packed four tablets deep, whose walks meet an aggregate's answer
         // bound at about a quarter of a page's work (O204)
@@ -1809,7 +2146,7 @@ async fn what_a_count_of_small_partitions_costs() -> Result<(), TestError> {
         ];
         for (way, asked) in ways {
             let before = walks(node);
-            let (took, pages, _) = timed_runs(TICK_RUNS, || {
+            let (figures, pages) = figured_runs(node, &shards, runs, || {
                 let asked = asked.clone();
                 async move {
                     let mut running = client.aggregate(SaleScan::new(), asked).start().await?;
@@ -1823,8 +2160,20 @@ async fn what_a_count_of_small_partitions_costs() -> Result<(), TestError> {
                 }
             })
             .await?;
-            print_tick_way(state, way, &took, sale_rows, pages, LoopSteps::between(&before, &walks(node)));
+            print_tick_way(state, way, &figures, sale_rows, pages, LoopSteps::between(&before, &walks(node)));
+            each_run.extend(each_run_lines(state, way, &figures));
         }
+    }
+    // every run of every way, in the order each ran, its shards' cpu and faults beside its walks (O231)
+    println!();
+    println!("Each run, in the order it ran:");
+    println!();
+    println!(
+        "| State | Way | Run | Seconds | Shard cpu ms | Shard run-queue ms | Shard minor faults | Process minor faults | Process system ms | Process user ms | Merge cpu ms | Task cpu ms | Walks | Map reads | Map reads cached | Take waits | Take wait µs | Device busy µs |"
+    );
+    println!("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+    for line in &each_run {
+        println!("{line}");
     }
     pool.take().expect("a node").exit()?;
     Ok(())
@@ -1838,16 +2187,19 @@ async fn what_a_count_of_small_partitions_costs() -> Result<(), TestError> {
 ///
 /// * `state` - Whether the rows were resident or archived
 /// * `way` - How they were read
-/// * `runs_took` - Every run's wall time, least first
+/// * `figures` - Every run's figures, in the order it ran (O231)
 /// * `rows` - The rows read
 /// * `pages` - The pages its last run took
 /// * `steps` - What its runs walked, held their shards' loops for and read, every run's together
-fn print_tick_way(state: &str, way: &str, runs_took: &[std::time::Duration], rows: u64, pages: u64, steps: LoopSteps) {
+fn print_tick_way(state: &str, way: &str, figures: &[RunFigures], rows: u64, pages: u64, steps: LoopSteps) {
+    // every run's wall time, least first
+    let mut runs_took: Vec<std::time::Duration> = figures.iter().map(|run| run.took).collect();
+    runs_took.sort();
     // the median run's time, and the slowest's (O204)
     let took = runs_took[runs_took.len() / 2];
     let slowest = runs_took[runs_took.len() - 1];
     // every figure a run's, the runs' together divided among them
-    let runs = TICK_RUNS as u64;
+    let runs = runs_took.len() as u64;
     #[allow(clippy::cast_precision_loss)]
     let rate = rows as f64 / took.as_secs_f64();
     // the walks of a tablet a page took
