@@ -59,3 +59,53 @@ beside a scan of them in rows from europa:
 
 The gate (decided with the user): step 3 of O230's plan, the roots taken from and given back to their shard's room,
 is built only if 1 and 2 hold, and the roots' frees come from the writer's drop of a range, by 3 or 4.
+
+
+# O230's A/B: a chunk's root in room its shard's thread keeps
+
+Written 2026-12-24, after the attribution above and before any round of the A/B.
+
+## What the attribution found, against its predictions
+
+Two rounds on titan at the node's allocator setting (`../../../../shoal-benchmarks/shoal-spike-scan/results/o230/attribution`;
+the record is [README.md](README.md)):
+
+1. **Held.** `p25`'s `MADV_DONTNEED` a second 35.6 [30.4, 40.8] against `none`'s 13.3 [3.6, 22.9], and its faults a
+   second 2,374 [2,326, 2,422] against 1,000 [490, 1,511], both disjoint.
+2. **Held, at another block size.** The roots' block size is mimalloc's 65,536 B bin, not 81,920: a root holds a
+   step's 64 KiB at most. It was 19.2 [18.2, 20.2] of the 23.2 MiB a second `p25f` emptied back to its segments
+   (83%). `nonef` empties more of every block size a second, since it moves the rows 3.6 times as fast, so "beyond
+   `nonef`" was read as the share of what `p25f` empties.
+3. **Wrong.** The 65,536 B blocks went back both ways: 25.3 MiB a second retired by their own thread's free (among
+   them the connection's own shard's roots, 8.2, and the root's buffer grown by its serializer, 4.2) and 21.6 freed
+   across threads.
+4. **Held.** 22.4 of the 24.4 MiB a second freed across threads beside `p25f` was the writer's drop of a range
+   (`drop_glue<RangeParts>` in `client_tx_relay`), at the roots' block size.
+
+The gate opened, and step 3 was built: 535863a2, `KeptRoot` (`shoal-core/src/server/tables/walk/kept_roots.rs`).
+
+## The A/B
+
+M24's exit harness in its pace sweep with sides (`AB_ORDER="A B"`, `PACE_ONLY=1`, `ALLOC=node`), four rounds, the order
+of the sides rotated by round. Side A is b682c74d (the tree before O230's code), side B 535863a2. Each is built
+with znver1 and one codegen unit, with no frame pointers. The arms are `none` and `p25` (traced by
+`o180-alloc.bt`, counted by `perf stat`) and `p25f` (traced by `o230-frees.bt`, its block sizes read and its
+stacks not), and the control, the cell alone.
+
+## Predictions
+
+1. **B's paced scan purges and faults no more than B's unpaced scan.** B's `p25` `MADV_DONTNEED` a second falls
+   below 10, from A's 30 or more, its median within or under B's `none` range, and its faults a second to within
+   B's `none` range. That is O230's criterion 1.
+2. **The roots' block size stops emptying.** In `p25f`, side B's 65,536 B emptied back to its segments falls below
+   2 MiB a second, from A's 18 or more, and its 65,536 B freed across threads below 2 MiB a second, from A's 19 or
+   more. A root goes home through `KeptRoot`'s drop and frees nothing; what is left of that block size is a root a
+   thread's room refused or one its serializer grew past a step.
+3. **Nothing else moves.** No node evicts, and B's paced peak resident set is no more than A's and five shards' new
+   kept room (4 MiB a shard, 20 MiB). The cell's read p99 beside the paced scan is not above A's. The scan's seconds
+   stay within A's range, since its pace is the link's.
+
+## How each is read
+
+- 1 and 3: `lab-report.py` over the run's `arms.json`, its criteria 1 to 3.
+- 2: `frees-report.py`'s tables by block size, side against side (`frees-report.py <captures> p25f none`).
