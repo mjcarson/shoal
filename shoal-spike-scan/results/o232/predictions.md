@@ -28,10 +28,10 @@ slow paths and cold room for about one copy in seven, not faults.
 
 ## The candidate
 
-`STEP_COPIES_KEPT_BYTES` (`walk/serializer.rs`) becomes a page's largest answer at the room its copies' classes give
+[`STEP_COPIES_KEPT_BYTES`](code:shoal-core/src/server/tables/walk/serializer.rs::STEP_COPIES_KEPT_BYTES) (`walk/serializer.rs`) becomes a page's largest answer at the room its copies' classes give
 them, a quarter past it: `SCAN_MAX_ANSWER_BYTES + SCAN_MAX_ANSWER_BYTES / CLASSES_A_DOUBLING`, 5 MiB. Every root a body
-lays is at most 2 KiB (`LAID_ROOT_MOST`) behind a head of 32 bytes, so no largest page's laid copies need more: at most
-5.01 MB, a page of 1,025 byte copies, under both the answer's bound and the rows' (10,000). `KEPT_ROOTS_BYTES`
+lays is at most 2 KiB ([`LAID_ROOT_MOST`](code:shoal-core/src/server/tables/walk/body.rs::LAID_ROOT_MOST)) behind a head of 32 bytes, so no largest page's laid copies need more: at most
+5.01 MB, a page of 1,025 byte copies, under both the answer's bound and the rows' (10,000). [`KEPT_ROOTS_BYTES`](code:shoal-core/src/server/tables/walk/kept_roots.rs::KEPT_ROOTS_BYTES)
 (`walk/kept_roots.rs`), which was the same constant, keeps its 4 MiB as O230 measured it. A thread keeps at most 1 MiB
 more, only once a scan's largest pages have used it.
 

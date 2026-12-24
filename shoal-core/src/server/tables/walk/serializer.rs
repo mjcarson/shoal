@@ -42,19 +42,9 @@ use rkyv::ser::Serializer;
 use rkyv::util::AlignedVec;
 use rkyv::Serialize;
 
-use crate::shared::protocol::scan::SCAN_MAX_ANSWER_BYTES;
-
 /// The most room a thread keeps for its encode steps' copies between pages, together: a page's largest
 /// answer ([O202](../../../../../docs/src/appendix/optimizations.md#o202-an-encode-steps-copies-from-room-its-shard-keeps))
-/// at the room its copies' size classes give them, a quarter past what each asks at most
-/// ([O232](../../../../../docs/src/appendix/optimizations.md#o232-a-resident-kibibyte-scan-in-partitions-at-the-largest-page-still-costs-its-encode-steps-more-than-in-rows)).
-///
-/// A largest page of kibibyte partitions is about 3,850 copies in the class of 1,280 bytes, 4.9 MB, of
-/// which the answer's own 4 MiB kept 3,276; the rest were freed as the page's body laid them and made
-/// afresh by the next page's steps. A body lays no root past 2 KiB behind its head of 32 bytes, so no
-/// largest page's laid copies want more than this.
-pub const STEP_COPIES_KEPT_BYTES: usize =
-    SCAN_MAX_ANSWER_BYTES as usize + SCAN_MAX_ANSWER_BYTES as usize / CLASSES_A_DOUBLING;
+pub const STEP_COPIES_KEPT_BYTES: usize = 4 << 20;
 
 /// The largest copy whose room a thread keeps: a step's bytes. A copy reserved past it is made as it
 /// asks and freed once its page is done with it, as every copy was before O202
@@ -130,29 +120,20 @@ fn class_held(room: usize) -> Option<usize> {
 
 /// The room a thread keeps for its encode steps' copies: emptied buffers, filed by the size class each
 /// holds (O202), and since O230 the room a thread keeps for its pages' chunk roots
-/// ([`super::kept_roots`]) by the same classes, ~~within the same bounds~~ each within a bound of its own
-/// since O232
+/// ([`super::kept_roots`]) within the same bounds
 pub(super) struct KeptCopies {
     /// Each class's emptied buffers, each with the class's room at least
     classes: [Vec<AlignedVec>; STEP_COPY_CLASSES],
     /// The room every kept buffer holds, together
     bytes: usize,
-    /// The most room it keeps together: [`STEP_COPIES_KEPT_BYTES`] for an encode step's copies, and
-    /// [`super::kept_roots::KEPT_ROOTS_BYTES`] for a page's chunk roots (O232)
-    most: usize,
 }
 
 impl KeptCopies {
     /// A thread's room before it kept any
-    ///
-    /// # Arguments
-    ///
-    /// * `most` - The most room it keeps together
-    pub(super) const fn new(most: usize) -> Self {
+    pub(super) const fn new() -> Self {
         KeptCopies {
             classes: [const { Vec::new() }; STEP_COPY_CLASSES],
             bytes: 0,
-            most,
         }
     }
 
@@ -192,7 +173,7 @@ impl KeptCopies {
             return Some(buffer);
         };
         // nor one past the room the thread keeps in all
-        if self.bytes + room > self.most {
+        if self.bytes + room > STEP_COPIES_KEPT_BYTES {
             return Some(buffer);
         }
         self.bytes += room;
@@ -210,7 +191,7 @@ impl KeptCopies {
 
 std::thread_local! {
     /// The room this thread keeps for its encode steps' copies (O202)
-    static STEP_COPIES: RefCell<KeptCopies> = const { RefCell::new(KeptCopies::new(STEP_COPIES_KEPT_BYTES)) };
+    static STEP_COPIES: RefCell<KeptCopies> = const { RefCell::new(KeptCopies::new()) };
 }
 
 /// How many emptied buffers this thread keeps for its encode steps' copies, and their room together, for a
@@ -424,8 +405,6 @@ mod tests {
         STEP_COPY_CLASSES, STEP_COPY_KEPT_MOST, STEP_COPY_LEAST,
     };
     use crate::server::alloc_count::allocations_of;
-    use crate::server::tables::walk::body::LAID_ROOT_MOST;
-    use crate::shared::protocol::scan::{padding_of, CHUNK_HEAD_LEN, SCAN_MAX_ANSWER_BYTES, SCAN_MAX_ROWS};
     use rkyv::util::AlignedVec;
     use rkyv::{Archive, Deserialize, Serialize};
 
@@ -567,40 +546,6 @@ mod tests {
             .collect();
         drop(many);
         assert_eq!(kept_room(), (STEP_COPIES_KEPT_BYTES / STEP_COPY_KEPT_MOST, STEP_COPIES_KEPT_BYTES));
-    }
-
-    /// A largest page's copies all go back to their thread's room as its body lays them, and the next
-    /// largest page's steps take every one of them from it, making none afresh, at any size a body lays
-    /// ([O232](../../../../../docs/src/appendix/optimizations.md#o232-a-resident-kibibyte-scan-in-partitions-at-the-largest-page-still-costs-its-encode-steps-more-than-in-rows)):
-    /// a page of kibibyte partitions is about 3,900 copies of 1,280 bytes' room
-    #[test]
-    fn a_largest_page_of_copies_goes_back_to_its_room() {
-        for size in [64, 1_025, 1_075, LAID_ROOT_MOST] {
-            // as many one-row partitions as a largest page's answer holds, each behind its head and
-            // before its padding, and no more than its rows
-            let in_answer = size + CHUNK_HEAD_LEN + padding_of(size);
-            let copies = (SCAN_MAX_ANSWER_BYTES as usize / in_answer).min(SCAN_MAX_ROWS as usize);
-            // on a thread of its own, so its room starts empty
-            let (kept, made) = std::thread::spawn(move || {
-                // a page's copies, laid and dropped on the thread that made them
-                let page: Vec<StepCopy> = (0..copies).map(|_| StepCopy::with_room(size)).collect();
-                drop(page);
-                let kept = kept_room().0;
-                // the next page's copies, each taken from the room while it holds one
-                let next: Vec<StepCopy> = (0..copies).map(|_| StepCopy::with_room(size)).collect();
-                let made = copies - (kept - kept_room().0);
-                drop(next);
-                (kept, made)
-            })
-            .join()
-            .expect("the page's thread");
-            assert_eq!(
-                kept, copies,
-                "a largest page of {copies} copies of {size} bytes kept {kept} of them, {} bytes of room each",
-                class_room(class_holding(size).expect("a class"))
-            );
-            assert_eq!(made, 0, "the next largest page of {size} byte copies made {made} of {copies} afresh");
-        }
     }
 
     /// A value written into room an earlier, larger copy left, its old bytes still there past its length,

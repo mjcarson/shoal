@@ -2932,6 +2932,18 @@ QUICK=1 sh shoal-spike-scan/results/m24-exit-lab.sh start    # then fetch, and m
 sh shoal-spike-scan/results/m24-exit-lab.sh start            # then status, stop, fetch, verify
 python3 -I shoal-spike-scan/results/o230/lab-report.py $OUT/arms.json > shoal-spike-scan/results/o230/ab-lab-report.md
 python3 -I shoal-spike-scan/results/o230/frees-report.py $OUT/captures p25f none > shoal-spike-scan/results/o230/ab-frees-report.md
+# O232 (2026-12-24, not applied): a largest page's encode step copies past the room their thread keeps. what_a_body_in_
+# partitions_costs prints each run's shard minor faults (41f08e92). The count: one stock-mimalloc run of side A under
+# o232-copies.bt, each mi_malloc_aligned of 1,280 bytes at 16 on the shard's cpu a kibibyte copy made afresh, its counts
+# put in runs by the monotonic clock; its timings are the uprobe's and not read. The A/B: side A 41f08e92 against the
+# candidate 511feb99 (a 5 MiB room, reverted), each built at one codegen unit into /optane/shoal-target/o232-ab/target-<a|b>
+# from target/lab/o232-ab/wt-<a|b>, eight rounds A B B A B A A B, each on stock mimalloc, a node's mimalloc setting and the
+# system's malloc. Each script holds europa's tmdb node and never touches reef.service. The record is
+# shoal-spike-scan/results/o232/README.md, its rule and predictions o232/predictions.md
+sh shoal-spike-scan/results/o232/build-a.sh; sh shoal-spike-scan/results/o232/build-b.sh   # one after the other
+bash shoal-spike-scan/results/o232/run-count.sh > target/lab/o232-ab/count.log 2>&1
+bash shoal-spike-scan/results/o232/run-inproc.sh > target/lab/o232-ab/inproc.log 2>&1
+python3 -I shoal-spike-scan/results/o232/inproc-report.py ../shoal-benchmarks/shoal-spike-scan/results/o232/inproc-cgu1
 ```
 
 ## 13. Other stores' S3 endpoints and the store comparison
