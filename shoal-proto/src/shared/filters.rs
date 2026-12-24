@@ -23,6 +23,15 @@
 //!
 //! **Values that collide cost a line search, never more.** Every slot a probe passes is a value of the
 //! filter, so the worst a filter's values can do is cost each row what searching them in a line does.
+//!
+//! **A row of a length no value has is never hashed**
+//! ([O234](../../../docs/src/appendix/optimizations.md#o234-a-string-filters-lookup-costs-a-resident-row-about-four-times-what-it-costs-in-isolation)).
+//! A resident row's string is an allocation of its own, which a hash must read, while a line search
+//! compares its length first and reads its bytes only for a value of that length. So a string's lookup
+//! keeps a mask of its values' lengths, a bit a length under 63 and the top bit shared by every length
+//! past it, and passes over a row whose length's bit is clear before reading its bytes. Equal strings have
+//! equal lengths, so the mask never drops a match; a long row shares the top bit with every long value
+//! and goes on to its hash.
 
 use rkyv::Archive;
 
@@ -53,11 +62,38 @@ pub trait LookedUp: Archive + PartialEq {
     ///
     /// * `archived` - The value where it lies
     fn hash_of_archived(archived: &Self::Archived) -> u64;
+
+    /// Whether a lookup passes over a row of a length none of its values has before hashing it
+    /// ([O234](../../../docs/src/appendix/optimizations.md#o234-a-string-filters-lookup-costs-a-resident-row-about-four-times-what-it-costs-in-isolation)):
+    /// a type whose hash reads bytes that lie apart from the length it holds
+    const BY_LENGTH: bool = false;
+
+    /// The value's length, which a lookup by length tests before its hash
+    fn length(&self) -> usize {
+        // a type looked up by its hash alone has no length to test
+        0
+    }
+
+    /// The length of a value where it lies archived, the same as [`LookedUp::length`] gives it resident
+    ///
+    /// # Arguments
+    ///
+    /// * `archived` - The value where it lies
+    fn length_of_archived(archived: &Self::Archived) -> usize {
+        // a type looked up by its hash alone has no length to test
+        let _ = archived;
+        0
+    }
 }
 
 impl LookedUp for String {
-    /// Measured: a line search of eleven byte titles costs about 2 ns a value, and a lookup 8 to 14 ns
-    /// a row, so the line search is faster through 4 values and slower from 6
+    /// Measured over archived titles of eleven bytes side by side (`what_a_lookup_costs`): a line
+    /// search costs about 2 ns a value, and a lookup 8 to 14 ns a row, so the line search is faster
+    /// through 4 values and slower from 6. Measured again over resident rows read scattered, their titles
+    /// apart from them, with the lookup's lengths (`what_a_resident_lookup_costs`, O234): titles of the
+    /// rows' length cost a line search 9 to 14 ns a row through 4 values and a lookup 14 to 19, the two
+    /// alike at 5 (14.5 against 14.4) and the lookup cheaper from 6; titles of a length the rows lack cost
+    /// a lookup about 3 ns a row whatever their count, against 4 to 12 searched. So it stays 4
     const LISTED_MOST: usize = 4;
 
     /// A string's bytes, hashed as a partition key's are
@@ -69,6 +105,20 @@ impl LookedUp for String {
     fn hash_of_archived(archived: &Self::Archived) -> u64 {
         gxhash::gxhash64(archived.as_str().as_bytes(), FILTER_SEED)
     }
+
+    /// A resident string's bytes are an allocation of their own, which its hash reads, while its length
+    /// lies beside the rest of its row (O234)
+    const BY_LENGTH: bool = true;
+
+    /// The string's length in bytes
+    fn length(&self) -> usize {
+        self.len()
+    }
+
+    /// The same length where it lies, held in its archived head
+    fn length_of_archived(archived: &Self::Archived) -> usize {
+        archived.len()
+    }
 }
 
 /// The hash of an integer: its native value spread by a multiply, whose high bits choose its slot
@@ -79,6 +129,19 @@ impl LookedUp for String {
 #[inline]
 fn spread(value: u64) -> u64 {
     value.wrapping_mul(SPREAD)
+}
+
+/// The bit of a lookup's lengths a value's length sets and a row's length tests: one a length under 63,
+/// the top bit shared by every length past it
+/// ([O234](../../../docs/src/appendix/optimizations.md#o234-a-string-filters-lookup-costs-a-resident-row-about-four-times-what-it-costs-in-isolation))
+///
+/// # Arguments
+///
+/// * `length` - The value's length
+#[inline]
+fn length_bit(length: usize) -> u64 {
+    // every length of 63 or more shares the top bit
+    1u64 << length.min(63)
 }
 
 /// Implement [`LookedUp`] for integers of at most 64 bits, by their native value
@@ -171,11 +234,16 @@ looked_up_pointer_integers!(usize, isize);
 /// ([O207](../../../docs/src/appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row))
 ///
 /// Each slot holds a value's position in the filter's own values, plus one, and zero when empty. A
-/// table has at least twice the slots of its values, so a probe always meets an empty slot.
+/// table has at least twice the slots of its values, so a probe always meets an empty slot. A string's
+/// lookup also knows its values' lengths, and passes over a row of a length none has before hashing it
+/// ([O234](../../../docs/src/appendix/optimizations.md#o234-a-string-filters-lookup-costs-a-resident-row-about-four-times-what-it-costs-in-isolation)).
 #[derive(Debug, Clone)]
 pub struct Lookup {
     /// Each slot's value's position among the filter's values plus one, zero for an empty slot
     slots: Box<[u32]>,
+    /// A bit for each length its values take, the top bit for every length of 63 bytes or more, and
+    /// every bit for a type not passed over by its length (O234)
+    lengths: u64,
     /// How far a hash is shifted right to leave a slot's index: 64 less the slots' bits
     shift: u32,
     /// How many values it was built from, which it is only ever used with
@@ -216,6 +284,14 @@ impl Lookup {
         let shift = 64 - bits;
         let mask = size - 1;
         let mut slots = vec![0u32; size].into_boxed_slice();
+        // the lengths its values take, for a type passed over by its length, and every length otherwise
+        let lengths = if T::BY_LENGTH {
+            values
+                .iter()
+                .fold(0, |lengths, value| lengths | length_bit(value.length()))
+        } else {
+            u64::MAX
+        };
         for (position, value) in values.iter().enumerate() {
             // the value's first slot, then the next free one after it
             let mut slot = Self::first_slot(value.hash_of(), shift);
@@ -230,6 +306,7 @@ impl Lookup {
         }
         Some(Lookup {
             slots,
+            lengths,
             shift,
             len: values.len(),
         })
@@ -265,6 +342,10 @@ impl Lookup {
             values.len(),
             "a lookup used with other values than its own"
         );
+        // a row of a length no value has is none of them, its bytes never read (O234)
+        if T::BY_LENGTH && self.lengths & length_bit(row.length()) == 0 {
+            return false;
+        }
         self.probe(row.hash_of(), |position| {
             values.get(position).is_some_and(|value| value == row)
         })
@@ -289,6 +370,10 @@ impl Lookup {
             values.len(),
             "a lookup used with other values than its own"
         );
+        // a row of a length no value has is none of them, its bytes never read (O234)
+        if T::BY_LENGTH && self.lengths & length_bit(T::length_of_archived(row)) == 0 {
+            return false;
+        }
         self.probe(T::hash_of_archived(row), |position| {
             values.get(position).is_some_and(|value| row == value)
         })
@@ -413,6 +498,28 @@ mod tests {
                 .map(|value| value << 70 | value)
                 .collect::<Vec<_>>(),
         );
+        // values and rows past the mask's 63 bits, which share its top bit, and rows of lengths no value
+        // has (O234)
+        let long_values: Vec<String> = [62usize, 63, 64, 100, 200]
+            .iter()
+            .map(|len| "v".repeat(*len))
+            .chain(["short".to_string(), "item 1".to_string()])
+            .collect();
+        let long_rows: Vec<String> = [0usize, 1, 5, 6, 61, 62, 63, 64, 65, 100, 101, 200, 300]
+            .iter()
+            .flat_map(|len| ["v".repeat(*len), "w".repeat(*len)])
+            .chain(["short", "shorT", "item 1", "item 12"].map(ToString::to_string))
+            .collect();
+        agrees(&long_values, &long_rows);
+        // titles of eleven bytes against rows of six to nine bytes and some of eleven
+        let elevens: Vec<String> = (0..20u64)
+            .map(|id| format!("item {}", 300_000 + id))
+            .collect();
+        let others: Vec<String> = (0..2_000u64)
+            .chain(300_000..300_040u64)
+            .map(|id| format!("item {id}"))
+            .collect();
+        agrees(&elevens, &others);
         // every value placed in one slot's run: equal values hash alike, so duplicates collide
         let collide = vec![7u64; 64];
         agrees(&collide, &(0..20u64).collect::<Vec<_>>());
@@ -426,6 +533,39 @@ mod tests {
             !empty.holds::<String>(&[], &"a".to_string()),
             "nothing holds a row"
         );
+    }
+
+    /// A string's lookup holds a bit for each length its values take, every length of 63 bytes or more
+    /// sharing the top bit, and an integer's every bit, since it is never passed over by its length
+    /// ([O234](../../../docs/src/appendix/optimizations.md#o234-a-string-filters-lookup-costs-a-resident-row-about-four-times-what-it-costs-in-isolation))
+    #[test]
+    fn a_lookup_knows_its_values_lengths() {
+        // titles of six and eleven bytes set those two bits alone
+        let titles: Vec<String> = ["item 7", "item 200000", "item 200001"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let lookup = Lookup::new(&titles).expect("a lookup of titles");
+        assert_eq!(lookup.lengths, 1 << 6 | 1 << 11, "the titles' lengths");
+        // an empty value sets the first bit, and every long one the top bit
+        let long = vec![
+            String::new(),
+            "v".repeat(63),
+            "v".repeat(64),
+            "v".repeat(1_000),
+        ];
+        let lookup = Lookup::new(&long).expect("a lookup of long values");
+        assert_eq!(
+            lookup.lengths,
+            1 | 1 << 63,
+            "an empty value's and the long values' bits"
+        );
+        // nothing sets nothing, so no row passes
+        let empty = Lookup::new::<String>(&[]).expect("a lookup of nothing");
+        assert_eq!(empty.lengths, 0, "no lengths");
+        // an integer is never passed over by its length
+        let kinds = Lookup::new(&[1u32, 2, 3]).expect("a lookup of kinds");
+        assert_eq!(kinds.lengths, u64::MAX, "every bit for an integer");
     }
 
     /// A lookup is built only past its type's cut-over
