@@ -1490,15 +1490,18 @@ where
         // pick this get up where its last execution left off, or start it fresh
         let mut pending = match self
             .pending_data
-            .resume::<P>(&key, &get.partition_keys, get.limit)
+            .resume::<P, R::FilterSet>(&key, &get.partition_keys, get.limit)
         {
             Ok(pending) => pending,
             // another get parked under this key, and it is left to finish
             Err(error) => return open(refuse(meta, error)),
         };
         // the get's filter held for lookup once for every row this execution reads, if it may read more
-        // than one (O207)
-        let set = filter_set_for::<R>(get.filters.as_ref(), get.partition_keys.len() > 1);
+        // than one (O207): the lookup its first execution built, kept while it was parked, so a replay of
+        // one partition neither searches a long filter in a line nor builds its lookup again (O233)
+        let set = pending
+            .take_set()
+            .unwrap_or_else(|| filter_set_for::<R>(get.filters.as_deref(), get.partition_keys.len() > 1));
         // check each of the partition keys this execution was handed
         for partition_key in &get.partition_keys {
             // find where this partitions row belongs in the answer
@@ -1556,7 +1559,9 @@ where
         }
         // hold this get until every partition it named has been read
         if pending.is_pending() {
-            // remember what we have found so far for the replay to carry on from
+            // remember what we have found so far, and the lookup it was held to, for the replay to carry
+            // on from (O233)
+            pending.keep_set(set);
             self.pending_data.park(key, pending);
             // we have blocked partitions so return None
             return None;
@@ -1635,7 +1640,7 @@ where
         seal: SealReply<P>,
     ) -> (Uuid, Uuid, StageStamps, Answer<Response<P>>) {
         // the get's filter held for lookup once for every row it reads, if it may read more than one (O207)
-        let set = filter_set_for::<R>(get.filters.as_ref(), get.partition_keys.len() > 1);
+        let set = filter_set_for::<R>(get.filters.as_deref(), get.partition_keys.len() > 1);
         // point at the rows each named partition holds, in the order they were named
         let mut sink = RowSink::default();
         for partition_key in &get.partition_keys {

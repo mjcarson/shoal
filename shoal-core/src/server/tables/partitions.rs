@@ -7034,6 +7034,58 @@ mod tests {
         moved
     }
 
+    /// A copy of a get or an exists for some of its partitions, and the copy a table parks on one partition's
+    /// read, share the filter of the query they came from rather than copying its values
+    /// ([O233](../../../../docs/src/appendix/optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition))
+    ///
+    /// The bytes those queries archive to are unchanged by the sharing:
+    /// `queries_and_intents_archive_to_frozen_bytes` holds every one of them with a filter.
+    #[test]
+    fn a_narrowed_or_parked_copy_shares_its_filter() {
+        use crate::shared::queries::UnsortedExists;
+        use std::sync::Arc;
+        // one filter, and whether a copy's is that same allocation
+        let filter = Arc::new("filter".to_owned());
+        let shares = |copy: &Option<Arc<String>>| copy.as_ref().is_some_and(|copy| Arc::ptr_eq(copy, &filter));
+        // an unsorted get narrowed to some partitions, and parked on one
+        let get = UnsortedGet::<TestRow> {
+            partition_keys: vec![7, 9],
+            filters: Some(filter.clone()),
+            limit: None,
+            projection: TestProjectionKind::default(),
+            names: fixture_names(&[7, 9]),
+        };
+        assert!(shares(&get.for_partitions(vec![7]).filters), "a narrowed get copied its filter");
+        assert!(shares(&get.to_blocked(9).filters), "a parked get copied its filter");
+        // a sorted get, the same two ways
+        let sorted = SortedGet::<TestRow> {
+            partition_keys: vec![7, 9],
+            sort_select: SortSelect::All,
+            filters: Some(filter.clone()),
+            limit: None,
+            projection: TestProjectionKind::default(),
+            names: fixture_names(&[7, 9]),
+        };
+        assert!(shares(&sorted.for_partitions(vec![7], SortSelect::All).filters), "a narrowed sorted get copied its filter");
+        assert!(shares(&sorted.to_blocked(9).filters), "a parked sorted get copied its filter");
+        // a sorted exists, the same two ways
+        let exists = SortedExists::<TestRow> {
+            partition_keys: vec![7, 9],
+            sort_select: SortSelect::All,
+            filters: Some(filter.clone()),
+            names: fixture_names(&[7, 9]),
+        };
+        assert!(shares(&exists.for_partitions(vec![7], SortSelect::All).filters), "a narrowed exists copied its filter");
+        assert!(shares(&exists.to_blocked(9).filters), "a parked exists copied its filter");
+        // and an unsorted exists, which names one partition and parks a clone of itself
+        let unsorted = UnsortedExists::<TestRow> {
+            partition_key: 7,
+            filters: Some(filter.clone()),
+            names: fixture_names(&[7]),
+        };
+        assert!(shares(&unsorted.clone().filters), "a parked unsorted exists copied its filter");
+    }
+
     /// Every intent a node logged before item 453 archives to the bytes it did, every table's query to the
     /// bytes `CLIENT_WIRE_VERSION` 6 frames, and every named intent to the bytes it was frozen at
     /// ([item 453](../../../../docs/src/appendix/resolved/key-named-for-every-table.md))
@@ -7338,7 +7390,7 @@ mod tests {
         };
         let get = UnsortedQuery::Get(UnsortedGet::<TestRow> {
             partition_keys: vec![7, 9],
-            filters: Some("filter".to_owned()),
+            filters: Some(std::sync::Arc::new("filter".to_owned())),
             limit: Some(3),
             projection: TestProjectionKind::default(),
             names: fixture_names(&[7, 9]),
@@ -7346,7 +7398,7 @@ mod tests {
         record(found, "get", &get);
         let exists = UnsortedQuery::Exists(UnsortedExists::<TestRow> {
             partition_key: 7,
-            filters: Some("filter".to_owned()),
+            filters: Some(std::sync::Arc::new("filter".to_owned())),
             names: fixture_names(&[7]),
         });
         record(found, "exists", &exists);
@@ -7386,7 +7438,7 @@ mod tests {
             SortedQuery::Get(SortedGet::<TestRow> {
                 partition_keys: vec![7, 9],
                 sort_select,
-                filters: Some("filter".to_owned()),
+                filters: Some(std::sync::Arc::new("filter".to_owned())),
                 limit: Some(3),
                 projection: TestProjectionKind::default(),
                 names: fixture_names(&[7, 9]),
@@ -7403,7 +7455,7 @@ mod tests {
         let exists = SortedQuery::Exists(SortedExists::<TestRow> {
             partition_keys: vec![7],
             sort_select: SortSelect::All,
-            filters: Some("filter".to_owned()),
+            filters: Some(std::sync::Arc::new("filter".to_owned())),
             names: fixture_names(&[7]),
         });
         record(found, "sorted exists", &exists);

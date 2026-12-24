@@ -239,6 +239,19 @@ fn reads_past_one<S>(partition_keys: &[u64], sort_select: &SortSelect<S>) -> boo
     partition_keys.len() > 1 || !matches!(sort_select, SortSelect::Keys(keys) if keys.len() <= 1)
 }
 
+/// What an exists parked on its partitions' reads is still waiting on, and the lookup it holds their rows to
+///
+/// A replay reads one partition, so it would otherwise build the whole lookup again for that partition's
+/// rows once a partition the exists parked on
+/// ([O233](../../../../docs/src/appendix/optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition)).
+#[derive(Debug)]
+struct ParkedExists<S> {
+    /// The partitions this exists has yet to hear about
+    blocked: Vec<u64>,
+    /// The filter's lookup its first execution built
+    set: S,
+}
+
 /// An update as a plain intent carries it: its fields what an update query's were before item 453, so a log
 /// written before it reads the same
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
@@ -604,9 +617,10 @@ where
     /// The partitions each exists query is still waiting to have loaded from disk
     ///
     /// An exists answers with a bool rather than rows, so it only needs to know which of its
-    /// partitions it has yet to hear about. Keyed the same way as the parked gets, for the same
-    /// reason ([Resolved #123](../../../../docs/src/appendix/resolved/parked-get-key.md)).
-    pending_exists: HashMap<ParkKey, Vec<u64>>,
+    /// partitions it has yet to hear about, and the lookup it holds their rows to (O233). Keyed the
+    /// same way as the parked gets, for the same reason
+    /// ([Resolved #123](../../../../docs/src/appendix/resolved/parked-get-key.md)).
+    pending_exists: HashMap<ParkKey, ParkedExists<R::FilterSet>>,
     /// The responses for queries that have been flushed to disk
     flushed: Vec<(Uuid, Uuid, u64, Span, StageStamps, Response<R>)>,
     /// The channel to send loader jobs on
@@ -2453,7 +2467,7 @@ where
         // rows it already found have to outlive the execution that found them
         let mut pending = match self
             .pending_data
-            .resume::<P>(&key, &get.partition_keys, get.limit)
+            .resume::<P, R::FilterSet>(&key, &get.partition_keys, get.limit)
         {
             Ok(pending) => pending,
             // another get parked under this key, and it is left to finish
@@ -2463,8 +2477,11 @@ where
         // being read in place - a get every one of whose partitions is resident builds none
         let mut seek = None;
         // the get's filter held for lookup once for every row it reads, if it may read more than one
-        // (O207)
-        let set = filter_set_for::<R>(get.filters.as_ref(), reads_past_one(&get.partition_keys, &get.sort_select));
+        // (O207): the lookup its first execution built, kept while it was parked, so a replay of one
+        // partition never builds it again (O233)
+        let set = pending.take_set().unwrap_or_else(|| {
+            filter_set_for::<R>(get.filters.as_deref(), reads_past_one(&get.partition_keys, &get.sort_select))
+        });
         // check each of the partition keys this execution was handed
         for partition_key in &get.partition_keys {
             // find where this partitions rows belong in the answer
@@ -2536,7 +2553,9 @@ where
         }
         // hold this get until every partition it named has been read
         if pending.is_pending() {
-            // remember what we have found so far for the replay to carry on from
+            // remember what we have found so far, and the lookup it was held to, for the replay to carry
+            // on from (O233)
+            pending.keep_set(set);
             self.pending_data.park(key, pending);
             // we have blocked partitions so return None
             return None;
@@ -2649,7 +2668,7 @@ where
         let mut seek = None;
         // the get's filter held for lookup once for every row it reads, if it may read more than one
         // (O207)
-        let set = filter_set_for::<R>(get.filters.as_ref(), reads_past_one(&get.partition_keys, &get.sort_select));
+        let set = filter_set_for::<R>(get.filters.as_deref(), reads_past_one(&get.partition_keys, &get.sort_select));
         // point at the rows each named partition holds, in the order they were named
         let mut sink = RowSink::default();
         for partition_key in &get.partition_keys {
@@ -2725,18 +2744,24 @@ where
         // pick up the partitions this exists is still waiting on, or start it fresh
         // an exists that parked on an earlier execution is never shed, since part of it is held
         let fresh = !self.pending_exists.contains_key(&ParkKey::of(&meta));
-        let mut blocked = match self.pending_exists.remove(&ParkKey::of(&meta)) {
-            // carry on with the partitions this exists has yet to read
-            Some(blocked) => blocked,
+        let (mut blocked, kept) = match self.pending_exists.remove(&ParkKey::of(&meta)) {
+            // carry on with the partitions this exists has yet to read, and the lookup it built
+            Some(parked) => (parked.blocked, Some(parked.set)),
             // this query has never been executed before so instance sane defaults
-            None => Vec::default(),
+            None => (Vec::default(), None),
         };
         // the archived forms of this exists keys, built the first time a partition of it is
         // being read in place - an exists whose partitions are all resident builds none
         let mut seek = None;
         // the exists's filter held for lookup once for every row it reads, if it may read more than one
-        // (O207)
-        let set = filter_set_for::<R>(exists_query.filters.as_ref(), reads_past_one(&exists_query.partition_keys, &exists_query.sort_select));
+        // (O207): the lookup its first execution built, kept while it was parked, so a replay of one
+        // partition never builds it again (O233)
+        let set = kept.unwrap_or_else(|| {
+            filter_set_for::<R>(
+                exists_query.filters.as_deref(),
+                reads_past_one(&exists_query.partition_keys, &exists_query.sort_select),
+            )
+        });
         // check each of the partition keys this execution was handed
         for partition_key in &exists_query.partition_keys {
             // work out whether we hold this partition and whether it might have rows on disk
@@ -2796,8 +2821,10 @@ where
         }
         // hold this exists until every partition it named has been read
         if !blocked.is_empty() {
-            // remember what we are still waiting on for the replay to carry on from
-            self.pending_exists.insert(ParkKey::of(&meta), blocked);
+            // remember what we are still waiting on, and the lookup it was held to, for the replay to
+            // carry on from (O233)
+            self.pending_exists
+                .insert(ParkKey::of(&meta), ParkedExists { blocked, set });
             return None;
         }
         // none of the partitions we read held any of the rows this exists named

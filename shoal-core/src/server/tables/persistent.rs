@@ -198,8 +198,11 @@ pub enum PartitionLoad<Q> {
 /// has to be read from disk is replayed long after the ones that were already resident. Each
 /// partition is given its own slot here rather than appending to one shared vec, so a replayed
 /// partition lands where the query asked for it instead of wherever it happened to finish.
+///
+/// It keeps the get's filter held for lookup too, the table's `FilterSet` (`S`), so every replay reads
+/// the lookup the get's first execution built ([O233](../../../docs/src/appendix/optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition)).
 #[derive(Debug)]
-pub(crate) struct PendingGet<R> {
+pub(crate) struct PendingGet<R, S> {
     /// The partition keys this get named, in the order it named them
     keys: Vec<u64>,
     /// The rows found for each key above, or None for a partition we have not read yet
@@ -209,9 +212,17 @@ pub(crate) struct PendingGet<R> {
     /// The failure this get answers with once every partition has been dealt with, if a read
     /// it needed could not even be asked for
     failed: Option<ResponseError>,
+    /// The get's filter held for lookup, built by its first execution and kept while it is parked
+    ///
+    /// A replay reads one partition, so it would otherwise search a long filter in a line for an
+    /// unsorted row, or build the whole lookup again for a sorted partition's rows, once a partition
+    /// the get parked on
+    /// ([O233](../../../docs/src/appendix/optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition)).
+    /// None until an execution keeps one, and while one is running.
+    set: Option<S>,
 }
 
-impl<R> PendingGet<R> {
+impl<R, S> PendingGet<R, S> {
     /// Start tracking the partitions a get named
     ///
     /// # Arguments
@@ -224,7 +235,26 @@ impl<R> PendingGet<R> {
             slots: (0..keys.len()).map(|_| None).collect(),
             limit,
             failed: None,
+            set: None,
         }
+    }
+
+    /// Take the filter's lookup an earlier execution of this get kept, if one did
+    ///
+    /// An execution takes it as it starts and keeps it again if it parks, so a replay holds its rows
+    /// to the lookup the get's first execution built rather than building or searching its own
+    /// ([O233](../../../docs/src/appendix/optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition)).
+    pub fn take_set(&mut self) -> Option<S> {
+        self.set.take()
+    }
+
+    /// Keep the filter's lookup this execution held its rows to, for the replays of what it parked on
+    ///
+    /// # Arguments
+    ///
+    /// * `set` - The lookup this execution held its rows to
+    pub fn keep_set(&mut self, set: S) {
+        self.set = Some(set);
     }
 
     /// Find the slot a partitions rows belong in, if it still needs reading
@@ -612,7 +642,7 @@ impl<'a, P: ShoalProjection> RowSink<'a, P> {
 /// A get can be answered with whole rows or with any of its tables projections, so what a
 /// parked get has found so far is a `PendingGet` of a different type for each of them. A table
 /// has one of these rather than one map per projection, so the row type is erased here and
-/// recovered when the get is picked back up.
+/// recovered when the get is picked back up, with the table's `FilterSet` beside it (O233).
 ///
 /// The erasure costs an allocation and a downcast, and only ever on the path that is already
 /// waiting on a disk read: a get every one of whose partitions is resident finishes in one
@@ -694,21 +724,24 @@ impl PendingGets {
     /// answered: the parked get is put back, untouched, so it still finishes, and the get that
     /// collided is refused ([Resolved #16](../../../docs/src/appendix/resolved/hot-path-panics.md)).
     ///
+    /// `S` is the table's `FilterSet`, the same for every get one table parks, which the parked get
+    /// carries for its replays (O233).
+    ///
     /// # Arguments
     ///
     /// * `key` - The key of the get being executed
     /// * `partition_keys` - The partition keys this get named, in the order it named them
     /// * `limit` - The most rows this get asked for, if it set a limit
-    pub fn resume<P: 'static>(
+    pub fn resume<P: 'static, S: 'static>(
         &mut self,
         key: &ParkKey,
         partition_keys: &[u64],
         limit: Option<usize>,
-    ) -> Result<PendingGet<P>, ResponseError> {
+    ) -> Result<PendingGet<P, S>, ResponseError> {
         // take this gets progress back out, if it has run before
         match self.parked.remove(key) {
             // carry on filling the slots this get already has
-            Some(parked) => match parked.downcast::<PendingGet<P>>() {
+            Some(parked) => match parked.downcast::<PendingGet<P, S>>() {
                 Ok(pending) => Ok(*pending),
                 Err(parked) => {
                     // the get that parked is not this one, so it goes back where it was
@@ -743,7 +776,7 @@ impl PendingGets {
     ///
     /// * `key` - The key of the get being parked
     /// * `pending` - What this get has found so far
-    pub fn park<P: 'static>(&mut self, key: ParkKey, pending: PendingGet<P>) {
+    pub fn park<P: 'static, S: 'static>(&mut self, key: ParkKey, pending: PendingGet<P, S>) {
         self.parked.insert(key, Box::new(pending));
     }
 }
@@ -1114,19 +1147,19 @@ mod tests {
         let key = ParkKey::of(&meta(Uuid::new_v4(), Uuid::new_v4(), 1));
         let mut parked = PendingGets::with_capacity(1);
         let mut pending = parked
-            .resume::<u32>(&key, &[1, 2], None)
+            .resume::<u32, ()>(&key, &[1, 2], None)
             .expect("a fresh get was refused");
         pending.fill(0, vec![7]);
         parked.park(key, pending);
         // a get under the same key asking for another row type is refused, by name
-        let Err(error) = parked.resume::<u64>(&key, &[1, 2], None) else {
+        let Err(error) = parked.resume::<u64, ()>(&key, &[1, 2], None) else {
             panic!("a get with another projection took over a parked one");
         };
         assert_eq!(error.code(), ErrorCode::InvalidRequest);
         // and the parked get is still there, holding what it had found
         assert!(parked.is_parked(&key));
         let mut resumed = parked
-            .resume::<u32>(&key, &[1, 2], None)
+            .resume::<u32, ()>(&key, &[1, 2], None)
             .expect("the parked get was not kept");
         assert_eq!(resumed.rank(1), None);
         assert_eq!(resumed.rank(2), Some(1));
@@ -1168,12 +1201,12 @@ mod tests {
         // so a get parked under one is never resumed by the other
         let mut parked = PendingGets::with_capacity(1);
         let mut pending = parked
-            .resume::<u32>(&ParkKey::of(&first), &[1], None)
+            .resume::<u32, ()>(&ParkKey::of(&first), &[1], None)
             .expect("a fresh get was refused");
         pending.fill(0, vec![7]);
         parked.park(ParkKey::of(&first), pending);
         let second = parked
-            .resume::<u32>(&ParkKey::of(&meta(client, id, 2)), &[2], None)
+            .resume::<u32, ()>(&ParkKey::of(&meta(client, id, 2)), &[2], None)
             .expect("a get in another bundle was refused");
         assert_eq!(second.rank(2), Some(0));
         assert!(parked.is_parked(&ParkKey::of(&first)));
@@ -1183,7 +1216,7 @@ mod tests {
     /// A get whose partition could not be read stops waiting on it and answers with why
     fn a_failed_partition_fills_its_slot_and_keeps_the_first_failure() {
         // a get of two partitions, neither read yet
-        let mut pending = super::PendingGet::<u32>::new(&[1, 2], None);
+        let mut pending = super::PendingGet::<u32, ()>::new(&[1, 2], None);
         // the first could not be read, which stops it waiting on that one alone
         pending.fail(
             0,
@@ -1204,6 +1237,34 @@ mod tests {
         assert_eq!(failure.code(), ErrorCode::StorageRead);
         // and it is taken once
         assert!(pending.take_failure().is_none());
+    }
+
+    #[test]
+    /// A parked get gives its replay back the filter's lookup its first execution kept, and a fresh get
+    /// has none until an execution keeps one
+    /// ([O233](../../../docs/src/appendix/optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition))
+    fn a_parked_get_keeps_its_lookup_for_its_replays() {
+        // a fresh get of two partitions holds no lookup yet
+        let key = ParkKey::of(&meta(Uuid::new_v4(), Uuid::new_v4(), 1));
+        let mut parked = PendingGets::with_capacity(1);
+        let mut pending = parked
+            .resume::<u32, Vec<u64>>(&key, &[1, 2], None)
+            .expect("a fresh get was refused");
+        assert_eq!(pending.take_set(), None);
+        // its first execution reads one partition, keeps the lookup it built and parks on the other
+        pending.fill(0, vec![7]);
+        pending.keep_set(vec![11, 12]);
+        parked.park(key, pending);
+        // the replay is handed that lookup, which it takes for its own execution
+        let mut resumed = parked
+            .resume::<u32, Vec<u64>>(&key, &[1, 2], None)
+            .expect("the parked get was not kept");
+        assert_eq!(resumed.take_set(), Some(vec![11, 12]));
+        assert_eq!(resumed.take_set(), None);
+        // and what it found is still there beside it
+        assert_eq!(resumed.rank(2), Some(1));
+        resumed.fill(1, vec![8]);
+        assert_eq!(resumed.finish().rows, vec![7, 8]);
     }
 
     #[test]

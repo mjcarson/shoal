@@ -1,8 +1,10 @@
 //! The query types for a sorted table in Shoal. This is a table where the
 //! partitions contain multiple rows in a sorted structure.
 
+use rkyv::with::{Map, Unshare};
 use rkyv::{Archive, Deserialize, Serialize};
 use std::ops::Bound;
+use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::shared::key_names::KeyEncodings;
@@ -433,7 +435,13 @@ pub struct SortedGet<R: ShoalSortedTable> {
     /// named its keys. [`SortSelect::All`] is the only arm that means every row.
     pub sort_select: SortSelect<R::Sort>,
     /// Any filters to apply to rows
-    pub filters: Option<R::Filters>,
+    ///
+    /// Shared rather than owned, so a copy of this get for some of its partitions, a share of it split
+    /// across shards and a copy parked on one partition's read clone a count, never the filter's values
+    /// ([O233](../../../../docs/src/appendix/optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition)). Archived inline, as the owned filter it replaced was, so not a byte on the wire
+    /// changed.
+    #[rkyv(with = Map<Unshare>)]
+    pub filters: Option<Arc<R::Filters>>,
     /// The number of rows to get at most
     pub limit: Option<usize>,
     /// The subset of each rows fields this get is asking to be answered with
@@ -449,7 +457,8 @@ impl<R: ShoalSortedTable> SortedGet<R> {
     /// Create a get for just some of this gets partitions
     ///
     /// Everything but the partition keys and the row selection is copied as is, including
-    /// the limit. The limit is deliberately not divided up, because a get counts its limit
+    /// the limit, and the filter is shared rather than copied ([O233](../../../../docs/src/appendix/optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition)). The limit is
+    /// deliberately not divided up, because a get counts its limit
     /// against the rows it has accumulated so far rather than against any one scan, so a
     /// narrowed get that is handed a partly filled response vec still stops in the
     /// right place.
@@ -485,12 +494,15 @@ impl<R: ShoalSortedTable> SortedGet<R> {
     /// Create a single partition get from another get
     ///
     /// The selection is carried over as it is, since a get being parked on a disk read has
-    /// already been through `split_by_shard` and had it normalized.
+    /// already been through `split_by_shard` and had it normalized. A get parks one of these for
+    /// each partition it must read, so it shares the get's filter rather than copying its values once
+    /// a partition ([O233](../../../../docs/src/appendix/optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition)).
     ///
     /// # Arguments
     ///
     /// * `partition_key` - The key of the partition that needs to be loaded from disk
     pub fn to_blocked(&self, partition_key: u64) -> Self {
+        // the get narrowed to this one partition, its selection as normalized and its filter shared
         self.for_partitions(vec![partition_key], self.sort_select.clone())
     }
 
@@ -532,7 +544,13 @@ pub struct SortedExists<R: ShoalSortedTable> {
     /// selecting [`SortSelect::All`] is asking whether its partitions hold any row at all.
     pub sort_select: SortSelect<R::Sort>,
     /// Any filters to apply to rows
-    pub filters: Option<R::Filters>,
+    ///
+    /// Shared rather than owned, so a copy of this exists for some of its partitions, a share of it split
+    /// across shards and a copy parked on one partition's read clone a count, never the filter's values
+    /// ([O233](../../../../docs/src/appendix/optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition)). Archived inline, as the owned filter it replaced was, so not a byte on the wire
+    /// changed.
+    #[rkyv(with = Map<Unshare>)]
+    pub filters: Option<Arc<R::Filters>>,
     /// What each key is named by beside its identity, kept by identity (item 453)
     pub names: KeyEncodings,
 }
@@ -562,12 +580,14 @@ impl<R: ShoalSortedTable> SortedExists<R> {
     /// Create a single partition exists from another exists
     ///
     /// The selection is carried over as it is, since an exists being parked on a disk read
-    /// has already been through `split_by_shard` and had it normalized.
+    /// has already been through `split_by_shard` and had it normalized. Its filter is shared, as a
+    /// parked get's is ([O233](../../../../docs/src/appendix/optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition)).
     ///
     /// # Arguments
     ///
     /// * `partition_key` - The key of the partition that needs to be loaded from disk
     pub fn to_blocked(&self, partition_key: u64) -> Self {
+        // the exists narrowed to this one partition, its selection as normalized and its filter shared
         self.for_partitions(vec![partition_key], self.sort_select.clone())
     }
 }

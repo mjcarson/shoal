@@ -520,7 +520,7 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                         let unsorted_query = ::shoal::shared::queries::UnsortedQuery::Get(
                             ::shoal::shared::queries::UnsortedGet {
                                 partition_keys: partition_key_hashes,
-                                filters: get_query.filters,
+                                filters: get_query.filters.map(::std::sync::Arc::new),
                                 limit: get_query.limit,
                                 projection,
                                 names,
@@ -566,7 +566,7 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                             ::shoal::shared::queries::SortedGet {
                                 partition_keys: partition_key_hashes,
                                 sort_select: get_query.sort_select,
-                                filters: get_query.filters,
+                                filters: get_query.filters.map(::std::sync::Arc::new),
                                 limit: get_query.limit,
                                 projection,
                                 names,

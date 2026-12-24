@@ -5,7 +5,9 @@ use rkyv::rancor::Strategy;
 use rkyv::ser::allocator::ArenaHandle;
 use rkyv::ser::sharing::Share;
 use rkyv::util::AlignedVec;
+use rkyv::with::{Map, Unshare};
 use rkyv::{Archive, Deserialize, Serialize};
+use std::sync::Arc;
 use uuid::Uuid;
 
 use super::WriteCondition;
@@ -187,7 +189,13 @@ pub struct UnsortedGet<R: ShoalUnsortedTable> {
     /// The partition keys to get data from
     pub partition_keys: Vec<u64>,
     /// Any filters to apply to rows
-    pub filters: Option<R::Filters>,
+    ///
+    /// Shared rather than owned, so a copy of this get for some of its partitions, a share of it split
+    /// across shards and a copy parked on one partition's read clone a count, never the filter's values
+    /// ([O233](../../../../docs/src/appendix/optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition)). Archived inline, as the owned filter it replaced was, so not a byte on the wire
+    /// changed.
+    #[rkyv(with = Map<Unshare>)]
+    pub filters: Option<Arc<R::Filters>>,
     /// The number of rows to get at most
     pub limit: Option<usize>,
     /// The subset of each rows fields this get is asking to be answered with
@@ -203,8 +211,8 @@ pub struct UnsortedGet<R: ShoalUnsortedTable> {
 impl<R: ShoalUnsortedTable> UnsortedGet<R> {
     /// Create a get for just some of this gets partitions
     ///
-    /// Everything but the partition keys and their names is copied as is, including the limit. The
-    /// limit is deliberately not divided up, because each shard keeps the rows of the partitions this
+    /// Everything but the partition keys and their names is copied as is, including the limit, and the
+    /// filter is shared rather than copied ([O233](../../../../docs/src/appendix/optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition)). The limit is deliberately not divided up, because each shard keeps the rows of the partitions this
     /// get named first, and the shard collecting their shares trims their union back down. Every name
     /// of a kept partition is kept, so a get naming two colliding keys still names both.
     ///
@@ -226,10 +234,14 @@ impl<R: ShoalUnsortedTable> UnsortedGet<R> {
 
     /// Create a single partition get from another get
     ///
+    /// A get parks one of these for each partition it must read from disk, so it shares the get's filter
+    /// rather than copying its values once a partition ([O233](../../../../docs/src/appendix/optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition)).
+    ///
     /// # Arguments
     ///
     /// * `partition_key` - The key of the partition that needs to be loaded from disk
     pub fn to_blocked(&self, partition_key: u64) -> Self {
+        // the get narrowed to this one partition, its filter shared
         self.for_partitions(vec![partition_key])
     }
 
@@ -263,24 +275,15 @@ pub struct UnsortedExists<R: ShoalUnsortedTable> {
     /// The partition keys to check for data in
     pub partition_key: u64,
     /// Any filters to apply to rows
-    pub filters: Option<R::Filters>,
+    ///
+    /// Shared rather than owned, so a copy of this exists for some of its partitions, a share of it split
+    /// across shards and a copy parked on one partition's read clone a count, never the filter's values
+    /// ([O233](../../../../docs/src/appendix/optimizations.md#o233-a-get-parked-on-a-partition-it-must-read-copies-its-whole-filter-for-that-partition)). Archived inline, as the owned filter it replaced was, so not a byte on the wire
+    /// changed.
+    #[rkyv(with = Map<Unshare>)]
+    pub filters: Option<Arc<R::Filters>>,
     /// What its key is named by beside its identity (items 441 and 453)
     pub names: KeyEncodings,
-}
-
-impl<R: ShoalUnsortedTable> UnsortedExists<R> {
-    /// Create a single partition exists from another exists
-    ///
-    /// # Arguments
-    ///
-    /// * `partition_key` - The key of the partition that needs to be loaded from disk
-    pub fn to_blocked(&self, partition_key: u64) -> Self {
-        UnsortedExists {
-            partition_key,
-            filters: self.filters.clone(),
-            names: self.names.narrowed(&[partition_key]),
-        }
-    }
 }
 
 /// An update query for a single row in Shoal

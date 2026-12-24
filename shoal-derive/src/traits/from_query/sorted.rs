@@ -56,7 +56,7 @@ fn add_get(stream: &mut proc_macro2::TokenStream, table_name: &Ident, query_kind
                   let general = ::shoal::shared::queries::SortedGet {
                       partition_keys,
                       sort_select: specific.sort_select,
-                      filters: specific.filters,
+                      filters: specific.filters.map(::std::sync::Arc::new),
                       limit: specific.limit,
                       // carry over the subset of each row this get asked for
                       projection: specific.projection,
@@ -165,7 +165,7 @@ fn add_exists(stream: &mut proc_macro2::TokenStream, table_name: &Ident, query_k
                 let general = ::shoal::shared::queries::SortedExists {
                     partition_keys,
                     sort_select: specific.sort_select,
-                    filters: specific.filters,
+                    filters: specific.filters.map(::std::sync::Arc::new),
                     names,
                 };
                 // build our query kind
