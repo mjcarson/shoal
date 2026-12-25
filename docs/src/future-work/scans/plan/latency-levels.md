@@ -19,18 +19,25 @@ nodes:
       - feature: { text: "spikes.md's X43 says Reported, and latency-levels.md and Q63 carry what it settled", test: "docs/src/future-work/scans/spikes.md", status: "met" }
   - id: "Q63"
     title: "Q63 Which latency levels a request names"
+    status: done
     needs: ["X43"]
     docs: ["../contract.md#questions-to-answer", "../latency-levels.md#questions-for-q63"]
     description:
       why: "M40 cannot be built until it is decided which levels a request may name, which each kind of request takes by default, who may name the highest, and what a scan's pace becomes."
       what: "Settled with the user on X43's figures: the levels, their defaults, Critical's grant and what a request past its grant meets, and the pace's settings as a floor's."
+      details: "Settled 2026-12-25 with the user on X43's figures (`docs/src/future-work/scans/contract.md`, its Q63 record): three levels; ordered scans Standard and aggregates Bulk by default; `critical` a privilege granted by name alone, never in `all`; a level past its grant refused by name; every WAL sync Standard I/O at its device's gate; a 5 ms hold on every solid state device unless a node sets `levels.bulk.hold`, a learned one filed as O252; a disk at today's pace at best effort, O251 left optional; every level's `ioprio` a level of best effort, by design; and the pace's keys under `levels.bulk`, the old `scans.*` ones refused by name at a node's start, which the user took as the option best for the long term."
+    acceptance:
+      - feature: { text: "contract.md's Q63 row says Settled, and its record answers each of W43's questions for Q63 with its evidence", test: "docs/src/future-work/scans/contract.md", status: "met" }
+      - feature: { text: "latency-levels.md's design and its Questions for Q63 say what was decided, each old claim struck beside the new", test: "docs/src/future-work/scans/latency-levels.md", status: "met" }
+      - feature: { text: "M40's steps carry the decisions, and O251 and O252 are placed", test: "docs/src/future-work/scans/plan/m40steps.md", status: "met" }
   - id: "M40"
     title: "M40 Latency levels a request names"
     needs: ["m40steps"]
     docs: ["../milestones.md#m40-latency-levels-a-request-names", "../latency-levels.md"]
     description:
       why: "A scan is held to its pace whether anything competes with it or not, and every query is at one priority, so a client cannot say a get is urgent or a scan can wait."
-      what: "Once delivered, a request names Critical, Standard or Bulk, Standard the default of queries and Bulk of whole scans, and each resource orders them: a scan at Bulk takes whatever the others leave and is held to a floor only while they are there."
+      what: "Once delivered, a request names Critical, Standard or Bulk, Standard the default of queries and ordered scans and Bulk of whole scans, listings and aggregates, and each resource orders them: on a solid state device a scan at Bulk takes whatever the others leave and is held to a floor only while they are there, and a disk and a link keep today's pace."
+      details: "Q63 settled its choices with the user on 2026-12-25 (`docs/src/future-work/scans/contract.md`, its Q63 record)."
 ---
 # Latency levels a request names
 
@@ -38,4 +45,5 @@ The user's proposal after M27's exit, on 2026-11-22: a request names its latency
 slow only where something faster needs what it would take, and queries are not the highest priority by default.
 [W43](../latency-levels.md) is the design, [X43](../spikes.md#x43-latency-levels-priced) prices it on the lab,
 [Q63](../contract.md#questions-to-answer) settles its choices with the user and [M40](../milestones.md#m40-latency-levels-a-request-names)
-builds it. Nothing of it is built, and none of it is to be before M27 is delivered and Q63 is settled.
+builds it. Nothing of it is built, and none of it is to be before M27 is delivered and Q63 is settled. Q63 was settled
+2026-12-25 ([the record](../contract.md#q63-the-latency-levels-a-request-names-2026-12-25)).

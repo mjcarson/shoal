@@ -3,12 +3,17 @@
 **Proposed 2026-11-22, not built.** The user asked, after [M27's exit](m27-exit.md), whether a request could name its
 latency need among two or three levels in place of a scan's fixed pace, so a scan is slow only where something faster
 needs the resources it would take, and so queries are not the highest priority by default. This page is the design;
-[Q63](contract.md#questions-to-answer) settles its choices, [X43](spikes.md#x43-latency-levels-priced) ~~measures~~ measured what it
+[Q63](contract.md#questions-to-answer) ~~settles~~ settled its choices, [X43](spikes.md#x43-latency-levels-priced) ~~measures~~ measured what it
 rests on ([its record](latency-levels-priced.md), 2026-12-25), and [M40](milestones.md#m40-latency-levels-a-request-names) builds it.
 **What X43 moved**: a Critical request's way in is Critical's too; a device's hold is its kind's, 0.5 ms on an Optane
 and 5 ms on a 970 EVO, and a disk keeps today's pace; a link keeps F147's share; and the latency ring is built. On
 M23's cluster the gate read `Big` alone at its unpaced rate and kept the cell within W7's budget beside a whole scan,
 but 200 inserts a second kept it shut.
+**What Q63 settled** ([the record](contract.md#q63-the-latency-levels-a-request-names-2026-12-25), 2026-12-25, with the user): three levels; ordered scans Standard and
+aggregates Bulk by default; `critical` granted by name alone, never by `all`; a level past its grant refused by
+name; every WAL sync Standard I/O at its device's gate; a 5 ms hold on every solid state device unless a node sets it;
+a disk at today's pace at best effort; every level's `ioprio` a level of best effort; and the pace's keys under
+`levels.bulk`, the old `scans.*` ones refused by name.
 
 ## Context
 
@@ -91,8 +96,10 @@ Three a request may name, and one none may:
 | Standard | Gets, inserts, updates and deletes, SHQL's `SELECT`, object operations, ordered scans | Today's foreground |
 | Bulk | Whole scans of a table, listings, aggregates; rebuilds, moves, scrubs, backups | Takes whatever the others leave, all of it while nothing else is there, and is guaranteed a floor while something is |
 
-The defaults are [Q63](contract.md#questions-to-answer)'s to settle. Queries are never the highest by default: a
-client asks for Critical, and only a principal granted it gets it.
+~~The defaults are [Q63](contract.md#questions-to-answer)'s to settle.~~ The defaults are these, settled by
+[Q63](contract.md#q63-the-latency-levels-a-request-names-2026-12-25): an ordered scan is a range query a client pages through, and Standard; an aggregate reads its table
+whole, and is Bulk. Queries are never the highest by default: a client asks for Critical, and only a principal granted
+it gets it.
 
 ### On the wire
 
@@ -105,10 +112,11 @@ forward, a run of a bundle and a gather's share carry the level the same way bet
 
 ### Who may name one
 
-**Critical takes a grant**, a privilege `critical` that `read` and `write` never imply and `all` holds, judged where
-the request is admitted, beside its table's grant. Standard and Bulk take none: a client may always ask for less. A
+**Critical takes a grant**, a privilege `critical` on a table or a bucket that `read` and `write` never imply ~~and
+`all` holds~~ and `all` never holds either: it is granted by name alone ([Q63](contract.md#q63-the-latency-levels-a-request-names-2026-12-25)), so it stays rare, which is
+what keeps the latency ring effective. It is judged where the request is admitted, beside its table's grant. Standard and Bulk take none: a client may always ask for less. A
 request naming a level its principal is not granted is refused by name, never quietly lowered, so a client
-misconfigured finds out (Q63). Within a level, [F148](../../features/scan-shares.md)'s shares between principals hold
+misconfigured finds out (settled by [Q63](contract.md#q63-the-latency-levels-a-request-names-2026-12-25)). Within a level, [F148](../../features/scan-shares.md)'s shares between principals hold
 as they do now.
 
 ### A shard's cpu
@@ -152,18 +160,27 @@ A device's pace (`TablePace`, `server/scans.rs`, one a device a node's shards sh
 - **The hold and the depth are a kind of device's** ([X43](latency-levels-priced.md#leg-2-a-device-the-gate-by-hold-and-depth)).
   A 0.5 ms hold kept W7's budget on europa's Optane beside every stream and read ten times today's pace beside a light
   one; a 970 EVO needed 5 ms, and read 1.28 times today's pace beside a steady stream. Depth set the tail on the Optane
-  once the gate was shut, and only Bulk's rate on a 970 EVO. **A disk keeps today's pace**: no hold and depth kept the
-  budget on two disks of three.
+  once the gate was shut, and only Bulk's rate on a 970 EVO. **A disk keeps today's pace**, its Bulk reads at best
+  effort ([Q63](contract.md#q63-the-latency-levels-a-request-names-2026-12-25)): no hold and depth kept the budget on two disks of three. **The hold is 5 ms on every solid
+  state device unless a node sets it** (`levels.bulk.hold`, Q63), since the kernel tells no Optane from a 970 EVO; a
+  hold learned from what an open gate costs the device's Standard reads is
+  [O252](../../appendix/optimizations.md#o252-a-solid-state-devices-hold-learned-from-what-an-open-gate-costs-its-standard-reads).
 - **A WAL on the scan's device keeps the gate shut.** A 970 EVO's WAL flushing back to back was in flight the whole
   time, and the flushes its reads waited behind taught the floor a cost fifty times its own
   ([O250](../../appendix/optimizations.md#o250-a-devices-learned-scan-cost-counts-the-flushes-its-reads-wait-behind)).
-- **Each SQE carries its level's I/O priority** (`ioprio`: real time, best effort, idle), a change in glommio's fork.
+  [Q63](contract.md#q63-the-latency-levels-a-request-names-2026-12-25) kept it so: every sync counts as Standard I/O, and beside a writing foreground the gate opens only where
+  the WAL has a device of its own ([X44](host-settings-priced.md)).
+- **Each SQE carries its level's I/O priority** (`ioprio`: ~~real time, best effort, idle~~ since [Q63](contract.md#q63-the-latency-levels-a-request-names-2026-12-25) a
+  level of best effort each, Critical's the highest, Standard's the default and Bulk's the lowest, never real time and
+  idle on no device by default), a change in glommio's fork.
   The lab's disks run `mq-deadline`, which honours it; the NVMe's `none` ignores it. It costs nothing where it does
   nothing. X43 found idle cut a disk's Standard p99 beside an unpaced scan to 0.03 to 0.50 of best effort's, though it
   kept no budget
   ([O251](../../appendix/optimizations.md#o251-a-disks-scan-reads-take-the-best-effort-class-where-idle-cuts-the-foregrounds-tail)),
   and on an NVMe switched to `mq-deadline` it only took Bulk's rate. The real-time class is refused a process
-  without `CAP_SYS_ADMIN` or `CAP_SYS_NICE`, which the lab's nodes lack.
+  without `CAP_SYS_ADMIN` or `CAP_SYS_NICE`, which the lab's nodes lack, and would put a Critical read ahead of
+  System's WAL syncs. `mq-deadline` orders by class, so the three levels order nothing on the lab's disks; a scheduler
+  that reads a level within its class does.
 
 [X18](table-reads-paced.md) is why the gate counts what F119's idle check did not. Idle gating changed nothing there
 because it never engaged: a device rarely had a foreground read in flight with the cell's rows warm, and the cell's
@@ -205,9 +222,28 @@ I/O goes through its device's gate as a table's does.
 
 ### The settings
 
-`scans.ceiling`, `scans.trickle`, `scans.device_time` and `scans.link_share` stop being caps. What remains is the
+~~`scans.ceiling`, `scans.trickle`, `scans.device_time` and `scans.link_share` stop being caps. What remains is the
 floor (`levels.bulk.device_time`, `levels.bulk.link_share`, `levels.bulk.depth`) and the hold time. Whether the old
-keys are read as the floor's for a release, or refused by name, is Q63's.
+keys are read as the floor's for a release, or refused by name, is Q63's.~~ Since X43 a disk keeps today's pace and a
+link F147's share, so only a solid state device's caps give way. [Q63](contract.md#q63-the-latency-levels-a-request-names-2026-12-25) moved every pace key into a block of
+Bulk's, since they govern Bulk work of every kind, a rebuild's and a scrub's as much as a scan's, and no longer an
+ordered scan, which runs at Standard. A node refuses the old `scans.*` pace keys by name at its start, its message
+naming each one's new key:
+
+```yaml
+levels:
+  bulk:
+    hold: 5ms           # a solid state device stays shut to Bulk this long after Standard or Critical I/O
+    device_time: 75ms   # Bulk's floor while shut, F128's share; a rotational device's pace always
+    depth: 16           # Bulk's reads in flight a device, never under 4 (was scans.device_reads)
+    link_share: 25%     # Bulk's answers' share of each link, F147's (was scans.link_share)
+    disk:               # a rotational device keeps today's pace (was scans.ceiling and scans.trickle)
+      ceiling: 100MiB
+      trickle: 2MiB
+```
+
+`scans` keeps what is a scan's own: `enabled`, `pages_in_flight`, `stall_after` and `poll_budget`. Where
+`link_speed` goes is M40's link step's.
 
 ### The client
 
@@ -242,6 +278,9 @@ link's gate sets a socket's pace at most once a millisecond. Critical's task que
 - **A Bulk scan beside a steady foreground reads at its floor**, as slowly as today beside the reference cell. The gain
   is where nothing competes.
 - **W7's budget is judged with the scan at Bulk.** A scan named Standard is held to no budget: it is an equal.
+- **A writing foreground keeps a device's gate shut**: every WAL sync is Standard I/O ([Q63](contract.md#q63-the-latency-levels-a-request-names-2026-12-25)), so a Bulk scan
+  on a device its WAL shares reads at its floor while anything writes. A WAL on a device of its own is the way out.
+- **An ordered scan is Standard unless it names Bulk** (Q63), so no budget holds the foreground beside one by default.
 - **A WAL's batch is shared**: a Bulk write syncs with every other in its batch, so a level orders a write's cpu and
   admission, never its log.
 - **No host governs a switch's port.**
@@ -253,7 +292,8 @@ link's gate sets a socket's pace at most once a millisecond. Critical's task que
 - **Bulk never starves**: its floor holds under any load, so a rebuild, a move and a scrub finish.
 - **What a write leaves owing is never Bulk**: a table's compaction and an order index's merges keep pace with the
   writes that made them.
-- **A level never widens a grant**: Critical by grant alone, and a request's table grant judged as before.
+- **A level never widens a grant**: Critical by grant alone, `all` never including `critical` (Q63), and a request's
+  table grant judged as before.
 - **An older node runs a request at its kind's default**, never refuses it for its level.
 
 ## Prerequisites
@@ -294,24 +334,38 @@ rule.
 | `a_critical_request_without_its_grant_is_refused` | M40 | An integration test: a request naming Critical without its grant is refused by name |
 | `a_node_before_levels_runs_a_named_one_at_its_default` | M40 | An integration test: a node built before levels answers a request naming one at its kind's default |
 | `every_io_on_a_device_is_counted_at_its_level` | M40 | A unit test: every I/O on a device is counted at its level, a WAL's syncs among them |
+| `all_never_includes_critical` | M40 | A unit test: `all` is read, write and scan, never `critical`, so Critical is granted by name alone (Q63) |
+| `an_old_scans_pace_key_is_refused_by_name` | M40 | An integration test: a node whose configuration sets a `scans.*` pace key refuses to start, naming the `levels.bulk` key that replaced it (Q63) |
 
 ## Questions for Q63
 
+✅ **Settled 2026-12-25** with the user, on [X43's figures](latency-levels-priced.md) ([the record](contract.md#q63-the-latency-levels-a-request-names-2026-12-25)). Each
+question is kept with its answer.
+
 - **The defaults**: is an ordered scan Standard, as a range query, or Bulk, as a scan? Is an aggregate Bulk?
-- **A level past a grant**: refused by name, as preferred, or lowered to the highest granted?
+  **Settled**: an ordered scan is Standard, an aggregate Bulk.
+- **A level past a grant**: refused by name, as preferred, or lowered to the highest granted? **Settled**: refused by
+  name. Critical's grant, `critical`, is never implied by `all`.
 - **Two levels or three**: Critical exists so the default need not be the highest; without it Standard is the
-  highest and the default both.
-- **The old settings**: read as the floor's for a release, or refused by name at a node's start?
+  highest and the default both. **Settled**: three.
+- **The old settings**: read as the floor's for a release, or refused by name at a node's start? **Settled**: the
+  pace's keys move to `levels.bulk`, and the old `scans.*` ones are refused by name at a node's start
+  ([the settings](#the-settings)).
 - **The gate's hold by kind of device** (X43): 0.5 ms on an Optane and 5 ms on a 970 EVO, set by the device's class, or
-  learned from what an open gate costs a Standard read?
+  learned from what an open gate costs a Standard read? **Settled**: 5 ms on every solid state device unless a node
+  sets `levels.bulk.hold`; a learned hold is
+  [O252](../../appendix/optimizations.md#o252-a-solid-state-devices-hold-learned-from-what-an-open-gate-costs-its-standard-reads),
+  optional.
 - **A disk's level** (X43): today's pace, its Bulk reads at idle
   ([O251](../../appendix/optimizations.md#o251-a-disks-scan-reads-take-the-best-effort-class-where-idle-cuts-the-foregrounds-tail)),
-  or both?
+  or both? **Settled**: today's pace, its Bulk reads at best effort; O251 stays optional.
 - **Critical's `ioprio`** (X43): best effort's highest level, or real time where a deployment grants the capability?
+  **Settled**: best effort's highest, by design, since real time would put a Critical read ahead of System's WAL syncs.
 - **What a WAL's syncs count for** (X43): a gate that counts each as Standard I/O was shut through a whole scan of
   `Big` by 200 inserts a second across three members, so a Bulk scan reads at its floor whenever anything writes.
   Every sync, the syncs past a rate, or none where the WAL has a device of its own
-  ([X44](host-settings-priced.md))?
+  ([X44](host-settings-priced.md))? **Settled**: every sync, as Standard I/O; a WAL on a device of its own counts its
+  syncs there.
 
 ## Related
 

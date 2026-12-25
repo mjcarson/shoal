@@ -407,8 +407,9 @@ thirtieth; B's whole scan faster than A's beside the cell did not happen (1.000 
   a disk's scan reads take the best-effort class, where the idle class cut a foreground read's p99 beside unpaced
   Bulk to between 0.03 and 0.50 of it.
 - **A gate that counts a WAL's syncs as Standard is shut by any steady write.** 200 inserts a second across three
-  members kept a 970 EVO's Standard I/O within 5 ms of the next the whole time. What a WAL's syncs count for is
-  Q63's ([W43](latency-levels.md#questions-for-q63)).
+  members kept a 970 EVO's Standard I/O within 5 ms of the next the whole time. ~~What a WAL's syncs count for is
+  Q63's ([W43](latency-levels.md#questions-for-q63)).~~ Q63 kept every sync counted as Standard I/O
+  ([the record](contract.md#q63-the-latency-levels-a-request-names-2026-12-25), 2026-12-25).
 - **europa's disk tails apart under a scan.** Bulk unpaced took a Standard read's p99 to 1.8 s and the gate's cells
   to 57 to 83 ms, against 17 to 28 ms alone; the Zen1 disks' rose to 76 to 175 ms unpaced.
 - **A paced walk's cost alone differed 45-fold between twin disks**: 107,000 to 145,000 ps a byte on hyperion's and

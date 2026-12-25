@@ -7975,10 +7975,22 @@ from the scan budget by its length (`held_bytes`), not by the room it sits in.
 
 | | |
 | --- | --- |
-| **Rank** | **optional**, not scheduled; [Q63](../future-work/scans/contract.md#questions-to-answer)'s to place under the levels. Found by [X43](../future-work/scans/latency-levels-priced.md)'s device leg (2026-12-25), the surprise its predictions named |
+| **Rank** | **optional**, not scheduled; ~~[Q63](../future-work/scans/contract.md#questions-to-answer)'s to place under the levels~~ placed by [Q63](../future-work/scans/contract.md#q63-the-latency-levels-a-request-names-2026-12-25) (2026-12-25): not taken, a disk's Bulk reads staying at best effort so a rebuild and a scrub keep their floor. Found by [X43](../future-work/scans/latency-levels-priced.md)'s device leg (2026-12-25), the surprise its predictions named |
 | **Impact** | **Measured in a standalone program, not in a node.** On the lab's three disks under `mq-deadline`, Standard 4 KiB reads at 10, 40 and 100 a second, two rounds: Bulk unpaced at `ioprio` idle took Standard's p99 to 0.28 to 0.50 of best effort's on the Zen1 disks and to 0.03 to 0.07 on europa's (1.8 s to 55 to 72 ms), Bulk keeping 0.37 to 0.97 of its rate; still 1.5 to 3.8 times Standard alone. Beside today's pace, idle kept W7's budget on five streams of nine where best effort kept two, Bulk reading a fourteenth to two thirds of its paced rate. glommio sets no SQE's `ioprio` today. On an NVMe switched to `mq-deadline` (X43's priorities' pass) idle was no ordering: it took Standard's p99 to 0.58 to 0.96 of `none`'s at best effort beside a stream with no WAL by taking Bulk's rate, to between a tenth and four fifths of it, so a gate that holds W7's budget at best effort beats it there |
 | **Difficulty** | Low. glommio's fork fills a task queue's `ioprio` into each disk operation's SQE on X43's lab branch (`spike_queue_ioprio`, its reads, writes and syncs, never an open or close); a node would mark its scan queue idle on a rotational device |
 | **Depends on** | Nothing |
 | **Blocks** | Nothing |
 | **Tradeoff** | `mq-deadline` dispatches an idle request only while no best-effort one waits, or once it has waited `prio_aging_expire` (10 s on the lab's disks), so beside a steady foreground a scan at idle reads a fraction of its paced rate, and W43's floor (a rebuild or a scrub finishes under any load) cannot be idle's. The real-time class is refused a process without `CAP_SYS_ADMIN` or `CAP_SYS_NICE` |
 | **Benchmark** | `x43-device`'s `-idle` arms against the same arms at best effort, on each disk under `mq-deadline` |
+
+### O252. A solid state device's hold, learned from what an open gate costs its Standard reads
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, not scheduled. Filed by [Q63](../future-work/scans/contract.md#q63-the-latency-levels-a-request-names-2026-12-25) (2026-12-25), which set one hold for every solid state device, 5 ms unless a node sets `levels.bulk.hold`. Nothing waits on it |
+| **Impact** | **Measured in a standalone program, not in a node** ([X43's device leg](../future-work/scans/latency-levels-priced.md#leg-2-a-device-the-gate-by-hold-and-depth)). The hold a device needs is its own: 0.5 ms kept W7's budget on europa's Optane beside every stream, and a 970 EVO needed 5 ms, every hold of 2 ms or less breaking it there. One hold of 5 ms for every solid state device keeps a fast one shut longer than it needs: beside Standard reads at 1,000 a second with no WAL, the Optane's Bulk read 952 MiB a second at 0.5 ms and depth 16, and 118 at 5 ms. An open gate costs a Standard read what the Bulk reads ahead of it cost, which a node can see in its own Standard reads' time with Bulk in flight against without |
+| **Difficulty** | Moderate. A device's Standard read time with and without Bulk reads in flight, kept as F128 keeps a scan's cost a byte, and a hold moved toward the shortest that keeps the first within W7's budget of the second, bounded both ways so one quiet window cannot open a slow device's gate |
+| **Depends on** | M40's device gate (`m40-device`) |
+| **Blocks** | Nothing |
+| **Tradeoff** | A learned hold is a loop on the foreground's tail: it must shorten slowly and lengthen at once, or a burst of Standard reads pays for what the last quiet window taught. `levels.bulk.hold` gives an operator who knows the device the same gain, and stays as the learned hold's bound |
+| **Benchmark** | `x43-device`'s `n1000` and `s` arms on europa's Optane and a 970 EVO at the learned hold against 0.5 ms and 5 ms: Standard's p99 and Bulk's MiB a second; on a node, M40's exit's `Big` beside the cell |

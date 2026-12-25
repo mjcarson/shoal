@@ -383,7 +383,7 @@ Neither is a setting Shoal makes: one is a host's kernel option, and the other a
 | M26 | ~~What a listing reads, by X19~~ Decided 2026-11-07 by X19 and the user: a listing's fields kept apart from inline bytes, required before M26 ([the record](contract.md#x19-measured-the-edges-decided-with-the-user-2026-11-07)) |
 | M27 | ~~Q40, by X21~~ Q40 settled 2026-11-19 by X21, with the user ([the record](contract.md#q40-how-a-declared-order-is-kept-2026-11-19)): the index redesigned as M27's first step, an ordered scan answering from it by default, a declaration naming its spread |
 | M28 | Q41, by X22 |
-| M40 | Q63, by X43 and design, with the user |
+| M40 | ~~Q63, by X43 and design, with the user~~ Q63 settled 2026-12-25 by X43 and design, with the user ([the record](contract.md#q63-the-latency-levels-a-request-names-2026-12-25)) |
 
 ## Related
 

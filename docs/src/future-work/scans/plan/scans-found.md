@@ -3668,10 +3668,21 @@ nodes:
     docs: ["../../../appendix/optimizations.md#o251-a-disks-scan-reads-take-the-best-effort-class-where-idle-cuts-the-foregrounds-tail"]
     description:
       why: "glommio sets no SQE's ioprio, so a scan's reads on a disk under mq-deadline queue beside a get's at best effort, and Bulk at idle took a foreground read's p99 beside an unpaced scan to 0.03 to 0.50 of it."
-      what: "Q63 decides whether a rotational device's scan reads take the idle class under the levels, measured against the floor a rebuild and a scrub must keep."
-      details: "Found by X43's device leg (2026-12-25, `docs/src/future-work/scans/latency-levels-priced.md`), the surprise its predictions named. On the lab's three disks under `mq-deadline`, Standard 4 KiB reads at 10, 40 and 100 a second: Bulk unpaced at idle took Standard's p99 to 0.28 to 0.50 of best effort's on the Zen1 disks and 0.03 to 0.07 on europa's (1.8 s to 55 to 72 ms), Bulk keeping 0.37 to 0.97 of its rate, still 1.5 to 3.8 times alone. Beside today's pace, idle kept W7's budget on five streams of nine where best effort kept two, Bulk reading a fourteenth to two thirds of its paced rate. On an NVMe switched to `mq-deadline` idle only took Bulk's rate. `mq-deadline` dispatches idle only while no best-effort request waits, or after `prio_aging_expire` (10 s), so idle cannot carry W43's floor. glommio's fork fills a queue's ioprio on X43's lab branch (`spike_queue_ioprio`)."
+      what: "A rotational device's Bulk reads take the idle class where that keeps W7's budget, the floor a rebuild and a scrub must keep still served; Q63 (2026-12-25) kept them at best effort until then."
+      details: "Found by X43's device leg (2026-12-25, `docs/src/future-work/scans/latency-levels-priced.md`), the surprise its predictions named. On the lab's three disks under `mq-deadline`, Standard 4 KiB reads at 10, 40 and 100 a second: Bulk unpaced at idle took Standard's p99 to 0.28 to 0.50 of best effort's on the Zen1 disks and 0.03 to 0.07 on europa's (1.8 s to 55 to 72 ms), Bulk keeping 0.37 to 0.97 of its rate, still 1.5 to 3.8 times alone. Beside today's pace, idle kept W7's budget on five streams of nine where best effort kept two, Bulk reading a fourteenth to two thirds of its paced rate. On an NVMe switched to `mq-deadline` idle only took Bulk's rate. `mq-deadline` dispatches idle only while no best-effort request waits, or after `prio_aging_expire` (10 s), so idle cannot carry W43's floor. glommio's fork fills a queue's ioprio on X43's lab branch (`spike_queue_ioprio`). Q63 (2026-12-25, `docs/src/future-work/scans/contract.md`) did not take it: a disk's Bulk reads stay at best effort, and it stays optional."
     acceptance:
       - performance: { text: "A node's scan reads on a disk at idle keep W7's budget beside a Standard stream where best effort does not, with the floor's reads still served" }
+  - id: "O252"
+    title: "O252 A solid state device's hold, learned from what an open gate costs its Standard reads"
+    optional: true
+    needs: ["m40-device"]
+    docs: ["../../../appendix/optimizations.md#o252-a-solid-state-devices-hold-learned-from-what-an-open-gate-costs-its-standard-reads"]
+    description:
+      why: "Q63 set one hold of 5 ms for every solid state device, since the kernel tells no Optane from a 970 EVO, which keeps a fast device's gate shut ten times longer than it needs."
+      what: "A device's hold is learned from its own Standard reads' time with Bulk in flight against without, the shortest that keeps W7's budget, bounded by `levels.bulk.hold`."
+      details: "Filed by Q63 (2026-12-25, `docs/src/future-work/scans/contract.md`) and in `docs/src/appendix/optimizations.md` as O252. X43's device leg (`docs/src/future-work/scans/latency-levels-priced.md`): 0.5 ms kept W7's budget on europa's Optane beside every stream and a 970 EVO needed 5 ms, every hold of 2 ms or less breaking it there; beside Standard reads at 1,000 a second with no WAL the Optane's Bulk read 952 MiB a second at 0.5 ms and depth 16, and 118 at 5 ms."
+    acceptance:
+      - performance: { text: "A learned hold keeps W7's budget on a 970 EVO, and on europa's Optane reads Bulk beside a light Standard stream faster than a 5 ms hold does, by disjoint ranges" }
   - id: "I491"
     title: "Item 491: a scrub is called served from the groups one member counts"
     status: done

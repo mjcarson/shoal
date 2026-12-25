@@ -1164,11 +1164,13 @@ Critical, Standard or Bulk, in place of a scan's fixed pace, so a scan is slow o
 would take, and queries are not the highest priority by default ([W43](latency-levels.md)). Critical is a grant;
 Standard is the default of queries and Bulk of whole scans. A level is no glommio ring: the rings are submission paths
 sorted by the kind of I/O, and none orders a device. Each level is a task queue on a shard's cpu, and a gate by level on
-each device and link, where Bulk takes everything idle and is held to a floor while a higher level is there.
+each ~~device and link~~ solid state device, a disk and a link keeping today's pace (X43), where Bulk takes everything idle and is held to a floor while a higher level is there.
 
 [X43](spikes.md#x43-latency-levels-priced) ~~prices~~ priced each mechanism on the lab, against the pace with item 449's cost
-learned right ([its record](latency-levels-priced.md), 2026-12-25), and [Q63](contract.md#questions-to-answer) is settled with the user on its figures. M40's steps are a
-sketch Q63 may move; only these arrows are needs: every step reads the wire's level, a device's gate needs item 449 and a
+learned right ([its record](latency-levels-priced.md), 2026-12-25), and [Q63](contract.md#questions-to-answer) ~~is~~ was settled with the user on its figures ([the record](contract.md#q63-the-latency-levels-a-request-names-2026-12-25), 2026-12-25): three levels, ordered scans Standard and aggregates
+Bulk, `critical` by name alone, every WAL sync Standard I/O, a 5 ms hold on every solid state device, a disk at best
+effort, and the pace's keys under `levels.bulk`. ~~M40's steps are a sketch Q63 may move;~~ M40's steps carry its
+answers; only these arrows are needs: every step reads the wire's level, a device's gate needs item 449 and a
 shard's places item 446, and the object store needs a shard's levels and a device's gate.
 
 ```reef

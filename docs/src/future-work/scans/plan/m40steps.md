@@ -10,11 +10,13 @@ nodes:
     docs: ["../latency-levels.md#on-the-wire"]
     description:
       why: "No request can say how urgent it is: every query reaches a shard at one priority and every scan at its pace."
-      what: "A request frame carries its level in two of its flag bits, which a peer round trips, the client's builders, SHQL and shoalctl name it, a forward and a gather carry it, and Critical is a grant `read` and `write` never imply."
+      what: "A request frame carries its level in two of its flag bits, which a peer round trips, the client's builders, SHQL and shoalctl name it, a forward and a gather carry it, and Critical is a privilege `critical` granted by name alone, which `read`, `write` and `all` never imply; a level past its principal's grant is refused by name."
+      details: "Q63 (2026-12-25, `docs/src/future-work/scans/contract.md`): three levels; `critical` a fourth privilege on a table or a bucket, never in `all`, unlike Q39's `scan`; a level past its grant refused by name, never lowered."
     acceptance:
       - unit: "A frame's level round trips through a peer that does not know its bits"
       - integration: "A node built before levels answers a request naming one at its kind's default"
       - integration: "A request naming Critical without its grant is refused by name"
+      - unit: "`all` is read, write and scan, never `critical`"
   - id: "m40-shard"
     title: "A shard's loop and its tasks by level"
     needs: ["m40-wire"]
@@ -44,20 +46,21 @@ nodes:
     docs: ["../latency-levels.md#a-device"]
     description:
       why: "A device's scans are held to their ceiling and their share of its time whether anything else uses the device or not, and its foreground is judged by reads alone, never by a WAL's syncs."
-      what: "Every I/O on a device is counted at its level, a WAL's syncs and a merge's writes among them; Critical and Standard are never held, and on a solid state device Bulk reads up to its depth unpaced while nothing higher was in flight within its kind's hold, and is held to its floor otherwise; a rotational device keeps today's pace."
-      details: "X43 (2026-12-25, `docs/src/future-work/scans/latency-levels-priced.md`): a 0.5 ms hold kept W7's budget on europa's Optane beside every stream it ran; a 970 EVO needed 5 ms or more, at any depth; no hold and depth kept the budget on hyperion's or europa's disk, so a disk keeps today's pace by the spike's clause. A gate that counts every WAL sync as Standard was shut through a whole scan of Big by 200 inserts a second across three members; what a sync counts for is Q63's. O250 (a learned cost counting flushes) bears on the floor beside a WAL."
+      what: "Every I/O on a device is counted at its level, every WAL sync and a merge's writes at Standard; Critical and Standard are never held, and on a solid state device Bulk reads up to its depth unpaced while nothing higher was in flight within its hold, 5 ms unless `levels.bulk.hold` sets it, and is held to its floor otherwise; a rotational device keeps today's pace at best effort; the device's keys are under `levels.bulk`, the old `scans.*` pace keys refused by name."
+      details: "X43 (2026-12-25, `docs/src/future-work/scans/latency-levels-priced.md`): a 0.5 ms hold kept W7's budget on europa's Optane beside every stream it ran; a 970 EVO needed 5 ms or more, at any depth; no hold and depth kept the budget on hyperion's or europa's disk, so a disk keeps today's pace by the spike's clause. A gate that counts every WAL sync as Standard was shut through a whole scan of Big by 200 inserts a second across three members. Q63 (2026-12-25, `docs/src/future-work/scans/contract.md`) kept every sync counted, a WAL on a device of its own counting its syncs there; set one hold of 5 ms for every solid state device, a learned one being O252; kept a disk's Bulk at best effort, O251 optional; and moved the pace's keys to levels.bulk (hold, device_time, depth, link_share, disk.ceiling and disk.trickle), the old scans.* pace keys refused by name at a node's start. O250 (a learned cost counting flushes) bears on the floor beside a WAL."
     acceptance:
       - unit: "Every I/O on a device is counted at its level, a WAL's syncs among them"
       - integration: "A Bulk scan alone on an idle solid state device is paced by nothing, and beside Standard reads is held to its floor"
       - integration: "A Bulk scan on a rotational device is paced as today, whatever else uses it"
+      - integration: "A node whose configuration sets a `scans.*` pace key refuses to start, naming the `levels.bulk` key that replaced it"
   - id: "m40-ioprio"
     title: "Each SQE's I/O priority by level"
     needs: ["m40-device"]
     docs: ["../latency-levels.md#a-device"]
     description:
       why: "A device whose scheduler orders by priority, as the lab's disks' `mq-deadline` does, sees every request at one, since nothing sets an SQE's `ioprio`."
-      what: "glommio's fork sets each SQE's `ioprio` from its task queue's level: ~~real time~~ best effort's highest level for Critical, best effort for Standard, idle for Bulk."
-      details: "X43 (2026-12-25, `docs/src/future-work/scans/latency-levels-priced.md`): the real-time class is refused a process without CAP_SYS_ADMIN or CAP_SYS_NICE, which the lab's nodes lack. Bulk at idle cut a disk's Standard p99 beside an unpaced scan to 0.03 to 0.50 of best effort's without keeping W7's budget, and mq-deadline serves idle only while no best-effort request waits or after prio_aging_expire (10 s), so whether a disk's Bulk takes idle is Q63's (O251). On an NVMe switched to mq-deadline idle only took Bulk's rate."
+      what: "glommio's fork sets each SQE's `ioprio` from its task queue's level, each a level of best effort: ~~real time~~ its highest for Critical, its default for Standard and ~~idle~~ its lowest for Bulk, never real time and idle on no device by default."
+      details: "X43 (2026-12-25, `docs/src/future-work/scans/latency-levels-priced.md`): the real-time class is refused a process without CAP_SYS_ADMIN or CAP_SYS_NICE, which the lab's nodes lack. Bulk at idle cut a disk's Standard p99 beside an unpaced scan to 0.03 to 0.50 of best effort's without keeping W7's budget, and mq-deadline serves idle only while no best-effort request waits or after prio_aging_expire (10 s). On an NVMe switched to mq-deadline idle only took Bulk's rate. Q63 (2026-12-25, `docs/src/future-work/scans/contract.md`) kept every level best effort: real time would put a Critical read ahead of System's WAL syncs, and idle cannot carry Bulk's floor, so O251 stays optional. mq-deadline orders by class, so on the lab the levels order nothing; a scheduler that reads a level within its class does, which is why the step stays."
     acceptance:
       - unit: "A read from each level's task queue carries its level's `ioprio` in its SQE"
   - id: "m40-link"
@@ -67,7 +70,7 @@ nodes:
     description:
       why: "A scan's answers leave a node at a quarter of its link whether anything else is on the link or not, and no connection says what level its answers are."
       what: "A connection's socket takes its level's priority, a Bulk connection keeps F147's share of its link, and a Standard or Critical connection is never paced."
-      details: "~~A Bulk connection paced to its floor's share only while a higher level has sent on its link within the hold, unpaced otherwise.~~ X43 (2026-12-25, `docs/src/future-work/scans/latency-levels-priced.md`) found a link's gate left a Standard connection's p99 at 3.7 to 3.8 times the share's where two members answered one gigabit client, the member filling the port answering no Standard request, so by the spike's clause the link keeps F147's share. fq's bands held worse than the share with one member and two."
+      details: "~~A Bulk connection paced to its floor's share only while a higher level has sent on its link within the hold, unpaced otherwise.~~ X43 (2026-12-25, `docs/src/future-work/scans/latency-levels-priced.md`) found a link's gate left a Standard connection's p99 at 3.7 to 3.8 times the share's where two members answered one gigabit client, the member filling the port answering no Standard request, so by the spike's clause the link keeps F147's share. fq's bands held worse than the share with one member and two. Q63 (2026-12-25) names Bulk's share levels.bulk.link_share, once scans.link_share, the old key refused by name; where link_speed goes is this step's to choose."
     acceptance:
       - integration: "A Bulk scan's answers are paced to F147's share of the link, and a Standard connection's beside them are not paced"
   - id: "m40-admission"
@@ -119,7 +122,8 @@ nodes:
 ---
 # M40's steps and its exit
 
-M40's steps as planned on 2026-11-22, before Q63 is settled, so they are a sketch Q63 may move: the level on the wire
+M40's steps as planned on 2026-11-22, ~~before Q63 is settled, so they are a sketch Q63 may move~~ moved since by X43
+and by Q63's answers ([the record](../contract.md#q63-the-latency-levels-a-request-names-2026-12-25), 2026-12-25): the level on the wire
 first, since every other step reads it; then each resource's ordering of the levels, a shard's cpu, a device, a link, a
 shard's places and the object store's executors; the bench and the figures; a review; and the exit on the lab. Only
 these arrows are needs: every step reads the wire's level; a device's gate needs item 449's cost learned right and a

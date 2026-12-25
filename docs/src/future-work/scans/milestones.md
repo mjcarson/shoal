@@ -523,7 +523,7 @@ continuation, on the layout X22 chose ([W9](bucket-listing.md#the-ordered-listin
 
 **Proposed 2026-11-22, with the user, not to be built yet.** The number continues the book's sequence: M29 to M39 are
 the volumes' and the filesystem's. **Closed before it.** Q63, by [X43](spikes.md#x43-latency-levels-priced) and design
-([W43](latency-levels.md)), with the user. **Needs** M27's fixes of items
+([W43](latency-levels.md)), with the user, ✅ settled 2026-12-25 ([the record](contract.md#q63-the-latency-levels-a-request-names-2026-12-25)). **Needs** M27's fixes of items
 [446](../../appendix/resolved/scans-served-in-turn.md) (resolved)
 and [449](../../appendix/resolved/scan-cost-taught-by-device-bytes.md) (resolved):
 places by level are served in turn, and the floor is F128's share with its cost learned right.
@@ -531,8 +531,9 @@ places by level are served in turn, and the floor is F128's share with its cost 
 **Delivers.** A request names its latency level, Critical, Standard or Bulk, in two of its frame's flag bits, an older
 node running it at its kind's default; Critical by a grant alone; and each level honoured at each resource: a shard's
 loop and task queues, a device's gate counting every I/O at its level, a WAL's syncs among them, with each SQE's I/O
-priority, a link's gate, a shard's scan places and its scan budget, and the object store's executors. A scan's pace stops
-binding on an idle cluster and becomes a floor at Bulk while a higher level uses its device or link.
+priority, ~~a link's gate~~ a link at F147's share for Bulk, a shard's scan places and its scan budget, and the object store's executors. A scan's pace stops
+binding on an idle cluster and becomes a floor at Bulk while a higher level uses its ~~device or link~~ solid state device, a disk keeping today's
+pace (X43); its keys move to `levels.bulk`, the old `scans.*` ones refused by name at a node's start (Q63).
 
 **Acceptance.** [W43](latency-levels.md#acceptance-tests)'s rows.
 
