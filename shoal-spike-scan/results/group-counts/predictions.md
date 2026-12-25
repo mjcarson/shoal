@@ -7,8 +7,8 @@ measured. Two A/Bs in process on titan, each side a release test binary at one c
 
 | Pair | A | B | Timing |
 | --- | --- | --- | --- |
-| F175 | `2dabdb1d` | `f0f6f190` | `what_an_aggregate_costs_beside_a_scan_of_rows`, the same file on both sides |
-| F178 | `d416b23d` | `2a21af9d` | `what_a_count_by_group_costs`, the same patch on both sides |
+| F175 | `2dabdb1d` | `f0f6f190` | [`what_an_aggregate_costs_beside_a_scan_of_rows`](code:shoal/tests/scan_aggregates.rs::what_an_aggregate_costs_beside_a_scan_of_rows), the same file on both sides |
+| F178 | `d416b23d` | `2a21af9d` | [`what_a_count_by_group_costs`](code:shoal/tests/scan_groups.rs::what_a_count_by_group_costs), the same patch on both sides |
 
 **What reading the code expects.** A plain count reads no row, so F175 gives it a check or two a page alone. A plain sum gains one branch a row
 ([`take`](../../../shoal-core/src/server/tables/walk/aggregate.rs)), beside a row's validation and its offer of the core. A group by one field gains a branch a row from F178.

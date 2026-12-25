@@ -2267,6 +2267,14 @@ cargo test -p shoal-proto --lib -- groups
 cargo test -p shoal --test scan_groups a_count_by_two_fields_is_each_pairs_rows
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 group_by_several_refused_below_wire_32
 cargo test -p shoalctl --test drill several_columns_are_counted_by_together
+# what F175 and F178 cost, on titan (2026-12-25, group-counts-lab), from jove: neither titan nor hyperion resolves there, and europa answers as
+# europa2, so each is reached by a jump. A worktree a side beside the repo (shoal-gc-f175-a and so on), the timing patched onto F178's two; build.sh
+# gives each a target dir of its own, since in a shared one cargo takes the last side's crates as fresh. lab.sh stops titan's tmdb node, and its
+# unit puts it back however it ends
+bash shoal-spike-scan/results/group-counts/build.sh   # four binaries, their digests all different
+scp -o ProxyJump=europa2 target/lab/group-counts/bin/* titan:/var/tmp/group-counts/bin/   # and inproc.sh and lab.sh beside bin
+ssh -J europa2 titan 'cd /var/tmp/group-counts && sh lab.sh quick "f175 f178" "A B"'   # then: lab.sh runs "f175 f178" "A B B A A B B A A B B A"
+python3 -I shoal-spike-scan/results/group-counts/inproc-report.py <the runs fetched>
 # a partition's totals (F179): the terms and the answer; each total held to a fold of its get's rows; wire 33's gate; shoalctl's f c
 cargo test -p shoal-proto --lib -- totals
 cargo test -p shoal --test partition_totals

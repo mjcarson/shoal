@@ -7665,3 +7665,27 @@ fresh too. Either may still leave memory empty between a paced scan's pages; nei
 | **Blocks** | Nothing |
 | **Tradeoff** | A reader that pauses for good leaves as many answers held for it as it has pages in flight, where now they are often never asked. It changes when every scan's pages are sent, so it wants the lab's before and after |
 | **Benchmark** | None yet: a scan whose reader pauses between pages, the time it waits for each |
+
+### O244. An archived group reads in walks cut by groups it never makes
+
+| | |
+| --- | --- |
+| **Rank** | **optional**. Found by [F175's lab figures](../features/grouped-aggregates.md#performance) (2026-12-25, [the record](../../../shoal-spike-scan/results/group-counts/README.md)). Nothing is built for it, and nothing waits on it |
+| **Impact** | **Measured** in process on titan, 200,000 archived rows: a group by five integers took 2.624 s where a sum of the same rows took 1.600, 1.64 times, and made 969 archive reads a run against 291. Resident the two were 1.05 times apart. **The cause is by reading the source**, and the reads follow it: a grouped page's walk is its draw divided by the most a byte of its rows could add to its groups ([`grouped_walk_bytes`](code:shoal-core/src/server/shard/scan.rs::ScanAsk::grouped_walk_bytes)), as if every row made a group of its own, 128 bytes by one field and more with a column or a second field (1,301 reads for either). A page that has met five groups in ten thousand rows still walks so |
+| **Difficulty** | Moderate. Size a walk by what the page's rows have added so far, with room for a change, rather than by the most they could; a walk that adds more than it drew for then needs its draw grown as it folds, or ended early |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | The worst case is what lets a page fold a walk without drawing again. A page whose rows turn from few groups to many would meet its bound inside a walk, and it may end only between walks with every row it folded in its answer |
+| **Benchmark** | `what_a_count_by_group_costs` (`shoal/tests/scan_groups.rs`, ignored): the archived ways by few integers and few strings, their seconds and archive reads a run, beside the sum's |
+
+### O245. A group by one field a few percent slower since it may be by several
+
+| | |
+| --- | --- |
+| **Rank** | **optional**. Found by [F178's lab figures](../features/group-by-several-fields.md#performance) (2026-12-25, [the record](../../../shoal-spike-scan/results/group-counts/README.md)). Nothing is built for it, and nothing waits on it |
+| **Impact** | **Measured** in process on titan, the commit before F178 against it, resident, in two sets of six rounds a side: an exact distinct count of 100,000 UUIDs 1.038 and 1.058 times, and a sorted table's rows by four strings 1.026 and 1.030, every range disjoint. The other ways by one field leaned 1.01 to 1.05 times and overlapped, and so did a plain sum, which F178 does not touch, so part of it may be the build's layout. Archived, nothing moved. **The cause is not known.** By reading the source, [`Groups::add_row`](code:shoal-proto/src/shared/groups/mod.rs::Groups::add_row) fills an array of six keys for every row, whether it groups by several fields, one or none, and a key's hash and comparison have one kind more to tell apart |
+| **Difficulty** | Small to try: fill the array in the arm of several fields alone, and measure again |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | None known |
+| **Benchmark** | `what_a_count_by_group_costs` (`shoal/tests/scan_groups.rs`, ignored), resident: the distinct count and the sorted table's group, with the plain sum as its control |
