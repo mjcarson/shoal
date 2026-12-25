@@ -3,7 +3,7 @@
 []└─┘
 [Cyan]┌[Cyan BOLD] Query [Cyan]─┐
 [Cyan]│[White]SELECT * FROM [Red UNDERLINED]Flim[White] WHERE id = # [Cyan]│
-[Cyan]└[Red] Unknown table 'Flim' [Cyan]─┘
+[Cyan]└[Red] Unknown table 'Flim' [White]─ tab: Film [Cyan]─┘
 [Magenta]┌Results─┐
 [Magenta]│[DarkGray]# │ [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [DarkGray] │ [Cyan BOLD]score[DarkGray] │ [Cyan BOLD]tagline [DarkGray] │ [Cyan BOLD]runtime[] [Magenta]│
 [Magenta]│[DarkGray]# │ [Black on Cyan]#[DarkGray] │ [White]Heat [DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Magenta]│

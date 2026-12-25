@@ -3689,6 +3689,11 @@ where
                 self.completion.close();
                 return true;
             }
+            // put the fix offered in the query
+            Action::ApplyFix => {
+                self.apply_fix();
+                return true;
+            }
             // delete character before cursor
             Action::DeleteBefore => self.delete_char_before(),
             // delete character at cursor
@@ -3739,6 +3744,43 @@ where
         self.clear_error();
         // the word we were completing is gone, so build the menu for whatever comes next
         self.refresh_completions(false);
+    }
+
+    /// What is said to be wrong with the query: why it could not be run, or the mistake found in it as it was typed
+    #[must_use]
+    pub fn wrong(&self) -> Option<&QueryError> {
+        self.error.as_ref().or_else(|| self.diagnosis.of(&self.query))
+    }
+
+    /// Whether what is wrong with the query offers it a fix
+    #[must_use]
+    pub fn offers_fix(&self) -> bool {
+        self.kind == TabKind::Query && self.wrong().is_some_and(|wrong| wrong.fixed(&self.query).is_some())
+    }
+
+    /// Put the fix that is offered in the query, as one edit that can be undone, or do nothing where none is
+    ///
+    /// Nothing is run: the query is there to be read, and run by whoever asked for it.
+    pub fn apply_fix(&mut self) {
+        if !self.offers_fix() {
+            return;
+        }
+        let fixed = self.wrong().and_then(|wrong| wrong.fixed(&self.query));
+        let Some((fix, fixed)) = fixed else { return };
+        // the cursor stays where it was in the text, so that typing goes on from there, or goes after what took its place
+        let put = fix.start + fix.with.len();
+        let cursor = match self.query_cursor {
+            before if before <= fix.start => before,
+            after if after >= fix.end => put + (after - fix.end),
+            _ => put,
+        };
+        self.undo.record(&self.query, self.query_cursor);
+        self.query = fixed;
+        self.query_cursor = cursor;
+        // the query this error was about has just been edited
+        self.clear_error();
+        // the word at the cursor is whole, so nothing is offered for it, and the key is free for the next fix
+        self.completion.close();
     }
 
     /// Why nothing else can be run here now, if nothing can: something would be lost with what is shown or waited for

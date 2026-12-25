@@ -187,10 +187,11 @@ use winnow::combinator::{alt, opt};
 use winnow::prelude::*;
 use winnow::token::{take_till, take_while};
 
-use crate::client::ShqlParseError;
+use crate::client::{ShqlFix, ShqlParseError};
 use crate::shared::traits::TableSchemaSupport;
 
 mod complete;
+mod fix;
 #[cfg(feature = "shql-complete")]
 mod hint;
 mod write;
@@ -199,6 +200,7 @@ mod write;
 mod tests;
 
 pub use complete::{analyze, CompletionContext, Expecting, ExpectingWrite};
+pub use fix::{aggregated_field, nearest, offer_scan, rename, rename_column, rename_field, rename_table};
 
 pub use write::{
     check_delete, check_insert, check_update, is_write, literal, names_filters_alone, parse_literal,
@@ -1494,6 +1496,14 @@ fn dedup_values(condition: &mut WhereClause) {
     });
 }
 
+/// A comparison, or several joined by `OR`, and where it was written
+struct Written {
+    /// The clause it was parsed to
+    clause: WhereClause,
+    /// Where the last of it ends in the original query string
+    end: usize,
+}
+
 /// Fold the AND joined conditions naming one field into a single clause
 ///
 /// **A field may only be named twice when the two conditions bound opposite ends of one
@@ -1510,14 +1520,23 @@ fn dedup_values(condition: &mut WhereClause) {
 ///
 /// * `conditions` - The conditions in this WHERE clause, in the order they were written
 /// * `original` - The original complete query string (used to build the suggestion)
+///
+/// # Errors
+///
+/// Any other repeat. Two sets of values on one field are offered their `IN` list as the fix.
 fn merge_field_clauses(
-    conditions: Vec<WhereClause>,
+    conditions: Vec<Written>,
     original: &str,
 ) -> Result<Vec<WhereClause>, ShqlParseError> {
     // build the one clause per field this WHERE clause comes down to
     let mut merged: Vec<WhereClause> = Vec::with_capacity(conditions.len());
+    // where the condition that started each clause ends, and where the condition before this one does
+    let mut ends: Vec<usize> = Vec::with_capacity(conditions.len());
+    let mut before = 0;
     // fold each condition into the clause for the field it names, or start that clause
-    for condition in conditions {
+    for Written { clause: condition, end } in conditions {
+        // the AND joining this condition on starts where the one before it ended
+        let joined = std::mem::replace(&mut before, end);
         // take this condition apart so its field can be looked up while its constraint moves
         let WhereClause {
             field,
@@ -1534,6 +1553,7 @@ fn merge_field_clauses(
                 field_end,
                 constraint,
             });
+            ends.push(end);
             continue;
         };
         // decide what naming this field a second time meant
@@ -1550,6 +1570,16 @@ fn merge_field_clauses(
                     .chain(next.iter())
                     .map(|found| &original[found.start..found.end])
                     .collect();
+                // the fix is that list where the field was first named, each value once, and this condition gone
+                let mut once: Vec<&str> = Vec::with_capacity(literals.len());
+                for literal in &literals {
+                    if !once.contains(literal) {
+                        once.push(literal);
+                    }
+                }
+                let between = &original[ends[index]..joined];
+                let with = format!("{field} IN ({}){between}", once.join(", "));
+                let fix = ShqlFix::new(merged[index].field_start, end, with);
                 return Err(ShqlParseError::new(
                     format!(
                         "'{}' is constrained twice by AND. Several values for one field are a \
@@ -1561,7 +1591,8 @@ fn merge_field_clauses(
                     field_start,
                     field_end,
                     original,
-                ));
+                )
+                .with_fix(Some(fix)));
             }
             // a value and a range are two different questions about one field
             _ => {
@@ -1690,21 +1721,25 @@ fn where_conditions<'a>(
         )
     })?;
     // parse the first of any comparisons in this query
-    let mut conditions = vec![comparison(input, original)?];
+    let first = comparison(input, original)?;
+    let mut conditions = vec![Written { clause: first, end: original.len() - input.len() }];
     // continue to parse any comparisons chained onto this clause
     while let Some(joined) = connective(input) {
         // parse the comparison that keyword joined on
         let next = comparison(input, original)?;
+        let end = original.len() - input.len();
         // place this comparison according to the keyword that joined it
         match joined {
             // AND constrains another field, so this is a condition of its own
-            Connective::And => conditions.push(next),
+            Connective::And => conditions.push(Written { clause: next, end }),
             // OR gives the field the previous comparison named another value it may take
             Connective::Or => {
                 // the condition we just parsed is the one this OR extends
-                let previous = conditions
+                let written = conditions
                     .last_mut()
                     .expect("a where clause always has a first condition");
+                written.end = end;
+                let previous = &mut written.clause;
                 // an OR across two fields asks for rows outside any partition we named, and
                 // the only access path is by partition key, so there is nothing to answer
                 // the other side of it with

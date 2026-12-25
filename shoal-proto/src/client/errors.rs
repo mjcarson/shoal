@@ -148,6 +148,58 @@ impl Errors {
     }
 }
 
+/// The one rewrite of a statement that a refusal of it asks for
+///
+/// It is offered, never made: whoever shows the refusal may show this beside it and put it in the statement where the user says so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShqlFix {
+    /// Where the part to replace starts in the statement
+    pub start: usize,
+    /// Where it ends
+    pub end: usize,
+    /// What goes in its place
+    pub with: String,
+}
+
+impl ShqlFix {
+    /// Create a fix that replaces a part of a statement
+    ///
+    /// # Arguments
+    ///
+    /// * `start` - Where the part starts in the statement
+    /// * `end` - Where it ends
+    /// * `with` - What goes in its place
+    pub fn new(start: usize, end: usize, with: impl Into<String>) -> Self {
+        ShqlFix { start, end, with: with.into() }
+    }
+
+    /// The statement as this fix would leave it, or nothing if the fix is of no part of it
+    ///
+    /// # Arguments
+    ///
+    /// * `statement` - The statement the fix was offered for
+    #[must_use]
+    pub fn apply(&self, statement: &str) -> Option<String> {
+        // a span that cuts a character or runs past the end was measured against another statement
+        let before = statement.get(..self.start)?;
+        statement.get(self.start..self.end)?;
+        let after = statement.get(self.end..)?;
+        Some(format!("{before}{}{after}", self.with))
+    }
+
+    /// This fix in a longer statement that the one it is of begins partway through
+    ///
+    /// # Arguments
+    ///
+    /// * `before` - How much of the longer statement comes before it, in bytes
+    #[must_use]
+    pub fn after(mut self, before: usize) -> Self {
+        self.start += before;
+        self.end += before;
+        self
+    }
+}
+
 /// An error that occurred while parsing a SHQL query string
 #[derive(Debug, Clone)]
 pub struct ShqlParseError {
@@ -159,6 +211,8 @@ pub struct ShqlParseError {
     pub end: usize,
     /// The input string that was being parsed
     pub input: String,
+    /// The one rewrite this refusal asks for, if it asks for one
+    pub fix: Option<ShqlFix>,
 }
 
 impl ShqlParseError {
@@ -181,7 +235,19 @@ impl ShqlParseError {
             start,
             end,
             input: input.into(),
+            fix: None,
         }
+    }
+
+    /// Offer a fix with this error, or none
+    ///
+    /// # Arguments
+    ///
+    /// * `fix` - The rewrite this refusal asks for, if it asks for one
+    #[must_use]
+    pub fn with_fix(mut self, fix: Option<ShqlFix>) -> Self {
+        self.fix = fix;
+        self
     }
 
     /// Create a new SHQL parse error with a single position (end defaults to end of input)
@@ -197,6 +263,7 @@ impl ShqlParseError {
             start: position,
             end,
             input: input_str,
+            fix: None,
         }
     }
 }

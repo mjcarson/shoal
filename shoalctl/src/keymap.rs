@@ -61,6 +61,7 @@ actions! {
     AcceptCompletion, "accept_completion", "Accept the suggestion";
     CloseCompletions, "close_completions", "Close the suggestions";
     ShowCompletions, "show_completions", "Show every suggestion";
+    ApplyFix, "apply_fix", "Put the fix an error offers in the query";
     SendPreviewed, "send_previewed", "Send the previewed write";
     ForgetPreview, "forget_preview", "Forget the previewed write";
     RunQuery, "run_query", "Run the query";
@@ -892,6 +893,7 @@ const SHARED: &[PresetBinding] = &[
     (Context::QueryBox, Action::RedoQuery, &["ctrl-y"]),
     (Context::QueryBox, Action::EditQuery, &["ctrl-g"]),
     (Context::QueryBox, Action::ShowCompletions, &["ctrl-space"]),
+    (Context::QueryBox, Action::ApplyFix, &["tab"]),
     (Context::QueryBox, Action::Cancel, &["ctrl-c"]),
     (Context::QueryBox, Action::PreviousQuery, &["up"]),
     (Context::QueryBox, Action::NextQuery, &["down"]),

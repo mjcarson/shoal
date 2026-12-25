@@ -967,7 +967,7 @@ fn a_missing_key_and_an_unknown_keyword_are_underlined() {
 fn a_whole_query_span_is_not_underlined() {
     // an error blamed on all of a query
     let mut tab = typed("SELECT * FROM Movie WHERE id = 1");
-    tab.error = Some(QueryError { message: "This query is too large".to_string(), span: Some((0, tab.query.len())) });
+    tab.error = Some(QueryError { message: "This query is too large".to_string(), span: Some((0, tab.query.len())), fix: None });
     // so nothing on the query box is marked
     let underlined = underlined_query(&tab, (60, 3), Rect::new(0, 0, 60, 3));
     assert!(
@@ -1003,6 +1003,7 @@ fn a_span_over_control_characters_is_not_underlined() {
     tab.error = Some(QueryError {
         message: "Unknown field".to_string(),
         span: Some((26, 30)),
+        fix: None,
     });
     // nothing is underlined, because nothing can be underlined honestly
     let underlined = underlined_query(&tab, (60, 3), Rect::new(0, 0, 60, 3));

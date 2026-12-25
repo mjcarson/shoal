@@ -615,6 +615,22 @@ Filter conditions, by contrast, now do reach the server — they are applied thr
 values looked up rather than searched
 ([O207](../appendix/optimizations.md#o207-a-filter-of-many-values-is-matched-by-a-search-of-every-value-for-every-row)).
 
+## The fix a refusal carries
+
+Since 2026-12-25 a refusal that implies exactly one rewrite of the query carries it as data beside its message: `ShqlParseError.fix` is a
+[`ShqlFix`](code:shoal-proto/src/client/errors.rs::ShqlFix), the span to replace and what to put there, and `ShqlFix::apply` gives the query as it would be, or nothing where
+the span is not of that text. The message is unchanged.
+
+| Refusal | The fix |
+| --- | --- |
+| `Missing partition key in WHERE clause`, or no `WHERE` at all | `SELECT * FROM T` becomes `SCAN T`, and the rest stays as typed |
+| `'x' is constrained twice by AND` | `x IN (..)` where the field was first named, each value once |
+| An unknown table, bucket or field | The nearest name that place may hold |
+
+A `SCAN` is offered only if the schema's own binder takes the rewritten text, so no rule of what a scan may name is written twice, and only for `SELECT *`, since a
+`SCAN` returns whole rows. A name is offered only where one candidate is strictly nearest and at most a third of its length away. shoalctl draws the fix and
+[`Tab` applies it](../operations/shoalctl.md#the-fix-an-error-offers).
+
 ## Design notes
 
 **Two stages so the parser stays table-agnostic.** Syntax is parsed once, without generics;

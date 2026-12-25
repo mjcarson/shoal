@@ -29,7 +29,7 @@ use shoal::client::{Errors, SendOptions, Shoal, ShqlParseError};
 use shoal::serde_json::value::RawValue;
 use shoal::serde_json::{self, Value};
 use shoal::shared::protocol::error::ErrorCode;
-use shoal::shared::queries::parser::{ColumnRole, ParsedInsert, ParsedWrite, TypeValidator, WriteField};
+use shoal::shared::queries::parser::{self, ColumnRole, ParsedInsert, ParsedWrite, TypeValidator, WriteField};
 use shoal::traits::QuerySupport;
 use std::collections::HashSet;
 use std::fs::{File, Metadata};
@@ -172,7 +172,10 @@ impl Import {
             let generated = |name: &str| S::generated_tables().iter().any(|(table, _)| *table == name);
             let names: Vec<&str> = S::table_names().iter().copied().filter(|name| !generated(name)).collect();
             let blamed = if table.is_empty() { statement } else { table };
-            return refused(format!("there is no table '{table}' to import into. The tables are: {}", names.join(", ")), blamed);
+            let start = offset(query, blamed);
+            let fix = parser::rename_table::<S>(table, (start, start + table.len())).filter(|_| !table.is_empty());
+            let why = format!("there is no table '{table}' to import into. The tables are: {}", names.join(", "));
+            return Some(Err(ShqlParseError::new(why, start, start + blamed.len(), query).with_fix(fix)));
         }
         let words: Vec<String> = clause.split_whitespace().map(str::to_ascii_uppercase).collect();
         let if_absent = match words.iter().map(String::as_str).collect::<Vec<_>>()[..] {

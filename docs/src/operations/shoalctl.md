@@ -981,6 +981,7 @@ In the query box, in both presets:
 | `Alt-d` / `Alt-Delete` / `Ctrl-Delete` | Delete to the end of a word |
 | `Ctrl-z` / `Ctrl-y` | Undo the last edit, or do it again |
 | `Ctrl-Space` | Open the completion menu even with nothing typed |
+| `Tab` | Put [the fix an error offers](#the-fix-an-error-offers) in the query. It does nothing where none is offered |
 | `Up` / `Down` | The line above or below, then the [query run](#the-query-history) before or after, unless a query is being typed under an open menu |
 | `Ctrl-r` | [Search the queries run](#the-query-history) |
 | `Ctrl-o` | List [the saved queries](#saved-queries) |
@@ -1666,6 +1667,8 @@ error is up so they stop claiming to answer what is in the box.
 Server errors use the same box with no mark on the query, since there is nothing in the query to
 point at.
 
+Where the error implies one rewrite of the query, the box's last row offers it, and [`Tab` puts it in the query](#the-fix-an-error-offers).
+
 See [item 48](../appendix/resolved/query-error-display.md) for why the display is shaped this
 way.
 
@@ -1677,10 +1680,10 @@ it is run:
 ```text
 ┌ Query ──────────────────────────────────────────────────────────────────────┐
 │SELECT * FROM Flim WHERE id = 1                                              │  ← Flim is red and underlined
-└ Unknown table 'Flim' ───────────────────────────────────────────────────────┘
+└ Unknown table 'Flim' ─ tab: Film ───────────────────────────────────────────┘
 ```
 
-It takes the place of [what the query may say](#what-a-query-may-say), so nothing on the screen moves, and a message too long for the rule is cut.
+It takes the place of [what the query may say](#what-a-query-may-say), so nothing on the screen moves, and a message too long for the rule is cut, before [the fix it offers](#the-fix-an-error-offers) is.
 `Enter` still shows it whole in the `Error` box. The query is parsed and bound by what `Enter` runs by, from the client's own schema, and **nothing is
 sent**.
 
@@ -1702,6 +1705,43 @@ sent**.
 - A mistake is no error of the tab: its rows are not called stale, and a [watch](#watching-a-query) goes on.
 
 `shoalctl/src/components/tab/diagnosis.rs`
+
+### The fix an error offers
+
+Since 2026-12-25 an error that implies exactly one rewrite of the query offers it, and `Tab` puts it in the query box:
+
+```text
+┌ Query ──────────────────────────────────────────────────────────────────────┐
+│SELECT * FROM Movie WHERE title = 'Alien' LIMIT 5                            │
+└ Movie · needs id · partition id u64 · filter title String ──────────────────┘
+┌ Error ──────────────────────────────────────────────────────────────────────┐
+│Missing partition key in WHERE clause                                        │
+│tab: SCAN Movie WHERE title = 'Alien' LIMIT 5                                │
+└─────────────────────────────────────────────────────────────────────────────┘
+```
+
+A mistake marked as it is typed offers its own in the bottom rule: `Unknown table 'Flim' ─ tab: Film`.
+
+| What is wrong | What is offered |
+| --- | --- |
+| A `SELECT *` with no partition key, or no `WHERE` | The `SCAN` of its filters, its `LIMIT` kept |
+| A field given twice by `AND` | The `IN` list of its values, each once, where the field was first named |
+| A table, bucket or field that is no name of the schema | The nearest name the clause may use |
+
+- **Nothing is run.** The query is there to read, `Enter` runs it, and `Ctrl-z` takes the fix back as one edit. The cursor stays where it was in the text.
+- **A `SCAN` is offered only where the binder takes it**: none for a query that names a sort key, a range or part of a key, none under `EXPLAIN`, which takes no
+  `SCAN`, and none for a `SELECT` of a projection, since a `SCAN` reads whole rows.
+- **A name is offered only where one is nearest**, at most a third of its letters away, two swapped counting as one. A field that is real, and of a role the clause does
+  not take, is not misspelt and is offered nothing.
+- **A fix is of the query it was offered for** and is never put in another: the first edit takes it away with its error.
+- **While the completion menu is open `Tab` is the menu's**, and the offer reads `fix:` and names no key. Close the menu with `Esc`. The key is `apply_fix` of `query_box` in
+  [the settings](#settings), and the offer names the one you bound.
+- The status bar does not list the key, since the offer names it.
+
+The fix is data the refusal carries, a span and its replacement ([`ShqlFix`](code:shoal-proto/src/client/errors.rs::ShqlFix)), so any client can apply it
+([SHQL](../api/shql.md#the-fix-a-refusal-carries)). shoalctl works none out from a message.
+
+`shoalctl/src/components/tab/error.rs`, `shoal-proto/src/shared/queries/parser/fix.rs`
 
 ## Rendering results
 

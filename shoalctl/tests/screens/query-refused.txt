@@ -7,6 +7,7 @@
 [Cyan]└ [Cyan BOLD]Film[DarkGray] · [Yellow]needs id[DarkGray] · partition [Yellow]id[DarkGray] u# · filter [Green]title[DarkGray] String[Cyan] ─┘
 [Red]┌[Red BOLD] Error [Red]─┐
 [Red]│Unknown field 'titel'. Valid fields are: ["id", "title"] │
+[Red]│[White]tab: SELECT * FROM Film WHERE title = 'Heat'[Red] │
 [Red]└─┘
 [Magenta]┌Results (stale)─┐
 [Magenta]│[DarkGray]# │ [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [DarkGray] │ [Cyan BOLD]score[DarkGray] │ [Cyan BOLD]tagline [DarkGray] │ [Cyan BOLD]runtime[] [Magenta]│
@@ -15,7 +16,6 @@
 [Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Stale[DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Magenta]│
 [Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Alien[DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Magenta]│
 [Magenta]│[DarkGray]# rows[] [Magenta]│
-[Magenta]│[] [Magenta]│
 [Magenta]│[] [Magenta]│
 [Magenta]│[] [Magenta]│
 [Magenta]│[] [Magenta]│

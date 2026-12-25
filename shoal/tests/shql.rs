@@ -1209,3 +1209,112 @@ fn exposes_projections_to_a_client() {
         &[("MovieSummary", "Movie"), ("ReviewSource", "Review")]
     );
 }
+
+/// The query a refusal's fix leaves, if it offers one
+///
+/// # Arguments
+///
+/// * `query` - A statement of any kind that the schema refuses
+fn fixed<S: QuerySupport>(query: &str) -> Option<String> {
+    use shoal::shared::queries::parser;
+    let refused = |text: &str| {
+        if parser::is_write(text) {
+            S::parse_write(text).err()
+        } else if parser::is_scan(text) {
+            S::parse_scan(text).err()
+        } else {
+            S::parse(text).err()
+        }
+    };
+    let error = refused(query).unwrap_or_else(|| panic!("'{query}' is not refused"));
+    let fix = error.fix?;
+    let fixed = fix.apply(query).expect("a fix is of the query it is offered for");
+    // what is offered is never refused for the same thing again
+    if let Some(again) = refused(&fixed) {
+        assert_ne!((again.message, again.start), (error.message, error.start), "'{fixed}'");
+    }
+    Some(fixed)
+}
+
+/// A `SELECT` that names no partition key is offered the `SCAN` of its filters, its clauses as they were typed
+#[test]
+fn a_select_with_no_key_is_offered_its_scan() {
+    for (query, scan) in [
+        ("SELECT * FROM Movie WHERE title = 'Alien'", "SCAN Movie WHERE title = 'Alien'"),
+        ("  select *\nfrom Movie\nwhere title IN ('a', 'b') AND watched = true limit 5;", "  SCAN Movie\nwhere title IN ('a', 'b') AND watched = true limit 5;"),
+        ("SELECT * FROM Review WHERE source = 'web'", "SCAN Review WHERE source = 'web'"),
+        // and one that names none since it has no WHERE
+        ("SELECT * FROM Movie", "SCAN Movie"),
+        ("SELECT * FROM Movie LIMIT 5;", "SCAN Movie LIMIT 5;"),
+    ] {
+        assert_eq!(fixed::<ShqlDbClient>(query).as_deref(), Some(scan), "{query}");
+        assert!(ShqlDbClient::parse_scan(scan).is_ok(), "{scan}");
+    }
+}
+
+/// No `SCAN` is offered where one would be refused, or would answer other than what was asked
+#[test]
+fn no_scan_is_offered_that_would_not_do() {
+    for query in [
+        // a sort key, and a range, which no scan names
+        "SELECT * FROM Review WHERE reviewer = 'ann'",
+        "SELECT * FROM Review WHERE reviewer > 'ann' AND source = 'web'",
+        // a projection, whose rows are not whole
+        "SELECT MovieSummary FROM Movie WHERE title = 'Alien'",
+        "SELECT MovieSummary FROM Movie",
+        // a key that is named, and wrongly
+        "SELECT * FROM Movie WHERE id > 1",
+        // something else wrong besides
+        "SELECT * FROM Movie WHRE title = 'Alien'",
+        "SELECT * FROM Nothing",
+    ] {
+        assert_eq!(fixed::<ShqlDbClient>(query), None, "{query}");
+    }
+    // a composite key named in part is a key named
+    assert_eq!(fixed::<RatingDbClient>("SELECT * FROM Rating WHERE year = 1999"), None);
+}
+
+/// A field given twice by `AND` is offered its `IN` list, which binds
+#[test]
+fn a_field_given_twice_is_offered_its_list() {
+    let query = "SELECT * FROM Movie WHERE id = 1 AND title = 'a' AND id = 2";
+    let list = fixed::<ShqlDbClient>(query).expect("it is offered one");
+    assert_eq!(list, "SELECT * FROM Movie WHERE id IN (1, 2) AND title = 'a'");
+    assert_eq!(parse_movie(&list).partition_keys.len(), 2);
+}
+
+/// A misspelt table or field is offered the nearest the statement may name, in a statement of each kind
+#[test]
+fn a_misspelt_name_is_offered_the_nearest() {
+    for (query, right) in [
+        ("SELECT * FROM Moive WHERE id = 1", "SELECT * FROM Movie WHERE id = 1"),
+        ("SELECT * FROM movie WHERE id = 1", "SELECT * FROM Movie WHERE id = 1"),
+        ("SELECT * FROM Movie WHERE id = 1 AND titel = 'a'", "SELECT * FROM Movie WHERE id = 1 AND title = 'a'"),
+        ("SELECT MovieSumary FROM Movie WHERE id = 1", "SELECT MovieSummary FROM Movie WHERE id = 1"),
+        ("SCAN Reviw", "SCAN Review"),
+        ("SCAN Movie WHERE wached = true", "SCAN Movie WHERE watched = true"),
+        ("SCAN COUNT(*) FROM Moive", "SCAN COUNT(*) FROM Movie"),
+        ("SCAN COUNT(title, titl) FROM Movie", "SCAN COUNT(title, title) FROM Movie"),
+        ("SCAN COUNT(titl, title) FROM Movie", "SCAN COUNT(title, title) FROM Movie"),
+        ("SCAN COUNT(DISTINCT wached) FROM Movie", "SCAN COUNT(DISTINCT watched) FROM Movie"),
+        ("SCAN COUNT(*) FROM Movie GROUP BY titel", "SCAN COUNT(*) FROM Movie GROUP BY title"),
+        ("DELETE FROM Moive WHERE id = 1", "DELETE FROM Movie WHERE id = 1"),
+        ("UPDATE Movie SET dta = 'a' WHERE id = 1", "UPDATE Movie SET data = 'a' WHERE id = 1"),
+        ("UPDATE Review SET data = 'a' WHERE movi = 'a' AND reviewer = 'b'", "UPDATE Review SET data = 'a' WHERE movie = 'a' AND reviewer = 'b'"),
+        ("INSERT INTO Movie (id, titel) VALUES (1, 'a')", "INSERT INTO Movie (id, title) VALUES (1, 'a')"),
+    ] {
+        assert_eq!(fixed::<ShqlDbClient>(query).as_deref(), Some(right), "{query}");
+    }
+    for query in [
+        // no name is near
+        "SELECT * FROM Movie WHERE bogus = 1",
+        "SCAN Nothing",
+        // a field that is one, and may not be named there, is not misspelt
+        "SELECT * FROM Movie WHERE id = 1 AND data = 'a'",
+        "UPDATE Movie SET title = 'a' WHERE id = 1",
+        // and the nearest there is may not be named there either
+        "SCAN Movie WHERE dta = 'a'",
+    ] {
+        assert_eq!(fixed::<ShqlDbClient>(query), None, "{query}");
+    }
+}

@@ -12,7 +12,7 @@ use crate::shared::traits::QuerySupport;
 
 mod errors;
 
-pub use errors::{ChannelError, ConnectError, Errors, ShqlParseError};
+pub use errors::{ChannelError, ConnectError, Errors, ShqlFix, ShqlParseError};
 
 /// Allow types to be retrieved from a [`ShoalStream`]
 pub trait FromShoal<S: QuerySupport>: Sized + Archive {

@@ -11,7 +11,7 @@ use shoal::shared::queries::parser::{self, AggregateFunction, ColumnRole, Need, 
 use shoal::traits::QuerySupport;
 use std::time::{Duration, Instant};
 
-use super::error::QueryError;
+use super::error::{Offered, QueryError};
 use super::statement::{Statement, explains, watches};
 
 /// How long after the last key a query is judged
@@ -224,7 +224,9 @@ fn unknown_table<S: QuerySupport>(query: &str, of: &str, cursor: usize) -> Optio
     if S::table_names().contains(&name) || (word_at(query, cursor).0 == start && may_go_on::<S>(query, of, cursor)) {
         return None;
     }
-    Some(QueryError { message: format!("Unknown table '{name}'"), span: Some((start, start + name.len())) })
+    let span = (start, start + name.len());
+    let fix = parser::rename_table::<S>(name, span).map(|fix| Offered::new(query, fix));
+    Some(QueryError { message: format!("Unknown table '{name}'"), span: Some(span), fix })
 }
 
 /// Whether what is blamed is a field of a key that is named in part, whose others may be yet to come

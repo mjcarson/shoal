@@ -291,7 +291,11 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                             condition.field_start,
                             condition.field_end,
                             query,
-                        ))?;
+                        ).with_fix(::shoal::shared::queries::parser::rename_field::<#inner_type>(
+                            &condition.field,
+                            (condition.field_start, condition.field_end),
+                            &[::shoal::shared::queries::parser::FieldRole::Filter],
+                        )))?;
                     // and is a filter's: a key named is a get, never a scan
                     if role != ::shoal::shared::queries::parser::FieldRole::Filter {
                         return Err(::shoal::client::ShqlParseError::new(
@@ -438,7 +442,11 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                             named.start,
                             named.end,
                             query,
-                        ));
+                        ).with_fix(::shoal::shared::queries::parser::rename(
+                            &named.name,
+                            (named.start, named.end),
+                            known.iter().copied(),
+                        )));
                     }
                 },
                 // a query that wrote a star asked for every field of every row
@@ -470,7 +478,15 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                         condition.field_start,
                         condition.field_end,
                         query,
-                    ))?;
+                    ).with_fix(::shoal::shared::queries::parser::rename_field::<#inner_type>(
+                        &condition.field,
+                        (condition.field_start, condition.field_end),
+                        &[
+                            ::shoal::shared::queries::parser::FieldRole::Partition,
+                            ::shoal::shared::queries::parser::FieldRole::Sort,
+                            ::shoal::shared::queries::parser::FieldRole::Filter,
+                        ],
+                    )))?;
                 // Validate field type
                 let validator = <#inner_type as ::shoal::shared::traits::TableSchemaSupport>::get_field_validator(&condition.field)
                     .ok_or_else(|| ::shoal::client::ShqlParseError::new(
@@ -496,7 +512,9 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
         // only the table's derive knows its partition fields' names and types, so it reads them, a
         // composite key field by field (item 41)
         let partition_keys = quote! {
-            let partition_keys = <#inner_type>::shql_build_partition_keys(&parsed.conditions, parsed.where_span, query)?;
+            let partition_keys = <#inner_type>::shql_build_partition_keys(&parsed.conditions, parsed.where_span, query)
+                // a query that names no partition may be meant as a scan of its filters
+                .map_err(|error| ::shoal::shared::queries::parser::offer_scan::<Self>(error, query))?;
         };
 
         match table.kind {
@@ -815,7 +833,9 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             /// * `query` - The SHQL query string to parse
             fn parse(query: &str) -> Result<Self::QueryKinds, ::shoal::client::ShqlParseError> {
                 // Parse the query string
-                let parsed = ::shoal::shared::queries::parser::ParsedSelect::new(query)?;
+                let parsed = ::shoal::shared::queries::parser::ParsedSelect::new(query)
+                    // one with no WHERE may be meant as a scan of the whole table
+                    .map_err(|error| ::shoal::shared::queries::parser::offer_scan::<Self>(error, query))?;
                 // Match on the table name
                 match parsed.table_name.as_str() {
                     #(#parse_arms)*
@@ -825,7 +845,10 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                         parsed.table_span.0,
                         parsed.table_span.1,
                         query,
-                    )),
+                    ).with_fix(::shoal::shared::queries::parser::rename_table::<Self>(
+                        &parsed.table_name,
+                        parsed.table_span,
+                    ))),
                 }
             }
 
@@ -845,7 +868,9 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                     _ => Err(::shoal::shared::queries::parser::WriteError::new(
                         format!("Unknown table '{}'", table.name),
                         table.span,
-                    )),
+                    ).with_fix(table.span.and_then(|span| {
+                        ::shoal::shared::queries::parser::rename_table::<Self>(&table.name, span)
+                    }))),
                 }
             }
 
@@ -876,7 +901,10 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                         parsed.table_span.0,
                         parsed.table_span.1,
                         query,
-                    )),
+                    ).with_fix(::shoal::shared::queries::parser::rename_table::<Self>(
+                        &parsed.table_name,
+                        parsed.table_span,
+                    ))),
                 }
             }
 
@@ -904,7 +932,10 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                         parsed.table_span.0,
                         parsed.table_span.1,
                         query,
-                    )),
+                    ).with_fix(::shoal::shared::queries::parser::rename_table::<Self>(
+                        &parsed.table_name,
+                        parsed.table_span,
+                    ))),
                 }
             }
 

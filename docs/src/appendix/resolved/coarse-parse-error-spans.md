@@ -72,7 +72,8 @@ assertion `left == right` failed: PICK * FROM Movie WHERE id = 1
 ## Still open
 
 - A `WHERE` clause written over several lines is named by its position and not underlined, since shoalctl underlines no span that holds a line break.
-- The message of a wrong first keyword is still that of a `SELECT`, whatever the word was meant to be.
+- The message of a wrong first keyword is still that of a `SELECT`, whatever the word was meant to be. It offers no fix either, though a missing key and an unknown table
+  [do](../../operations/shoalctl.md#the-fix-an-error-offers) since 2026-12-25.
 
 ## Tests
 

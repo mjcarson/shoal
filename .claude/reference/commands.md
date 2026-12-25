@@ -2537,6 +2537,10 @@ cargo test -p shoalctl --test schema_hint
 # a mistake marked as a query is typed (2026-12-24). A new statement or clause needs a row in `GOOD`, every beginning of which must be unmarked, and
 # its words in `KEYWORDS` (`tab/diagnosis.rs`). By hand, `SELECT * FROM Moive` typed in the example `bucket_browser`
 cargo test -p shoalctl --test diagnosis
+# the fix an error offers (2026-12-25): put in by `Tab`, undone, named by its key. A refusal that implies one rewrite attaches it with `with_fix`
+# (`parser/fix.rs`), and `shoal/tests/shql.rs` holds that what it makes parses. By hand, `SELECT * FROM Movie ` and `Enter` in the example `bucket_browser`
+cargo test -p shoalctl --test fixes
+cargo test -p shoal --test shql
 # results side by side (2026-12-24): a held copy, two scrolled together aligned by key, and what differs marked, over the stub node of
 # `edits`; the ignored one times a match of 10,000 rows. By hand, `Ctrl-w v` then `D` in the example `bucket_browser`
 cargo test -p shoalctl --lib compare

@@ -3348,6 +3348,12 @@ where
         };
         // hang on to the query box's area so clicks on it can be spotted
         self.query_area = Some(chunks[1]);
+        // a fix is named by the key that would put it in now, which an open menu may have taken
+        let contexts = self.contexts();
+        let bound = self.keymap.continuations(&contexts, &[]);
+        let fix = bound.iter().find(|(action, _)| *action == Action::ApplyFix).and_then(|(_, keys)| keys.first().cloned());
+        self.query_input.fix_key.clone_from(&fix);
+        self.error_bar.fix_key = fix;
         // draw the query box, which hands back where it put the cursor
         let cursor =
             self.query_input

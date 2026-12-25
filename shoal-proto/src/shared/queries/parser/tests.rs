@@ -1264,3 +1264,91 @@ fn an_integer_past_an_i64_is_a_u64() {
     assert_eq!(parsed.ordered.expect("ordered").under[0].as_values().expect("a value")[0].value.as_i64(), Some(i64::MIN));
     assert!(ParsedScan::new("SCAN T UNDER a = 18446744073709551616").is_err());
 }
+
+/// The nearest name is the one a slip away, in any case, and none where two are as near or none is near
+#[test]
+fn the_nearest_name_is_the_one_meant() {
+    let known = ["Film", "Seat", "Reading", "日本語"];
+    for (written, meant) in [
+        // a letter changed, left out, put in, and two swapped
+        ("Folm", Some("Film")),
+        ("Fil", Some("Film")),
+        ("Filmm", Some("Film")),
+        ("Flim", Some("Film")),
+        // case alone, however much of it
+        ("FILM", Some("Film")),
+        ("reading", Some("Reading")),
+        // two slips in a longer name, and not in a short one
+        ("Raedin", Some("Reading")),
+        ("Fxxm", None),
+        // letters of any width are one each
+        ("日木語", Some("日本語")),
+        ("Movie", None),
+        ("", None),
+    ] {
+        assert_eq!(nearest(written, known), meant, "{written}");
+    }
+    // two as near are none, unless a third is nearer
+    assert_eq!(nearest("cat", ["bat", "hat"]), None);
+    assert_eq!(nearest("cat", ["bat", "hat", "Cat"]), Some("Cat"));
+    // a name of one letter is no misspelling of another
+    assert_eq!(nearest("a", ["b"]), None);
+}
+
+/// A field given twice by `AND` is offered its `IN` list where it was first named, and the rest of the clause as it was
+#[test]
+fn a_field_given_twice_is_offered_its_list() {
+    for (clause, fixed) in [
+        ("id = 1 AND id = 2", "id IN (1, 2)"),
+        ("a = 1 AND b = 2 AND a = 3", "a IN (1, 3) AND b = 2"),
+        ("b = 2 AND a = 1 AND a = 3 AND c = 4 LIMIT 5;", "b = 2 AND a IN (1, 3) AND c = 4 LIMIT 5;"),
+        // whichever way either was written, and each value once
+        ("a IN (1, 2) AND a = 3", "a IN (1, 2, 3)"),
+        ("a = 1 OR a = 2 AND a IN ( 2 , 4 )", "a IN (1, 2, 4)"),
+        ("a = 1 AND a = 1", "a IN (1)"),
+        // a string is as it was typed, and so is a clause of several lines
+        ("a = 'it''s' AND a = 'AND é'", "a IN ('it''s', 'AND é')"),
+        ("a = 1\n  AND b = 2\n  AND a = 3\nLIMIT 1", "a IN (1, 3)\n  AND b = 2\nLIMIT 1"),
+    ] {
+        for before in ["SELECT * FROM T WHERE ", "SCAN T WHERE "] {
+            let query = format!("{before}{clause}");
+            let error = match before.starts_with("SCAN") {
+                true => ParsedScan::new(&query).expect_err("it is refused"),
+                false => ParsedSelect::new(&query).expect_err("it is refused"),
+            };
+            let applied = error.fix.expect("it is offered a fix").apply(&query).expect("it is of this query");
+            assert_eq!(applied, format!("{before}{fixed}"));
+            assert!(ParsedSelect::new(&applied.replacen("SCAN T", "SELECT * FROM T", 1)).is_ok(), "{applied}");
+        }
+    }
+    // three are two fixes, one after the other
+    let query = "SELECT * FROM T WHERE a = 1 AND a = 2 AND a = 3";
+    let once = ParsedSelect::new(query).expect_err("refused").fix.expect("a fix").apply(query).expect("it applies");
+    let twice = ParsedSelect::new(&once).expect_err("refused").fix.expect("a fix").apply(&once).expect("it applies");
+    assert_eq!(twice, "SELECT * FROM T WHERE a IN (1, 2, 3)");
+}
+
+/// A refusal that does not say which of several rewrites was meant offers none
+#[test]
+fn a_refusal_with_no_one_rewrite_offers_none() {
+    for query in [
+        "SELECT * FROM T WHERE a = 1 AND a > 2",
+        "SELECT * FROM T WHERE a > 1 AND a > 2",
+        "SELECT * FROM T WHERE a = 1 OR b = 2",
+        "SELECT * FROM T WHERE a = ",
+        "PICK * FROM T",
+    ] {
+        assert_eq!(ParsedSelect::new(query).expect_err("it is refused").fix, None, "{query}");
+    }
+}
+
+/// A fix is put in no text it is not of
+#[test]
+fn a_fix_of_another_text_does_not_apply() {
+    let fix = crate::client::ShqlFix::new(1, 3, "x");
+    assert_eq!(fix.apply("abcd").as_deref(), Some("axd"));
+    // past its end, and inside a character
+    assert_eq!(fix.apply("ab"), None);
+    assert_eq!(fix.apply("日本"), None);
+    assert_eq!(fix.after(2).apply("__abcd").as_deref(), Some("__axd"));
+}

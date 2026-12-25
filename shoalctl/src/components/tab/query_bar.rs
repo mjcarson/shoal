@@ -14,9 +14,9 @@ use ratatui::{
 use rkyv::Archive;
 use shoal::traits::QuerySupport;
 use std::time::Instant;
-use unicode_width::UnicodeWidthChar;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-use super::error::QueryError;
+use super::error::{QueryError, fix_said};
 use super::grid::cut;
 use super::progress::Cost;
 use super::{Tab, TabKind, schema_hint};
@@ -246,7 +246,11 @@ pub fn layout_query(query: &str, hint: &str, cursor: usize, width: u16) -> Query
 /// The query input component
 ///
 /// Displays a text input box for entering queries.
-pub struct TabQueryBar;
+#[derive(Debug, Clone, Default)]
+pub struct TabQueryBar {
+    /// The key that puts a mistake's fix in the query, where one does now
+    pub fix_key: Option<String>,
+}
 
 impl TabQueryBar {
     /// Create a new query input component
@@ -255,7 +259,7 @@ impl TabQueryBar {
     ///
     /// A new QueryInput instance
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 
     /// Get the number of columns a query box has for text between its borders
@@ -371,7 +375,10 @@ impl TabQueryBar {
         ])
     }
 
-    /// The line that names a mistake in the bottom rule, cut to the room there is, or nothing where there is none
+    /// The line that names a mistake in the bottom rule and its fix after it, or nothing where there is no room for any of it
+    ///
+    /// The message is what is cut to the room there is, since the fix says the more of the two. Where a fix would leave the message
+    /// under half of it, the message stands alone.
     ///
     /// # Arguments
     ///
@@ -379,10 +386,16 @@ impl TabQueryBar {
     /// * `query` - The query it is in
     /// * `width` - The columns there are for it
     /// * `theme` - What it is drawn in
-    fn mistake_line(mistake: &QueryError, query: &str, width: usize, theme: &Theme) -> Option<Line<'static>> {
+    /// * `key` - The key that puts its fix in the query, if one does now
+    fn mistake_line(mistake: &QueryError, query: &str, width: usize, theme: &Theme, key: Option<&str>) -> Option<Line<'static>> {
         // a space at either end keeps it off the rule it is drawn in
         let room = width.checked_sub(2).filter(|room| *room > 0)?;
-        Some(Line::styled(format!(" {} ", cut(&mistake.line(query), false, room)), theme.fg(Role::Error)))
+        let message = mistake.line(query);
+        // a rule's own line parts the two
+        let fix = mistake.fixed(query).map(|(fix, _)| format!("─ {} ", fix_said(key, &fix.with)));
+        let fix = fix.filter(|fix| fix.width() * 2 <= room).unwrap_or_default();
+        let message = cut(&message, false, room - fix.width());
+        Some(Line::from(vec![Span::styled(format!(" {message} "), theme.fg(Role::Error)), Span::styled(fix, theme.fg(Role::Text))]))
     }
 
     /// Render the query input to the frame
@@ -447,7 +460,7 @@ impl TabQueryBar {
         // and in its bottom rule the mistake in the query, or what it may say, but for a cluster tab's, whose line is an operation
         let width = usize::from(Self::inner_width(area.width));
         let hint = match (tab.kind, mistake) {
-            (TabKind::Query, Some(mistake)) => Self::mistake_line(mistake, &tab.query, width, theme),
+            (TabKind::Query, Some(mistake)) => Self::mistake_line(mistake, &tab.query, width, theme, self.fix_key.as_deref()),
             (TabKind::Query, None) => schema_hint::line::<S>(&tab.query, width, theme),
             _ => None,
         };

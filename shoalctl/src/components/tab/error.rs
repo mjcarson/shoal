@@ -14,13 +14,15 @@ use ratatui::{
     Frame,
     layout::Rect,
     style::Modifier,
+    text::Line,
     widgets::{Block, Borders, Paragraph},
 };
-use shoal::client::ShqlParseError;
+use shoal::client::{ShqlFix, ShqlParseError};
 use shoal::traits::QuerySupport;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::Tab;
+use super::grid::cut;
 use crate::theme::{Role, Theme};
 
 /// The most rows of text the error box will grow to before its message is cut short
@@ -83,6 +85,39 @@ fn truncate(message: &str, columns: usize) -> String {
     kept
 }
 
+/// A fix offered for a query, and the query it was offered for
+///
+/// It is of that text alone, so it is held to it and never put in another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offered {
+    /// The query it was offered for
+    of: String,
+    /// The rewrite of it
+    fix: ShqlFix,
+}
+
+impl Offered {
+    /// Offer a fix for a query
+    ///
+    /// # Arguments
+    ///
+    /// * `of` - The query
+    /// * `fix` - The rewrite of it
+    pub fn new(of: &str, fix: ShqlFix) -> Self {
+        Offered { of: of.to_owned(), fix }
+    }
+}
+
+/// Name a fix beside the key that puts it in the query, or as a fix where no key does so now
+///
+/// # Arguments
+///
+/// * `key` - The key, as its keymap writes it
+/// * `with` - What the fix is
+pub(super) fn fix_said(key: Option<&str>, with: &str) -> String {
+    format!("{}: {}", key.unwrap_or("fix"), sanitize(with))
+}
+
 /// An error to show under the query that produced it
 ///
 /// The span is kept apart from the message rather than formatted into it, because it is what
@@ -94,6 +129,8 @@ pub struct QueryError {
     pub message: String,
     /// The byte range of the query the message points at, if it points at one
     pub span: Option<(usize, usize)>,
+    /// The one rewrite of the query it asks for, if it asks for one
+    pub fix: Option<Offered>,
 }
 
 impl QueryError {
@@ -106,6 +143,7 @@ impl QueryError {
         QueryError {
             message: sanitize(&error.message),
             span: Some((error.start, error.end)),
+            fix: error.fix.clone().map(|fix| Offered::new(&error.input, fix)),
         }
     }
 
@@ -118,7 +156,19 @@ impl QueryError {
         QueryError {
             message: sanitize(message.as_ref()),
             span: None,
+            fix: None,
         }
+    }
+
+    /// The fix this error offers a query and the query as it would leave it, if it offers it one
+    ///
+    /// # Arguments
+    ///
+    /// * `query` - The query on screen, which is offered nothing meant for another
+    #[must_use]
+    pub fn fixed(&self, query: &str) -> Option<(&ShqlFix, String)> {
+        let offered = self.fix.as_ref().filter(|offered| offered.of == query)?;
+        offered.fix.apply(query).map(|fixed| (&offered.fix, fixed))
     }
 
     /// Get the part of a query this error can be underlined under, if any of it can be
@@ -261,16 +311,40 @@ fn message_rows(error: &QueryError, query: &str, width: u16) -> Vec<String> {
     rows
 }
 
+/// The row that shows an error's fix, if it offers the query one
+///
+/// It is the whole query as it would be, or what would be put in it where that is too long to be drawn.
+///
+/// # Arguments
+///
+/// * `error` - The error being shown
+/// * `query` - The query the error came from
+/// * `key` - The key that puts the fix in the query, if one does now
+/// * `width` - The number of columns the row has room for
+fn fix_row(error: &QueryError, query: &str, key: Option<&str>, width: u16) -> Option<String> {
+    let (fix, fixed) = error.fixed(query)?;
+    let width = usize::from(width);
+    let whole = fix_said(key, &fixed);
+    match whole.width() <= width {
+        true => Some(whole),
+        false => Some(cut(&fix_said(key, &fix.with), false, width)),
+    }
+}
+
 /// The error box component
 ///
 /// Sits between the query box and the results, and takes up no room at all until there is an
 /// error to show.
-pub struct ErrorBar;
+#[derive(Debug, Clone, Default)]
+pub struct ErrorBar {
+    /// The key that puts an error's fix in the query, where one does now
+    pub fix_key: Option<String>,
+}
 
 impl ErrorBar {
     /// Create a new error box component
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 
     /// Get the number of columns an error box has for text between its borders
@@ -301,7 +375,9 @@ impl ErrorBar {
         };
         // work out how many rows this message wraps onto between two borders
         let rows = message_rows(error, &tab.query, Self::inner_width(width));
-        rows.len() as u16 + 2
+        // and the fix under it has a row of its own, so that no message is too long for it to be seen
+        let fix = u16::from(error.fixed(&tab.query).is_some());
+        rows.len() as u16 + fix + 2
     }
 
     /// Render the error box to the frame
@@ -331,9 +407,13 @@ impl ErrorBar {
             return;
         }
         // wrap the message the same way the height was worked out
-        let rows = message_rows(error, &tab.query, Self::inner_width(area.width));
+        let width = Self::inner_width(area.width);
+        let mut lines: Vec<Line> = message_rows(error, &tab.query, width).into_iter().map(Line::from).collect();
+        // the fix is no part of what is wrong, so it is not drawn as an error
+        let fix = fix_row(error, &tab.query, self.fix_key.as_deref(), width);
+        lines.extend(fix.map(|fix| Line::styled(fix, theme.fg(Role::Text))));
         // build the box, which is the one piece of chrome that is always red
-        let message = Paragraph::new(rows.join("\n"))
+        let message = Paragraph::new(lines)
             .style(theme.fg(Role::Error))
             .block(
                 Block::default()
