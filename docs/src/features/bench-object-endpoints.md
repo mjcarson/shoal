@@ -218,7 +218,9 @@ proves the store kept what it acknowledged; the whole preload, read at the end, 
 holds what every get read.
 
 **The high water mark, not a sampler.** `VmHWM` is the most a process ever had resident, read in
-the same two ssh reads, where a sampler would be a third ssh session every second of every arm.
+the same two ssh reads, where a sampler would be a third ssh session every second of every arm. It and
+the resident memory beside it come from one read of `/proc/<pid>/status`, so the peak is never the less
+([Resolved #498](../appendix/resolved/a-peak-read-with-its-memory.md)).
 
 ## Alternatives rejected
 
@@ -332,6 +334,7 @@ result), ran every store end to end through the same driver:
 | `host_counters_parse_and_subtract` | `shoaladm/src/bench/devices.rs` | The cpu, interfaces, memory, processes or usage of two reads are misread, a bridge is counted, or a full root does not refuse an arm |
 | `a_block_device_root_resolves_to_itself` | `shoaladm/src/bench/devices.rs` | A raw volume resolves to `/dev`'s devtmpfs |
 | `processes_match_by_argv0` | `shoaladm/src/bench/devices.rs` | A program whose name is past the sixteen bytes `comm` keeps is not found |
+| `a_processs_memory_is_read_once` | `shoaladm/src/bench/devices.rs` | A process's memory and its peak come from two reads, so the peak can be under it (Resolved #498) |
 | `a_settle_is_timed_and_its_status_kept` | `shoaladm/src/bench/between.rs` | A settle command's time or status is not kept |
 | `s3_and_run_make_one_spec_digest` | `shoaladm/src/bench/s3.rs` | `bench s3` and `bench run` given the same flags make two specs |
 | `patch_and_bad_names_are_refused_by_name` | `shoaladm/src/bench/s3.rs` | A patch mix, a missing endpoint, a store named in two words, or a device on no host is accepted |

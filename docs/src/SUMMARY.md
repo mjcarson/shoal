@@ -823,6 +823,7 @@
   - [484. An order index's page reads counted](appendix/resolved/order-index-page-reads-counted.md)
   - [496. shoalctl where nothing names an inventory](appendix/resolved/shoalctl-starts-with-no-inventory.md)
   - [497. Closing the first tab](appendix/resolved/closing-the-first-tab.md)
+  - [498. A peak read with its memory](appendix/resolved/a-peak-read-with-its-memory.md)
   - [499. An open object on a task](appendix/resolved/an-open-object-on-a-task.md)
   - [500. A stale range of an open object](appendix/resolved/a-stale-range-of-an-open-object.md)
   - [501. An object with no checksum](appendix/resolved/an-object-with-no-checksum.md)
