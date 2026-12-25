@@ -44,6 +44,15 @@ settle() {
     done
     echo $(($(date +%s) - began))
 }
+# what each host's disk did, once a second: the time, then sda's line of /proc/diskstats, then what the kernel has yet to write
+if [ "$kind" = disk ]; then
+    watch='while echo "$(date +%s) $(grep -w sda /proc/diskstats) $(grep -E "^(Dirty|Writeback):" /proc/meminfo | tr -s "\n " " ")"; do sleep 1; done'
+    for host in $hosts; do
+        if [ "$host" = europa ]; then bash -c "$watch" > "$out/sda-$host.txt" & else ssh "$host" "$watch" > "$out/sda-$host.txt" & fi
+        watchers="${watchers:-} $!"
+    done
+    trap 'kill $watchers 2>/dev/null || true' EXIT
+fi
 [ -s settle.csv ] || python3 -I rows.py narrow 5000 settle.csv
 for table in narrow wide; do
     rows=$2 name=MovieByKeyword; [ $table = wide ] && rows=$3 && name=Movie
