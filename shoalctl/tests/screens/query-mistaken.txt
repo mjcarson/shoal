@@ -2,7 +2,7 @@
 []│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
 []└─┘
 [Cyan]┌[Cyan BOLD] Query [Cyan]─┐
-[Cyan]│[White]SELECT * FROM [Red UNDERLINED]Flim[White] WHERE id = # [Cyan]│
+[Cyan]│[Magenta]SELECT[White] [DarkGray]*[White] [Magenta]FROM[White] [Red UNDERLINED]Flim[White] [Magenta]WHERE[White] id [DarkGray]=[White] [LightBlue]#[White] [Cyan]│
 [Cyan]└[Red] Unknown table 'Flim' [White]─ tab: Film [Cyan]─┘
 [Magenta]┌Results─┐
 [Magenta]│[DarkGray]# │ [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [DarkGray] │ [Cyan BOLD]score[DarkGray] │ [Cyan BOLD]tagline [DarkGray] │ [Cyan BOLD]runtime[] [Magenta]│

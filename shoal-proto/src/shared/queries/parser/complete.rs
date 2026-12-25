@@ -14,6 +14,8 @@
 //!    `QuerySupport` impl for the tables and fields it knows about. It is only available with
 //!    the `shql-complete` feature since it fuzzy matches with `nucleo-matcher`.
 
+use std::ops::Range;
+
 use super::{is_ident_continue, is_ident_start};
 
 #[cfg(feature = "shql-complete")]
@@ -298,43 +300,53 @@ fn in_string_literal(head: &str) -> bool {
 
 /// Break the text before the word under the cursor into coarse tokens
 ///
+/// # Arguments
+///
+/// * `head` - The text before the word under the cursor
+pub(super) fn tokenize(head: &str) -> Vec<Token> {
+    // where each token was is only for what draws them
+    tokenize_placed(head).into_iter().map(|(token, _)| token).collect()
+}
+
+/// Break text into coarse tokens, each with the bytes of the text it was read from
+///
 /// Anything that isn't recognized is skipped rather than raising an error, since this runs
 /// against text that is still being typed.
 ///
 /// # Arguments
 ///
-/// * `head` - The text before the word under the cursor
-pub(super) fn tokenize(head: &str) -> Vec<Token> {
+/// * `head` - The text to break up
+pub(super) fn tokenize_placed(head: &str) -> Vec<(Token, Range<usize>)> {
     // build the tokens we find in this text
     let mut tokens = Vec::new();
     // step through our text a character at a time
     let mut chars = head.char_indices().peekable();
     while let Some((index, current)) = chars.next() {
-        match current {
+        let token = match current {
             // skip over any whitespace between tokens
             _ if current.is_whitespace() => continue,
             // the projection star
-            '*' => tokens.push(Token::Star),
+            '*' => Token::Star,
             // the equals sign separating a field from its value
-            '=' => tokens.push(Token::Equals),
+            '=' => Token::Equals,
             // a range operator, whose one and two character spellings both start the same way
             '<' | '>' => {
                 // swallow the `=` of `<=` and `>=` so it is not read as a second operator
                 if chars.peek().is_some_and(|(_, next)| *next == '=') {
                     chars.next();
                 }
-                tokens.push(Token::RangeOperator);
+                Token::RangeOperator
             }
             // the parens wrapping the values of an IN list
-            '(' => tokens.push(Token::OpenParen),
-            ')' => tokens.push(Token::CloseParen),
+            '(' => Token::OpenParen,
+            ')' => Token::CloseParen,
             // the brackets of a list and the braces of a map, which a write's values may be
-            '[' | '{' => tokens.push(Token::OpenNested),
-            ']' | '}' => tokens.push(Token::CloseNested),
+            '[' | '{' => Token::OpenNested,
+            ']' | '}' => Token::CloseNested,
             // the separator between the values of an IN list
-            ',' => tokens.push(Token::Comma),
+            ',' => Token::Comma,
             // the optional query terminator
-            ';' => tokens.push(Token::Semicolon),
+            ';' => Token::Semicolon,
             // a string literal, which runs until a quote that is not doubled or the end of the text
             '\'' => {
                 // consume everything up to and including the closing quote
@@ -344,7 +356,7 @@ pub(super) fn tokenize(head: &str) -> Vec<Token> {
                         break;
                     }
                 }
-                tokens.push(Token::String);
+                Token::String
             }
             // an identifier or keyword
             _ if is_ident_start(current) => {
@@ -358,7 +370,7 @@ pub(super) fn tokenize(head: &str) -> Vec<Token> {
                     end = next_index + next.len_utf8();
                     chars.next();
                 }
-                tokens.push(Token::Ident(head[index..end].to_string()));
+                Token::Ident(head[index..end].to_string())
             }
             // a numeric literal, which can't start an identifier so it must be a number
             _ => {
@@ -386,9 +398,12 @@ pub(super) fn tokenize(head: &str) -> Vec<Token> {
                     last = next;
                     chars.next();
                 }
-                tokens.push(Token::Number);
+                Token::Number
             }
-        }
+        };
+        // it ends where the next character begins
+        let end = chars.peek().map_or(head.len(), |(next, _)| *next);
+        tokens.push((token, index..end));
     }
     tokens
 }
@@ -589,61 +604,49 @@ impl WriteWalk {
     }
 }
 
-/// Work out where the cursor sits in a partially typed query
-///
-/// # Arguments
-///
-/// * `query` - The query being typed
-/// * `cursor` - The byte offset of the cursor in the query, which must be on a character boundary
-///
-/// # Examples
-///
-/// ```
-/// use shoal_proto::shared::queries::parser::{analyze, Expecting};
-///
-/// let query = "SELECT * FROM Movie WHERE ti";
-/// let context = analyze(query, query.len());
-///
-/// assert_eq!(context.expecting, Expecting::Field);
-/// assert_eq!(context.table.as_deref(), Some("Movie"));
-/// assert_eq!(context.word, "ti");
-/// ```
-pub fn analyze(query: &str, cursor: usize) -> CompletionContext {
-    // clamp the cursor so a stale cursor can never panic on a slice
-    let cursor = cursor.min(query.len());
-    // find the word we are in the middle of typing
-    let start = word_start(query, cursor);
-    // build the context we will return, which we only ever change the expectation of
-    let mut context = CompletionContext {
-        expecting: Expecting::Nothing,
-        table: None,
-        named: Vec::new(),
-        word_start: start,
-        word_end: cursor,
-        word: query[start..cursor].to_string(),
-    };
-    // a cursor inside a string literal is typing data, not anything we can complete
-    if in_string_literal(&query[..start]) {
-        return context;
-    }
-    // walk the tokens before this word to find out what the grammar expects here
-    let mut expecting = Expecting::Select;
-    let mut writing = WriteWalk::default();
-    let mut scanning = scan::ScanWalk::default();
-    for token in tokenize(&query[..start]) {
-        // take what we expected before this token so we can match on it by value
-        let current = std::mem::replace(&mut expecting, Expecting::Nothing);
-        // a write has a walk of its own past its first keyword, and so do a scan and a listing
-        let own = writing.step(&current, &token, &mut context);
-        if let Some(next) = own.or_else(|| scanning.step(&current, &token, &mut context)) {
-            expecting = next;
-            // a malformed or finished one is as final as a malformed read
-            if expecting == Expecting::Nothing {
-                break;
-            }
-            continue;
+/// How far the tokens of a statement of any kind have got
+#[derive(Debug)]
+pub(super) struct Walk {
+    /// What the grammar expects next, which is nothing once the statement is malformed or finished
+    pub(super) expecting: Expecting,
+    /// How far they have got as a write
+    writing: WriteWalk,
+    /// How far they have got as a scan or a listing
+    scanning: scan::ScanWalk,
+}
+
+impl Default for Walk {
+    /// Start before any token, where a statement begins
+    fn default() -> Self {
+        Walk {
+            expecting: Expecting::Select,
+            writing: WriteWalk::default(),
+            scanning: scan::ScanWalk::default(),
         }
-        expecting = match (current, &token) {
+    }
+}
+
+impl Walk {
+    /// Step past a token
+    ///
+    /// # Arguments
+    ///
+    /// * `token` - The token
+    /// * `context` - The context being built, whose table and named fields this keeps
+    pub(super) fn step(&mut self, token: &Token, context: &mut CompletionContext) {
+        // take what we expected before this token so we can match on it by value
+        let current = std::mem::replace(&mut self.expecting, Expecting::Nothing);
+        // there is no recovering from a malformed statement, and nothing after a finished one
+        if current == Expecting::Nothing {
+            return;
+        }
+        // a write has a walk of its own past its first keyword, and so do a scan and a listing
+        let own = self.writing.step(&current, token, context);
+        if let Some(next) = own.or_else(|| self.scanning.step(&current, token, context)) {
+            self.expecting = next;
+            return;
+        }
+        let next = match (current, token) {
             // the SELECT that starts every query
             (Expecting::Select, Token::Ident(word)) if is_keyword(word, "SELECT") => {
                 Expecting::Star
@@ -720,12 +723,57 @@ pub fn analyze(query: &str, cursor: usize) -> CompletionContext {
             _ => Expecting::Nothing,
         };
         // what follows a condition of a scan is not what follows a read's
-        expecting = scanning.settle(expecting);
+        self.expecting = self.scanning.settle(next);
+    }
+}
+
+/// Work out where the cursor sits in a partially typed query
+///
+/// # Arguments
+///
+/// * `query` - The query being typed
+/// * `cursor` - The byte offset of the cursor in the query, which must be on a character boundary
+///
+/// # Examples
+///
+/// ```
+/// use shoal_proto::shared::queries::parser::{analyze, Expecting};
+///
+/// let query = "SELECT * FROM Movie WHERE ti";
+/// let context = analyze(query, query.len());
+///
+/// assert_eq!(context.expecting, Expecting::Field);
+/// assert_eq!(context.table.as_deref(), Some("Movie"));
+/// assert_eq!(context.word, "ti");
+/// ```
+pub fn analyze(query: &str, cursor: usize) -> CompletionContext {
+    // clamp the cursor so a stale cursor can never panic on a slice
+    let cursor = cursor.min(query.len());
+    // find the word we are in the middle of typing
+    let start = word_start(query, cursor);
+    // build the context we will return, which we only ever change the expectation of
+    let mut context = CompletionContext {
+        expecting: Expecting::Nothing,
+        table: None,
+        named: Vec::new(),
+        word_start: start,
+        word_end: cursor,
+        word: query[start..cursor].to_string(),
+    };
+    // a cursor inside a string literal is typing data, not anything we can complete
+    if in_string_literal(&query[..start]) {
+        return context;
+    }
+    // walk the tokens before this word to find out what the grammar expects here
+    let mut walk = Walk::default();
+    for token in tokenize(&query[..start]) {
+        walk.step(&token, &mut context);
         // there is no recovering from a malformed query, so stop walking it
-        if expecting == Expecting::Nothing {
+        if walk.expecting == Expecting::Nothing {
             break;
         }
     }
+    let Walk { expecting, writing, .. } = walk;
     // an aggregate's table comes after it, so look for it past the cursor
     if matches!(expecting, Expecting::Scan(ExpectingScan::Argument { .. })) {
         context.table = table_after(&query[cursor..]);

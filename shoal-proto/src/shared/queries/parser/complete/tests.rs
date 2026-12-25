@@ -4,7 +4,7 @@
 //! actual table and field names is covered by the tests in the `shoal` crate, where a real
 //! database schema is available.
 
-use super::{analyze, Expecting, ExpectingScan, ExpectingWrite, OrderClause};
+use super::{analyze, tokenize_placed, Expecting, ExpectingScan, ExpectingWrite, OrderClause, Token};
 use crate::shared::queries::parser::AggregateFunction;
 
 /// Analyze a query with the cursor at the end of it
@@ -574,5 +574,32 @@ fn a_scan_with_nothing_to_offer_expects_nothing() {
         "LIST Posters; ",
     ] {
         assert_eq!(at_end(typed).expecting, Expecting::Nothing, "after '{typed}'");
+    }
+}
+
+/// Each token is kept with the bytes it was read from, and nothing but whitespace is between two
+#[test]
+fn a_token_says_where_it_was() {
+    let query = " SELECT * FROM Film\nWHERE title >= 'é''s' AND id IN (-1, 2.5e-3) ; ";
+    let placed = tokenize_placed(query);
+    let texts: Vec<&str> = placed.iter().map(|(_, span)| &query[span.clone()]).collect();
+    let expected = [
+        "SELECT", "*", "FROM", "Film", "WHERE", "title", ">=", "'é''s'", "AND", "id", "IN", "(", "-1", ",", "2.5e-3", ")", ";",
+    ];
+    assert_eq!(texts, expected);
+    // a word's bytes are the word
+    for (token, span) in &placed {
+        if let Token::Ident(word) = token {
+            assert_eq!(word, &query[span.clone()]);
+        }
+    }
+    // a string with no end runs to the end of the text, and a cut anywhere is no panic
+    for (at, _) in query.char_indices() {
+        let mut last = 0;
+        for (_, span) in tokenize_placed(&query[..at]) {
+            assert!(query[last..span.start].trim().is_empty() && span.start < span.end, "{span:?}");
+            last = span.end;
+        }
+        assert!(query[last..at].trim().is_empty(), "{at}");
     }
 }

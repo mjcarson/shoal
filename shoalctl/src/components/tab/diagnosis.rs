@@ -7,7 +7,7 @@
 //! What is held back is held to by `shoalctl/tests/diagnosis.rs`, which types a good statement of every kind and finds no mistake in any
 //! beginning of it.
 
-use shoal::shared::queries::parser::{self, AggregateFunction, ColumnRole, Need, is_ident_continue};
+use shoal::shared::queries::parser::{self, AggregateFunction, ColumnRole, KEYWORDS, Need, is_ident_continue};
 use shoal::traits::QuerySupport;
 use std::time::{Duration, Instant};
 
@@ -17,13 +17,16 @@ use super::statement::{Statement, explains, watches};
 /// How long after the last key a query is judged
 pub const PAUSE: Duration = Duration::from_millis(150);
 
-/// The words of SHQL and of shoalctl's own statements, which a word being typed may be the start of
-const KEYWORDS: [&str; 48] = [
-    "SELECT", "FROM", "WHERE", "AND", "OR", "IN", "LIMIT", "SCAN", "UNDER", "TO", "ROWS", "GROUP", "BY", "COUNT", "SUM", "MIN", "MAX",
-    "AVG", "APPROX_COUNT_DISTINCT", "DISTINCT", "INSERT", "INTO", "VALUES", "IF", "NOT", "EXISTS", "UPDATE", "SET", "DELETE", "LIST",
-    "TRUE", "FALSE", "NULL", "EXPLAIN", "WATCH", "SOURCE", "IMPORT", "LEVEL", "PAGE", "COPIES", "DEADLINE", "NODE", "ONE", "QUORUM",
-    "FOLLOWERS", "LEADERS", "ANY", "DEFAULT",
+/// The words of shoalctl's own statements, beside SHQL's
+const OWN_KEYWORDS: [&str; 15] = [
+    "EXPLAIN", "WATCH", "SOURCE", "IMPORT", "LEVEL", "PAGE", "COPIES", "DEADLINE", "NODE", "ONE", "QUORUM", "FOLLOWERS", "LEADERS", "ANY",
+    "DEFAULT",
 ];
+
+/// The words of SHQL and of shoalctl's own statements, which a word being typed may be the start of
+fn keywords() -> impl Iterator<Item = &'static str> {
+    KEYWORDS.into_iter().chain(OWN_KEYWORDS)
+}
 
 /// The mistake in a tab's query, and when it is to be looked for next
 #[derive(Debug, Clone, Default)]
@@ -125,7 +128,7 @@ fn word_at(query: &str, cursor: usize) -> (usize, &str) {
 ///
 /// * `word` - The word
 fn begins_a_keyword(word: &str) -> bool {
-    KEYWORDS.iter().any(|known| known.len() > word.len() && known.get(..word.len()).is_some_and(|start| start.eq_ignore_ascii_case(word)))
+    keywords().any(|known| known.len() > word.len() && known.get(..word.len()).is_some_and(|start| start.eq_ignore_ascii_case(word)))
 }
 
 /// Whether the word at the cursor may be the start of another: of a keyword or a name of the schema, or of what completion offers for it
@@ -170,7 +173,7 @@ fn may_go_on<S: QuerySupport>(query: &str, of: &str, cursor: usize) -> bool {
 /// * `tail` - The end of the query, from what is blamed on
 /// * `touching` - Whether the cursor is right after it, so that its last word may be the start of one
 fn ends_in_keywords(tail: &str, touching: bool) -> bool {
-    let is = |word: &str| KEYWORDS.iter().any(|known| known.eq_ignore_ascii_case(word));
+    let is = |word: &str| keywords().any(|known| known.eq_ignore_ascii_case(word));
     let (before, last) = tail.rsplit_once(char::is_whitespace).unwrap_or(("", tail));
     before.split_whitespace().all(is) && (is(last) || (touching && begins_a_keyword(last)))
 }

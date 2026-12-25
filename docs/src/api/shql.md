@@ -711,6 +711,12 @@ names, the fields it may name, and what it would be refused for leaving out. It 
 parses, so **a clause added to the grammar has to be added to `parser/hint.rs` too**. `shoalctl/tests/schema_hint.rs` holds what it says is needed to
 what the binder refuses. `shoalctl` draws it [under the query](../operations/shoalctl.md#what-a-query-may-say).
 
+`paint::<Client>(query, cursor)`, behind the same feature since 2026-12-25, says what each part of the statement is: a keyword, a value, punctuation, a name, a
+field with the roles that statement names it by, or a word where a field is expected that the table has none of
+([`Paint`](code:shoal-proto/src/shared/queries/parser/paint.rs::Paint)). It walks the statement by completion's own steps
+([`Walk`](code:shoal-proto/src/shared/queries/parser/complete.rs::Walk)), so **a clause that has its positions there is told apart here too**, and only its words
+need adding, to `KEYWORDS` in `parser/paint.rs`. `shoalctl` colours [the query box](../operations/shoalctl.md#the-query-in-colour) by it.
+
 ## Testing
 
 Stage 1 is covered by `shoal-core/src/shared/queries/parser/tests.rs` — the grammar, each

@@ -2,7 +2,7 @@
 []│[Black on Blue BOLD] ↻ ¯\_(ツ_)_/¯ [] [Black on Green BOLD] + [] │
 []└─┘
 [DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
-[DarkGray]│[White]LIST Posters [DarkGray]│
+[DarkGray]│[Magenta]LIST[White] Posters [DarkGray]│
 [DarkGray]└─┘
 [Magenta]┌Results (reading d... ↻ #t)─┐┌[Magenta BOLD]d[Magenta]─┐
 [Magenta]│[White BOLD]Posters/[DarkGray] # objects, # B[] [Magenta]││[] [Magenta]│

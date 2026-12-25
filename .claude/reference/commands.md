@@ -2534,8 +2534,11 @@ cargo test -p shoalctl --test hints
 # the line that names what a query may say (2026-12-24), held to what the binder refuses. A new statement or clause needs an arm in
 # `parser/hint.rs` and a row in `the_hint_agrees_with_the_binder`. By hand, a query typed in the example `bucket_browser`
 cargo test -p shoalctl --test schema_hint
+# the query coloured by its grammar and its fields' roles (2026-12-25), each cell read back as the theme's role it was drawn in. A new clause is coloured by
+# its position in completion's walk, and its words go in `KEYWORDS` (`parser/paint.rs`). By hand, a query typed in the example `bucket_browser`
+cargo test -p shoalctl --test highlight
 # a mistake marked as a query is typed (2026-12-24). A new statement or clause needs a row in `GOOD`, every beginning of which must be unmarked, and
-# its words in `KEYWORDS` (`tab/diagnosis.rs`). By hand, `SELECT * FROM Moive` typed in the example `bucket_browser`
+# its words in `KEYWORDS` (`parser/paint.rs`), or in `OWN_KEYWORDS` (`tab/diagnosis.rs`) for a statement of shoalctl's own. By hand, `SELECT * FROM Moive` typed in the example `bucket_browser`
 cargo test -p shoalctl --test diagnosis
 # `SCAN`, its aggregates, an ordered scan and `LIST` completed, and the menu kept shut over a statement that runs (2026-12-25). A new clause needs its
 # position in `ExpectingScan` (`parser/complete/scan.rs`) and a row in `what_is_offered_is_taken`. By hand, `sc` typed in the example `bucket_browser`

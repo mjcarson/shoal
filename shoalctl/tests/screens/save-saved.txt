@@ -2,7 +2,7 @@
 []│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
 []└─┘
 [Cyan]┌[Cyan BOLD] Query [Cyan]─┐
-[Cyan]│[White]SCAN Film LIMIT # [Cyan]│
+[Cyan]│[Magenta]SCAN[White] Film [Magenta]LIMIT[White] [LightBlue]#[White] [Cyan]│
 [Cyan]└ [Cyan BOLD]Film[DarkGray] · filter [Green]title[DarkGray] String[Cyan] ─┘
 [Cyan]┌ Save to the project's queries ─┐
 [Cyan]│[DarkGray]name: []all [Cyan]│

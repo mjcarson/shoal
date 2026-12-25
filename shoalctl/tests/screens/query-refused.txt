@@ -2,8 +2,8 @@
 []│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
 []└─┘
 [Cyan]┌[Cyan BOLD] Query [Cyan]─┐
-[Cyan]│[White]SELECT * FROM Film [Cyan]│
-[Cyan]│[White]WHERE [Red UNDERLINED]titel[White] = 'Heat' [Cyan]│
+[Cyan]│[Magenta]SELECT[White] [DarkGray]*[White] [Magenta]FROM[White] Film [Cyan]│
+[Cyan]│[Magenta]WHERE[White] [Red UNDERLINED]titel[White] [DarkGray]=[White] [LightBlue]'Heat'[White] [Cyan]│
 [Cyan]└ [Cyan BOLD]Film[DarkGray] · [Yellow]needs id[DarkGray] · partition [Yellow]id[DarkGray] u# · filter [Green]title[DarkGray] String[Cyan] ─┘
 [Red]┌[Red BOLD] Error [Red]─┐
 [Red]│Unknown field 'titel'. Valid fields are: ["id", "title"] │

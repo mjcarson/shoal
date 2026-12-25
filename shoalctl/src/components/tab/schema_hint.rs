@@ -5,11 +5,12 @@
 
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use shoal::shared::queries::parser::{self, ColumnRole, HintField, SchemaHint};
+use shoal::shared::queries::parser::{self, HintField, SchemaHint};
 use shoal::traits::QuerySupport;
 use unicode_width::UnicodeWidthStr;
 
 use super::grid::cut;
+use super::highlight::role_of;
 use super::statement::{explains, watches};
 use crate::theme::{Role, Theme};
 
@@ -49,14 +50,8 @@ fn label(field: &HintField) -> String {
 ///
 /// * `field` - The field
 fn colour(field: &HintField) -> Role {
-    match field.roles.first() {
-        // one that is named already has nothing left to say
-        _ if field.named => Role::Muted,
-        Some(ColumnRole::Partition | ColumnRole::Place) => Role::PartitionKey,
-        Some(ColumnRole::Sort | ColumnRole::Order { .. }) => Role::SortKey,
-        Some(ColumnRole::Filter) => Role::Filter,
-        _ => Role::Text,
-    }
+    // one that is named already has nothing left to say, and any other is drawn as it would be in the query
+    if field.named { Role::Muted } else { role_of(&field.roles) }
 }
 
 /// What a statement still needs, the rest counted past the first few

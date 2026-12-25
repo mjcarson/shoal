@@ -2,7 +2,7 @@
 []│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
 []└─┘
 [Cyan]┌[Cyan BOLD] Query [Cyan]─┐
-[Cyan]│[White]EXPLAIN SELECT * FROM Film WHERE id = # [Cyan]│
+[Cyan]│[Magenta]EXPLAIN[White] [Magenta]SELECT[White] [DarkGray]*[White] [Magenta]FROM[White] Film [Magenta]WHERE[White] [Yellow]id[White] [DarkGray]=[White] [LightBlue]#[White] [Cyan]│
 [Cyan]└ [Cyan BOLD]Film[DarkGray] · partition id u# · filter [Green]title[DarkGray] String[Cyan] ─┘
 [Magenta]┌Results─┐
 [Magenta]│[White]SELECT * FROM Film WHERE id = # [Magenta]│

@@ -195,6 +195,8 @@ mod complete;
 mod fix;
 #[cfg(feature = "shql-complete")]
 mod hint;
+#[cfg(feature = "shql-complete")]
+mod paint;
 mod write;
 
 #[cfg(test)]
@@ -214,6 +216,8 @@ pub use write::{
 pub use complete::{suggest, Completions, Suggestion, SuggestionKind};
 #[cfg(feature = "shql-complete")]
 pub use hint::{schema_hint, HintField, Need, SchemaHint};
+#[cfg(feature = "shql-complete")]
+pub use paint::{paint, Paint, Painted, KEYWORDS};
 
 /// One literal in a where clause, and the span it occupied in the query
 #[derive(Debug, Clone)]

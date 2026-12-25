@@ -107,17 +107,17 @@ impl Palette {
         let of = |role: Role| match role {
             Role::Background | Role::OnCursor | Role::OnBadge => background,
             Role::Text => text,
-            Role::Muted | Role::OverlayBorder | Role::Null => muted,
+            Role::Muted | Role::OverlayBorder | Role::Null | Role::Punctuation => muted,
             Role::Border => legible(rgb(self.border), text, background, SEEN),
             Role::Overlay => rgb(self.overlay),
             Role::Chosen | Role::OtherTab => rgb(self.chosen),
             Role::Selection => selection,
             Role::OnSelection => legible(muted, text, selection, SEEN),
-            Role::Error | Role::Refused => red,
+            Role::Error | Role::Refused | Role::Unknown => red,
             Role::Success | Role::InsertMode | Role::NewTab | Role::Changed | Role::Trail | Role::Characters | Role::JsonText | Role::Filter => green,
             Role::Match | Role::Keys | Role::Warning | Role::Typed | Role::Staged | Role::Marked | Role::JsonNumber | Role::PartitionKey => yellow,
-            Role::NormalMode | Role::ActiveTab | Role::Directory => blue,
-            Role::Setting | Role::Differs | Role::JsonLiteral | Role::Writes => magenta,
+            Role::NormalMode | Role::ActiveTab | Role::Directory | Role::Value => blue,
+            Role::Setting | Role::Differs | Role::JsonLiteral | Role::Writes | Role::Keyword => magenta,
             Role::Focus | Role::Header | Role::Cursor | Role::Transfer | Role::Bar | Role::JsonKey | Role::SortKey => cyan,
         };
         // the terminal's black is what is drawn on the others, as the background is here
@@ -374,6 +374,20 @@ mod tests {
                 (Role::Focus, Role::Border),
             ] {
                 assert_ne!(theme.colour(one), theme.colour(other), "{} and {} in {}", one.name(), other.name(), builtin.name());
+            }
+        }
+    }
+
+    /// The parts of a query are told from each other, and none of them is taken for another role a field may have
+    #[test]
+    fn the_parts_of_a_query_are_told_apart() {
+        let parts = [Role::Keyword, Role::Value, Role::Unknown, Role::PartitionKey, Role::SortKey, Role::Filter, Role::Text, Role::Punctuation];
+        for builtin in Builtin::ALL {
+            let theme = builtin.theme();
+            for (at, one) in parts.into_iter().enumerate() {
+                for other in &parts[at + 1..] {
+                    assert_ne!(theme.colour(one), theme.colour(*other), "{} and {} in {}", one.name(), other.name(), builtin.name());
+                }
             }
         }
     }

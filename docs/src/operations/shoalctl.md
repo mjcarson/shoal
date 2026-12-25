@@ -440,7 +440,9 @@ With `theme: prod` in the entry of `inventories` for a cluster, that cluster alo
 | `marked`, `directory`, `characters` | A marked object, a directory of a bucket, and the characters beside an object's bytes |
 | `bar` | The bars of a histogram |
 | `json_key`, `json_text`, `json_number`, `json_literal` | The parts of a JSON object's preview |
-| `partition_key`, `sort_key`, `filter` | Nothing yet |
+| `partition_key`, `sort_key`, `filter` | ~~Nothing yet~~ A field by its role, [in the query](#the-query-in-colour) and in [the line under it](#what-a-query-may-say) |
+| `keyword`, `value`, `punctuation` | The words of SHQL in a query, its literals, and its operators, brackets and separators |
+| `unknown` | A word in a query where a field is to be named, that the table has no field of |
 
 ## What a tab is running
 
@@ -1361,6 +1363,32 @@ is why what is needed comes first.
 - Fields that do not fit are left out from the end, and `+3` says three were. Past three needs the rest are counted the same way.
 - An `EXPLAIN` or a `WATCH` is hinted by the statement it is of. A `LIST`, a `SOURCE`, a `SET`, an import and an operation in the cluster tab have no hint.
 - `GROUP BY` and `COUNT(<field>)` take fields of any role, or of none, that the line does not name.
+
+### The query in colour
+
+Since 2026-12-25 each word of a query is drawn as what it is, and each field in its role's colour, so a `WHERE` that names no partition key looks it:
+
+| Part | Theme role | In `dark` |
+| --- | --- | --- |
+| A word of SHQL, or an aggregate's name | `keyword` | Magenta |
+| A string, a number, `true`, `false` or `null` | `value` | Light blue |
+| An operator, a bracket, a separator, `*` | `punctuation` | Dark grey |
+| A field of the partition key, or one that places a declared order | `partition_key` | Yellow |
+| A field of the sort key, or one that orders a declared order | `sort_key` | Cyan |
+| A filter field | `filter` | Green |
+| A word where a field is expected that the table has no field of | `unknown` | Red |
+| A table, a projection, a bucket, and a field of no such role | `text` | White |
+
+What a word is is [`paint`](code:shoal-proto/src/shared/queries/parser/paint.rs::paint)'s to say, by where [completion](#autocompletion)'s walk of the
+grammar has got to, from the client's own schema and with nothing sent. [`painted`](code:shoalctl/src/components/tab/highlight.rs::painted) gives each its role of the [theme](#themes).
+
+- **A field has the role that statement names it by**, as in the line under the query. `SCAN Movie WHERE id = 1` draws `id` as plain text, since a scan finds no row by its key.
+- **A field half typed is plain** while the cursor is at its end and it begins a field's name, and unknown once the cursor leaves it.
+- A word is what its place makes it, so a field named `count` is a field.
+- Past a mistake the grammar says nothing, so only keywords, values and the table's own fields are told apart there. No field is unknown of a table there is none of.
+- What [an error](#how-an-error-is-shown) or [a mistake](#a-mistake-marked-as-it-is-typed) points at is red and underlined over its colour.
+- The statement of an `EXPLAIN` or a `WATCH` is coloured too. Of a `SET`, a `SOURCE` and an `IMPORT` only the first word is, and nothing of the cluster tab's line.
+- With no colour to draw in, keywords are bold.
 
 ## Writing queries
 
@@ -2722,7 +2750,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `hints.rs`, 10, `schema_hint.rs`, 8, `diagnosis.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 27, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `hints.rs`, 10, `schema_hint.rs`, 8, `highlight.rs`, 9, `diagnosis.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 27, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes

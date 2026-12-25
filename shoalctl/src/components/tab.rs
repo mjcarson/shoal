@@ -66,6 +66,7 @@ mod error;
 mod export;
 mod form;
 mod grid;
+mod highlight;
 mod histogram;
 mod history_search;
 mod key_list;

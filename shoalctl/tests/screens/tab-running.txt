@@ -2,7 +2,7 @@
 []│[Black on Blue BOLD] ↻ ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
 []└─┘
 [Cyan]┌[Cyan BOLD] Query [Cyan]─┐
-[Cyan]│[White]SCAN Book LIMIT # [Cyan]│
+[Cyan]│[Magenta]SCAN[White] Book [Magenta]LIMIT[White] [LightBlue]#[White] [Cyan]│
 [Cyan]└ [Cyan BOLD]Book[DarkGray] · filter [Green]title[DarkGray] String, [Green]note[DarkGray] String?[Cyan] ─┘
 [Magenta]┌Results (scanning Book... ↻ #t)─┐
 [Magenta]│[White]scanning Book... [Magenta]│
