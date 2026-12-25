@@ -39,7 +39,7 @@ impl HelpOverlay {
     pub fn render(&self, frame: &mut Frame, area: Rect) {
         // Define the overlay size
         let overlay_width = 28u16;
-        let overlay_height = 14u16;
+        let overlay_height = 15u16;
 
         // Calculate position in bottom right corner with some padding
         let x = area.width.saturating_sub(overlay_width + 2);
@@ -93,6 +93,15 @@ impl HelpOverlay {
                         .add_modifier(Modifier::BOLD),
                 ),
                 Span::raw(" - cluster tab"),
+            ]),
+            Line::from(vec![
+                Span::styled(
+                    "l",
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" - latency level"),
             ]),
             Line::from(""),
             Line::from(Span::styled(

@@ -36,6 +36,7 @@ use shoal_channel::KeptReceiver;
 use shoal_proto::client::Errors;
 use shoal_proto::shared::checksum;
 use shoal_proto::shared::identity::{BucketId, TableId};
+use shoal_proto::shared::levels::LatencyLevel;
 use shoal_proto::shared::objects::{path_key, Attributes, BucketRows, ObjectOps};
 use shoal_proto::shared::protocol::error::ErrorCode;
 use shoal_proto::shared::protocol::object::{
@@ -170,6 +171,8 @@ pub struct Objects<'a, S: QuerySupport> {
     ops: Option<&'static dyn ObjectOps<S>>,
     /// How long an operation is retried under its identity
     retry: Duration,
+    /// The latency level every operation asks for, or an object operation's default, Standard (F173)
+    latency: Option<LatencyLevel>,
 }
 
 impl<S: QuerySupport> Clone for Objects<'_, S> {
@@ -228,6 +231,7 @@ impl<S: QuerySupport> Shoal<S> {
             bucket,
             ops: S::object_queries(bucket),
             retry: DEFAULT_OBJECT_RETRY,
+            latency: None,
         }
     }
 }
@@ -283,6 +287,21 @@ impl<'a, S: QuerySupport> Objects<'a, S> {
     #[must_use]
     pub fn retry(mut self, retry: Duration) -> Self {
         self.retry = retry;
+        self
+    }
+
+    /// Ask for every operation through this handle at a latency level rather than an object's default, Standard
+    ///
+    /// Named only to a node whose hello ack said it reads levels; a node built before them is asked at the
+    /// default, since it would refuse the operation's flag. Critical needs the `critical` grant on the bucket, and
+    /// is refused by name without it ([F173](../../../../docs/src/features/latency-levels-on-the-wire.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The level
+    #[must_use]
+    pub fn latency(mut self, level: LatencyLevel) -> Self {
+        self.latency = Some(level);
         self
     }
 
@@ -686,8 +705,15 @@ impl<'a, S: QuerySupport> Objects<'a, S> {
             // them, which keeps its window through the idles between operations (F112)
             conn.shared.carry_objects(client.object_congestion.as_deref());
             let max = client.peer_max_frame_bytes();
+            // its latency level said only to a node whose ack said it reads levels: one built before them
+            // refuses any flag on an operation's head but STREAMED and ends the connection (F173)
+            let latency = super::scans::leveled(self.latency.or(op.latency), conn.levels);
             // the operation's frame, then a put's bytes in data frames, all on this connection
-            let head = op.encode(max)?;
+            let head = if latency == op.latency {
+                op.encode(max)?
+            } else {
+                ObjectOp { latency, ..op.clone() }.encode(max)?
+            };
             // each frame written within the bound, or the attempt stalled on a connection its server
             // stopped reading, which is discarded (item 308)
             match tokio::time::timeout(bound, conn.shared.write(&mut [IoSlice::new(&head)])).await {

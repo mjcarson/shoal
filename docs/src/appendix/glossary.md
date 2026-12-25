@@ -452,6 +452,15 @@ content type) and none of its bytes, in chunks of their own kind; every live obj
 bucket's `scan` grant, at `Quorum` unless asked ([F158](../features/bucket-listing-on-the-shard.md),
 [F159](../features/client-listing.md)). Asked by `client.bucket::<M>().list()` or SHQL's `LIST`, behind wire 21.
 
+**Latency level** — How urgent a request says it is: `Critical`, `Standard` or `Bulk` (`LatencyLevel`), in two of its
+frame header's flags, `00` for its kind's default: Standard for a bundle, an object operation and an ordered scan, Bulk
+for a whole scan, a listing and an aggregate. Critical needs the `critical` **privilege**. Named by
+`SendOptions::latency`, `client.at(..)`, a builder's `.latency(..)` or SHQL's `AT <level>`; a scan page or an object
+operation carries one only to a node whose hello ack set `READS_LATENCY_LEVELS`
+([F173](../features/latency-levels-on-the-wire.md)). Distinct from a read's **level** (`ReadLevel`), which says what state
+a read is served from. Carried and judged since F173; honoured by M40's later steps
+([W43](../future-work/scans/latency-levels.md)).
+
 **Loaded** — A partition state: fully deserialized in memory, tagged with the generation it
 was last modified in.
 
@@ -521,7 +530,9 @@ connection sends to the principal's **grants**. See [F12](../features/authentica
 (an insert, an update, a delete, conditional or not), or both; neither implies the other. Two bits
 in memory, a list of names in a file and on the control lane. See
 [F77](../features/authorization.md). Since [F140](../features/scan-frames.md) a third,
-`scan`, a table read whole a page at a time, which `read` never implies and `all` includes.
+`scan`, a table read whole a page at a time, which `read` never implies and `all` includes. Since
+[F173](../features/latency-levels-on-the-wire.md) a fourth, `critical`, a request at the Critical **latency level**,
+granted by name alone and never part of `all`.
 
 **Partition** — The unit of storage, caching, eviction, and IO, addressed by a `u64` partition
 key. A sorted partition holds a `BTreeMap` of rows; an unsorted partition holds exactly one

@@ -60,6 +60,9 @@ use shoal_proto::shared::aggregates::{AggregateKind, AggregateTerm, Aggregates, 
 use shoal_proto::shared::partitions::{PartitionValidator, PartitionedRow, PARTITION_LAYOUT};
 use shoal_proto::shared::placement::{tablet_of, TABLET_BITS, TABLET_COUNT};
 use shoal_proto::shared::protocol::error::ErrorCode;
+use shoal_proto::client::ShqlParseError;
+use shoal_proto::shared::levels::LatencyLevel;
+use shoal_proto::shared::queries::parser::{latency_prefix, within};
 use shoal_proto::shared::protocol::read::{ReadLevel, SessionToken};
 use shoal_proto::shared::listing::{listing_fingerprint, ListedObject};
 use shoal_proto::shared::ordered::OrderedSpec;
@@ -281,7 +284,7 @@ impl AskFront {
     ///
     /// No connection with room within the page's wait, a connection not granted scans, or a frame
     /// that could not be written.
-    async fn write(self, page: ScanPage, wait: Duration) -> Result<Written, Errors> {
+    async fn write(self, mut page: ScanPage, wait: Duration) -> Result<Written, Errors> {
         let mut id = page.page;
         // what an ask given up at its wait is refused as: nothing of it was handed on
         let stalled = |during: &str| Errors::Server {
@@ -361,6 +364,9 @@ impl AskFront {
             armed: true,
             left,
         };
+        // its latency level said only to a node whose ack said it reads levels: one built before them refuses
+        // any flag on a page's head and ends the connection, so it is asked at the page's default (F173)
+        page.latency = leveled(page.latency, conn.levels);
         // the frame in two parts, its head and the scan's own spec after it, which is never copied into
         // the head's buffer (O176)
         let head = page.encode_head(self.peer_max_frame_bytes.load(std::sync::atomic::Ordering::Relaxed))?;
@@ -398,6 +404,45 @@ impl AskFront {
 
 /// Aborts a task when dropped
 struct AbortOnDrop(tokio::task::AbortHandle);
+
+/// Split the `AT <level>` a SHQL statement may open with from the statement, and parse the rest, a refusal of it
+/// pointing into the whole statement ([F173](../../../../docs/src/features/latency-levels-on-the-wire.md))
+///
+/// # Arguments
+///
+/// * `query` - The statement, with or without a level before it
+/// * `parse` - What parses the statement after it
+///
+/// # Errors
+///
+/// An `AT` naming no level, or a statement after it that does not parse.
+pub(crate) fn leveled_statement<T>(
+    query: &str,
+    parse: impl FnOnce(&str) -> Result<T, ShqlParseError>,
+) -> Result<(Option<LatencyLevel>, T), ShqlParseError> {
+    // the level, then the statement it names, every refusal of which is moved past the prefix
+    let (latency, rest) = latency_prefix(query)?;
+    let parsed = parse(rest).map_err(|error| within(error, query, rest))?;
+    Ok((latency, parsed))
+}
+
+/// The latency level a page or an operation names down a connection: its own where the connection's node said it
+/// reads levels, and none, its kind's default, where it did not
+/// ([F173](../../../../docs/src/features/latency-levels-on-the-wire.md))
+///
+/// # Arguments
+///
+/// * `latency` - The level it asks for, if any
+/// * `levels` - Whether the connection's hello ack said its node reads levels
+#[must_use]
+pub(crate) const fn leveled(latency: Option<LatencyLevel>, levels: bool) -> Option<LatencyLevel> {
+    // a node that never said it reads levels is sent the bits it reads as no level at all
+    if levels {
+        latency
+    } else {
+        None
+    }
+}
 
 impl Drop for AbortOnDrop {
     /// Abort the task, which does nothing to one already done
@@ -509,6 +554,9 @@ pub struct ScanBuilder<'a, S: QuerySupport, T> {
     what: ScanOf<T>,
     /// The level its pages are read at, or the table's policy
     level: Option<ReadLevel>,
+    /// The latency level its pages ask for, or its kind's default: Bulk for a whole scan, a listing or an
+    /// aggregate, Standard for an ordered scan; never part of its identity nor its token (F173)
+    pub(crate) latency: Option<LatencyLevel>,
     /// The rows a page may hand out, or zero for a page's default
     rows: u32,
     /// The bytes a page's answer may reach, or zero for a page's default
@@ -821,6 +869,8 @@ pub struct Scan<'a, S: QuerySupport, T> {
     spec: Bytes,
     /// An aggregate's terms, as every page of one carries them; none for a scan of rows (F156)
     terms: Arc<Vec<AggregateTerm>>,
+    /// The latency level its pages ask for, if it named one, which a page's connection may leave unsaid (F173)
+    latency: Option<LatencyLevel>,
     /// The rows a page may hand out, the bytes its answer may reach and the bytes it may read
     bounds: (u32, u32, u32),
     /// The streams with no page in flight
@@ -1137,7 +1187,9 @@ impl<S: QuerySupport> Shoal<S> {
     ///
     /// A statement that does not parse, or names a bucket this client's schema does not declare.
     pub fn list_text(&self, query: &str) -> Result<ScanBuilder<'_, S, Vec<String>>, Errors> {
-        Ok(self.list_shql(ShqlList::parse::<S>(query)?))
+        // a level the statement names before itself, as `AT BULK LIST ..` (F173)
+        let (latency, list) = leveled_statement(query, ShqlList::parse::<S>)?;
+        Ok(self.list_shql(list).latency_of(latency))
     }
 
     /// Scan a table by a statement parsed from SHQL, each row handed out as its values
@@ -1178,14 +1230,15 @@ impl<S: QuerySupport> Shoal<S> {
     ///
     /// A statement that is not a well formed scan of one of the schema's tables.
     pub fn scan_text(&self, query: &str) -> Result<ScanBuilder<'_, S, Vec<String>>, Errors> {
-        let scan = S::parse_scan(query)?;
+        // a level the statement names before itself, as `AT BULK SCAN ..` (F173)
+        let (latency, scan) = leveled_statement(query, S::parse_scan)?;
         // an aggregate's statement is asked by `aggregate_text` (F156)
         if scan.aggregate.is_some() {
             return Err(Errors::Config(
                 "a SCAN of aggregates hands out a total, not rows: ask it with aggregate_text".to_owned(),
             ));
         }
-        Ok(self.scan_shql(scan))
+        Ok(self.scan_shql(scan).latency_of(latency))
     }
 
     /// Aggregate a table by a statement parsed from SHQL: `SCAN COUNT(*), SUM(f) ... FROM <table>`, a
@@ -1229,7 +1282,9 @@ impl<S: QuerySupport> Shoal<S> {
     ///
     /// A statement that is not a well formed aggregate of one of the schema's tables.
     pub fn aggregate_text(&self, query: &str) -> Result<ScanBuilder<'_, S, Partial>, Errors> {
-        Ok(self.aggregate_shql(S::parse_scan(query)?))
+        // a level the statement names before itself, as `AT CRITICAL SCAN COUNT(*) ..` (F173)
+        let (latency, scan) = leveled_statement(query, S::parse_scan)?;
+        Ok(self.aggregate_shql(scan).latency_of(latency))
     }
 
     /// A scan about to be started, with every setting at its default
@@ -1242,6 +1297,7 @@ impl<S: QuerySupport> Shoal<S> {
             client: self,
             what,
             level: None,
+            latency: None,
             rows: 0,
             answer_bytes: 0,
             work: 0,
@@ -1355,6 +1411,38 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
         self
     }
 
+    /// Ask for every page at a latency level rather than its kind's default, Bulk for a whole scan, a listing or
+    /// an aggregate
+    ///
+    /// A level is named only to a node whose hello ack said it reads levels; a node built before them is asked at
+    /// the default, since it would refuse the page's flag. Critical needs the `critical` grant on the table, or
+    /// on the bucket a listing reads, and is refused by name without it. It is no part of the scan's identity, so
+    /// a scan resumed from a token may name another
+    /// ([F173](../../../../docs/src/features/latency-levels-on-the-wire.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The level
+    #[must_use]
+    pub fn latency(mut self, level: LatencyLevel) -> Self {
+        self.latency = Some(level);
+        self
+    }
+
+    /// Ask at the level a statement named, if it named one, and as before if not (F173)
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The level the statement named
+    #[must_use]
+    pub(crate) fn latency_of(mut self, level: Option<LatencyLevel>) -> Self {
+        // a statement that named none leaves whatever was set
+        if level.is_some() {
+            self.latency = level;
+        }
+        self
+    }
+
     /// Bound each page: the rows it may hand out, the bytes its answer may reach and the bytes it
     /// may read, each a page's default when zero
     ///
@@ -1436,6 +1524,7 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
                     client: self.client,
                     what: self.what.clone(),
                     level: self.level,
+                    latency: self.latency,
                     rows: self.rows,
                     answer_bytes: self.answer_bytes,
                     work: self.work,
@@ -1657,6 +1746,7 @@ impl<'a, S: QuerySupport, T> ScanBuilder<'a, S, T> {
                 (self.rows, self.answer_bytes, self.work)
             },
             identity,
+            latency: self.latency,
             // the scan's one buffer of it, which every page shares (O176)
             spec: Bytes::from(spec),
             terms: Arc::new(self.what.terms.clone().unwrap_or_default()),
@@ -2058,6 +2148,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             layout: self.identity.layout,
             kind: self.identity.kind,
             level: self.identity.level,
+            latency: self.latency,
             body: self.identity.body,
             // truncation cannot happen: the tablet bits are twelve
             #[allow(clippy::cast_possible_truncation)]
@@ -2107,6 +2198,7 @@ impl<'a, S: QuerySupport + Sync, T> Scan<'a, S, T> {
             layout: self.identity.layout,
             kind: self.identity.kind,
             level: self.identity.level,
+            latency: self.latency,
             body: self.identity.body,
             // truncation cannot happen: the tablet bits are twelve
             #[allow(clippy::cast_possible_truncation)]
@@ -2677,4 +2769,47 @@ async fn ask_on<S: QuerySupport>(
     client.channel_map.pin().remove(&id);
     let _ = client.channel_queue_tx.send((tx, rx)).await;
     outcome
+}
+
+#[cfg(test)]
+mod level_tests {
+    //! What a scan's page and an object's operation say of their latency level down a connection (F173)
+
+    use super::{leveled, leveled_statement};
+    use shoal_proto::shared::levels::LatencyLevel;
+
+    /// A page or an operation names its level only down a connection whose node said it reads levels, and goes at
+    /// its kind's default down any other, since a node built before levels refuses a flag on their heads
+    #[test]
+    fn a_level_is_named_only_to_a_node_that_reads_levels() {
+        for level in LatencyLevel::ALL {
+            assert_eq!(leveled(Some(level), true), Some(level));
+            assert_eq!(leveled(Some(level), false), None, "{level} named to a node that never said it reads levels");
+        }
+        assert_eq!(leveled(None, true), None);
+        assert_eq!(leveled(None, false), None);
+    }
+
+    /// A statement's `AT <level>` is split off before it is parsed, and a refusal of the rest points into the whole
+    /// statement, past the prefix
+    #[test]
+    fn a_statements_level_is_split_off_and_its_refusals_point_past_it() {
+        // the level, and the statement after it as the parser was handed it
+        let (level, rest) = leveled_statement("AT bulk LIST Posters", |rest| Ok(rest.trim().to_owned())).unwrap();
+        assert_eq!(level, Some(LatencyLevel::Bulk));
+        assert_eq!(rest, "LIST Posters");
+        // no level, and the whole statement
+        let (level, rest) = leveled_statement("LIST Posters", |rest| Ok(rest.to_owned())).unwrap();
+        assert_eq!((level, rest.as_str()), (None, "LIST Posters"));
+        // a refusal at the statement's first byte lands just past the prefix
+        let query = "AT CRITICAL SCAN Nope";
+        let error = leveled_statement::<()>(query, |rest| {
+            Err(shoal_proto::client::ShqlParseError::new("no such table", 0, rest.len(), rest))
+        })
+        .unwrap_err();
+        assert_eq!(error.input, query);
+        assert_eq!((error.start, error.end), ("AT CRITICAL".len(), query.len()));
+        // and an AT naming no level is refused before anything is parsed
+        assert!(leveled_statement("AT once SCAN Movie", |_| -> Result<(), _> { panic!("parsed past a bad level") }).is_err());
+    }
 }

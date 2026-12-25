@@ -7,16 +7,17 @@ docs: ["../latency-levels.md", "../milestones.md#m40-latency-levels-a-request-na
 nodes:
   - id: "m40-wire"
     title: "A request's level on the wire and in the client"
-    docs: ["../latency-levels.md#on-the-wire"]
+    status: "done"
+    docs: ["../latency-levels.md#on-the-wire", "../../../features/latency-levels-on-the-wire.md"]
     description:
       why: "No request can say how urgent it is: every query reaches a shard at one priority and every scan at its pace."
-      what: "A request frame carries its level in two of its flag bits, which a peer round trips, the client's builders, SHQL and shoalctl name it, a forward and a gather carry it, and Critical is a privilege `critical` granted by name alone, which `read`, `write` and `all` never imply; a level past its principal's grant is refused by name."
-      details: "Q63 (2026-12-25, `docs/src/future-work/scans/contract.md`): three levels; `critical` a fourth privilege on a table or a bucket, never in `all`, unlike Q39's `scan`; a level past its grant refused by name, never lowered."
+      what: "A request's level rides header flags 9 and 10, a page's or an object operation's only to a node whose hello ack says it reads levels; `.latency`, `client.at`, SHQL's `AT` and shoalctl name it; Critical needs `critical`, never in `all`, committed past wire 30; a level past its grant is refused by name."
+      details: "Q63 (2026-12-25, `docs/src/future-work/scans/contract.md`): three levels; `critical` a fourth privilege on a table or a bucket, never in `all`, unlike Q39's `scan`; a level past its grant refused by name, never lowered. Built as F173 (2026-12-25), with three changes from W43 decided with the user: a page or an operation names its level only where the ack set `READS_LATENCY_LEVELS`, since a build before levels refuses a flag on either and ends the connection; the client's name is `.latency(LatencyLevel)`, since `.level(..)` is a scan's read level; wire 30 (`LEVELS_WIRE_VERSION`) gates committing `critical`. A forward carries the level in its preamble's byte 33. `At` has no `exists` (todos). Nothing honours a level yet."
     acceptance:
-      - unit: "A frame's level round trips through a peer that does not know its bits"
-      - integration: "A node built before levels answers a request naming one at its kind's default"
-      - integration: "A request naming Critical without its grant is refused by name"
-      - unit: "`all` is read, write and scan, never `critical`"
+      - unit: { text: "A frame's level round trips through a peer that does not know its bits", test: "shoal-proto/src/shared/protocol/tests.rs::a_frames_level_round_trips_through_a_peer_that_does_not_know_its_bits", status: met }
+      - integration: { text: "A node built before levels answers a request naming one at its kind's default", test: "shoal/tests/cluster_fixture.rs::a_node_before_levels_runs_a_named_one_at_its_default", status: met }
+      - integration: { text: "A request naming Critical without its grant is refused by name", test: "shoal/tests/authorization.rs::a_critical_request_without_its_grant_is_refused", status: met }
+      - unit: { text: "`all` is read, write and scan, never `critical`", test: "shoal-proto/src/shared/grants.rs::all_never_includes_critical", status: met }
   - id: "m40-shard"
     title: "A shard's loop and its tasks by level"
     needs: ["m40-wire"]

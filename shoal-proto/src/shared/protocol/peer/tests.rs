@@ -2,6 +2,7 @@
 
 use super::super::read::{ReadLevel, SessionToken};
 use super::super::trace::TraceContext;
+use crate::shared::levels::LatencyLevel;
 use super::super::{
     Header, MessageType, ProtocolError, HEADER_LEN, MIN_PEER_VERSION, PROTOCOL_VERSION,
 };
@@ -419,6 +420,7 @@ fn a_forward_round_trips() {
         attempt: 99,
         base_index: 7,
         hops: 0,
+        level: Some(LatencyLevel::Bulk),
         remaining_ms: 5000,
         entries: 2,
         entries_len: bytes.len() as u32,
@@ -428,6 +430,53 @@ fn a_forward_round_trips() {
     let decoded = ForwardPreamble::decode(&preamble.encode(), body_len).unwrap();
     assert_eq!(decoded, preamble);
     assert_eq!(decoded.bundle_len(body_len), 100);
+}
+
+/// A forward's latency level round trips in its preamble, every level and none, and a preamble written by a build
+/// before levels, whose byte is zero, names none, so its bundle runs at its kind's default (F173)
+#[test]
+fn a_forwards_level_round_trips_and_an_older_preamble_names_none() {
+    let entries = some_entries();
+    let bytes = encode_entries(&entries).unwrap();
+    let body_len = FORWARD_PREAMBLE_LEN + bytes.len() + 8;
+    // every level the origin may admit a bundle at, and none
+    for level in LatencyLevel::ALL.map(Some).into_iter().chain([None]) {
+        let preamble = ForwardPreamble {
+            bundle: [5; 16],
+            attempt: 1,
+            base_index: 0,
+            hops: 0,
+            level,
+            remaining_ms: 100,
+            entries: 2,
+            entries_len: bytes.len() as u32,
+        };
+        let decoded = ForwardPreamble::decode(&preamble.encode(), body_len).unwrap();
+        assert_eq!(decoded.level, level, "a forward at {level:?}");
+        assert_eq!(decoded, preamble);
+    }
+    // a build before levels wrote every reserved byte as zero, and its forward names no level
+    let mut older = ForwardPreamble {
+        bundle: [5; 16],
+        attempt: 1,
+        base_index: 0,
+        hops: 0,
+        level: Some(LatencyLevel::Critical),
+        remaining_ms: 100,
+        entries: 2,
+        entries_len: bytes.len() as u32,
+    }
+    .encode();
+    older[33] = 0;
+    assert_eq!(ForwardPreamble::decode(&older, body_len).unwrap().level, None);
+    // and every other field of a forward reads the same whatever its level, which is all a build before levels reads
+    let mut leveled = older;
+    leveled[33] = LatencyLevel::as_byte(Some(LatencyLevel::Bulk));
+    let (plain, named) = (
+        ForwardPreamble::decode(&older, body_len).unwrap(),
+        ForwardPreamble::decode(&leveled, body_len).unwrap(),
+    );
+    assert_eq!(ForwardPreamble { level: None, ..named }, plain);
 }
 
 /// Every way a forward can lie about its lengths is refused before anything is sized by it
@@ -440,6 +489,7 @@ fn a_malformed_forward_is_refused_before_allocation() {
         attempt: 0,
         base_index: 0,
         hops: 0,
+        level: None,
         remaining_ms: 1,
         entries: 2,
         entries_len: bytes.len() as u32,

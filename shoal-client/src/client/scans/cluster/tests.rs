@@ -133,6 +133,7 @@ fn page_of(ask: &ClusterAsk) -> ScanPage {
         layout: 0,
         kind: ScanTarget::Table,
         level: Some(ReadLevel::One),
+        latency: None,
         body: ScanBody::Rows,
         tablet_bits: 12,
         groups: ask.groups,

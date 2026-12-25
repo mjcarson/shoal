@@ -5,6 +5,7 @@ use rkyv::util::AlignedVec;
 use std::time::Duration;
 
 use shoal_proto::shared::protocol::error::ErrorCode;
+use shoal_proto::shared::levels::LatencyLevel;
 use shoal_proto::shared::protocol::read::{ReadLevel, ReadOptions, SessionToken};
 use uuid::Uuid;
 
@@ -58,6 +59,13 @@ pub struct SendOptions {
     /// A bundle past the server's frame goes on one of those connections whatever this says.
     /// Never on the wire ([F73](../../../../docs/src/features/bodies-across-frames.md)).
     pub bulk: bool,
+    /// The latency level the bundle asks to be served at, or none for a bundle's default, Standard
+    ///
+    /// Carried in two of the frame's header flag bits, never in the read options section, so it goes to every
+    /// server: one built before levels keeps the bits and never reads them. Critical needs the `critical` grant on
+    /// every table the bundle names, and is refused by name without it
+    /// ([F173](../../../../docs/src/features/latency-levels-on-the-wire.md)).
+    pub latency: Option<LatencyLevel>,
 }
 
 impl SendOptions {
@@ -129,7 +137,20 @@ impl SendOptions {
         self
     }
 
-    /// Whether these options say anything at all
+    /// Ask for the bundle to be served at a latency level (F173)
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The level
+    #[must_use]
+    pub fn latency(mut self, level: LatencyLevel) -> Self {
+        self.latency = Some(level);
+        self
+    }
+
+    /// Whether these options say anything the read options section carries
+    ///
+    /// The latency level is not among them: it rides the frame's header.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.read.is_none() && self.deadline.is_none() && self.tokens.is_empty()

@@ -63,6 +63,9 @@ pub struct Pending<D: ShoalDatabase> {
     pub bundle_deadline: Stamp,
     /// Whether this is already the second forward of the share: one reroute, never two
     pub rerouted: bool,
+    /// The latency level the bundle named, if it named one, which a second forward carries as the first did
+    /// ([F173](../../../../docs/src/features/latency-levels-on-the-wire.md))
+    pub latency: Option<crate::shared::levels::LatencyLevel>,
 }
 
 /// The links to every peer this shard forwards to

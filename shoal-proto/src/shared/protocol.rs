@@ -63,6 +63,7 @@ pub mod trace;
 #[cfg(test)]
 mod tests;
 
+use super::levels::LatencyLevel;
 use handshake::RefusalReason;
 use trace::{TraceContext, TRACE_CONTEXT_LEN};
 
@@ -265,7 +266,13 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// moved is a placement command's bytes in a tablet group's log, a step of a tag of its own, which a build before it
 /// reads as no command and refuses while every other copy applies it, so no driver proposes one until
 /// [`SCRUB_SHORTFALL_WIRE_VERSION`] is activated.
-pub const PROTOCOL_VERSION: u8 = 29;
+///
+/// Went to 30 when a principal could be granted `critical`, the privilege a request naming the Critical latency level
+/// needs ([F173](../../../docs/src/features/latency-levels-on-the-wire.md)). No frame moved: a request's level rides
+/// two header flag bits a build before it never reads on a bundle, and a scan page or an object operation names one
+/// only to a node whose hello ack said it reads them. What moved is a committed grant's names, which a build before it
+/// refuses to read, so no grant commits `critical` until [`LEVELS_WIRE_VERSION`] is activated.
+pub const PROTOCOL_VERSION: u8 = 30;
 
 /// The wire version a cluster has to have activated before it accepts a conditional write
 ///
@@ -403,6 +410,14 @@ pub const PAGED_FOOTER_WIRE_VERSION: u8 = 28;
 /// ([F172](../../../docs/src/features/scrub-shortfall.md)). A build before it reads tag 9 as no command and refuses
 /// it while every other copy applies it, so a driver reads the activated version at every step.
 pub const SCRUB_SHORTFALL_WIRE_VERSION: u8 = 29;
+
+/// The wire version a cluster commits a grant of `critical` at: below it no grant names it, the proposer and every
+/// replica refusing it by name and a bootstrap holding it out of its seed, since a member built before levels cannot
+/// read the name; past it a principal may be granted the Critical latency level on a table or a bucket
+/// ([F173](../../../docs/src/features/latency-levels-on-the-wire.md)). A request's level needs no version: a build
+/// before it runs a request naming one at its kind's default. A standalone node grants `critical` from its file at
+/// its start.
+pub const LEVELS_WIRE_VERSION: u8 = 30;
 
 /// The oldest wire version a peer of this build is spoken to
 ///
@@ -759,6 +774,24 @@ impl Flags {
     /// [`read::CLIENT_CAP_LEADER_HINTS`]; a client routing by topology sends that group's next
     /// writes there ([F74](../../../docs/src/features/client-routing.md)).
     pub const LEADER_HINT: Flags = Flags(1 << 8);
+
+    /// The two bits a request frame names its latency level in: `01` Critical, `10` Standard, `11` Bulk, and `00`
+    /// its kind's default ([F173](../../../docs/src/features/latency-levels-on-the-wire.md))
+    ///
+    /// Read through [`LatencyLevel::of_flags`](super::levels::LatencyLevel::of_flags), on a `Queries` frame, a
+    /// `ScanPage` and an `ObjectOp`. A build before levels round trips them on a bundle and never reads them, so a
+    /// bundle carries its level to any node; a scan page and an object operation carry one only to a node whose ack
+    /// set [`Flags::READS_LATENCY_LEVELS`], since a build before levels ends the connection on any flag they carry.
+    pub const LATENCY_LEVEL: Flags = Flags(0b11 << 9);
+
+    /// On a `Hello`, the client names a latency level on a scan page and an object operation to a node that reads
+    /// one; on a `HelloAck`, the node does ([F173](../../../docs/src/features/latency-levels-on-the-wire.md))
+    ///
+    /// Meaningful on a hello and its ack alone, as [`Flags::LAST`] is on a data frame alone, so it shares bit 9
+    /// with [`Flags::LATENCY_LEVEL`] and spends no bit of its own. The hello's capability byte is full and no
+    /// reserved byte is left in it, and a build before levels reads a hello's header without judging its flags and
+    /// writes none on its ack, so a node that sets it back is one that reads a level wherever a request names one.
+    pub const READS_LATENCY_LEVELS: Flags = Flags(1 << 9);
 
     /// Build a flag set from its raw bits
     ///
@@ -1567,6 +1600,23 @@ impl RequestPreamble {
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
+
+    /// This preamble with a latency level named in its header's flags, or as it is for none
+    ///
+    /// The level is two bits of the header a build before levels never reads, so a bundle names its level to
+    /// any node and costs no byte ([F173](../../../docs/src/features/latency-levels-on-the-wire.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The level the bundle names, if any
+    #[must_use]
+    pub const fn with_latency(mut self, level: Option<LatencyLevel>) -> Self {
+        // the level's bits beside whatever the header already carries
+        let bits = LatencyLevel::flags(level).bits().to_le_bytes();
+        self.bytes[2] |= bits[0];
+        self.bytes[3] |= bits[1];
+        self
+    }
 }
 
 /// Build the bytes that go ahead of a bundle of queries, with a trace context on them
@@ -1650,6 +1700,30 @@ impl RequestHead {
         match self {
             RequestHead::Fixed(preamble) => preamble.as_bytes(),
             RequestHead::Extended(bytes) => bytes,
+        }
+    }
+
+    /// This head with a latency level named in its header's flags, or as it is for none
+    ///
+    /// Whatever sections follow the header, its flags are its third and fourth bytes, so the level is laid over a
+    /// head already built, the whole frame's and a streamed opener's alike
+    /// ([F173](../../../docs/src/features/latency-levels-on-the-wire.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The level the bundle names, if any
+    #[must_use]
+    pub fn with_latency(self, level: Option<LatencyLevel>) -> Self {
+        match self {
+            // the fixed preamble sets its own bits
+            RequestHead::Fixed(preamble) => RequestHead::Fixed(preamble.with_latency(level)),
+            // and an extended head's header is its first eight bytes
+            RequestHead::Extended(mut bytes) => {
+                let bits = LatencyLevel::flags(level).bits().to_le_bytes();
+                bytes[2] |= bits[0];
+                bytes[3] |= bits[1];
+                RequestHead::Extended(bytes)
+            }
         }
     }
 }

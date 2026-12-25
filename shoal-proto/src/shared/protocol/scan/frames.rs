@@ -52,6 +52,7 @@ use crate::shared::aggregates::{
     terms_len, write_terms, AggregateTerm, TermValue, AGGREGATE_TERM_BYTES, AGGREGATE_VALUE_BYTES,
     MAX_AGGREGATE_TERMS,
 };
+use crate::shared::levels::LatencyLevel;
 use crate::shared::partitions::PARTITION_LAYOUT;
 use crate::shared::placement::{tablet_of, tablet_range, TABLET_BITS, TABLET_COUNT};
 
@@ -750,6 +751,12 @@ pub struct ScanPage {
     pub kind: ScanTarget,
     /// The level the page is read at, or the table's policy when none
     pub level: Option<ReadLevel>,
+    /// The latency level the page names, or its kind's default when none
+    ///
+    /// Written in the frame header's flags, never in the head, and named only to a node whose hello ack said it reads
+    /// one: a build before levels ends the connection on any flag a page carries
+    /// ([F173](../../../../../docs/src/features/latency-levels-on-the-wire.md)).
+    pub latency: Option<LatencyLevel>,
     /// What the answer carries its rows as
     pub body: ScanBody,
     /// How many of a key's top bits name its tablet, as the client cuts them
@@ -994,9 +1001,10 @@ impl ScanPage {
             + positions_len(&self.cursors)
             + terms_len(self.terms.len())
             + self.spec.len();
+        // a page's header carries its latency level alone, if it names one
         let header = Header::new(
             MessageType::ScanPage,
-            Flags::NONE,
+            LatencyLevel::flags(self.latency),
             body_len,
             max_frame_bytes,
         )?;
@@ -1099,12 +1107,13 @@ impl ScanPage {
     ///
     /// A frame that cannot be right, which ends its connection.
     fn decode_parts(header: &Header, body: &[u8]) -> Result<(Self, Option<Range<usize>>), ProtocolError> {
-        // a page carries no flag in its header: nothing follows it in data frames
-        if header.flags.bits() != 0 {
+        // a page's header carries its latency level and nothing else: nothing follows it in data frames (F173)
+        if header.flags.bits() & !Flags::LATENCY_LEVEL.bits() != 0 {
             return Err(ProtocolError::MalformedScan(
-                "a scan's page carries a header flag",
+                "a scan's page carries a header flag other than its latency level",
             ));
         }
+        let latency = LatencyLevel::of_flags(header.flags);
         if body.len() > MAX_SCAN_PAGE_FRAME {
             return Err(ProtocolError::MalformedScan(
                 "a scan's page is longer than a page may be",
@@ -1171,6 +1180,7 @@ impl ScanPage {
             layout,
             kind,
             level,
+            latency,
             body: scan_body,
             tablet_bits,
             groups: flags & PAGE_GROUPS != 0,

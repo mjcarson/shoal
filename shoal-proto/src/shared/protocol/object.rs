@@ -42,6 +42,7 @@
 use uuid::Uuid;
 
 use super::read::ReadLevel;
+use crate::shared::levels::LatencyLevel;
 use super::stream;
 use super::{Flags, Header, MessageType, ProtocolError, HEADER_LEN, QUERY_ID_LEN};
 use crate::shared::identity::BucketId;
@@ -281,6 +282,12 @@ pub struct ObjectOp {
     pub kind: ObjectOpKind,
     /// The read level a read or a stat asks for, or the server's default
     pub level: Option<ReadLevel>,
+    /// The latency level the operation names, or Standard, an object operation's default, when none
+    ///
+    /// Written in the frame header's flags, never in the head, and named only to a node whose hello ack said it reads
+    /// one: a build before levels ends the connection on any flag but `STREAMED`
+    /// ([F173](../../../../docs/src/features/latency-levels-on-the-wire.md)).
+    pub latency: Option<LatencyLevel>,
     /// Where a read starts; zero for every other kind
     pub offset: u64,
     /// The bytes a put carries, or the most bytes a read asks for
@@ -310,6 +317,7 @@ impl ObjectOp {
             bucket,
             kind: ObjectOpKind::Put,
             level: None,
+            latency: None,
             offset: 0,
             length,
             checksum,
@@ -334,6 +342,7 @@ impl ObjectOp {
             bucket,
             kind: ObjectOpKind::Read,
             level: None,
+            latency: None,
             offset,
             length,
             checksum: 0,
@@ -357,6 +366,7 @@ impl ObjectOp {
             bucket,
             kind,
             level: None,
+            latency: None,
             offset: 0,
             length: 0,
             checksum: 0,
@@ -389,6 +399,7 @@ impl ObjectOp {
             bucket,
             kind: ObjectOpKind::WriteAt,
             level: None,
+            latency: None,
             offset,
             length,
             checksum,
@@ -413,6 +424,7 @@ impl ObjectOp {
             bucket,
             kind: ObjectOpKind::Append,
             level: None,
+            latency: None,
             offset: 0,
             length,
             checksum,
@@ -436,6 +448,7 @@ impl ObjectOp {
             bucket,
             kind: ObjectOpKind::Truncate,
             level: None,
+            latency: None,
             offset: 0,
             length,
             checksum: 0,
@@ -476,6 +489,8 @@ impl ObjectOp {
         } else {
             Flags::NONE
         };
+        // and the header names the operation's latency level beside it, if it names one (F173)
+        let flags = flags.union(LatencyLevel::flags(self.latency));
         let body_len = OP_HEAD_LEN + path.len() + attributes.len();
         let header = Header::new(MessageType::ObjectOp, flags, body_len, max_frame_bytes)?;
         // the header, the fixed head, then the path and the attributes
@@ -509,12 +524,13 @@ impl ObjectOp {
     ///
     /// A frame that cannot be right, which ends its connection.
     pub fn decode(header: &Header, body: &[u8]) -> Result<Self, ProtocolError> {
-        // the only flag an operation may carry is the one that opens a stream
-        if header.flags.bits() & !Flags::STREAMED.bits() != 0 {
+        // the only flags an operation may carry are the one that opens a stream and its latency level (F173)
+        if header.flags.bits() & !(Flags::STREAMED.bits() | Flags::LATENCY_LEVEL.bits()) != 0 {
             return Err(ProtocolError::MalformedObject(
-                "an operation carries a flag other than STREAMED",
+                "an operation carries a flag other than STREAMED and its latency level",
             ));
         }
+        let latency = LatencyLevel::of_flags(header.flags);
         // the fixed head first
         if body.len() < OP_HEAD_LEN {
             return Err(ProtocolError::BodyTooShort {
@@ -555,6 +571,7 @@ impl ObjectOp {
             bucket,
             kind,
             level,
+            latency,
             offset,
             length,
             checksum,
@@ -1163,6 +1180,7 @@ mod tests {
         ANSWER_HEAD_LEN, OP_HEAD_LEN,
     };
     use crate::shared::identity::BucketId;
+    use crate::shared::levels::LatencyLevel;
     use crate::shared::objects::Attributes;
     use crate::shared::protocol::read::ReadLevel;
     use crate::shared::protocol::{
@@ -1222,6 +1240,31 @@ mod tests {
                 op.streams()
             );
             assert_eq!(decode(&bytes).unwrap(), op);
+        }
+    }
+
+    /// An operation's latency level rides its header beside its stream flag and reads back, every level and none,
+    /// and any other header flag still ends the connection (F173)
+    #[test]
+    fn an_operations_latency_level_rides_its_header_beside_its_stream() {
+        let bucket = BucketId::of("Posters");
+        for level in LatencyLevel::ALL.map(Some).into_iter().chain([None]) {
+            // a put that opens a stream, and a stat that does not
+            let mut put = ObjectOp::put(Uuid::now_v7(), bucket, "a", 10, 1);
+            put.latency = level;
+            let mut stat = ObjectOp::bare(Uuid::now_v7(), bucket, ObjectOpKind::Stat, "a");
+            stat.latency = level;
+            for op in [put, stat] {
+                let bytes = op.encode(ROOMY).unwrap();
+                let flags = Flags::from_bits(u16::from_le_bytes([bytes[2], bytes[3]]));
+                assert_eq!(LatencyLevel::of_flags(flags), level);
+                assert_eq!(flags.contains(Flags::STREAMED), op.streams());
+                assert_eq!(decode(&bytes).unwrap(), op);
+                // a flag no operation carries beside them is still a frame that cannot be right
+                let mut bad = bytes.clone();
+                bad[2..4].copy_from_slice(&flags.union(Flags::from_bits(1 << 11)).bits().to_le_bytes());
+                assert!(matches!(decode(&bad), Err(ProtocolError::MalformedObject(_))));
+            }
         }
     }
 

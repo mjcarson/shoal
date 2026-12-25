@@ -26,6 +26,7 @@ use super::read::{
 use super::object;
 use super::stream;
 use super::trace::{TraceContext, TRACE_CONTEXT_LEN, TRACE_CONTEXT_VERSION};
+use crate::shared::levels::LatencyLevel;
 use super::{
     decode_client_request, decode_request, decode_response, decode_server_frame, request_preamble,
     request_preamble_traced, request_preamble_with, response_preamble, server_preamble, Flags,
@@ -291,6 +292,107 @@ fn flag_bits_are_stable() {
     assert_eq!(Flags::SESSION_TOKEN.bits(), 64);
     assert_eq!(Flags::STREAMED.bits(), 128);
     assert_eq!(Flags::LEADER_HINT.bits(), 256);
+    // a request's latency level in bits 9 and 10, and a hello's ask on bit 9 (F173)
+    assert_eq!(Flags::LATENCY_LEVEL.bits(), 512 | 1024);
+    assert_eq!(Flags::READS_LATENCY_LEVELS.bits(), 512);
+}
+
+/// A bundle's latency level round trips through a peer that does not know its bits (F173)
+///
+/// A build before levels reads a request's header with `RawHeader` and `decode_client_request`, neither of which
+/// judges a flag it does not know, and reads each section by its own flag alone. So a frame it writes again from the
+/// flags it read carries the level back unchanged, and its sections are read exactly as they were written, whichever
+/// sections the bundle carries and whatever level it names.
+#[test]
+fn a_frames_level_round_trips_through_a_peer_that_does_not_know_its_bits() {
+    let trace = TraceContext::new([9; 16], [4; 8], 1).expect("a valid context");
+    let options = ReadOptions {
+        level: Some(ReadLevel::Quorum),
+        deadline_ms: 2500,
+        tokens: Vec::new(),
+    };
+    // every level and none, beside no section, a trace context, read options, both, and a streamed opener
+    for level in LatencyLevel::ALL.map(Some).into_iter().chain([None]) {
+        let heads = [
+            request_preamble_with(None, None, 64, ROOMY).unwrap(),
+            request_preamble_with(Some(&trace), None, 64, ROOMY).unwrap(),
+            request_preamble_with(None, Some(&options), 64, ROOMY).unwrap(),
+            request_preamble_with(Some(&trace), Some(&options), 64, ROOMY).unwrap(),
+            stream::queries_opener(Some(&trace), Some(&options), &Uuid::new_v4(), 1 << 20, ROOMY).unwrap(),
+        ];
+        for head in heads {
+            let plain = head.clone();
+            let named = head.with_latency(level);
+            // the frame differs from the plain one in the level's bits alone
+            let (plain, named) = (plain.as_bytes().to_vec(), named.as_bytes().to_vec());
+            assert_eq!(plain.len(), named.len());
+            assert_eq!(plain[HEADER_LEN..], named[HEADER_LEN..], "a level moved a section's bytes");
+            // a peer that knows no level reads the header without judging the bits
+            let mut raw = [0u8; REQUEST_PREAMBLE_LEN];
+            raw.copy_from_slice(&named[..REQUEST_PREAMBLE_LEN]);
+            let header = decode_client_request(&raw, ROOMY).expect("a peer before levels reads the header");
+            assert_eq!(RawHeader::decode(&raw).flags, header.flags);
+            // every section's flag reads as it was written, so a peer reads the body it always read
+            let original = Header::decode(&{
+                let mut raw = [0u8; HEADER_LEN];
+                raw.copy_from_slice(&plain[..HEADER_LEN]);
+                raw
+            }, ROOMY)
+            .unwrap();
+            for section in [Flags::TRACE_CONTEXT, Flags::READ_OPTIONS, Flags::STREAMED] {
+                assert_eq!(header.flags.contains(section), original.flags.contains(section));
+            }
+            assert_eq!(header.trace_len(), original.trace_len());
+            assert_eq!(header.has_read_options(), original.has_read_options());
+            // and a frame written again from what it read names the same level
+            let again = Header::new(header.kind, header.flags, header.body_len(), ROOMY).unwrap().encode();
+            let reread = Header::decode(&again, ROOMY).unwrap();
+            assert_eq!(LatencyLevel::of_flags(reread.flags), level, "the level after a round trip");
+            assert_eq!(reread.flags, header.flags);
+        }
+    }
+}
+
+/// A hello asks whether a node reads a level on a scan page and an object operation in its header, an acceptance
+/// answers in its own, and a refusal never grants it (F173)
+#[test]
+fn a_hello_asks_for_levels_in_its_header_and_an_ack_answers() {
+    let hello = Hello {
+        schema_fingerprint: 7,
+        max_frame_bytes: ROOMY,
+        mechanisms: AuthMechanisms::NONE,
+        caps: 0,
+        max_body_log2: 0,
+    };
+    // the ask rides the header, and the body is the body a hello always was
+    let asked = hello.frame_flagged(Flags::READS_LATENCY_LEVELS, ROOMY).unwrap();
+    let plain = hello.frame(ROOMY).unwrap();
+    assert_eq!(asked[HEADER_LEN..], plain[HEADER_LEN..]);
+    let mut raw = [0u8; HEADER_LEN];
+    raw.copy_from_slice(&asked[..HEADER_LEN]);
+    assert!(RawHeader::decode(&raw).flags.contains(Flags::READS_LATENCY_LEVELS));
+    raw.copy_from_slice(&plain[..HEADER_LEN]);
+    assert_eq!(RawHeader::decode(&raw).flags, Flags::NONE);
+    // an acceptance answers in its header, and a refusal says refused alone
+    let ack = HelloAck {
+        schema_fingerprint: 7,
+        max_frame_bytes: ROOMY,
+        reason: RefusalReason::Accepted,
+        mechanism: None,
+        caps: 0,
+        max_body_log2: 0,
+    };
+    let granted = ack.frame_flagged(Flags::READS_LATENCY_LEVELS, ROOMY).unwrap();
+    raw.copy_from_slice(&granted[..HEADER_LEN]);
+    assert!(RawHeader::decode(&raw).flags.contains(Flags::READS_LATENCY_LEVELS));
+    let refused = HelloAck {
+        reason: RefusalReason::SchemaMismatch,
+        ..ack
+    }
+    .frame_flagged(Flags::READS_LATENCY_LEVELS, ROOMY)
+    .unwrap();
+    raw.copy_from_slice(&refused[..HEADER_LEN]);
+    assert_eq!(RawHeader::decode(&raw).flags, Flags::REFUSED);
 }
 
 /// A leader hint after a token is sized ahead of the payload, and only beside a token (F74)

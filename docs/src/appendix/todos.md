@@ -4332,3 +4332,13 @@ found learned forty times too high, was in no record. It took a lab branch count
 - **Why not yet.** `ScanFigures` is one flat record every shard reports alike, merged by sum and maximum, and a list of
   devices is a new shape for it, the stats TUI and the bench's reports. Nothing judged by a node's own figures waits
   on it.
+
+## `At::exists` at a latency level
+
+Left by [F173](../features/latency-levels-on-the-wire.md) (2026-12-25). `client.at(level)` borrows the client and sends
+at a level through `send`, `exec`, `send_one` and `stream`, but has no `exists`, since `Shoal::exists` takes no
+`SendOptions` to carry one.
+
+- **What it would be.** An `exists_with(key, &options)` on the client, and `At::exists` through it.
+- **Why not yet.** `at(level).send_one(..)` of the table's `Exists` query reads the same, and nothing honours a level
+  until M40's later steps; an `exists` at Critical is worth its own entry point once one does.

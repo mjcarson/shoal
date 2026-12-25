@@ -282,6 +282,7 @@ Convenience wrappers:
 | `exists(query)` | Returns `bool`; missing data is not an error |
 | `send_with(queries, &options)`, `send_one_with(query, &options)`, `stream_with(options)` | The same, saying how the bundle's reads are served ([F41](../features/read-consistency.md)) |
 | `exec_with(queries, &options)` | Drains the stream into a `Vec<ShoalResponse>`, and retries the whole bundle under its identity when the options say to ([F42](../features/primary-failover.md)) |
+| `at(level).send(..)`, `.exec(..)`, `.send_one(..)`, `.stream()` | The same with the client's read options, at a latency level ([F173](../features/latency-levels-on-the-wire.md)) |
 
 `SendOptions` names a read level - `ReadLevel::One`, the local replica's applied state, or
 `ReadLevel::Quorum`, a barrier from the tablet's leader and an application wait through it - a
@@ -290,6 +291,13 @@ that earlier writes handed back, so the reads are served past them. `ShoalBuilde
 sets a default for every send. A server that does not read the section is sent none and serves
 the bundle as it always has; `ShoalResponse::session_token()` is the token a committed write's
 answer carried, if the server sent one.
+
+Since [F173](../features/latency-levels-on-the-wire.md) `SendOptions::latency(LatencyLevel)` names the bundle's
+**latency level**, `Critical`, `Standard` or `Bulk`, in two of its frame header's flags rather than the read section, so
+every node reads it and a node built before levels keeps it and serves the bundle at its default, Standard.
+`client.at(LatencyLevel::Critical)` is a borrowing handle that sends at a level with the client's own options. A level
+past what the principal holds is refused by name: Critical needs the `critical` privilege on every table the bundle
+names. No node honours a level yet; it is carried and judged.
 
 Since [F42](../features/primary-failover.md) `SendOptions` also names an **identity** and a
 **retry**, neither of which rides the wire. `identity(uuid)` pins the bundle id, which is the
@@ -555,7 +563,9 @@ retriable failure is. Every other failure is the `Errors::Server` a query would 
 Object operations travel only on a connection the server granted `CLIENT_CAP_OBJECTS`, which it
 grants beside streams, on F73's connections set apart for long streams (on the shared pool only
 when a client keeps none apart). A client that routes sends one to the node leading its row. `client.objects(BucketId)` is the same operations untyped, which
-is what the bench drives. ~~Writing in place and truncating are M15's.~~ Since
+is what the bench drives. `.latency(LatencyLevel)` on either names its operations' latency level, Standard unless named;
+an operation carries it only to a node whose ack said it reads levels, and Critical needs `critical` on the bucket
+([F173](../features/latency-levels-on-the-wire.md)). ~~Writing in place and truncating are M15's.~~ Since
 [F86](../features/replicated-pools.md#the-client) the handle writes in place (`write_at`), appends
 (`append`, at the size the server reads, so two appenders never overwrite each other) and cuts or
 extends with zeros (`truncate`). An object past its pool's inline threshold is kept as stripes, and
@@ -592,6 +602,11 @@ that is damaged or was taken from another table's scan or another filter's. `spl
 ([F146](../features/shql-scan.md)); its rows are each row's values as strings, under the headers
 `QuerySupport::parse_scan` names.
 
+`.latency(LatencyLevel)` names a scan's latency level, Bulk unless it is named, as it does an aggregate's and a listing's;
+it is no part of the scan's identity nor its token. A page names its level only to a node that said, at its hello, it
+reads levels, and goes at its default to any other ([F173](../features/latency-levels-on-the-wire.md)). SHQL's
+`AT <level>` before a statement sets it from text.
+
 A scan needs the `scan` privilege on its table, which `read` does not imply. **A get that names no key
 is not a scan**: it is refused `InvalidRequest`
 ([Resolved #381](../appendix/resolved/empty-get-refused.md)).
@@ -617,7 +632,8 @@ while let Some(entry) = days.next().await {
 Its entries come from each tablet's order index alone, no partition read; `client.ordered_rows(scan.rows())` hands
 out whole rows instead, each partition read where it lies. A value spread over several tablets is merged into one
 ordered range. `checkpoint()` and `resume_from(&token)` go on past the last entry handed out on any client. An ordered
-scan needs `scan` on its table, and a cluster answers one once wire 22 is activated.
+scan needs `scan` on its table, and a cluster answers one once wire 22 is activated. Its latency level is Standard unless
+`.latency(..)` names another.
 
 ## Keys a caller names
 

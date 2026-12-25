@@ -11,6 +11,7 @@ pub mod domains;
 pub mod grants;
 pub mod identity;
 pub mod key_names;
+pub mod levels;
 pub mod listing;
 pub mod lineage;
 pub mod objects;

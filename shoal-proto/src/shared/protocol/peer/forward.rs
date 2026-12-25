@@ -24,6 +24,7 @@
 //! bit is refused at the hello, since the M2 rule is an exact match.
 
 use super::super::read::{ReadLevel, SessionToken, MAX_SESSION_TOKENS, SESSION_TOKEN_LEN};
+use crate::shared::levels::LatencyLevel;
 use super::super::trace::{TraceContext, TRACE_CONTEXT_LEN};
 use super::super::ProtocolError;
 use super::{bytes16_at, u16_at, u32_at, u64_at};
@@ -59,6 +60,8 @@ const BUNDLE_AT: usize = 0;
 const ATTEMPT_AT: usize = 16;
 const BASE_INDEX_AT: usize = 24;
 const HOPS_AT: usize = 32;
+/// The bundle's latency level, in a byte a build before levels writes as zero and never reads (F173)
+const LEVEL_AT: usize = 33;
 const REMAINING_AT: usize = 36;
 const ENTRIES_AT: usize = 40;
 const ENTRIES_LEN_AT: usize = 44;
@@ -118,6 +121,13 @@ pub struct ForwardPreamble {
     pub base_index: u64,
     /// How many nodes have forwarded this already, which must be zero on arrival
     pub hops: u8,
+    /// The latency level the origin admitted the bundle at, or none from a build before levels
+    ///
+    /// Written in a byte that was reserved, which a build before levels writes as zero and never reads, so the
+    /// level reaches a node that reads it and costs any other nothing; a gather's share rides the same preamble.
+    /// Nothing judges it again here: the origin judged the bundle's grants
+    /// ([F173](../../../../../docs/src/features/latency-levels-on-the-wire.md)).
+    pub level: Option<LatencyLevel>,
     /// How many milliseconds the origin will still wait for an answer
     pub remaining_ms: u32,
     /// How many entries follow
@@ -135,6 +145,7 @@ impl ForwardPreamble {
         body[ATTEMPT_AT..ATTEMPT_AT + 8].copy_from_slice(&self.attempt.to_le_bytes());
         body[BASE_INDEX_AT..BASE_INDEX_AT + 8].copy_from_slice(&self.base_index.to_le_bytes());
         body[HOPS_AT] = self.hops;
+        body[LEVEL_AT] = LatencyLevel::as_byte(self.level);
         body[REMAINING_AT..REMAINING_AT + 4].copy_from_slice(&self.remaining_ms.to_le_bytes());
         body[ENTRIES_AT..ENTRIES_AT + 2].copy_from_slice(&self.entries.to_le_bytes());
         body[ENTRIES_LEN_AT..ENTRIES_LEN_AT + 4].copy_from_slice(&self.entries_len.to_le_bytes());
@@ -156,6 +167,7 @@ impl ForwardPreamble {
             attempt: u64_at(raw, ATTEMPT_AT),
             base_index: u64_at(raw, BASE_INDEX_AT),
             hops: raw[HOPS_AT],
+            level: LatencyLevel::from_byte(raw[LEVEL_AT]),
             remaining_ms: u32_at(raw, REMAINING_AT),
             entries: u16_at(raw, ENTRIES_AT),
             entries_len: u32_at(raw, ENTRIES_LEN_AT),

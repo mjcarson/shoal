@@ -181,6 +181,7 @@ fn ordered_page(spec: &OrderedSpec, table: TableId, position: &[u8], rows: u32) 
         layout: 0,
         kind: ScanTarget::Ordered,
         level: None,
+        latency: None,
         body: ScanBody::Rows,
         tablet_bits: 12,
         groups: false,

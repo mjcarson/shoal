@@ -1,6 +1,7 @@
 # W43. Latency levels a request names
 
-**Proposed 2026-11-22, not built.** The user asked, after [M27's exit](m27-exit.md), whether a request could name its
+**Proposed 2026-11-22; its wire and its grant built 2026-12-25 ([F173](../../features/latency-levels-on-the-wire.md)),
+honoured nowhere yet.** The user asked, after [M27's exit](m27-exit.md), whether a request could name its
 latency need among two or three levels in place of a scan's fixed pace, so a scan is slow only where something faster
 needs the resources it would take, and so queries are not the highest priority by default. This page is the design;
 [Q63](contract.md#questions-to-answer) ~~settles~~ settled its choices, [X43](spikes.md#x43-latency-levels-priced) ~~measures~~ measured what it
@@ -105,10 +106,18 @@ it gets it.
 
 **Two of a frame header's free flag bits** (9 and 10 of the sixteen; 0 to 8 are spent) on a request frame, a bundle
 (`Queries`), a scan page (`ScanPage`) or an object operation (`ObjectOp`): `00` its kind's default, `01` Critical, `10`
-Standard, `11` Bulk. A peer round trips a bit it does not know and never refuses one
+Standard, `11` Bulk. ~~A peer round trips a bit it does not know and never refuses one
 ([F10](../../features/framing-and-protocol-evolution.md), `Flags`), so a node built before levels runs the request at
-its kind's default: **no capability and no wire version**, and the hello's full capability byte is not touched. A
-forward, a run of a bundle and a gather's share carry the level the same way between peers.
+its kind's default: **no capability and no wire version**, and the hello's full capability byte is not touched.~~ A
+peer round trips a bit it does not know on a bundle ([F10](../../features/framing-and-protocol-evolution.md),
+`Flags`), so a node built before levels runs one at its kind's default. **But not on a page or an operation**:
+`ScanPage::decode_parts` refused any header flag, and `ObjectOp::decode` any but `STREAMED`, so a build before levels
+ends the connection on either. So, as built ([F173](../../features/latency-levels-on-the-wire.md), decided with the user
+on 2026-12-25), **a client asks by a flag on its hello's header**, `READS_LATENCY_LEVELS`, which a node that reads levels
+sets on its ack; a page or an operation names a level only down such a connection, and goes at `00` down any other. The
+hello's full capability byte is not touched, and the level's bits take no wire version. ~~A forward, a run of a bundle
+and a gather's share carry the level the same way between peers.~~ A forward, and a gather's share, carry the bundle's
+level in its preamble's free byte 33, which a build before it writes as zero and never reads.
 
 ### Who may name one
 
@@ -118,6 +127,12 @@ what keeps the latency ring effective. It is judged where the request is admitte
 request naming a level its principal is not granted is refused by name, never quietly lowered, so a client
 misconfigured finds out (settled by [Q63](contract.md#q63-the-latency-levels-a-request-names-2026-12-25)). Within a level, [F148](../../features/scan-shares.md)'s shares between principals hold
 as they do now.
+
+**A grant naming `critical` commits only once wire 30 is activated** (`LEVELS_WIRE_VERSION`), as one naming `scan` does
+at 18 ([F151](../../features/scan-wire-version.md)), since a member built before it refuses a privilege's name it does not
+know ([F173](../../features/latency-levels-on-the-wire.md)). As built, a Critical request is judged beside the grant its
+work needs, a query at a time in a bundle, and on its bucket for an object or a listing. An admin, and any connection to a
+node that asks no authentication, is held to nothing.
 
 ### A shard's cpu
 
@@ -248,8 +263,12 @@ levels:
 ### The client
 
 A request names its level on the client's builders: `client.at(Level::Critical).send(..)`, a scan's
-`.level(Level::Standard)`, SHQL's `AT BULK` before a statement, a level picker in shoalctl, and the bench's `--level`
-for an arm and its event. A client without a level sends `00`, its kinds' defaults.
+~~`.level(Level::Standard)`~~ `.latency(LatencyLevel::Standard)`, SHQL's `AT BULK` before a statement, a level picker in shoalctl, and the bench's `--level`
+for an arm and its event. A client without a level sends `00`, its kinds' defaults. As built
+([F173](../../features/latency-levels-on-the-wire.md)), a scan builder's `.level(..)` was its read level already, so the
+latency level is `.latency(LatencyLevel)`, on `SendOptions`, a scan's, an ordered scan's and a bucket's builders, and
+`client.at(LatencyLevel::Critical)` borrows the client. shoalctl's picker is the key `l`. The bench's `--level` is
+m40-bench's.
 
 ## Alternatives rejected
 
@@ -294,7 +313,9 @@ link's gate sets a socket's pace at most once a millisecond. Critical's task que
   writes that made them.
 - **A level never widens a grant**: Critical by grant alone, `all` never including `critical` (Q63), and a request's
   table grant judged as before.
-- **An older node runs a request at its kind's default**, never refuses it for its level.
+- **An older node runs a request at its kind's default**, never refuses it for its level: a page or an operation names
+  one only down a connection whose ack said it reads levels ([F173](../../features/latency-levels-on-the-wire.md)).
+- **No grant naming `critical` commits below wire 30.**
 
 ## Prerequisites
 

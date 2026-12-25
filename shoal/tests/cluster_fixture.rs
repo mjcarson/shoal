@@ -5917,6 +5917,57 @@ async fn scan_is_grantable_only_after_activation() -> Result<(), FixtureError> {
     Ok(())
 }
 
+/// A cluster commits no `critical` before the levels' wire version is activated, even past the scans', and grants
+/// it as asked once it is ([F173](../../docs/src/features/latency-levels-on-the-wire.md))
+///
+/// One node requiring authentication, every wire version short of levels' activated. Bob's grant of every privilege
+/// and `critical` is committed as `all`, and a grant of `critical` alone refused `WireVersion` by name, so a member
+/// built before levels never reads the name. Once the version is activated both are committed as asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn critical_is_grantable_only_after_activation() -> Result<(), FixtureError> {
+    use shoal::server::AdminKind;
+    use shoal::shared::auth::Credentials;
+    use shoal::shared::grants::{GrantOn, Privileges};
+    use shoal::shared::protocol::error::ErrorCode;
+    use shoal::shared::protocol::LEVELS_WIRE_VERSION;
+    let mut cluster = Cluster::builder()
+        .cluster(1, CoreClaim::Count(1))
+        .auth("alice", "alpha")
+        .auth("bob", "bravo")
+        .admins(vec!["alice".to_string()])
+        .start()
+        .await?;
+    cluster.wait_voters(0, 1)?;
+    activate_wire(&mut cluster, LEVELS_WIRE_VERSION - 1)?;
+    let addr = cluster.node(0).endpoints.client.to_string();
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let alice = pinned_as(&addr, Credentials::scram("alice", "alpha")).await.map_err(ok)?;
+    let grant = |name: &str, privileges| AdminKind::Grant {
+        principal: "bob".to_string(),
+        on: GrantOn::Table,
+        name: name.to_string(),
+        privileges,
+    };
+    // below the levels' wire version critical is held out of a grant that names something else
+    ask_applied(&alice, &mut cluster, grant("Row", Privileges::ALL.union(Privileges::CRITICAL))).await?;
+    let below = read_grants(&alice).await;
+    assert_eq!(below["bob"]["tables"]["Row"], serde_json::json!(["all"]), "{below}");
+    // and a grant of critical alone is refused by name, committing nothing
+    let refused = ask_once(&alice, &mut cluster, grant("Note", Privileges::CRITICAL)).await?;
+    let error = refused.outcome.as_ref().expect_err("critical alone was granted below its wire version");
+    assert_eq!(error.code(), ErrorCode::WireVersion, "{refused:?}");
+    assert!(error.msg.contains("critical"), "{}", error.msg);
+    assert!(read_grants(&alice).await["bob"]["tables"].get("Note").is_none());
+    // once it is activated, both are committed as asked
+    activate_newest(&mut cluster)?;
+    ask_applied(&alice, &mut cluster, grant("Note", Privileges::CRITICAL)).await?;
+    ask_applied(&alice, &mut cluster, grant("Row", Privileges::ALL.union(Privileges::CRITICAL))).await?;
+    let past = read_grants(&alice).await;
+    assert_eq!(past["bob"]["tables"]["Note"], serde_json::json!(["critical"]), "{past}");
+    assert_eq!(past["bob"]["tables"]["Row"], serde_json::json!(["all", "critical"]), "{past}");
+    Ok(())
+}
+
 /// A bootstrap's seeded grants commit no `scan` before the scans' wire version is activated
 /// ([Resolved #404](../../docs/src/appendix/resolved/seeded-scan-grants.md))
 ///
@@ -21248,6 +21299,117 @@ async fn rolling_upgrade_survives_operations_and_failure() -> Result<(), Fixture
     Ok(())
 }
 
+/// A cluster built before latency levels answers this build's client at each request's default, whatever level the
+/// client names, when a previous build is given ([F173](../../docs/src/features/latency-levels-on-the-wire.md))
+///
+/// `SHOAL_PREVIOUS_TEST_BINARY` names a `cluster_fixture` test binary built from the commit before levels; unset, the
+/// test says so and passes. Set, three nodes of the object schema start from it, its newest wire activated. This
+/// build's client writes and reads a document at Critical, whose bundle carries the level in its header's flags,
+/// which that build keeps and never reads; gets an object at Critical; and scans the documents at Standard. The
+/// page and the operation go at their defaults, since that build's acks never said it reads levels: had either named
+/// one, that build would have refused the flag and ended the connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_before_levels_runs_a_named_one_at_its_default() -> Result<(), FixtureError> {
+    use cluster::schema::{Doc, DocGet, DocScan, ObjectDbClient, Reels};
+    use shoal::client::LatencyLevel;
+    use shoal::shared::pools::{BindingSpec, PoolsConf};
+    use shoal::shared::protocol::LEVELS_WIRE_VERSION;
+    let Ok(previous) = std::env::var("SHOAL_PREVIOUS_TEST_BINARY") else {
+        eprintln!("skipped: a_node_before_levels_runs_a_named_one_at_its_default needs SHOAL_PREVIOUS_TEST_BINARY, a cluster_fixture test binary from before levels");
+        return Ok(());
+    };
+    let previous = std::path::PathBuf::from(previous);
+    assert!(previous.is_file(), "SHOAL_PREVIOUS_TEST_BINARY names no file: {}", previous.display());
+    // three nodes of the previous build, the object schema's bucket bound to a pool of three copies
+    let mut pools = PoolsConf::default();
+    pools.pools.insert("fast".to_string(), three_copies());
+    pools.buckets.insert(
+        cluster::schema::OBJECT_BUCKET.to_string(),
+        BindingSpec {
+            pool: "fast".to_string(),
+        },
+    );
+    let mut builder = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .pools(pools)
+        .exe(previous);
+    for node in 0..3 {
+        builder = builder.host(node, format!("h{node}")).devices(node, &[("d0", "ssd", 1)]);
+    }
+    let mut cluster = builder.start().await?;
+    cluster.wait_voters(0, 3)?;
+    // the previous build speaks every version short of levels, and that is what is activated
+    let (_, wire) = wire_of(&mut cluster, 0)?;
+    assert_eq!(wire["newest"], u64::from(LEVELS_WIRE_VERSION - 1), "the previous build is not the one before levels: {wire}");
+    activate_wire(&mut cluster, LEVELS_WIRE_VERSION - 1)?;
+    let addr = cluster.node(0).endpoints.client.to_string();
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    // a document written and read at Critical, its bundle's level kept and never read by that build
+    let client = objects_client(&addr).await?;
+    let critical = client.at(LatencyLevel::Critical);
+    let mut written = 0;
+    for key in 0..20u64 {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match critical.send_one(Doc { key, text: format!("critical-{key}") }).await {
+                Ok(_) => break,
+                Err(error) if Instant::now() < deadline => {
+                    let _ = error;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+                Err(error) => return Err(ok(error)),
+            }
+        }
+        written += 1;
+    }
+    let read = critical.send_one(DocGet::new(vec![7])).await.map_err(ok)?;
+    let docs = read.access::<Doc>().map_err(|error| FixtureError::NotReady(format!("{error:?}")))?;
+    assert!(
+        docs.is_some_and(|docs| docs.first().is_some_and(|doc| doc.text == "critical-7")),
+        "a document written at critical did not read back at critical"
+    );
+    // an object put, then got at Critical: the operation goes at its default down that build's connection
+    let bytes = object_bytes(4096, 7);
+    put_when_ready(&client, "levels.bin", &bytes, Duration::from_secs(60)).await?;
+    let (_, got) = client
+        .bucket::<Reels>()
+        .latency(LatencyLevel::Critical)
+        .get("levels.bin")
+        .await
+        .map_err(ok)?;
+    assert_eq!(got, bytes, "an object got at critical read back other bytes");
+    // and a scan of every document at Standard, its pages at a scan's default down that build's connections
+    let routed = Shoal::<ObjectDbClient>::builder()
+        .endpoint(&addr)
+        .routing(Routing::Topology)
+        .build()
+        .await
+        .map_err(ok)?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let keys = loop {
+        let mut keys = std::collections::BTreeSet::new();
+        let scanned = async {
+            let mut scan = routed.scan(DocScan::new()).latency(LatencyLevel::Standard).start().await?;
+            while let Some(doc) = scan.next().await {
+                keys.insert(doc?.key);
+            }
+            Ok::<_, shoal::Errors>(())
+        }
+        .await;
+        match scanned {
+            Ok(()) if keys.len() == written => break keys,
+            _ if Instant::now() < deadline => tokio::time::sleep(Duration::from_millis(500)).await,
+            other => panic!("the scan at standard never read every document: {other:?}, {} of {written}", keys.len()),
+        }
+    };
+    assert_eq!(keys, (0..20).collect(), "the scan at standard read every document");
+    for node in 0..3 {
+        assert_eq!(cluster.node(node).failure(), None, "node {node} died");
+    }
+    Ok(())
+}
+
 /// A rolling upgrade from a real previous build of this test binary, when one is given
 ///
 /// `SHOAL_PREVIOUS_TEST_BINARY` names a `cluster_fixture` test binary built from an earlier
@@ -34332,6 +34494,7 @@ fn note_page(
         layout: PARTITION_LAYOUT,
         kind: ScanTarget::Table,
         level,
+        latency: None,
         body: ScanBody::Partitions,
         tablet_bits: 12,
         groups: true,

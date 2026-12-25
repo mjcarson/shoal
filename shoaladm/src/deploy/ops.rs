@@ -1764,39 +1764,48 @@ impl Deployment {
             self.activate(shoal, model.version, shoal::shared::protocol::PROTOCOL_VERSION)
                 .await?;
         }
-        // the bootstrap committed its grants without `scan`, which a cluster takes only once its
-        // scans' wire version is activated, so the inventory's grants of it are made now that it is
-        // ([Resolved #404](../../docs/src/appendix/resolved/seeded-scan-grants.md))
-        self.grant_seeded_scans(shoal).await
+        // the bootstrap committed its grants without `scan` and `critical`, which a cluster takes only
+        // once each one's wire version is activated, so the inventory's grants of them are made now that
+        // they are ([Resolved #404](../../docs/src/appendix/resolved/seeded-scan-grants.md),
+        // [F173](../../docs/src/features/latency-levels-on-the-wire.md))
+        self.grant_seeded_scans(shoal, shoal::shared::protocol::PROTOCOL_VERSION).await
     }
 
-    /// Grant again every grant of the inventory's that names `scan`, which its bootstrap committed
-    /// without it
+    /// Grant again every grant of the inventory's that names `scan` or `critical`, which its bootstrap
+    /// committed without them, as far as the activated wire allows
     ///
-    /// A bootstrap commits a node's seeded grants below every activation, and so holds `scan` out
-    /// of them ([Resolved #404](../../docs/src/appendix/resolved/seeded-scan-grants.md)). Once the
-    /// scans' wire version is activated each such grant is made whole, as written; a grant of what
-    /// a principal already holds changes nothing, so running it again is safe.
+    /// A bootstrap commits a node's seeded grants below every activation, and so holds `scan` and
+    /// `critical` out of them ([Resolved #404](../../docs/src/appendix/resolved/seeded-scan-grants.md),
+    /// [F173](../../docs/src/features/latency-levels-on-the-wire.md)). Once a privilege's wire version
+    /// is activated each such grant is made whole of it, as written; one whose version is not yet is
+    /// left out until it is. A grant of what a principal already holds changes nothing, so running it
+    /// again is safe.
     ///
     /// # Arguments
     ///
     /// * `shoal` - The admin client
+    /// * `activated` - The wire version the cluster has activated
     ///
     /// # Errors
     ///
     /// A grant the cluster refused, or never answered while it elected.
-    pub(super) async fn grant_seeded_scans<S>(&self, shoal: &Arc<Shoal<S>>) -> color_eyre::Result<()>
+    pub(super) async fn grant_seeded_scans<S>(&self, shoal: &Arc<Shoal<S>>, activated: u8) -> color_eyre::Result<()>
     where
         S: QuerySupport + Send + Sync + 'static,
     {
-        // the grants a bootstrap held `scan` out of, each whole as the inventory writes it
-        let (_, held) = self
-            .inventory
-            .grants
-            .held_out(shoal::shared::grants::Privileges::SCAN);
-        for (principal, on, name, privileges) in held {
+        // what a bootstrap held out, and what of it the activated wire still holds out
+        let seeded = shoal::shared::grants::Privileges::held_below(0);
+        let waiting = shoal::shared::grants::Privileges::held_below(activated);
+        // the grants a bootstrap held either out of, each as the inventory writes it less what still waits
+        let (_, held) = self.inventory.grants.held_out(seeded);
+        for (principal, on, name, written) in held {
+            let privileges = written.without(waiting);
+            // a grant none of whose held privileges is allowed yet has nothing new to commit
+            if privileges == written.without(seeded) {
+                continue;
+            }
             let op = Uuid::new_v4();
-            step(None, &format!("granting {principal} {privileges} on the {} {name}, scan included", on.noun()));
+            step(None, &format!("granting {principal} {privileges} on the {} {name}, as the inventory writes it", on.noun()));
             // a version moved under the try is asked again at the new one, a few times at most
             let mut tries = 0;
             loop {
@@ -1828,10 +1837,10 @@ impl Deployment {
                     Err(error) if error.code() == ErrorCode::StaleVersion && tries < GRANT_TRIES => {
                         tokio::time::sleep(ELECTION_PAUSE).await;
                     }
-                    Ok(other) => return Err(eyre!("granting {principal} scan on {name} answered {other:?}")),
+                    Ok(other) => return Err(eyre!("granting {principal} {privileges} on {name} answered {other:?}")),
                     Err(error) => {
                         return Err(eyre!(
-                            "granting {principal} scan on {name} was refused: {} ({:?})",
+                            "granting {principal} {privileges} on {name} was refused: {} ({:?})",
                             error.msg,
                             error.code()
                         ))

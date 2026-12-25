@@ -11,7 +11,7 @@
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::aggregates::{Aggregates, Number, Partial};
-use shoal::client::{Errors, Shoal};
+use shoal::client::{Errors, LatencyLevel, Shoal};
 use shoal::server::conf::Auth;
 use shoal::shared::auth::Credentials;
 use shoal::shared::grants::Privileges;
@@ -936,6 +936,7 @@ fn film_page() -> shoal::shared::protocol::scan::ScanPage {
         layout: PARTITION_LAYOUT,
         kind: ScanTarget::Table,
         level: None,
+        latency: None,
         body: ScanBody::Partitions,
         tablet_bits: 12,
         groups: false,
@@ -1990,6 +1991,61 @@ async fn a_scan_needs_its_grant() -> Result<(), TestError> {
         scan.next().await,
         Some(Err(Errors::Server { code: ErrorCode::Unauthorized, .. }))
     ));
+    drop(pool);
+    Ok(())
+}
+
+/// A scan at Critical needs `critical` on its table beside `scan`, which `all` never implies: without it its first page
+/// is refused `Unauthorized` by name and the scan goes no further; with it, it reads every row; and a scan at Bulk or
+/// Standard needs nothing past `scan` ([F173](../../docs/src/features/latency-levels-on-the-wire.md))
+#[tokio::test]
+async fn a_critical_scan_needs_its_grant() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let password = "correct horse battery staple";
+    let auth = Auth::default()
+        .required(true)
+        .user("owner", password)
+        .user("pager", password)
+        .grant("owner", "Film", Privileges::ALL)
+        .grant("pager", "Film", Privileges::ALL.union(Privileges::CRITICAL));
+    let conf = utils::build_config(&temp_dir).auth(auth);
+    let mut pool = ShoalPool::<DriveDb>::start(conf)?;
+    let addr = pool.ready(utils::READY_TIMEOUT)?.to_string();
+    let connect = |user: &'static str| {
+        let addr = addr.clone();
+        async move { Shoal::<DriveDbClient>::with_credentials(&addr, Credentials::scram(user, password)).await }
+    };
+    let owner = connect("owner").await?;
+    let rows: Vec<Film> = (0..50).map(|id| film(id, 100)).collect();
+    load(&owner, &rows).await?;
+    // the owner's scan at Critical is refused by name
+    let mut scan = owner.scan(FilmScan::new()).latency(LatencyLevel::Critical).start().await?;
+    match scan.next().await {
+        Some(Err(Errors::Server { code, msg, .. })) => {
+            assert_eq!(code, ErrorCode::Unauthorized, "{msg}");
+            assert!(msg.contains("scan Film at critical"), "{msg}");
+        }
+        other => panic!("a scan at critical was not refused: {:?}", other.map(|row| row.map(|film| film.id))),
+    }
+    assert!(scan.next().await.is_none(), "a refused scan went on");
+    // at Bulk and Standard it reads every row
+    for level in [LatencyLevel::Bulk, LatencyLevel::Standard] {
+        let mut scan = owner.scan(FilmScan::new()).latency(level).start().await?;
+        let mut got = Vec::new();
+        while let Some(row) = scan.next().await {
+            got.push(row?);
+        }
+        assert_eq!(ids_once(&got).len(), rows.len(), "the owner could not scan at {level}");
+    }
+    // and the pager reads every row at Critical
+    let pager = connect("pager").await?;
+    let mut scan = pager.scan(FilmScan::new()).latency(LatencyLevel::Critical).start().await?;
+    let mut got = Vec::new();
+    while let Some(row) = scan.next().await {
+        got.push(row?);
+    }
+    assert_eq!(ids_once(&got).len(), rows.len(), "the pager could not scan at critical");
     drop(pool);
     Ok(())
 }

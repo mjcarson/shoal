@@ -402,16 +402,17 @@ impl Deployment {
                 }
             }
         }
-        // the inventory's grants of `scan`, which a bootstrap below the scans' wire version, or one
-        // whose activation or grants failed part way, committed without it, made whole once that wire
-        // is active: a grant of what is held changes nothing, so this is safe again and again
-        // (Resolved #419)
+        // the inventory's grants of `scan` and `critical`, which a bootstrap below their wire versions,
+        // or one whose activation or grants failed part way, committed without them, made whole as far
+        // as the activated wire allows: a grant of what is held changes nothing, so this is safe again
+        // and again (Resolved #419, F173)
         if activate {
             let model = crate::cluster::poll(&shoal)
                 .await
                 .map_err(|error| eyre!(error))?;
             if model.activated_wire >= u64::from(shoal::shared::protocol::SCAN_WIRE_VERSION) {
-                self.grant_seeded_scans(&shoal).await?;
+                let activated = u8::try_from(model.activated_wire).unwrap_or(u8::MAX);
+                self.grant_seeded_scans(&shoal, activated).await?;
             }
         }
         // and the schema, when this build's appends to the one the cluster committed and every

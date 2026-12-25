@@ -622,30 +622,33 @@ struct ReportedDevices {
     empty: std::collections::BTreeSet<crate::shared::devices::DeviceId>,
 }
 
-/// The grants a node's `auth` section seeds a cluster's bootstrap with, `scan` held out
+/// The grants a node's `auth` section seeds a cluster's bootstrap with, `scan` and `critical` held out
 ///
 /// A bootstrap commits its policy below every activation, and a member built before scans cannot
-/// read a committed grant naming `scan`, so the seed is held to what a grant is before the scans'
-/// wire version: `scan` taken out of every grant, `all` committed as reading and writing, and a
-/// grant of `scan` alone dropped. Each grant that lost it is said once by name, so an operator
-/// grants it again once the version is activated, as `shoaladm`'s bootstrap does itself
-/// ([Resolved #404](../../../../docs/src/appendix/resolved/seeded-scan-grants.md)).
+/// read a committed grant naming `scan`, nor one built before levels `critical`, so the seed is held
+/// to what a grant is below every wire version: `scan` and `critical` taken out of every grant, `all`
+/// committed as reading and writing, and a grant of nothing else dropped. Each grant that lost one is
+/// said once by name, so an operator grants it again once its version is activated, as `shoaladm`'s
+/// bootstrap does itself
+/// ([Resolved #404](../../../../docs/src/appendix/resolved/seeded-scan-grants.md),
+/// [F173](../../../../docs/src/features/latency-levels-on-the-wire.md)).
 ///
 /// # Arguments
 ///
 /// * `grants` - The grants the configuration names
 fn seeded_grants(grants: &crate::shared::grants::Grants) -> crate::shared::grants::Grants {
     // what is committed, and what of the configuration it does not say
-    let (kept, held) = grants.held_out(crate::shared::grants::Privileges::SCAN);
+    let waiting = crate::shared::grants::Privileges::held_below(0);
+    let (kept, held) = grants.held_out(waiting);
     for (principal, on, name, privileges) in held {
         event!(
             Level::WARN,
-            msg = "a seeded grant is committed without scan, which a cluster grants only once its scans' wire version is activated",
+            msg = "a seeded grant is committed without what a cluster grants only once its wire version is activated",
             %principal,
             %on,
             %name,
             %privileges,
-            committed = %privileges.without(crate::shared::grants::Privileges::SCAN),
+            committed = %privileges.without(waiting),
         );
     }
     kept
@@ -3590,26 +3593,31 @@ impl Core {
                 name,
                 privileges,
             } => {
-                // a cluster commits no `scan` before its scans' wire version is activated: a member
-                // built before scans cannot read the name. Below it `all` is committed as reading
-                // and writing, as it always was, and `scan` alone is refused by name; from it every
-                // privilege is committed as asked, `all` as itself (F151)
-                let scans = state.activated_wire() >= crate::shared::protocol::SCAN_WIRE_VERSION;
-                let privileges = &if scans {
-                    *privileges
-                } else {
-                    privileges.without(crate::shared::grants::Privileges::SCAN)
-                };
+                // a cluster commits no `scan` before its scans' wire version is activated, nor
+                // `critical` before its levels': a member built before either cannot read the name.
+                // Below scans' `all` is committed as reading and writing, as it always was; what is
+                // held out is taken out of the grant, and a grant of nothing else is refused by name;
+                // from each version its privilege is committed as asked (F151, F173)
+                let activated = state.activated_wire();
+                let held = crate::shared::grants::Privileges::held_below(activated);
+                let asked = *privileges;
+                let privileges = &asked.without(held);
                 if privileges.is_empty() {
-                    let _ = call.reply.send(answer(Err(AdminError::new(
-                        ErrorCode::WireVersion,
+                    // name the privilege that waits on the earlier version
+                    let why = if asked.intersects(crate::shared::grants::Privileges::SCAN) && held.intersects(crate::shared::grants::Privileges::SCAN) {
                         format!(
                             "scan is not granted on this cluster yet: it answers no scan until its \
-                             scans' wire version, {}, is activated, and has activated {}",
+                             scans' wire version, {}, is activated, and has activated {activated}",
                             crate::shared::protocol::SCAN_WIRE_VERSION,
-                            state.activated_wire()
-                        ),
-                    ))));
+                        )
+                    } else {
+                        format!(
+                            "critical is not granted on this cluster yet: it answers nothing at critical \
+                             until its levels' wire version, {}, is activated, and has activated {activated}",
+                            crate::shared::protocol::LEVELS_WIRE_VERSION,
+                        )
+                    };
+                    let _ = call.reply.send(answer(Err(AdminError::new(ErrorCode::WireVersion, why))));
                     return;
                 }
                 let (tables, buckets) = self.served_schema();

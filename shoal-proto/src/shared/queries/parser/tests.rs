@@ -1172,3 +1172,42 @@ fn an_integer_past_an_i64_is_a_u64() {
     assert_eq!(parsed.ordered.expect("ordered").under[0].as_values().expect("a value")[0].value.as_i64(), Some(i64::MIN));
     assert!(ParsedScan::new("SCAN T UNDER a = 18446744073709551616").is_err());
 }
+
+/// A statement may open with `AT <level>`, in any case, before a SELECT, a SCAN or a LIST: the level is split off and
+/// the statement after it parses as it always did, and an AT naming no level, or naming one and nothing after it, is
+/// refused by name at the word that is wrong (F173)
+#[test]
+fn a_statement_names_its_latency_level_with_at() {
+    use crate::shared::levels::LatencyLevel;
+    // each level before each kind of statement, and the statement after it parsed as it is
+    for (prefix, level) in [("AT CRITICAL", LatencyLevel::Critical), ("at standard", LatencyLevel::Standard), ("  At Bulk", LatencyLevel::Bulk)] {
+        let query = format!("{prefix} SELECT * FROM Movie WHERE id = 7");
+        let (named, rest) = latency_prefix(&query).unwrap();
+        assert_eq!(named, Some(level), "{query}");
+        assert_eq!(format!("{:?}", parse(rest.trim_start())), format!("{:?}", parse("SELECT * FROM Movie WHERE id = 7")));
+        let scan = format!("{prefix} SCAN Movie");
+        let (named, rest) = latency_prefix(&scan).unwrap();
+        assert_eq!(named, Some(level));
+        assert!(is_scan(rest) && !is_scan(&scan), "the prefix hides the keyword until it is split off");
+        let list = format!("{prefix} LIST Posters");
+        assert!(is_list(latency_prefix(&list).unwrap().1));
+    }
+    // a statement with no prefix names none and is the whole statement
+    let plain = "SELECT * FROM Movie WHERE id = 7";
+    assert_eq!(latency_prefix(plain).unwrap(), (None, plain));
+    // a field or a table named at is a statement's, never a prefix
+    assert_eq!(latency_prefix("SELECT * FROM at WHERE at = 1").unwrap().0, None);
+    // an AT naming no level is refused at that word, naming the levels there are
+    let refused = latency_prefix("AT soon SELECT * FROM Movie WHERE id = 7").unwrap_err();
+    assert!(refused.message.contains("CRITICAL") && refused.message.contains("soon"), "{}", refused.message);
+    assert_eq!((refused.start, refused.end), (3, 7));
+    // and a level with no statement after it asks for nothing
+    assert!(latency_prefix("AT BULK").is_err());
+    assert!(latency_prefix("AT BULK   ").is_err());
+    // a refusal of the statement after the prefix points into the whole query
+    let query = "AT BULK SELECT * FROM";
+    let (_, rest) = latency_prefix(query).unwrap();
+    let error = within(ParsedSelect::new(rest).unwrap_err(), query, rest);
+    assert_eq!(error.input, query);
+    assert!(error.start >= query.len() - rest.len(), "{error:?}");
+}

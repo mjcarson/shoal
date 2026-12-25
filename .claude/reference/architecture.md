@@ -852,6 +852,17 @@ go through `shoal`.**
   a snapshot carries it in trailer section 2. Each is written only when a shortfall holds anything, so a cluster that
   never counted writes the bytes it always did. The figures `light_short`, `deep_short` and `*_uncounted` are gauges
   `take_cursors` takes, and `served()` is unchanged. No frame moved. Wire 29
+- Since [F173](docs/src/features/latency-levels-on-the-wire.md) a request names its latency level in header flag bits 9
+  and 10 (`Flags::LATENCY_LEVEL`: `00` its kind's default, `01` Critical, `10` Standard, `11` Bulk). A bundle always
+  carries it. **A `ScanPage` or `ObjectOp` carries it only down a connection whose `HelloAck` set
+  `READS_LATENCY_LEVELS`** (bit 9, meaningful on `Hello` and `HelloAck` alone), since a build before it refuses any flag
+  on a page, and any but `STREAMED` on an operation, and ends the connection: a new flag on either head needs the same
+  gate. A forward carries the bundle's level in `ForwardPreamble` byte 33, zero for none. Critical needs
+  `Privileges::CRITICAL`, granted by name alone and never in `ALL`; `Privileges::admits` judges it beside the work's
+  privilege in `authorize`, `judge_scan`, `judge_ordered`, `judge_listing` and `handle_object`, refused `Unauthorized`
+  by name, never lowered. **No grant naming `critical` commits below wire 30** (`LEVELS_WIRE_VERSION`): not at the
+  proposer, not at apply, and not in `seeded_grants` (`Privileges::held_below`). Nothing honours a level yet (M40's
+  later steps). No frame moved. Wire 30
 - Since [F97](docs/src/features/disk-reads-by-queue.md) a read from a pool of copies on disks
   (`PoolSpec::is_rotational`) asks the current holder with the fewest reads queued first
   (`ObjectStore::queue_of`: a local slice's foreground in flight and never fewer than the reads this

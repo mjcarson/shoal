@@ -527,6 +527,7 @@ standalone node always has it.
 | | | 27 | a sorted partition's live rows in its map (O203) |
 | | | 28 | an archive map's runs paged, a block a step (O214) |
 | | | 29 | a scrub's steps count what they passed over (F172) |
+| | | 30 | the `critical` grant (F173) |
 
 ### Wire protocol
 

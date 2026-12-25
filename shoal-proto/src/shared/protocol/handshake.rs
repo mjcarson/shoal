@@ -201,10 +201,33 @@ impl Hello {
         &self,
         max_frame_bytes: u32,
     ) -> Result<[u8; HANDSHAKE_FRAME_LEN], ProtocolError> {
+        self.frame_flagged(Flags::NONE, max_frame_bytes)
+    }
+
+    /// Build the whole frame, header included, with flags in its header
+    ///
+    /// The hello's body has no byte left to spend, so what a client asks for since then rides its header's flags:
+    /// [`Flags::READS_LATENCY_LEVELS`] asks whether the node reads a level on a scan page and an object operation
+    /// ([F173](../../../../docs/src/features/latency-levels-on-the-wire.md)). A server built before it reads a
+    /// hello's header without judging its flags.
+    ///
+    /// # Arguments
+    ///
+    /// * `flags` - The flags to set in the header
+    /// * `max_frame_bytes` - The largest frame the server will accept
+    ///
+    /// # Errors
+    ///
+    /// This cannot fail in practice, as [`Hello::frame`] cannot.
+    pub const fn frame_flagged(
+        &self,
+        flags: Flags,
+        max_frame_bytes: u32,
+    ) -> Result<[u8; HANDSHAKE_FRAME_LEN], ProtocolError> {
         // build the header for a body of exactly one handshake
         let header = match Header::new(
             MessageType::Hello,
-            Flags::NONE,
+            flags,
             HANDSHAKE_BODY_LEN,
             max_frame_bytes,
         ) {
@@ -323,9 +346,32 @@ impl HelloAck {
         &self,
         max_frame_bytes: u32,
     ) -> Result<[u8; HANDSHAKE_FRAME_LEN], ProtocolError> {
-        // flag a refusal in the header as well as in the body
+        self.frame_flagged(Flags::NONE, max_frame_bytes)
+    }
+
+    /// Build the whole frame, header included, with flags in its header beside a refusal's
+    ///
+    /// An acceptance answers what its hello's header asked: [`Flags::READS_LATENCY_LEVELS`] set back says this node
+    /// reads a level on a scan page and an object operation
+    /// ([F173](../../../../docs/src/features/latency-levels-on-the-wire.md)). A refusal carries
+    /// [`Flags::REFUSED`] alone, since nothing it was asked is granted.
+    ///
+    /// # Arguments
+    ///
+    /// * `flags` - The flags an acceptance sets in the header
+    /// * `max_frame_bytes` - The largest frame the client will accept
+    ///
+    /// # Errors
+    ///
+    /// This cannot fail in practice, as [`HelloAck::frame`] cannot.
+    pub const fn frame_flagged(
+        &self,
+        flags: Flags,
+        max_frame_bytes: u32,
+    ) -> Result<[u8; HANDSHAKE_FRAME_LEN], ProtocolError> {
+        // flag a refusal in the header as well as in the body, and an acceptance with what it grants
         let flags = if self.reason.is_accepted() {
-            Flags::NONE
+            flags
         } else {
             Flags::REFUSED
         };

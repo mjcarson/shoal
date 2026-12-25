@@ -170,6 +170,26 @@ partition key: a row matches if its value is any of the listed ones. Filters on 
 fields must all match, so `title IN ('Alien', 'Aliens') AND watched = true` is a disjunction
 inside a conjunction.
 
+## A latency level: `AT`
+
+Since [F173](../features/latency-levels-on-the-wire.md) any statement may open with the latency level it is asked at:
+
+```sql
+AT CRITICAL SELECT * FROM Movie WHERE id = 550
+at bulk SCAN Movie WHERE year = 1982
+AT STANDARD LIST Posters LIMIT 20
+```
+
+`AT` and the level are case-insensitive, and the level is `CRITICAL`, `STANDARD` or `BULK`. With no `AT`, a statement takes
+its kind's default: Standard for a `SELECT` and an ordered `SCAN`, Bulk for a whole `SCAN`, an aggregate and a `LIST`.
+`parser::latency_prefix` splits the prefix off and hands back the rest as a slice of the query; an `AT` naming anything
+else is refused by name at that word (*AT names a latency level, CRITICAL, STANDARD or BULK, and "SOON" is none*), and so
+is a level with no statement after it. The statement's own parser never sees the prefix, and `parser::within` moves a
+refusal of the rest to its place in the whole query. The client's text entry points (`scan_text`, `aggregate_text`,
+`list_text`, `ordered_text`) and shoalctl's query bar take it; a caller that parses a `SELECT` itself splits the prefix
+with `latency_prefix` and sends the rest through `client.at(level)`. A level is judged where the request is admitted:
+`AT CRITICAL` needs the `critical` privilege on what the statement names.
+
 ## What it does not support
 
 - ~~**Only `SELECT *`.** No projection — the literal `*` is required.~~ A projection is now a
@@ -604,6 +624,9 @@ reads, and it pairs each projection with the table it projects so the menu can s
 The operator slot is the one place the menu consults a field's role: `=` and `IN` are offered for
 every field, and `<`, `<=`, `>`, `>=` only for a sort key. Binding refuses a range anywhere else,
 so offering one there would walk a user straight into an error the menu could see coming.
+
+Where a query starts the menu offers `AT` beside `SELECT`, and after `AT` the three levels; past a level, the query is
+analysed as though it began there (`Expecting::Level`, [F173](../features/latency-levels-on-the-wire.md)).
 
 `shoalctl` renders the result; see [its docs](../operations/shoalctl.md#autocompletion).
 

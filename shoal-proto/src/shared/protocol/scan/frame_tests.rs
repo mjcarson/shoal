@@ -5,6 +5,7 @@ use uuid::Uuid;
 use super::frames::*;
 use super::token::*;
 use crate::shared::aggregates::{AggregateOp, AggregateTerm, Number, TermValue};
+use crate::shared::levels::LatencyLevel;
 use crate::shared::partitions::PARTITION_LAYOUT;
 use crate::shared::placement::{tablet_range, TABLET_COUNT};
 use crate::shared::protocol::error::ErrorCode;
@@ -37,6 +38,7 @@ fn page() -> ScanPage {
         layout: PARTITION_LAYOUT,
         kind: ScanTarget::Table,
         level: Some(ReadLevel::Quorum),
+        latency: None,
         body: ScanBody::Partitions,
         tablet_bits: 12,
         groups: true,
@@ -602,6 +604,30 @@ fn a_page_that_cannot_be_right_is_malformed() {
     let mut asked = page();
     asked.spec = vec![0; SCAN_MAX_SPEC_BYTES + 1].into();
     assert!(asked.encode(MAX_FRAME).is_err());
+}
+
+/// A page's latency level rides its header's flags and reads back, every level and none, and any other header flag
+/// still ends the connection (F173)
+#[test]
+fn a_pages_latency_level_rides_its_header_and_nothing_else_does() {
+    for level in LatencyLevel::ALL.map(Some).into_iter().chain([None]) {
+        let mut asked = page();
+        asked.latency = level;
+        let frame = asked.encode(MAX_FRAME).unwrap();
+        // the header names the level alone, and the head is the head the page always wrote
+        let flags = Flags::from_bits(u16::from_le_bytes([frame[2], frame[3]]));
+        assert_eq!(flags, LatencyLevel::flags(level));
+        assert_eq!(frame[HEADER_LEN..], page().encode(MAX_FRAME).unwrap()[HEADER_LEN..]);
+        // and the page reads back with it
+        assert_eq!(read_page(&frame).unwrap(), asked);
+        // a flag beside it that no page carries is still a frame that cannot be right
+        for other in [Flags::STREAMED, Flags::from_bits(1 << 11), Flags::TRACE_CONTEXT] {
+            let mut bad = frame.clone();
+            let bits = flags.union(other).bits().to_le_bytes();
+            bad[2..4].copy_from_slice(&bits);
+            assert!(matches!(read_page(&bad), Err(ProtocolError::MalformedScan(_))), "{other:?} beside {level:?}");
+        }
+    }
 }
 
 /// Each way an answer's frame cannot be right is refused as a malformed frame

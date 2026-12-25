@@ -210,6 +210,7 @@ impl Scan {
             layout: 0,
             kind: ScanTarget::Table,
             level: None,
+            latency: None,
             body: ScanBody::Rows,
             tablet_bits: 12,
             groups: false,

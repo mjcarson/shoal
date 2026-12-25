@@ -110,11 +110,17 @@ impl<'a> Served<'a> {
     }
 }
 
-/// What a grant allows: reading, writing, scanning, any of them, or nothing
+/// What a grant allows: reading, writing, scanning, asking at the Critical latency level, any of them, or nothing
 ///
-/// A set of ~~two~~ three bits rather than an enum, so a check is one mask. It is written in a
+/// A set of ~~two~~ ~~three~~ four bits rather than an enum, so a check is one mask. It is written in a
 /// file and on the wire as a list of names, `[read, write]`, and read from that or from one
 /// string of names separated by commas, `read, write`.
+///
+/// **`critical` is granted by name alone**: `read`, `write` and `all` never imply it, so a request at the
+/// Critical latency level stays rare, which is what keeps it ahead of the rest
+/// ([F173](../../../docs/src/features/latency-levels-on-the-wire.md), Q63). A cluster commits it only once
+/// [`LEVELS_WIRE_VERSION`](super::protocol::LEVELS_WIRE_VERSION) is activated, since a build before levels cannot
+/// read the name.
 ///
 /// **`read` never implies `scan`**: a scan reads a table whole, and an operator may want an
 /// application to get rows by key and never read everything. **`all` includes `scan`**, decided
@@ -135,9 +141,13 @@ impl Privileges {
     ///
     /// Never implied by [`Privileges::READ`].
     pub const SCAN: Privileges = Privileges(1 << 2);
+    /// Asking at the Critical latency level, ahead of every other request, on a table or a bucket
+    ///
+    /// Never implied by any other privilege, nor held by [`Privileges::ALL`] (Q63): granted by name alone.
+    pub const CRITICAL: Privileges = Privileges(1 << 3);
     /// Reading and writing, without scanning: what `all` meant before scans existed
     pub const READ_WRITE: Privileges = Privileges(Privileges::READ.0 | Privileges::WRITE.0);
-    /// Everything: reading, writing and scanning
+    /// Everything `all` names: reading, writing and scanning, never `critical` (Q63)
     pub const ALL: Privileges =
         Privileges(Privileges::READ.0 | Privileges::WRITE.0 | Privileges::SCAN.0);
 
@@ -204,8 +214,8 @@ impl Privileges {
     /// The names of the privileges in this set, in the order they are written
     #[must_use]
     pub fn names(self) -> Vec<&'static str> {
-        // each privilege this set holds, read before write before scan
-        let mut names = Vec::with_capacity(3);
+        // each privilege this set holds, read before write before scan before critical
+        let mut names = Vec::with_capacity(4);
         if self.contains(Privileges::READ) {
             names.push("read");
         }
@@ -215,17 +225,90 @@ impl Privileges {
         if self.contains(Privileges::SCAN) {
             names.push("scan");
         }
+        if self.contains(Privileges::CRITICAL) {
+            names.push("critical");
+        }
         names
+    }
+
+    /// The privileges a cluster that has activated a wire version may not commit yet
+    ///
+    /// A member built before a privilege existed refuses to read a committed grant naming it, so each is held out
+    /// until its wire version is activated: `scan` below [`SCAN_WIRE_VERSION`] (F151), and `critical` below
+    /// [`LEVELS_WIRE_VERSION`] ([F173](../../../docs/src/features/latency-levels-on-the-wire.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `activated` - The wire version the cluster has activated
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use shoal_proto::shared::grants::Privileges;
+    /// use shoal_proto::shared::protocol::{LEVELS_WIRE_VERSION, SCAN_WIRE_VERSION};
+    ///
+    /// assert_eq!(Privileges::held_below(LEVELS_WIRE_VERSION), Privileges::NONE);
+    /// assert_eq!(Privileges::held_below(SCAN_WIRE_VERSION), Privileges::CRITICAL);
+    /// ```
+    ///
+    /// [`SCAN_WIRE_VERSION`]: super::protocol::SCAN_WIRE_VERSION
+    /// [`LEVELS_WIRE_VERSION`]: super::protocol::LEVELS_WIRE_VERSION
+    #[must_use]
+    pub const fn held_below(activated: u8) -> Privileges {
+        // each privilege whose wire version the cluster has not activated yet
+        let mut held = Privileges::NONE;
+        if activated < super::protocol::SCAN_WIRE_VERSION {
+            held = held.union(Privileges::SCAN);
+        }
+        if activated < super::protocol::LEVELS_WIRE_VERSION {
+            held = held.union(Privileges::CRITICAL);
+        }
+        held
+    }
+
+    /// Whether a principal holding these privileges may ask at the latency level a request names
+    ///
+    /// Critical asks for `critical`, which `read`, `write` and `all` never imply; Standard, Bulk and no level at
+    /// all ask for nothing past what the request's own work needs
+    /// ([F173](../../../docs/src/features/latency-levels-on-the-wire.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `latency` - The level the request named, if it named one
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use shoal_proto::shared::grants::Privileges;
+    /// use shoal_proto::shared::levels::LatencyLevel;
+    ///
+    /// assert!(!Privileges::ALL.admits(Some(LatencyLevel::Critical)));
+    /// assert!(Privileges::ALL.admits(Some(LatencyLevel::Bulk)));
+    /// assert!(Privileges::READ.union(Privileges::CRITICAL).admits(Some(LatencyLevel::Critical)));
+    /// ```
+    #[must_use]
+    pub const fn admits(self, latency: Option<super::levels::LatencyLevel>) -> bool {
+        // only Critical has a privilege of its own
+        match latency {
+            Some(super::levels::LatencyLevel::Critical) => self.contains(Privileges::CRITICAL),
+            _ => true,
+        }
     }
 
     /// The names these privileges are written as in a file and on the wire
     ///
-    /// Every privilege is written `all`, which a build from before scans reads as reading and
-    /// writing; any other set is written as its names.
+    /// Every privilege `all` names is written `all`, which a build from before scans reads as reading and
+    /// writing, and `critical` beside it when held, since `all` never names it; any other set is written as its
+    /// names.
     #[must_use]
     pub fn written(self) -> Vec<&'static str> {
+        // `all` for what it names, and `critical` by its own name
         if self.contains(Privileges::ALL) {
-            return vec!["all"];
+            let mut written = vec!["all"];
+            if self.contains(Privileges::CRITICAL) {
+                written.push("critical");
+            }
+            return written;
         }
         self.names()
     }
@@ -247,6 +330,7 @@ impl Privileges {
             "read" => Ok(Privileges::READ),
             "write" => Ok(Privileges::WRITE),
             "scan" => Ok(Privileges::SCAN),
+            "critical" => Ok(Privileges::CRITICAL),
             "all" => Ok(Privileges::ALL),
             _ => Err(GrantError::UnknownPrivilege(name.trim().to_string())),
         }
@@ -412,9 +496,9 @@ impl fmt::Display for GrantError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             GrantError::UnknownPrivilege(name) => {
-                write!(f, "{name} is not a privilege; read, write or all")
+                write!(f, "{name} is not a privilege; read, write, scan, critical or all")
             }
-            GrantError::NoPrivileges => write!(f, "a grant has to name read, write or both"),
+            GrantError::NoPrivileges => write!(f, "a grant has to name a privilege: read, write, scan, critical or all"),
             GrantError::NoPrincipal => write!(f, "a grant has to name a principal"),
             GrantError::UnknownTable {
                 principal,
@@ -960,6 +1044,66 @@ mod tests {
         let (same, none) = kept.held_out(Privileges::SCAN);
         assert_eq!(same, kept);
         assert!(none.is_empty());
+    }
+
+    /// `all` is read, write and scan, never `critical`: the Critical latency level is granted by name alone (Q63, F173)
+    #[test]
+    fn all_never_includes_critical() {
+        // nothing but its own name holds it
+        assert!(!Privileges::ALL.contains(Privileges::CRITICAL));
+        assert_eq!(Privileges::ALL, Privileges::READ_WRITE.union(Privileges::SCAN));
+        for other in [Privileges::READ, Privileges::WRITE, Privileges::SCAN, Privileges::READ_WRITE] {
+            assert!(!other.contains(Privileges::CRITICAL), "{other} holds critical");
+            assert!(!Privileges::CRITICAL.contains(other), "critical holds {other}");
+        }
+        // `all` parsed is `all` without it, and critical beside it is written by name
+        assert_eq!(Privileges::parse("all").unwrap(), Privileges::ALL);
+        assert_eq!(Privileges::parse("critical").unwrap(), Privileges::CRITICAL);
+        let every = Privileges::parse("all, critical").unwrap();
+        assert_eq!(every, Privileges::ALL.union(Privileges::CRITICAL));
+        assert_eq!(every.written(), vec!["all", "critical"]);
+        assert_eq!(Privileges::ALL.written(), vec!["all"]);
+        assert_eq!(Privileges::READ.union(Privileges::CRITICAL).written(), vec!["read", "critical"]);
+        assert_eq!(every.to_string(), "read, write, scan, critical");
+        // a catalog reads it and writes it back as it was granted
+        let grants: Grants = serde_yaml::from_str(
+            "urgent:\n  tables:\n    Movie: [read, critical]\n    Review: all\n    Credit: [all, critical]\n",
+        )
+        .unwrap();
+        assert!(grants.on_table("urgent", "Movie").contains(Privileges::CRITICAL));
+        assert!(!grants.on_table("urgent", "Review").contains(Privileges::CRITICAL));
+        assert_eq!(grants.on_table("urgent", "Credit"), every);
+        let again: Grants = serde_yaml::from_str(&serde_yaml::to_string(&grants).unwrap()).unwrap();
+        assert_eq!(again, grants);
+    }
+
+    /// A cluster holds out each privilege until its wire version is activated: `scan` below 18, `critical` below 30
+    #[test]
+    fn each_privilege_is_held_out_until_its_wire_version() {
+        use crate::shared::protocol::{LEVELS_WIRE_VERSION, SCAN_WIRE_VERSION};
+        // below scans both, past scans critical alone, and from levels nothing
+        let scans = SCAN_WIRE_VERSION;
+        let levels = LEVELS_WIRE_VERSION;
+        assert_eq!(Privileges::held_below(scans - 1), Privileges::SCAN.union(Privileges::CRITICAL));
+        assert_eq!(Privileges::held_below(scans), Privileges::CRITICAL);
+        assert_eq!(Privileges::held_below(levels - 1), Privileges::CRITICAL);
+        assert_eq!(Privileges::held_below(levels), Privileges::NONE);
+        // a catalog held out below levels keeps everything but critical, and names each grant that held it
+        let mut grants = Grants::default();
+        grants.grant("urgent", "Movie", Privileges::READ.union(Privileges::CRITICAL));
+        grants.grant("owner", "Movie", Privileges::ALL);
+        let (kept, held) = grants.held_out(Privileges::held_below(scans));
+        assert_eq!(kept.on_table("urgent", "Movie"), Privileges::READ);
+        assert_eq!(kept.on_table("owner", "Movie"), Privileges::ALL);
+        assert_eq!(
+            held,
+            vec![(
+                "urgent".to_string(),
+                GrantOn::Table,
+                "Movie".to_string(),
+                Privileges::READ.union(Privileges::CRITICAL)
+            )]
+        );
     }
 
     /// Reading a table by key never reaches a scan of it, and `all` does

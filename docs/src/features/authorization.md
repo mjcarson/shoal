@@ -70,14 +70,21 @@ auth:
         '*': [read, write]
 ```
 
-- **`Privileges`** is ~~two bits, `READ` and `WRITE`~~ three bits since
-  [F140](scan-frames.md), `READ`, `WRITE` and `SCAN`, written as a list of names or one string of
+- **`Privileges`** is ~~two bits, `READ` and `WRITE`~~ ~~three bits since
+  [F140](scan-frames.md)~~ four bits since [F173](latency-levels-on-the-wire.md), `READ`, `WRITE`, `SCAN` and `CRITICAL` (below), written as a list of names or one string of
   them; ~~`all` reads as both~~ `all` reads as every one, scanning with it, decided with the user
   on 2026-11-10, and the full set is written back as `all`. `scan` is a scan's privilege, which no
   build answers before M24's later steps; `read` never implies it, and a cluster commits none
   ~~before M25~~ before its scans' wire version is activated ([F151](scan-wire-version.md)), the grants
   a bootstrap seeds included ([Resolved #404](../appendix/resolved/seeded-scan-grants.md)). A get, an exists and a filter need `read`; an insert, an update and a
   delete, conditional or not, need `write`. Neither implies the other.
+- **`critical`**, a fourth bit since [F173](latency-levels-on-the-wire.md), is what a request at the Critical latency
+  level needs on its table or bucket, beside the privilege its work needs. It is granted by name alone: `all` is read,
+  write and scan, never `critical` (decided with the user under Q63, 2026-12-25), and the two together are written
+  `[all, critical]`. A request at Critical without it is refused `Unauthorized` by name (*owner may not read Ledger at
+  critical: it holds all on it*), never lowered; Standard and Bulk need nothing. A cluster commits no grant naming it
+  before wire 30 is activated, its bootstrap's seeded grants included, and `shoaladm` grants the inventory's again past
+  the activation.
 - **`PrincipalGrants`** holds a principal's grants by kind, and a table is ~~the only kind~~ the
   first: `tables`, keyed by the name the schema spells the table, or `*` for every table. What a
   principal holds on a table is its grant on that name and its grant on `*` together. Since
@@ -313,7 +320,8 @@ client's topology frame never does.
 the control state and in every config file; a new privilege is a new name. `scan` is the first
 ([F140](scan-frames.md)): a build from before it refuses the name, so every privilege is written
 `all`, which that build reads, and a cluster's committed grants hold no `scan` until every member
-reads it.
+reads it. `critical` is the second ([F173](latency-levels-on-the-wire.md)), held out of a cluster's grants until wire 30,
+and never part of `all`, so `all` is still a name every build reads.
 
 **A refusal is `Unauthorized` and the query was not routed.** A client that retries is refused the
 same way, and a refused write changed nothing. A query of a bucket's generated table is refused

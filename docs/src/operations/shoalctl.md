@@ -185,6 +185,12 @@ Shortcut mode (`app.rs:402-432`):
 | `w` | Clear the query |
 | `p` | Focus a pane |
 | `c` | Open a cluster tab ([below](#the-cluster-tab)) |
+| `l` | Move the tab's latency level on: each kind's default, critical, standard, bulk ([F173](../features/latency-levels-on-the-wire.md)) |
+
+The status bar shows the tab's level (`latency: default`, critical in red, bulk in grey). Every query the tab runs is
+asked at it, a `SELECT` through `client.at(..)` and a scan, listing or ordered scan by its builder's `.latency(..)`; a
+query's own `AT <level>` ([SHQL](../api/shql.md#a-latency-level-at)) wins over the tab's. Critical is refused by name
+unless the principal holds `critical` on what the query names.
 
 Query box, when the completion menu is open (`TabState::handle_query_input`,
 `shoalctl/src/components/tab.rs`):

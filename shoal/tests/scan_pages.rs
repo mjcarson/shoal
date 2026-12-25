@@ -253,6 +253,7 @@ impl Scan {
             layout: if self.body == ScanBody::Partitions { PARTITION_LAYOUT } else { 0 },
             kind: ScanTarget::Table,
             level: None,
+            latency: None,
             body: self.body,
             tablet_bits: 12,
             groups: false,

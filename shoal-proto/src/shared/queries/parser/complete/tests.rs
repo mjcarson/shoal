@@ -353,3 +353,21 @@ fn an_or_expects_another_field_the_way_an_and_does() {
     let context = at_end("SELECT * FROM Movie WHERE id = 550 or ");
     assert_eq!(context.expecting, Expecting::Field);
 }
+
+/// An AT before a query expects a latency level, and once one is named the query starts as it always does (F173)
+#[test]
+fn an_at_expects_a_level_and_then_the_query() {
+    // the level after the AT, typed or not yet
+    assert_eq!(at_end("AT ").expecting, Expecting::Level);
+    let context = at_end("AT cri");
+    assert_eq!(context.expecting, Expecting::Level);
+    assert_eq!(context.word, "cri");
+    // a level named, and the query after it walked as before
+    assert_eq!(at_end("AT CRITICAL ").expecting, Expecting::Select);
+    assert_eq!(at_end("at bulk SELECT ").expecting, Expecting::Star);
+    let context = at_end("AT STANDARD SELECT * FROM Movie WHERE ti");
+    assert_eq!(context.expecting, Expecting::Field);
+    assert_eq!(context.table.as_deref(), Some("Movie"));
+    // a word after AT that names no level leaves nothing to offer
+    assert_eq!(at_end("AT soon ").expecting, Expecting::Nothing);
+}

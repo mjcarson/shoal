@@ -12,6 +12,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
+use shoal::shared::levels::LatencyLevel;
 use shoal::shared::queries::parser;
 use shoal::{client::Shoal, traits::QuerySupport};
 use std::collections::VecDeque;
@@ -223,6 +224,23 @@ impl ScanView {
     }
 }
 
+/// A scan about to start, asked at a latency level if one was named (F173)
+///
+/// # Arguments
+///
+/// * `builder` - The scan
+/// * `latency` - The level, if any
+fn leveled<S: QuerySupport, T>(
+    builder: shoal::client::scans::ScanBuilder<'_, S, T>,
+    latency: Option<LatencyLevel>,
+) -> shoal::client::scans::ScanBuilder<'_, S, T> {
+    // a level named, or the builder as it was
+    match latency {
+        Some(level) => builder.latency(level),
+        None => builder,
+    }
+}
+
 /// How long a scan's task waits between looks at whether its view wants another page
 const SCAN_VIEW_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
@@ -235,12 +253,14 @@ const SCAN_VIEW_POLL: std::time::Duration = std::time::Duration::from_millis(50)
 /// * `scan` - The scan, as SHQL parsed it
 /// * `view` - The tab's view of it: whether it is still wanted, and how many pages are
 /// * `app_tx` - Where the pages go
+/// * `latency` - The latency level its pages ask for, if any (F173)
 async fn run_scan<S>(
     shoal: Arc<Shoal<S>>,
     tab_id: Uuid,
     scan: shoal::shared::queries::ShqlScan,
     view: ScanView,
     app_tx: AsyncSender<AppEvent<S>>,
+    latency: Option<LatencyLevel>,
 ) where
     S: QuerySupport + Send + Sync + 'static,
 {
@@ -261,7 +281,7 @@ async fn run_scan<S>(
     };
     // an aggregate is folded whole and drawn as one row of its total (F156)
     if let Some(aggregate) = scan.aggregate.clone() {
-        let total = match shoal.aggregate_shql(scan).start().await {
+        let total = match leveled(shoal.aggregate_shql(scan), latency).start().await {
             Ok(mut running) => running.total().await,
             Err(error) => Err(error),
         };
@@ -271,7 +291,7 @@ async fn run_scan<S>(
         };
         return;
     }
-    let running = match shoal.scan_shql(scan).start().await {
+    let running = match leveled(shoal.scan_shql(scan), latency).start().await {
         Ok(running) => running,
         Err(error) => {
             send(Err(format!("{error:?}")), true).await;
@@ -291,12 +311,14 @@ async fn run_scan<S>(
 /// * `list` - The listing, as SHQL parsed it
 /// * `view` - The tab's view of it: whether it is still wanted, and how many pages are
 /// * `app_tx` - Where the pages go
+/// * `latency` - The latency level its pages ask for, if any (F173)
 async fn run_list<S>(
     shoal: Arc<Shoal<S>>,
     tab_id: Uuid,
     list: shoal::shared::queries::ShqlList,
     view: ScanView,
     app_tx: AsyncSender<AppEvent<S>>,
+    latency: Option<LatencyLevel>,
 ) where
     S: QuerySupport + Send + Sync + 'static,
 {
@@ -315,7 +337,7 @@ async fn run_list<S>(
                 .is_ok()
         }
     };
-    let running = match shoal.list_shql(list).start().await {
+    let running = match leveled(shoal.list_shql(list), latency).start().await {
         Ok(running) => running,
         Err(error) => {
             send(Err(format!("{error:?}")), true).await;
@@ -337,8 +359,15 @@ const ORDERED_VIEW_PAGE: usize = 200;
 /// * `query` - The statement, bound again on this task
 /// * `view` - The tab's view of it
 /// * `app_tx` - Where its pages go
-async fn run_ordered<S>(shoal: Arc<Shoal<S>>, tab_id: Uuid, query: String, view: ScanView, app_tx: AsyncSender<AppEvent<S>>)
-where
+/// * `latency` - The latency level its pages ask for: the statement's own or the tab's, if any (F173)
+async fn run_ordered<S>(
+    shoal: Arc<Shoal<S>>,
+    tab_id: Uuid,
+    query: String,
+    view: ScanView,
+    app_tx: AsyncSender<AppEvent<S>>,
+    latency: Option<LatencyLevel>,
+) where
     S: QuerySupport + Send + Sync + 'static,
 {
     // one page of the scan sent to the app, as a scan's is
@@ -357,7 +386,10 @@ where
         }
     };
     let started = match shoal.ordered_text(&query) {
-        Ok((ordered, _)) => ordered.start().await,
+        Ok((ordered, _)) => match latency {
+            Some(level) => ordered.latency(level).start().await,
+            None => ordered.start().await,
+        },
         Err(error) => Err(error),
     };
     let mut running = match started {
@@ -473,6 +505,9 @@ pub struct Tab<S: QuerySupport> {
     pub query: String,
     /// The cursor position within the query text
     pub query_cursor: usize,
+    /// The latency level this tab's queries ask for, or each kind's default; a query's own `AT <level>` wins
+    /// ([F173](../../../docs/src/features/latency-levels-on-the-wire.md))
+    pub latency: Option<LatencyLevel>,
     /// The completions on offer for the query as it currently stands
     pub completion: CompletionState,
     /// Vertical scroll offset for the content area, in lines: any number of them, since the pane draws only the
@@ -545,6 +580,7 @@ where
             error: None,
             query: String::new(),
             query_cursor: 0,
+            latency: None,
             completion: CompletionState::default(),
             scroll_y: 0,
             scroll_x: 0,
@@ -722,13 +758,24 @@ where
         }
         // whatever this tab was scanning, it is scanning no longer
         self.scan.stop();
+        // the level a statement names before itself, `AT CRITICAL ..`, over the tab's own (F173)
+        let (named, statement) = match parser::latency_prefix(&self.query) {
+            Ok((named, statement)) => (named, statement.to_owned()),
+            Err(e) => {
+                self.error = Some(QueryError::parse(&e));
+                return;
+            }
+        };
+        let latency = named.or(self.latency);
+        // a refusal of the statement after the level, pointed at where it is in the whole query
+        let refused = |e: shoal::client::ShqlParseError, query: &str| parser::within(e, query, &statement);
         // a LIST is a statement of its own, a bucket's objects shown a page at a time as a scan's rows
         // are (F160)
-        if parser::is_list(&self.query) {
-            let list = match shoal::shared::queries::ShqlList::parse::<S>(&self.query) {
+        if parser::is_list(&statement) {
+            let list = match shoal::shared::queries::ShqlList::parse::<S>(&statement) {
                 Ok(list) => list,
                 Err(e) => {
-                    self.error = Some(QueryError::parse(&e));
+                    self.error = Some(QueryError::parse(&refused(e, &self.query)));
                     return;
                 }
             };
@@ -745,11 +792,13 @@ where
                 list,
                 self.scan.clone(),
                 app_tx.clone(),
+                latency,
             ));
             return;
         }
-        // an ordered SCAN of a declared order, its entries or rows shown a page at a time as a scan's (F169)
-        if parser::is_ordered_scan(&self.query) {
+        // an ordered SCAN of a declared order, its entries or rows shown a page at a time as a scan's (F169);
+        // its text keeps its level, which the client's own parse splits off
+        if parser::is_ordered_scan(&statement) {
             let (ordered, headers) = match shoal.ordered_text(&self.query) {
                 Ok(ordered) => ordered,
                 Err(shoal::Errors::ShqlParse(e)) => {
@@ -777,15 +826,16 @@ where
                 self.query.clone(),
                 self.scan.clone(),
                 app_tx.clone(),
+                latency,
             ));
             return;
         }
         // a SCAN is a statement of its own, shown a page at a time
-        if parser::is_scan(&self.query) {
-            let scan = match S::parse_scan(&self.query) {
+        if parser::is_scan(&statement) {
+            let scan = match S::parse_scan(&statement) {
                 Ok(scan) => scan,
                 Err(e) => {
-                    self.error = Some(QueryError::parse(&e));
+                    self.error = Some(QueryError::parse(&refused(e, &self.query)));
                     return;
                 }
             };
@@ -804,16 +854,17 @@ where
                 scan,
                 self.scan.clone(),
                 app_tx.clone(),
+                latency,
             ));
             return;
         }
         // try to parse our query
-        let query = match S::parse(&self.query) {
+        let query = match S::parse(&statement) {
             Ok(q) => q,
             Err(e) => {
                 // show the parse error in the UI and leave the query for the user to fix, with
                 // the span kept apart from the message so the query box can underline it
-                self.error = Some(QueryError::parse(&e));
+                self.error = Some(QueryError::parse(&refused(e, &self.query)));
                 return;
             }
         };
@@ -827,7 +878,7 @@ where
         let app_tx = app_tx.clone();
         // start a task to execute this query
         tokio::task::spawn(async move {
-            query_bar::run::<S>(shoal, tab, table_name, query, app_tx).await
+            query_bar::run::<S>(shoal, tab, table_name, query, app_tx, latency).await
         })
         .await
         .unwrap();
@@ -1513,6 +1564,19 @@ where
             if dy > 0 && tab.scroll_y >= max_y && tab.scan.running() {
                 tab.scan.more();
             }
+        }
+    }
+
+    /// Move the active tab's latency level on: each kind's default, then critical, standard and bulk (F173)
+    pub fn cycle_latency(&mut self) {
+        // the active tab's level, past the last back to each kind's default
+        if let Some(active_tab) = self.get_active_mut() {
+            active_tab.latency = match active_tab.latency {
+                None => Some(LatencyLevel::Critical),
+                Some(LatencyLevel::Critical) => Some(LatencyLevel::Standard),
+                Some(LatencyLevel::Standard) => Some(LatencyLevel::Bulk),
+                Some(LatencyLevel::Bulk) => None,
+            };
         }
     }
 

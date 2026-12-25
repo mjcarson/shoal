@@ -32,6 +32,7 @@ use shoal_proto::shared::order::{OrderedTable, ORDER_TABLET_BYTES};
 use shoal_proto::shared::ordered::{ordered_fingerprint, OrderedSpec};
 use shoal_proto::shared::partitions::{PartitionValidator, PartitionedRow};
 use shoal_proto::shared::placement::tablet_range;
+use shoal_proto::shared::levels::LatencyLevel;
 use shoal_proto::shared::protocol::read::{ReadLevel, SessionToken};
 use shoal_proto::shared::protocol::scan::{
     OrderedPage, PageExpect, RowsPage, ScanBody, ScanCursor, ScanFloor, ScanIdentity, ScanTarget, ScanToken,
@@ -86,6 +87,8 @@ pub struct OrderedBuilder<'a, S: QuerySupport, T> {
     row_spec: Option<Vec<u8>>,
     /// The level its pages are read at, or the table's policy
     level: Option<ReadLevel>,
+    /// The latency level its pages ask for, or an ordered scan's default, Standard; no part of its identity (F173)
+    latency: Option<LatencyLevel>,
     /// Which copies of a cluster's tablets it reads from first
     prefer: Option<Prefer>,
     /// The rows, answer bytes and work a page may take, zero for a page's defaults
@@ -107,6 +110,20 @@ impl<S: QuerySupport, T> OrderedBuilder<'_, S, T> {
     #[must_use]
     pub fn level(mut self, level: ReadLevel) -> Self {
         self.level = Some(level);
+        self
+    }
+
+    /// Ask for every page at a latency level rather than an ordered scan's default, Standard
+    ///
+    /// Named only to a node whose hello ack said it reads levels, as a scan's is; Critical needs the `critical`
+    /// grant on the table ([F173](../../../../../docs/src/features/latency-levels-on-the-wire.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The level
+    #[must_use]
+    pub fn latency(mut self, level: LatencyLevel) -> Self {
+        self.latency = Some(level);
         self
     }
 
@@ -287,6 +304,7 @@ impl<'a, S: QuerySupport, T> OrderedBuilder<'a, S, T> {
             let mut builder = self.client.scan_of(what);
             builder.tablets = [tablet].into_iter().collect::<TabletSet>();
             builder.level = level;
+            builder.latency = self.latency;
             (builder.rows, builder.answer_bytes, builder.work) = self.page;
             // its pages' bytes a share of the scan's, so a wide spread's pages together hold what one scan's would
             builder.answer_bytes = ordered_page_bytes(builder.answer_bytes, self.tablets.len(), self.row_spec.is_some());
@@ -727,6 +745,7 @@ impl<S: QuerySupport> Shoal<S> {
             page: (0, 0, 0),
             patience: None,
             tokens: Vec::new(),
+            latency: None,
             resumed: None,
         }
     }
@@ -767,6 +786,7 @@ impl<S: QuerySupport> Shoal<S> {
             page: (0, 0, 0),
             patience: None,
             tokens: Vec::new(),
+            latency: None,
             resumed: None,
         })
     }
@@ -792,6 +812,7 @@ impl<S: QuerySupport> Shoal<S> {
             page: (0, 0, 0),
             patience: None,
             tokens: Vec::new(),
+            latency: None,
             resumed: None,
         }
     }
@@ -807,9 +828,12 @@ impl<S: QuerySupport> Shoal<S> {
     ///
     /// A statement that is not a well formed ordered scan of one of this schema's declared tables.
     pub fn ordered_text(&self, query: &str) -> Result<(OrderedBuilder<'_, S, Vec<String>>, Vec<&'static str>), Errors> {
-        let scan = S::parse_ordered(query).map_err(Errors::ShqlParse)?;
+        // a level the statement names before itself, as `AT CRITICAL SCAN .. UNDER ..` (F173)
+        let (latency, scan) = super::leveled_statement(query, S::parse_ordered).map_err(Errors::ShqlParse)?;
         let headers = scan.headers.clone();
-        Ok((self.ordered_shql(scan), headers))
+        let mut builder = self.ordered_shql(scan);
+        builder.latency = latency;
+        Ok((builder, headers))
     }
 }
 

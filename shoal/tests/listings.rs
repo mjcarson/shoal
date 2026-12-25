@@ -14,7 +14,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rkyv::util::AlignedVec;
-use shoal::client::{Errors, ListedObject, Shoal};
+use shoal::client::{Errors, LatencyLevel, ListedObject, Shoal};
 use shoal::server::conf::{Auth, Conf};
 use shoal::server::faults;
 use shoal::server::ShoalPool;
@@ -172,6 +172,7 @@ fn listing_page(tablets: TabletSet) -> ScanPage {
         layout: 0,
         kind: ScanTarget::Listing,
         level: None,
+        latency: None,
         body: ScanBody::Rows,
         tablet_bits: 12,
         groups: false,
@@ -589,6 +590,76 @@ async fn a_listing_needs_the_buckets_scan_grant() -> Result<(), TestError> {
     // and a listing's grant reaches nothing else: the lister reads no object by its path
     let lister = connect("lister").await?;
     assert!(lister.bucket::<Posters>().get("granted/7").await.is_err());
+    drop(pool);
+    Ok(())
+}
+
+/// An object's operation and a bucket's listing at Critical need `critical` on the bucket, which `all` never implies:
+/// without it each is refused `Unauthorized` by name, naming `critical`; with it each is answered; and at Standard or
+/// Bulk each needs nothing past what it did ([F173](../../docs/src/features/latency-levels-on-the-wire.md))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_critical_object_or_listing_needs_its_grant() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let password = "correct horse battery staple";
+    let auth = Auth::default()
+        .required(true)
+        .user("owner", password)
+        .user("pager", password)
+        .grant_bucket("owner", "Posters", Privileges::ALL)
+        .grant_bucket("pager", "Posters", Privileges::ALL.union(Privileges::CRITICAL));
+    let conf = conf_of(&temp_dir).auth(auth);
+    let mut pool = ShoalPool::<Media>::start(conf)?;
+    let addr = pool.ready(utils::READY_TIMEOUT)?.to_string();
+    let connect = |user: &'static str| {
+        let addr = addr.clone();
+        async move { Shoal::<MediaClient>::with_credentials(&addr, Credentials::scram(user, password)).await }
+    };
+    let owner = connect("owner").await?;
+    for at in 0..5u64 {
+        owner.bucket::<Posters>().put(&format!("paged/{at}"), &bytes(100, at)).await?;
+    }
+    // the owner's get at Critical is refused by name, and its put at Critical writes nothing
+    let critical = owner.bucket::<Posters>().latency(LatencyLevel::Critical);
+    match critical.get("paged/1").await {
+        Err(Errors::Server { code, msg, .. }) => {
+            assert_eq!(code, ErrorCode::Unauthorized, "{msg}");
+            assert!(msg.contains("read bucket Posters at critical"), "{msg}");
+        }
+        other => panic!("a get at critical was answered without the grant: {:?}", other.map(|(info, _)| info)),
+    }
+    assert!(critical.put("paged/new", &bytes(100, 9)).await.is_err(), "a put at critical was answered");
+    assert!(owner.bucket::<Posters>().get("paged/new").await.is_err(), "a refused put wrote its object");
+    // and its listing at Critical
+    let mut listing = owner.bucket::<Posters>().list().latency(LatencyLevel::Critical).start().await?;
+    match listing.next().await {
+        Some(Err(Errors::Server { code, msg, .. })) => {
+            assert_eq!(code, ErrorCode::Unauthorized, "{msg}");
+            assert!(msg.contains("list bucket Posters at critical"), "{msg}");
+        }
+        other => panic!("a listing at critical was not refused: {:?}", other.map(|object| object.map(|object| object.path))),
+    }
+    // at Standard and Bulk the owner gets and lists as before
+    for level in [LatencyLevel::Standard, LatencyLevel::Bulk] {
+        assert_eq!(owner.bucket::<Posters>().latency(level).get("paged/1").await?.1, bytes(100, 1));
+        let mut listing = owner.bucket::<Posters>().list().latency(level).start().await?;
+        let mut got = Vec::new();
+        while let Some(object) = listing.next().await {
+            got.push(object?);
+        }
+        assert_eq!(paths_once(&got).len(), 5, "the owner could not list at {level}");
+    }
+    // the pager gets, puts and lists at Critical
+    let pager = connect("pager").await?;
+    let paged = pager.bucket::<Posters>().latency(LatencyLevel::Critical);
+    assert_eq!(paged.get("paged/2").await?.1, bytes(100, 2));
+    paged.put("paged/5", &bytes(100, 5)).await?;
+    let mut listing = pager.bucket::<Posters>().list().latency(LatencyLevel::Critical).start().await?;
+    let mut got = Vec::new();
+    while let Some(object) = listing.next().await {
+        got.push(object?);
+    }
+    assert_eq!(paths_once(&got).len(), 6, "the pager could not list at critical");
     drop(pool);
     Ok(())
 }

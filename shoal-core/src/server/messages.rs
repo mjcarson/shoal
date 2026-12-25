@@ -567,6 +567,9 @@ where
         /// What the bundle said about how its reads are served, if it said anything
         /// ([F41](../../../docs/src/features/read-consistency.md))
         options: Option<crate::shared::protocol::read::ReadOptions>,
+        /// The latency level the bundle named in its header, if it named one
+        /// ([F173](../../../docs/src/features/latency-levels-on-the-wire.md))
+        latency: Option<crate::shared::levels::LatencyLevel>,
     },
     /// A bundle the object layer built on this shard, routed as a client's is but past the front
     /// door, its answers going to the shard's object lane
@@ -1314,12 +1317,14 @@ impl<D: ShoalDatabase> ServerMsg<D> {
                 data,
                 base,
                 options,
+                latency,
             } => ServerMsg::Client {
                 peer: *peer,
                 span: span.clone(),
                 data: data.clone(),
                 base: *base,
                 options: options.clone(),
+                latency: *latency,
             },
             ServerMsg::NewClient {
                 client,

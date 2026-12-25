@@ -506,6 +506,7 @@ fn peer_rejects_wrong_cluster_identity_and_malformed_payload() {
         attempt: 0,
         base_index: 0,
         hops: 0,
+        level: None,
         remaining_ms: 1000,
         entries: 1,
         entries_len: entry_bytes.len() as u32,

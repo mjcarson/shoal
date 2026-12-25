@@ -368,6 +368,7 @@ where
     /// - w: Clear the query box
     /// - t: Create a new tab
     /// - p: Close the current tab
+    /// - l: Move the current tab's latency level on (F173)
     ///
     /// # Arguments
     ///
@@ -381,6 +382,9 @@ where
             KeyCode::Char('q') => self.focus_query(),
             // clear the query box
             KeyCode::Char('w') => self.tabs.clear_query(),
+            // the tab's latency level: each kind's default, then critical, standard and bulk
+            // ([F173](../../docs/src/features/latency-levels-on-the-wire.md))
+            KeyCode::Char('l') => self.tabs.cycle_latency(),
             // open a cluster tab ([F50](../../docs/src/features/cluster-operations.md))
             KeyCode::Char('c') => {
                 self.tabs.add_cluster_tab(&self.shoal, &self.app_tx);
@@ -604,7 +608,12 @@ where
 
         // Render fixed chrome
         self.tabs_component.render(frame, chunks[0], &self.tabs);
-        self.status_bar.render(frame, chunks[4], self.mode);
+        self.status_bar.render(
+            frame,
+            chunks[4],
+            self.mode,
+            self.tabs.get_active().and_then(|tab| tab.latency),
+        );
         // hang on to the query box's area so clicks on it can be spotted
         self.query_area = Some(chunks[1]);
         // draw the query box, which hands back where it put the cursor

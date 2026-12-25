@@ -185,6 +185,7 @@ use winnow::prelude::*;
 use winnow::token::{take_till, take_while};
 
 use crate::client::ShqlParseError;
+use crate::shared::levels::LatencyLevel;
 
 mod complete;
 
@@ -1947,6 +1948,82 @@ fn aggregate_list(input: &mut &str, query: &str) -> Result<Vec<ParsedAggregate>,
     }
     *input = &input["FROM".len()..];
     Ok(aggregates)
+}
+
+/// Split the `AT <level>` a statement may open with from the statement it names a latency level for
+///
+/// `AT CRITICAL`, `AT STANDARD` or `AT BULK`, in any case, goes before any statement, a `SELECT`, a `SCAN` or a
+/// `LIST`, and asks for it at that level; a statement without one runs at its kind's default
+/// ([F173](../../../../docs/src/features/latency-levels-on-the-wire.md)). The statement after it is returned as a
+/// slice of the query, so a caller parses it as it parsed every statement before levels, and shifts what that parse
+/// refuses back onto the whole query with [`within`].
+///
+/// # Arguments
+///
+/// * `query` - The statement, with or without a level before it
+///
+/// # Errors
+///
+/// An `AT` followed by anything but a level's name, or by no statement, pointing at where it went wrong.
+///
+/// # Examples
+///
+/// ```
+/// use shoal_proto::shared::levels::LatencyLevel;
+/// use shoal_proto::shared::queries::parser::latency_prefix;
+///
+/// let (level, rest) = latency_prefix("AT bulk SCAN Movie").unwrap();
+/// assert_eq!(level, Some(LatencyLevel::Bulk));
+/// assert_eq!(rest.trim(), "SCAN Movie");
+/// assert_eq!(latency_prefix("SCAN Movie").unwrap().0, None);
+/// assert!(latency_prefix("AT soon SCAN Movie").is_err());
+/// ```
+pub fn latency_prefix(query: &str) -> Result<(Option<LatencyLevel>, &str), ShqlParseError> {
+    // a statement that opens with no AT names no level, and is the whole statement
+    let trimmed = query.trim_start();
+    if !starts_with_keyword(trimmed, "AT") {
+        return Ok((None, query));
+    }
+    // the word after the AT, which has to name a level
+    let after = trimmed["AT".len()..].trim_start();
+    let start = query.len() - after.len();
+    let word_len = after.find(char::is_whitespace).unwrap_or(after.len());
+    let word = &after[..word_len];
+    let level = LatencyLevel::parse(word).map_err(|_| {
+        ShqlParseError::new(
+            format!("AT names a latency level, CRITICAL, STANDARD or BULK, and {word:?} is none"),
+            start,
+            start + word_len,
+            query,
+        )
+    })?;
+    // and a statement after it, since a level alone asks for nothing
+    let rest = &after[word_len..];
+    if rest.trim().is_empty() {
+        return Err(ShqlParseError::at_position(
+            "Expected a statement after AT <level>",
+            query.len(),
+            query,
+        ));
+    }
+    Ok((Some(level), rest))
+}
+
+/// A refusal of the statement after an `AT <level>`, moved onto the whole query it was cut from
+///
+/// # Arguments
+///
+/// * `error` - What parsing the statement after the prefix refused
+/// * `query` - The whole query, prefix included
+/// * `rest` - The statement after the prefix, a slice of `query` that [`latency_prefix`] returned
+#[must_use]
+pub fn within(mut error: ShqlParseError, query: &str, rest: &str) -> ShqlParseError {
+    // the statement is the query's tail, so every position in it is the prefix's length further on
+    let offset = query.len() - rest.len();
+    error.start += offset;
+    error.end += offset;
+    error.input = query.to_string();
+    error
 }
 
 /// Whether a statement is a SCAN, by its first keyword

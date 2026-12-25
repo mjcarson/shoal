@@ -14,6 +14,7 @@ use ratatui::{
 };
 use rkyv::Archive;
 use shoal::client::Shoal;
+use shoal::shared::levels::LatencyLevel;
 use shoal::traits::QuerySupport;
 use std::sync::Arc;
 use unicode_width::UnicodeWidthChar;
@@ -26,12 +27,23 @@ use crate::{AppEvent, app::QueryResult};
 const MAX_QUERY_ROWS: usize = 5;
 
 /// Execute queries for shoalctl
+///
+/// # Arguments
+///
+/// * `shoal` - The client
+/// * `tab_id` - The tab the answer is shown in
+/// * `table_name` - The table the query names
+/// * `query` - The query
+/// * `app_tx` - Where the answer goes
+/// * `latency` - The latency level it asks for: its statement's own or its tab's, if any
+///   ([F173](../../../../docs/src/features/latency-levels-on-the-wire.md))
 pub async fn run<S: QuerySupport>(
     shoal: Arc<Shoal<S>>,
     tab_id: Uuid,
     table_name: S::TableNames,
     query: S::QueryKinds,
     app_tx: AsyncSender<AppEvent<S>>,
+    latency: Option<LatencyLevel>,
 ) where
     S: QuerySupport + Send + Sync + 'static,
     S::TableNames: Send,
@@ -52,8 +64,12 @@ pub async fn run<S: QuerySupport>(
             >,
         >,
 {
-    // execute this query and wrap the result
-    let result = match shoal.send_one(query).await {
+    // execute this query at its level, if it names one, and wrap the result
+    let sent = match latency {
+        Some(level) => shoal.at(level).send_one(query).await,
+        None => shoal.send_one(query).await,
+    };
+    let result = match sent {
         Ok(response) => QueryResult::Response(response),
         Err(error) => QueryResult::Error(error),
     };

@@ -502,6 +502,18 @@ carry each row ([What's left to do](whats-left-todo.md#latency-levels-a-request-
 **Not settled here**: whether Standard is held to a depth while Critical is in flight on a device, which M40 measures
 ([W43](latency-levels.md#a-device)).
 
+#### m40-wire: the level on the wire (2026-12-25)
+
+Recorded 2026-12-25, with the user, while M40's first step was planned. Reading the decoders found
+[W43's wire](latency-levels.md#on-the-wire) could not be built as drawn, and the client's names collided. The user
+chose each row. Built as [F173](../../features/latency-levels-on-the-wire.md).
+
+| Decision | Evidence |
+| --- | --- |
+| **A scan's page and an object's operation name a level only down a connection whose node said it reads levels**, by a flag on the hello's header (`READS_LATENCY_LEVELS`) that a node which does sets on its ack. A bundle always carries its level | W43 said a peer round trips an unknown flag. A build before levels refuses any header flag on a page (`ScanPage::decode_parts`) and any but `STREAMED` on an operation (`ObjectOp::decode`), and ends the connection. The hello's capability byte is full and its body has no reserved byte; a wire version would hold levels from a cluster until every member runs a build that reads them, when a bundle's bits need nothing |
+| **The client's name is `.latency(LatencyLevel)`**, on `SendOptions`, the scan builders and a bucket's objects, with `client.at(LatencyLevel::Critical)` the handle | A scan builder's `.level(ReadLevel)` names its read consistency already |
+| **Wire 30 (`LEVELS_WIRE_VERSION`) gates committing `critical`**: no grant naming it commits below 30, at the proposer or at any replica; a bootstrap holds it out, and shoaladm grants it again past the activation; a standalone node grants it from its file at once | A member built before levels refuses a privilege's name it does not know, and could not read the cluster's state, as one built before scans refused `scan` ([F151](../../features/scan-wire-version.md), [Resolved #404](../../appendix/resolved/seeded-scan-grants.md)) |
+
 ### The acceptance index
 
 Every test the pages name, by the gate that owns it. These tables join

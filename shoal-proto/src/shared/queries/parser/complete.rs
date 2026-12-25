@@ -15,6 +15,7 @@
 //!    the `shql-complete` feature since it fuzzy matches with `nucleo-matcher`.
 
 use super::{is_ident_continue, is_ident_start};
+use crate::shared::levels::LatencyLevel;
 
 #[cfg(feature = "shql-complete")]
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
@@ -34,8 +35,10 @@ mod tests;
 /// The kind of thing the grammar expects at the cursor
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expecting {
-    /// The `SELECT` keyword that starts every query
+    /// The `SELECT` keyword that starts every query, or the `AT` that names its latency level first
     Select,
+    /// The latency level an `AT` names: `CRITICAL`, `STANDARD` or `BULK` (F173)
+    Level,
     /// The `*` that asks for whole rows, or the name of a projection
     Star,
     /// The `FROM` keyword
@@ -294,6 +297,10 @@ pub fn analyze(query: &str, cursor: usize) -> CompletionContext {
             (Expecting::Select, Token::Ident(word)) if is_keyword(word, "SELECT") => {
                 Expecting::Star
             }
+            // an AT before it, naming the query's latency level (F173)
+            (Expecting::Select, Token::Ident(word)) if is_keyword(word, "AT") => Expecting::Level,
+            // the level it names, after which the query starts as it always does
+            (Expecting::Level, Token::Ident(word)) if LatencyLevel::parse(word).is_ok() => Expecting::Select,
             // the projection, which is either a star or the name of a projection
             (Expecting::Star, Token::Star) => Expecting::From,
             (Expecting::Star, Token::Ident(_)) => Expecting::From,
@@ -598,8 +605,16 @@ fn field_detail(role: FieldRole, type_name: Option<String>) -> String {
 #[cfg(feature = "shql-complete")]
 fn candidates<S: QuerySupport>(context: &CompletionContext) -> Vec<Suggestion> {
     match &context.expecting {
-        // the keywords and punctuation that hold a query together
-        Expecting::Select => vec![keyword_suggestion("SELECT", &context.word)],
+        // the keywords and punctuation that hold a query together, and the AT that may name its level first
+        Expecting::Select => vec![
+            keyword_suggestion("SELECT", &context.word),
+            keyword_suggestion("AT", &context.word),
+        ],
+        // the latency levels an AT may name (F173)
+        Expecting::Level => LatencyLevel::ALL
+            .iter()
+            .map(|level| keyword_suggestion(&level.name().to_ascii_uppercase(), &context.word))
+            .collect(),
         // a query asks for whole rows with a star, or for a subset of them by naming one of
         // this databases projections. the table is not known yet at this point in the query,
         // so every projection is offered and binding is what rejects one of another table

@@ -10,7 +10,7 @@
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
-use shoal::client::{Errors, Shoal};
+use shoal::client::{Errors, LatencyLevel, Shoal};
 use shoal::server::conf::Auth;
 use shoal::server::ShoalPool;
 use shoal::shared::auth::Credentials;
@@ -203,6 +203,84 @@ async fn a_principal_does_only_what_it_was_granted() -> Result<(), TestError> {
         assert_eq!(code, ErrorCode::Unauthorized);
         assert!(msg.contains("Secret") && msg.contains("nothing"), "{msg}");
     }
+    pool.exit()?;
+    Ok(())
+}
+
+/// A request at Critical needs `critical` on every table it names, which `all` never implies: without it a get and a
+/// write are refused `Unauthorized` by name, naming the principal, the table and `critical`, and the write changes
+/// nothing; with it both are answered; and Standard and Bulk need nothing past what the queries do
+/// ([F173](../../docs/src/features/latency-levels-on-the-wire.md))
+#[tokio::test]
+async fn a_critical_request_without_its_grant_is_refused() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    // `owner` holds everything a grant of `all` holds on every table, and `pager` that and `critical` on the ledger
+    let auth = Auth::default()
+        .required(true)
+        .user("owner", PASSWORD)
+        .user("pager", PASSWORD)
+        .grant("owner", EVERY_TABLE, Privileges::ALL)
+        .grant("pager", "Ledger", Privileges::ALL.union(Privileges::CRITICAL));
+    let conf = utils::build_config(&temp_dir).auth(auth);
+    let mut pool = ShoalPool::<GrantDb>::start(conf)?;
+    let addr = pool.ready(utils::READY_TIMEOUT)?.to_string();
+    let owner = connect_as(&addr, "owner").await?;
+    let pager = connect_as(&addr, "pager").await?;
+    owner
+        .send_one(Ledger {
+            account: "alice".to_string(),
+            balance: "10".to_string(),
+        })
+        .await?;
+    // the owner, holding `all`, is refused a get at Critical by name
+    let critical = owner.at(LatencyLevel::Critical);
+    let (code, msg) = refusal_of(critical.send_one(LedgerGet::new(vec!["alice".to_string()])).await)
+        .expect("a get at critical was answered without the grant");
+    assert_eq!(code, ErrorCode::Unauthorized, "{msg}");
+    assert!(
+        msg.contains("owner") && msg.contains("Ledger") && msg.contains("critical"),
+        "{msg}"
+    );
+    // and a write at Critical, which changes nothing
+    let (code, msg) = refusal_of(
+        critical
+            .send_one(Ledger {
+                account: "alice".to_string(),
+                balance: "0".to_string(),
+            })
+            .await,
+    )
+    .expect("a write at critical was answered without the grant");
+    assert_eq!(code, ErrorCode::Unauthorized, "{msg}");
+    assert!(msg.contains("owner may not write Ledger at critical"), "{msg}");
+    assert_eq!(balance_of(&owner, "alice").await?, Some("10".to_string()));
+    // the same through a send's options, which is what the handle sends
+    let options = shoal::client::SendOptions::new().latency(LatencyLevel::Critical);
+    let refused = owner.send_one_with(LedgerGet::new(vec!["alice".to_string()]), &options).await;
+    assert_eq!(refusal_of(refused).map(|(code, _)| code), Some(ErrorCode::Unauthorized));
+    // Standard and Bulk need no grant of their own
+    for level in [LatencyLevel::Standard, LatencyLevel::Bulk] {
+        let response = owner.at(level).send_one(LedgerGet::new(vec!["alice".to_string()])).await?;
+        assert!(response.access::<Ledger>()?.is_some_and(|rows| rows.len() == 1), "{level}");
+    }
+    // the pager, granted `critical` on the ledger, reads and writes it at Critical
+    let paged = pager.at(LatencyLevel::Critical);
+    paged
+        .send_one(Ledger {
+            account: "alice".to_string(),
+            balance: "20".to_string(),
+        })
+        .await?;
+    let response = paged.send_one(LedgerGet::new(vec!["alice".to_string()])).await?;
+    assert_eq!(
+        response.access::<Ledger>()?.and_then(|rows| rows.first().map(|row| row.balance.to_string())),
+        Some("20".to_string())
+    );
+    // and holds nothing on the table its grant does not name, at Critical or not
+    let (code, msg) = refusal_of(paged.send_one(SecretGet::new(vec!["launch".to_string()])).await)
+        .expect("a secret was read without a grant");
+    assert_eq!(code, ErrorCode::Unauthorized);
+    assert!(msg.contains("Secret") && msg.contains("nothing"), "{msg}");
     pool.exit()?;
     Ok(())
 }

@@ -50,6 +50,7 @@ use uuid::Uuid;
 
 pub mod builder;
 pub(crate) mod cancel;
+pub mod at;
 pub mod messages;
 pub mod objects;
 pub mod routing;
@@ -66,7 +67,9 @@ use shoal_proto::shared::routes::RouteTable;
 
 // the error types are protocol, not transport - `QuerySupport` and `shared::responses` both name
 // them, so they cannot live above the crate that defines those
+pub use at::At;
 pub use messages::SendOptions;
+pub use shoal_proto::shared::levels::LatencyLevel;
 pub use steps::{KeyRows, KeySteps, KEY_STEP_CHUNK, KEY_STEP_WINDOW};
 pub use objects::{BucketHandle, ObjectFile, ObjectInfo, Objects, PutOptions, DEFAULT_OBJECT_RETRY};
 pub use shoal_proto::shared::listing::ListedObject;
@@ -604,6 +607,12 @@ pub(crate) struct ShoalConnection {
     /// server built before the section existed grants nothing and is sent nothing
     /// ([F41](../../../docs/src/features/read-consistency.md)).
     caps: u8,
+    /// Whether the server's hello ack said it reads latency levels
+    ///
+    /// A scan's page and an object's operation name a level only down a connection that says so, since a
+    /// server built before levels refuses any flag on their heads and ends the connection; a bundle carries its
+    /// level whatever this says ([F173](../../../docs/src/features/latency-levels-on-the-wire.md)).
+    pub(crate) levels: bool,
 }
 
 // Connection manager for bb8
@@ -851,7 +860,7 @@ impl ShoalConnectionManager {
     /// # Arguments
     ///
     /// * `stream` - The connection to shake hands over
-    async fn handshake(&self, stream: &mut TcpStream) -> Result<handshake::HelloAck, ConnectError> {
+    async fn handshake(&self, stream: &mut TcpStream) -> Result<(handshake::HelloAck, bool), ConnectError> {
         // say who we are, how large a frame we are willing to be sent, and what we can prove
         let hello = handshake::Hello {
             schema_fingerprint: self.schema_fingerprint,
@@ -865,8 +874,12 @@ impl ShoalConnectionManager {
             // and the longest answer this client assembles from a stream
             max_body_log2: stream::log2_floor(self.streams.max_body_bytes),
         };
+        // asking in its header whether the server reads latency levels, since the hello's body has no bit left
+        // for it; only a server that says so in its ack's header is sent a level on a scan's page or an
+        // object's operation, whose heads a build before levels refuses a flag on
+        // ([F173](../../../docs/src/features/latency-levels-on-the-wire.md))
         stream
-            .write_all(&hello.frame(protocol::DEFAULT_MAX_FRAME_BYTES)?)
+            .write_all(&hello.frame_flagged(Flags::READS_LATENCY_LEVELS, protocol::DEFAULT_MAX_FRAME_BYTES)?)
             .await?;
         stream.flush().await?;
         // read the header of whatever the server answered with
@@ -936,7 +949,9 @@ impl ShoalConnectionManager {
             self.authenticate(stream, mechanism, ack.max_frame_bytes)
                 .await?;
         }
-        Ok(ack)
+        // whether the server said it reads latency levels, which a build before them never sets
+        let levels = raw.flags.contains(Flags::READS_LATENCY_LEVELS);
+        Ok((ack, levels))
     }
 
     /// Prove who this client is with the mechanism the server selected
@@ -1078,7 +1093,7 @@ impl ShoalConnectionManager {
         // this has to happen before the read half is handed to the proxy below, or the proxy
         // consumes the ack and decodes it as a response to a query nobody sent. moving the
         // handshake after the split is the natural looking refactor that would break that
-        let ack = tokio::time::timeout(self.handshake_timeout, self.handshake(&mut stream))
+        let (ack, levels) = tokio::time::timeout(self.handshake_timeout, self.handshake(&mut stream))
             .await
             .map_err(|_| ConnectError::HandshakeTimeout)??;
         // remember how large a frame this server is willing to be sent
@@ -1113,6 +1128,7 @@ impl ShoalConnectionManager {
         Ok(Opened {
             stream,
             caps: ack.caps,
+            levels,
             _tls: tls,
         })
     }
@@ -1164,6 +1180,7 @@ impl ShoalConnectionManager {
             shared: ConnShared::enter(id, opened.caps, tcp_tx, &self.writers),
             id,
             caps: opened.caps,
+            levels: opened.levels,
         })
     }
 }
@@ -1174,6 +1191,8 @@ struct Opened {
     stream: TcpStream,
     /// The optional sections the server granted it in its hello ack
     caps: u8,
+    /// Whether the server's ack said it reads latency levels (F173)
+    levels: bool,
     /// What rustls kept of its session, held until the hand-off as it was before item 364
     _tls: Option<shoal_proto::shared::tls::Established<rustls::client::ClientConnectionData>>,
 }
@@ -3141,6 +3160,7 @@ async fn write_all_slices(
 /// * `framed` - How the bundle goes
 /// * `trace` - The trace context it carries, if any
 /// * `options` - What it says about its reads, if this connection reads the section
+/// * `latency` - The latency level it asks for, if any, which its head's flags carry to any server (F173)
 /// * `id` - The bundle's id, which a stream's frames carry
 /// * `archived` - The bundle
 /// * `peer_max_frame` - The server's frame bound
@@ -3156,6 +3176,7 @@ async fn write_bundle(
     framed: Framed,
     trace: Option<&TraceContext>,
     options: Option<&read::ReadOptions>,
+    latency: Option<LatencyLevel>,
     id: &Uuid,
     archived: &[u8],
     peer_max_frame: u32,
@@ -3164,8 +3185,8 @@ async fn write_bundle(
     match framed {
         // the head and the archive, two buffers in one write as they always were
         Framed::Whole => {
-            let head =
-                protocol::request_preamble_with(trace, options, archived.len(), peer_max_frame)?;
+            let head = protocol::request_preamble_with(trace, options, archived.len(), peer_max_frame)?
+                .with_latency(latency);
             let mut bufs = [IoSlice::new(head.as_bytes()), IoSlice::new(archived)];
             write_all_slices(conn, &mut bufs[..]).await?;
             Ok((head.as_bytes().len() + archived.len()) as u64)
@@ -3177,8 +3198,8 @@ async fn write_bundle(
                     "a bundle past the server's frame was handed a connection whose server takes no stream".to_owned(),
                 ));
             }
-            let opener =
-                stream::queries_opener(trace, options, id, archived.len() as u64, peer_max_frame)?;
+            let opener = stream::queries_opener(trace, options, id, archived.len() as u64, peer_max_frame)?
+                .with_latency(latency);
             let mut bufs = [IoSlice::new(opener.as_bytes())];
             write_all_slices(conn, &mut bufs[..]).await?;
             let mut sent = opener.as_bytes().len() as u64;
@@ -3429,6 +3450,7 @@ async fn write_runs(
                 framed[at],
                 trace,
                 wire_options.as_ref(),
+                options.latency,
                 id,
                 &run.bytes,
                 peer_max_frame,

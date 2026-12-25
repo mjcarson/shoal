@@ -3818,6 +3818,15 @@ where
                     format!("{principal} may not scan {name}: it holds {held} on it"),
                 ));
             }
+            // and the level it asked at, which Critical needs a grant of its own for, refused rather than lowered
+            // ([F173](../../../../docs/src/features/latency-levels-on-the-wire.md))
+            if !held.admits(page.latency) {
+                let principal = self.principals.get(&client).cloned().unwrap_or_default();
+                return Err((
+                    ErrorCode::Unauthorized,
+                    format!("{principal} may not scan {name} at critical: it holds {held} on it"),
+                ));
+            }
         }
         // the client's build of the table is the node's
         if <D::ClientType as QuerySupport>::table_fingerprint_of(table_id) != Some(page.fingerprint) {
@@ -3912,6 +3921,14 @@ where
                     format!("{principal} may not list bucket {name}: it holds {held} on it"),
                 ));
             }
+            // and the level it asked at, which Critical needs a grant of its own for (F173)
+            if !held.admits(page.latency) {
+                let principal = self.principals.get(&client).cloned().unwrap_or_default();
+                return Err((
+                    ErrorCode::Unauthorized,
+                    format!("{principal} may not list bucket {name} at critical: it holds {held} on it"),
+                ));
+            }
         }
         // the client's build of the bucket's rows and of a listing's entries is the node's
         let expected = <D::ClientType as QuerySupport>::table_fingerprint_of(objects).map(listing_fingerprint);
@@ -3995,6 +4012,15 @@ where
                 return Err((
                     ErrorCode::Unauthorized,
                     format!("{principal} may not scan {name}: it holds {held} on it"),
+                ));
+            }
+            // and the level it asked at, which Critical needs a grant of its own for, refused rather than lowered
+            // ([F173](../../../../docs/src/features/latency-levels-on-the-wire.md))
+            if !held.admits(page.latency) {
+                let principal = self.principals.get(&client).cloned().unwrap_or_default();
+                return Err((
+                    ErrorCode::Unauthorized,
+                    format!("{principal} may not scan {name} at critical: it holds {held} on it"),
                 ));
             }
         }

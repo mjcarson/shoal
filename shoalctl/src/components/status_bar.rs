@@ -11,6 +11,8 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 
+use shoal::shared::levels::LatencyLevel;
+
 use crate::app::Mode;
 
 /// The status bar component
@@ -38,7 +40,9 @@ impl StatusBar {
     /// * `frame` - The frame to render to
     /// * `area` - The area to render the status bar in
     /// * `mode` - The current application mode
-    pub fn render(&self, frame: &mut Frame, area: Rect, mode: Mode) {
+    /// * `latency` - The active tab's latency level, if it names one
+    ///   ([F173](../../../docs/src/features/latency-levels-on-the-wire.md))
+    pub fn render(&self, frame: &mut Frame, area: Rect, mode: Mode, latency: Option<LatencyLevel>) {
         // determine the mode text and color
         let (mode_text, mode_color) = match mode {
             Mode::Normal => ("NORMAL", Color::Blue),
@@ -52,8 +56,17 @@ impl StatusBar {
                 .bg(mode_color)
                 .add_modifier(Modifier::BOLD),
         );
+        // the level the tab's queries ask for, each kind's default when it names none
+        let level_span = Span::styled(
+            format!(" latency: {} ", latency.map_or("default", LatencyLevel::name)),
+            Style::default().fg(match latency {
+                Some(LatencyLevel::Critical) => Color::Red,
+                Some(LatencyLevel::Bulk) => Color::DarkGray,
+                _ => Color::Gray,
+            }),
+        );
         // build the status line
-        let status_line = Line::from(vec![mode_span]);
+        let status_line = Line::from(vec![mode_span, level_span]);
         // build the paragraph widget
         let status = Paragraph::new(status_line).block(
             Block::default()

@@ -237,6 +237,7 @@
   - [F170. A table arm offered at a rate](features/bench-offered-rate.md)
   - [F171. A get pass through each member, and a repeated scan event](features/bench-get-pass-and-event-repeat.md)
   - [F172. A scrub's figures say what its passes passed over](features/scrub-shortfall.md)
+  - [F173. A request's latency level on the wire and in the client](features/latency-levels-on-the-wire.md)
 
 # Direction
 

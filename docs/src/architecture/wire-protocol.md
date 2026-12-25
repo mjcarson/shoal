@@ -36,10 +36,10 @@ id" check possible — and `Header::request_payload_len`'s "shorter than the tra
 check beside it.
 
 `version` is `PROTOCOL_VERSION`, ~~currently 1~~ ~~currently 3~~ ~~**currently 4**~~ ~~**28 since
-O214**~~ **29 since [F172](../features/scrub-shortfall.md)**. ~~A frame naming
+O214**~~ ~~**29 since [F172](../features/scrub-shortfall.md)**~~ **30 since [F173](../features/latency-levels-on-the-wire.md)**. ~~A frame naming
 any other version is refused.~~ Since [F48](../features/rolling-compatibility.md) a frame is read at any version from
 `MIN_PEER_VERSION` (4) up to it, the one a peer link negotiated, and a client's frames name `CLIENT_WIRE_VERSION`
-(6); a version moves with a node's own formats as well as its frames, and neither 28 nor 29 moved a frame here. It went to 2 when a get's answer started carrying the index of the
+(6); a version moves with a node's own formats as well as its frames, and neither 28 nor 29 moved a frame here, nor did 30, which gates committing the `critical` grant. It went to 2 when a get's answer started carrying the index of the
 partitions its rows came from ([F27](../features/grouped-responses.md)), to 3 when a request
 frame started being able to carry a trace context ([F35](../features/wire-trace-context.md)),
 and to 4 when a tablet group's log gained the scrub entry and the replication lane the digest
@@ -77,12 +77,16 @@ reserved entries exist so that the features that need them are a call site rathe
 flag day — which is what `Auth`, `AuthResponse` and `Error` turned out to be, and `Cancel` after
 them ([F75](../features/client-cancel.md)). `Ping`, `Pong` and `GoAway` are what is left reserved.
 
-`flags` is sixteen bits, ~~five~~ ~~eight~~ nine of which are claimed: `IS_ERROR` (1), `STALE_TOPOLOGY` (2),
+`flags` is sixteen bits, ~~five~~ ~~eight~~ ~~nine~~ eleven of which are claimed: `IS_ERROR` (1), `STALE_TOPOLOGY` (2),
 `LAST` (4), `REFUSED` (8), `TRACE_CONTEXT` (16), `READ_OPTIONS` (32), `SESSION_TOKEN` (64),
 `STREAMED` (128) and, since [F74](../features/client-routing.md), `LEADER_HINT` (256): a
 committed write's answer that hopped to its group's leader carries that leader's sixteen byte node
 id after its session token, to a client whose hello asked for `CLIENT_CAP_LEADER_HINTS` (bit 2 of
-the capability byte). ~~Three are set today~~ All but `STALE_TOPOLOGY` are set today: `REFUSED`, on a
+the capability byte); and since [F173](../features/latency-levels-on-the-wire.md) `LATENCY_LEVEL` (bits 9
+and 10, `0x600`): a request's latency level, `00` its kind's default, `01` Critical, `10` Standard and `11` Bulk, on a
+`Queries` frame or a stream's opener always, and on an `ObjectOp` or a `ScanPage` only down a connection whose node said
+it reads levels. On a `Hello` and a `HelloAck` alone bit 9 is `READS_LATENCY_LEVELS` instead, as `LAST` means
+something on a `Data` frame alone ([below](#the-handshake)). ~~Three are set today~~ All but `STALE_TOPOLOGY` are set today: `REFUSED`, on a
 `HelloAck` that turns a client away; `IS_ERROR`, on every `Error` frame; `TRACE_CONTEXT`, on a
 request frame from a client that is tracing ([F35](../features/wire-trace-context.md)) — the first
 of the free bits to be spent, and the demonstration that the mechanism below actually works;
@@ -92,7 +96,10 @@ a stream, and `LAST`, reserved since F10, on a stream's final `Data` frame. `IS_
 is set anyway, so that "is this a failure" stays one uniform bit test when a `Response` frame
 carrying an error payload starts setting it too — **the type byte remains authoritative, and the
 flag is never the sole test**. **Unknown bits are preserved, never rejected** — that is the whole
-mechanism by which the other eleven can be spent one at a time without a version bump.
+mechanism by which the other ~~eleven~~ five can be spent one at a time without a version bump. ~~It holds for every
+frame~~ It holds for a `Queries` frame and every frame read through `RawHeader`, but not for the fixed heads of
+an `ObjectOp` or a `ScanPage`: a build before [F173](../features/latency-levels-on-the-wire.md) refuses any flag on a page,
+and any but `STREAMED` on an operation, and ends the connection. So a flag spent there takes the hello's gate too.
 
 ## Framing
 
@@ -221,6 +228,12 @@ are `CLIENT_CAP_READ_OPTIONS` (1), `CLIENT_CAP_STREAMS` (2), `CLIENT_CAP_LEADER_
 [F75](../features/client-cancel.md)) and `CLIENT_CAP_OBJECTS` (16, [F80](../features/object-wire.md)),
 which a server grants only beside streams; the ack's copy is what the server granted, and a client
 sends nothing a bit governs on a connection whose ack lacks it.
+
+**The capability byte is full**, its last three bits spent by scans (32), aggregates (64) and ordered scans (128). So
+since [F173](../features/latency-levels-on-the-wire.md) a client asks whether a node reads latency levels by a flag on
+the hello's *header*, `READS_LATENCY_LEVELS` (bit 9), which a node that does sets on its ack and a refusal never sets.
+A build before it reads the hello with `RawHeader` and never judges its flags, and never sets the bit. The client keeps
+the answer per connection, and names a scan page's or an object operation's level only where it was set.
 
 The `mechanisms` and `mechanism` fields were cut out of the reserved tails by
 [F12](../features/authentication.md), not appended to the bodies — both are still 16 bytes and the
@@ -453,7 +466,7 @@ own variant, as every refusal is, and its relay drops it.
 ### Object frames
 
 ```text
- op     : [header, type 28, STREAMED for a put of any bytes][id 16][bucket 8][kind 1][level 1]
+ op     : [header, type 28, STREAMED for a put of any bytes, LATENCY_LEVEL to a node that reads levels][id 16][bucket 8][kind 1][level 1]
           [path len 2][attributes len 4][offset 8][length 8][crc64 8][path][attributes]
  answer : [header, type 29, STREAMED when a read answers bytes][id 16][outcome 1][kind 1]
           [tail is attributes 1][reserved 1][tail len 4][object 16][content version 8][size 8]
@@ -548,7 +561,9 @@ which a standalone node grants only beside streams and cancels and a cluster nod
   `[16 bytes a cursor][16 bytes a floor][the cursors' positions, padded to 16][the scan's archived spec]`.
   The head is little-endian fields at fixed offsets, never an archive: the page's id and the scan's, the
   table's id and fingerprint, the partition layout the client reads, the body it asks for, and its bounds
-  on rows, answer bytes, work and time.
+  on rows, answer bytes, work and time. Its header carries no flag but a latency level (`LATENCY_LEVEL`, since
+  [F173](../features/latency-levels-on-the-wire.md)), and that only to a node whose ack said it reads levels: a page
+  with any other flag ends the connection, as one with any flag did before F173.
 - **`ScanAnswer`** (type 33), server to client: `[8-byte header][16-byte page id][80-byte head][groups]`
   `[refusals][map][position]`, with `Flags::STREAMED` exactly when a body follows. The head says why the
   page ended, the last key it covered, and what its body holds.

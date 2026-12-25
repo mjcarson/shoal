@@ -79,6 +79,7 @@ use super::trace;
 use super::{Comms, Conf, ServerError};
 use crate::shared::grants::Privileges;
 use crate::shared::identity::NodeId;
+use crate::shared::levels::{LatencyLevel, RequestKind};
 use crate::shared::traits::TableNameSupport;
 use crate::{
     shared::{
@@ -337,6 +338,8 @@ struct Assembling {
     span: Span,
     /// What the opener said about the bundle's reads
     options: Option<ReadOptions>,
+    /// The latency level the opener named, if it named one; an object's is on its operation (F173)
+    latency: Option<LatencyLevel>,
     /// The shard's budget this bundle holds until it is routed; a piped put holds a window instead
     _reservation: Option<Reservation>,
     /// The object operation these bytes are a put's, when they are not a bundle's
@@ -835,6 +838,10 @@ async fn client_rx_relay<S: ShoalDatabase>(
                 break;
             }
         };
+        // the latency level this frame names in two of its header's flag bits, if it names one: a
+        // bundle always carries it, since a build before levels keeps the bits and never reads them
+        // ([F173](../../../docs/src/features/latency-levels-on-the-wire.md))
+        let latency = LatencyLevel::of_flags(header.flags);
         // work out how much of this frame is the bundle rather than what sits ahead of it
         let payload_len = match header.payload_len_after(options_len) {
             Ok(payload_len) => payload_len,
@@ -861,8 +868,8 @@ async fn client_rx_relay<S: ShoalDatabase>(
             }
             let (id, declared) = stream::decode_queries_opener(&raw);
             // the bundle's root span opens now, since reading its frames is part of serving it
-            let span = request_span(peer, declared as usize, wire_trace.as_ref());
-            if let Err(error) = open_stream(lane, &mut inbound, id, declared, span, options).await {
+            let span = request_span(peer, declared as usize, wire_trace.as_ref(), latency);
+            if let Err(error) = open_stream(lane, &mut inbound, id, declared, span, options, latency).await {
                 event!(Level::ERROR, msg = "refused a stream", %peer, %error);
                 break;
             }
@@ -874,7 +881,7 @@ async fn client_rx_relay<S: ShoalDatabase>(
         // known to exist and the read of its body is part of serving it. the wait on the
         // preamble above is deliberately outside: that is idle time between requests, not time
         // this request spent anywhere
-        let span = request_span(peer, payload_len, wire_trace.as_ref());
+        let span = request_span(peer, payload_len, wire_trace.as_ref(), latency);
         // read this frame's body into a buffer that is exactly the right size
         //
         // the buffer is not zeroed first, because every byte of it is about to be overwritten.
@@ -909,6 +916,7 @@ async fn client_rx_relay<S: ShoalDatabase>(
                 data,
                 base,
                 options,
+                latency,
             })
             .await
         {
@@ -962,12 +970,14 @@ async fn read_cancel_frame<S: ShoalDatabase>(
 /// * `peer` - The client
 /// * `bytes` - The bundle's length
 /// * `wire_trace` - The trace context the client sent, if any
-fn request_span(peer: Uuid, bytes: usize, wire_trace: Option<&TraceContext>) -> Span {
+fn request_span(peer: Uuid, bytes: usize, wire_trace: Option<&TraceContext>, latency: Option<LatencyLevel>) -> Span {
     let span = info_span!(
         parent: None,
         "Shoal::request",
         peer = %peer,
         bytes = bytes,
+        // the level the bundle is served at: the one it named, or a bundle's default (F173)
+        level = LatencyLevel::or_default(latency, RequestKind::Queries).name(),
         trace = tracing::field::Empty,
     );
     // join this request to the trace the client opened, if it sent one
@@ -994,6 +1004,7 @@ fn request_span(peer: Uuid, bytes: usize, wire_trace: Option<&TraceContext>) -> 
 /// * `declared` - Its archive's length
 /// * `span` - Its root span
 /// * `options` - What it said about its reads
+/// * `latency` - The latency level its opener named, if it named one (F173)
 ///
 /// # Errors
 ///
@@ -1006,6 +1017,7 @@ async fn open_stream(
     declared: u64,
     span: Span,
     options: Option<ReadOptions>,
+    latency: Option<LatencyLevel>,
 ) -> Result<(), ServerError> {
     // longer than this server said it takes: a client that read the bound would not send it
     if declared > lane.bound {
@@ -1026,6 +1038,7 @@ async fn open_stream(
                 assembly: Body::Assembled(BodyAssembly::new(declared as usize)),
                 span,
                 options,
+                latency,
                 _reservation: Some(reservation),
                 object: None,
             };
@@ -1333,6 +1346,7 @@ async fn read_object_frame<S: ShoalDatabase>(
             assembly: Body::Piped(feed),
             span: span.clone(),
             options: None,
+            latency: None,
             _reservation: None,
             object: None,
         };
@@ -1369,6 +1383,7 @@ async fn read_object_frame<S: ShoalDatabase>(
                 assembly: Body::Assembled(BodyAssembly::new(declared as usize)),
                 span,
                 options: None,
+                latency: None,
                 _reservation: Some(reservation),
                 object: Some(Box::new(op)),
             };
@@ -1445,6 +1460,7 @@ async fn route_assembled<S: ShoalDatabase>(
         assembly,
         span,
         options,
+        latency,
         _reservation,
         object,
     } = pending;
@@ -1485,6 +1501,7 @@ async fn route_assembled<S: ShoalDatabase>(
             data,
             base,
             options,
+            latency,
         })
         .await
     {
@@ -2878,6 +2895,14 @@ async fn server_handshake<S: ShoalDatabase>(
     // this client speaks our protocol and was built from our schema, so let it in, granting
     // the optional sections it asked for that this build reads
     // ([F41](../../../docs/src/features/read-consistency.md))
+    // a client that reads latency levels asks in its hello's header, since the hello's body has no bit
+    // left, and is told this build reads them in its ack's: only then does it name a level on a scan's
+    // page or an object's operation, whose heads a build before levels refuses a flag on (F173)
+    let levels = if raw.flags.contains(Flags::READS_LATENCY_LEVELS) {
+        Flags::READS_LATENCY_LEVELS
+    } else {
+        Flags::NONE
+    };
     let accept = handshake::HelloAck {
         mechanism,
         caps: granted_caps(hello.caps, scans),
@@ -2890,7 +2915,7 @@ async fn server_handshake<S: ShoalDatabase>(
         },
         ..accept
     };
-    stream.write_all(&accept.frame(max_frame_bytes)?).await?;
+    stream.write_all(&accept.frame_flagged(levels, max_frame_bytes)?).await?;
     stream.flush().await?;
     Ok((hello, mechanism))
 }
@@ -4412,6 +4437,7 @@ where
             bucket: bucket_id,
             kind: crate::shared::protocol::object::ObjectOpKind::Stat,
             level: None,
+            latency: None,
             offset: 0,
             length: 0,
             checksum: 0,
@@ -4824,6 +4850,8 @@ where
     /// * `attempt` - This shard's attempt at the bundle, which its answers carry
     /// * `stamps` - When the bundle reached each stage so far
     /// * `access` - What the client's principal may do to each table
+    /// * `latency` - The latency level the bundle named, if it named one: Critical needs `critical` on every table
+    ///   it names ([F173](../../../docs/src/features/latency-levels-on-the-wire.md))
     /// * `refused` - Which of the bundle's queries are answered here, by offset
     #[allow(clippy::too_many_arguments)]
     async fn authorize(
@@ -4834,10 +4862,13 @@ where
         attempt: u64,
         stamps: StageStamps,
         access: &Access,
+        latency: Option<LatencyLevel>,
         refused: &mut [bool],
     ) -> Result<(), ServerError> {
         // every query whose table this principal holds too little on, with what it needed
         let mut denied = Vec::new();
+        // say who is refused, once a bundle, if anyone is
+        let principal = || self.principals.get(&client).cloned().unwrap_or_default();
         for (offset, kind) in queries.queries.iter().enumerate() {
             // a query already answered, by the front door's refusal of a bucket's table, is never
             // answered a second time
@@ -4851,7 +4882,11 @@ where
             let held = access.on(table.position());
             if !held.contains(needed) {
                 refused[offset] = true;
-                denied.push((offset, table, needed, held));
+                denied.push((offset, table, format!("{} may not {needed} {table}: it holds {held} on it", principal())));
+            } else if !held.admits(latency) {
+                // allowed the work but not the level it asked for, which is refused rather than lowered
+                refused[offset] = true;
+                denied.push((offset, table, format!("{} may not {needed} {table} at critical: it holds {held} on it", principal())));
             }
         }
         // a bundle within its grants is routed whole
@@ -4859,7 +4894,7 @@ where
             return Ok(());
         }
         // say who was refused what, once a bundle, where an operator auditing access reads
-        let principal = self.principals.get(&client).cloned().unwrap_or_default();
+        let principal = principal();
         event!(
             Level::INFO,
             msg = "refused queries their principal holds no grant for",
@@ -4872,12 +4907,9 @@ where
         let bundle_id = queries.id;
         let base_index = queries.base_index.to_native() as usize;
         let end_index = base_index + queries.queries.len() - 1;
-        for (offset, table, needed, held) in denied {
+        for (offset, table, why) in denied {
             let index = offset + base_index;
-            let error = crate::shared::responses::ResponseError::new(
-                ErrorCode::Unauthorized,
-                format!("{principal} may not {needed} {table}: it holds {held} on it"),
-            );
+            let error = crate::shared::responses::ResponseError::new(ErrorCode::Unauthorized, why);
             let response = <D::ClientType as QuerySupport>::failed(
                 table,
                 bundle_id,
@@ -4910,6 +4942,7 @@ where
     /// * `base` - When the bundle's last byte came off the socket, which its deadline counts from
     /// * `options` - What the bundle said about its reads, if anything
     /// * `front` - Whether a client sent the bundle or the object layer built it
+    /// * `latency` - The latency level the bundle named, if it named one, which a forward carries on (F173)
     ///
     /// This is deliberately **not** instrumented as a whole. The span it used to open was one
     /// per bundle and was what every query in that bundle took as its parent, so a batch of a
@@ -4926,6 +4959,7 @@ where
         base: Stamp,
         options: Option<&ReadOptions>,
         front: Front,
+        latency: Option<LatencyLevel>,
     ) -> Result<(), ServerError> {
         // an empty bundle has no last query, and nothing to send either way
         let Some(last_offset) = queries.queries.len().checked_sub(1) else {
@@ -5012,7 +5046,7 @@ where
         // ([F77](../../../docs/src/features/authorization.md)). A connection with no principal,
         // on a server requiring none, costs this one length load, and an admin one lookup more
         if let Some(access) = self.restricted_access(client) {
-            self.authorize(client, request, queries, attempt, stamps, &access, &mut refused)
+            self.authorize(client, request, queries, attempt, stamps, &access, latency, &mut refused)
                 .await?;
         }
         // a write under the cluster's write consistency needs enough members up, judged once
@@ -5304,6 +5338,7 @@ where
                             base_index: base_index as u64,
                             bundle_deadline: deadline,
                             rerouted: false,
+                            latency,
                         };
                         shares.push((entry, pending));
                     }
@@ -5318,7 +5353,7 @@ where
                 .await?;
         }
         // flush one forward per node, and answer at once anything the queue could not take
-        self.flush_forwards(body, bundle_id, base_index, attempt, deadline, remote)
+        self.flush_forwards(body, bundle_id, base_index, attempt, deadline, latency, remote)
             .await?;
         Ok(())
     }
@@ -5338,6 +5373,7 @@ where
     /// * `base_index` - The bundle's base index
     /// * `attempt` - This attempt at the bundle
     /// * `deadline` - When the bundle stops waiting
+    /// * `latency` - The latency level the bundle named, if it named one, which every forward of it carries (F173)
     /// * `remote` - The remote shares, grouped by node
     #[allow(clippy::future_not_send)]
     async fn flush_forwards(
@@ -5347,6 +5383,7 @@ where
         base_index: usize,
         attempt: u64,
         deadline: Stamp,
+        latency: Option<LatencyLevel>,
         remote: HashMap<NodeId, Vec<(crate::shared::protocol::peer::ForwardEntry, Pending<D>)>>,
     ) -> Result<(), ServerError> {
         for (node, shares) in remote {
@@ -5409,6 +5446,8 @@ where
                 attempt,
                 base_index: base_index as u64,
                 hops: 0,
+                // the level the client named, carried as it was named so the serving node resolves it by kind
+                level: latency,
                 remaining_ms: remaining.as_millis().min(u128::from(u32::MAX)) as u32,
                 entries: entries.len() as u16,
                 entries_len: entry_bytes.len() as u32,
@@ -5676,6 +5715,7 @@ where
     /// * `data` - The bundle to route
     /// * `base` - When the last byte of this bundle came off the socket
     /// * `options` - What the bundle said about its reads, if anything
+    /// * `latency` - The latency level the bundle named, if it named one (F173)
     #[allow(clippy::future_not_send)]
     #[instrument(
         name = "Coordinator::handle_client",
@@ -5691,6 +5731,7 @@ where
         data: RequestBody,
         base: Stamp,
         options: Option<ReadOptions>,
+        latency: Option<LatencyLevel>,
     ) -> Result<(), ServerError>
     where
         for<'b> <<<D as ShoalDatabase>::ClientType as QuerySupport>::QueryKinds as Archive>::Archived:
@@ -5753,6 +5794,7 @@ where
             base,
             options.as_ref(),
             Front::Client,
+            latency,
         )
         .await
     }
@@ -5924,6 +5966,7 @@ where
             base,
             options.as_ref(),
             Front::Internal,
+            None,
         )
         .await
     }
@@ -5989,6 +6032,15 @@ where
             if !access.allows_bucket(position, needed) {
                 let principal = self.principals.get(&client).cloned().unwrap_or_default();
                 let why = format!("{principal} may not {verb} bucket {}", ops.name());
+                let reply = objects::failure_reply(op.id, ErrorCode::Unauthorized, &why, attempt, &span);
+                let _ = reply_tx.send(reply).await;
+                return;
+            }
+            // and the level it asked at, which Critical needs a grant of its own for, refused rather than lowered
+            // ([F173](../../../docs/src/features/latency-levels-on-the-wire.md))
+            if !Privileges::NONE.admits(op.latency) && !access.allows_bucket(position, Privileges::CRITICAL) {
+                let principal = self.principals.get(&client).cloned().unwrap_or_default();
+                let why = format!("{principal} may not {verb} bucket {} at critical", ops.name());
                 let reply = objects::failure_reply(op.id, ErrorCode::Unauthorized, &why, attempt, &span);
                 let _ = reply_tx.send(reply).await;
                 return;
@@ -6864,7 +6916,14 @@ where
         for entry in entries {
             // the span this entry's work hangs off, joined to the origin's trace if it sent one
             let span =
-                info_span!(parent: None, "Shoal::forwarded", id = %bundle, index = entry.index);
+                info_span!(
+                    parent: None,
+                    "Shoal::forwarded",
+                    id = %bundle,
+                    index = entry.index,
+                    // the level its origin's client named, or a bundle's default; nothing here re-judges it (F173)
+                    level = LatencyLevel::or_default(preamble.level, RequestKind::Queries).name(),
+                );
             if let Some(trace) = &entry.trace {
                 trace::adopt_remote_parent(&span, trace);
             }
@@ -7357,10 +7416,11 @@ where
         let attempt = again.attempt;
         let base_index = usize::try_from(again.base_index).unwrap_or_default();
         let bundle_deadline = again.bundle_deadline;
+        let latency = again.latency;
         let body = again.body.clone();
         let mut remote = HashMap::new();
         remote.insert(holder.node, vec![(entry, again)]);
-        self.flush_forwards(&body, bundle, base_index, attempt, bundle_deadline, remote)
+        self.flush_forwards(&body, bundle, base_index, attempt, bundle_deadline, latency, remote)
             .await?;
         Ok(None)
     }
@@ -8244,7 +8304,8 @@ where
                     data,
                     base,
                     options,
-                } => self.handle_client(peer, span, data, base, options).await?,
+                    latency,
+                } => self.handle_client(peer, span, data, base, options, latency).await?,
                 // route a bundle an object task built, past the front door (F80)
                 ServerMsg::Internal {
                     client,

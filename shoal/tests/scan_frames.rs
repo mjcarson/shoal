@@ -315,6 +315,7 @@ fn page_of(body: ScanBody, spec: Vec<u8>) -> ScanPage {
         layout: if body == ScanBody::Partitions { PARTITION_LAYOUT } else { 0 },
         kind: ScanTarget::Table,
         level: None,
+        latency: None,
         body,
         tablet_bits: 12,
         groups: false,
