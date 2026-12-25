@@ -36,7 +36,9 @@
 # and then from titan and hyperion (two members, every member answering one client), under each mode: none, Bulk
 # unpaced, F147's share of 25%, the gate at holds of 1, 5 and 20 ms, and `sch_fq`'s bands, each Bulk member's
 # NIC switched from `fq_codel` to `fq` for that arm and put back after it; and Bulk alone at the share and under
-# the gate. Each server's retransmitted segments are read before and after every arm.
+# the gate. Each server's retransmitted segments are read before and after every arm. europa's port is 2.5 GbE, so two
+# gigabit members never fill it: LINK_CLIENT=hyperion drives the same arms from hyperion's gigabit port, titan serving
+# Standard and Bulk and europa Bulk at its own link's share (link-via-hyperion-r<N>.jsonl).
 #
 # The tmdb node, the maintenance timers and the governors are held for a run on every host it uses (the device
 # leg's DEVICE_HOSTS, or all three for the link's) and put back on every way out; reef.service and /var/lib/reef are
@@ -61,6 +63,16 @@ CELLS=${CELLS:-}
 PORT=21843
 NIC=enp3s0
 DRIVER_CPUS=12-14
+# the link leg's client: europa, whose 2.5 GbE port two gigabit members never fill, or hyperion on a gigabit port,
+# which titan's and europa's streams can fill together (LINK_CLIENT=hyperion: titan serves Standard and Bulk, europa
+# Bulk at its own link's share), its driver on hyperion's cpus 6 and 7
+LINK_CLIENT=${LINK_CLIENT:-europa}
+LINK_CLIENT_CPUS=6,7
+case $LINK_CLIENT in
+    europa) LINK_OTHER=hyperion; LINK_VIA="" ;;
+    hyperion) LINK_OTHER=europa; LINK_VIA="via-hyperion-" ;;
+    *) echo "x43-lab: LINK_CLIENT=europa or LINK_CLIENT=hyperion" >&2; exit 1 ;;
+esac
 ARM_SECS=15
 ARM_WARM=3
 WAL_WARM=100
@@ -114,6 +126,16 @@ devices_of() {
 # a host's NIC on the lab's link
 nic_of() {
     case $1 in europa) echo br0 ;; *) echo $NIC ;; esac
+}
+
+# the NIC whose root qdisc holds what a host sends on the lab's link: europa's bridge queues nothing, its port does
+fq_nic_of() {
+    case $1 in europa) echo enp4s0 ;; *) echo $NIC ;; esac
+}
+
+# a Bulk member as x43-link names it: its address, and its own link's speed where it is not a gigabit
+member_of() {
+    case $1 in europa) echo "europa:$PORT@2500" ;; *) echo "$1:$PORT" ;; esac
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -376,7 +398,7 @@ run_device() {
 # the servers started on the members, each a unit of its own, recorded to be stopped
 SERVERS=""
 servers_start() {
-    for sv_host in titan hyperion; do
+    for sv_host in titan $LINK_OTHER; do
         on "$sv_host" "sudo systemd-run --unit=x43-link --collect -p User=\$(id -un) \$HOME/x43/x43-link serve --port $PORT" > /dev/null \
             || die "$sv_host's server did not start"
         SERVERS="$SERVERS $sv_host"
@@ -396,22 +418,24 @@ servers_stop() {
 FQ_SET=""
 fq_set() {
     for fs_host in $1; do
-        on "$fs_host" "sudo tc qdisc replace dev $NIC root fq" || die "$fs_host's $NIC took no fq"
+        fs_nic=$(fq_nic_of "$fs_host")
+        on "$fs_host" "sudo tc qdisc replace dev $fs_nic root fq" || die "$fs_host's $fs_nic took no fq"
         FQ_SET="$FQ_SET $fs_host"
-        changed "$fs_host: $NIC's root qdisc fq"
+        changed "$fs_host: $fs_nic's root qdisc fq"
     done
 }
 fq_clean() {
     for fc_host in $FQ_SET; do
-        on "$fc_host" "sudo tc qdisc del dev $NIC root"
-        changed "$fc_host: $NIC's root qdisc back to the default"
+        fc_nic=$(fq_nic_of "$fc_host")
+        on "$fc_host" "sudo tc qdisc del dev $fc_nic root"
+        changed "$fc_host: $fc_nic's root qdisc back to the default"
     done
     FQ_SET=""
 }
 
 # each server's retransmitted segments so far
 retrans() {
-    for rt_host in titan hyperion; do
+    for rt_host in titan $LINK_OTHER; do
         printf '%s=%s ' "$rt_host" "$(on "$rt_host" "nstat -az TcpRetransSegs | awk '/TcpRetransSegs/ {print \$2}'")"
     done
 }
@@ -419,7 +443,7 @@ retrans() {
 # a round's link arms, one a line: tag, the Bulk members, mode, hold, rate; every second round reversed
 link_arms_of() {
     {
-        for lk_members in titan titan,hyperion; do
+        for lk_members in titan titan,$LINK_OTHER; do
             lk_n=1; [ "$lk_members" = titan ] || lk_n=2
             echo "m$lk_n-alone - unpaced 0 2000"
             echo "m$lk_n-unpaced $lk_members unpaced 0 2000"
@@ -439,26 +463,38 @@ run_link() {
     mkdir -p "$OUT/link"
     rl_r=$ROUND_FROM
     while [ "$rl_r" -le "$ROUNDS" ]; do
-        rl_out="$OUT/link/${QUICK:+quick-}link-r$rl_r.jsonl"
-        rl_retrans="$OUT/link/${QUICK:+quick-}retrans-r$rl_r.txt"
+        rl_out="$OUT/link/${QUICK:+quick-}link-${LINK_VIA}r$rl_r.jsonl"
+        rl_retrans="$OUT/link/${QUICK:+quick-}retrans-${LINK_VIA}r$rl_r.txt"
         rm -f "$rl_out" "$rl_retrans"
         # the round's arms read from a file, never a pipe, so the loop runs in this shell: an arm's fq is in FQ_SET
         # for the trap, and a failed arm ends the run
-        link_arms_of "$rl_r" > "$LAB/run/link-r$rl_r.arms"
+        link_arms_of "$rl_r" > "$LAB/run/link-${LINK_VIA}r$rl_r.arms"
         while read -r la_tag la_members la_mode la_hold la_rate; do
             echo "== $(date -u +%FT%TZ) link r$rl_r $la_tag"
             la_bulk=""
             if [ "$la_members" != - ]; then
-                la_bulk=$(echo "$la_members" | sed "s/\([a-z]*\)/\1:$PORT/g")
+                for la_member in $(echo "$la_members" | tr ',' ' '); do
+                    la_bulk="${la_bulk:+$la_bulk,}$(member_of "$la_member")"
+                done
             fi
             [ "$la_mode" = fq ] && [ "$la_members" != - ] && fq_set "$(echo "$la_members" | tr ',' ' ')"
             la_before=$(retrans)
-            taskset -c $DRIVER_CPUS "$BIN/x43-link" drive --std "titan:$PORT" --bulk "$la_bulk" --mode "$la_mode" \
-                --hold-us "$la_hold" --share 0.25 --link-mbit 1000 --rate "$la_rate" --secs "$LINK_SECS" --warm "$LINK_WARM" \
-                --tag "$la_tag" --out "$rl_out" < /dev/null > /dev/null || die "the link arm $la_tag failed"
+            if [ "$LINK_CLIENT" = europa ]; then
+                taskset -c $DRIVER_CPUS "$BIN/x43-link" drive --std "titan:$PORT" --bulk "$la_bulk" --mode "$la_mode" \
+                    --hold-us "$la_hold" --share 0.25 --link-mbit 1000 --rate "$la_rate" --secs "$LINK_SECS" --warm "$LINK_WARM" \
+                    --tag "$la_tag" --out "$rl_out" < /dev/null > /dev/null || die "the link arm $la_tag failed"
+            else
+                # driven from the client's own cpus, its line fetched and appended here
+                on "$LINK_CLIENT" "rm -f \$HOME/x43/link-arm.jsonl; taskset -c $LINK_CLIENT_CPUS \$HOME/x43/x43-link drive \
+                    --std titan:$PORT --bulk '$la_bulk' --mode $la_mode --hold-us $la_hold --share 0.25 --link-mbit 1000 \
+                    --rate $la_rate --secs $LINK_SECS --warm $LINK_WARM --tag $la_tag --out \$HOME/x43/link-arm.jsonl \
+                    < /dev/null > /dev/null" || die "the link arm $la_tag failed"
+                on "$LINK_CLIENT" "cat \$HOME/x43/link-arm.jsonl && rm -f \$HOME/x43/link-arm.jsonl" >> "$rl_out" \
+                    || die "the link arm $la_tag's line was not fetched"
+            fi
             echo "$la_tag before $la_before after $(retrans)" >> "$rl_retrans"
             fq_clean
-        done < "$LAB/run/link-r$rl_r.arms"
+        done < "$LAB/run/link-${LINK_VIA}r$rl_r.arms"
         rl_r=$((rl_r + 1))
     done
 }
@@ -489,7 +525,7 @@ cmd_start() {
         -p WorkingDirectory="$REPO" --setenv=HOME="$HOME" --setenv=PATH="$PATH" \
         --setenv=LAB="$LAB" --setenv=OUT="$OUT" --setenv=LEG="$LEG" --setenv=DEVICE_HOSTS="$DEVICE_HOSTS" \
         --setenv=ROUNDS="$ROUNDS" --setenv=ROUND_FROM="$ROUND_FROM" --setenv=QUICK="${QUICK:-}" \
-        --setenv=PRIO_ONLY="${PRIO_ONLY:-}" --setenv=CELLS="$CELLS" \
+        --setenv=PRIO_ONLY="${PRIO_ONLY:-}" --setenv=CELLS="$CELLS" --setenv=LINK_CLIENT="$LINK_CLIENT" \
         sh -c "exec sh $LAB/run/x43-lab.sh run >> $LAB/run/x43.log 2>&1"
     echo "started x43-lab; tail -f $LAB/run/x43.log"
 }

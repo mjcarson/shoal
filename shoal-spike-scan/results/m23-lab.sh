@@ -133,6 +133,8 @@ OUT=${OUT:-../shoal-benchmarks/shoal-spike-scan/results}
 case $LAB in /*) ;; *) LAB=$REPO/$LAB ;; esac
 case $OUT in /*) ;; *) OUT=$REPO/$OUT ;; esac
 BUILD=${BUILD:-$LAB/wt-m23}
+# a tree named from the repository, made absolute, since a build and the admin program run from inside it
+case $BUILD in /*) ;; *) BUILD=$REPO/$BUILD ;; esac
 SNAP=$LAB/snap
 CHANGES=$OUT/m23-host-changes.txt
 HOSTS="europa titan hyperion"
@@ -272,6 +274,10 @@ SEGMENT=${SEGMENT:-}
 # a third side, C, which AB_ORDER may name beside A and B (O147's A/B, 2026-11-09): its worktree AB_A's
 # unless named, and its environment, WAL mode and segment its own
 AB_C=${AB_C:-$AB_A}
+# each side's tree made absolute, as BUILD is, since it becomes BUILD for its rounds
+case $AB_A in /*) ;; *) AB_A=$REPO/$AB_A ;; esac
+case $AB_B in /*) ;; *) AB_B=$REPO/$AB_B ;; esac
+case $AB_C in /*) ;; *) AB_C=$REPO/$AB_C ;; esac
 AB_C_ENV=${AB_C_ENV:-}
 AB_C_WAL=${AB_C_WAL:-}
 AB_C_SEGMENT=${AB_C_SEGMENT:-}

@@ -5,7 +5,11 @@ Reads the lines x43-device wrote (../shoal-benchmarks/shoal-spike-scan/results/x
 the quick pass's left out) and writes markdown: for each device and each Standard stream, its p99 alone, W7's budget
 (max(1.10 x alone, alone + 0.1 ms), at the median over rounds), and each arm beside it, today's pace, Bulk unpaced and
 every gate cell, with Bulk's rate, the gate's contended share against prediction 3's, and whether the arm holds the
-budget. Then each device's best cell: the one holding the budget that reads the most beside the stream.
+budget. Then each device's best cell: the one holding the budget that reads the most beside the stream, and each
+stream's gate cells against prediction 3's band, with the cells whose hold is past the WAL's period apart.
+
+The contended share is the measured window's time the gate was shut, sampled at each of the Bulk task's wakes and each
+interval counted by the state at its end, so a shut stretch that ends inside a long wait counts open.
 
     python3 shoal-spike-scan/results/x43/device-report.py [DIR] > shoal-spike-scan/results/x43/device-report.md
 """
@@ -78,6 +82,8 @@ def report(lines):
     """Every device's tables"""
     out = []
     best = []
+    # each stream's gate cells against prediction 3: (device, stream) -> [(hold, measured, predicted, period)]
+    against = defaultdict(list)
     for device in sorted(lines):
         tags = lines[device]
         out.append(f"## {device}\n")
@@ -129,6 +135,9 @@ def report(lines):
                     f"{med(contended) if gate else '-'} | {fmt(predicted(rate, wal_asked, hold_us)) if gate else '-'} | "
                     f"{fmt(predicted(rate, wal_done, hold_us)) if gate else '-'} | {med([line['bulk_mean_depth'] for line in arm])} |"
                 )
+                if gate:
+                    period = 1e6 / wal_done if wal_done else None
+                    against[(device, stream)].append((hold_us, statistics.median(contended), predicted(rate, wal_done, hold_us), period))
                 if gate and holds == "yes":
                     best.append((device, stream, tag, statistics.median(line["bulk_mib_s"] for line in arm), p99 / alone_p99))
             out.append("")
@@ -143,6 +152,47 @@ def report(lines):
             chosen[key] = (tag, mib, ratio)
     for (device, stream), (tag, mib, ratio) in sorted(chosen.items()):
         out.append(f"| {device} | {stream} | {tag[len(stream) + 1:]} | {fmt(mib)} | {fmt(ratio)} |")
+    # prediction 3: the contended share within [-0.05, +0.15] of 1 - exp(-(rate + WAL done) x hold)
+    out.append("\n## Prediction 3, the gate's contended share, by device and stream\n")
+    out.append("A cell is within the band when its median share lies in [−0.05, +0.15] of `1 − exp(−(rate + WAL) × hold)`, the")
+    out.append("WAL's rate as done. A steady WAL ends an I/O every period, so a hold past its period is never open whatever")
+    out.append("the formula says: those cells are counted apart, with their least share.\n")
+    out.append("| Device | Stream | Cells | Within the band | Holds under the WAL's period, within | Holds past it | Their least share |")
+    out.append("| --- | --- | --- | --- | --- | --- | --- |")
+    for (device, stream), cells in sorted(against.items()):
+        within = sum(1 for _, got, want, _ in cells if -0.05 <= got - want <= 0.15)
+        under = [(got, want) for hold, got, want, period in cells if period is None or hold < period]
+        past = [got for hold, got, _, period in cells if period is not None and hold >= period]
+        under_within = sum(1 for got, want in under if -0.05 <= got - want <= 0.15)
+        out.append(
+            f"| {device} | {stream} | {len(cells)} | {within} | {under_within} of {len(under)} | {len(past)} | "
+            f"{fmt(min(past)) if past else '-'} |"
+        )
+    # prediction 7: Bulk at ioprio idle against best effort, on the disks' mq-deadline and the NVMe switched to it
+    out.append("\n## Prediction 7, ioprio idle\n")
+    out.append("Each stream's Standard p99 beside Bulk at ioprio idle over the same arm at best effort, on the same scheduler;")
+    out.append("then each cell of the priorities' pass, the NVMe switched to mq-deadline with Bulk at idle, over the same cell")
+    out.append("under none in the main rounds.\n")
+    out.append("| Device | Stream | Arm | Best effort p99 µs | Idle p99 µs | Idle over best effort | Bulk MiB/s, best effort | Bulk MiB/s, idle |")
+    out.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
+    for device in sorted(lines):
+        tags = lines[device]
+        plain = lines.get(device.replace(" (mq-deadline)", ""), {})
+        for tag in sorted(tags):
+            if tag.endswith("-idle"):
+                base = tags.get(tag[: -len("-idle")], [])
+            elif device.endswith("(mq-deadline)") and stream_of(tag) and not tag.endswith("-alone"):
+                base = plain.get(tag, [])
+            else:
+                continue
+            if not base:
+                continue
+            got = statistics.median(line["std"]["p99_us"] for line in tags[tag])
+            was = statistics.median(line["std"]["p99_us"] for line in base)
+            out.append(
+                f"| {device} | {stream_of(tag)} | {tag[len(stream_of(tag)) + 1:]} | {fmt(was)} | {fmt(got)} | {fmt(got / was)} | "
+                f"{med([line['bulk_mib_s'] for line in base])} | {med([line['bulk_mib_s'] for line in tags[tag]])} |"
+            )
     return "\n".join(out)
 
 
