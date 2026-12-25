@@ -27,7 +27,7 @@ use uuid::Uuid;
 use crate::AppEvent;
 use crate::clipboard::{Clipboard, CopyAs};
 use crate::components::{
-    CompletionMenu, Cost, DeleteKeys, Drill, ErrorBar, ExportKeys, Folded, FoldedSlot, Found, Grid, HelpOverlay, HistorySearch, Hit, KeyList, ListingState, Menu, Opened, Paging, Palette, PaletteAction, PaletteKeys, Preview, PreviewKeys, PromptKeys, QueryError, Reach, RowsAs, SaveKeys, SavePrompt, SavedKeys, SavedList, SessionKeys, SessionList, ScanRead, Sidebar, SidebarKeys, Sourced, Statement, StatsView, StatusBar, Tab, TabContent, TabKind,
+    CompletionMenu, Cost, DeleteKeys, Drill, ErrorBar, ExportKeys, Folded, FoldedSlot, Found, Grid, HelpOverlay, HistorySearch, Hit, KeyList, ListingState, Menu, Opened, Paging, Palette, PaletteAction, PaletteKeys, Preview, PreviewKeys, PromptKeys, QueryError, Reach, RowsAs, RunningKeys, RunningView, SaveKeys, SavePrompt, SavedKeys, SavedList, SessionKeys, SessionList, ScanRead, Sidebar, SidebarKeys, Sourced, Statement, StatsView, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState, ThemeKeys, ThemeList, UploadKeys, count,
 };
 use crate::guard::{Access, WriteKind};
@@ -40,6 +40,7 @@ use crate::link::{self, Following, Link};
 use crate::log::LogLines;
 use crate::notices::{Finished, Notices, Of, Outcome};
 use crate::resume::{self, Claimed, Keeper, KeptTab, Layout, Open, Resume, Sessions};
+use crate::running;
 use crate::saved::{Files, Kept, Read};
 use crate::session::{Pinned, Session, Set};
 use crate::settings::Settings;
@@ -613,6 +614,10 @@ where
             Action::SearchHistory => tab.is_some_and(|tab| tab.kind == TabKind::Query),
             Action::FocusQuery => self.has_query_box(),
             Action::Upload => self.access.marked().is_some(),
+            Action::StopRunning => {
+                let operations = tab.and_then(|tab| tab.operations.as_ref());
+                self.access.marked().is_some() && operations.is_some_and(RunningView::has_target)
+            }
             _ => true,
         }
     }
@@ -985,6 +990,7 @@ where
             // there is one of each of these at most, which is gone to where it is open already
             TabKind::Log => self.tabs.show_log(&self.log),
             TabKind::Stats => self.open_stats(),
+            TabKind::Running => self.open_running(),
         }
         let tab = &mut self.tabs.tabs[self.tabs.active];
         tab.resume(kept);
@@ -2024,6 +2030,10 @@ where
             if tab.is_some_and(|tab| tab.stats.is_some()) {
                 contexts.push(Context::Stats);
             }
+            // and one listing what the cluster is running stops it, unless a stop is over the list
+            if let Some(operations) = tab.and_then(|tab| tab.operations.as_ref()) {
+                contexts.push(if operations.previewing() { Context::StopPreview } else { Context::Running });
+            }
             contexts.push(Context::Normal);
         }
         contexts
@@ -2056,6 +2066,10 @@ where
         }
         // and the figures' screens are moved over where they are what the active tab shows
         if self.tabs.get_active_mut().and_then(|tab| tab.stats.as_mut()).is_some_and(|stats| stats.act(action)) {
+            return;
+        }
+        // and so is what is running
+        if self.act_on_running(action) {
             return;
         }
         match action {
@@ -2291,6 +2305,12 @@ where
             Action::OpenStatsTab => {
                 self.blur_query();
                 self.open_stats();
+                self.sync_focused_pane_tab();
+            }
+            // go to what the cluster is running, whose tab has none either
+            Action::OpenRunningTab => {
+                self.blur_query();
+                self.open_running();
                 self.sync_focused_pane_tab();
             }
             // close the current tab, and the application with its last
@@ -2745,7 +2765,66 @@ where
         tasks::spawn(figures::poll_stats(shoal, nodes, tab_id, watching, self.app_tx.clone()), panicked);
     }
 
-    /// Whether the active tab has a query box, as all but a log and a stats tab do
+    /// Go to the running tab, starting what reads its list if there was none
+    fn open_running(&mut self) {
+        let keys = RunningKeys {
+            send: self.key_of(Context::StopPreview, Action::SendPreviewed),
+            forget: self.key_of(Context::StopPreview, Action::ForgetPreview),
+        };
+        let nodes = self.session.deployed().map(|deployed| deployed.nodes.clone()).unwrap_or_default();
+        let (view, watching) = RunningView::new(nodes, keys);
+        let Some(tab_id) = self.tabs.show_running(|| view) else { return };
+        // one that panicked reads no more, which the tab says over the last list
+        let lost = self.app_tx.clone();
+        let panicked = move |said| async move {
+            let _ = lost.send(AppEvent::Running { tab_id, answer: Err(said) }).await;
+        };
+        // every member is asked, wherever the session is pinned
+        let shoal = self.session.routed().clone();
+        tasks::spawn(running::poll(shoal, tab_id, watching, self.app_tx.clone()), panicked);
+    }
+
+    /// Do what an action does to the list of what is running, returning whether it was one of its own
+    ///
+    /// # Arguments
+    ///
+    /// * `action` - The action to do
+    fn act_on_running(&mut self, action: Action) -> bool {
+        let Some(tab) = self.tabs.get_active_mut() else { return false };
+        let tab_id = tab.id;
+        let Some(operations) = &mut tab.operations else { return false };
+        match action {
+            Action::StopRunning => operations.ask_stop(&self.access),
+            Action::ForgetPreview => operations.forget(),
+            Action::SendPreviewed => {
+                let Some(target) = operations.enter(&self.access) else { return true };
+                // sent on a task of its own, which a panic ends as a stop that was not made
+                let (shoal, app_tx, lost) = (self.session.routed().clone(), self.app_tx.clone(), self.app_tx.clone());
+                let whose = target.clone();
+                let panicked = move |said| async move {
+                    let _ = lost.send(AppEvent::Stopped { tab_id, target: whose, outcome: Err(said) }).await;
+                };
+                let stopping = async move {
+                    let outcome = running::stop(&shoal, target.id).await;
+                    let _ = app_tx.send(AppEvent::Stopped { tab_id, target, outcome }).await;
+                };
+                tasks::spawn(stopping, panicked);
+            }
+            _ => return operations.act(action),
+        }
+        true
+    }
+
+    /// The list of what is running that a tab shows, unless it was closed
+    ///
+    /// # Arguments
+    ///
+    /// * `tab_id` - The tab
+    fn operations_of(&mut self, tab_id: Uuid) -> Option<&mut RunningView> {
+        self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id)?.operations.as_mut()
+    }
+
+    /// Whether the active tab has a query box, as all but a log, a stats and a running tab do
     fn has_query_box(&self) -> bool {
         self.tabs.get_active().is_none_or(|tab| tab.kind.has_query_box())
     }
@@ -2757,7 +2836,7 @@ where
 
     /// Focus the query box, bringing up the completions for whatever it already holds
     fn focus_query(&mut self) {
-        // a log or a stats tab has none
+        // a log, a stats or a running tab has none
         if !self.has_query_box() {
             return;
         }
@@ -3394,6 +3473,10 @@ where
             if let Some(stats) = &tab.stats {
                 stats.show(drawn(tab.id));
             }
+            // and so is what is running
+            if let Some(operations) = &tab.operations {
+                operations.show(drawn(tab.id));
+            }
         }
 
         // an image under the cells has to know of what is about to be drawn over it
@@ -3639,6 +3722,17 @@ where
                 // a tab closed since has nobody to tell
                 if let Some(stats) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id).and_then(|tab| tab.stats.as_mut()) {
                     stats.observe(answer);
+                }
+            }
+            // a tab closed since has nobody to tell of either
+            AppEvent::Running { tab_id, answer } => {
+                if let Some(operations) = self.operations_of(tab_id) {
+                    operations.observe(answer);
+                }
+            }
+            AppEvent::Stopped { tab_id, target, outcome } => {
+                if let Some(operations) = self.operations_of(tab_id) {
+                    operations.stopped(&target, outcome);
                 }
             }
             AppEvent::ClusterFrame { tab_id, model } => self.handle_cluster_frame(tab_id, model),

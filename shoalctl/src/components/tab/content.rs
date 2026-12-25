@@ -142,6 +142,11 @@ impl TabContent {
                 stats.draw(frame, area, self.border, theme);
                 return;
             }
+            // nor one of what the cluster is running (F176)
+            if let Some(operations) = &mut tab.operations {
+                operations.draw(frame, area, self.border, theme);
+                return;
+            }
             // a previewed write is drawn over whatever is shown, which comes back once it is sent or forgotten
             if let Some(write) = &tab.preview {
                 self.render_preview(frame, area, write, theme);

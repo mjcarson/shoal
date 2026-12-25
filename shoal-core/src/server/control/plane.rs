@@ -3476,6 +3476,15 @@ impl Core {
                 ))));
                 return;
             }
+            // what is running is the shards' to say and to stop, on the connection's own (F176)
+            AdminKind::Running | AdminKind::Stop { .. } => {
+                let _ = call.reply.send(answer(Err(AdminError::new(
+                    ErrorCode::InvalidRequest,
+                    "what is running is listed and stopped by the shard a client connection reached, \
+                     never by the control thread",
+                ))));
+                return;
+            }
             // a stripe's resolution is a commit to its row, made by the shard the client's
             // connection reached as an object operation is; nothing routes one here (F93)
             AdminKind::ResolveStripe { .. } => {

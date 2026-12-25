@@ -224,6 +224,8 @@ enum Scene {
     Bucket,
     /// The cluster's figures
     Stats,
+    /// What the cluster is running
+    Running,
     /// Insert mode, over rows
     Insert,
     /// Rows, beside a copy of them in another pane
@@ -232,8 +234,8 @@ enum Scene {
 
 impl Scene {
     /// Every scene
-    const ALL: [Scene; 8] =
-        [Scene::Box, Scene::BoxOverRows, Scene::Rows, Scene::Sidebar, Scene::Bucket, Scene::Stats, Scene::Insert, Scene::Panes];
+    const ALL: [Scene; 9] =
+        [Scene::Box, Scene::BoxOverRows, Scene::Rows, Scene::Sidebar, Scene::Bucket, Scene::Stats, Scene::Running, Scene::Insert, Scene::Panes];
 
     /// A UI at this scene
     ///
@@ -275,6 +277,7 @@ impl Scene {
             }
             Scene::Sidebar => app.perform(Action::FocusSidebar),
             Scene::Stats => app.perform(Action::OpenStatsTab),
+            Scene::Running => app.perform(Action::OpenRunningTab),
             Scene::Insert => app.perform(Action::EnterInsert),
             Scene::Panes => {
                 // a pane has a size to be split once it was drawn

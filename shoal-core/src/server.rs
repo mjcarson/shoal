@@ -47,6 +47,7 @@ pub mod replication;
 pub mod request_body;
 pub mod ring;
 pub mod routing;
+pub mod running;
 pub mod scan_shares;
 pub mod scans;
 pub mod shard;

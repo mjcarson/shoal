@@ -55,6 +55,7 @@ pub mod handshake;
 pub mod object;
 pub mod peer;
 pub mod read;
+pub mod running;
 pub mod scan;
 pub mod stats;
 pub mod stream;
@@ -263,7 +264,12 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// values ([F175](../../../docs/src/features/grouped-aggregates.md)). No peer frame moved: a client asks such a
 /// page of a node directly, and no node of a cluster answers one until [`GROUP_WIRE_VERSION`] is activated, since a
 /// build before it refuses the page by name.
-pub const PROTOCOL_VERSION: u8 = 29;
+///
+/// Went to 30 when a node came to say what it is running for its clients, and to stop one of them
+/// ([F176](../../../docs/src/features/running-operations.md)). No peer frame moved: a client asks each member
+/// itself, and asks none until [`RUNNING_WIRE_VERSION`] is activated, since a build before it ends the connection
+/// of an admin request it cannot read.
+pub const PROTOCOL_VERSION: u8 = 30;
 
 /// The wire version a cluster has to have activated before it accepts a conditional write
 ///
@@ -396,6 +402,11 @@ pub const HELD_WIRE_VERSION: u8 = 28;
 /// scan by group is answered by some of its nodes and refused by others
 /// ([F175](../../../docs/src/features/grouped-aggregates.md)). A standalone node answers one from its start.
 pub const GROUP_WIRE_VERSION: u8 = 29;
+
+/// The wire version a client asks a cluster's members what they are running at, and to stop one of it: below it
+/// nothing is asked, since a build before it ends the connection of an admin request it cannot read
+/// ([F176](../../../docs/src/features/running-operations.md)). A standalone node answers from its start.
+pub const RUNNING_WIRE_VERSION: u8 = 30;
 
 /// The oldest wire version a peer of this build is spoken to
 ///

@@ -387,7 +387,7 @@ impl AskFront {
         if stopped {
             let mut guard = guard;
             guard.armed = false;
-            self.channel_map.pin().remove(&id);
+            super::forget_slot(&self.channel_map, &id);
             return Err(Errors::Server {
                 query_id: Some(id),
                 index: None,
@@ -3040,7 +3040,7 @@ async fn ask_on<S: QuerySupport>(
     };
     // answered: nothing is owed, and its channel pair goes back to the queue
     guard.armed = false;
-    client.channel_map.pin().remove(&id);
+    super::forget_slot(&client.channel_map, &id);
     let _ = client.channel_queue_tx.send((tx, rx)).await;
     outcome
 }

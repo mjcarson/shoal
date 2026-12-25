@@ -808,7 +808,7 @@ the only file that names a key.
 - while the edits, the deletes or the insert of a tab's rows are previewed: `edit_preview`, then `normal`;
 - in [the schema's sidebar](#the-schemas-sidebar): `sidebar` alone, since every character is typed into its filter;
 - in insert mode, outside the query box: `insert`;
-- anywhere else: `grid` where the tab shows rows, `bucket` where it shows [a bucket's tree](#browsing-a-bucket), `cluster_tab` where it shows a cluster, `stats` where it shows [the cluster's figures](#the-stats-tab), then `normal`;
+- anywhere else: `grid` where the tab shows rows, `bucket` where it shows [a bucket's tree](#browsing-a-bucket), `cluster_tab` where it shows a cluster, `stats` where it shows [the cluster's figures](#the-stats-tab), `running` where it lists [what the cluster is running](#what-the-cluster-is-running) and `stop_preview` while a stop is previewed there, then `normal`;
 - `sequence`, while a binding of more than one key waits for its next.
 
 **A binding may take more than one key**, such as `Space q` or `g n`. Once its first is pressed, a window lists the keys that
@@ -879,6 +879,7 @@ Outside the query box:
 | `Space c` | `Space c` | Open a cluster tab ([below](#the-cluster-tab)) |
 | `Space l` | `Space l` | Go to [the log](#the-log), opening its tab if there is none |
 | `Space s` | `Space S` | Go to [the cluster's figures](#the-stats-tab), opening their tab if there is none. In plain, `Space s` sorts a bucket or [an answer's rows](#sorting-the-rows-loaded) |
+| `Space o` | `Space O` | Go to [what the cluster is running](#what-the-cluster-is-running), opening its tab if there is none. In plain, `Space o` selects a column |
 | `Space g` | `Space g` | List [the saved queries](#saved-queries) |
 | `Space u` | `Space u` | List [the sessions kept](#resuming-a-session), to resume one |
 | `Space a` | `Space a` | List [the themes](#themes), each drawn as the cursor comes to it |
@@ -1271,6 +1272,41 @@ called what the inventory called it, or by its id where there is none.
 | `Esc` | Close that page, or the chart on its own |
 
 So `-` closes no tab here, as it does elsewhere in vim: `Space p` does.
+
+## What the cluster is running
+
+Since 2026-12-25, `Space o` (plain `Space O`) opens a tab that lists what every member is running for its clients
+([F176](../features/running-operations.md)): the scans, listings, ordered scans and aggregates, and the reads split over several
+shards that still wait for a share. The longest running is first. There is one such tab, and it has no query box.
+
+```text
+┌Running (2)──────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│kind  on     for    running  now              progress                read                          members      │
+│scan  Movie  alice   1m 30s  reading 3 pages  1,376 of 4,096 tablets  4 pages, 4,000 rows, 2.0 MiB  titan, europa│
+│read  Movie  bob       2.1s  waiting          1 of 3 shares                                         hyperion     │
+└─────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘
+```
+
+- **now** says how many pages a scan is having read, or how long it has waited for its reader. shoalctl's own scans wait so between
+  [pages](#paging-a-scan), and are listed for a minute after the last.
+- **progress** is the tablets a scan has finished of those it has asked for, or the shares a read has of those it is owed.
+- **An admin sees everyone's**, and any other user their own. Where nobody logs in, everyone sees everything, for `anyone`.
+
+| Vim | Plain | Action |
+| --- | --- | --- |
+| `j` / `k`, arrows | arrows | Move over the list. The cursor stays on its operation as the rows move |
+| `Ctrl-f` / `Ctrl-b`, `PageDown` / `PageUp` | `PageDown` / `PageUp` | Move by a page |
+| `g g` / `G` | `Ctrl-Home` / `Ctrl-End` | Go to the first or the last |
+| `d` | `Delete` | Preview stopping the operation under the cursor |
+| `Enter` / `Esc` | `Enter` / `Esc` | Stop the one previewed, or forget it |
+
+**A stop is previewed first**, as every write is, and [a session that may not write](#a-session-that-may-not-write) previews none. What
+is stopped is what was previewed, whatever the list says by then. Its client is told: a scan's or a read's tab shows `Stopped`, and who
+stopped it. A scan cannot be gone on with for ten minutes, by its checkpoint either. A write is not listed and cannot be stopped.
+
+**It is read only while it is shown**, every two seconds, from every member wherever `SET NODE` pins the queries. What a list is missing is
+said under it: a member that did not answer, a shard that did not, and how many operations were left out. A stop that did not reach
+a member says which, since the scan may go on there. A cluster below wire 30 is not asked, and the tab says what to activate.
 
 ## Autocompletion
 

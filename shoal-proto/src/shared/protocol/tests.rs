@@ -72,7 +72,7 @@ const ALL_TYPES: [MessageType; 33] = [
 ];
 
 /// Every error code this build knows, so a test can walk all of them
-const ALL_CODES: [ErrorCode; 41] = [
+const ALL_CODES: [ErrorCode; 42] = [
     ErrorCode::HostedElsewhere,
     ErrorCode::WrongFingerprint,
     ErrorCode::UnknownLayout,
@@ -88,6 +88,7 @@ const ALL_CODES: [ErrorCode; 41] = [
     ErrorCode::Timeout,
     ErrorCode::OutcomeUnknown,
     ErrorCode::Cancelled,
+    ErrorCode::Stopped,
     ErrorCode::ConnectionLost,
     ErrorCode::GoingAway,
     ErrorCode::Unavailable,
@@ -731,6 +732,7 @@ fn every_error_code_round_trips_through_its_discriminant() {
         (ErrorCode::Timeout, 31),
         (ErrorCode::OutcomeUnknown, 32),
         (ErrorCode::Cancelled, 33),
+        (ErrorCode::Stopped, 34),
         (ErrorCode::ConnectionLost, 40),
         (ErrorCode::GoingAway, 41),
         (ErrorCode::Unavailable, 50),

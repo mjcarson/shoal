@@ -2131,7 +2131,8 @@ after the error code. ~~Settle it~~ Settled by F75 for the bundle: no caller aba
 recorded so it is not rediscovered:
 
 - **Work already running.** A shard that dequeued a query runs it; nothing interrupts a scan or a
-  write being applied. A query parked on a partition load replays and runs, since refusing its
+  write being applied. A client's scan has ended between its reads since [F144](../features/scan-pages-on-the-wire.md), and any
+  client's is stopped from another since [F176](../features/running-operations.md). A query parked on a partition load replays and runs, since refusing its
   replay would leak the rows a parked get keeps in `PendingGets`; it could be refused if the table
   forgot those rows at the same moment.
 - **A strong read's waits.** The barrier and apply waits run on a detached task to their deadline,

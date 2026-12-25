@@ -80,6 +80,7 @@ mod query_bar;
 mod round;
 mod route;
 mod running;
+mod running_view;
 mod save_prompt;
 mod saved_list;
 mod schema_hint;
@@ -128,6 +129,7 @@ pub use session_list::{SessionKeys, SessionList};
 pub use statement::{Statement, WATCH_ROWS};
 pub use watching::Watch;
 use watching::{Changes, Out};
+pub use running_view::{RunningKeys, RunningView, Target};
 pub use stats_view::StatsView;
 pub use summary::{Holds, Loaded, Number, Summary};
 pub use theme_list::{ThemeKeys, ThemeList};
@@ -170,13 +172,16 @@ pub enum TabKind {
     Log,
     /// The cluster's figures over time, as `shoaladm stats` draws them, with no query box
     Stats,
+    /// What the cluster is running, each stopped from here, with no query box
+    /// ([F176](../../../docs/src/features/running-operations.md))
+    Running,
 }
 
 impl TabKind {
     /// Whether a tab of this kind has a query box
     #[must_use]
     pub fn has_query_box(self) -> bool {
-        !matches!(self, TabKind::Log | TabKind::Stats)
+        !matches!(self, TabKind::Log | TabKind::Stats | TabKind::Running)
     }
 }
 
@@ -1264,6 +1269,8 @@ pub struct Tab<S: QuerySupport> {
     pub log: Option<LogView>,
     /// The cluster's figures, on a stats tab
     pub stats: Option<StatsView>,
+    /// What the cluster is running, on a running tab
+    pub operations: Option<RunningView>,
     /// The scan this tab shows, when its query was one
     pub scan: ScanView,
     /// The display label for this tab
@@ -3350,6 +3357,7 @@ where
             cluster: ClusterState::default(),
             log: None,
             stats: None,
+            operations: None,
             scan: ScanView::default(),
             label: label.into(),
             grid: None,
@@ -5315,6 +5323,26 @@ where
         Some(id)
     }
 
+    /// Go to the running tab, opening it if there is none, and return its id if it was opened
+    ///
+    /// # Arguments
+    ///
+    /// * `view` - Makes what it shows
+    pub fn show_running(&mut self, view: impl FnOnce() -> RunningView) -> Option<Uuid> {
+        // one is enough, since each would ask every member the same again
+        if let Some(open) = self.tabs.iter().position(|tab| tab.kind == TabKind::Running) {
+            self.active = open;
+            return None;
+        }
+        let mut tab = Tab::new("Running");
+        tab.kind = TabKind::Running;
+        tab.operations = Some(view());
+        let id = tab.id;
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+        Some(id)
+    }
+
     /// Close our currently active tab
     pub fn close_active_tab(&mut self) -> bool {
         // the last may be closed already, while an upload cleans up before the UI exits
@@ -5590,6 +5618,11 @@ where
         // the figures' help page scrolls, and their charts are moved over
         if let Some(stats) = &mut tab.stats {
             stats.scroll(dy);
+            return;
+        }
+        // and the cursor over what is running
+        if let Some(operations) = &mut tab.operations {
+            operations.scroll(isize::from(dy));
             return;
         }
         // a log's window moves over its lines, and right as far as the widest of those it shows

@@ -119,22 +119,25 @@ impl Drop for TearGuard<'_> {
 /// removes only later, and a scan whose caller pauses is not polled.
 #[derive(Debug)]
 pub(crate) struct ScanPlace {
-    /// The connection whose place this is
-    shared: Arc<ConnShared>,
+    /// The connection whose place this is, until the place is given back
+    ///
+    /// Let go of then and not as this is dropped: the map of slots drops what it removes only later, and
+    /// for a client that is gone never, which would keep the connection open for good
+    /// ([Resolved #510](../../../../docs/src/appendix/resolved/dropped-scans-connections.md)).
+    shared: Mutex<Option<Arc<ConnShared>>>,
     /// What is told when a place is given back, which an ask that found none waits on
     freed: Arc<Notify>,
-    /// Whether it has been given back
-    released: AtomicBool,
 }
 
 impl ScanPlace {
     /// Give the place back, once however many times it is asked to
     pub(crate) fn release(&self) {
-        // only the first call gives it back
-        if self.released.swap(true, Ordering::AcqRel) {
+        // only the first call finds the connection, and gives its place back
+        let shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let Some(shared) = shared else {
             return;
-        }
-        self.shared.scan_pages.fetch_sub(1, Ordering::AcqRel);
+        };
+        shared.scan_pages.fetch_sub(1, Ordering::AcqRel);
         // every ask waiting for a place looks again
         self.freed.notify_waiters();
     }
@@ -203,9 +206,8 @@ impl ConnShared {
             }
         }
         Some(Arc::new(ScanPlace {
-            shared: self.clone(),
+            shared: Mutex::new(Some(self.clone())),
             freed: freed.clone(),
-            released: AtomicBool::new(false),
         }))
     }
 

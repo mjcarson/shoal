@@ -923,6 +923,9 @@ async fn every_key_the_overlay_lists_does_what_it_says() {
                     "Open the cluster's figures" => {
                         app.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Stats) && !app.query_focused
                     }
+                    "Open what the cluster is running" => {
+                        app.tabs.get_active().is_some_and(|tab| tab.kind == TabKind::Running) && !app.query_focused
+                    }
                     // the copy is beside the rows, which keep the keys
                     "Hold a copy of these rows in a pane beside this one" | "Hold a copy of these rows in a pane under this one" => {
                         app.tabs.tabs.len() == 2 && app.tabs.active == 0 && app.tabs.tabs[1].grid.is_some()

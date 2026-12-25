@@ -15,6 +15,7 @@ pub use placement::{LedStripes, ReclaimTarget, RecoveryWork, ScrubGroup};
 mod reads;
 pub mod repair;
 pub mod restore;
+pub mod running;
 mod snapshots;
 pub mod scan;
 pub mod walk;
@@ -1984,11 +1985,13 @@ async fn write_replies<S: ShoalDatabase>(
                 continue;
             }
             // an answer of an arrival its client cancelled is never written; one atomic load
-            // while nothing is cancelled (F75)
+            // while nothing is cancelled (F75). one someone else stopped is written, since its client
+            // still waits and has to be told (F176)
             if matches!(
                 reply.kind,
                 ReplyKind::Whole | ReplyKind::Share | ReplyKind::Object | ReplyKind::Scan
             ) && cancels.covers(client, reply.id, reply.attempt)
+                && !cancels.was_stopped(client, reply.id)
             {
                 let size = reply.size();
                 abandon(&reply, size, false, client, meter);
@@ -4216,6 +4219,15 @@ where
             self.admin_resolve(tx, id, principal, &request);
             return;
         }
+        // and what is running by the shards themselves, a standalone node's too (F176)
+        if matches!(
+            request.kind,
+            crate::shared::protocol::admin::AdminKind::Running
+                | crate::shared::protocol::admin::AdminKind::Stop { .. }
+        ) {
+            self.admin_running(tx, id, principal, &request);
+            return;
+        }
         let Some(control) = self.control.clone() else {
             let answer = refuse(AdminError::new(
                 ErrorCode::Unavailable,
@@ -5132,6 +5144,7 @@ where
                     end,
                     attempt,
                     deadline,
+                    began: base,
                     limit: <<D::ClientType as QuerySupport>::QueryKinds as ArchivedShardRouting>::archived_limit(kind),
                     // remember the order this query named its partitions in, since the
                     // narrowed queries only carry each shards own share of them
@@ -8091,6 +8104,8 @@ where
                     self.walks.forget_served(client);
                     // and the cancels it sent, which can stop nothing more (F75)
                     self.comms.cancels().forget_client(client);
+                    // and its scans, listed no longer than their pages take to stop (F176)
+                    self.comms.running().forget_client(client);
                 }
                 // a client cancelled a bundle, or a peer cancelled shares it forwarded here
                 ServerMsg::Cancel {
@@ -8147,6 +8162,8 @@ where
                     self.handle_scan_frame(client, span, *page).await;
                 }
                 ServerMsg::ScanServed(served) => self.handle_scan_served(&served),
+                // the shard an admin request reached asks what this one's split reads are, or stops one (F176)
+                ServerMsg::Running(call) => self.handle_running(*call).await?,
                 // start an object operation a connection read (F80)
                 ServerMsg::Object {
                     client,

@@ -101,6 +101,9 @@ pub(super) struct Gather<T, R> {
     pub(super) attempt: u64,
     /// When the client stops waiting, after which the gather is answered `Timeout`
     pub(super) deadline: Stamp,
+    /// When its bundle's last byte came off the socket, which how long it has run is said from
+    /// ([F176](../../../../docs/src/features/running-operations.md))
+    pub(super) began: Stamp,
     /// The most rows this query asked for, if it set a limit
     pub(super) limit: Option<usize>,
     /// The partitions this query named, in the order it named them
@@ -286,6 +289,30 @@ impl<T, R: MergeShare> Gathers<T, R> {
             .collect()
     }
 
+    /// Every gather resident, with the bundle and index it answers under (F176)
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&(Uuid, usize), &Gather<T, R>)> {
+        self.map.iter()
+    }
+
+    /// Take every gather of a client's bundle, which the caller answers and nothing does again (F176)
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The connection the bundle arrived on
+    /// * `bundle` - The bundle
+    pub(super) fn take_bundle(&mut self, client: Uuid, bundle: Uuid) -> Vec<((Uuid, usize), Gather<T, R>)> {
+        // a bundle's id is its client's to choose, so the client is held to as well
+        let keys: Vec<(Uuid, usize)> = self
+            .map
+            .iter()
+            .filter(|((id, _), gather)| *id == bundle && gather.client == client)
+            .map(|(key, _)| *key)
+            .collect();
+        keys.into_iter()
+            .filter_map(|key| self.map.remove(&key).map(|gather| (key, gather)))
+            .collect()
+    }
+
     /// Withdraw a gather that was recorded and then never sent
     ///
     /// # Arguments
@@ -364,6 +391,7 @@ mod tests {
             end: true,
             attempt,
             deadline,
+            began: Stamp::now(),
             limit: None,
             partition_order: Vec::new(),
             slots: (0..slots)
@@ -374,6 +402,30 @@ mod tests {
                 .collect(),
             merged: None,
         }
+    }
+
+    /// A bundle taken takes every query of it and no other client's of the same id, and a share that
+    /// comes for one after is late (F176)
+    #[test]
+    fn a_bundle_is_taken_whole_and_once() {
+        let (bundle, other) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut gathers: Gathers<(), Share> = Gathers::default();
+        let deadline = Stamp::now().plus_nanos(1_000_000_000);
+        for key in [(bundle, 0), (bundle, 1), (other, 0)] {
+            gathers.insert(key, gather(2, 1, deadline));
+        }
+        assert!(gathers.take_bundle(Uuid::from_u128(8), bundle).is_empty());
+        let mut taken: Vec<usize> = gathers
+            .take_bundle(Uuid::from_u128(7), bundle)
+            .iter()
+            .map(|((_, index), _)| *index)
+            .collect();
+        taken.sort_unstable();
+        assert_eq!(taken, [0, 1]);
+        assert!(gathers.take_bundle(Uuid::from_u128(7), bundle).is_empty());
+        assert_eq!(gathers.iter().map(|(key, _)| *key).collect::<Vec<_>>(), [(other, 0)]);
+        let late = gathers.arrive((bundle, 0), 1, 0, Share::Exists(true), false);
+        assert!(matches!(late, Arrival::Late));
     }
 
     /// Expiry removes, a share after expiry is late, a stale attempt is late, a covered slot

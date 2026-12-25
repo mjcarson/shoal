@@ -24,7 +24,25 @@ use crate::theme::{Role, Theme};
 /// A watch whose last value is true goes on answering a wait for true after its sender is gone, so without this the figures
 /// of a tab closed while it was shown would be read for as long as the UI is up.
 #[derive(Debug)]
-struct Shown(watch::Sender<bool>);
+pub(super) struct Shown(watch::Sender<bool>);
+
+impl Shown {
+    /// Something not shown yet, and what its reader waits on
+    pub(super) fn new() -> (Self, watch::Receiver<bool>) {
+        let (shown, watching) = watch::channel(false);
+        (Shown(shown), watching)
+    }
+
+    /// Say whether it is on screen
+    ///
+    /// # Arguments
+    ///
+    /// * `shown` - Whether it is
+    pub(super) fn show(&self, shown: bool) {
+        // the reader is woken by a change alone, not by every frame
+        self.0.send_if_modified(|was| std::mem::replace(was, shown) != shown);
+    }
+}
 
 impl Drop for Shown {
     /// Have the figures read no more
@@ -50,10 +68,10 @@ impl StatsView {
     /// * `title` - What the cluster is called
     /// * `keymap` - The keys its foot and its help page name
     pub fn new(title: String, keymap: &Keymap) -> (Self, watch::Receiver<bool>) {
-        let (shown, watching) = watch::channel(false);
+        let (shown, watching) = Shown::new();
         let mut screen = Screen::new(title, STATS_EVERY);
         screen.keys = key_text(keymap);
-        (Self { screen, shown: Arc::new(Shown(shown)) }, watching)
+        (Self { screen, shown: Arc::new(shown) }, watching)
     }
 
     /// Say whether the view is on screen, since it is read only while it is
@@ -62,8 +80,7 @@ impl StatsView {
     ///
     /// * `shown` - Whether it is
     pub fn show(&self, shown: bool) {
-        // the reader is woken by a change alone, not by every frame
-        self.shown.0.send_if_modified(|was| std::mem::replace(was, shown) != shown);
+        self.shown.show(shown);
     }
 
     /// Take what a read came to

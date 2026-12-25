@@ -35187,6 +35187,109 @@ async fn an_aggregate_survives_a_copy_killed_under_a_page() -> Result<(), Fixtur
     Ok(())
 }
 
+/// A scan of a cluster is one operation however many members read its pages, and another client's stop
+/// ends it on all of them ([F176](../../docs/src/features/running-operations.md))
+///
+/// Three nodes at a factor of three, three hundred notes, every member's scan pages held at their reads.
+/// A second client, its endpoints another member's, lists one scan of every member it reads from and
+/// stops it: the first is told `Stopped` while the reads are held still, no page asked of another copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scan_of_a_cluster_is_stopped_from_another_client() -> Result<(), FixtureError> {
+    use shoal::shared::protocol::error::ErrorCode;
+    use shoal::shared::protocol::running::RunningProgress;
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .start()
+        .await?;
+    cluster.wait_voters(0, 3)?;
+    activate_newest(&mut cluster)?;
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let addrs = [0, 1].map(|at| cluster.node(at).endpoints.client.to_string());
+    let keys: Vec<u64> = (0..300).collect();
+    write_notes_batch(&addrs[0], &keys, "stopped").await?;
+    wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
+    for node in 0..3 {
+        let held = cluster.node_mut(node).command("HOLD_WALK_READS Note scan on")?;
+        assert!(held.get("ok").is_some(), "{held}");
+    }
+    let (scanning, watching) = (routed(&addrs[0]).await?, routed(&addrs[1]).await?);
+    let scanning = std::sync::Arc::new(scanning);
+    let client = scanning.clone();
+    let reading = tokio::spawn(async move {
+        let mut scan = client.scan(cluster::schema::NoteScan::new()).start().await?;
+        while let Some(page) = scan.next_page().await {
+            page?;
+        }
+        Ok::<_, shoal::Errors>(scan.stats())
+    });
+    // listed once, by every member it is reading from
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let listed = loop {
+        let running = watching.running().await.map_err(ok)?;
+        assert!(running.unreached.is_empty() && running.silent_shards.is_empty(), "{running:?}");
+        assert!(running.operations.len() <= 1, "one scan was listed as several: {running:?}");
+        match running.operations.first() {
+            Some(op) if op.nodes.len() == 3 => break op.clone(),
+            _ => assert!(Instant::now() < deadline, "the scan was never listed on three members: {running:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let RunningProgress::Pages { reading: pages, answered, .. } = listed.op.progress else {
+        panic!("a scan has no pages: {listed:?}");
+    };
+    assert!(pages >= 3 && answered == 0, "{listed:?}");
+    let stop = watching.stop(listed.op.id).await.map_err(ok)?;
+    assert!(stop.found && stop.ended >= 3 && stop.unreached.is_empty(), "{stop:?}");
+    // told with every read held still, so it was the stop that ended it
+    let told = tokio::time::timeout(Duration::from_secs(5), reading).await.expect("the scan's client was told nothing");
+    let told = told.expect("the scan's task");
+    assert!(matches!(&told, Err(shoal::Errors::Server { code: ErrorCode::Stopped, .. })), "{told:?}");
+    let left = watching.running().await.map_err(ok)?;
+    assert!(left.operations.is_empty(), "{left:?}");
+    // and the client it was scans on
+    for node in 0..3 {
+        cluster.node_mut(node).command("HOLD_WALK_READS Note scan off")?;
+    }
+    let (notes, _, stats) = scan_notes(scanning.scan(cluster::schema::NoteScan::new())).await?;
+    assert_eq!(notes.len(), keys.len(), "{stats:?}");
+    Ok(())
+}
+
+/// A cluster is asked nothing about what it runs before the wire version that answers it is activated,
+/// since a member built before would end the connection ([F176](../../docs/src/features/running-operations.md))
+///
+/// One node, activated to the version below: a list and a stop are refused `WireVersion` by name and the
+/// same client goes on reading. Once it is activated both are answered.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_runs_is_listed_only_once_its_wire_version_is_activated() -> Result<(), FixtureError> {
+    use shoal::shared::protocol::error::ErrorCode;
+    use shoal::shared::protocol::running::RunningId;
+    use shoal::shared::protocol::RUNNING_WIRE_VERSION;
+    let mut cluster = Cluster::builder().cluster(1, CoreClaim::Count(1)).start().await?;
+    cluster.wait_voters(0, 1)?;
+    let addr = cluster.node(0).endpoints.client.to_string();
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    write_note(&addr, 1, "kept").await.map_err(ok)?;
+    let below = RUNNING_WIRE_VERSION - 1;
+    let activated = cluster.node_mut(0).command(&format!("ACTIVATE {below}"))?;
+    assert!(activated["ok"]["version"].is_number(), "{activated}");
+    wait_activated(&mut cluster, 0, below, Duration::from_secs(30))?;
+    let client = routed(&addr).await?;
+    let nothing = RunningId::Scan(uuid::Uuid::now_v7());
+    let refused = [client.running().await.map(|_| ()), client.stop(nothing).await.map(|_| ())];
+    for refused in refused {
+        assert!(matches!(&refused, Err(shoal::Errors::Server { code: ErrorCode::WireVersion, .. })), "{refused:?}");
+    }
+    // the client goes on
+    let (notes, _, _) = scan_notes(client.scan(cluster::schema::NoteScan::new())).await?;
+    assert_eq!(notes.len(), 1);
+    activate_newest(&mut cluster)?;
+    assert!(client.running().await.map_err(ok)?.operations.is_empty());
+    assert!(!client.stop(nothing).await.map_err(ok)?.found);
+    Ok(())
+}
+
 /// A cluster answers no aggregate before its aggregates' wire version is activated, though it answers
 /// scans of rows, and answers one once it is (F156)
 ///

@@ -600,6 +600,9 @@ where
     },
     /// A page of a scan this shard coordinated was answered or given up, posted by its task (F144)
     ScanServed(Box<crate::server::shard::scan::Served>),
+    /// What this shard's split reads are, or a stop of one, asked by the shard an admin request reached
+    /// ([F176](../../../docs/src/features/running-operations.md))
+    Running(Box<crate::server::shard::running::RunningCall>),
     /// An object operation a client's connection read, with a put's bytes once they are all in
     ///
     /// Handed to the shard coordinating the connection, which checks the bucket and its grant and
@@ -1262,6 +1265,7 @@ impl<D: ShoalDatabase> ServerMsg<D> {
             ServerMsg::Object { .. } => "message:Object",
             ServerMsg::ScanFrame { .. } => "message:ScanFrame",
             ServerMsg::ScanServed(_) => "message:ScanServed",
+            ServerMsg::Running(_) => "message:Running",
             ServerMsg::Query { .. } => "message:Query",
             ServerMsg::Released { .. } => "message:Released",
             ServerMsg::Gathered { .. } => "message:Gathered",
@@ -1345,6 +1349,8 @@ impl<D: ShoalDatabase> ServerMsg<D> {
             ServerMsg::ScanFrame { .. } | ServerMsg::ScanServed(_) => {
                 return Err("A page of a scan is for the shard coordinating its connection")
             }
+            // each shard is asked on a message of its own, so one that does not answer is known (F176)
+            ServerMsg::Running(_) => return Err("What is running is asked of each shard by name"),
             // a forward is handed to the shard that accepted it and is never broadcast
             ServerMsg::Forward { .. } => {
                 return Err("A forwarded bundle is only ever handed to the shard that accepted it")

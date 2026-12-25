@@ -2262,6 +2262,15 @@ cargo test -p shoal-core --lib a_grouped_walk_is_sized_by_what_its_rows_could_ad
 cargo test -p shoal --test scan_groups
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 grouped_aggregate_refused_below_wire_29
 cargo test -p shoalctl --test scan_pages --test grid -- group
+# what a cluster is running, listed and stopped (F176): the board of scans and the bundle a stop takes in shoal-core; a standalone
+# node's scans and split reads stopped from another client; a scan of three members stopped on all, and wire 30's gate; shoalctl's
+# tab over a stub node, and one shoalctl's scan stopped from another's. a dropped client's scan connection closes (Resolved #510)
+cargo test -p shoal-core --lib -- server::running a_stop_is_told_from_a_cancel a_bundle_is_taken_whole_and_once
+cargo test -p shoal --test running
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 from_another_client its_wire_version_is_activated
+cargo test -p shoalctl --test running
+cargo test -p tmdb-dataset --test shoalctl_running
+cargo test -p shoal --test scans a_dropped_client_closes_its_scans_connections
 # a tablet's walk that stops at its own bound reads on in the same page (Resolved #429), its progress moved first, so a
 # later walk's refusal ends the page at the last key it covered; and an answer with no body holds its connection's place
 # until it is written (Resolved #430)

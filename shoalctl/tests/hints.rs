@@ -217,6 +217,8 @@ enum Scene {
     ClusterBox,
     /// The cluster's figures
     Stats,
+    /// What the cluster is running
+    Running,
     /// The preview of a write, from the box
     Preview,
     /// A tab with nothing in it, outside its box
@@ -225,7 +227,7 @@ enum Scene {
 
 impl Scene {
     /// Every scene
-    const ALL: [Scene; 9] = [
+    const ALL: [Scene; 10] = [
         Scene::Box,
         Scene::Rows,
         Scene::Sidebar,
@@ -233,6 +235,7 @@ impl Scene {
         Scene::Cluster,
         Scene::ClusterBox,
         Scene::Stats,
+        Scene::Running,
         Scene::Preview,
         Scene::Empty,
     ];
@@ -278,6 +281,7 @@ impl Scene {
                 app.query_focused = self == Scene::ClusterBox;
             }
             Scene::Stats => app.perform(Action::OpenStatsTab),
+            Scene::Running => app.perform(Action::OpenRunningTab),
             Scene::Preview => {
                 app.tabs.tabs[0].query = "INSERT INTO Film (id, title) VALUES (1, 'Heat')".to_owned();
                 app.perform(Action::RunQuery);

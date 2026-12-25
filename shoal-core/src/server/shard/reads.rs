@@ -576,10 +576,15 @@ where
         // count the work this saved, on the shard that would have done it
         self.meter
             .count_cancels(|cancels| cancels.refused = cancels.refused.saturating_add(1));
-        let error = ResponseError::new(
-            ErrorCode::Cancelled,
-            "the client cancelled this query's bundle before it ran",
-        );
+        // one someone else stopped says so, since its client is still waiting (F176)
+        let error = if self.comms.cancels().was_stopped(meta.client, meta.id) {
+            ResponseError::new(ErrorCode::Stopped, "this query's bundle was stopped before it ran")
+        } else {
+            ResponseError::new(
+                ErrorCode::Cancelled,
+                "the client cancelled this query's bundle before it ran",
+            )
+        };
         self.answer_failure(meta, table, span, gathered_meta, error)
             .await
     }

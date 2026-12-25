@@ -63,7 +63,9 @@ use crate::server::database::ShoalDatabase;
 use crate::server::messages::{ReadWaits, ServerMsg};
 use crate::server::replication::{DataConfig, GroupMachine};
 use crate::server::scan_shares::{HeldBytes, ScanPrincipal, Waiter, PRINCIPAL_HELD_SHARE};
+use crate::server::running::PageBegun;
 use crate::server::scans::{OwedPage, PageWatch};
+use crate::shared::protocol::running::RunningKind;
 use crate::server::faults;
 use crate::server::step_clock::{enter_poll_part, PolledCpu, StepPolls, StepTime};
 use crate::server::steps::Steps;
@@ -3750,6 +3752,9 @@ pub struct Served {
 ///   last frame is written ([item 380](../../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
 /// * `held` - Its principal's count of what its unwritten answers hold, which the body's draws are
 ///   counted against until it is written ([F148](../../../../docs/src/features/scan-shares.md))
+///
+/// Returns the tablets the answer finished beside it, none for a page answered with a failure
+/// ([F176](../../../../docs/src/features/running-operations.md)).
 fn scan_reply(
     asked: &ScanPage,
     mut read: ScanRead,
@@ -3757,7 +3762,7 @@ fn scan_reply(
     span: &Span,
     owed: Arc<OwedPage>,
     held: Arc<AtomicU64>,
-) -> Reply {
+) -> (Reply, TabletSet) {
     // the body first, since the answer's head says what it holds; an aggregate has none, its count and
     // values in the answer's frame alone (F156), but one by group, whose groups are its body (F175)
     let (answer, range) = match read.rows_body.take() {
@@ -3799,7 +3804,8 @@ fn scan_reply(
                 Ok(body) => body,
                 Err(error) => {
                     let why = format!("the page's partitions could not be written: {error:?}");
-                    return objects::failure_reply(asked.page, ErrorCode::Internal, &why, attempt, span);
+                    let reply = objects::failure_reply(asked.page, ErrorCode::Internal, &why, attempt, span);
+                    return (reply, TabletSet::new());
                 }
             };
             let mut answer = read.answer(asked, body.chunks(), body.len());
@@ -3819,18 +3825,21 @@ fn scan_reply(
             why,
         );
         let why = format!("the page's answer could not be right: {why}");
-        return objects::failure_reply(asked.page, ErrorCode::Internal, &why, attempt, span);
+        let reply = objects::failure_reply(asked.page, ErrorCode::Internal, &why, attempt, span);
+        return (reply, TabletSet::new());
     }
     let body = match answer.encode_body() {
         Ok(body) => body,
         Err(error) => {
             let why = format!("the page's answer did not encode: {error}");
-            return objects::failure_reply(asked.page, ErrorCode::Internal, &why, attempt, span);
+            let reply = objects::failure_reply(asked.page, ErrorCode::Internal, &why, attempt, span);
+            return (reply, TabletSet::new());
         }
     };
     let mut archived = AlignedVec::with_capacity(body.len());
     archived.extend_from_slice(&body);
-    Reply {
+    let finished = answer.finished(asked);
+    let reply = Reply {
         id: asked.page,
         index: 0,
         end: true,
@@ -3844,7 +3853,8 @@ fn scan_reply(
         token: None,
         leader: None,
         op: None,
-    }
+    };
+    (reply, finished)
 }
 
 impl<D: ShoalDatabase> Shard<D>
@@ -4148,6 +4158,23 @@ where
         Ok(table_id)
     }
 
+    /// The name a scan is listed by: its bucket's for a listing, and its table's for any other (F176)
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table the page reads
+    /// * `page` - The page
+    fn scanned_name(&self, table: TableId, page: &ScanPage) -> &'static str {
+        // a listing reads a generated table, which no client is told of
+        if page.kind == ScanTarget::Listing {
+            return listed_bucket::<D>(BucketId(page.target)).map_or("", |(name, _, _)| name);
+        }
+        D::table_of_id(table)
+            .and_then(|table| <D::ClientType as QuerySupport>::table_names().get(table.position()))
+            .copied()
+            .unwrap_or("")
+    }
+
     /// Answer a page of a scan a connection sent: judge it, draw for it in its turn, have the
     /// executor hosting its lowest tablet read it, and hand its answer to the connection's writer
     ///
@@ -4249,6 +4276,36 @@ where
             }
             Serve::Admitted(owed) => owed,
         };
+        // the scan is listed from here, or refused if someone stopped it: this page's place goes back
+        // with it, its client told by name (F176)
+        let running = self.comms.running().clone();
+        let scan_for = match &principal {
+            ScanPrincipal::Named(name) => Some(name.clone()),
+            _ => None,
+        };
+        let begun = PageBegun {
+            scan: page.scan,
+            page: id,
+            kind: match (page.kind, page.body) {
+                (ScanTarget::Listing, _) => RunningKind::Listing,
+                (ScanTarget::Ordered, _) => RunningKind::Ordered,
+                (ScanTarget::Table, ScanBody::Aggregate) => RunningKind::Aggregate,
+                (ScanTarget::Table, _) => RunningKind::Scan,
+            },
+            on: self.scanned_name(table, &page),
+            principal: scan_for.clone(),
+            client,
+            tablets: &page.tablets,
+            watch: watch.clone(),
+        };
+        if let Err(why) = running.begin(begun, Instant::now()) {
+            self.walks.unserve(client, id);
+            self.walks.client.refused += 1;
+            let _ = reply_tx
+                .send(objects::failure_reply(id, ErrorCode::Stopped, &why, attempt, &span))
+                .await;
+            return;
+        }
         let body = ask.body;
         let listing = ask.listing;
         let ordered = ask.ordered.is_some();
@@ -4298,6 +4355,13 @@ where
                     }
                 }
             };
+            // a page someone stopped is told so, whatever it came to by then: its client still waits (F176)
+            let outcome = match running.stopped(page.scan, scan_for.as_ref(), Instant::now()) {
+                Some(why) => Some(Err(WalkRefusal::new(ErrorCode::Stopped, why))),
+                None => outcome,
+            };
+            // what the page adds to what its scan is listed with, if it was read
+            let mut came_to = None;
             let mut served = Served {
                 client,
                 page: id,
@@ -4319,7 +4383,8 @@ where
                     served.tablets_refused = read.refusals.len() as u64;
                     // its answer's holds counted before the reservation goes, so the principal's
                     // count never dips under what the page holds (item 396)
-                    let reply = scan_reply(&page, read, attempt, &span, owed, held);
+                    let (reply, finished) = scan_reply(&page, read, attempt, &span, owed, held);
+                    came_to = Some((served.rows, served.bytes, finished));
                     drop(reserved);
                     Some(reply)
                 }
@@ -4329,6 +4394,10 @@ where
                 }
                 None => None,
             };
+            // off what is listed as being read before its answer goes, so a client that has its last page
+            // finds its scan listed no more (F176)
+            let came_to = came_to.as_ref().map(|(rows, bytes, finished)| (*rows, *bytes, finished));
+            running.end(page.scan, scan_for, id, came_to, Instant::now());
             // a page its client cancelled is answered by the cancel alone, and one whose connection
             // ended by nobody; its answer, and the draw it holds, are dropped here. A page its own
             // waiter gave up is told so: its client still waits (Resolved #383)

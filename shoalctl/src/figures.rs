@@ -193,7 +193,7 @@ where
     S: QuerySupport + Send + Sync + 'static,
 {
     let post = |answer: Result<StatsModel, String>| AppEvent::Figures { read: answer.map(|model| Read::of(&model)) };
-    read_while_shown(shoal, shown, EVERY, app_tx, post).await;
+    read_while_shown(|| ask(&shoal), shown, EVERY, app_tx, post).await;
 }
 
 /// Read the figures every other second while a stats tab is shown, until it is closed
@@ -218,36 +218,51 @@ pub async fn poll_stats<S>(
         tab_id,
         answer: answer.map(|model| model.with_names(&names)),
     };
-    read_while_shown(shoal, shown, STATS_EVERY, app_tx, post).await;
+    read_while_shown(|| ask(&shoal), shown, STATS_EVERY, app_tx, post).await;
 }
 
-/// Read the figures again and again while they are shown, until whoever shows them is gone
+/// Ask the control leader for every member's figures
+///
+/// # Arguments
+///
+/// * `shoal` - The client to read through
+async fn ask<S>(shoal: &Arc<Shoal<S>>) -> Result<StatsModel, String>
+where
+    S: QuerySupport + Send + Sync + 'static,
+{
+    // the read is named by where it is shown
+    routed_stats(shoal).await.map_err(|error| error.strip_prefix("stats: ").unwrap_or(&error).to_owned())
+}
+
+/// Ask for something again and again while it is shown, until whoever shows it is gone
 ///
 /// A read has no deadline of its own, and one dropped would leave the client waiting on its answer for good. So one that
 /// goes unanswered is said to, and waited for still, and no other is sent meanwhile.
 ///
 /// # Arguments
 ///
-/// * `shoal` - The client to read through
-/// * `shown` - Whether the figures are shown
+/// * `ask` - Asks for it, saying why where there is no answer
+/// * `shown` - Whether it is shown
 /// * `every` - How long is left between an answer and the next read
 /// * `app_tx` - Where each answer goes
 /// * `post` - The event an answer, or why there is none, is posted as
-async fn read_while_shown<S, P>(
-    shoal: Arc<Shoal<S>>,
+pub(crate) async fn read_while_shown<S, T, A, F, P>(
+    ask: A,
     mut shown: watch::Receiver<bool>,
     every: Duration,
     app_tx: AsyncSender<AppEvent<S>>,
     post: P,
 ) where
     S: QuerySupport + Send + Sync + 'static,
-    P: Fn(Result<StatsModel, String>) -> AppEvent<S>,
+    A: Fn() -> F,
+    F: Future<Output = Result<T, String>>,
+    P: Fn(Result<T, String>) -> AppEvent<S>,
 {
-    // nothing is read for figures nobody sees
+    // nothing is read that nobody sees
     while shown.wait_for(|shown| *shown).await.is_ok() {
-        let mut answer = std::pin::pin!(routed_stats(&shoal));
-        let model = match tokio::time::timeout(SILENT, answer.as_mut()).await {
-            Ok(model) => model,
+        let mut answer = std::pin::pin!(ask());
+        let read = match tokio::time::timeout(SILENT, answer.as_mut()).await {
+            Ok(read) => read,
             Err(_) => {
                 let silent = Err(format!("no answer in {}s", SILENT.as_secs()));
                 if app_tx.send(post(silent)).await.is_err() {
@@ -256,9 +271,7 @@ async fn read_while_shown<S, P>(
                 answer.await
             }
         };
-        // the read is named by where it is shown
-        let model = model.map_err(|error| error.strip_prefix("stats: ").unwrap_or(&error).to_owned());
-        if app_tx.send(post(model)).await.is_err() {
+        if app_tx.send(post(read)).await.is_err() {
             return;
         }
         tokio::time::sleep(every).await;

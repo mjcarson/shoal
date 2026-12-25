@@ -61,7 +61,7 @@ exact match is what keeps it out.
 | `GoAway` | 11 | server → client | reserved — the clean close [item 32](../appendix/resolved/client-gone-broadcast.md#alternatives-rejected) left to it |
 | `Cancel` | 12 | client → server, and node ↔ node | yes — [F75](../features/client-cancel.md): a bundle's id, from a client granted `CLIENT_CAP_CANCEL`, answered with one `Error` frame of code `Cancelled`; on a data lane, a forwarded bundle and an attempt bound, to a peer that negotiated `CAP_CANCEL_V1`. ~~reserved — [item 60](../appendix/known-issues.md#60-a-result-stream-that-is-not-drained-to-the-end-leaks-its-slot-in-the-client)~~ |
 | 13 – 22 | | node ↔ node | the peer protocol — [F38](../features/inter-node-transport.md) |
-| `Admin` | 23 | client → server | yes — [F39](../features/membership.md): an operation as JSON under a query id |
+| `Admin` | 23 | client → server | yes — [F39](../features/membership.md): an operation as JSON under a query id. Since [F176](../features/running-operations.md) also what a member is running and a stop of one operation, neither of them committed, which a cluster is asked only once wire 30 is activated |
 | `AdminResponse` | 24 | server → client | yes — [F39](../features/membership.md): its answer under the same id |
 | 25 – 26 | | node ↔ node | the replication lane — [F40](../features/replication.md) |
 | `Data` | 27 | both | yes — [F73](../features/bodies-across-frames.md): a stream's bytes, after an opener, between peers that granted `CLIENT_CAP_STREAMS` |
@@ -562,6 +562,9 @@ which a standalone node grants only beside streams and cancels and a cluster nod
   (`Vec<GroupEntry>`), with no values in its head. A cluster answers one only once wire 29 is activated, refusing
   `WireVersion` before. A build before it refuses one `InvalidRequest` and keeps the connection, so it takes no
   capability bit.
+- **A scan someone else stopped** ([F176](../features/running-operations.md)) has its pages answered with one `Error` frame each of code
+  `Stopped` (34), those in flight and any asked in the ten minutes after. It is not `Cancelled` (33), which a client drops as
+  the acknowledgement of its own cancel.
 - **An ordered page** ([F166](../features/ordered-pages.md)), target kind 3, on a connection granted
   `CLIENT_CAP_ORDERED_SCANS` (bit 7, the hello's last) too, names a table that declares an order and exactly one tablet,
   its spec section an `OrderedSpec`: `[flags][3 reserved][lower length u16][upper length u16][row spec length u32]`

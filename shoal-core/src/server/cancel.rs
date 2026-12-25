@@ -52,6 +52,9 @@ struct Cancelled {
     before: u64,
     /// When the entry can no longer stop anything, and is swept
     until: Stamp,
+    /// Whether someone other than its client stopped it, which its queries are told
+    /// ([F176](../../../docs/src/features/running-operations.md))
+    stopped: bool,
 }
 
 /// The bundles a node's clients cancelled, shared by every shard of the node
@@ -112,6 +115,8 @@ impl CancelBoard {
         // a second cancel of the same bundle covers everything the first did and more
         if let Some(entry) = entries.get_mut(&(client, bundle)) {
             entry.before = entry.before.max(before);
+            // and its client waits for it no more, whoever stopped it first (F176)
+            entry.stopped = false;
             if until.since(entry.until) > 0 {
                 entry.until = until;
             }
@@ -121,9 +126,53 @@ impl CancelBoard {
         if entries.len() >= self.capacity {
             return false;
         }
-        entries.insert((client, bundle), Cancelled { before, until });
+        entries.insert(
+            (client, bundle),
+            Cancelled {
+                before,
+                until,
+                stopped: false,
+            },
+        );
         self.live.store(entries.len(), Ordering::Release);
         true
+    }
+
+    /// Record that someone other than its client stopped a bundle, returning whether there was room (F176)
+    ///
+    /// Its client still waits, so its answers are written where a cancelled bundle's are not. One its
+    /// client cancelled already stays cancelled, since nobody waits for it.
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The connection the bundle arrived on
+    /// * `bundle` - The bundle
+    /// * `before` - The first attempt the stop does not cover
+    /// * `until` - When nothing it covers can still run
+    pub fn record_stop(&self, client: Uuid, bundle: Uuid, before: u64, until: Stamp) -> bool {
+        let cancelled = before > 0 && self.covers(client, bundle, before - 1) && !self.was_stopped(client, bundle);
+        if !self.record(client, bundle, before, until) {
+            return false;
+        }
+        if !cancelled {
+            if let Some(entry) = self.write().get_mut(&(client, bundle)) {
+                entry.stopped = true;
+            }
+        }
+        true
+    }
+
+    /// Whether a bundle was stopped by someone other than its client (F176)
+    ///
+    /// Asked only of a query [`CancelBoard::covers`] covered, so no other query pays for it.
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The connection the bundle arrived on
+    /// * `bundle` - The bundle
+    #[must_use]
+    pub fn was_stopped(&self, client: Uuid, bundle: Uuid) -> bool {
+        self.read().get(&(client, bundle)).is_some_and(|entry| entry.stopped)
     }
 
     /// Whether an arrival of a bundle was cancelled
@@ -233,6 +282,27 @@ mod tests {
         // another bundle, or the same bundle on another connection, is untouched
         assert!(!board.covers(client, Uuid::now_v7(), 1));
         assert!(!board.covers(Uuid::new_v4(), bundle, 1));
+    }
+
+    /// A bundle someone else stopped is covered and told apart from one its client cancelled, which a
+    /// stop never takes back (F176)
+    #[test]
+    fn a_stop_is_told_from_a_cancel() {
+        let board = CancelBoard::default();
+        let (client, bundle) = (Uuid::new_v4(), Uuid::now_v7());
+        assert!(board.record_stop(client, bundle, 5, soon()));
+        assert!(board.covers(client, bundle, 4) && board.was_stopped(client, bundle));
+        assert!(!board.was_stopped(Uuid::new_v4(), bundle));
+        // its client gives up on it after, so nobody waits for its answer
+        board.record(client, bundle, 5, soon());
+        assert!(board.covers(client, bundle, 4) && !board.was_stopped(client, bundle));
+        // and a stop that comes later is of a bundle already cancelled
+        assert!(board.record_stop(client, bundle, 5, soon()));
+        assert!(!board.was_stopped(client, bundle));
+        // a full board has no room for one more
+        let full = CancelBoard::with_capacity(1);
+        assert!(full.record_stop(client, bundle, 5, soon()));
+        assert!(!full.record_stop(client, Uuid::now_v7(), 5, soon()));
     }
 
     /// An answer whose attempt was not carried is never covered
