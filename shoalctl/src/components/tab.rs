@@ -5554,6 +5554,10 @@ where
                 }
             }
             Action::DetailDown | Action::DetailUp => self.jump(|grid| grid.scroll_half(action == Action::DetailDown)),
+            // go to the nearest row that differs from the result compared with
+            Action::NextDifference | Action::PreviousDifference => {
+                self.jump(|grid| grid.go_to_difference(action == Action::NextDifference));
+            }
             // drop the selection, and with none to drop go back to the cells
             Action::ClearSelection => {
                 if let Some(tab) = self.get_active_mut()

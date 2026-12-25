@@ -901,6 +901,7 @@ Over an answer's rows, these move the cursor further than a cell, or show a row 
 | `s` | `Space s` | [Sort the rows loaded](#sorting-the-rows-loaded) by the cursor's column, then reverse them, then put them back |
 | `D` | `Space =` | [Mark what differs](#results-side-by-side) from the pane left last, or stop |
 | `T` | `Space T` | [Scroll together](#results-side-by-side) with the pane left last, or stop |
+| `}` / `{` | `F7` / `Shift-F7` | Go to [the next difference](#results-side-by-side), or the one before |
 | `W` | `Space W` | [Run these rows' query again every 2s](#watching-a-query), or stop |
 | `m` | `Space m` | [List what can be done to the cell](#the-menu-of-a-cell) |
 | `J` / `K` | `Alt-Down` / `Alt-Up` | Scroll what those show by half a screen |
@@ -2102,6 +2103,11 @@ it again, then compare ([`Matched`](code:shoalctl/src/components/tab/compare.rs:
   have the row, so it is `?` until the scan ends.
 - **Values are compared as they arrived**, by the names of their columns. An edit staged is no difference until it is sent and read again. A column only one of
   them has is named under the rows.
+- **`}` goes to the next difference and `{` to the one before** (plain `F7` and `Shift-F7`), since 2026-12-25
+  ([`Grid::go_to_difference`](code:shoalctl/src/components/tab/grid.rs::Grid::go_to_difference)): a line a press, marked `+` or `≠` in either pane, and never
+  a `?`. The cursor stays in its column if that value differs, and else goes to the first that does. **A row only the other pane has is gone to as the empty
+  line it is here**, which is said under the rows, and the other pane's cursor is on the row. A move up or down from there is to the row over or under it.
+  Past the last one the cursor stays, that is said, and both scans are asked for their next page.
 - **Two results with no key in common are not compared**, and it is said why: rows of two tables, or a projection without its whole key. `T` goes line by line
   with those.
 - **A move near the end asks both scans for their next page**, and a page's arrival asks for none, as [ever](#paging-a-scan).
@@ -2881,8 +2887,9 @@ rows.
   [the sidebar](#the-schemas-sidebar), each reads the figures for itself. A chart's right edge moves as an answer comes, every two seconds,
   where `shoaladm stats` moves it every second. What it has read is gone once it is closed.
 - ~~[Panes](#results-side-by-side) are not kept once the UI is closed~~ [Panes](#results-side-by-side) are kept with [their session](#resuming-a-session)
-  since 2026-12-24, and no key goes to the next difference. The cursor's own keys go over the rows of the
-  pane they are in, so a run of rows only the other has is gone past by a page, the wheel, or from the other pane. Two stacked panes of unequal height
+  since 2026-12-24~~, and no key goes to the next difference~~, and [a key goes to the next difference](#results-side-by-side) since 2026-12-25. The
+  cursor's own keys go over the rows of the pane they are in, so a run of rows only the other has is gone past by a page, the wheel, those keys, or from the
+  other pane. A page that comes in while the cursor is on an empty line puts it back on the row over that. Two stacked panes of unequal height
   may be some lines apart, so that the cursor's line is on the screen in both.
 - [A session](#resuming-a-session) keeps no rows, no staged edit and nothing a `SET` changed. Its tabs are not resumed one at a time. What exiting
   prints names `shoalctl`, also from a program that has the UI as a command of its own.

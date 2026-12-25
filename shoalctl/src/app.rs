@@ -1659,6 +1659,29 @@ where
         self.tabs.paired = Some([active, other]);
     }
 
+    /// Go to the nearest row that differs between the active tab's rows and those they are compared with, or say why there is none
+    ///
+    /// # Arguments
+    ///
+    /// * `action` - Whether that is the next one or the one before
+    fn go_to_difference(&mut self, action: Action) {
+        let Some(active) = self.tabs.get_active().map(|tab| tab.id) else { return };
+        if !self.pairing.as_ref().is_some_and(|pairing| pairing.marks && pairing.has(active)) {
+            let compare = self.key_of(Context::Grid, Action::CompareResults).map(|key| format!("; {key} compares them with the pane left last"));
+            return self.refuse(format!("these rows are compared with no others{}", compare.unwrap_or_default()));
+        }
+        // a row may have changed since the last frame, or the keys come from the other pane
+        self.match_pair();
+        match self.tabs.get_active().and_then(|tab| tab.grid.as_ref()).is_some_and(Grid::compared) {
+            true => {
+                self.tabs.act(action);
+            }
+            // a compare that just ended has said why
+            false if self.pairing.is_none() => {}
+            false => self.refuse("the other pane shows no rows to compare with".to_owned()),
+        }
+    }
+
     /// Have two tabs' rows drawn with no other beside them again
     ///
     /// # Arguments
@@ -2349,6 +2372,8 @@ where
             // scroll the rows together with those of the pane left last, marking what differs or not
             Action::CompareResults => self.pair(true),
             Action::ScrollTogether => self.pair(false),
+            // go to the nearest row that differs between the two
+            Action::NextDifference | Action::PreviousDifference => self.go_to_difference(action),
             // resize the focused pane
             Action::GrowPane => self.resize_focused_pane(0.05),
             Action::ShrinkPane => self.resize_focused_pane(-0.05),

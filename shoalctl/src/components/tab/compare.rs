@@ -13,6 +13,7 @@
 //! matched again before the next frame.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use super::grid::{End, Grid, Paging};
 use super::progress::grouped;
@@ -40,6 +41,11 @@ impl Standing {
             Standing::Unknown => '?',
         }
     }
+
+    /// Whether such a row is a difference between the two, which one that may be in the other is not known to be
+    fn is_difference(&self) -> bool {
+        matches!(self, Standing::Differs(_) | Standing::Alone)
+    }
 }
 
 /// A grid's half of two results matched to each other
@@ -53,6 +59,8 @@ pub(super) struct Side {
     line_of: Vec<usize>,
     /// What each row held is beside the other result, by its number from the first held
     standings: Vec<Standing>,
+    /// The lines with a difference on them, in either result, in order: this one has no row on some
+    stops: Arc<[usize]>,
     /// Whether what differs is marked, rather than the two only being scrolled together
     pub(super) marks: bool,
 }
@@ -65,11 +73,29 @@ impl Side {
     /// * `order` - The number of each row in the order they are drawn, none where that is the grid's own
     /// * `lines` - The place of the row on each line, from none, if one is
     /// * `standings` - What each row is, by its number from the first held
+    /// * `stops` - The lines with a difference on them, in either result
     /// * `marks` - Whether what differs is marked
-    fn new(order: Option<Vec<u64>>, lines: Vec<Option<usize>>, standings: Vec<Standing>, marks: bool) -> Self {
+    fn new(order: Option<Vec<u64>>, lines: Vec<Option<usize>>, standings: Vec<Standing>, stops: Arc<[usize]>, marks: bool) -> Self {
         // places go up by one from line to line, so the lines with a row are in the places' order
         let line_of = lines.iter().enumerate().filter_map(|(line, place)| place.map(|_| line)).collect();
-        Side { order, lines, line_of, standings, marks }
+        Side { order, lines, line_of, standings, stops, marks }
+    }
+
+    /// The nearest line under or over one with a difference on it, in either result, while that is marked
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The line, counted from none
+    /// * `down` - Whether to look under it, rather than over it
+    pub(super) fn next_stop(&self, line: usize, down: bool) -> Option<usize> {
+        // nothing is a difference where nobody asked for them
+        let stops = self.marks.then_some(&self.stops)?;
+        let at = match down {
+            true => stops.partition_point(|stop| *stop <= line),
+            // the last of those before it
+            false => stops.partition_point(|stop| *stop < line).checked_sub(1)?,
+        };
+        stops.get(at).copied()
     }
 
     /// How many lines the two results have
@@ -304,11 +330,19 @@ impl Matched {
             put(Some(place), *mate);
             under.remove(&Some(place)).into_iter().flatten().for_each(|number| put(None, Some(number)));
         }
+        // a line is gone to for a row of either, so both sides know of the rows only one of them has
+        let ours_at = |place: usize| our_standings.get(usize::try_from(our_order[place] - ours.first()).ok()?);
+        let theirs_at = |place: usize| their_standings.get(usize::try_from(order[place] - theirs.first()).ok()?);
+        let stops = lines.iter().zip(&their_lines).enumerate().filter(|(_, (mine, other))| {
+            let mut rows = mine.and_then(ours_at).into_iter().chain(other.and_then(theirs_at));
+            rows.any(Standing::is_difference)
+        });
+        let stops: Arc<[usize]> = stops.map(|(line, _)| line).collect();
         let leader_said = said(&our_standings, &their_standings, &unshared);
         let follower_said = said(&their_standings, &our_standings, &unshared);
         Ok(Matched {
-            leader: Side::new(None, lines, our_standings, marks),
-            follower: Side::new(Some(order), their_lines, their_standings, marks),
+            leader: Side::new(None, lines, our_standings, stops.clone(), marks),
+            follower: Side::new(Some(order), their_lines, their_standings, stops, marks),
             leader_said,
             follower_said,
         })
@@ -375,6 +409,28 @@ mod tests {
         let none = grid("id at", &[]);
         assert_eq!(drawn(&none, &one, &matched(&none, &one)), ("- - -".to_owned(), "b c e".to_owned()));
         assert_eq!(matched(&none, &none).leader.height(), 0);
+    }
+
+    /// The next difference is the nearest marked line of either result, and none is found where none are marked
+    #[test]
+    fn a_difference_is_found_from_any_line() {
+        // a line each: alone there, the same, alone there, differs, alone here, the same
+        let one = grid("id at", &["b 1", "d 1", "e 1", "f 1"]);
+        let other = grid("id at", &["a 1", "b 1", "c 1", "d 2", "f 1"]);
+        let both = matched(&one, &other);
+        let stops = [0, 2, 3, 4];
+        for side in [&both.leader, &both.follower] {
+            for line in 0..side.height() {
+                assert_eq!(side.next_stop(line, true), stops.into_iter().find(|stop| *stop > line), "under {line}");
+                assert_eq!(side.next_stop(line, false), stops.into_iter().rev().find(|stop| *stop < line), "over {line}");
+            }
+        }
+        // two that are only scrolled together have none
+        let level = Matched::of((&one, &Paging::Whole), (&other, &Paging::Whole), false).expect("the two have a key in common");
+        assert_eq!(level.leader.next_stop(0, true), None);
+        // and a row the other may still have is not one, where one that differs is
+        let read = Matched::of((&one, &Paging::Running), (&other, &Paging::Running), true).expect("the two have a key in common");
+        assert_eq!((read.leader.next_stop(0, true), read.leader.next_stop(3, true)), (Some(3), None));
     }
 
     /// A key an answer repeats is matched as many times as both have it

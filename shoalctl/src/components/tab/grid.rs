@@ -1455,15 +1455,71 @@ impl Grid {
             RowsAs::Grid | RowsAs::Detail | RowsAs::Histogram | RowsAs::Route => (down, right),
         };
         // where the cursor would land were there rows and columns enough
-        let row = self.cursor.row.saturating_add_signed(down);
+        let row = match self.adrift.filter(|_| down != 0 && self.rows_as != RowsAs::Expanded) {
+            Some(line) => self.row_from(line, down),
+            None => self.cursor.row.saturating_add_signed(down),
+        };
         let column = self.cursor.column.saturating_add_signed(right);
         let near = down > 0 && self.near_end(row);
+        // a move across a line the other result has alone stays on that line
+        let adrift = self.adrift.filter(|_| down == 0);
         // held to the cells there are
         self.move_to(Spot {
             row: row.min(self.last()).max(self.first()),
             column: column.min(self.columns.len().saturating_sub(1)),
         });
+        self.adrift = adrift;
         near
+    }
+
+    /// The place some rows from a line that has none here, the first of them being the nearest that way
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - The line
+    /// * `down` - The rows to move down by, or up if negative
+    fn row_from(&self, line: u64, down: i64) -> u64 {
+        // the last row over the line, or one before the first where it is over every row
+        let over = (self.first()..line).rev().find_map(|line| self.place_on(line)).unwrap_or(self.first() - 1);
+        // the row over it is one up already, and the one under it one down
+        over.saturating_add_signed(if down < 0 { down + 1 } else { down })
+    }
+
+    /// Go to the nearest line under or over the cursor's with a difference on it, in either result compared, returning what
+    /// [`Grid::move_cursor`] does
+    ///
+    /// A line only the other result has a row on is gone to as a line, the cursor left on the row over it.
+    ///
+    /// # Arguments
+    ///
+    /// * `down` - Whether to look under the cursor's line, rather than over it
+    pub fn go_to_difference(&mut self, down: bool) -> bool {
+        let from = self.adrift.unwrap_or_else(|| self.line_of(self.cursor.row)).saturating_sub(self.first());
+        let found = self.side.as_ref().and_then(|side| side.next_stop(usize::try_from(from).ok()?, down));
+        let Some(line) = found.map(|line| self.first() + line as u64) else {
+            // more rows may have one, so a move down asks for them
+            let way = if down { "down" } else { "up" };
+            self.say(format!("nothing further {way} differs in the rows loaded"), false);
+            return down;
+        };
+        match self.place_on(line) {
+            Some(row) => {
+                // a value that differs is brought on screen, unless the cursor's own column has one
+                let column = match self.standing(self.number_at(row)) {
+                    Some(Standing::Differs(columns)) if !columns.contains(&self.cursor.column) => columns.first().copied(),
+                    _ => None,
+                };
+                self.move_to(Spot { row, column: column.unwrap_or(self.cursor.column) });
+            }
+            None => {
+                self.move_to(Spot { row: self.place_by(line), ..self.cursor });
+                self.adrift = Some(line);
+                self.say("only the other pane has this row", false);
+            }
+        }
+        // rows a field a line are found by the cursor's
+        self.expanded.find_cursor();
+        down && self.near_end(self.place_by(line))
     }
 
     /// The rows and the columns a move over the fields of expanded rows is, down going on into the next row and right to
@@ -1730,7 +1786,7 @@ impl Grid {
     }
 
     /// Whether what differs from another result is marked
-    fn compared(&self) -> bool {
+    pub(crate) fn compared(&self) -> bool {
         self.side.as_ref().is_some_and(|side| side.marks)
     }
 
@@ -1965,7 +2021,9 @@ impl Grid {
         let selection = self.selection();
         let foot = (self.top + height as u64).min(self.last_line_at() + 1);
         // the cursor is left out where the row it goes along with is not one of these
-        let astray = self.level.is_some_and(|level| self.first() + level.line != self.line_of(self.cursor.row));
+        let along = self.level.is_some_and(|level| self.first() + level.line != self.line_of(self.cursor.row));
+        // nor where it is on a line only the other result has a row on
+        let astray = along || (self.level.is_none() && self.adrift.is_some());
         let digits = self.last().to_string().len();
         let mut formatted = 0;
         // format the rows on screen and no others

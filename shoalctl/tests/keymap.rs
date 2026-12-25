@@ -403,6 +403,8 @@ fn every_key_handled_today_reaches_its_action() {
         (Context::Normal, Char('-'), none, Action::CloseTab),
         (Context::Grid, Char('D'), KeyModifiers::SHIFT, Action::CompareResults),
         (Context::Grid, Char('T'), KeyModifiers::SHIFT, Action::ScrollTogether),
+        (Context::Grid, Char('}'), KeyModifiers::SHIFT, Action::NextDifference),
+        (Context::Grid, Char('{'), KeyModifiers::SHIFT, Action::PreviousDifference),
         (Context::Grid, Char('W'), KeyModifiers::SHIFT, Action::ToggleWatch),
         (Context::Normal, Char(']'), none, Action::GrowPane),
         (Context::Normal, Char('['), none, Action::ShrinkPane),
@@ -457,6 +459,15 @@ fn every_key_handled_today_reaches_its_action() {
         means(&keymap, Context::QueryBox, Char('l'), control),
         Resolved::Unbound
     );
+}
+
+/// The plain preset goes between the differences of two results with `f7`, and with shift to the one before
+#[test]
+fn the_plain_presets_keys_go_between_differences() {
+    let plain = Keymap::new(&KeysConfig { preset: Some(Preset::Plain), ..KeysConfig::default() }).expect("a preset");
+    for (modifiers, action) in [(KeyModifiers::NONE, Action::NextDifference), (KeyModifiers::SHIFT, Action::PreviousDifference)] {
+        assert_eq!(means(&plain, Context::Grid, KeyCode::F(7), modifiers), Resolved::Action(action));
+    }
 }
 
 /// The plain preset asks for an export's path with `Ctrl-e`, and types an `E` in it
