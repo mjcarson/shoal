@@ -145,8 +145,8 @@ impl QueryError {
         if !query.is_char_boundary(start) || !query.is_char_boundary(end) {
             return None;
         }
-        // several errors span the whole query — a failed SELECT, a missing partition key — and
-        // underlining every character of it says nothing about which one is wrong
+        // some errors are about the whole query, such as a composite key's fields naming more keys
+        // than one may, and underlining every character of it says nothing about which is wrong
         if start == 0 && end == query.len() {
             return None;
         }

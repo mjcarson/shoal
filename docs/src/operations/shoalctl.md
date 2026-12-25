@@ -1588,7 +1588,7 @@ key, so it will tell you which fields can be paged.
 
 | Message | Cause |
 | --- | --- |
-| `Expected SELECT * FROM <table>` | The query does not begin `SELECT * FROM <identifier>`, usually a named column instead of `*` |
+| `Expected SELECT <projection> FROM <table>` | The query does not begin `SELECT <projection> FROM <identifier>`. The word it stopped at is underlined: a misspelt keyword, or the comma of a list of columns |
 | `A WHERE clause is required, and it must constrain a partition key` | No `WHERE` clause at all |
 | `Expected an operator after field 'x'` | Something other than `=`, `IN`, `<`, `<=`, `>`, or `>=` was used — `!=`, `LIKE`, and `BETWEEN` all land here |
 | `'x' is constrained twice by AND` | One field was given two values with `AND`; the message names the `IN` list to write instead |
@@ -1648,8 +1648,9 @@ enter on, and a decoration made of characters is one careless edit away from bec
 
 Some errors are not underlined, and instead say `- at position N` in the message. That happens
 when a mark would be misleading rather than merely absent: when the span covers the whole query,
-which is what ~~`Unknown table`,~~ `Missing partition key in WHERE clause` and a failed `SELECT` ~~all~~ both
-report, an unknown table being underlined since 2026-12-24 ([item 49](../appendix/known-issues.md#49-the-coarsest-parse-errors-report-a-span-covering-the-whole-query));
+~~which is what `Unknown table`, `Missing partition key in WHERE clause` and a failed `SELECT` all
+report~~ as a composite key named by more keys than one query may name does. Since 2026-12-25 an unknown table is underlined at its name, a missing
+partition key under the `WHERE` clause, and a failed `SELECT` at the word it stopped at ([Resolved #49](../appendix/resolved/coarse-parse-error-spans.md));
 when it is empty, as `A WHERE clause is required` is; or when the text it names contains
 characters that occupy no column of their own, which would put the underline somewhere other than
 under the text.
@@ -1691,7 +1692,8 @@ sent**.
 | A string, a sign, a number or a clause still open at the end | `WHERE title = 'He`, `LIMIT`, `IF NOT` |
 | The word at the cursor, while it may be the start of a keyword or of a name of the schema | `FROM Mov`. It is marked once the cursor leaves it |
 | One field of a key while another is still needed | `WHERE cinema = 1`, of a key of two |
-| What is blamed on the whole statement | A missing partition key, which the hint names as needed ([item 49](../appendix/known-issues.md#49-the-coarsest-parse-errors-report-a-span-covering-the-whole-query)) |
+| A partition key not named yet, wherever the cursor is | `WHERE title = 'a'`, of a table keyed by `id`. The hint names it as needed, and `Enter` underlines the clause ([Resolved #49](../appendix/resolved/coarse-parse-error-spans.md)) |
+| What is blamed on the whole statement | `EXPLAIN SCAN Movie`, which no part is to blame for |
 
 - **An unknown table comes first**, whatever else the statement lacks, so `SELECT * FROM Flim` is marked before its `WHERE` is typed.
 - **The first edit takes the mark away**, and the query is judged again after the next pause. Moving the cursor keeps it until then.
@@ -2641,8 +2643,8 @@ Err(e) => {
 
 `shoalctl/src/components/tab.rs`
 
-The coarsest spans, ~~an unknown table's among them~~ a missing partition key's and an unknown keyword's, still cover the whole query and so cannot be underlined
-([item 49](../appendix/known-issues.md#49-the-coarsest-parse-errors-report-a-span-covering-the-whole-query)),
+~~The coarsest spans, an unknown table's, a missing partition key's and an unknown keyword's, still cover the whole query and so cannot be underlined.~~
+Each names its own part since 2026-12-25 ([Resolved #49](../appendix/resolved/coarse-parse-error-spans.md)). A `WHERE` clause written over several lines is named by its position and not underlined,
 and the query box does not scroll to bring an underlined span that wrapped off screen back into
 view.
 

@@ -224,8 +224,8 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                     #table_name_str,
                     #bucket,
                 ),
-                0,
-                query.len(),
+                parsed.table_span.0,
+                parsed.table_span.1,
                 query,
             )),
         }
@@ -386,8 +386,8 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                     #table_name_str,
                     #bucket,
                 ),
-                0,
-                query.len(),
+                parsed.table_span.0,
+                parsed.table_span.1,
                 query,
             )),
         }
@@ -496,7 +496,7 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
         // only the table's derive knows its partition fields' names and types, so it reads them, a
         // composite key field by field (item 41)
         let partition_keys = quote! {
-            let partition_keys = <#inner_type>::shql_build_partition_keys(&parsed.conditions, query)?;
+            let partition_keys = <#inner_type>::shql_build_partition_keys(&parsed.conditions, parsed.where_span, query)?;
         };
 
         match table.kind {

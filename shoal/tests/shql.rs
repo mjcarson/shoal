@@ -270,6 +270,23 @@ fn an_unknown_table_is_blamed_where_it_is_written() {
 }
 
 #[test]
+/// Each error a beginner hits first is blamed on the part of the query that is wrong, never on all of it (item 49)
+fn the_commonest_errors_blame_the_part_that_is_wrong() {
+    // where a query's refusal points, and the part of it that is
+    let blamed = |query: &'static str| {
+        let error = ShqlDbClient::parse(query).expect_err("a query that is wrong was bound");
+        ((error.start, error.end), &query[error.start..error.end])
+    };
+    // the item's three queries: an unknown table, a missing partition key and an unknown keyword
+    assert_eq!(blamed("SELECT * FROM Nope WHERE id = 1"), ((14, 18), "Nope"));
+    assert_eq!(blamed("SELECT * FROM Movie WHERE title = 'a'"), ((20, 37), "WHERE title = 'a'"));
+    assert_eq!(blamed("PICK * FROM Movie WHERE id = 1"), ((0, 4), "PICK"));
+    // a clause is blamed whole and alone, whatever is written on either side of it
+    assert_eq!(blamed("  SELECT * FROM Movie  where title = 'a' AND watched = true  LIMIT 5;").1, "where title = 'a' AND watched = true");
+    assert_eq!(blamed("SELECT * FROM Review WHERE reviewer = 'ann' ;").1, "WHERE reviewer = 'ann'");
+}
+
+#[test]
 /// Table names are matched against the row struct name, not the schema field name
 fn matches_the_struct_name_not_the_field_name() {
     // the schema field is called 'movies' but the struct is called 'Movie'

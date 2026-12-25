@@ -946,13 +946,28 @@ fn an_underline_follows_a_wrapped_query_onto_its_next_row() {
 }
 
 #[test]
+/// A missing partition key is underlined under the clause that has to name it, and an unknown keyword under itself (item 49)
+fn a_missing_key_and_an_unknown_keyword_are_underlined() {
+    for (query, from, len) in [
+        ("SELECT * FROM Movie WHERE title = 'a' LIMIT 5", 20, "WHERE title = 'a'".len()),
+        ("PICK * FROM Movie WHERE id = 1", 0, "PICK".len()),
+    ] {
+        let tab = errored(query);
+        let underlined = underlined_query(&tab, (60, 3), Rect::new(0, 0, 60, 3));
+        // the query is drawn one column in from the border
+        assert_eq!(underlined[1], format!("{}{}", " ".repeat(from + 1), "~".repeat(len)), "{query}: {underlined:#?}");
+    }
+}
+
+#[test]
 /// An error covering the whole query is written out rather than underlined
 ///
 /// Several errors are about a query rather than about a part of one, and underlining every
 /// character of it would say nothing about which of them to change.
 fn a_whole_query_span_is_not_underlined() {
-    // a query with no partition key is blamed on all of itself
-    let tab = errored("SELECT * FROM Movie WHERE title = 'a'");
+    // an error blamed on all of a query
+    let mut tab = typed("SELECT * FROM Movie WHERE id = 1");
+    tab.error = Some(QueryError { message: "This query is too large".to_string(), span: Some((0, tab.query.len())) });
     // so nothing on the query box is marked
     let underlined = underlined_query(&tab, (60, 3), Rect::new(0, 0, 60, 3));
     assert!(
@@ -963,7 +978,7 @@ fn a_whole_query_span_is_not_underlined() {
     let height = ErrorBar::height(Some(&tab), 60);
     let rendered = render_error(&tab, (60, height), Rect::new(0, 0, 60, height));
     assert!(
-        rendered.join(" ").contains("Missing partition key"),
+        rendered.join(" ").contains("This query is too large"),
         "the message was not drawn: {rendered:#?}"
     );
     assert!(

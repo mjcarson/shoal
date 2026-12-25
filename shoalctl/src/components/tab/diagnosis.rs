@@ -241,6 +241,16 @@ fn part_of_a_key<S: QuerySupport>(statement: &str, blamed: &str) -> bool {
     lacks && hint.fields.iter().any(|field| field.named && field.column.name == blamed && field.column.roles.iter().any(keyed))
 }
 
+/// Whether what is blamed is the whole of a `SELECT`'s `WHERE` clause, which only a partition key it has yet to name is blamed on
+///
+/// # Arguments
+///
+/// * `statement` - The statement
+/// * `blamed` - Where what is blamed is in it
+fn lacks_its_key(statement: &str, blamed: (usize, usize)) -> bool {
+    parser::ParsedSelect::new(statement).is_ok_and(|select| select.where_span == blamed)
+}
+
 /// The mistake in a query that typing on cannot put right, if there is one
 ///
 /// # Arguments
@@ -262,6 +272,11 @@ pub fn mistake<S: QuerySupport>(query: &str, cursor: usize) -> Option<QueryError
     let from = error.start + (blamed.len() - blamed.trim_start().len());
     // what is blamed on all of a statement points at nothing in it, and is Enter's to say
     if blamed.trim().len() >= of.trim().len() {
+        return None;
+    }
+    // a key not named yet may be the next thing typed, wherever the cursor is, and is Enter's to say too
+    let before = query.len() - of.len();
+    if error.start >= before && lacks_its_key(of, (error.start - before, error.end - before)) {
         return None;
     }
     // everything typed from what is blamed on, and whether the cursor is after it, where the next character goes

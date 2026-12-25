@@ -631,9 +631,10 @@ error can underline the literal, which is the difference between a usable REPL a
 frustrating one. It took a while for anything to collect on that: shoalctl threw the span away
 until [item 48](../appendix/resolved/query-error-display.md), and now draws it red and
 underlined under the character it names, [as it is typed](../operations/shoalctl.md#a-mistake-marked-as-it-is-typed) since 2026-12-24.
-Not every error pays out yet — ~~three~~ two of them, a missing partition key and an unknown keyword, still
-report a span covering the whole query, which cannot be underlined
-([item 49](../appendix/known-issues.md#49-the-coarsest-parse-errors-report-a-span-covering-the-whole-query)).
+~~Not every error pays out yet — three of them, an unknown table, a missing partition key and an unknown keyword, still
+report a span covering the whole query, which cannot be underlined.~~ Since 2026-12-25 an unknown table is blamed on its name, a
+missing partition key on the `WHERE` clause that has to name it, and a `SELECT` that does not parse on the word it stopped at
+([Resolved #49](../appendix/resolved/coarse-parse-error-spans.md)).
 
 **Nothing is consumed silently.** `ParsedSelect::new` rejects leftover input rather than
 stopping where it happens to run out of grammar, and the connective loop matches through `opt` so

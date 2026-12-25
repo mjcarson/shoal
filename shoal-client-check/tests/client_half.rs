@@ -201,6 +201,12 @@ fn client_half_with_a_bucket_links_no_engine() {
             message.contains("bucket Posters generated"),
             "{table} was refused as something else: {message}"
         );
+        // and the table's name alone is blamed, by a scan as by a select (item 49)
+        let scan = format!("SCAN {table}");
+        let scanned = <CheckDbClient as QuerySupport>::parse_scan(&scan).expect_err("a scan of a bucket's table parsed");
+        for error in [refused, scanned] {
+            assert_eq!(&error.input[error.start..error.end], table, "{message}");
+        }
     }
     // a bucket's tables are no benchmark's to load or drive
     use shoal::shared::dataset::DatasetSupport;
@@ -425,8 +431,10 @@ fn shql_refuses_a_composite_key_named_in_part() {
     assert!(message.contains("'year', 'id' are part of the composite partition key"), "{message}");
     assert_eq!(blamed, "month");
     // and a query naming none is told what the key is
-    let (message, _) = refused("SELECT * FROM Release WHERE title = 'The Matrix'");
+    let (message, blamed) = refused("SELECT * FROM Release WHERE title = 'The Matrix' LIMIT 3");
     assert!(message.contains("Missing partition key") && message.contains("(year, month, id)"), "{message}");
+    // the clause that has to name it blamed, and no more of the query (item 49)
+    assert_eq!(blamed, "WHERE title = 'The Matrix'");
     // a partition is found by its exact key, so no field of one is given a range
     let (message, blamed) = refused("SELECT * FROM Release WHERE year = 1999 AND month > 3 AND id = 603");
     assert!(message.contains("'month'") && message.contains("cannot be given a range"), "{message}");

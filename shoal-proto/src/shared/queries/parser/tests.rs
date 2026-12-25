@@ -98,6 +98,44 @@ fn a_statement_keeps_where_its_table_was_named() {
 }
 
 #[test]
+/// A `SELECT` keeps where its whole `WHERE` clause was written, and none of what is around it (item 49)
+fn a_select_keeps_where_its_where_clause_was_written() {
+    for (query, clause) in [
+        ("SELECT * FROM Movie WHERE id = 1", "WHERE id = 1"),
+        (" SELECT * FROM Movie \n where id = 1  LIMIT 5;", "where id = 1"),
+        ("SELECT * FROM Movie WHERE title = 'a LIMIT 1 ' ;", "WHERE title = 'a LIMIT 1 '"),
+        ("SELECT * FROM Movie WHERE title = '映画' AND id IN (1, 2) ", "WHERE title = '映画' AND id IN (1, 2)"),
+        ("SELECT * FROM Movie WHERE id = 1\n  OR id = 2\nLIMIT 5", "WHERE id = 1\n  OR id = 2"),
+    ] {
+        let parsed = parse(query);
+        assert_eq!(&query[parsed.where_span.0..parsed.where_span.1], clause, "{query}");
+    }
+}
+
+#[test]
+/// A `SELECT` that does not parse blames the word parsing stopped at, and nothing past it (item 49)
+fn a_failed_select_blames_the_word_it_stopped_at() {
+    for (query, at, word) in [
+        // a statement of no kind there is, wherever it begins
+        ("PICK * FROM Movie WHERE id = 1", 0, "PICK"),
+        (" \n PICK * FROM Movie WHERE id = 1", 3, "PICK"),
+        ("映画 * FROM Movie WHERE id = 1", 0, "映画"),
+        // a keyword misspelt further on
+        ("SELECT * FORM Movie WHERE id = 1", 9, "FORM"),
+        // what no word is, up to the next whitespace
+        ("SELECT title, year FROM Movie WHERE id = 1", 12, ","),
+        ("SELECT * FROM 'Movie' WHERE id = 1", 14, "'Movie'"),
+        // and nothing at all where the statement only stops short
+        ("SELECT *", 8, ""),
+        ("SELECT * FROM ", 14, ""),
+        ("", 0, ""),
+    ] {
+        let error = ParsedSelect::new(query).expect_err("a statement that is wrong parsed");
+        assert_eq!((error.start, &query[error.start..error.end]), (at, word), "{query}");
+    }
+}
+
+#[test]
 /// The LIMIT clause and the trailing semicolon are both optional
 fn limit_and_semicolon_are_optional() {
     // parse a query with neither a limit nor a semicolon

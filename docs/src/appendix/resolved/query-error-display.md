@@ -118,7 +118,7 @@ that names the position instead, when:
 | there is no span | nothing to point at |
 | the span is empty after clamping to the query | nothing to underline; `SELECT * FROM Movie` reports `19..19` |
 | either offset is not a character boundary | the span was measured against a different string |
-| the span is the whole query | `Unknown table`, `Missing partition key` and a failed `SELECT` all report `0..len`, and underlining every character says nothing about which one is wrong |
+| the span is the whole query | ~~`Unknown table`, `Missing partition key` and a failed `SELECT` all report `0..len`, and~~ underlining every character says nothing about which one is wrong. Those three name their own part since [2026-12-25](coarse-parse-error-spans.md) |
 | the spanned text holds a control character | a control character takes up no column of its own, so the underline would land somewhere other than under the text |
 
 **Stale rows.** Rows are left where they are when a query fails — the query being fixed is
@@ -192,12 +192,10 @@ when the underline was refused — the two are alternatives, never both.
 
 ## Still open
 
-- The spans on the most common errors are too coarse to underline. ~~`Unknown table`,~~ (its own since
-  [2026-12-24](coarse-parse-error-spans.md))
-  `Missing partition key in WHERE clause` and a failed `SELECT ... FROM` ~~all~~ both report `0..len`
-  (`shoal-core/src/shared/queries/parser.rs`, `shoal-derive/src/structs/client.rs`), so the
-  underline is refused and only the message is shown. Filed as
-  [item 49](../known-issues.md#49-the-coarsest-parse-errors-report-a-span-covering-the-whole-query).
+- ~~The spans on the most common errors are too coarse to underline. `Unknown table`,
+  `Missing partition key in WHERE clause` and a failed `SELECT ... FROM` all report `0..len`, so the
+  underline is refused and only the message is shown.~~ Each names its own part since 2026-12-25
+  ([Resolved #49](coarse-parse-error-spans.md)).
 - The query box does not scroll to bring an underlined span into view. A query longer than five
   wrapped rows can carry its error on a row that is not on screen, and only the message is seen.
 - ~~The remainder of [item 24](shoalctl-panic.md) is still open: `TabState::next`/`prev` are dead

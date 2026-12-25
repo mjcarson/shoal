@@ -819,15 +819,16 @@ pub fn check_key_product(
 /// # Arguments
 ///
 /// * `fields` - The key's fields, in declaration order
+/// * `clause` - Where the `WHERE` clause that has to name them was written, which is blamed
 /// * `query` - The original query string, for error reporting
-pub fn missing_partition_key(fields: &[&str], query: &str) -> ShqlParseError {
+pub fn missing_partition_key(fields: &[&str], clause: Span, query: &str) -> ShqlParseError {
     ShqlParseError::new(
         format!(
             "Missing partition key in WHERE clause: name every field of {}",
             composite_key_name(fields)
         ),
-        0,
-        query.len(),
+        clause.0,
+        clause.1,
         query,
     )
 }
@@ -1138,6 +1139,26 @@ fn select_from<'s>(input: &mut &'s str) -> winnow::Result<(Option<String>, Strin
         // we only care about what was projected and the table it came from
         .map(|(_, _, projected, _, _, _, table)| (projected, table))
         .parse_next(input)
+}
+
+/// Where the word at the start of some input ends, in bytes
+///
+/// A word is a run of what an identifier may hold, or else whatever there is up to the next whitespace. Input that is over, or
+/// that begins with whitespace, begins with no word.
+///
+/// # Arguments
+///
+/// * `input` - The input the word is at the start of
+fn word_len(input: &str) -> usize {
+    // what is left once each kind of run is taken off the front
+    let after_name = input.trim_start_matches(is_ident_continue);
+    let after_run = input.trim_start_matches(|c: char| !c.is_whitespace());
+    // a name ends where it ends, whatever is written against it
+    if after_name.len() < input.len() {
+        input.len() - after_name.len()
+    } else {
+        input.len() - after_run.len()
+    }
 }
 
 /// The keyword joining one comparison in a WHERE clause to the next
@@ -1774,6 +1795,8 @@ pub struct ParsedSelect {
     pub projection: Option<ParsedProjection>,
     /// The uncategorized conditions in this query
     pub conditions: Vec<WhereClause>,
+    /// Where the whole `WHERE` clause was written, for the error the binder raises when it names no partition key
+    pub where_span: Span,
     /// Optional limit on the number of results to return
     pub limit: Option<usize>,
 }
@@ -1804,9 +1827,12 @@ impl ParsedSelect {
         let select_start = query.len() - parsable.len();
         // parse the SELECT <projection> FROM <table> clause
         let (projected, table_name) = select_from.parse_next(&mut parsable).map_err(|e| {
-            ShqlParseError::at_position(
+            // what is left begins with the word the clause could not take, so that word alone is blamed
+            let start = query.len() - parsable.len();
+            ShqlParseError::new(
                 format!("Expected SELECT <projection> FROM <table>: {}", e),
-                0,
+                start,
+                start + word_len(parsable),
                 query,
             )
         })?;
@@ -1834,8 +1860,12 @@ impl ParsedSelect {
                 query,
             ));
         }
+        // remember where the clause starts, at its keyword rather than the whitespace before it
+        let where_start = query.len() - parsable.trim_start().len();
         // parse the conditions making up the WHERE clause
         let conditions = where_conditions(&mut parsable, query)?;
+        // the clause ends with its last comparison, not with any whitespace read looking for another
+        let where_end = query[..query.len() - parsable.len()].trim_end().len();
         // parse any whitespace after the WHERE clause
         ws.parse_next(&mut parsable)
             .map_err(|e| ShqlParseError::at_position(format!("Parse error: {}", e), 0, query))?;
@@ -1876,6 +1906,7 @@ impl ParsedSelect {
             table_span,
             projection,
             conditions,
+            where_span: (where_start, where_end),
             limit,
         })
     }

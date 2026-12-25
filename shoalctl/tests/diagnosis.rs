@@ -123,7 +123,9 @@ const GOOD: &[&str] = &[
     "select * from Film where id = 1 or id = 2 limit 10;",
     "SELECT * FROM Film WHERE title = 'WHERE id''s' AND watched = true AND id IN (1, 22)",
     "SELECT * FROM Film\nWHERE id = 1\n  AND title = 'two\nlines'\nLIMIT 5",
+    "SELECT * FROM Film WHERE title = 'a' OR title = 'b' AND id = 1 LIMIT 2",
     "SELECT * FROM Seat WHERE cinema = 1 AND screen = 2",
+    "SELECT * FROM Seat WHERE taken_by = 'me' AND number IN (1, 2) AND row = 'a' AND cinema = 1 AND screen = 2",
     "SELECT * FROM Seat WHERE screen = 1 AND cinema = 2 AND number = 3 AND row = 'a' LIMIT 4",
     "SCAN Film",
     "SCAN Film WHERE watched = false LIMIT 5",
@@ -148,7 +150,9 @@ const GOOD: &[&str] = &[
     "EXPLAIN SELECT * FROM Film WHERE id = 1",
     "EXPLAIN UPDATE Film SET overview = 'b' WHERE id = 1",
     "WATCH SCAN COUNT(*) FROM Film",
+    "EXPLAIN SELECT * FROM Film WHERE title = 'a' AND id = 1",
     "WATCH 500ms SELECT * FROM Seat WHERE cinema = 1 AND screen = 2",
+    "WATCH 5s SELECT * FROM Film WHERE watched = true AND id = 1",
     "WATCH 2m LIST Posters",
 ];
 
@@ -188,6 +192,15 @@ fn a_mistake_is_marked_where_it_is() {
         ("SELECT * FROM Fil WHERE id = 1", "Fil"),
         ("SCAN Fil ", "Fil"),
         ("SELECT * FROM Film WHERE id = 1 AN x", "AN x"),
+        // a keyword there is none of, where the statement begins and further on
+        ("PICK * FROM Film", "PICK"),
+        ("PICK * FROM Film WHERE id = 1", "PICK"),
+        ("SELECT * FORM Film WHERE id = 1", "FORM"),
+        ("EXPLAIN SELECT * FORM Film WHERE id = 1", "FORM"),
+        ("WATCH 5s PICK * FROM Film", "PICK"),
+        // a table a bucket generated, which no query reaches
+        ("SELECT * FROM PostersObjectMeta WHERE id = 1", "PostersObjectMeta"),
+        ("SCAN PostersObjectMeta", "PostersObjectMeta"),
         // a field the table has not, or whose role the clause does not take
         ("SELECT * FROM Film WHERE bogus = 1", "bogus"),
         ("SELECT * FROM Film WHERE id = 1 AND overview = 'a'", "overview"),
@@ -212,12 +225,24 @@ fn a_mistake_is_marked_where_it_is() {
     }
 }
 
-/// What all of a statement is refused for is left to `Enter`, which has the room to say it
+/// What all of a statement is refused for is left to `Enter`, which has the room to say it, as is a partition key not named yet
 #[test]
 fn what_no_part_is_to_blame_for_is_not_marked() {
-    for query in ["PICK * FROM Film", "SELECT * FROM Film WHERE title = 'a'", "EXPLAIN SCAN Film", "WATCH", "SOURCE"] {
+    for query in [
+        "SELECT * FROM Film WHERE title = 'a'",
+        "  SELECT * FROM Film WHERE title = 'a' LIMIT 5; ",
+        "SELECT * FROM Seat WHERE taken_by = 'me'",
+        "EXPLAIN SELECT * FROM Film WHERE title = 'a'",
+        "WATCH 5s SELECT * FROM Film WHERE title = 'a' AND watched = true",
+        "EXPLAIN SCAN Film",
+        "WATCH",
+        "SOURCE",
+    ] {
         assert!(Statement::<SchemaDbClient>::parse(query).is_err(), "{query}");
-        assert_eq!(marked(query), None, "{query}");
+        // wherever the cursor is, since a key may be typed at any place in the clause
+        for cursor in 0..=query.len() {
+            assert_eq!(marked_at(query, cursor), None, "{query} at {cursor}");
+        }
     }
 }
 
