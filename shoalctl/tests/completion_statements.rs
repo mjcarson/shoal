@@ -187,6 +187,25 @@ fn a_scan_offers_its_aggregates_and_their_fields() {
     assert!(asked("SCAN COUNT(*) FROM Film GROUP BY title, id, score, watched ").is_empty());
 }
 
+/// A SELECT offers the aggregates of a total after its star, and from its table on what a SELECT of rows is offered but a LIMIT
+/// ([F179](../../docs/src/features/partition-totals.md))
+#[test]
+fn a_select_offers_its_aggregates_and_their_fields() {
+    let offered = asked("SELECT ");
+    assert_eq!(offered.first().map(String::as_str), Some("*"));
+    // nothing is estimated of a partition, nor counted of a field
+    let totals = &FUNCTIONS[..5];
+    assert_eq!(offered[offered.len() - 5..], *totals);
+    assert_eq!(asked("SELECT COUNT("), ["*"]);
+    assert_eq!(asked("SELECT SUM(|) FROM Film"), ["score"]);
+    assert_eq!(asked("SELECT SUM(score) "), ["FROM", ","]);
+    assert_eq!(asked("SELECT SUM(score), "), totals);
+    assert_eq!(asked("SELECT SUM(score), AVG(votes) FROM "), ["Review"]);
+    assert_eq!(asked("SELECT COUNT(*) FROM Film "), asked("SELECT * FROM Film "));
+    assert_eq!(asked("SELECT COUNT(*) FROM Film WHERE "), asked("SELECT * FROM Film WHERE "));
+    assert_eq!(asked("SELECT COUNT(*) FROM Film WHERE id = 1 "), ["AND", "OR", ";"]);
+}
+
 /// A LIST offers the schema's buckets and none of its tables
 #[test]
 fn a_list_offers_buckets_and_no_table() {
@@ -296,6 +315,7 @@ fn a_statement_that_runs_keeps_the_menu_shut() {
         "SHOW BUSIEST PARTITIONS OF Film OVER 5s",
         "SELECT * FROM Film WHERE id = 1",
         "SELECT * FROM Film WHERE id = 1 AND watched = true",
+        "SELECT COUNT(*) FROM Film WHERE id = 1",
         "DELETE FROM Film WHERE id = 1 IF watched = true",
         "WATCH 5s SCAN Film",
     ] {

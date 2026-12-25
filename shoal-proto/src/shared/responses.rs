@@ -7,6 +7,7 @@ use crate::{
     client::{Errors, QuerySuceededOpts},
     shared::protocol::error::ErrorCode,
     shared::queries::ConditionRefusal,
+    shared::totals::{ArchivedTotalAnswer, TotalAnswer},
     shared::traits::ShoalSortedTable,
 };
 
@@ -30,6 +31,8 @@ pub enum ResponseActionNames {
     Error,
     /// A conditional write whose condition did not hold, so nothing was written
     Refused,
+    /// A response to a query for a partition's totals
+    Total,
 }
 
 /// A failure the server is answering a query with
@@ -326,12 +329,17 @@ pub enum ResponseAction<T> {
     /// row stored under its key and was not applied, so nothing about the table changed
     /// ([F68](../../../docs/src/features/conditional-writes.md)).
     Refused(ConditionRefusal),
+    /// The totals of the partitions a query named, and none of their rows
+    ///
+    /// Behind a box, so no other answer's archive is larger for it
+    /// ([F179](../../../docs/src/features/partition-totals.md)).
+    Total(Box<TotalAnswer>),
 }
 
 impl<T> ResponseAction<T> {
     /// Merge another shards share of this queries answer into ours
     ///
-    /// Only a get and an exists can be split across shards, since every other query
+    /// Only a get, a total and an exists can be split across shards, since every other query
     /// names a single partition and so has a single owner. A write that somehow got
     /// here keeps the answer it already had rather than inventing one.
     ///
@@ -368,6 +376,19 @@ impl<T> ResponseAction<T> {
             }
             // a row exists if any shard we asked found it
             (ResponseAction::Exists(ours), ResponseAction::Exists(theirs)) => *ours |= theirs,
+            // a total is its shares' folded, and shares that cannot be are no answer at all (F179)
+            (ours, ResponseAction::Total(theirs)) => {
+                let folded = match ours {
+                    ResponseAction::Total(ours) => ours.fold(&theirs),
+                    _ => return,
+                };
+                if let Err(why) = folded {
+                    *ours = ResponseAction::Error(ResponseError::new(
+                        ErrorCode::InvalidRequest,
+                        format!("this total could not be folded: {why}"),
+                    ));
+                }
+            }
             // every other query names a single partition, so it is never split
             _ => (),
         }
@@ -559,6 +580,8 @@ impl<T: Archive> ArchivedResponse<T> {
             ArchivedResponseAction::Exists(exists) => {
                 check_response!(opts.exists, *exists, ResponseActionNames::Exists)
             }
+            // a total of no rows is an answer like any other
+            ArchivedResponseAction::Total(_) => return Ok(()),
         };
         // this query failed and it was required to succeed
         // build a nice descriptive error for it
@@ -581,6 +604,7 @@ impl<T: Archive> ArchivedResponse<T> {
             ArchivedResponseAction::Exists(_) => ResponseActionNames::Exists,
             ArchivedResponseAction::Error(_) => ResponseActionNames::Error,
             ArchivedResponseAction::Refused(_) => ResponseActionNames::Refused,
+            ArchivedResponseAction::Total(_) => ResponseActionNames::Total,
         }
     }
 
@@ -618,6 +642,15 @@ impl<T: Archive> ArchivedResponse<T> {
     pub fn get_exists(&self) -> Option<bool> {
         match &self.data {
             ArchivedResponseAction::Exists(exists) => Some(*exists),
+            _ => None,
+        }
+    }
+
+    /// Get the totals this query answered with, if it asked for them
+    /// ([F179](../../../docs/src/features/partition-totals.md))
+    pub fn get_total(&self) -> Option<&ArchivedTotalAnswer> {
+        match &self.data {
+            ArchivedResponseAction::Total(total) => Some(total),
             _ => None,
         }
     }

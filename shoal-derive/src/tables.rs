@@ -200,6 +200,15 @@ pub(super) fn add(
             }
         })
         .collect();
+    // and the same of a resident row, which a partition's totals are folded from (F179)
+    let aggregate_natives: Vec<_> = aggregate_fields
+        .iter()
+        .map(|(position, ident, ty)| {
+            quote_spanned! {ty.span()=>
+                #position => Some(<#ty as ::shoal::shared::aggregates::AggregateField>::native(&self.#ident)),
+            }
+        })
+        .collect();
     // every field a scan may be grouped by or count, what kind of key each is, and each one's value (F175)
     let groups = add_groups(stream, name, all_fields);
     let group_infos: Vec<_> = all_fields
@@ -262,6 +271,14 @@ pub(super) fn add(
             ) -> Option<Option<::shoal::shared::aggregates::Number>> {
                 match position {
                     #(#aggregate_values)*
+                    _ => None,
+                }
+            }
+
+            /// The value of the field at a position of a resident row, if an aggregate may name it (F179)
+            fn aggregate_native(&self, position: u16) -> Option<Option<::shoal::shared::aggregates::Number>> {
+                match position {
+                    #(#aggregate_natives)*
                     _ => None,
                 }
             }

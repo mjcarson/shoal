@@ -64,8 +64,10 @@ pub struct SchemaHint {
 /// The kind of statement a hint is of
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    /// A `SELECT`
+    /// A `SELECT` of rows
     Select,
+    /// A `SELECT` of aggregates
+    Total,
     /// A `SCAN` of rows
     Scan,
     /// A `SCAN` of aggregates
@@ -89,6 +91,7 @@ impl Kind {
     fn names_by(self, role: ColumnRole) -> bool {
         match self {
             Kind::Select => matches!(role, ColumnRole::Partition | ColumnRole::Sort | ColumnRole::Filter),
+            Kind::Total => Kind::Select.names_by(role) || role == ColumnRole::Aggregate,
             Kind::Scan => role == ColumnRole::Filter,
             Kind::Aggregate => matches!(role, ColumnRole::Filter | ColumnRole::Aggregate),
             Kind::Ordered => matches!(role, ColumnRole::Place | ColumnRole::Order { .. }),
@@ -243,8 +246,10 @@ fn read(tokens: &[Token]) -> Option<Read<'_>> {
         let at = tokens.iter().position(|token| word(Some(token)).is_some_and(|word| is_keyword(word, keyword)))?;
         Some(at + 1)
     };
+    // a paren after a statement's first name is an aggregate's, which a table's name never has, nor a projection's
+    let called = word(tokens.get(1)).is_some() && tokens.get(2) == Some(&Token::OpenParen);
     let (mut kind, at) = if is_keyword(first, "SELECT") {
-        (Kind::Select, after("FROM")?)
+        (if called { Kind::Total } else { Kind::Select }, after("FROM")?)
     } else if is_keyword(first, "DELETE") {
         (Kind::Delete, after("FROM")?)
     } else if is_keyword(first, "INSERT") {
@@ -252,8 +257,7 @@ fn read(tokens: &[Token]) -> Option<Read<'_>> {
     } else if is_keyword(first, "UPDATE") {
         (Kind::Update, 1)
     } else if is_keyword(first, "SCAN") {
-        // a paren after its first name is an aggregate's, which a table's name never has
-        match word(tokens.get(1)).is_some() && tokens.get(2) == Some(&Token::OpenParen) {
+        match called {
             true => (Kind::Aggregate, after("FROM")?),
             false => (Kind::Scan, 1),
         }
@@ -264,7 +268,7 @@ fn read(tokens: &[Token]) -> Option<Read<'_>> {
     let rest = &tokens[at + 1..];
     // the fields that are named with no value beside them
     let mut names = match kind {
-        Kind::Aggregate => listed(&tokens[1..at]),
+        Kind::Aggregate | Kind::Total => listed(&tokens[1..at]),
         // the first list is of fields, and what follows is their values
         Kind::Insert => {
             let end = rest.iter().position(|token| *token == Token::CloseParen).unwrap_or(rest.len());
@@ -341,7 +345,7 @@ fn needs(read: &Read<'_>, columns: &[ColumnInfo]) -> Vec<Need> {
     let sort = |column: &ColumnInfo| column.has_role(ColumnRole::Sort);
     let orders = |column: &ColumnInfo| column.roles.iter().any(|role| matches!(role, ColumnRole::Order { .. }));
     match read.kind {
-        Kind::Select => {
+        Kind::Select | Kind::Total => {
             let mut needs = missing(Clause::Where, &partition);
             needs.extend(whole(Clause::Where, &sort));
             needs

@@ -1632,6 +1632,7 @@ pub fn meta_answer<T: Archive>(
             MetaAnswer::Failed(error.code(), error.msg().to_string())
         }
         ArchivedResponseAction::Exists(_) => MetaAnswer::Unexpected("an exists answered"),
+        ArchivedResponseAction::Total(_) => MetaAnswer::Unexpected("a total answered"),
     }
 }
 
@@ -1661,6 +1662,7 @@ pub fn stripe_answer<T: Archive>(
             StripeAnswer::Failed(error.code(), error.msg().to_string())
         }
         ArchivedResponseAction::Exists(_) => StripeAnswer::Unexpected("an exists answered"),
+        ArchivedResponseAction::Total(_) => StripeAnswer::Unexpected("a total answered"),
     }
 }
 

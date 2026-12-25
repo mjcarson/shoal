@@ -4353,3 +4353,12 @@ found learned forty times too high, was in no record. It took a lab branch count
 - **Why not yet.** `ScanFigures` is one flat record every shard reports alike, merged by sum and maximum, and a list of
   devices is a new shape for it, the stats TUI and the bench's reports. Nothing judged by a node's own figures waits
   on it.
+
+## Groups and distinct counts of a partition
+
+Left out of [F179](../features/partition-totals.md), whose `SELECT` refuses `GROUP BY`, `COUNT(f)`, `COUNT(DISTINCT f)` and `APPROX_COUNT_DISTINCT(f)` by name. A
+`SCAN` takes each ([F175](../features/grouped-aggregates.md)), but of filter fields, so none can be asked of one partition without reading its table.
+
+- **What it would be.** `Groups` folded by `fold_by` as a `Partial` is, and an answer that carries them.
+- **Why not yet.** The groups of a partition may be as many as its rows, so the answer needs a bound or a body in pages, where a response is one
+  archive. Nothing waits on it.

@@ -144,6 +144,17 @@ fn a_tables_largest_partition_is_shown_and_opened() {
         }
         let opened = screen.until("tttttttt").await;
         assert!(opened.contains(&format!("SELECT * FROM MovieRelease WHERE year = 2001 AND month = 12 AND id = {LARGE}")), "{opened}");
+        // and its rows are counted from one of them, by the same key (F179)
+        for key in ['f', 'c'] {
+            screen.app.handle_event(Event::Key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE)));
+        }
+        let counted = screen.until("│ COUNT(*)").await;
+        let count = format!("SELECT COUNT(*) FROM MovieRelease WHERE year = 2001 AND month = 12 AND id = {LARGE}");
+        assert!(counted.contains(&count) && counted.contains("│1 │        1"), "{counted}");
+        // where it would be sent is told of it as of any read
+        screen.run(&format!("EXPLAIN {count}"));
+        screen.until("Results").await;
+        assert!(screen.app.tabs.get_active().expect("a tab").error.is_none(), "{}", screen.drawn());
         // a script writes the same rows, and what they do not say goes beside them
         let session = Session::new(shoal.clone(), Reads::default());
         let statements = "SHOW LARGEST PARTITIONS OF MovieRelease LIMIT 1; SHOW BUSIEST PARTITIONS OF MovieRelease OVER 2s";

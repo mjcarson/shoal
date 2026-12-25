@@ -16,7 +16,7 @@ use crate::server::ring::Ring;
 use crate::server::shard::ShardInfo;
 use crate::shared::queries::{
     ArchivedSortedQuery, ArchivedSortedWrite, ArchivedUnsortedQuery, ArchivedUnsortedWrite,
-    SortedQuery, UnsortedQuery,
+    SortedAggregate, SortedQuery, UnsortedAggregate, UnsortedQuery,
 };
 use crate::shared::responses::ResponseActionNames;
 use crate::shared::traits::{ShoalSortedTable, ShoalUnsortedTable};
@@ -119,6 +119,16 @@ impl<T: ShoalSortedTable + std::fmt::Debug> ShardRouting for SortedQuery<T> {
                     found.push((shard, SortedQuery::Get(narrowed)));
                 }
             }
+            SortedQuery::Aggregate(total) => {
+                // drop any sort key this total named more than once, so no row of it is folded twice
+                let sort_select = total.get.sort_select.normalized();
+                // narrow this total to each shards own partition keys (F179)
+                for (shard, keys) in group_by_shard(ring, &total.get.partition_keys) {
+                    let get = total.get.for_partitions(keys, sort_select.clone());
+                    let terms = total.terms.clone();
+                    found.push((shard, SortedQuery::Aggregate(Box::new(SortedAggregate { get, terms }))));
+                }
+            }
             SortedQuery::Exists(exists) => {
                 // drop any sort key this exists named more than once
                 let sort_select = exists.sort_select.normalized();
@@ -161,6 +171,15 @@ impl<T: ShoalUnsortedTable + std::fmt::Debug> ShardRouting for UnsortedQuery<T> 
                 // narrow this get to each shards own partition keys
                 for (shard, keys) in group_by_shard(ring, &get.partition_keys) {
                     found.push((shard, UnsortedQuery::Get(get.for_partitions(keys))));
+                }
+                return;
+            }
+            UnsortedQuery::Aggregate(total) => {
+                // narrow this total to each shards own partition keys (F179)
+                for (shard, keys) in group_by_shard(ring, &total.get.partition_keys) {
+                    let get = total.get.for_partitions(keys);
+                    let terms = total.terms.clone();
+                    found.push((shard, UnsortedQuery::Aggregate(Box::new(UnsortedAggregate { get, terms }))));
                 }
                 return;
             }
@@ -284,6 +303,12 @@ impl<T: ShoalSortedTable + std::fmt::Debug> ArchivedShardRouting for SortedQuery
                     found.push((shard, Some(keys)));
                 }
             }
+            ArchivedSortedQuery::Aggregate(total) => {
+                // narrow this total to each shards own partition keys (F179)
+                for (shard, keys) in group_by_shard(ring, &native_keys(&total.get.partition_keys)) {
+                    found.push((shard, Some(keys)));
+                }
+            }
             ArchivedSortedQuery::Exists(exists) => {
                 // narrow this exists to each shards own partition keys
                 for (shard, keys) in group_by_shard(ring, &native_keys(&exists.partition_keys)) {
@@ -312,6 +337,7 @@ impl<T: ShoalSortedTable + std::fmt::Debug> ArchivedShardRouting for SortedQuery
         // ([F42](../../../docs/src/features/primary-failover.md))
         match archived {
             ArchivedSortedQuery::Get(get) => native_keys(&get.partition_keys),
+            ArchivedSortedQuery::Aggregate(total) => native_keys(&total.get.partition_keys),
             ArchivedSortedQuery::Exists(exists) => native_keys(&exists.partition_keys),
             ArchivedSortedQuery::Insert { key, .. } | ArchivedSortedQuery::Delete { key, .. } => {
                 vec![key.to_native()]
@@ -361,6 +387,7 @@ impl<T: ShoalSortedTable + std::fmt::Debug> ArchivedShardRouting for SortedQuery
         match archived {
             ArchivedSortedQuery::Insert { .. } => ResponseActionNames::Insert,
             ArchivedSortedQuery::Get(_) => ResponseActionNames::Get,
+            ArchivedSortedQuery::Aggregate(_) => ResponseActionNames::Total,
             ArchivedSortedQuery::Delete { .. } => ResponseActionNames::Delete,
             ArchivedSortedQuery::Update(_) => ResponseActionNames::Update,
             ArchivedSortedQuery::Exists(_) => ResponseActionNames::Exists,
@@ -374,12 +401,19 @@ impl<T: ShoalSortedTable + std::fmt::Debug> ArchivedShardRouting for SortedQuery
     }
 
     fn narrow_to(self, keys: Vec<u64>) -> Self {
-        // only the two multi partition queries have anything to narrow
+        // only the three multi partition queries have anything to narrow
         match self {
             SortedQuery::Get(get) => {
                 // put this gets sort keys in the order the rows they name come back in
                 let sort_select = get.sort_select.normalized();
                 SortedQuery::Get(get.for_partitions(keys, sort_select))
+            }
+            SortedQuery::Aggregate(total) => {
+                // drop any sort key this total named more than once, so no row of it is folded twice
+                let SortedAggregate { get, terms } = *total;
+                let sort_select = get.sort_select.normalized();
+                let get = get.for_partitions(keys, sort_select);
+                SortedQuery::Aggregate(Box::new(SortedAggregate { get, terms }))
             }
             SortedQuery::Exists(exists) => {
                 // drop any sort key this exists named more than once
@@ -416,6 +450,13 @@ impl<T: ShoalUnsortedTable + std::fmt::Debug> ArchivedShardRouting for UnsortedQ
                 }
                 return;
             }
+            ArchivedUnsortedQuery::Aggregate(total) => {
+                // narrow this total to each shards own partition keys (F179)
+                for (shard, keys) in group_by_shard(ring, &native_keys(&total.get.partition_keys)) {
+                    found.push((shard, Some(keys)));
+                }
+                return;
+            }
             ArchivedUnsortedQuery::Update(update) => {
                 ring.find_shard(update.partition_key.to_native())
             }
@@ -440,6 +481,7 @@ impl<T: ShoalUnsortedTable + std::fmt::Debug> ArchivedShardRouting for UnsortedQ
         // ([F42](../../../docs/src/features/primary-failover.md))
         match archived {
             ArchivedUnsortedQuery::Get(get) => native_keys(&get.partition_keys),
+            ArchivedUnsortedQuery::Aggregate(total) => native_keys(&total.get.partition_keys),
             ArchivedUnsortedQuery::Insert { key, .. }
             | ArchivedUnsortedQuery::Delete { key, .. } => vec![key.to_native()],
             ArchivedUnsortedQuery::Update(update) => vec![update.partition_key.to_native()],
@@ -484,6 +526,7 @@ impl<T: ShoalUnsortedTable + std::fmt::Debug> ArchivedShardRouting for UnsortedQ
         match archived {
             ArchivedUnsortedQuery::Insert { .. } => ResponseActionNames::Insert,
             ArchivedUnsortedQuery::Get(_) => ResponseActionNames::Get,
+            ArchivedUnsortedQuery::Aggregate(_) => ResponseActionNames::Total,
             ArchivedUnsortedQuery::Delete { .. } => ResponseActionNames::Delete,
             ArchivedUnsortedQuery::Update(_) => ResponseActionNames::Update,
             ArchivedUnsortedQuery::Exists(_) => ResponseActionNames::Exists,
@@ -497,9 +540,14 @@ impl<T: ShoalUnsortedTable + std::fmt::Debug> ArchivedShardRouting for UnsortedQ
     }
 
     fn narrow_to(self, keys: Vec<u64>) -> Self {
-        // only a get names more than one partition, so only a get has anything to narrow
+        // only a get and a total name more than one partition, so only they have anything to narrow
         match self {
             UnsortedQuery::Get(get) => UnsortedQuery::Get(get.for_partitions(keys)),
+            UnsortedQuery::Aggregate(total) => {
+                let UnsortedAggregate { get, terms } = *total;
+                let get = get.for_partitions(keys);
+                UnsortedQuery::Aggregate(Box::new(UnsortedAggregate { get, terms }))
+            }
             // every other unsorted query named one partition and was routed by it
             other => other,
         }

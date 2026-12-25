@@ -320,6 +320,8 @@ the first thing a caller asks.
   draws [the total at each](../operations/shoalctl.md#an-aggregates-running-total). Since 2026-12-22 it says how long the
   fold has run, and `Ctrl-c` [stops it](../operations/shoalctl.md#what-a-tab-is-running).
 
+- ~~**Only a scan is folded.**~~ A `SELECT`'s rows are too since [F179](partition-totals.md) (2026-12-25), in one answer with no pages.
+
 ## Invariants to uphold
 
 - **A page's partial is folded once, where its rows would be handed out**, never earlier: a page dropped, refused or

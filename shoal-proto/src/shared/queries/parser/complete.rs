@@ -44,7 +44,7 @@ pub use show::ExpectingShow;
 pub enum Expecting {
     /// The keyword that starts a statement: a read's `SELECT`, `SCAN`, `LIST` or `SHOW`, or a write's `INSERT`, `UPDATE` or `DELETE`
     Select,
-    /// The `*` that asks for whole rows, or the name of a projection
+    /// The `*` that asks for whole rows, the name of a projection, or the first of its aggregates
     Star,
     /// The `FROM` keyword
     From,
@@ -1198,6 +1198,8 @@ fn runs<S: QuerySupport>(query: &str) -> bool {
         crate::shared::queries::ShqlShow::parse::<S>(query).is_ok()
     } else if super::is_write(query) {
         S::parse_write(query).is_ok()
+    } else if super::is_total(query) {
+        S::parse_total(query).is_ok()
     } else {
         S::parse(query).is_ok()
     }
@@ -1235,6 +1237,8 @@ fn candidates<S: QuerySupport>(context: &CompletionContext, before: &str) -> Vec
                         format!("projection of {table}"),
                     )
                 }))
+                // or for totals of them, and no row at all (F179)
+                .chain(scan::functions(&context.word, true))
                 .collect()
         }
         Expecting::From => vec![keyword_suggestion("FROM", &context.word)],
@@ -1281,12 +1285,15 @@ fn candidates<S: QuerySupport>(context: &CompletionContext, before: &str) -> Vec
             Suggestion::new(",", SuggestionKind::Keyword, "another value"),
             Suggestion::new(")", SuggestionKind::Keyword, "end of value list"),
         ],
-        Expecting::Continuation => vec![
-            keyword_suggestion("AND", &context.word),
-            keyword_suggestion("OR", &context.word),
-            keyword_suggestion("LIMIT", &context.word),
-            Suggestion::new(";", SuggestionKind::Keyword, "end of query"),
-        ],
+        Expecting::Continuation => {
+            let mut next = vec![keyword_suggestion("AND", &context.word), keyword_suggestion("OR", &context.word)];
+            // a total is of every row it keeps, so it takes no limit
+            if !super::is_total(before) {
+                next.push(keyword_suggestion("LIMIT", &context.word));
+            }
+            next.push(Suggestion::new(";", SuggestionKind::Keyword, "end of query"));
+            next
+        }
         Expecting::End => vec![Suggestion::new(
             ";",
             SuggestionKind::Keyword,

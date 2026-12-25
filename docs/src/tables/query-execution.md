@@ -501,6 +501,12 @@ This function still contains six debug `println!`s
 pretty-prints the entire partition on every hit. On a hot path, in a database. See
 [Known Issues](../appendix/resolved/leftover-printlns.md).
 
+## Totals
+
+Since [F179](../features/partition-totals.md) a get may ask for totals of its rows instead of the rows. `aggregate` walks the partitions as `get`
+does, parking on each that may have rows on disk, and folds what `fold_by` selects into a `PendingTotal`. It answers once no partition is
+waited for: with one total, or with why a read failed. Shards' shares are folded by `ResponseAction::merge`.
+
 ## Design notes
 
 **Re-execution instead of continuations.** A blocked query is stored as a *query*, not as a

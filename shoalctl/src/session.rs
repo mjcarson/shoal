@@ -23,7 +23,8 @@ use shoal::shared::identity::NodeId;
 use shoal::shared::protocol::error::ErrorCode;
 use shoal::shared::protocol::partitions::PARTITIONS_DEFAULT_WITHIN_MS;
 pub(crate) use shoal::shared::queries::parser::read_time;
-use shoal::shared::queries::ShqlShow;
+use shoal::shared::aggregates::Partial;
+use shoal::shared::queries::{ShqlShow, ShqlTotal};
 use shoal::shared::protocol::scan::SCAN_MAX_ROWS;
 use shoal::shared::scan_lanes::Prefer;
 use shoal::traits::QuerySupport;
@@ -549,7 +550,56 @@ impl<S: QuerySupport> Session<S> {
                 >,
             >,
     {
-        let sent = self.send(query, self.reads.options());
+        self.in_time(self.send(query, self.reads.options())).await
+    }
+
+    /// Ask for the total a `SELECT` of aggregates names, given up on at the session's deadline as a read is
+    /// ([F179](../../docs/src/features/partition-totals.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `total` - The statement
+    ///
+    /// # Errors
+    ///
+    /// What it was refused as, or that its deadline passed.
+    pub async fn total(&self, total: ShqlTotal<S::QueryKinds>) -> Result<Partial, Errors>
+    where
+        S: Send + Sync + 'static,
+        S::QueryKinds: Send,
+        <S::ResponseKinds as Archive>::Archived:
+            rkyv::Deserialize<S::ResponseKinds, rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>>,
+        for<'a> <<S as QuerySupport>::ResponseKinds as Archive>::Archived: rkyv::bytecheck::CheckBytes<
+                rkyv::rancor::Strategy<
+                    rkyv::validation::Validator<
+                        rkyv::validation::archive::ArchiveValidator<'a>,
+                        rkyv::validation::shared::SharedValidator,
+                    >,
+                    rkyv::rancor::Error,
+                >,
+            >,
+    {
+        // a program's own client may have options of its own, which saying nothing leaves as they are
+        let options = self.reads.options();
+        self.in_time(async {
+            match options.is_empty() {
+                true => self.client().total_shql(total).await,
+                false => self.client().total_shql_with(total, &options).await,
+            }
+        })
+        .await
+    }
+
+    /// Wait for a read's answer until the session's deadline, if it has one
+    ///
+    /// # Arguments
+    ///
+    /// * `sent` - The read
+    ///
+    /// # Errors
+    ///
+    /// What the read was refused as, or that the deadline passed.
+    async fn in_time<T>(&self, sent: impl Future<Output = Result<T, Errors>>) -> Result<T, Errors> {
         let Some(deadline) = self.reads.deadline else {
             return sent.await;
         };

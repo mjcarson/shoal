@@ -9,7 +9,7 @@ use shoal::client::scans::{PageFacts, Scan};
 use shoal::client::Errors;
 use shoal::shared::aggregates::Partial;
 use shoal::shared::groups::Groups;
-use shoal::shared::queries::{ShqlAggregate, ShqlScan, ShqlShow};
+use shoal::shared::queries::{ShqlAggregate, ShqlScan, ShqlShow, ShqlTotal};
 use shoal::traits::QuerySupport;
 
 use crate::components::{Statement, refusal, written_key};
@@ -199,10 +199,46 @@ where
             Ok(())
         }
         // a SELECT is answered whole, and nothing else reads
-        Statement::Get(_) | Statement::Write(..) | Statement::Source(_) | Statement::Import(_) | Statement::Set(_) | Statement::Explain { .. } | Statement::Watch { .. } => {
+        Statement::Get(_) | Statement::Total(_) | Statement::Write(..) | Statement::Source(_) | Statement::Import(_) | Statement::Set(_) | Statement::Explain { .. } | Statement::Watch { .. } => {
             Err("only a SCAN or a LIST is read a page at a time".to_owned())
         }
     }
+}
+
+/// Ask for the total a `SELECT` of aggregates names, handing it back as the one row it is drawn as
+/// ([F179](../../docs/src/features/partition-totals.md))
+///
+/// # Arguments
+///
+/// * `session` - What to read through, and how
+/// * `total` - The statement
+///
+/// # Returns
+///
+/// The row, a value a column of the statement's, and how many rows it is of.
+///
+/// # Errors
+///
+/// What it was refused as.
+pub(crate) async fn read_total<S>(session: &Session<S>, total: ShqlTotal<S::QueryKinds>) -> Result<(Vec<String>, u64), Errors>
+where
+    S: QuerySupport + Send + Sync + 'static,
+    S::QueryKinds: Send,
+    <S::ResponseKinds as Archive>::Archived:
+        Send + rkyv::Deserialize<S::ResponseKinds, rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>>,
+    for<'a> <<S as QuerySupport>::ResponseKinds as Archive>::Archived: rkyv::bytecheck::CheckBytes<
+            rkyv::rancor::Strategy<
+                rkyv::validation::Validator<
+                    rkyv::validation::archive::ArchiveValidator<'a>,
+                    rkyv::validation::shared::SharedValidator,
+                >,
+                rkyv::rancor::Error,
+            >,
+        >,
+{
+    let aggregate = total.aggregate.clone();
+    let folded = session.total(total).await?;
+    Ok((aggregate.row(&folded), folded.rows))
 }
 
 /// Send a `SELECT`, handing back its answer, or nothing where it found no row

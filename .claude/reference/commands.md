@@ -2267,6 +2267,12 @@ cargo test -p shoal-proto --lib -- groups
 cargo test -p shoal --test scan_groups a_count_by_two_fields_is_each_pairs_rows
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 group_by_several_refused_below_wire_32
 cargo test -p shoalctl --test drill several_columns_are_counted_by_together
+# a partition's totals (F179): the terms and the answer; each total held to a fold of its get's rows; wire 33's gate; shoalctl's f c
+cargo test -p shoal-proto --lib -- totals
+cargo test -p shoal --test partition_totals
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 partition_totals_refused_below_wire_33
+cargo test -p shoalctl --test drill a_partition_is_counted
+cargo test -p tmdb-dataset --test shoalctl_partitions --test shoalctl_scripts --test shoalctl_exports
 # what a cluster is running, listed and stopped (F176): the board of scans and the bundle a stop takes in shoal-core; a standalone
 # node's scans and split reads stopped from another client; a scan of three members stopped on all, and wire 30's gate; shoalctl's
 # tab over a stub node, and one shoalctl's scan stopped from another's. a dropped client's scan connection closes (Resolved #510)

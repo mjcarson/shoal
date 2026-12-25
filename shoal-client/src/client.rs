@@ -59,6 +59,7 @@ pub mod running;
 pub mod scans;
 pub mod steps;
 pub mod tls;
+pub mod totals;
 
 pub use builder::{Deadlines, PoolConfig, ShoalBuilder, StreamConfig};
 use cancel::{Canceller, ConnShared, RecentCancels, ScanPlace, Writers};
@@ -1409,6 +1410,9 @@ pub struct Shoal<S: QuerySupport> {
     /// The congestion control a connection runs under once it carries an object operation, if one
     /// is named ([F112](../../../docs/src/features/object-congestion.md))
     object_congestion: Option<String>,
+    /// Whether the cluster is known to answer a partition's totals, which it is asked once
+    /// ([F179](../../../docs/src/features/partition-totals.md))
+    totals_served: AtomicBool,
     /// What this client was built from, for one that [`Shoal::pinned`] builds beside it
     parts: Arc<Parts>,
     /// Where the connections opened through the endpoints are counted
@@ -1824,6 +1828,7 @@ impl<S: QuerySupport> Shoal<S> {
             object_attempt: deadlines.object_attempt,
             // and the congestion control a connection takes once it carries an object (F112)
             object_congestion,
+            totals_served: AtomicBool::new(false),
             parts: kept,
             links,
             phantom: PhantomData,
@@ -4960,6 +4965,17 @@ impl<S: QuerySupport> ShoalResponse<S> {
         let archived = unsafe { &*self.archived };
         // get the exists result
         <S as QuerySupport>::get_exists(archived)
+    }
+
+    /// Get the totals if this is a Total response, still as its node answered them
+    /// ([F179](../../../docs/src/features/partition-totals.md))
+    ///
+    /// Returns `Some` if this is a Total response, `None` otherwise. [`Shoal::total`] holds one to what it asked.
+    pub fn get_total(&self) -> Option<&shoal_proto::shared::totals::ArchivedTotalAnswer> {
+        // get a reference to our archived data
+        let archived = unsafe { &*self.archived };
+        // get the totals
+        <S as QuerySupport>::get_total(archived)
     }
 
     /// Get the failure this query answered with, if it failed

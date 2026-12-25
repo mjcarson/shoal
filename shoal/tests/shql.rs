@@ -1179,13 +1179,14 @@ fn rejects_a_projection_of_another_table() {
 /// The table is not known yet at that point in the query, so all of them are offered and
 /// binding is what rejects a projection of the wrong table.
 fn suggests_every_projection_in_place_of_the_star() {
-    // a star and every projection are what can follow SELECT
+    // a star and every projection are what can follow SELECT, and then the aggregates it may ask instead (F179)
     let offered = suggest_text("SELECT ");
-    assert_eq!(offered, vec!["*", "MovieSummary", "ReviewSource"]);
+    assert_eq!(offered, vec!["*", "MovieSummary", "ReviewSource", "COUNT(", "SUM(", "MIN(", "MAX(", "AVG("]);
     // a projection is suggested as a projection, not as a table or a field
     let kinds: Vec<SuggestionKind> = suggest("SELECT ")
         .iter()
         .skip(1)
+        .take(2)
         .map(|suggestion| suggestion.kind)
         .collect();
     assert_eq!(
@@ -1225,6 +1226,8 @@ fn fixed<S: QuerySupport>(query: &str) -> Option<String> {
             S::parse_write(text).err()
         } else if parser::is_scan(text) {
             S::parse_scan(text).err()
+        } else if parser::is_total(text) {
+            S::parse_total(text).err()
         } else {
             S::parse(text).err()
         }
@@ -1249,6 +1252,9 @@ fn a_select_with_no_key_is_offered_its_scan() {
         // and one that names none since it has no WHERE
         ("SELECT * FROM Movie", "SCAN Movie"),
         ("SELECT * FROM Movie LIMIT 5;", "SCAN Movie LIMIT 5;"),
+        // one of aggregates, the same ones of a scan (F179)
+        ("SELECT COUNT(*) FROM Movie WHERE title = 'Alien'", "SCAN COUNT(*) FROM Movie WHERE title = 'Alien'"),
+        ("select count(*) FROM Movie", "SCAN count(*) FROM Movie"),
     ] {
         assert_eq!(fixed::<ShqlDbClient>(query).as_deref(), Some(scan), "{query}");
         assert!(ShqlDbClient::parse_scan(scan).is_ok(), "{scan}");
@@ -1294,6 +1300,8 @@ fn a_misspelt_name_is_offered_the_nearest() {
         ("SELECT * FROM movie WHERE id = 1", "SELECT * FROM Movie WHERE id = 1"),
         ("SELECT * FROM Movie WHERE id = 1 AND titel = 'a'", "SELECT * FROM Movie WHERE id = 1 AND title = 'a'"),
         ("SELECT MovieSumary FROM Movie WHERE id = 1", "SELECT MovieSummary FROM Movie WHERE id = 1"),
+        ("SELECT COUNT(*) FROM Moive WHERE id = 1", "SELECT COUNT(*) FROM Movie WHERE id = 1"),
+        ("SELECT COUNT(*) FROM Movie WHERE id = 1 AND titel = 'a'", "SELECT COUNT(*) FROM Movie WHERE id = 1 AND title = 'a'"),
         ("SCAN Reviw", "SCAN Review"),
         ("SCAN Movie WHERE wached = true", "SCAN Movie WHERE watched = true"),
         ("SCAN COUNT(*) FROM Moive", "SCAN COUNT(*) FROM Movie"),

@@ -279,7 +279,12 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// ([F178](../../../docs/src/features/group-by-several-fields.md)). No peer frame moved, and an ask by one field
 /// keeps its bytes: no node of a cluster answers one by several until [`GROUP_FIELDS_WIRE_VERSION`] is activated,
 /// since a build before it refuses the page by name.
-pub const PROTOCOL_VERSION: u8 = 32;
+///
+/// Went to 33 when a partition's totals came to be asked of the shard that holds it
+/// ([F179](../../../docs/src/features/partition-totals.md)). The query and its answer are appended to enums a
+/// build before it cannot read, so no client sends one, and no node forwards one, until
+/// [`TOTALS_WIRE_VERSION`] is activated.
+pub const PROTOCOL_VERSION: u8 = 33;
 
 /// The wire version a cluster has to have activated before it accepts a conditional write
 ///
@@ -428,6 +433,11 @@ pub const PARTITIONS_WIRE_VERSION: u8 = 31;
 /// ([F178](../../../docs/src/features/group-by-several-fields.md)). One by a single field needs
 /// [`GROUP_WIRE_VERSION`] alone. A standalone node answers either from its start.
 pub const GROUP_FIELDS_WIRE_VERSION: u8 = 32;
+
+/// The wire version a cluster answers a partition's totals at: below it a client sends none, and a node that is sent
+/// one anyway refuses it by name before any of it is forwarded, since a build before it ends the connection of a query
+/// it cannot read ([F179](../../../docs/src/features/partition-totals.md)). A standalone node answers from its start.
+pub const TOTALS_WIRE_VERSION: u8 = 33;
 
 /// The oldest wire version a peer of this build is spoken to
 ///

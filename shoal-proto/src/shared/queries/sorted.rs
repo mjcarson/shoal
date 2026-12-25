@@ -5,8 +5,10 @@ use rkyv::{Archive, Deserialize, Serialize};
 use std::ops::Bound;
 use uuid::Uuid;
 
+use crate::shared::aggregates::AggregateTerm;
 use crate::shared::key_names::KeyEncodings;
 use crate::shared::queries::{normalize_sort_keys, WriteCondition};
+use crate::shared::totals::terms_as_bytes;
 use crate::shared::traits::{RkyvSupport, ShoalSortedTable};
 
 /// Which rows of a partition a sorted get or exists is asking for
@@ -295,9 +297,40 @@ pub enum SortedQuery<T: ShoalSortedTable + std::fmt::Debug + RkyvSupport> {
     /// Appended rather than inserted, since rkyv derives this enum's wire representation from
     /// its order ([F68](../../../../docs/src/features/conditional-writes.md)).
     Conditional(SortedConditional<T>),
+    /// Fold the rows a get would answer with into totals, and answer with those alone
+    ///
+    /// Appended for the reason a conditional write is, and behind a box so no other query's archive is larger
+    /// for it ([F179](../../../../docs/src/features/partition-totals.md)).
+    Aggregate(Box<SortedAggregate<T>>),
 }
 
 impl<T: ShoalSortedTable + std::fmt::Debug> SortedQuery<T> {
+    /// The query for the totals of the rows this get would answer with
+    /// ([F179](../../../../docs/src/features/partition-totals.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `terms` - What is asked of them beside how many there are
+    ///
+    /// # Errors
+    ///
+    /// Why it has none: it is no get, or it asks for some of its rows alone.
+    pub fn into_total(self, terms: &[AggregateTerm]) -> Result<Self, &'static str> {
+        let SortedQuery::Get(mut get) = self else {
+            return Err("only a get's rows have totals");
+        };
+        // a limit cuts rows, and a total hands none out
+        if get.limit.is_some() {
+            return Err("a total takes no limit: it is of every row its keys and filters keep");
+        }
+        // no row is answered with, so which of its fields were asked for says nothing
+        get.projection = T::Projection::default();
+        Ok(SortedQuery::Aggregate(Box::new(SortedAggregate {
+            get,
+            terms: terms_as_bytes(terms),
+        })))
+    }
+
     /// Get the subset of each rows fields this query asked to be answered with
     ///
     /// Only a get returns rows, so every other query answers with the whole row it would have
@@ -341,6 +374,7 @@ impl<T: ShoalSortedTable + std::fmt::Debug> SortedQuery<T> {
         // only a get returns rows whose order this could describe
         match self {
             SortedQuery::Get(get) => &get.partition_keys,
+            // a total's shares fold to the same whatever order they are in
             _ => &[],
         }
     }
@@ -354,6 +388,7 @@ impl<T: ShoalSortedTable + std::fmt::Debug> SortedQuery<T> {
         // a get and an exists name several, every write names the one it changes
         match self {
             SortedQuery::Get(get) => &get.partition_keys,
+            SortedQuery::Aggregate(total) => &total.get.partition_keys,
             SortedQuery::Exists(exists) => &exists.partition_keys,
             SortedQuery::Insert { key, .. } | SortedQuery::Delete { key, .. } => {
                 std::slice::from_ref(key)
@@ -389,6 +424,7 @@ impl<T: ShoalSortedTable + std::fmt::Debug> SortedQuery<T> {
         let (names, keys) = match self {
             SortedQuery::Insert { .. } => return None,
             SortedQuery::Get(get) => (&get.names, get.partition_keys.as_slice()),
+            SortedQuery::Aggregate(total) => (&total.get.names, total.get.partition_keys.as_slice()),
             SortedQuery::Exists(exists) => (&exists.names, exists.partition_keys.as_slice()),
             SortedQuery::Delete { key, names, .. } => (names, std::slice::from_ref(key)),
             SortedQuery::Update(update) => (&update.names, std::slice::from_ref(&update.partition_key)),
@@ -523,6 +559,16 @@ impl<R: ShoalSortedTable> SortedGet<R> {
             None => false,
         }
     }
+}
+
+/// A query for the totals of the rows a get would answer with
+/// ([F179](../../../../docs/src/features/partition-totals.md))
+#[derive(Debug, Archive, Serialize, Deserialize, Clone)]
+pub struct SortedAggregate<R: ShoalSortedTable> {
+    /// The get whose rows are folded, which has no limit and no projection
+    pub get: SortedGet<R>,
+    /// What is folded of them beside their count, as [`terms_as_bytes`] writes it
+    pub terms: Vec<u8>,
 }
 
 /// An exists query to check if data exists

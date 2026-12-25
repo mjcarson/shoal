@@ -30,11 +30,11 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
 use crate::app::{outcome, write_failure};
-use crate::components::{Grid, QueryError, Statement, explained, found_none};
+use crate::components::{Grid, QueryError, Statement, explained, found_none, refusal};
 use crate::exports::{Field, Format, RowWriter};
 use crate::guard::WriteKind;
 use crate::imports::{self, Checked, Import, Progress};
-use crate::reads::{ROWS_AT_ONCE, RowSink, read_get, read_pages};
+use crate::reads::{ROWS_AT_ONCE, RowSink, read_get, read_pages, read_total};
 use crate::session::{Session, Set};
 use crate::table::TableWriter;
 
@@ -611,6 +611,11 @@ where
                 Some((headers, rows)) => (Grid::of_rows::<S, _>(&table, &headers).fields::<S>(), rows, None),
                 None => (found_none::<S>(text, &table).fields::<S>(), Vec::new(), None),
             }
+        }
+        Statement::Total(total) => {
+            let fields = Grid::of_aggregate(&total.aggregate.headings).fields::<S>();
+            let (row, _) = read_total(session, total).await.map_err(|error| (refusal(&error), false))?;
+            (fields, vec![row], None)
         }
         Statement::Scan(scan) => (Grid::of_scan::<S>(&scan).fields::<S>(), Vec::new(), Some(Statement::Scan(scan))),
         Statement::List(list) => (Grid::of_listing().fields::<S>(), Vec::new(), Some(Statement::List(list))),

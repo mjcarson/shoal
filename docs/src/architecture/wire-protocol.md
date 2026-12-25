@@ -382,6 +382,8 @@ pub enum ResponseAction<T> {
     Error(ResponseError),
     /// since F68: a conditional write whose condition did not hold, and why
     Refused(ConditionRefusal),
+    /// since F179: what the rows a get names come to, and none of them
+    Total(TotalAnswer),
 }
 ```
 
@@ -395,7 +397,10 @@ not be read are no longer the same answer. The variant is appended, never insert
 wire representation from the declaration order. `Refused` is appended after it by
 [F68](../features/conditional-writes.md): a conditional write whose row was not as its writer
 expected answers `RowExists`, `RowMissing` or `RowMismatch`. That is a definite answer, not an
-`ErrorCode`, and the client raises it as `Errors::Refused`. The query it answers is
+`ErrorCode`, and the client raises it as `Errors::Refused`. `Total` is appended after that by
+[F179](../features/partition-totals.md), its payload boxed so an answer is no larger, and answers `Aggregate`, appended to both kinds of query
+and boxed too. A cluster answers one only once wire 33 is activated. A build before it ends the connection on the query, so the client
+asks for the activated wire before it sends one. The query it answers is
 `UnsortedQuery::Conditional` or `SortedQuery::Conditional`, also appended, which leaves
 `CLIENT_WIRE_VERSION` at 4. A replicated one needs wire 7 activated. ~~`CLIENT_WIRE_VERSION` is
 4~~ ~~It is 5~~ It was 5 since [F93](../features/operations-and-the-real-cluster.md#bundles-across-builds), which

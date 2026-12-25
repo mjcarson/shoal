@@ -11,6 +11,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
+use rkyv::Archive;
 use serde::{Deserialize, Serialize};
 use shoal::client::scans::{PageFacts, Scan, ScanBuilder};
 use shoal::client::{Errors, ListedObject, SendOptions, Shoal};
@@ -20,7 +21,7 @@ use shoal::shared::identity::{BucketId, NodeId};
 use shoal::shared::placement::TABLET_COUNT;
 use shoal::shared::protocol::read::ReadLevel;
 use shoal::shared::protocol::scan::TabletSet;
-use shoal::shared::queries::ShqlShow;
+use shoal::shared::queries::{ShqlShow, ShqlTotal};
 use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole, ParsedSelect, ParsedWrite, ShowBy, TypeValidator, WriteField};
 use shoal::traits::QuerySupport;
 use std::collections::HashMap;
@@ -46,7 +47,7 @@ use crate::keymap::Action;
 use crate::log::LogLines;
 use crate::notices::{Finished, Outcome};
 use crate::resume::KeptTab;
-use crate::reads::read_show;
+use crate::reads::{read_show, read_total};
 use crate::script::{self, Halt, Script, Shown, Transcript};
 use crate::session::{Session, Set};
 use crate::tasks;
@@ -775,6 +776,36 @@ where
         Ok(running) => pager.show(running).await,
         Err(error) => drop(pager.send(Err(error), true).await),
     }
+}
+
+/// Ask for a tab's total of the rows a `SELECT` would find, which comes whole
+/// ([F179](../../../docs/src/features/partition-totals.md))
+///
+/// # Arguments
+///
+/// * `pager` - What sends it to the tab
+/// * `total` - The statement, as SHQL bound it
+async fn run_partition_total<S>(mut pager: Pager<S>, total: ShqlTotal<S::QueryKinds>)
+where
+    S: QuerySupport + Send + Sync + 'static,
+    S::QueryKinds: Send,
+    <S::ResponseKinds as Archive>::Archived:
+        Send + rkyv::Deserialize<S::ResponseKinds, rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>>,
+    for<'a> <<S as QuerySupport>::ResponseKinds as Archive>::Archived: rkyv::bytecheck::CheckBytes<
+            rkyv::rancor::Strategy<
+                rkyv::validation::Validator<
+                    rkyv::validation::archive::ArchiveValidator<'a>,
+                    rkyv::validation::shared::SharedValidator,
+                >,
+                rkyv::rancor::Error,
+            >,
+        >,
+{
+    let session = pager.session.clone();
+    match read_total(&session, total).await {
+        Ok((row, rows)) => pager.total(vec![row], None, rows, true).await,
+        Err(error) => pager.send(Err(error), true).await,
+    };
 }
 
 /// Ask every member for a table's largest or busiest partitions, for a tab
@@ -1642,6 +1673,17 @@ impl<S: QuerySupport> Tab<S> {
     pub fn open_list(&mut self, list: &shoal::shared::queries::ShqlList) {
         self.open(Grid::of_listing(), format!("listing {}...", list.bucket_name), list.limit);
         self.scan.progress = Progress::of_every_tablet();
+    }
+
+    /// Start waiting for the total of the rows a `SELECT` would find
+    /// ([F179](../../../docs/src/features/partition-totals.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `total` - The statement, as SHQL bound it
+    pub fn open_total(&mut self, total: &ShqlTotal<S::QueryKinds>) {
+        self.open(Grid::of_aggregate(&total.aggregate.headings), format!("totalling rows of {}...", total.table_name), None);
+        self.scan.totals = true;
     }
 
     /// Start waiting for a table's largest or busiest partitions, saying how long a count of its queries takes
@@ -3974,7 +4016,7 @@ where
                 self.scan.task = Some(tasks::spawn(reading, self.lost_listing(app_tx)));
             }
             // rows and totals are read as they are looked at
-            read @ (Statement::List(_) | Statement::Show(_) | Statement::Ordered(_) | Statement::Scan(_) | Statement::Get(_)) => {
+            read @ (Statement::List(_) | Statement::Show(_) | Statement::Ordered(_) | Statement::Scan(_) | Statement::Get(_) | Statement::Total(_)) => {
                 let query = self.query.clone();
                 self.run_read(read, &query, session, app_tx);
                 self.begin_run(&query);
@@ -4021,6 +4063,7 @@ where
             Statement::Scan(scan) => self.open_scan(scan),
             Statement::List(list) => self.open_list(list),
             Statement::Show(show) => self.open_show(show),
+            Statement::Total(total) => self.open_total(total),
             // an ordered SCAN of a declared order, its entries or rows shown a page at a time as a scan's (F169)
             Statement::Ordered(ordered) => self.open_ordered(ordered),
             Statement::Get(get) => {
@@ -4061,6 +4104,7 @@ where
             Statement::Show(show) => tasks::spawn(run_show::<S>(pager, show), lost),
             Statement::Ordered(_) => tasks::spawn(run_ordered::<S>(pager, query.to_owned()), lost),
             Statement::Scan(scan) => tasks::spawn(run_scan::<S>(pager, scan), lost),
+            Statement::Total(total) => tasks::spawn(run_partition_total::<S>(pager, total), lost),
             // run it off the loop, which draws and takes keys meanwhile
             Statement::Get(get) => {
                 let table = S::query_table_name(&get).to_string();
@@ -4145,6 +4189,10 @@ where
             Statement::Show(show) => {
                 view.limit = Some(show.limit.into());
                 Some(Grid::of_show::<S>(show))
+            }
+            Statement::Total(total) => {
+                view.totals = true;
+                Some(Grid::of_aggregate(&total.aggregate.headings))
             }
             Statement::Ordered(ordered) => {
                 view.limit = ordered.limit;

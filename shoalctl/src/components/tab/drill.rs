@@ -1,5 +1,5 @@
 //! The queries a cell of a grid implies: the rows that have its value or how many there are, how many have each value of its
-//! field, its partition, or the rows after its own
+//! field, its partition or how many rows are in it, or the rows after its own
 //!
 //! Nothing here draws or sends anything. An action on a cell is a statement written out of what its row shows, for the
 //! query box to hold and run. A value is read back out of its debug text by [`read_debug`], and one that cannot be is
@@ -21,7 +21,8 @@ use crate::keymap::Action;
 pub enum Drill {
     /// Every row with this value of a filter field
     Filter,
-    /// How many rows have this value of a filter field, which the nodes count
+    /// How many rows have this value of a filter field, or are in the partition with this row's key, which the nodes
+    /// count ([F179](../../../../docs/src/features/partition-totals.md))
     Count,
     /// How many rows of the table have each value of this field, or each values together of those selected, which the
     /// nodes count
@@ -116,7 +117,10 @@ impl Drill {
         // the role this needs of the cell, and what it is called
         let (has, needs) = match self {
             Drill::Filter => (info.has_role(ColumnRole::Filter), "only a filter field's value can be scanned for"),
-            Drill::Count => (info.has_role(ColumnRole::Filter), "only a filter field's value can be counted by"),
+            Drill::Count => (
+                info.has_role(ColumnRole::Filter) || info.has_role(ColumnRole::Partition),
+                "only a filter or a partition field's value can be counted by",
+            ),
             // a field is grouped by for its type and not its role, which binding the statement judges
             Drill::Group => (true, ""),
             Drill::Partition => (info.has_role(ColumnRole::Partition), "only a partition field's value names a partition"),
@@ -207,8 +211,11 @@ impl Drill {
         // a partition is named by every field of its key, whichever of them the cursor is on
         let partition = || each(&|info| info.has_role(ColumnRole::Partition), " AND ");
         let cell = grid.columns[at].name.as_str();
+        let keyed = columns.iter().any(|info| info.name == cell && info.has_role(ColumnRole::Partition));
         let query = match self {
             Drill::Filter => format!("SCAN {table} WHERE {}", compared(cell, "=")?),
+            // a partition's rows are where its key says, so no more than it is read
+            Drill::Count if keyed => format!("SELECT COUNT(*) FROM {table} WHERE {}", partition()?),
             Drill::Count => format!("SCAN COUNT(*) FROM {table} WHERE {}", compared(cell, "=")?),
             Drill::Group => format!("SCAN COUNT(*) FROM {table} GROUP BY {}", grouped_by(grid, table, &columns)?.join(", ")),
             Drill::Partition => partition_of::<S>(grid, number)?,
@@ -224,6 +231,7 @@ impl Drill {
         };
         // whatever else SHQL cannot take of it is said here, over the rows, rather than in a tab opened for nothing
         let bound = match self {
+            Drill::Count if keyed => S::parse_total(&query).map(drop),
             Drill::Filter | Drill::Count | Drill::Group => S::parse_scan(&query).map(drop),
             Drill::Partition | Drill::NextRows => S::parse(&query).map(drop),
             Drill::Order => S::parse_ordered(&query).map(drop),

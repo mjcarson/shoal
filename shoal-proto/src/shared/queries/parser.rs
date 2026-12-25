@@ -1936,6 +1936,9 @@ pub struct ParsedSelect {
     pub table_span: Span,
     /// The projection this query asked for, or None if it wrote a star
     pub projection: Option<ParsedProjection>,
+    /// The aggregates it asks of its partitions, in the order written, or none for one of rows
+    /// ([F179](../../../../docs/src/features/partition-totals.md))
+    pub aggregates: Vec<ParsedAggregate>,
     /// The uncategorized conditions in this query
     pub conditions: Vec<WhereClause>,
     /// Where the whole `WHERE` clause was written, for the error the binder raises when it names no partition key
@@ -1949,6 +1952,9 @@ impl ParsedSelect {
     ///
     /// Parses a full SHQL SELECT query including the SELECT clause, optional WHERE clause,
     /// optional LIMIT clause, and optional semicolon terminator.
+    ///
+    /// `SELECT <aggregate>, ... FROM <table> WHERE ...` asks for the totals of the rows its keys and filters keep
+    /// instead of the rows ([F179](../../../../docs/src/features/partition-totals.md)), and takes no `LIMIT`.
     ///
     /// # Arguments
     ///
@@ -1968,8 +1974,18 @@ impl ParsedSelect {
         // the clause is parsed as a whole, so the offset of what it named is worked out from
         // what it consumed rather than being handed back by it
         let select_start = query.len() - parsable.len();
-        // parse the SELECT <projection> FROM <table> clause
-        let (projected, table_name) = select_from.parse_next(&mut parsable).map_err(|e| {
+        // a paren after the first name is an aggregate's, which a projection's name never has
+        let mut aggregates = Vec::new();
+        let clause = if is_total(query) {
+            parsable = &parsable["SELECT".len()..];
+            // the aggregates, through their FROM, and then the table they are of
+            aggregates = aggregate_list(&mut parsable, query)?;
+            let _ = ws.parse_next(&mut parsable);
+            identifier.parse_next(&mut parsable).map(|table| (None, table))
+        } else {
+            select_from.parse_next(&mut parsable)
+        };
+        let (projected, table_name) = clause.map_err(|e| {
             // what is left begins with the word the clause could not take, so that word alone is blamed
             let start = query.len() - parsable.len();
             ShqlParseError::new(
@@ -2012,6 +2028,18 @@ impl ParsedSelect {
         // parse any whitespace after the WHERE clause
         ws.parse_next(&mut parsable)
             .map_err(|e| ShqlParseError::at_position(format!("Parse error: {}", e), 0, query))?;
+        // a total is one answer of every row its conditions keep, so neither clause that would cut or split it is taken
+        if !aggregates.is_empty() {
+            for (keyword, why) in [
+                ("LIMIT", "A SELECT of aggregates takes no LIMIT: it answers one total of every row it keeps"),
+                ("GROUP", "A SELECT of aggregates takes no GROUP BY: only a SCAN's are grouped"),
+            ] {
+                if starts_with_keyword(parsable, keyword) {
+                    let start = query.len() - parsable.len();
+                    return Err(ShqlParseError::new(why, start, start + keyword.len(), query));
+                }
+            }
+        }
         // parse a LIMIT clause if one is present, reporting a malformed one rather than letting
         // it fall through and get reported as trailing input
         let limit = if starts_with_keyword(parsable, "LIMIT") {
@@ -2048,6 +2076,7 @@ impl ParsedSelect {
             table_name,
             table_span,
             projection,
+            aggregates,
             conditions,
             where_span: (where_start, where_end),
             limit,
@@ -2378,7 +2407,7 @@ impl ParsedAggregate {
 /// rather than read without end
 const MAX_PARSED_AGGREGATES: usize = 64;
 
-/// Parse the aggregates a SCAN statement asks, up to and through its `FROM`
+/// Parse the aggregates a SCAN or a SELECT statement asks, up to and through its `FROM`
 ///
 /// # Arguments
 ///
@@ -2483,7 +2512,7 @@ fn aggregate_list(input: &mut &str, query: &str) -> Result<Vec<ParsedAggregate>,
         }));
         if aggregates.len() > MAX_PARSED_AGGREGATES {
             return Err(ShqlParseError::at_position(
-                format!("A scan names at most {MAX_PARSED_AGGREGATES} aggregates"),
+                format!("A statement names at most {MAX_PARSED_AGGREGATES} aggregates"),
                 start,
                 query,
             ));
@@ -2506,6 +2535,23 @@ fn aggregate_list(input: &mut &str, query: &str) -> Result<Vec<ParsedAggregate>,
     }
     *input = &input["FROM".len()..];
     Ok(aggregates)
+}
+
+/// Whether a statement is a SELECT of aggregates, which is answered with a total and not with rows
+/// ([F179](../../../../docs/src/features/partition-totals.md))
+///
+/// # Arguments
+///
+/// * `query` - The statement
+#[must_use]
+pub fn is_total(query: &str) -> bool {
+    let query = query.trim_start();
+    if !starts_with_keyword(query, "SELECT") {
+        return false;
+    }
+    // a call where a projection's name would be
+    let mut rest = query["SELECT".len()..].trim_start();
+    identifier.parse_next(&mut rest).is_ok() && rest.trim_start().starts_with('(')
 }
 
 /// Whether a statement is a SCAN, by its first keyword

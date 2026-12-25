@@ -338,7 +338,7 @@ impl<S: QuerySupport> Shoal<S> {
     /// # Errors
     ///
     /// Fails with `WireVersion` where the cluster has activated less than the gate's.
-    async fn is_served(&self, gate: Gate) -> Result<bool, Errors> {
+    pub(super) async fn is_served(&self, gate: Gate) -> Result<bool, Errors> {
         let response = self.admin_within(None, &asking(AdminKind::Members), MEMBER_WAIT).await?;
         let members = match response.outcome {
             // a node in no cluster has nothing to activate, and refuses to say who its members are

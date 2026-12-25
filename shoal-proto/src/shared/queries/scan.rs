@@ -37,7 +37,7 @@ use crate::shared::groups::{
 use crate::shared::identity::TableId;
 use crate::shared::partitions::PartitionValidator;
 use crate::shared::queries::parser::{
-    aggregated_field, rename, rename_column, AggregateFunction, ColumnRole, ParsedAggregate, ParsedScan,
+    aggregated_field, rename, rename_column, AggregateFunction, ColumnRole, ParsedAggregate, ParsedGroupBy,
 };
 use crate::shared::protocol::scan::{PageExpect, RowsPage, SCAN_MAX_SPEC_BYTES};
 use crate::shared::responses::ArchivedGetRows;
@@ -282,6 +282,20 @@ pub struct ShqlScan {
     pub aggregate: Option<ShqlAggregate>,
 }
 
+/// A `SELECT` of aggregates bound to its table: the query that asks for the total, and what reads it
+/// ([F179](../../../../docs/src/features/partition-totals.md))
+///
+/// `QuerySupport::parse_total` builds one from `SELECT <aggregates> FROM <table> WHERE <keys> [AND <filters>]`.
+#[derive(Debug, Clone)]
+pub struct ShqlTotal<Q> {
+    /// The query for the total
+    pub query: Q,
+    /// The table's name
+    pub table_name: &'static str,
+    /// What it asks, and what each column the statement named reads of the total
+    pub aggregate: ShqlAggregate,
+}
+
 /// What a column of an aggregate's total reads of it
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AggregateColumn {
@@ -325,30 +339,71 @@ pub struct ShqlAggregate {
 }
 
 impl ShqlAggregate {
+    /// Bind the aggregates of a `SELECT`, which are answered as one total of the partitions it names
+    /// ([F179](../../../../docs/src/features/partition-totals.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `aggregates` - The aggregates
+    /// * `query` - The statement's text, for pointing at what cannot be bound
+    ///
+    /// # Errors
+    ///
+    /// What [`bind`](Self::bind) refuses, and a count of a field or of its distinct values, which only a scan answers.
+    pub fn bind_total<R: ShoalTableSupport>(
+        aggregates: &[ParsedAggregate],
+        query: &str,
+    ) -> Result<Self, ShqlParseError> {
+        // what a group's columns count has no place in a total
+        let counted = aggregates.iter().find(|aggregate| {
+            matches!(
+                aggregate.function,
+                AggregateFunction::CountOf | AggregateFunction::CountDistinct | AggregateFunction::ApproxCountDistinct
+            )
+        });
+        if let Some(aggregate) = counted {
+            return Err(ShqlParseError::new(
+                format!(
+                    "{} is asked of a SCAN alone: a SELECT takes COUNT(*), SUM, MIN, MAX and AVG",
+                    aggregate.heading()
+                ),
+                aggregate.start,
+                aggregate.end,
+                query,
+            ));
+        }
+        Self::bind::<R>(aggregates, &[], query)
+    }
+
     /// Bind a statement's aggregates to a table's fields
     ///
     /// # Arguments
     ///
-    /// * `parsed` - The statement
+    /// * `aggregates` - The aggregates
+    /// * `group_by` - The fields they are grouped by, none for one total
     /// * `query` - The statement's text, for pointing at what cannot be bound
     ///
     /// # Errors
     ///
     /// A field the table does not aggregate, does not have or cannot group by, or more terms or columns than a
     /// page carries, each pointing at what named it.
-    pub fn bind<R: ShoalTableSupport>(parsed: &ParsedScan, query: &str) -> Result<Self, ShqlParseError> {
+    pub fn bind<R: ShoalTableSupport>(
+        aggregates: &[ParsedAggregate],
+        group_by: &[ParsedGroupBy],
+        query: &str,
+    ) -> Result<Self, ShqlParseError> {
         let mut terms: Vec<AggregateTerm> = Vec::new();
-        let mut columns = Vec::with_capacity(parsed.aggregates.len());
-        let mut headings = Vec::with_capacity(parsed.aggregates.len());
+        let mut columns = Vec::with_capacity(aggregates.len());
+        let mut headings = Vec::with_capacity(aggregates.len());
         let mut ask = GroupAsk::default();
         // the group's own values first, each headed by its field (F175, F178)
-        for (index, by) in parsed.group_by.iter().enumerate() {
+        for (index, by) in group_by.iter().enumerate() {
             let span = (by.start, by.end);
             ask.by.push(Self::key_field::<R>(&by.field, "grouped by", span, span, query)?);
             columns.push(AggregateColumn::Group(index));
             headings.push(by.field.clone());
         }
-        for aggregate in &parsed.aggregates {
+        for aggregate in aggregates {
             headings.push(aggregate.heading());
             // a count is the page's own rows, a count of a field a group's column (F175), and every other names a
             // field the table aggregates
@@ -403,7 +458,7 @@ impl ShqlAggregate {
                 None => {
                     if terms.len() == MAX_AGGREGATE_TERMS {
                         return Err(ShqlParseError::new(
-                            format!("A scan's aggregate asks at most {MAX_AGGREGATE_TERMS} sums, leasts and greatests"),
+                            format!("A statement asks at most {MAX_AGGREGATE_TERMS} sums, leasts and greatests"),
                             aggregate.start,
                             aggregate.end,
                             query,

@@ -285,7 +285,7 @@ async fn a_right_click_offers_what_fits_the_cell() {
         Action::ToggleRoute,
     ];
     let cells: [(usize, &[Action]); 5] = [
-        (ID, &[Action::GroupByColumn, Action::ReadPartition]),
+        (ID, &[Action::CountByValue, Action::GroupByColumn, Action::ReadPartition]),
         (TITLE, &[Action::FilterByValue, Action::CountByValue, Action::GroupByColumn]),
         (OVERVIEW, &[Action::EditCell, Action::GroupByColumn]),
         (TAGLINE, &[Action::EditCell, Action::GroupByColumn]),

@@ -36,4 +36,5 @@ pub mod stripes;
 pub mod row_ref;
 pub mod time;
 pub mod tls;
+pub mod totals;
 pub mod traits;

@@ -540,6 +540,39 @@ fn an_aggregates_table_is_found_past_the_cursor() {
     assert_eq!(analyze("SELECT * FROM Movie", "SELECT ".len()).table, None);
 }
 
+/// A `SELECT` of aggregates is walked as a scan's up to its table and as a read's from there, and takes no `LIMIT`
+/// ([F179](../../../../../../docs/src/features/partition-totals.md))
+#[test]
+fn walks_a_select_of_aggregates() {
+    use AggregateFunction as Function;
+    use ExpectingScan as Scan;
+    for (typed, expecting) in [
+        ("SELECT COUNT(", Scan::Argument { function: Function::Count }),
+        ("SELECT SUM(year ", Scan::ArgumentEnd { function: Function::Sum }),
+        ("SELECT SUM(year) ", Scan::AggregateEnd),
+        ("SELECT SUM(year), ", Scan::Aggregate),
+        ("SELECT SUM(year) FROM ", Scan::AggregateTable),
+    ] {
+        assert_eq!(at_end(typed).expecting, Expecting::Scan(expecting), "after '{typed}'");
+    }
+    // a name is a projection's until its paren
+    assert_eq!(at_end("SELECT COUNT ").expecting, Expecting::From);
+    let year = || "year".to_owned();
+    for (typed, expecting) in [
+        ("SELECT SUM(year) FROM Movie ", Expecting::Where),
+        ("SELECT SUM(year) FROM Movie WHERE year = ", Expecting::Value { field: year() }),
+        ("SELECT SUM(year) FROM Movie WHERE year = 1 ", Expecting::Continuation),
+        ("SELECT SUM(year) FROM Movie WHERE year = 1 LIMIT ", Expecting::Nothing),
+    ] {
+        let context = at_end(typed);
+        assert_eq!(context.expecting, expecting, "after '{typed}'");
+        assert_eq!(context.table.as_deref(), Some("Movie"), "after '{typed}'");
+    }
+    // its table is known while its aggregates are typed, as a scan's is
+    let typed = "SELECT SUM(ye";
+    assert_eq!(analyze("SELECT SUM(year) FROM Movie WHERE id = 1", typed.len()).table.as_deref(), Some("Movie"));
+}
+
 /// Each part of a listing is expected in its turn
 #[test]
 fn walks_a_list() {

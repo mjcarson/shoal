@@ -205,6 +205,7 @@ fn a_select_without_its_partition_key_says_which() {
     // a key of two fields needs both, and a sort key is named whole or not at all
     assert_eq!(needs("SELECT * FROM Seat WHERE "), ["cinema", "screen"]);
     assert_eq!(needs("SELECT * FROM Seat WHERE cinema = 1"), ["screen"]);
+    assert_eq!(needs("SELECT COUNT(*) FROM Seat WHERE cinema = 1"), ["screen"]);
     assert_eq!(needs("SELECT * FROM Seat WHERE cinema = 1 AND screen = 2 AND row = 'a'"), ["number"]);
     assert!(needs("SELECT * FROM Seat WHERE cinema = 1 AND screen = 2").is_empty());
 }
@@ -212,8 +213,12 @@ fn a_select_without_its_partition_key_says_which() {
 /// Each kind of statement names the fields it may name, each once, by its roles there and with its type
 #[test]
 fn each_field_is_named_once_by_role_with_its_type() {
-    let cases: [(&str, &[&str]); 7] = [
+    let cases: [(&str, &[&str]); 8] = [
         ("SELECT * FROM Film", &["partition id u64", "filter title String", "filter watched bool"]),
+        (
+            "SELECT SUM(score) FROM Film",
+            &["partition id u64", "filter title String", "filter watched bool", "aggregate score f64"],
+        ),
         ("SCAN Film", &["filter title String", "filter watched bool"]),
         ("SCAN SUM(score) FROM Film", &["filter title String", "filter watched bool", "aggregate score f64"]),
         ("SCAN Reading UNDER ", &["place sensor u64", "order desc day u32", "order desc minute u32"]),

@@ -774,6 +774,11 @@ go through `shoal`.**
   activated (`GROUP_FIELDS_WIRE_VERSION`). **An ask of no field or one keeps version 1's bytes**, and one of several is version 2 in
   the same 80. Its key is `GroupKey::Several`, **the last variant, so one field's answer keeps its bytes**, and a row's borrowed key
   hashes as the kept one does. Wire 32
+- Since [F179](docs/src/features/partition-totals.md) a `SELECT` of aggregates is a get with terms: `Aggregate`, the last variant of
+  `SortedQuery` and `UnsortedQuery`, answered `ResponseAction::Total`, **both boxed so no archived enum grows**. **`fold_by` selects the rows
+  `get_by` does**, so a change to one is a change to both. A total parked on several reads keeps a failure in its `PendingTotal` until none is
+  waited for. An older node cannot decode the query and ends the connection, so it is **gated on both sides**: the client reads the
+  activated wire first (`is_served`), and the coordinating shard refuses before it forwards. Wire 33
 - Since [F158](docs/src/features/bucket-listing-on-the-shard.md) a cluster lists a bucket only once wire 21 is activated
   (`LISTING_WIRE_VERSION`), a standalone node always. A listing is a scan page of kind 2: **its target is the bucket's
   `BucketId`, never its generated table** (`judge_listing` maps it, a page of kind 1 naming the table still refused

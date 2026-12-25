@@ -57,6 +57,12 @@ pub fn add_unsorted(
         impl ::shoal::shared::traits::RkyvSupport for #get_name {}
 
         #[automatically_derived]
+        impl ::shoal::shared::traits::TotalQuery for #get_name {
+            /// The row whose totals are asked
+            type Row = #name;
+        }
+
+        #[automatically_derived]
         impl #get_name {
             /// Create a new get query for this type
             ///
@@ -189,6 +195,12 @@ pub fn add_sorted(
 
         #[automatically_derived]
         impl ::shoal::shared::traits::RkyvSupport for #get_name {}
+
+        #[automatically_derived]
+        impl ::shoal::shared::traits::TotalQuery for #get_name {
+            /// The row whose totals are asked
+            type Row = #name;
+        }
 
         #[automatically_derived]
         impl #get_name {

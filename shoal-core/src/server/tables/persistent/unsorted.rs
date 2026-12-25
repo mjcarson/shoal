@@ -42,7 +42,7 @@ use crate::server::tables::persistent::{
 };
 use crate::server::tables::persistent::{
     apply_failure, corrupt_archive, eviction_totals, settle_resident_read, ParkKey, PartitionLoad,
-    PendingGets,
+    PendingGets, PendingTotal,
 };
 use crate::server::tables::persistent::order;
 use crate::server::tables::storage::{LogFault, StorageSupport};
@@ -53,7 +53,7 @@ use crate::shared::protocol::peer::Command;
 use crate::shared::key_names::{KeyEncodings, KeyNamesSupport};
 use crate::server::tables::walk::spec::HeldSpec;
 use crate::shared::queries::{
-    ArchivedUnsortedWrite, ConditionRefusal, UnsortedConditional, UnsortedExists, UnsortedGet, UnsortedQuery,
+    ArchivedUnsortedWrite, ConditionRefusal, UnsortedAggregate, UnsortedConditional, UnsortedExists, UnsortedGet, UnsortedQuery,
     UnsortedUpdate, UnsortedWrite, WriteCondition,
 };
 use crate::shared::responses::{Response, ResponseAction, ResponseError};
@@ -593,6 +593,9 @@ pub struct PersistentUnsortedTable<R: ShoalUnsortedTable, S: StorageSupport, N: 
     stale: HashSet<u64>,
     /// The response data for gets that needed partitions to be loaded from disk
     pending_data: PendingGets,
+    /// What each total waiting on a read has come to so far
+    /// ([F179](../../../../docs/src/features/partition-totals.md))
+    pending_totals: HashMap<ParkKey, PendingTotal>,
     /// The total size of all data on this shard
     memory_usage: Arc<RefCell<usize>>,
     /// The most recently used tables/partitions on this shard
@@ -773,6 +776,7 @@ where
             loading: HashSet::new(),
             stale: HashSet::new(),
             pending_data: PendingGets::with_capacity(500),
+            pending_totals: HashMap::new(),
             memory_usage: memory_usage.clone(),
             lru: lru.clone(),
             // nothing has been replayed yet so nothing has been discarded
@@ -1215,7 +1219,8 @@ where
         // two distributions landed rather than anything about either one
         meta.stamps.set_op(match &query {
             UnsortedQuery::Insert { .. } => StageOp::Insert,
-            UnsortedQuery::Get(_) => StageOp::Get,
+            // a total reads what a get does, and is profiled with them (F179)
+            UnsortedQuery::Get(_) | UnsortedQuery::Aggregate(_) => StageOp::Get,
             UnsortedQuery::Delete { .. } => StageOp::Delete,
             UnsortedQuery::Update(_) => StageOp::Update,
             UnsortedQuery::Exists(_) => StageOp::Exists,
@@ -1275,6 +1280,9 @@ where
             UnsortedQuery::Update(update) => open(self.update(meta, update).await),
             // check if data exists in this partition
             UnsortedQuery::Exists(exists) => open(self.exists(meta, &exists).await),
+            // fold the rows it names into a total, which answers with why a read it waited on failed
+            // itself, since other partitions of it may still be being read
+            UnsortedQuery::Aggregate(total) => open(self.aggregate(meta, &total, failed.clone()).await),
             // write a row only if the row stored under its key is as expected
             UnsortedQuery::Conditional(conditional) => {
                 open(self.conditional(meta, conditional).await)
@@ -1759,6 +1767,76 @@ where
         }
     }
 
+    /// Fold the rows a get would answer with into a total, and answer with that alone
+    /// ([F179](../../../../docs/src/features/partition-totals.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `meta` - The metadata about this query
+    /// * `total` - The get whose rows are folded, and what is asked of them
+    /// * `failed` - Why the read this query was parked on gave up, if it did
+    #[instrument(name = "PersistentTable::aggregate", skip_all)]
+    async fn aggregate<P>(
+        &mut self,
+        meta: QueryMetadata,
+        total: &UnsortedAggregate<R>,
+        failed: Option<ResponseError>,
+    ) -> Option<(Uuid, Uuid, StageStamps, Response<P>)> {
+        // pick this total up where its last execution left it, or start it fresh
+        let key = ParkKey::of(&meta);
+        let parked = self.pending_totals.remove(&key);
+        // one that parked on an earlier execution is never shed, since part of it is held
+        let fresh = parked.is_none();
+        let mut pending = match parked {
+            Some(pending) => pending,
+            None => match PendingTotal::start::<R>(&total.terms) {
+                Ok(pending) => pending,
+                Err(error) => return refuse(meta, error),
+            },
+        };
+        // a partition that could not be read fails the total, once the rest of it has been read
+        if let Some(error) = failed {
+            pending.fail(error);
+        }
+        let get = &total.get;
+        // its filter held for lookup once for every row it reads, if it may read more than one (O207)
+        let set = filter_set_for::<R>(get.filters.as_ref(), get.partition_keys.len() > 1);
+        // fold each of the partitions this execution was handed
+        for partition_key in &get.partition_keys {
+            pending.arrived(*partition_key);
+            // fold the row of a partition this shard holds, however it holds it
+            if let Some(partition) = self.partitions.get(partition_key) {
+                pending.fold(|total| partition.fold_by(get, &set, total));
+                // mark this partition as recently used in our lru cache
+                self.lru.borrow_mut().promote(&(self.table_name, *partition_key));
+                continue;
+            }
+            // the total of just this partition, which is what is replayed once it is read
+            let blocked = UnsortedQuery::Aggregate(Box::new(UnsortedAggregate {
+                get: get.to_blocked(*partition_key),
+                terms: total.terms.clone(),
+            }));
+            // it is only shed while no part of it is parked
+            let may_shed = fresh && !pending.is_waiting();
+            match self.block_on_load(*partition_key, &meta, blocked, may_shed).await {
+                // its replay folds it
+                Parking::Parked => pending.wait_for(*partition_key),
+                // the partition doesn't exist so it has no row to fold
+                Parking::Absent => (),
+                // nothing of this total is parked, so what it came to so far is dropped
+                Parking::Shed => return self.shed_parked(meta),
+                // the read could not be asked for, so this total answers with why
+                Parking::Failed(error) => pending.fail(error),
+            }
+        }
+        // hold this total until every partition it named has been read
+        if pending.is_waiting() {
+            self.pending_totals.insert(key, pending);
+            return None;
+        }
+        pending.answer(meta)
+    }
+
     /// Delete a row from this table
     ///
     /// Deletes only succeed if the row exists. If the partition is not resident
@@ -2190,7 +2268,7 @@ where
             }
         }
         // a read proposes nothing
-        if matches!(query, UnsortedQuery::Get(_) | UnsortedQuery::Exists(_)) {
+        if matches!(query, UnsortedQuery::Get(_) | UnsortedQuery::Exists(_) | UnsortedQuery::Aggregate(_)) {
             return Ok(None);
         }
         // a table that declares no order names its write's key once every member reads a named intent; a
@@ -2200,7 +2278,7 @@ where
             UnsortedQuery::Delete { key, .. } => *key,
             UnsortedQuery::Update(update) => update.partition_key,
             UnsortedQuery::Conditional(conditional) => conditional.partition_key(),
-            UnsortedQuery::Get(_) | UnsortedQuery::Exists(_) => return Ok(None),
+            UnsortedQuery::Get(_) | UnsortedQuery::Exists(_) | UnsortedQuery::Aggregate(_) => return Ok(None),
         };
         let intent = match (form, R::DECLARED_ORDER) {
             (IntentForm::Named(bound), false) => UnsortedIntents::Named {
@@ -2215,7 +2293,7 @@ where
                         conditional: conditional.clone(),
                         bound,
                     },
-                    UnsortedQuery::Get(_) | UnsortedQuery::Exists(_) => return Ok(None),
+                    UnsortedQuery::Get(_) | UnsortedQuery::Exists(_) | UnsortedQuery::Aggregate(_) => return Ok(None),
                 },
             },
             // the plain intents, an update bound where the form bounds it (item 378)
@@ -2242,7 +2320,7 @@ where
                     },
                     _ => UnsortedIntents::Conditional(UnsortedConditionalIntent::of(conditional.clone())),
                 },
-                UnsortedQuery::Get(_) | UnsortedQuery::Exists(_) => return Ok(None),
+                UnsortedQuery::Get(_) | UnsortedQuery::Exists(_) | UnsortedQuery::Aggregate(_) => return Ok(None),
             },
         };
         // archive it once, for every replica's log and state machine

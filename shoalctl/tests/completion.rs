@@ -870,7 +870,7 @@ fn offers_projections_where_the_star_goes() {
     // with nothing typed after SELECT, the star and every projection are on offer
     let tab = typed("SELECT ");
     assert!(tab.completion.is_open());
-    assert_eq!(offered(&tab), vec!["*", "MovieSummary"]);
+    assert_eq!(offered(&tab), vec!["*", "MovieSummary", "COUNT(", "SUM(", "MIN(", "MAX(", "AVG("]);
     // and typing the start of a projection narrows it the way typing a table name does
     let tab = typed("SELECT Movie");
     assert!(tab.completion.is_open());

@@ -35545,6 +35545,64 @@ async fn group_by_several_refused_below_wire_32() -> Result<(), FixtureError> {
     Ok(())
 }
 
+/// A cluster answers no total of a partition before its wire version is activated, asked by a client that checks or by one
+/// that does not, and answers it once it is, by the node that holds the partition and through one that does not
+///
+/// Two nodes at a factor of one, forty notes written, the version below 33 activated: the client refuses a total itself,
+/// and a query for one sent past it is refused `WireVersion` by the node it reaches, on a connection that goes on serving.
+/// Once 33 is activated the same clients' totals are of every note, each client pinned to one node of the two
+/// ([F179](../../docs/src/features/partition-totals.md)).
+#[tokio::test(flavor = "multi_thread")]
+async fn partition_totals_refused_below_wire_33() -> Result<(), FixtureError> {
+    use cluster::schema::NoteAggregate;
+    use shoal::aggregates::{Aggregates, Number};
+    use shoal::shared::protocol::error::ErrorCode;
+    use shoal::shared::protocol::TOTALS_WIRE_VERSION;
+    use shoal::traits::QuerySupport;
+    let mut cluster = Cluster::builder().cluster(2, CoreClaim::Count(1)).start().await?;
+    cluster.wait_voters(0, 2)?;
+    let addrs = [0, 1].map(|node| cluster.node(node).endpoints.client.to_string());
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    for key in 0..40u64 {
+        write_note(&addrs[0], key, &format!("note-{}", key % 4)).await.map_err(ok)?;
+    }
+    let below = TOTALS_WIRE_VERSION - 1;
+    let activated = cluster.node_mut(0).command(&format!("ACTIVATE {below}"))?;
+    assert!(activated["ok"]["version"].is_number(), "{activated}");
+    for node in [0, 1] {
+        wait_activated(&mut cluster, node, below, Duration::from_secs(30))?;
+    }
+    let clients = [pinned(&addrs[0]).await?, pinned(&addrs[1]).await?];
+    let every = || NoteGet::new((0..40).collect());
+    let asked = || Aggregates::new().sum(NoteAggregate::Key);
+    for client in &clients {
+        let refused = client.total(every(), asked()).await;
+        let Err(shoal::Errors::Server { code: ErrorCode::WireVersion, msg, .. }) = &refused else {
+            panic!("a total below its wire version was answered {refused:?}");
+        };
+        assert!(msg.contains(&TOTALS_WIRE_VERSION.to_string()), "{msg}");
+        // a client that checked nothing is refused by the node, before any member is asked for a share
+        let query = TestDbClient::into_total(every().into(), asked().terms()).expect("a total");
+        let mut answers = client.send(client.query().add(query)).await.map_err(ok)?;
+        let answer = answers.next().await.map_err(ok)?.expect("an answer");
+        let code = answer.error().map(|error| error.code.to_native());
+        assert_eq!(code, Some(ErrorCode::WireVersion as u16));
+        // and its connection goes on serving
+        assert_eq!(client.send_one(NoteGet::new(vec![3])).await.map_err(ok)?.kind(), shoal::shared::responses::ResponseActionNames::Get);
+    }
+    // past it the clients that were refused are answered, a node's own shares and the other's in one total
+    activate_newest(&mut cluster)?;
+    for client in &clients {
+        let total = client.total(every(), asked()).await.map_err(ok)?;
+        assert_eq!((total.rows, total.sum(NoteAggregate::Key)), (40, Some(Number::Int((0..40).sum()))));
+        // a partition is held by one node of the two, so one of the clients is answered through a forward
+        for key in 0..40 {
+            assert_eq!(client.total(NoteGet::new(vec![key]), asked()).await.map_err(ok)?.rows, 1, "{key}");
+        }
+    }
+    Ok(())
+}
+
 /// A scan whose tablets' set moves to another member part way reads them on from the copies the move
 /// leaves, every note once, held to the oracle ([F153](../../docs/src/features/cluster-scan-driver.md))
 ///

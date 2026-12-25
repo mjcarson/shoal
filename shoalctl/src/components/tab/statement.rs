@@ -5,7 +5,7 @@
 
 use shoal::client::{ShqlFix, ShqlParseError};
 use shoal::shared::queries::parser::{self, ParsedWrite};
-use shoal::shared::queries::{ShqlList, ShqlOrdered, ShqlScan, ShqlShow};
+use shoal::shared::queries::{ShqlList, ShqlOrdered, ShqlScan, ShqlShow, ShqlTotal};
 use shoal::traits::QuerySupport;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -28,8 +28,11 @@ pub enum Statement<S: QuerySupport> {
     Scan(ShqlScan),
     /// A `SHOW` of a table's largest or busiest partitions ([F177](../../../../docs/src/features/hot-partitions.md))
     Show(ShqlShow),
-    /// A `SELECT`
+    /// A `SELECT` of rows
     Get(S::QueryKinds),
+    /// A `SELECT` of aggregates, answered with a total of the rows it would find
+    /// ([F179](../../../../docs/src/features/partition-totals.md))
+    Total(ShqlTotal<S::QueryKinds>),
     /// A `SOURCE` of a file of statements, which is shoalctl's own and no node's
     Source(PathBuf),
     /// An `IMPORT` of a file's rows, which is shoalctl's own too
@@ -220,6 +223,9 @@ impl<S: QuerySupport> Statement<S> {
         if let Some(set) = Set::parse(query) {
             return set.map(Statement::Set);
         }
+        if parser::is_total(query) {
+            return S::parse_total(query).map(Statement::Total);
+        }
         S::parse(query).map(Statement::Get)
     }
 
@@ -249,6 +255,8 @@ impl<S: QuerySupport> Statement<S> {
         let parsed = Self::parse(of).map_err(|error| within(ShqlParseError { fix: error.fix.filter(taken), ..error }, before, query))?;
         match parsed {
             Statement::Get(bound) | Statement::Write(_, bound) => Ok(Statement::Explain { statement: named.to_owned(), query: bound }),
+            // it is sent where the rows it is of are read
+            Statement::Total(total) => Ok(Statement::Explain { statement: named.to_owned(), query: total.query }),
             Statement::Scan(_) | Statement::List(_) | Statement::Ordered(_) => {
                 refused("EXPLAIN takes a SELECT or a write: a scan reads tablets of every member, which its rows' route pane lists")
             }
@@ -291,7 +299,7 @@ impl<S: QuerySupport> Statement<S> {
         let parsed = Self::parse(of).map_err(|error| within(error, before, query))?;
         let endless = match parsed {
             // a select is answered whole, and an aggregate reads to its end for one total
-            Statement::Get(_) => false,
+            Statement::Get(_) | Statement::Total(_) => false,
             // it is never of more than its limit, named or not
             Statement::Show(_) => false,
             Statement::Scan(scan) => scan.limit.is_none() && scan.aggregate.is_none(),

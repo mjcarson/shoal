@@ -648,6 +648,10 @@ unsorted table's archived one from its index entry, its record never read
 the live rows its index slot keeps
 ([O203](optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot)).
 
+**Total** (of a partition) — What the rows a get names come to: how many, and up to sixteen sums, leasts and greatests, folded on the shards that
+hold them and answered with no row ([F179](../features/partition-totals.md)). Asked by `client.total` or SHQL's `SELECT COUNT(*) ... WHERE <key>`,
+behind wire 33.
+
 **Group** (of an aggregate) — The rows of a scan that have one value for each field its `GROUP BY` names, or none, with
 their count, their terms and their counted columns ([F175](../features/grouped-aggregates.md)). A page answers the groups
 it met, and the client folds those of one *key*, the value or run of values, into one. A **sketch** is the fixed 16 KiB a distinct count is

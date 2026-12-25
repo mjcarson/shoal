@@ -17,8 +17,10 @@ A `SELECT`'s. The writes' is [below](#writes), and so is [`SHOW`'s](#show). `SCA
 [What it does not support](#what-it-does-not-support).
 
 ```
-query      := ws "SELECT" ws1 projection ws1 "FROM" ws1 identifier where [ws limit] [ws ";"] ws eof
+query      := ws "SELECT" ws1 ( projection | aggregates ) ws1 "FROM" ws1 identifier where [ws limit] [ws ";"] ws eof
 projection := "*" | identifier
+aggregates := aggregate { ws "," ws aggregate }        (and then no limit)
+aggregate  := "COUNT" ws "(" ws "*" ws ")" | ( "SUM" | "MIN" | "MAX" | "AVG" ) ws "(" ws identifier ws ")"
 where      := ws1 "WHERE" ws1 condition { ws "AND" ws1 condition }
 condition  := comparison { ws "OR" ws1 comparison }
 comparison := identifier ws ( "=" ws value
@@ -284,7 +286,10 @@ draws. It takes no `WHERE`: `SCAN` counts what a filter keeps.
   they take `GROUP BY <field>[, <field>]..` after the `WHERE`, and `COUNT(a, b)`, `COUNT(DISTINCT f)` and `APPROX_COUNT_DISTINCT(f)`
   beside the rest, of any field whose type fits and with no attribute. ~~`GROUP BY` takes one field~~ `GROUP BY` takes up to six
   fields, each named once, since [F178](../features/group-by-several-fields.md), and `COUNT(a, b)` counts
-  each field by itself, with the rows that have no value for it beside it. There is no `HAVING`, and no `SELECT` aggregates.
+  each field by itself, with the rows that have no value for it beside it. There is no `HAVING`~~, and no `SELECT` aggregates~~.
+  Since [F179](../features/partition-totals.md) a `SELECT` takes `COUNT(*)`, `SUM`, `MIN`, `MAX` and `AVG` too, over the rows its `WHERE`
+  selects, and answers one total: `SELECT COUNT(*) FROM Credit WHERE person = 'x'`. It is bound by `QuerySupport::parse_total` and asked by
+  `total_shql` or `total_text`, never `parse`. It refuses `LIMIT`, `GROUP BY` and any other count by name.
 - ~~**No `INSERT`, `UPDATE`, or `DELETE`.** Writes must be built as typed queries.~~ Each is a statement since
   [F172](../features/shql-writes.md), [above](#writes). A write names one row, and may end with a
   condition ([F173](../features/shql-conditions.md)).

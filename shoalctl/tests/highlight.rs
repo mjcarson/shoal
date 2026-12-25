@@ -232,6 +232,7 @@ fn an_unknown_field_is_in_no_roles_colour() {
     for query in [
         "SCAN Film WHERE bogus = 1",
         "SCAN SUM(bogus) FROM Film",
+        "SELECT SUM(bogus) FROM Film WHERE id = 1",
         "SCAN COUNT(*) FROM Film GROUP BY bogus",
         "SCAN COUNT(*) FROM Film GROUP BY title, bogus",
         "SCAN Reading UNDER bogus = 1",
@@ -382,6 +383,9 @@ fn a_name_spelled_as_a_keyword_is_a_name() {
     assert_eq!(of("SELECT * FROM limit WHERE id = 1", "limit"), Role::Text);
     assert_eq!(of("SCAN Reading WHERE count = 1", "count"), Role::Filter);
     assert_eq!(of("SCAN COUNT(count) FROM Reading", "count"), Role::Filter);
+    // an aggregate is told by its paren in a SELECT too, and is as a scan's is
+    assert_eq!(of("SELECT SUM(score) FROM Film WHERE id = 1", "SUM"), of("SCAN SUM(score) FROM Film", "SUM"));
+    assert_eq!(of("SELECT SUM(score) FROM Film WHERE id = 1", "score"), of("SCAN SUM(score) FROM Film", "score"));
     assert_eq!(of("SELECT * FROM Film WHERE from = 1", "from"), Role::Unknown);
     // a DISTINCT alone in a count is a field of that name
     assert_eq!(of("SCAN COUNT(distinct) FROM Film", "distinct"), Role::Unknown);
@@ -444,6 +448,7 @@ fn a_query_cut_anywhere_is_drawn_whole() {
         "INSERT INTO Film (id, title) VALUES (1, ['é', {'a':1, 'b' : 日}]) IF NOT EXISTS",
         "WATCH 5s SCAN COUNT(DISTINCT title), SUM(score) FROM Film WHERE title >= 'é' GROUP BY title",
         "EXPLAIN SELECT * FROM Film WHERE # = : ::1 é",
+        "SELECT COUNT(*), SUM(é) FROM Film WHERE id = 1",
     ] {
         for (at, _) in query.char_indices() {
             for part in [&query[..at], &query[at..]] {

@@ -16,10 +16,12 @@ pub use unsorted::{intent_row, PersistentUnsortedTable};
 
 use crate::server::messages::{Answer, QueryMetadata};
 use crate::server::stage_profile::StageStamps;
+use crate::shared::aggregates::{AggregateError, Partial};
 use crate::shared::protocol::error::ErrorCode;
 use crate::shared::responses::{GetRows, Response, ResponseAction, ResponseError, RowGroup};
 use crate::shared::row_ref::RowRef;
-use crate::shared::traits::ShoalProjection;
+use crate::shared::totals::{terms_from_bytes, TotalAnswer};
+use crate::shared::traits::{ShoalProjection, ShoalTableSupport};
 use rkyv::Archive;
 use tracing::{event, Level};
 
@@ -336,6 +338,118 @@ impl<R> PendingGet<R> {
             data.truncate(limit);
         }
         data
+    }
+}
+
+/// What a total has come to so far, kept while any partition it names is still being read
+/// ([F179](../../../docs/src/features/partition-totals.md))
+///
+/// A total that waits on a read is replayed for that partition alone, so each partition is folded once whatever
+/// order they are read in, and a sum, a least and a greatest come to the same in any.
+#[derive(Debug)]
+pub(crate) struct PendingTotal {
+    /// The partitions still being read
+    waiting: Vec<u64>,
+    /// What the partitions read so far came to
+    total: Partial,
+    /// Why this total cannot be answered, told once no partition of it is still being read
+    failed: Option<ResponseError>,
+}
+
+impl PendingTotal {
+    /// Start a total of a table's rows, once the table is known to have what it asks
+    ///
+    /// # Arguments
+    ///
+    /// * `terms` - What the total asks, as its query carries it
+    ///
+    /// # Errors
+    ///
+    /// Terms this build does not read, or one over a field the table does not aggregate.
+    pub fn start<R: ShoalTableSupport>(terms: &[u8]) -> Result<Self, ResponseError> {
+        let terms = terms_from_bytes(terms)
+            .map_err(|error| ResponseError::new(ErrorCode::InvalidRequest, format!("this total cannot be read: {error}")))?;
+        // every field is judged before a row is, so a total of no row is refused as one of many is
+        if let Some(term) = terms.iter().find(|term| R::aggregate_kind(term.field).is_none()) {
+            return Err(ResponseError::new(
+                ErrorCode::InvalidRequest,
+                format!("this total asks of field {}, which this table does not aggregate", term.field),
+            ));
+        }
+        Ok(PendingTotal {
+            waiting: Vec::new(),
+            total: Partial::empty(&terms),
+            failed: None,
+        })
+    }
+
+    /// Wait for a partition to be read
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition
+    pub fn wait_for(&mut self, key: u64) {
+        self.waiting.push(key);
+    }
+
+    /// Stop waiting for a partition, which is about to be folded or was found to have no row
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - The partition
+    pub fn arrived(&mut self, key: u64) {
+        self.waiting.retain(|waiting| *waiting != key);
+    }
+
+    /// Whether any partition is still being read
+    pub fn is_waiting(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
+    /// Fail the total, which still waits for the rest of its partitions so that it is answered once
+    ///
+    /// # Arguments
+    ///
+    /// * `error` - Why
+    pub fn fail(&mut self, error: ResponseError) {
+        // the first failure is the one the client is told
+        self.failed.get_or_insert(error);
+    }
+
+    /// Fold a partition's rows into the total
+    ///
+    /// # Arguments
+    ///
+    /// * `fold` - What folds them
+    pub fn fold(&mut self, fold: impl FnOnce(&mut Partial) -> Result<(), AggregateError>) {
+        // nothing more is worth reading of a total that has failed
+        if self.failed.is_some() {
+            return;
+        }
+        if let Err(error) = fold(&mut self.total) {
+            self.fail(ResponseError::new(
+                ErrorCode::InvalidRequest,
+                format!("this total could not be folded: {error}"),
+            ));
+        }
+    }
+
+    /// Answer the total's query, with why it failed if it did
+    ///
+    /// # Arguments
+    ///
+    /// * `meta` - The metadata of the query
+    pub fn answer<P>(self, meta: QueryMetadata) -> Option<(Uuid, Uuid, StageStamps, Response<P>)> {
+        if let Some(error) = self.failed {
+            return refuse(meta, error);
+        }
+        let response = Response {
+            id: meta.id,
+            index: meta.index,
+            data: ResponseAction::Total(Box::new(TotalAnswer::of(&self.total))),
+            end: meta.end,
+        };
+        Some((meta.client, meta.id, meta.stamps, response))
     }
 }
 

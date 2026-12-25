@@ -329,10 +329,39 @@ async fn a_filter_value_is_counted() {
         // it is an aggregate, so no row is read to be counted here
         assert!(DrillDbClient::parse_scan(query).is_ok_and(|scan| scan.aggregate.is_some()));
     }
-    // a partition is named by no WHERE of a scan
-    let mut app = over("Film", &FILM, &ALIEN, "id").await;
+    // a field with no role names nothing to count
+    let mut app = over("Film", &FILM, &ALIEN, "runtime").await;
     keys(&mut app, "fc");
-    assert_eq!(refused(&app), "'id' has role partition: only a filter field's value can be counted by");
+    assert_eq!(refused(&app), "'runtime' has no role: only a filter or a partition field's value can be counted by");
+}
+
+/// A partition key's value has its partition's rows counted where they lie, a key of several fields named whole from any of
+/// them ([F179](../../docs/src/features/partition-totals.md))
+#[tokio::test]
+async fn a_partition_is_counted() {
+    let shelf: (&[&str], &[&str]) = (&["item", "aisle", "warehouse"], &["\"bolts\"", "4", "\"O'Hare\""]);
+    let whole = "SELECT COUNT(*) FROM Shelf WHERE warehouse = 'O''Hare' AND aisle = 4";
+    for (table, headers, row, on, query) in [
+        ("Film", &FILM[..], &ALIEN[..], "id", "SELECT COUNT(*) FROM Film WHERE id = 348"),
+        ("Credit", &["person", "year"], &["\"a\"", "1"], "person", "SELECT COUNT(*) FROM Credit WHERE person = 'a'"),
+        ("Shelf", shelf.0, shelf.1, "warehouse", whole),
+        ("Shelf", shelf.0, shelf.1, "aisle", whole),
+    ] {
+        let mut app = over(table, headers, row, on).await;
+        keys(&mut app, "fc");
+        ran(&app, query, table);
+        // it is a total and no read of the partition's rows
+        assert!(DrillDbClient::parse_total(query).is_ok(), "{query}");
+        assert!(DrillDbClient::parse(query).is_err(), "{query}");
+        // its answer is drawn as the one row it is, under what the statement asked
+        app.tabs.tabs[1].show_total(vec!["12".to_owned()], 12, true);
+        let screen = drawn(&mut app, 120, 24).join("\n");
+        assert!(screen.contains("COUNT(*)") && screen.contains("12"), "{screen}");
+    }
+    // a key the answer shows in part names no partition
+    let mut app = over("Shelf", &["item", "aisle"], &["\"bolts\"", "4"], "aisle").await;
+    keys(&mut app, "fc");
+    assert!(refused(&app).contains("does not show 'warehouse'"));
 }
 
 /// A field's values are counted by the nodes over its whole table, in a tab of its own whose histogram is up, and a field
@@ -479,15 +508,15 @@ async fn a_declared_orders_row_is_read_on_from() {
 async fn an_action_that_does_not_fit_is_not_offered() {
     let (credit, reading) = (["person", "year"], ["site", "sensor", "day", "level"]);
     let cells: [(&str, &[&str], &[&str], &str, &str); 10] = [
-        ("Film", &FILM, &ALIEN, "id", "hp"),
+        ("Film", &FILM, &ALIEN, "id", "chp"),
         ("Film", &FILM, &ALIEN, "genres", "fc"),
         ("Film", &FILM, &ALIEN, "title", "fch"),
         ("Film", &FILM, &ALIEN, "runtime", "h"),
-        ("Credit", &credit, &["\"a\"", "1"], "person", "hp"),
+        ("Credit", &credit, &["\"a\"", "1"], "person", "chp"),
         ("Credit", &credit, &["\"a\"", "1"], "year", "hn"),
         ("Showing", &["cinema", "day", "screen"], &["\"a\"", "1", "2"], "day", "h"),
-        ("Reading", &reading, &["\"a\"", "1", "2", "3"], "site", "hpo"),
-        ("Reading", &reading, &["\"a\"", "1", "2", "3"], "day", "hpo"),
+        ("Reading", &reading, &["\"a\"", "1", "2", "3"], "site", "chpo"),
+        ("Reading", &reading, &["\"a\"", "1", "2", "3"], "day", "chpo"),
         ("Reading", &reading, &["\"a\"", "1", "2", "3"], "level", "h"),
     ];
     for (table, headers, row, on, fits) in cells {

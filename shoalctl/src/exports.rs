@@ -28,9 +28,9 @@ use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 use crate::AppEvent;
-use crate::components::{Statement, Written, read_debug};
+use crate::components::{Statement, Written, read_debug, refusal};
 use crate::downloads::temporary;
-use crate::reads::{ROWS_AT_ONCE, RowSink, read_get, read_pages};
+use crate::reads::{ROWS_AT_ONCE, RowSink, read_get, read_pages, read_total};
 use crate::session::Session;
 use crate::tasks;
 use crate::transfers::{Origin, Progress, Started, Stop, Transfers, Way};
@@ -484,6 +484,10 @@ where
             // one that finds nothing leaves the file it would have replaced as it was
             let (_, rows) = read_get(&session, query).await?.ok_or("run again, it found no row")?;
             sink.rows(&rows).await?;
+        }
+        Source::Again(Statement::Total(total)) => {
+            let (row, _) = read_total(&session, total).await.map_err(|error| refusal(&error))?;
+            sink.rows(&[row]).await?;
         }
         Source::Again(statement) => read_pages(&session, statement, &mut sink).await?,
     }

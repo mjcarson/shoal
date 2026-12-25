@@ -89,8 +89,8 @@ fn place(expecting: &Expecting, word: &str, next: Option<&Token>) -> Place {
             Place::Word
         }
         Expecting::Scan(Scan::Argument { .. }) => Place::Field,
-        // a scan's first name is an aggregate's if a paren follows it, and its table's if not
-        Expecting::Scan(Scan::Source) if next == Some(&Token::OpenParen) => Place::Function,
+        // a statement's first name is an aggregate's if a paren follows it, and a table's or a projection's if not
+        Expecting::Star | Expecting::Scan(Scan::Source) if next == Some(&Token::OpenParen) => Place::Function,
         Expecting::Scan(Scan::Aggregate) => Place::Function,
         Expecting::Star
         | Expecting::Table

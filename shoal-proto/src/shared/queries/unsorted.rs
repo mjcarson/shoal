@@ -9,7 +9,9 @@ use rkyv::{Archive, Deserialize, Serialize};
 use uuid::Uuid;
 
 use super::WriteCondition;
+use crate::shared::aggregates::AggregateTerm;
 use crate::shared::key_names::KeyEncodings;
+use crate::shared::totals::terms_as_bytes;
 use crate::shared::traits::{RkyvSupport, ShoalTableSupport, ShoalUnsortedTable};
 
 /// The different types of queries for a single datatype
@@ -37,9 +39,40 @@ pub enum UnsortedQuery<T: ShoalUnsortedTable + std::fmt::Debug + RkyvSupport> {
     /// Appended rather than inserted, since rkyv derives this enum's wire representation from
     /// its order ([F68](../../../../docs/src/features/conditional-writes.md)).
     Conditional(UnsortedConditional<T>),
+    /// Fold the rows a get would answer with into totals, and answer with those alone
+    ///
+    /// Appended for the reason a conditional write is, and behind a box so no other query's archive is larger
+    /// for it ([F179](../../../../docs/src/features/partition-totals.md)).
+    Aggregate(Box<UnsortedAggregate<T>>),
 }
 
 impl<T: ShoalUnsortedTable + std::fmt::Debug> UnsortedQuery<T> {
+    /// The query for the totals of the rows this get would answer with
+    /// ([F179](../../../../docs/src/features/partition-totals.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `terms` - What is asked of them beside how many there are
+    ///
+    /// # Errors
+    ///
+    /// Why it has none: it is no get, or it asks for some of its rows alone.
+    pub fn into_total(self, terms: &[AggregateTerm]) -> Result<Self, &'static str> {
+        let UnsortedQuery::Get(mut get) = self else {
+            return Err("only a get's rows have totals");
+        };
+        // a limit cuts rows, and a total hands none out
+        if get.limit.is_some() {
+            return Err("a total takes no limit: it is of every row its keys and filters keep");
+        }
+        // no row is answered with, so which of its fields were asked for says nothing
+        get.projection = T::Projection::default();
+        Ok(UnsortedQuery::Aggregate(Box::new(UnsortedAggregate {
+            get,
+            terms: terms_as_bytes(terms),
+        })))
+    }
+
     /// Get the subset of each rows fields this query asked to be answered with
     ///
     /// Only a get returns rows, so every other query answers with the whole row it would have
@@ -83,6 +116,7 @@ impl<T: ShoalUnsortedTable + std::fmt::Debug> UnsortedQuery<T> {
         // only a get returns rows whose order this could describe
         match self {
             UnsortedQuery::Get(get) => &get.partition_keys,
+            // a total's shares fold to the same whatever order they are in
             _ => &[],
         }
     }
@@ -96,6 +130,7 @@ impl<T: ShoalUnsortedTable + std::fmt::Debug> UnsortedQuery<T> {
         // a get names several, every other query the one it changes or checks
         match self {
             UnsortedQuery::Get(get) => &get.partition_keys,
+            UnsortedQuery::Aggregate(total) => &total.get.partition_keys,
             UnsortedQuery::Exists(exists) => std::slice::from_ref(&exists.partition_key),
             UnsortedQuery::Insert { key, .. } | UnsortedQuery::Delete { key, .. } => {
                 std::slice::from_ref(key)
@@ -124,6 +159,10 @@ impl<T: ShoalUnsortedTable + std::fmt::Debug> UnsortedQuery<T> {
             UnsortedQuery::Insert { .. } => return None,
             UnsortedQuery::Get(get) => {
                 return (!get.names.covers(&get.partition_keys)).then_some(OrderEntryError::KeyUnnamed)
+            }
+            UnsortedQuery::Aggregate(total) => {
+                let get = &total.get;
+                return (!get.names.covers(&get.partition_keys)).then_some(OrderEntryError::KeyUnnamed);
             }
             UnsortedQuery::Exists(exists) => (&exists.names, exists.partition_key, false),
             UnsortedQuery::Delete { key, names } => (names, *key, true),
@@ -259,6 +298,16 @@ impl<R: ShoalUnsortedTable> UnsortedGet<R> {
             None => false,
         }
     }
+}
+
+/// A query for the totals of the rows a get would answer with
+/// ([F179](../../../../docs/src/features/partition-totals.md))
+#[derive(Debug, Archive, Serialize, Deserialize, Clone)]
+pub struct UnsortedAggregate<R: ShoalUnsortedTable> {
+    /// The get whose rows are folded, which has no limit and no projection
+    pub get: UnsortedGet<R>,
+    /// What is folded of them beside their count, as [`terms_as_bytes`] writes it
+    pub terms: Vec<u8>,
 }
 
 /// An exists query to check if data exists

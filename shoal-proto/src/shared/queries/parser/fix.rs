@@ -6,7 +6,7 @@
 
 use winnow::prelude::*;
 
-use super::{is_ident_continue, select_from, ws, ColumnInfo, FieldRole, ParsedAggregate, Span};
+use super::{is_ident_continue, is_total, select_from, ws, ColumnInfo, FieldRole, ParsedAggregate, Span};
 use crate::client::{ShqlFix, ShqlParseError};
 use crate::shared::traits::{QuerySupport, TableSchemaSupport};
 
@@ -153,7 +153,8 @@ pub fn rename_column<T: TableSchemaSupport>(name: &str, span: Span, usable: impl
 /// Offer the `SCAN` of its filters with the refusal of a `SELECT` that names no partition key
 ///
 /// It is offered only where the binder takes it, so never for a `SELECT` that names a key, a range or a table no scan reaches, or that is
-/// wrong in another way too. Nor is it for one that names a projection, since a `SCAN` answers whole rows.
+/// wrong in another way too. Nor is it for one that names a projection, since a `SCAN` answers whole rows. One of aggregates is
+/// offered the `SCAN` of the same ones.
 ///
 /// # Arguments
 ///
@@ -168,6 +169,12 @@ pub fn offer_scan<S: QuerySupport>(error: ShqlParseError, query: &str) -> ShqlPa
     let mut parsable = query;
     let _ = ws.parse_next(&mut parsable);
     let start = query.len() - parsable.len();
+    // a scan's aggregates are written as a SELECT's are, so its first word alone is another (F179)
+    if is_total(query) {
+        let fix = ShqlFix::new(start, start + "SELECT".len(), "SCAN".to_owned());
+        let taken = fix.apply(query).is_some_and(|scan| S::parse_scan(&scan).is_ok());
+        return error.with_fix(taken.then_some(fix));
+    }
     // only a `SELECT *` asks for what a scan answers
     let Ok((None, table)) = select_from.parse_next(&mut parsable) else {
         return error;

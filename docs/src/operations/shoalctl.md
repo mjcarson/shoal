@@ -932,7 +932,7 @@ And these ask [the query a value implies](#from-a-value-to-a-query), in a tab of
 | Vim | Plain | Action |
 | --- | --- | --- |
 | `f f` | `Space f f` | Scan for the rows with this value of a filter field |
-| `f c` | `Space f c` | Count the rows with this value of a filter field |
+| `f c` | `Space f c` | Count the rows with this value of a filter field, or those of this partition |
 | `f h` | `Space f h` | Count the table's rows by this field's values, as [a histogram](#a-columns-histogram) |
 | `f p` | `Space f p` | Read the partition with this key |
 | `f n` | `Space f n` | Read the partition's rows after this one |
@@ -1357,6 +1357,7 @@ What is offered depends on where the cursor sits in the grammar:
 | After `SCAN` | Every table, then `COUNT(`, `SUM(`, `MIN(`, `MAX(`, `AVG(` and `APPROX_COUNT_DISTINCT(` |
 | Inside `SUM(`, `MIN(`, `MAX(` or `AVG(` | The aggregate fields of the table a `FROM` further on names, and until one does every table's, each saying whose it is |
 | Inside `COUNT(` | `*`, `DISTINCT` and every field; after `DISTINCT`, and inside `APPROX_COUNT_DISTINCT(`, the fields that can be a key |
+| Inside a `SELECT`'s aggregate | `*` for `COUNT(`, and the aggregate fields for the rest; then a `WHERE` as any `SELECT`'s, and no `LIMIT` |
 | After an aggregate | `FROM`, or `,` and another; then the tables the binder takes those aggregates of, or every table where it takes none |
 | After a `SCAN`'s table | `WHERE`, `LIMIT`, and `UNDER` where the table declares an order; after an aggregate's, `WHERE` and `GROUP BY` |
 | In a `SCAN`'s `WHERE` | The filter fields not yet named, and only the same one after `OR` |
@@ -2208,6 +2209,7 @@ long count looked like a hang.~~ Since 2026-12-23 the total is drawn again at ea
 ```
 
 - **A key writes a count**: [`Ctrl-t`](#the-schemas-sidebar) on a table in the sidebar, and [`f c`](#from-a-value-to-a-query) on a filter value.
+  `f c` on a partition key writes a `SELECT`, whose total is one answer and is drawn once.
 - **The line under the total says how much it is of**: `running total` until the table is read, then `final total`. It is
   `partial total, cancelled` after `Ctrl-c`, and `partial total, refused:` with the refusal's name if a page was refused, the total got to left up.
 - **The line below is [a scan's](#paging-a-scan)**~~, with how long pages have been read for as well~~, whose time every scan has since 2026-12-24. Its rows are those counted, so with a
@@ -2484,6 +2486,7 @@ the overlay lists the queries that this cell can be asked. For a row of `Credit`
 | --- | --- | --- |
 | `f f` | a filter field | `SCAN Credit WHERE job = 'Director'` |
 | `f c` | a filter field | `SCAN COUNT(*) FROM Credit WHERE job = 'Director'` |
+| `f c` | the partition key | `SELECT COUNT(*) FROM Credit WHERE person = 'Peter O''Toole'` |
 | `f h` | any field that [can be grouped by](../features/grouped-aggregates.md) | `SCAN COUNT(*) FROM Credit GROUP BY job` |
 | `f h` | several columns selected | `SCAN COUNT(*) FROM Credit GROUP BY title, job` |
 | `f p` | the partition key | `SELECT * FROM Credit WHERE person = 'Peter O''Toole'` |
@@ -2496,6 +2499,8 @@ the overlay lists the queries that this cell can be asked. For a row of `Credit`
   edited into a `SUM` or any other aggregate. How many of the rows already loaded have a value is
   [a selected column's summary](#a-selected-columns-summary). A partition's rows cannot be counted so yet, since aggregates
   [fold scans alone](../appendix/todos.md#a-partitions-totals-folded-on-its-shard).
+- **`f c` on a partition field counts its partition** ([F179](../features/partition-totals.md)), every field of its key named as `f p` names them, on the
+  shard that holds it. It does so where the field is a filter too.
 - **`f h` names no value**, so it is asked of a field whatever its role and whatever the cell holds. Its tab opens with
   [the histogram](#a-columns-histogram) up beside the groups, over the whole table: a `WHERE` of the statement the row came from
   is not carried over. A list, a map or an enum of the schema's own is refused by name.
@@ -2834,7 +2839,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 13, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `hints.rs`, 10, `schema_hint.rs`, 8, `highlight.rs`, 9, `diagnosis.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 12, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 27, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `hints.rs`, 10, `schema_hint.rs`, 8, `highlight.rs`, 9, `diagnosis.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 13, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 27, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes

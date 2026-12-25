@@ -1241,6 +1241,36 @@ fn an_aggregate_list_that_cannot_be_read_says_where() {
     assert!(message.contains("at most 64"), "{message}");
 }
 
+/// A SELECT names aggregates in its projection's place, and one of rows is read as it was
+/// ([F179](../../../../../docs/src/features/partition-totals.md))
+#[test]
+fn a_select_names_its_aggregates_before_from() {
+    let parsed = ParsedSelect::new("select count(*), SUM(revenue), avg( runtime ) FROM Movie WHERE id = 3 AND year > 1979;").unwrap();
+    let headings: Vec<String> = parsed.aggregates.iter().map(ParsedAggregate::heading).collect();
+    assert_eq!(headings, ["COUNT(*)", "SUM(revenue)", "AVG(runtime)"]);
+    assert_eq!((parsed.table_name.as_str(), parsed.conditions.len()), ("Movie", 2));
+    assert!(parsed.projection.is_none() && parsed.limit.is_none());
+    // a projection called what a function is is a projection
+    for query in ["SELECT * FROM Movie WHERE id = 3", "SELECT Count FROM Movie WHERE id = 3"] {
+        assert!(ParsedSelect::new(query).unwrap().aggregates.is_empty() && !is_total(query), "{query}");
+    }
+    for query in ["SELECT COUNT(*) FROM Movie WHERE id = 3", " select sum (x", "SELECT MEDIAN(x)"] {
+        assert!(is_total(query), "{query}");
+    }
+    assert!(!is_total("SCAN COUNT(*) FROM Movie") && !is_total("SELECT"));
+    // what it takes none of is said by its name
+    for (statement, says) in [
+        ("SELECT COUNT(*) FROM Movie WHERE id = 3 LIMIT 4", "LIMIT"),
+        ("SELECT COUNT(*) FROM Movie WHERE id = 3 GROUP BY year", "GROUP BY"),
+        ("SELECT SUM(*) FROM Movie WHERE id = 3", "SUM takes a field"),
+        ("SELECT MEDIAN(x) FROM Movie WHERE id = 3", "is not COUNT"),
+        ("SELECT COUNT(*), FROM Movie WHERE id = 3", "FROM is not COUNT"),
+    ] {
+        let message = ParsedSelect::new(statement).unwrap_err().to_string();
+        assert!(message.contains(says), "{statement:?} said {message:?}");
+    }
+}
+
 /// A `LIST` names its bucket and an optional limit, whatever the keywords' case, and anything else is
 /// refused where it starts ([F160](../../../../../docs/src/features/shql-list.md))
 #[test]

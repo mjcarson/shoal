@@ -78,6 +78,10 @@ fn a_script_writes_and_reads_a_node() {
     let ran = tui(home.path(), &addr, &["-e", "SELECT * FROM Movie WHERE id = 7", "--format", "ndjson"]);
     let row: serde_json::Value = serde_json::from_slice(&ran.stdout).expect("one object");
     assert_eq!((&row["title"], &row["overview"]), (&"Heist; 7".into(), &"it's -- one".into()));
+    // a total of some by their keys, of those that are there (F179)
+    let ran = tui(home.path(), &addr, &["-e", "SELECT COUNT(*), SUM(vote_count) FROM Movie WHERE id IN (7, 8, 9, 100000)"]);
+    assert!(ran.status.success(), "{}", text(&ran.stderr));
+    assert_eq!(text(&ran.stdout), "COUNT(*),SUM(vote_count)\n3,24\n");
     let ran = tui(home.path(), &addr, &["-e", "SCAN Movie"]);
     assert!(ran.status.success(), "{}", text(&ran.stderr));
     let mut ids: Vec<u64> = csv::Reader::from_reader(&ran.stdout[..])

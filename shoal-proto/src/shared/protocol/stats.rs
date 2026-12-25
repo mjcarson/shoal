@@ -49,7 +49,8 @@ pub const WRITE_OPS: [&str; 3] = ["insert", "update", "delete"];
 #[must_use]
 pub fn query_op_index(kind: &ResponseActionNames) -> usize {
     match kind {
-        ResponseActionNames::Get => 0,
+        // a partition's totals are read as its rows are, and are counted with them (F179)
+        ResponseActionNames::Get | ResponseActionNames::Total => 0,
         ResponseActionNames::Exists => 1,
         ResponseActionNames::Insert => 2,
         ResponseActionNames::Update => 3,

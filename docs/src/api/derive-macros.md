@@ -295,6 +295,13 @@ let groups = client
 Each `.by` adds a field, up to six, and a group is then of each run of their values
 ([F178](../features/group-by-several-fields.md)).
 
+The same `Aggregates` over a table's `{Row}Get` total the rows that get would answer with, and send none
+([F179](../features/partition-totals.md)):
+
+```rust
+let total = client.total(MovieGet::new(vec![1999]), Aggregates::new().sum(MovieAggregate::Revenue)).await?;
+```
+
 Whether a field's type is a key is asked of the compiler at the concrete type, so an alias works, and a field whose type
 is none compiles and is refused by name where it is grouped by. A type of a schema's own named `{Row}Group` collides with it.
 

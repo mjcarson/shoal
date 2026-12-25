@@ -102,7 +102,7 @@ use crate::{
             stats::query_op_index,
             stream::{self, Hold, Inbound, Step},
             trace::{TraceContext, TRACE_CONTEXT_LEN},
-            Flags, Header, MessageType, ProtocolError, HELD_WIRE_VERSION,
+            Flags, Header, MessageType, ProtocolError, HELD_WIRE_VERSION, TOTALS_WIRE_VERSION,
         },
         queries::{ArchivedQueries, Queries},
         responses::ResponseActionNames,
@@ -5138,6 +5138,24 @@ where
                     "this query names no partition key, so it reads nothing: a table is read whole only by a scan".to_owned(),
                 );
                 refused_reads.push((table, index, end, query_span, stamps, error));
+                continue;
+            }
+            // a total is refused by name until the cluster has activated the wire version every member reads
+            // one at: a build before it ends the connection of a forward it cannot read
+            // ([F179](../../../docs/src/features/partition-totals.md))
+            let action = <<D::ClientType as QuerySupport>::QueryKinds as ArchivedShardRouting>::archived_action(kind);
+            let activated = self.map.get().activated_wire;
+            if action == ResponseActionNames::Total && self.local.is_some() && activated < TOTALS_WIRE_VERSION {
+                let error = crate::shared::responses::ResponseError::new(
+                    ErrorCode::WireVersion,
+                    format!(
+                        "a partition's totals need wire version {TOTALS_WIRE_VERSION} activated, and this cluster has \
+                         activated {activated}"
+                    ),
+                );
+                refused_reads.push((table, index, end, query_span, stamps, error));
+                // nothing of it is sent
+                found.clear();
                 continue;
             }
             // a query answered by one shard alone is replied to directly, so only a
