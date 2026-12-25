@@ -231,6 +231,7 @@ fn an_unknown_field_is_in_no_roles_colour() {
     // in every place a field is named
     for query in [
         "SCAN Film WHERE bogus = 1",
+        "SCAN Film WHERE bogus IS NULL",
         "SCAN SUM(bogus) FROM Film",
         "SELECT SUM(bogus) FROM Film WHERE id = 1",
         "SCAN COUNT(*) FROM Film GROUP BY bogus",
@@ -260,10 +261,24 @@ fn an_unknown_field_is_in_no_roles_colour() {
 #[test]
 fn every_statement_is_coloured() {
     use Role::{Filter, Keyword, PartitionKey, SortKey, Text, Value};
-    let cases: [(&str, &[(&str, Role)]); 13] = [
+    let cases: [(&str, &[(&str, Role)]); 14] = [
         ("SCAN Film WHERE watched = true", &[("SCAN", Keyword), ("Film", Text), ("WHERE", Keyword), ("watched", Filter), ("true", Value)]),
         // a scan names no field by its key, so a key is a field of no role there
         ("SCAN Film WHERE id = 1", &[("SCAN", Keyword), ("Film", Text), ("WHERE", Keyword), ("id", Text), ("1", Value)]),
+        // a test of a field that is no filter, whose `NULL` is a word and no value
+        (
+            "SCAN Film WHERE note IS NOT NULL AND watched = true",
+            &[
+                ("WHERE", Keyword),
+                ("note", Text),
+                ("IS", Keyword),
+                ("NOT", Keyword),
+                ("NULL", Keyword),
+                ("AND", Keyword),
+                ("watched", Filter),
+                ("true", Value),
+            ],
+        ),
         (
             "scan count(distinct title), SUM(score) from Film group by title",
             &[

@@ -131,6 +131,8 @@ const GOOD: &[&str] = &[
     "SCAN Film WHERE watched = false LIMIT 5",
     "SCAN COUNT(*), AVG(score) FROM Film WHERE title = 'x' GROUP BY watched",
     "SCAN COUNT(*) FROM Film GROUP BY watched, title",
+    "SCAN Film WHERE note IS NULL AND watched = true LIMIT 5",
+    "scan count(*) from Seat where taken_by is not null group by row;",
     "SELECT COUNT(*) FROM Film WHERE id = 1",
     "select count(*), sum(score), avg(score) from Film where id = 1 or id = 2 and title = 'a';",
     "SELECT COUNT(*) FROM Seat WHERE cinema = 1 AND screen = 2 AND row = 'a' AND number = 3",
@@ -198,6 +200,9 @@ fn a_mistake_is_marked_where_it_is() {
         ("SELECT COUNT(*) FROM Flim WHERE id = 1", "Flim"),
         ("SCAN Flim UNDER sensor = 1", "Flim"),
         ("UPDATE Flim SET title = 'a' WHERE id = 1", "Flim"),
+        // a field tested for a value it always has, and one tested where only a scan does
+        ("SCAN Film WHERE title IS NULL", "title"),
+        ("SELECT * FROM Film WHERE id = 1 AND note IS NOT NULL", "note"),
         ("LIST Psoters", "Psoters"),
         ("SHOW LARGEST PARTITIONS OF Flim LIMIT 5", "Flim"),
         ("SHOW LARGEST PARTITIONS OF Film OVER 5s", "OVER"),

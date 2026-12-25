@@ -611,6 +611,66 @@ fn a_scan_struct_carries_a_gets_filter_and_projection() {
     assert_eq!(MovieByKeywordScan::new().limit(3).limit, Some(3));
 }
 
+/// A scan's null tests are written past its table's spec, where a build that knows none refuses the page by name, and
+/// a scan with none is written as it always was ([F180](../../docs/src/features/null-tests.md))
+///
+/// [`ScanSpec::read`](shoal::shared::queries::ScanSpec::read) is what a build before them reads a page's spec by.
+#[test]
+fn a_scans_null_tests_are_refused_by_a_build_that_knows_none() {
+    use shoal::shared::queries::{NullTests, ScanSpec};
+    use shoal::shared::traits::QuerySupport;
+    use shoal_client_check::{
+        ColumnCheckDbClient, FilmGroup, FilmScan, Screening, ScreeningFilter, ScreeningGroup, ScreeningScan, Seat, SeatGroup, SeatScan,
+        WriteCheckDbClient,
+    };
+    // a scan with none is its archived spec and nothing else
+    let plain = ScreeningScan::new();
+    let archive = RkyvSupport::serialize(&plain.spec()).expect("a spec archives").to_vec();
+    assert!(plain.is_plain());
+    assert_eq!(plain.spec_bytes().unwrap(), archive);
+    assert!(!NullTests::carried(&archive));
+    // with some, beside a filter or not, the page is no spec of its table's to a build that knows none
+    let filter = || ScreeningFilter { subtitle: Some(vec![Some("Extended".to_owned())]), ..Default::default() };
+    for scan in [
+        ScreeningScan::new().is_null(ScreeningGroup::Ended),
+        ScreeningScan::new().is_not_null(ScreeningGroup::Ended).is_null(ScreeningGroup::Subtitle),
+        ScreeningScan::new().filters(filter()).is_not_null(ScreeningGroup::Ended),
+    ] {
+        assert!(!scan.is_plain());
+        let bytes = scan.spec_bytes().expect("its spec");
+        assert_eq!(
+            ScanSpec::<Screening>::read(&bytes).err(),
+            Some("a scan's spec is not its table's filter and projection")
+        );
+        // and to this one it is that spec and those tests
+        let (archive, nulls) = NullTests::split(&bytes).expect("its tests");
+        assert_eq!(nulls, scan.nulls);
+        let read = ScanSpec::<Screening>::read(archive).expect("its spec alone");
+        assert_eq!(read.filters.is_some(), scan.filters.is_some());
+    }
+    let seat = SeatScan::new().is_null(SeatGroup::TakenBy).spec_bytes().expect("its spec");
+    assert!(ScanSpec::<Seat>::read(&seat).is_err());
+    // a statement writes what the typed scan does, of a field with a role or with none
+    let spec = |query: &str| WriteCheckDbClient::parse_scan(query).unwrap_or_else(|error| panic!("{query}: {error}")).spec;
+    let film = FilmScan::new().is_not_null(FilmGroup::Tagline).is_null(FilmGroup::Note);
+    assert_eq!(spec("SCAN Film WHERE tagline IS NOT NULL AND note IS NULL"), film.spec_bytes().unwrap());
+    assert_eq!(spec("SCAN Seat WHERE taken_by IS NULL"), seat);
+    // a field that is never without a value is refused by name either way
+    let why = ScreeningScan::new().is_null(ScreeningGroup::Note).spec_bytes().expect_err("it is refused");
+    assert!(why.contains("'note' always has a value"), "{why}");
+    let twice = ScreeningScan::new().is_null(ScreeningGroup::Ended).is_null(ScreeningGroup::Ended);
+    assert!(twice.spec_bytes().expect_err("it is refused").contains("'ended' for a value twice"));
+    let said = |query: &str| ColumnCheckDbClient::parse_scan(query).expect_err(query);
+    let error = said("SCAN Screening WHERE cinema IS NOT NULL");
+    assert!(error.message.contains("'cinema' always has a value"), "{}", error.message);
+    assert!(error.message.contains(r#"["subtitle", "ended"]"#), "{}", error.message);
+    // and a misspelt one is offered the nearest that may be tested
+    let query = "SCAN Screening WHERE endde IS NULL";
+    let error = said(query);
+    assert!(error.message.contains("no field 'endde'"), "{}", error.message);
+    assert_eq!(error.fix.and_then(|fix| fix.apply(query)).as_deref(), Some("SCAN Screening WHERE ended IS NULL"));
+}
+
 /// A client reads a scan's answer in rows, the rows a get's answer carries, with no engine linked
 ///
 /// The reader is `shoal-proto`'s alone ([F143](../../docs/src/features/scan-rows.md)): chunks of

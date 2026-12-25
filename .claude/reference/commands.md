@@ -2273,6 +2273,14 @@ cargo test -p shoal --test partition_totals
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 partition_totals_refused_below_wire_33
 cargo test -p shoalctl --test drill a_partition_is_counted
 cargo test -p tmdb-dataset --test shoalctl_partitions --test shoalctl_scripts --test shoalctl_exports
+# a scan's null tests (F180): the trailer's bytes, the statement and its completion; rows, counts, sums and groups held to the test's
+# own arithmetic; an older build's check refusing one; wire 34's gate; shoalctl's f f and f c on an empty cell
+cargo test -p shoal-proto --lib -- nulls null_test
+cargo test -p shoal --test scan_nulls
+cargo test -p shoal-client-check --test client_half a_scans_null_tests_are_refused_by_a_build_that_knows_none
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 null_tests_refused_below_wire_34
+cargo test -p shoalctl --test drill an_empty_cell_is_tested_for_no_value
+cargo test -p shoalctl --test completion_statements a_scan_offers_null_tests_of_optional_fields
 # what a cluster is running, listed and stopped (F176): the board of scans and the bundle a stop takes in shoal-core; a standalone
 # node's scans and split reads stopped from another client; a scan of three members stopped on all, and wire 30's gate; shoalctl's
 # tab over a stub node, and one shoalctl's scan stopped from another's. a dropped client's scan connection closes (Resolved #510)

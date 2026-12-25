@@ -775,6 +775,17 @@ pub trait Emptied<T: Archive> {
     ///
     /// * `archived` - The archived field
     fn is_filled(&self, archived: &T::Archived) -> bool;
+
+    /// Whether a resident row has a value for the field
+    /// ([F180](../../../../docs/src/features/null-tests.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - The field
+    fn is_filled_native(&self, field: &T) -> bool;
+
+    /// Whether a row may have no value for the field, as any may for an optional one
+    fn is_optional(&self) -> bool;
 }
 
 impl<T: Archive> Emptied<Option<T>> for Probe<Option<T>> {
@@ -786,6 +797,20 @@ impl<T: Archive> Emptied<Option<T>> for Probe<Option<T>> {
     fn is_filled(&self, archived: &<Option<T> as Archive>::Archived) -> bool {
         archived.is_some()
     }
+
+    /// Whether the option holds a value
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - The option
+    fn is_filled_native(&self, field: &Option<T>) -> bool {
+        field.is_some()
+    }
+
+    /// An option may be empty
+    fn is_optional(&self) -> bool {
+        true
+    }
 }
 
 /// What a probe answers of any other field, which every row has a value for
@@ -796,6 +821,16 @@ pub trait Filled<T: Archive> {
     ///
     /// * `archived` - The archived field
     fn is_filled(&self, archived: &T::Archived) -> bool;
+
+    /// Whether a resident row has a value for the field: always
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - The field
+    fn is_filled_native(&self, field: &T) -> bool;
+
+    /// Whether a row may have no value for the field: never
+    fn is_optional(&self) -> bool;
 }
 
 impl<T: Archive> Filled<T> for &Probe<T> {
@@ -806,5 +841,19 @@ impl<T: Archive> Filled<T> for &Probe<T> {
     /// * `_archived` - The archived field
     fn is_filled(&self, _archived: &T::Archived) -> bool {
         true
+    }
+
+    /// Every row has one
+    ///
+    /// # Arguments
+    ///
+    /// * `_field` - The field
+    fn is_filled_native(&self, _field: &T) -> bool {
+        true
+    }
+
+    /// No row is without one
+    fn is_optional(&self) -> bool {
+        false
     }
 }

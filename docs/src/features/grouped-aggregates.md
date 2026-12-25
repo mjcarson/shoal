@@ -45,8 +45,8 @@ the shards, a page's groups bounded, and the client's not.
 - **A row with no value is in a group of its own**, drawn `NULL`. A distinct count skips it, as SQL's does.
 - **`-0.0` and `0.0` are one key, and so is every NaN.**
 - **`COUNT(a, b)` counts no pair.** It draws `COUNT(a)`, `a NULL`, `COUNT(b)` and `b NULL`. How many rows have both is not
-  asked by it, nor by a `WHERE` yet, since a filter only matches values
-  ([todos](../appendix/todos.md#a-filter-on-whether-a-field-has-a-value)).
+  asked by it, ~~nor by a `WHERE` yet, since a filter only matches values~~ but by a `WHERE` since [F180](null-tests.md) (2026-12-25):
+  `SCAN COUNT(*) FROM t WHERE a IS NOT NULL AND b IS NOT NULL`.
 - **An estimate is within about 0.8%** (one standard error, [`SKETCH_ERROR`](code:shoal-proto/src/shared/groups/sketch.rs::SKETCH_ERROR)),
   from a sketch of at most 16 KiB. It is written `~1234`.
 - **A statement's groups are drawn largest first**, those of one size in their values' order, with the group's column first.

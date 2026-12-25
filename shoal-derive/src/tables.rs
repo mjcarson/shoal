@@ -219,6 +219,7 @@ pub(super) fn add(
                 ::shoal::shared::groups::GroupFieldInfo {
                     name: #field,
                     kind: (&::shoal::shared::groups::Probe::<#ty>::new()).kind(),
+                    optional: (&::shoal::shared::groups::Probe::<#ty>::new()).is_optional(),
                 },
             }
         })
@@ -236,6 +237,15 @@ pub(super) fn add(
         .map(|(position, (ident, ty))| {
             quote_spanned! {ty.span()=>
                 #position => Some((&::shoal::shared::groups::Probe::<#ty>::new()).is_filled(&row.#ident)),
+            }
+        })
+        .collect();
+    // and the same of a resident row, which a scan's null tests are held to on its loop (F180)
+    let group_fills_native: Vec<_> = (0u16..)
+        .zip(all_fields)
+        .map(|(position, (ident, ty))| {
+            quote_spanned! {ty.span()=>
+                #position => Some((&::shoal::shared::groups::Probe::<#ty>::new()).is_filled_native(&self.#ident)),
             }
         })
         .collect();
@@ -286,10 +296,10 @@ pub(super) fn add(
             /// The fields a scan may be grouped by or count
             type Groups = #groups;
 
-            /// Every field's name and what kind of key it is, which its own type says (F175)
+            /// Every field's name, what kind of key it is and whether it is optional, which its own type says (F175)
             #[allow(clippy::needless_borrow, unused_imports)]
             fn group_fields() -> &'static [::shoal::shared::groups::GroupFieldInfo] {
-                use ::shoal::shared::groups::{Keyed as _, Unkeyed as _};
+                use ::shoal::shared::groups::{Emptied as _, Filled as _, Keyed as _, Unkeyed as _};
                 static FIELDS: ::std::sync::LazyLock<Vec<::shoal::shared::groups::GroupFieldInfo>> =
                     ::std::sync::LazyLock::new(|| vec![#(#group_infos)*]);
                 &FIELDS
@@ -314,6 +324,16 @@ pub(super) fn add(
                 use ::shoal::shared::groups::{Emptied as _, Filled as _};
                 match position {
                     #(#group_fills)*
+                    _ => None,
+                }
+            }
+
+            /// Whether this resident row has a value for the field at a position (F180)
+            #[allow(clippy::needless_borrow, unused_imports)]
+            fn has_value_native(&self, position: u16) -> Option<bool> {
+                use ::shoal::shared::groups::{Emptied as _, Filled as _};
+                match position {
+                    #(#group_fills_native)*
                     _ => None,
                 }
             }

@@ -501,6 +501,11 @@ This function still contains six debug `println!`s
 pretty-prints the entire partition on every hit. On a hot path, in a database. See
 [Known Issues](../appendix/resolved/leftover-printlns.md).
 
+## A scan's null tests
+
+Since [F180](../features/null-tests.md) a scan's `WHERE` may ask whether a field has a value. A walk's `HeldSpec` holds those tests beside the filter and keeps a
+row only by both, resident or archived. A scan with one is not plain, so a count under it reads its rows and never a partition's row count alone.
+
 ## Totals
 
 Since [F179](../features/partition-totals.md) a get may ask for totals of its rows instead of the rows. `aggregate` walks the partitions as `get`

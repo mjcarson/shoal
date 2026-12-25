@@ -448,7 +448,7 @@ pub trait QuerySupport: 'static + Sized {
     /// SCAN <table_name> [WHERE <filter_field> = '<value>'] [LIMIT <n>];
     /// ```
     ///
-    /// Its `WHERE` names filter fields only: a partition key or a sort key named is a get's, and
+    /// Its `WHERE` compares filter fields only, and tests any optional field for a value (F180): a partition key or a sort key named is a get's, and
     /// is refused by name ([F146](../../../docs/src/features/shql-scan.md)).
     ///
     /// # Arguments
@@ -954,6 +954,17 @@ pub trait ShoalTableSupport:
     /// * `position` - The field's position among the row's fields
     /// * `row` - The archived row
     fn has_value(_position: u16, _row: &<Self as rkyv::Archive>::Archived) -> Option<bool> {
+        None
+    }
+
+    /// Whether a resident row has a value for the field at a position, the same answer
+    /// [`ShoalTableSupport::has_value`] reads of its archive
+    /// ([F180](../../../docs/src/features/null-tests.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `position` - The field's position among the row's fields
+    fn has_value_native(&self, _position: u16) -> Option<bool> {
         None
     }
 

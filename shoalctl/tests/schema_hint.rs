@@ -128,6 +128,9 @@ fn fields(query: &str) -> Vec<String> {
             if field.condition {
                 words.push("if".to_owned());
             }
+            if field.tested {
+                words.push("is".to_owned());
+            }
             words.extend([field.column.name.to_owned(), field.column.type_name.clone()]);
             words.join(" ")
         })
@@ -219,8 +222,11 @@ fn each_field_is_named_once_by_role_with_its_type() {
             "SELECT SUM(score) FROM Film",
             &["partition id u64", "filter title String", "filter watched bool", "aggregate score f64"],
         ),
-        ("SCAN Film", &["filter title String", "filter watched bool"]),
-        ("SCAN SUM(score) FROM Film", &["filter title String", "filter watched bool", "aggregate score f64"]),
+        ("SCAN Film", &["filter title String", "filter watched bool", "is note String"]),
+        (
+            "SCAN SUM(score) FROM Film",
+            &["filter title String", "filter watched bool", "aggregate score f64", "is note String"],
+        ),
         ("SCAN Reading UNDER ", &["place sensor u64", "order desc day u32", "order desc minute u32"]),
         (
             "UPDATE Film SET ",
@@ -268,6 +274,7 @@ fn the_hint_agrees_with_the_binder() {
         "SELECT * FROM Seat WHERE screen = 1 AND cinema = 2 AND number = 3 AND row = 'a' LIMIT 4",
         "SCAN Film",
         "SCAN Film WHERE watched = true LIMIT 5",
+        "SCAN Film WHERE note IS NOT NULL AND watched = true",
         "SCAN COUNT(*), AVG(score) FROM Film WHERE title = 'x' GROUP BY watched",
         "SCAN COUNT(*) FROM Film GROUP BY watched, title",
         "SCAN Reading UNDER sensor = 7",

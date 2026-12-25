@@ -275,6 +275,9 @@ pub struct GroupFieldInfo {
     pub name: &'static str,
     /// What kind of key its values are, none for a type whose values are no keys
     pub kind: Option<GroupKind>,
+    /// Whether a row may have no value for it, which a scan may test
+    /// ([F180](../../../../docs/src/features/null-tests.md))
+    pub optional: bool,
 }
 
 /// What a node judges and sizes a table's grouped pages by

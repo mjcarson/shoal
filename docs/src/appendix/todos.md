@@ -4152,7 +4152,11 @@ answering their distinct values, and `APPROX_COUNT_DISTINCT(f)` estimated from t
 
 ## A filter on whether a field has a value
 
-`WHERE f IS NOT NULL` and `WHERE f IS NULL`, in SHQL and the typed filter. A filter matches values, and only of fields marked
+**Built** for a `SCAN`, its aggregates and its groups by [F180](../features/null-tests.md) (2026-12-25), on wire 34. **A `SELECT` takes none yet**, for rows
+or totals, and says to `SCAN`: a get's filter has no place for one, so it needs a query variant and a wire of its own, and an A/B on the lab, since it is
+on every get's path (`select-on-null` in reef's `shoalctl` plan).
+
+~~`WHERE f IS NOT NULL` and `WHERE f IS NULL`, in SHQL and the typed filter.~~ A filter matches values, and only of fields marked
 `#[shoal(filter)]`. Asked for on 2026-12-23: how many rows have both of two fields is `COUNT(*)` of the rows where neither is null, which
 `COUNT(a, b)` does not answer ([F175](../features/grouped-aggregates.md)). The fields a caller counts are often not those it filters
 on, so it is wanted on any field, as a write's [condition](../features/conditions-on-any-field.md) is.

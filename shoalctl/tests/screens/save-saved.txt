@@ -3,7 +3,7 @@
 []└─┘
 [Cyan]┌[Cyan BOLD] Query [Cyan]─┐
 [Cyan]│[Magenta]SCAN[White] Film [Magenta]LIMIT[White] [LightBlue]#[White] [Cyan]│
-[Cyan]└ [Cyan BOLD]Film[DarkGray] · filter [Green]title[DarkGray] String[Cyan] ─┘
+[Cyan]└ [Cyan BOLD]Film[DarkGray] · filter [Green]title[DarkGray] String · is [White]tagline[DarkGray] String?[Cyan] ─┘
 [Cyan]┌ Save to the project's queries ─┐
 [Cyan]│[DarkGray]name: []all [Cyan]│
 [Cyan]│[Green]saved in /tmp/shoalctl-screens-#/saved-project/queries.yml[] [Cyan]│

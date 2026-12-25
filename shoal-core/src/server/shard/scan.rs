@@ -85,6 +85,7 @@ use crate::server::tables::storage::fs::order_index::{OrderIndex, RangeRead, IND
 use crate::server::tables::walk::ordered::{OrderedChunks, OrderedScratch};
 use crate::shared::placement::tablet_range;
 use crate::shared::protocol::read::ReadLevel;
+use crate::shared::queries::NullTests;
 use crate::shared::protocol::admin::{WalkClass, SCAN_MAX_BYTES, WALK_MAX_LIMIT};
 use crate::shared::protocol::error::ErrorCode;
 use crate::shared::protocol::scan::{
@@ -2888,6 +2889,13 @@ where
                 "a listing reads a bucket's object table alone",
             ));
         }
+        // an ordered page's rows are every row of its range, and no client asks a null test of them (F180)
+        if call.ask.ordered.is_some() && NullTests::carried(&call.ask.spec) {
+            return Err(WalkRefusal::new(
+                ErrorCode::InvalidRequest,
+                "an ordered page asks no field whether it has a value",
+            ));
+        }
         // the spec is its table's filter and projection, read once by the page's first admission and
         // carried with it from there, through its route, its wait and its task (O176)
         if call.ask.read.is_none() && !call.ask.spec.is_empty() && !call.ask.listing {
@@ -3968,6 +3976,21 @@ where
         }
         if let Some((code, why)) = page.refusal() {
             return Err((code, why.to_owned()));
+        }
+        // whether a field has a value is asked in rows and in aggregates alike, and a cluster answers neither before
+        // every member can (F180)
+        if self.local.is_some() && NullTests::carried(&page.spec) {
+            let activated = self.map.get().activated_wire;
+            if activated < crate::shared::protocol::NULL_TESTS_WIRE_VERSION {
+                return Err((
+                    ErrorCode::WireVersion,
+                    format!(
+                        "this cluster answers no scan with IS NULL or IS NOT NULL until its null tests' wire version, {}, \
+                         is activated: it has activated {activated}",
+                        crate::shared::protocol::NULL_TESTS_WIRE_VERSION
+                    ),
+                ));
+            }
         }
         // an aggregate's page: a cluster answers none before its aggregates' wire version, whose grant a
         // connection could not hold before it, and each term names a field the table aggregates, judged

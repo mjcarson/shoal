@@ -488,7 +488,7 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
         quote! {
             #table_names_ident::#variant_ident => {
                 ::shoal::server::tables::walk::spec::read::<#variant_ident>(spec)
-                    .map(::shoal::server::tables::walk::spec::ReadSpec::new)
+                    .map(|(spec, nulls)| ::shoal::server::tables::walk::spec::ReadSpec::new(spec, nulls))
             }
         }
     });

@@ -295,6 +295,9 @@ let groups = client
 Each `.by` adds a field, up to six, and a group is then of each run of their values
 ([F178](../features/group-by-several-fields.md)).
 
+It names a scan's null tests too, which any optional field takes and one that always has a value fails by name as the scan starts
+([F180](../features/null-tests.md)): `MovieScan::new().is_not_null(MovieGroup::Tagline)`.
+
 The same `Aggregates` over a table's `{Row}Get` total the rows that get would answer with, and send none
 ([F179](../features/partition-totals.md)):
 

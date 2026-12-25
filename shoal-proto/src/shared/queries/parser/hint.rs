@@ -46,6 +46,9 @@ pub struct HintField {
     pub roles: Vec<ColumnRole>,
     /// Whether only the `IF` of an `UPDATE` or a `DELETE` may name it
     pub condition: bool,
+    /// Whether only an `IS NULL` or an `IS NOT NULL` of a `SCAN` may name it
+    /// ([F180](../../../../../docs/src/features/null-tests.md))
+    pub tested: bool,
     /// Whether the statement names it already
     pub named: bool,
 }
@@ -113,6 +116,8 @@ impl Kind {
             Kind::Insert => true,
             // an `IF` holds a row to any field but those that found it
             Kind::Update | Kind::Delete => !roles.is_empty() || may_condition(column),
+            // a scan tests any field that may be without a value for one (F180)
+            Kind::Scan | Kind::Aggregate => !roles.is_empty() || column.optional,
             _ => !roles.is_empty(),
         }
     }
@@ -171,7 +176,7 @@ struct Given<'a> {
     clause: Clause,
     /// The field, as written
     field: &'a str,
-    /// Whether it is given a bound rather than a value or a list of them
+    /// Whether it is given a bound or a null test rather than a value or a list of them
     bounded: bool,
 }
 
@@ -290,6 +295,11 @@ fn read(tokens: &[Token]) -> Option<Read<'_>> {
             Some(Token::RangeOperator) => (begins_value(rest.get(index + 2)), true),
             Some(Token::Ident(word)) if is_keyword(word, "IN") => {
                 (rest.get(index + 2) == Some(&Token::OpenParen) && begins_value(rest.get(index + 3)), false)
+            }
+            // a null test names its field once it is whole, and no value of it
+            Some(Token::Ident(is)) if is_keyword(is, "IS") => {
+                let says = |at: usize, keyword: &str| word(rest.get(at)).is_some_and(|word| is_keyword(word, keyword));
+                (says(index + 2, "NULL") || (says(index + 2, "NOT") && says(index + 3, "NULL")), true)
             }
             _ => {
                 // what aggregates are grouped by is named alone, after the `BY`
@@ -423,7 +433,9 @@ pub fn schema_hint<S: QuerySupport>(query: &str) -> Option<SchemaHint> {
             let roles: Vec<ColumnRole> = column.roles.iter().copied().filter(|role| read.kind.names_by(*role)).collect();
             // a field the statement would be refused for naming is left out
             let condition = matches!(read.kind, Kind::Update | Kind::Delete) && roles.is_empty();
-            read.kind.names(&column, &roles).then(|| HintField { named: named.contains(column.name), column, roles, condition })
+            let tested = matches!(read.kind, Kind::Scan | Kind::Aggregate) && roles.is_empty();
+            let named = named.contains(column.name);
+            read.kind.names(&column, &roles).then(|| HintField { named, column, roles, condition, tested })
         })
         .collect();
     // those of the same roles go together, one with none last, and an insert's that it cannot do without first

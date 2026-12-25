@@ -530,6 +530,7 @@ standalone node always has it.
 | | | 31 | a table's largest and busiest partitions (F177) |
 | | | 32 | an aggregate by several fields (F178) |
 | | | 33 | a partition's totals (F179) |
+| | | 34 | whether a field has a value (F180) |
 
 ### Wire protocol
 

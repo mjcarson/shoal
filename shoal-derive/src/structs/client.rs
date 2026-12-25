@@ -286,7 +286,8 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             #table_name_str => Err(::shoal::shared::queries::parser::WriteError::new(#message, table.span)),
         }
     });
-    // build the scan arms for each table a client can scan: a `SCAN` names filter fields alone
+    // build the scan arms for each table a client can scan: a `SCAN` compares filter fields alone, and tests any
+    // optional field for a value (F180)
     let scan_arms = tables
         .iter()
         .zip(&schema.tables)
@@ -297,7 +298,13 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
         let table_name_str = inner_type.to_string();
         quote! {
             #table_name_str => {
-                for condition in &parsed.conditions {
+                // whether a field has a value is asked of any optional one, whatever its role
+                let (nulls, conditions) = ::shoal::shared::queries::NullTests::bind::<#inner_type>(
+                    #table_name_str,
+                    &parsed.conditions,
+                    query,
+                )?;
+                for condition in &conditions {
                     // the field is one a where clause may name, or is refused by its role
                     let role = <#inner_type as ::shoal::shared::traits::TableSchemaSupport>::get_field_role(&condition.field)
                         .ok_or_else(|| ::shoal::client::ShqlParseError::new(
@@ -318,7 +325,7 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                     if role != ::shoal::shared::queries::parser::FieldRole::Filter {
                         return Err(::shoal::client::ShqlParseError::new(
                             format!(
-                                "'{}' is not a filter field of {}: a SCAN reads its table whole and names \
+                                "'{}' is not a filter field of {}: a SCAN reads its table whole and compares \
                                  filter fields only. To read by a key, SELECT",
                                 condition.field,
                                 #table_name_str,
@@ -349,7 +356,7 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                 }
                 // the scan's spec: the filter its conditions name, and every field of each row
                 let spec = ::shoal::shared::queries::ScanSpec::<#inner_type> {
-                    filters: <#inner_type>::shql_build_filters(&parsed.conditions, query)?,
+                    filters: <#inner_type>::shql_build_filters(&conditions, query)?,
                     projection: ::core::default::Default::default(),
                 };
                 let spec = <::shoal::shared::queries::ScanSpec<#inner_type> as ::shoal::shared::traits::RkyvSupport>::serialize(&spec)
@@ -358,8 +365,9 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                         0,
                         query.len(),
                         query,
-                    ))?
-                    .to_vec();
+                    ))?;
+                // and its null tests after it, if it has any
+                let spec = nulls.follow(&spec);
                 // the aggregate it asks instead of rows, its fields the table's own that aggregate (F156), or
                 // are counted or grouped by (F175)
                 let aggregate = if parsed.aggregates.is_empty() {
@@ -484,6 +492,9 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
         // a condition may name several values, and each of them has to be one this field can
         // actually hold, so the check runs per value rather than per condition
         let check_conditions = quote! {
+            // whether a field has a value is a scan's to ask, which is offered where this can be one (F180)
+            ::shoal::shared::queries::NullTests::refuse(&parsed.conditions, query)
+                .map_err(|error| ::shoal::shared::queries::parser::offer_scan::<Self>(error, query))?;
             for condition in &parsed.conditions {
                 // Validate a where clause may name this field, refusing it by its role if not
                 let _role = <#inner_type as ::shoal::shared::traits::TableSchemaSupport>::get_field_role(&condition.field)

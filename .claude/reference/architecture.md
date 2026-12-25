@@ -779,6 +779,10 @@ go through `shoal`.**
   `get_by` does**, so a change to one is a change to both. A total parked on several reads keeps a failure in its `PendingTotal` until none is
   waited for. An older node cannot decode the query and ends the connection, so it is **gated on both sides**: the client reads the
   activated wire first (`is_served`), and the coordinating shard refuses before it forwards. Wire 33
+- Since [F180](docs/src/features/null-tests.md) a scan's `WHERE` tests any optional field for a value (`NullTests`, by position as a group's
+  fields are). They follow the page's archived `ScanSpec` in a trailer that **must stay the spec's tail and end in sixteen bytes of
+  `0xFF`**: an older build reads those as the projection's tag and refuses the page, where it would ignore anything in front. **A scan with
+  a test is not plain**, or it would be counted from row counts, and **whatever judges a row asks `HeldSpec`**, never the filter alone. Wire 34
 - Since [F158](docs/src/features/bucket-listing-on-the-shard.md) a cluster lists a bucket only once wire 21 is activated
   (`LISTING_WIRE_VERSION`), a standalone node always. A listing is a scan page of kind 2: **its target is the bucket's
   `BucketId`, never its generated table** (`judge_listing` maps it, a page of kind 1 naming the table still refused

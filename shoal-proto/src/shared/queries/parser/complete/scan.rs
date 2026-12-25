@@ -59,12 +59,21 @@ pub enum ExpectingScan {
         /// Whether it asks for aggregates rather than rows
         aggregated: bool,
     },
-    /// The name of a filter field
+    /// The name of a filter field, or of an optional one to test for a value
     FilterField,
     /// The field an `OR` joins another value of
     SameField,
     /// Another condition, the clause after the `WHERE`, or the end of the scan
     FilterEnd {
+        /// Whether it asks for aggregates rather than rows
+        aggregated: bool,
+    },
+    /// The `NULL` or the `NOT NULL` after an `IS` ([F180](../../../../../../docs/src/features/null-tests.md))
+    Null,
+    /// The `NULL` after an `IS NOT`
+    NotNull,
+    /// What follows a null test: all that follows any condition but an `OR`, since it is its field's only one
+    NullEnd {
         /// Whether it asks for aggregates rather than rows
         aggregated: bool,
     },
@@ -149,6 +158,10 @@ impl ScanWalk {
         }
         match current {
             Expecting::Scan(expecting) => Some(self.step_scan(expecting, token, context)),
+            // a null test is a scan's alone, though it follows a field as a read's operators do
+            Expecting::Operator { .. } if matches!(token, Token::Ident(word) if is_keyword(word, "IS")) => {
+                Some(Expecting::Scan(ExpectingScan::Null))
+            }
             // a limit is the last clause either has
             Expecting::LimitCount => Some(Expecting::Nothing),
             // and a condition is a read's
@@ -250,7 +263,7 @@ impl ScanWalk {
             }
             // the filters of either, and what an aggregate's are grouped by
             (Scan::TableEnd { .. }, _) if is("WHERE") => Scan::FilterField,
-            (Scan::TableEnd { aggregated: true } | Scan::FilterEnd { aggregated: true }, _) if is("GROUP") => Scan::By,
+            (Scan::TableEnd { aggregated: true } | Scan::FilterEnd { aggregated: true } | Scan::NullEnd { aggregated: true }, _) if is("GROUP") => Scan::By,
             // which names fields of its own, whatever the filter named
             (Scan::By, _) if is("BY") => {
                 context.named.clear();
@@ -268,7 +281,9 @@ impl ScanWalk {
                 }
                 return Expecting::Operator { field: field.clone() };
             }
-            (Scan::FilterEnd { .. }, _) if is("AND") => Scan::FilterField,
+            (Scan::Null, _) if is("NOT") => Scan::NotNull,
+            (Scan::Null | Scan::NotNull, _) if is("NULL") => Scan::NullEnd { aggregated: self.aggregated },
+            (Scan::FilterEnd { .. } | Scan::NullEnd { .. }, _) if is("AND") => Scan::FilterField,
             (Scan::FilterEnd { .. }, _) if is("OR") => Scan::SameField,
             // the clauses of an ordered scan, each in its turn and each with fields of its own
             (Scan::TableEnd { aggregated: false }, _) if is("UNDER") => Self::start(OrderClause::Under, context),
@@ -288,6 +303,7 @@ impl ScanWalk {
             (
                 Scan::TableEnd { aggregated: false }
                 | Scan::FilterEnd { aggregated: false }
+                | Scan::NullEnd { aggregated: false }
                 | Scan::OrderEnd { .. }
                 | Scan::RowsEnd
                 | Scan::BucketEnd,
@@ -410,6 +426,9 @@ pub(super) fn scan_candidates<S: QuerySupport>(expecting: &ExpectingScan, contex
     // the fields of a clause it has yet to name
     let left = |wanted: &dyn Fn(&ColumnInfo) -> bool| columns_left(&columns, &context.named, wanted);
     let filtered = |column: &ColumnInfo| column.has_role(ColumnRole::Filter);
+    // a field that is no filter may still be tested for a value, if it can be without one (F180)
+    let tested = |column: &ColumnInfo| column.optional && !filtered(column);
+    let conditioned = || !left(&|column| filtered(column) || tested(column)).is_empty();
     // and those left to group by, none once a page would have no room to name another
     let grouping = || {
         let of = context.table.as_deref().unwrap_or_default();
@@ -462,17 +481,27 @@ pub(super) fn scan_candidates<S: QuerySupport>(expecting: &ExpectingScan, contex
             clauses
         }
         // only what the binder would take, each named once
-        Scan::FilterField => left(&filtered).into_iter().map(field).collect(),
+        Scan::FilterField => left(&filtered).into_iter().chain(left(&tested)).map(field).collect(),
         Scan::SameField => {
             columns.iter().filter(|column| context.named.last().is_some_and(|named| named == column.name)).map(field).collect()
         }
         Scan::FilterEnd { aggregated } => {
             let mut next = Vec::new();
-            if !left(&filtered).is_empty() {
+            if conditioned() {
                 next.push(keyword("AND"));
             }
             next.push(keyword("OR"));
             // an aggregate hands out its whole total, and rows are no groups
+            next.push(keyword(if *aggregated { "GROUP" } else { "LIMIT" }));
+            next
+        }
+        Scan::Null => vec![keyword("NULL"), keyword("NOT")],
+        Scan::NotNull => vec![keyword("NULL")],
+        Scan::NullEnd { aggregated } => {
+            let mut next = Vec::new();
+            if conditioned() {
+                next.push(keyword("AND"));
+            }
             next.push(keyword(if *aggregated { "GROUP" } else { "LIMIT" }));
             next
         }
@@ -510,6 +539,7 @@ pub(super) fn may_end<S: QuerySupport>(expecting: &ExpectingScan, context: &Comp
     match expecting {
         ExpectingScan::TableEnd { .. }
         | ExpectingScan::FilterEnd { .. }
+        | ExpectingScan::NullEnd { .. }
         | ExpectingScan::GroupEnd
         | ExpectingScan::RowsEnd
         | ExpectingScan::BucketEnd => true,

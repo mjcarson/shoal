@@ -652,6 +652,9 @@ the live rows its index slot keeps
 hold them and answered with no row ([F179](../features/partition-totals.md)). Asked by `client.total` or SHQL's `SELECT COUNT(*) ... WHERE <key>`,
 behind wire 33.
 
+**Null test** — Whether a row has a value for an optional field, asked by a scan's `f IS NULL` or `f IS NOT NULL`, or by `is_null` and `is_not_null`
+([F180](../features/null-tests.md)). It is of any optional field, where a filter is of marked ones, and is carried after the scan's spec, behind wire 34.
+
 **Group** (of an aggregate) — The rows of a scan that have one value for each field its `GROUP BY` names, or none, with
 their count, their terms and their counted columns ([F175](../features/grouped-aggregates.md)). A page answers the groups
 it met, and the client folds those of one *key*, the value or run of values, into one. A **sketch** is the fixed 16 KiB a distinct count is

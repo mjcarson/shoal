@@ -568,6 +568,10 @@ which a standalone node grants only beside streams and cancels and a cluster nod
   `WireVersion` before. A build before it refuses one `InvalidRequest` and keeps the connection, so it takes no
   capability bit. An ask by two to six fields ([F178](../features/group-by-several-fields.md)) is version 2 of the same 80 bytes,
   their count in byte 3 and their positions a `u16` each from byte 4, answered from wire 32.
+- **A page with null tests** ([F180](../features/null-tests.md)), of rows, an aggregate or groups, has a trailer after its archived spec: a `u16` a test,
+  its field's position with the top bit set for `IS NULL`; their count, a `u16`; a version byte, 1; five zero bytes; and sixteen of `0xFF`. A build
+  before it reads the `0xFF` as the spec's projection, refuses the page `InvalidRequest` and keeps the connection, so it takes no capability bit. A
+  cluster answers one only once wire 34 is activated, refusing `WireVersion` before.
 - **A scan someone else stopped** ([F176](../features/running-operations.md)) has its pages answered with one `Error` frame each of code
   `Stopped` (34), those in flight and any asked in the ten minutes after. It is not `Cancelled` (33), which a client drops as
   the acknowledgement of its own cancel.

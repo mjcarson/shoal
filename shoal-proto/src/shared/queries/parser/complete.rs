@@ -1245,11 +1245,22 @@ fn candidates<S: QuerySupport>(context: &CompletionContext, before: &str) -> Vec
         Expecting::Where => vec![keyword_suggestion("WHERE", &context.word)],
         // the operators this field can be constrained by, which depends on the role it plays
         Expecting::Operator { field } => {
-            // every field can be matched against one value or against a list of them
-            let mut operators = vec![
-                Suggestion::new("=", SuggestionKind::Keyword, "equals"),
-                keyword_suggestion("IN", &context.word),
-            ];
+            // a scan may ask whether an optional field has a value, and compares its filter fields alone (F180)
+            let scans = super::is_scan(before);
+            let column = context
+                .table
+                .as_ref()
+                .and_then(|table| S::table_columns(table))
+                .and_then(|columns| columns.into_iter().find(|column| column.name == field.as_str()));
+            let mut operators = Vec::new();
+            // every other field can be matched against one value or against a list of them
+            if !scans || column.as_ref().is_none_or(|column| column.has_role(ColumnRole::Filter)) {
+                operators.push(Suggestion::new("=", SuggestionKind::Keyword, "equals"));
+                operators.push(keyword_suggestion("IN", &context.word));
+            }
+            if scans && column.is_some_and(|column| column.optional) {
+                operators.push(keyword_suggestion("IS", &context.word));
+            }
             // only a sort key of one field can be bounded, so offering a range on anything else
             // teaches the wrong thing and lands the user on a binding error: a filter is a
             // membership test, and a field of a composite sort key takes points alone (item 42)

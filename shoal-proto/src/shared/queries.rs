@@ -5,6 +5,7 @@ use tracing::instrument;
 use uuid::Uuid;
 
 mod condition;
+mod nulls;
 pub mod parser;
 pub mod ordered;
 pub mod scan;
@@ -17,6 +18,7 @@ use crate::client::ShqlParseError;
 use super::traits::{QuerySupport, RkyvSupport};
 
 pub use condition::*;
+pub use nulls::{NullTest, NullTests, MAX_NULL_TESTS};
 pub use ordered::{shql_ordered_entries, shql_ordered_rows, OrderedScan, ShqlOrdered};
 pub use scan::{shql_rows, AggregateColumn, ScanSpec, ShqlAggregate, ShqlList, ShqlScan, ShqlTotal, TableScan};
 pub use show::ShqlShow;

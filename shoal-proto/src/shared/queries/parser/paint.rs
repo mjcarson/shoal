@@ -16,10 +16,10 @@ use super::{AggregateFunction, ColumnInfo, ColumnRole};
 use crate::shared::traits::QuerySupport;
 
 /// Every word of SHQL that is no name
-pub const KEYWORDS: [&str; 39] = [
+pub const KEYWORDS: [&str; 40] = [
     "SELECT", "FROM", "WHERE", "AND", "OR", "IN", "LIMIT", "SCAN", "UNDER", "TO", "ROWS", "GROUP", "BY", "COUNT", "SUM", "MIN", "MAX",
     "AVG", "APPROX_COUNT_DISTINCT", "DISTINCT", "INSERT", "INTO", "VALUES", "IF", "NOT", "EXISTS", "UPDATE", "SET", "DELETE", "LIST",
-    "SHOW", "LARGEST", "BUSIEST", "PARTITIONS", "OF", "OVER", "TRUE", "FALSE", "NULL",
+    "SHOW", "LARGEST", "BUSIEST", "PARTITIONS", "OF", "OVER", "IS", "TRUE", "FALSE", "NULL",
 ];
 
 /// What a part of a statement is
@@ -62,6 +62,8 @@ enum Place {
     Function,
     /// Where a keyword or a literal is
     Word,
+    /// Where only a keyword is, though its word may be a literal's elsewhere
+    Keyword,
     /// Where the unit of a time is, right after its number
     Unit,
     /// Past a mistake or the end, where the grammar says nothing
@@ -96,6 +98,8 @@ fn place(expecting: &Expecting, word: &str, next: Option<&Token>) -> Place {
         | Expecting::Table
         | Expecting::Scan(Scan::Source | Scan::AggregateTable | Scan::Bucket)
         | Expecting::Show(ExpectingShow::Table) => Place::Name,
+        // the NULL of a null test is no value
+        Expecting::Scan(Scan::Null | Scan::NotNull) => Place::Keyword,
         Expecting::Show(ExpectingShow::WindowUnit) => Place::Unit,
         Expecting::Nothing => Place::Lost,
         _ => Place::Word,
@@ -174,13 +178,15 @@ fn paint_word(place: Place, word: &str, next: Option<&Token>, typing: bool, fiel
         Place::Name => Paint::Name,
         // a time is one value, though its number and its unit are two tokens
         Place::Unit => Paint::Value,
+        Place::Keyword if is_known(word) => Paint::Keyword,
+        Place::Keyword => Paint::Name,
         Place::Function if AggregateFunction::from_name(word).is_some() => Paint::Keyword,
         Place::Function => Paint::Name,
         Place::Word | Place::Lost => {
             // past a mistake, a word with an operator after it is a field even if it is spelled as a keyword is
             let compared = match next {
                 Some(Token::Equals | Token::RangeOperator) => true,
-                Some(Token::Ident(next)) => is_keyword(next, "IN"),
+                Some(Token::Ident(next)) => is_keyword(next, "IN") || is_keyword(next, "IS"),
                 _ => false,
             };
             match field {

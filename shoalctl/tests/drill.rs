@@ -111,6 +111,21 @@ pub struct Shelf {
     pub item: String,
 }
 
+/// A table with an optional field of no role, and one that is a filter
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "DrillDb")]
+pub struct Notice {
+    /// The partition key
+    #[shoal(partition)]
+    pub id: u64,
+    /// What it says, if anything, which has no role
+    pub note: Option<String>,
+    /// What it is tagged, if it is, which a filter names
+    #[shoal(filter)]
+    pub tagged: Option<String>,
+}
+
 /// The schema these tests open the UI for
 #[shoal::db(client)]
 pub struct DrillDb {
@@ -124,6 +139,8 @@ pub struct DrillDb {
     pub reading: PersistentUnsortedTable<Reading, FileSystem>,
     /// What is on each aisle's shelves
     pub shelf: PersistentSortedTable<Shelf, FileSystem>,
+    /// Notices, some of which say nothing
+    pub notice: PersistentUnsortedTable<Notice, FileSystem>,
 }
 
 /// The columns of a film
@@ -305,7 +322,7 @@ async fn a_filter_value_is_scanned_for() {
         ("title", "SCAN Film WHERE title = 'It''s \"Alien\"'"),
         ("year", "SCAN Film WHERE year = -1979"),
         ("adult", "SCAN Film WHERE adult = true"),
-        ("tagline", "SCAN Film WHERE tagline = null"),
+        ("tagline", "SCAN Film WHERE tagline IS NULL"),
     ] {
         let mut app = over("Film", &FILM, &ALIEN, on).await;
         keys(&mut app, "ff");
@@ -321,7 +338,7 @@ async fn a_filter_value_is_counted() {
         ("title", "SCAN COUNT(*) FROM Film WHERE title = 'It''s \"Alien\"'"),
         ("year", "SCAN COUNT(*) FROM Film WHERE year = -1979"),
         ("adult", "SCAN COUNT(*) FROM Film WHERE adult = true"),
-        ("tagline", "SCAN COUNT(*) FROM Film WHERE tagline = null"),
+        ("tagline", "SCAN COUNT(*) FROM Film WHERE tagline IS NULL"),
     ] {
         let mut app = over("Film", &FILM, &ALIEN, on).await;
         keys(&mut app, "fc");
@@ -333,6 +350,35 @@ async fn a_filter_value_is_counted() {
     let mut app = over("Film", &FILM, &ALIEN, "runtime").await;
     keys(&mut app, "fc");
     assert_eq!(refused(&app), "'runtime' has no role: only a filter or a partition field's value can be counted by");
+}
+
+/// A cell with no value is scanned for and counted by a null test, whatever its field's role, and one with a value only
+/// where its field is a filter ([F180](../../docs/src/features/null-tests.md))
+#[tokio::test]
+async fn an_empty_cell_is_tested_for_no_value() {
+    const NOTICE: [&str; 3] = ["id", "note", "tagged"];
+    for (row, on, test) in [
+        (["1", "None", "None"], "note", "note IS NULL"),
+        (["1", "None", "None"], "tagged", "tagged IS NULL"),
+        // text that reads as an empty cell does is a value all the same
+        (["1", "None", "Some(\"None\")"], "tagged", "tagged = 'None'"),
+    ] {
+        for (pressed, statement) in [("ff", "SCAN Notice WHERE"), ("fc", "SCAN COUNT(*) FROM Notice WHERE")] {
+            let mut app = over("Notice", &NOTICE, &row, on).await;
+            assert_eq!(offered(&mut app, "f"), "fch");
+            keys(&mut app, pressed);
+            let query = format!("{statement} {test}");
+            ran(&app, &query, "Notice");
+            assert!(DrillDbClient::parse_scan(&query).is_ok(), "{query}");
+        }
+    }
+    // a value of a field that is no filter still cannot be scanned for
+    for value in ["Some(\"late\")", "Some(\"None\")"] {
+        let mut app = over("Notice", &NOTICE, &["1", value, "None"], "note").await;
+        assert_eq!(offered(&mut app, "f"), "h");
+        keys(&mut app, "ff");
+        assert_eq!(refused(&app), "'note' has no role: only a filter field's value can be scanned for");
+    }
 }
 
 /// A partition key's value has its partition's rows counted where they lie, a key of several fields named whole from any of

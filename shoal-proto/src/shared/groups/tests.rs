@@ -40,14 +40,17 @@ const FIELDS: [GroupFieldInfo; 3] = [
     GroupFieldInfo {
         name: "name",
         kind: Some(GroupKind::Text),
+        optional: true,
     },
     GroupFieldInfo {
         name: "units",
         kind: Some(GroupKind::Int(0, u32::MAX as i128)),
+        optional: true,
     },
     GroupFieldInfo {
         name: "value",
         kind: Some(GroupKind::Text),
+        optional: false,
     },
 ];
 

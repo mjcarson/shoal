@@ -476,6 +476,15 @@ fn walks_each_scan() {
         ("SCAN Movie WHERE year IN (1, 2) ", Scan::FilterEnd { aggregated: rows }, &["year"]),
         ("SCAN Movie WHERE year = 1 OR ", Scan::SameField, &["year"]),
         ("SCAN Movie WHERE year = 1 OR year = 2 AND ", Scan::FilterField, &["year"]),
+        // a null test, a word at a time (F180)
+        ("SCAN Movie WHERE year IS ", Scan::Null, &["year"]),
+        ("scan Movie where year is no", Scan::Null, &["year"]),
+        ("SCAN Movie WHERE year IS NOT ", Scan::NotNull, &["year"]),
+        ("SCAN Movie WHERE year IS NULL ", Scan::NullEnd { aggregated: rows }, &["year"]),
+        ("SCAN Movie WHERE year IS NOT NULL ", Scan::NullEnd { aggregated: rows }, &["year"]),
+        ("SCAN Movie WHERE year IS NOT NULL AND ", Scan::FilterField, &["year"]),
+        ("SCAN SUM(year) FROM Movie WHERE year IS NULL ", Scan::NullEnd { aggregated: true }, &["year"]),
+        ("SCAN SUM(year) FROM Movie WHERE year IS NULL GROUP ", Scan::By, &["year"]),
         // an aggregate, known by its paren, and what it is of
         ("SCAN COUNT(", argument(Function::Count), &[]),
         ("SCAN count (* ", end(Function::Count), &[]),
@@ -517,6 +526,10 @@ fn walks_each_scan() {
         assert_eq!(context.named, named, "after '{typed}'");
         // the table is known as soon as it is named
         assert_eq!(context.table.is_some(), typed.contains("Movie"), "after '{typed}'");
+    }
+    // a null test is its field's only condition, and no SELECT has one
+    for typed in ["SCAN Movie WHERE year IS NULL OR ", "SELECT * FROM Movie WHERE year IS ", "SELECT COUNT(*) FROM Movie WHERE year IS "] {
+        assert_eq!(at_end(typed).expecting, Expecting::Nothing, "after '{typed}'");
     }
     // a condition is walked as a read's is
     let year = || "year".to_owned();

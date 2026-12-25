@@ -40,6 +40,7 @@ use crate::shared::queries::parser::{
     aggregated_field, rename, rename_column, AggregateFunction, ColumnRole, ParsedAggregate, ParsedGroupBy,
 };
 use crate::shared::protocol::scan::{PageExpect, RowsPage, SCAN_MAX_SPEC_BYTES};
+use crate::shared::queries::NullTests;
 use crate::shared::responses::ArchivedGetRows;
 use crate::shared::traits::{RkyvSupport, ShoalProjection, ShoalTableSupport, TableRowFormat};
 
@@ -135,6 +136,9 @@ pub struct TableScan<R: ShoalTableSupport, P: ShoalProjection<Row = R>> {
     pub limit: Option<u64>,
     /// Whether the scan asks to be answered in its table's partitions as they lie
     pub partitions: bool,
+    /// The fields each row it keeps has a value for, or has none for
+    /// ([F180](../../../../docs/src/features/null-tests.md))
+    pub nulls: NullTests,
     /// What its rows come back as
     row: PhantomData<fn() -> P>,
 }
@@ -146,6 +150,7 @@ impl<R: ShoalTableSupport, P: ShoalProjection<Row = R>> Clone for TableScan<R, P
             filters: self.filters.clone(),
             limit: self.limit,
             partitions: self.partitions,
+            nulls: self.nulls.clone(),
             row: PhantomData,
         }
     }
@@ -164,6 +169,7 @@ impl<R: ShoalTableSupport, P: ShoalProjection<Row = R>> std::fmt::Debug for Tabl
             .field("projection", &P::PROJECTION)
             .field("limit", &self.limit)
             .field("partitions", &self.partitions)
+            .field("nulls", &self.nulls)
             .finish()
     }
 }
@@ -176,6 +182,7 @@ impl<R: ShoalTableSupport + ShoalProjection<Row = R>> TableScan<R, R> {
             filters: None,
             limit: None,
             partitions: false,
+            nulls: NullTests::default(),
             row: PhantomData,
         }
     }
@@ -200,6 +207,34 @@ impl<R: ShoalTableSupport, P: ShoalProjection<Row = R>> TableScan<R, P> {
         self
     }
 
+    /// Keep only the rows with no value for a field, tested where the rows are
+    /// ([F180](../../../../docs/src/features/null-tests.md))
+    ///
+    /// Any optional field may be tested, a filter field or not. Every test and the filter have to hold of a row. A
+    /// field that is not optional always has a value, so a scan that tests one is refused at its start by name.
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - The field
+    #[must_use]
+    pub fn is_null(mut self, field: R::Groups) -> Self {
+        self.nulls.add(field.position(), true);
+        self
+    }
+
+    /// Keep only the rows with a value for a field, whichever it is, tested where the rows are (F180)
+    ///
+    /// What [`TableScan::is_null`] says of a field holds here too.
+    ///
+    /// # Arguments
+    ///
+    /// * `field` - The field
+    #[must_use]
+    pub fn is_not_null(mut self, field: R::Groups) -> Self {
+        self.nulls.add(field.position(), false);
+        self
+    }
+
     /// Stop once this many rows have been handed out
     ///
     /// # Arguments
@@ -220,6 +255,7 @@ impl<R: ShoalTableSupport, P: ShoalProjection<Row = R>> TableScan<R, P> {
             filters: self.filters,
             limit: self.limit,
             partitions: self.partitions,
+            nulls: self.nulls,
             row: PhantomData,
         }
     }
@@ -246,13 +282,37 @@ impl<R: ShoalTableSupport, P: ShoalProjection<Row = R>> TableScan<R, P> {
         R::name()
     }
 
-    /// What the scan asks of each row
+    /// What the scan asks of each row, but for its null tests, which [`TableScan::spec_bytes`] adds
     #[must_use]
     pub fn spec(&self) -> ScanSpec<R> {
         ScanSpec {
             filters: self.filters.clone(),
             projection: P::PROJECTION,
         }
+    }
+
+    /// Whether the scan keeps every row and every field: the only scan answered in partitions
+    #[must_use]
+    pub fn is_plain(&self) -> bool {
+        self.nulls.is_empty() && self.spec().is_plain()
+    }
+
+    /// What the scan asks of each row as its pages carry it: its spec archived, then its null tests
+    ///
+    /// # Errors
+    ///
+    /// Why no node would answer it: a null test of a field that always has a value or of one tested twice, or a filter
+    /// that could not be archived.
+    pub fn spec_bytes(&self) -> Result<Vec<u8>, String>
+    where
+        ScanSpec<R>: RkyvSupport,
+    {
+        if let Some(why) = self.nulls.refusal(R::group_fields()) {
+            return Err(why);
+        }
+        let archive = RkyvSupport::serialize(&self.spec())
+            .map_err(|error| format!("a scan's filter could not be archived: {error}"))?;
+        Ok(self.nulls.follow(&archive))
     }
 }
 
@@ -270,7 +330,7 @@ pub struct ShqlScan {
     pub table_name: &'static str,
     /// The name of each column a row's values come under
     pub headers: Vec<&'static str>,
-    /// Its spec, archived: the table's `ScanSpec`
+    /// Its spec, archived: the table's `ScanSpec`, then its null tests if it has any (F180)
     pub spec: Vec<u8>,
     /// The most rows it hands out, none for every row
     pub limit: Option<u64>,

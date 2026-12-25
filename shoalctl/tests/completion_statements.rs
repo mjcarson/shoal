@@ -67,6 +67,21 @@ pub struct Reading {
     pub value: f64,
 }
 
+/// A table with an optional field that is a filter and one of no role
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "MenuDb")]
+pub struct Notice {
+    /// The partition key
+    #[shoal(partition)]
+    pub id: u64,
+    /// What it says, if anything, which has no role
+    pub note: Option<String>,
+    /// What it is tagged, if it is
+    #[shoal(filter)]
+    pub tagged: Option<String>,
+}
+
 /// Names the bucket the films' posters are in
 pub struct Posters;
 
@@ -82,6 +97,8 @@ pub struct MenuDb {
     pub review: PersistentSortedTable<Review, FileSystem>,
     /// The readings
     pub reading: PersistentUnsortedTable<Reading, FileSystem>,
+    /// The notices
+    pub notice: PersistentUnsortedTable<Notice, FileSystem>,
     /// The films' posters
     pub posters: Bucket<Posters>,
     /// The films' stills
@@ -130,7 +147,7 @@ const FUNCTIONS: [&str; 6] = ["COUNT(", "SUM(", "MIN(", "MAX(", "AVG(", "APPROX_
 #[test]
 fn a_scan_offers_its_aggregates_and_their_fields() {
     // a table is the commoner, so it is first, and no table a bucket generated is among them
-    let mut sources = vec!["Film", "Review", "Reading"];
+    let mut sources = vec!["Film", "Review", "Reading", "Notice"];
     sources.extend(FUNCTIONS);
     assert_eq!(asked("SCAN "), sources);
     assert_eq!(asked("scan su").first().map(String::as_str), Some("sum("));
@@ -161,8 +178,8 @@ fn a_scan_offers_its_aggregates_and_their_fields() {
     // only the tables that have what was asked of them, or all where none has
     assert_eq!(asked("SCAN SUM(score) FROM "), ["Film", "Review"]);
     assert_eq!(asked("SCAN SUM(score), AVG(votes) FROM "), ["Review"]);
-    assert_eq!(asked("SCAN COUNT(*) FROM "), ["Film", "Review", "Reading"]);
-    assert_eq!(asked("SCAN SUM(bogus) FROM "), ["Film", "Review", "Reading"]);
+    assert_eq!(asked("SCAN COUNT(*) FROM "), ["Film", "Review", "Reading", "Notice"]);
+    assert_eq!(asked("SCAN SUM(bogus) FROM "), ["Film", "Review", "Reading", "Notice"]);
     // what may follow the table of each kind of scan
     assert_eq!(asked("SCAN Film "), ["WHERE", "LIMIT"]);
     assert_eq!(asked("SCAN Reading "), ["WHERE", "UNDER", "LIMIT"]);
@@ -185,6 +202,30 @@ fn a_scan_offers_its_aggregates_and_their_fields() {
     assert_eq!(asked("SCAN COUNT(*) FROM Film GROUP BY title "), [","]);
     assert_eq!(asked("SCAN COUNT(*) FROM Film GROUP BY title, "), ["id", "watched", "score"]);
     assert!(asked("SCAN COUNT(*) FROM Film GROUP BY title, id, score, watched ").is_empty());
+}
+
+/// A scan offers a null test after an optional field, of any role, and nothing else after one that is no filter
+/// ([F180](../../docs/src/features/null-tests.md))
+#[test]
+fn a_scan_offers_null_tests_of_optional_fields() {
+    // the filter fields first, which are compared too
+    assert_eq!(asked("SCAN Notice WHERE "), ["tagged", "note"]);
+    assert_eq!(said("SCAN Notice WHERE ", "note"), "Option<String>");
+    assert_eq!(asked("SCAN Notice WHERE tagged "), ["=", "IN", "IS"]);
+    assert_eq!(asked("SCAN Notice WHERE note "), ["IS"]);
+    assert_eq!(asked("SCAN Notice WHERE note IS "), ["NULL", "NOT"]);
+    assert_eq!(asked("scan Notice where note is n"), ["null", "not"]);
+    assert_eq!(asked("SCAN Notice WHERE note IS NOT "), ["NULL"]);
+    // it is its field's only condition, so no OR follows it
+    assert_eq!(asked("SCAN Notice WHERE note IS NULL "), ["AND", "LIMIT"]);
+    assert_eq!(asked("SCAN Notice WHERE note IS NULL AND "), ["tagged"]);
+    assert_eq!(asked("SCAN Notice WHERE note IS NULL AND tagged IS NOT NULL "), ["LIMIT"]);
+    assert_eq!(asked("SCAN Notice WHERE tagged = 'a' "), ["AND", "OR", "LIMIT"]);
+    assert_eq!(asked("SCAN COUNT(*) FROM Notice WHERE note IS NULL "), ["AND", "GROUP"]);
+    // a field that always has a value is offered none, nor is any in a SELECT
+    assert_eq!(asked("SCAN Film WHERE title "), ["=", "IN"]);
+    assert_eq!(asked("SELECT * FROM Notice WHERE tagged "), ["=", "IN"]);
+    assert_eq!(asked("SELECT COUNT(*) FROM Notice WHERE tagged "), ["=", "IN"]);
 }
 
 /// A SELECT offers the aggregates of a total after its star, and from its table on what a SELECT of rows is offered but a LIMIT
@@ -225,7 +266,7 @@ fn a_show_offers_its_rankings_and_tables() {
     assert_eq!(asked("SHOW LARGEST "), ["PARTITIONS"]);
     assert_eq!(asked("SHOW LARGEST PARTITIONS "), ["OF"]);
     // no table a bucket generated is among them, as a scan has none
-    assert_eq!(asked("SHOW LARGEST PARTITIONS OF "), ["Film", "Review", "Reading"]);
+    assert_eq!(asked("SHOW LARGEST PARTITIONS OF "), ["Film", "Review", "Reading", "Notice"]);
     assert_eq!(asked("SHOW LARGEST PARTITIONS OF Film "), ["LIMIT"]);
     assert_eq!(asked("SHOW BUSIEST PARTITIONS OF Film "), ["OVER", "LIMIT"]);
     assert_eq!(asked("SHOW BUSIEST PARTITIONS OF Film OVER 5s "), ["LIMIT"]);
@@ -263,6 +304,8 @@ const TOKENS: &[&[&str]] = &[
         "ROWS", "LIMIT", "9",
     ],
     &["SCAN", "Reading", "UNDER", "sensor", "=", "7", "TO", "day", "=", "1", ",", "minute", "=", "0", "ROWS"],
+    &["SCAN", "Notice", "WHERE", "note", "IS", "NOT", "NULL", "AND", "tagged", "IS", "NULL", "LIMIT", "5"],
+    &["SCAN", "COUNT(", "*", ")", "FROM", "Notice", "WHERE", "tagged", "IS", "NOT", "NULL", "GROUP", "BY", "note"],
     &["LIST", "Posters", "LIMIT", "100"],
     &["SHOW", "LARGEST", "PARTITIONS", "OF", "Film", "LIMIT", "5"],
     &["SHOW", "BUSIEST", "PARTITIONS", "OF", "Review", "OVER", "5s", "LIMIT", "5"],
@@ -307,6 +350,7 @@ fn a_statement_that_runs_keeps_the_menu_shut() {
         "SCAN Film",
         "SCAN Film WHERE watched = true",
         "SCAN COUNT(*) FROM Film",
+        "SCAN Notice WHERE note IS NOT NULL",
         "SCAN COUNT(*) FROM Film GROUP BY title",
         "SCAN Reading UNDER sensor = 7",
         "SCAN Reading UNDER sensor = 7 ROWS",

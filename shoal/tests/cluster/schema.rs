@@ -176,6 +176,29 @@ pub struct CollideDb {
     pub marks: PersistentSortedTable<Mark, FileSystem>,
 }
 
+/// A sighting whose place may not be known, a field with no role
+/// ([F180](../../../docs/src/features/null-tests.md))
+#[derive(
+    Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, Eq, DeepSizeOf,
+)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "NullDb")]
+pub struct Sighting {
+    /// The partition key
+    #[shoal(partition)]
+    pub key: u64,
+    /// Where it was, if that is known
+    pub place: Option<String>,
+}
+
+/// The schema of the null tests' gate, served by a cluster built with `.schema("nulls")`, so every other test keeps
+/// `TestDb`'s tables and groups (F180)
+#[db]
+pub struct NullDb {
+    /// The sightings
+    pub sightings: PersistentUnsortedTable<Sighting, FileSystem>,
+}
+
 /// Two names whose whole keys' hashes are equal, as `shoal/tests/key_collisions.rs` found and froze them
 pub const COLLIDING: (&str, &str) = ("collide/bd843ea20b2fed14", "collide/5af34fbc2ce85aaa");
 

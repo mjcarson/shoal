@@ -1815,6 +1815,8 @@ async fn cluster_server_child() {
         Some("bounded") => serve_child::<cluster::schema::BoundDb>(request, conf, trace_provider).await,
         // the colliding keys' schema, a table of each kind keyed by one string (item 453)
         Some("colliding") => serve_child::<cluster::schema::CollideDb>(request, conf, trace_provider).await,
+        // the null tests' schema, a table with an optional field (F180)
+        Some("nulls") => serve_child::<cluster::schema::NullDb>(request, conf, trace_provider).await,
         Some(other) => panic!("the fixture has no build {other} of the object schema"),
         None if objects => serve_child::<ObjectDb>(request, conf, trace_provider).await,
         None => serve_child::<TestDb>(request, conf, trace_provider).await,
@@ -27048,7 +27050,20 @@ async fn a_long_answer_is_streamed_through_every_node() -> Result<(), FixtureErr
 ///
 /// * `addr` - The one node's client endpoint
 async fn routed(addr: &str) -> Result<Shoal<TestDbClient>, FixtureError> {
-    let client = Shoal::<TestDbClient>::builder()
+    routed_to::<TestDbClient>(addr).await
+}
+
+/// A client of any schema that routes by topology, once a node has pushed it one that places something
+///
+/// # Arguments
+///
+/// * `addr` - The node's client endpoint
+async fn routed_to<S>(addr: &str) -> Result<Shoal<S>, FixtureError>
+where
+    S: shoal::shared::traits::QuerySupport,
+    for<'a> <S::ResponseKinds as shoal::rkyv::Archive>::Archived: shoal::rkyv::bytecheck::CheckBytes<ChildValidator<'a>>,
+{
+    let client = Shoal::<S>::builder()
         .endpoint(addr)
         .routing(Routing::Topology)
         .build()
@@ -35599,6 +35614,71 @@ async fn partition_totals_refused_below_wire_33() -> Result<(), FixtureError> {
         for key in 0..40 {
             assert_eq!(client.total(NoteGet::new(vec![key]), asked()).await.map_err(ok)?.rows, 1, "{key}");
         }
+    }
+    Ok(())
+}
+
+/// A cluster answers no scan that asks whether a field has a value before its wire version is activated, in rows, counted
+/// or by group, though it answers the same scans without one, and answers each once it is
+///
+/// Two nodes at a factor of one, forty sightings written of which ten have no place, the version below 34 activated: a scan
+/// with a null test is refused `WireVersion` naming the version it needs, on a connection that goes on answering. Once 34
+/// is activated the same client's answers have exactly their rows ([F180](../../docs/src/features/null-tests.md)).
+#[tokio::test(flavor = "multi_thread")]
+async fn null_tests_refused_below_wire_34() -> Result<(), FixtureError> {
+    use cluster::schema::{NullDbClient, Sighting, SightingGroup, SightingScan};
+    use shoal::aggregates::Aggregates;
+    use shoal::groups::Grouped;
+    use shoal::shared::protocol::error::ErrorCode;
+    use shoal::shared::protocol::NULL_TESTS_WIRE_VERSION;
+    let mut cluster = Cluster::builder().cluster(2, CoreClaim::Count(1)).schema("nulls").start().await?;
+    cluster.wait_voters(0, 2)?;
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let below = NULL_TESTS_WIRE_VERSION - 1;
+    let activated = cluster.node_mut(0).command(&format!("ACTIVATE {below}"))?;
+    assert!(activated["ok"]["version"].is_number(), "{activated}");
+    for node in [0, 1] {
+        wait_activated(&mut cluster, node, below, Duration::from_secs(30))?;
+    }
+    let client = routed_to::<NullDbClient>(&cluster.node(0).endpoints.client.to_string()).await?;
+    for key in 0..40u64 {
+        let place = (key % 4 != 0).then(|| format!("place {}", key % 3));
+        client.send_one(Sighting { key, place }).await.map_err(ok)?;
+    }
+    let count = async |scan: SightingScan| -> Result<u64, shoal::Errors> {
+        Ok(client.aggregate(scan, Aggregates::new()).start().await?.total().await?.rows)
+    };
+    let groups = async |scan: SightingScan| -> Result<u64, shoal::Errors> {
+        let by_place = Grouped::new().by(SightingGroup::Place);
+        Ok(client.aggregate_groups(scan, by_place).start().await?.total().await?.rows())
+    };
+    let rows = async |scan: SightingScan| -> Result<u64, shoal::Errors> {
+        let mut scan = client.scan(scan).start().await?;
+        let mut rows = 0;
+        while let Some(row) = scan.next().await {
+            row?;
+            rows += 1;
+        }
+        Ok(rows)
+    };
+    let known = || SightingScan::new().is_not_null(SightingGroup::Place);
+    let unknown = || SightingScan::new().is_null(SightingGroup::Place);
+    for refused in [rows(known()).await, count(unknown()).await, groups(known()).await] {
+        let Err(shoal::Errors::Server { code: ErrorCode::WireVersion, msg, .. }) = &refused else {
+            panic!("a null test below its wire version was answered {refused:?}");
+        };
+        assert!(msg.contains(&NULL_TESTS_WIRE_VERSION.to_string()), "{msg}");
+        // and its connection goes on answering the scans that ask none
+        assert_eq!(rows(SightingScan::new()).await.map_err(ok)?, 40);
+        assert_eq!(count(SightingScan::new()).await.map_err(ok)?, 40);
+        assert_eq!(groups(SightingScan::new()).await.map_err(ok)?, 40);
+    }
+    // past it the same client's answers are of their rows and no other
+    activate_newest(&mut cluster)?;
+    for (scan, expected) in [(known as fn() -> SightingScan, 30), (unknown, 10)] {
+        assert_eq!(rows(scan()).await.map_err(ok)?, expected);
+        assert_eq!(count(scan()).await.map_err(ok)?, expected);
+        assert_eq!(groups(scan()).await.map_err(ok)?, expected);
     }
     Ok(())
 }

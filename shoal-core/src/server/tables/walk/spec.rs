@@ -23,6 +23,11 @@
 //! **A [`ReadSpec`] is read back only as the table it was read for.** [`ReadSpec::of`] refuses any
 //! other by name, so a page's spec can never be taken as another table's.
 //!
+//! **A null test names a field its table has and that may be without a value, checked as its spec is read**
+//! ([F180](../../../../../docs/src/features/null-tests.md)), so no row meets one it has no answer to. They are held
+//! beside the spec and never in it, so whatever asks if a scan keeps every row asks [`HeldSpec::filters_rows`] or
+//! [`ReadSpec::is_plain`], never the spec's filter alone.
+//!
 //! **A [`HeldSpec`]'s set is built from its own spec's filter, and used with no other** (O207). It holds
 //! the positions of that filter's values, never the values.
 
@@ -35,7 +40,7 @@ use rkyv::{Archive, Deserialize};
 
 use crate::server::ServerError;
 use crate::shared::partitions::PartitionValidator;
-use crate::shared::queries::ScanSpec;
+use crate::shared::queries::{NullTests, ScanSpec};
 use crate::shared::traits::ShoalTableSupport;
 
 thread_local! {
@@ -46,7 +51,7 @@ thread_local! {
     static SPECS_READ: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-/// Read a scan's spec a page carried as its table's, counted on this thread
+/// Read a scan's spec a page carried as its table's, with its null tests, counted on this thread
 ///
 /// # Arguments
 ///
@@ -54,8 +59,8 @@ thread_local! {
 ///
 /// # Errors
 ///
-/// Bytes that are not a spec of this table, by name.
-pub fn read<R>(bytes: &[u8]) -> Result<ScanSpec<R>, &'static str>
+/// Bytes that are not a spec of this table, and null tests its rows have no answer to, by name.
+pub fn read<R>(bytes: &[u8]) -> Result<(ScanSpec<R>, NullTests), &'static str>
 where
     R: ShoalTableSupport,
     <ScanSpec<R> as Archive>::Archived: rkyv::Portable
@@ -67,7 +72,12 @@ where
         let (specs, total) = read.get();
         read.set((specs + 1, total.saturating_add(bytes.len() as u64)));
     });
-    ScanSpec::<R>::read(bytes)
+    // its tests come after it, if it has any (F180)
+    let (archive, nulls) = NullTests::split(bytes)?;
+    if nulls.refusal(R::group_fields()).is_some() {
+        return Err("a scan's null test names a field twice, or one its table does not have or that always has a value");
+    }
+    ScanSpec::<R>::read(archive).map(|spec| (spec, nulls))
 }
 
 /// The scan specs this thread read since it started, and their bytes (O176)
@@ -84,6 +94,8 @@ pub struct HeldSpec<R: ShoalTableSupport> {
     pub spec: ScanSpec<R>,
     /// Its filter's long fields' values held for lookup, built once from `spec`'s filter
     pub set: R::FilterSet,
+    /// The fields each row it keeps has a value for, or has none for (F180)
+    nulls: NullTests,
 }
 
 impl<R: ShoalTableSupport> HeldSpec<R> {
@@ -92,27 +104,41 @@ impl<R: ShoalTableSupport> HeldSpec<R> {
     /// # Arguments
     ///
     /// * `spec` - The spec, as its table's types
+    /// * `nulls` - Its null tests, each of an optional field of the table
     #[must_use]
-    pub fn new(spec: ScanSpec<R>) -> Self {
+    pub fn new(spec: ScanSpec<R>, nulls: NullTests) -> Self {
         // built once, for every row the page reads; a spec with no filter holds nothing
         let set = spec.filters.as_ref().map(R::filter_set).unwrap_or_default();
-        HeldSpec { spec, set }
+        HeldSpec { spec, set, nulls }
     }
 
-    /// Whether a row where it lies archived is kept by the spec's filter, given the filter it names
+    /// Whether the spec may drop a row, by its filter or a null test, so that each row has to be held to it
+    #[inline]
+    #[must_use]
+    pub fn filters_rows(&self) -> bool {
+        self.spec.filters.is_some() || !self.nulls.is_empty()
+    }
+
+    /// Whether a row where it lies archived is kept by the spec's filter and its null tests, kept by a spec that names
+    /// neither
     ///
     /// # Arguments
     ///
-    /// * `filter` - The spec's filter
     /// * `row` - The row, archived
     #[inline]
     #[must_use]
-    pub fn keeps_archived(&self, filter: &R::Filters, row: &<R as Archive>::Archived) -> bool {
-        // the held fields looked up, the rest searched in a line
-        R::is_filtered_archived_by(filter, &self.set, row)
+    pub fn keeps_archived(&self, row: &<R as Archive>::Archived) -> bool {
+        // whether a field has a value is read of its option alone, so it is asked first
+        self.nulls.keep(|field| R::has_value(field, row))
+            // the held fields looked up, the rest searched in a line
+            && self
+                .spec
+                .filters
+                .as_ref()
+                .is_none_or(|filter| R::is_filtered_archived_by(filter, &self.set, row))
     }
 
-    /// Whether a resident row is kept by the spec's filter, kept by a spec that names none
+    /// Whether a resident row is kept by the spec's filter and its null tests, kept by a spec that names neither
     ///
     /// # Arguments
     ///
@@ -120,11 +146,13 @@ impl<R: ShoalTableSupport> HeldSpec<R> {
     #[inline]
     #[must_use]
     pub fn keeps(&self, row: &R) -> bool {
-        // the held fields looked up, the rest searched in a line
-        self.spec
-            .filters
-            .as_ref()
-            .is_none_or(|filter| R::is_filtered_by(filter, &self.set, row))
+        self.nulls.keep(|field| row.has_value_native(field))
+            // the held fields looked up, the rest searched in a line
+            && self
+                .spec
+                .filters
+                .as_ref()
+                .is_none_or(|filter| R::is_filtered_by(filter, &self.set, row))
     }
 }
 
@@ -146,17 +174,18 @@ impl ReadSpec {
     /// # Arguments
     ///
     /// * `spec` - The spec, as its table's types
+    /// * `nulls` - Its null tests, each of an optional field of the table
     #[must_use]
-    pub fn new<R>(spec: ScanSpec<R>) -> Self
+    pub fn new<R>(spec: ScanSpec<R>, nulls: NullTests) -> Self
     where
         R: ShoalTableSupport,
         ScanSpec<R>: Send + Sync + 'static,
     {
         // what admission asks of it, judged once
-        let plain = spec.is_plain();
+        let plain = spec.is_plain() && nulls.is_empty();
         let projected = spec.is_projected();
         ReadSpec {
-            typed: Arc::new(HeldSpec::new(spec)),
+            typed: Arc::new(HeldSpec::new(spec, nulls)),
             plain,
             projected,
         }

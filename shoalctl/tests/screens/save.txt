@@ -3,7 +3,7 @@
 []└─┘
 [Cyan]┌[Cyan BOLD] Query [Cyan]─┐
 [Cyan]│[Magenta]SCAN[White] Film [Magenta]LIMIT[White] [LightBlue]#[White] [Cyan]│
-[Cyan]└ [Cyan BOLD]Film[DarkGray] · filter [Green]title[DarkGray] String[Cyan] ─┘
+[Cyan]└ [Cyan BOLD]Film[DarkGray] · filter [Green]title[DarkGray] String · is [White]tagline[DarkGray] String?[Cyan] ─┘
 [Cyan]┌ Save to your own queries on this cluster ─┐
 [Cyan]│[DarkGray]name: [] [Cyan]│
 [Cyan]│[DarkGray]in /tmp/shoalctl-screens-#/saved-state/queries/clusters/prod.yml[] [Cyan]│

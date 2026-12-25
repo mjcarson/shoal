@@ -14,7 +14,8 @@
 //! condition  := comparison { ws "OR" ws1 comparison }
 //! comparison := identifier ws ( "=" ws value
 //!                             | "IN" ws "(" ws value { ws "," ws value } ws ")"
-//!                             | range_op ws value )
+//!                             | range_op ws value
+//!                             | "IS" ws1 [ "NOT" ws1 ] "NULL" )
 //! range_op   := ">=" | "<=" | ">" | "<"
 //! limit      := "LIMIT" ws1 digits
 //! value      := string | float | integer | boolean | null
@@ -26,6 +27,10 @@
 //! null       := "null"
 //! identifier := xid_start { xid_continue }
 //! ```
+//!
+//! `IS NULL` and `IS NOT NULL` ask whether a row has a value for a field, whichever it is. Only a `SCAN` and its
+//! aggregates take one, of any optional field
+//! ([F180](../../../../docs/src/features/null-tests.md)), and binding refuses a `SELECT`'s by name.
 //!
 //! Keywords and the `true`/`false`/`null` literals are case-insensitive. Identifiers are not —
 //! the name after `FROM` is matched against the table's Rust struct name.
@@ -267,6 +272,12 @@ pub enum WhereConstraint {
     Values(Vec<WhereValue>),
     /// A range of values, from `<`, `<=`, `>`, or `>=`
     Range(WhereRange),
+    /// Whether the field has a value at all, from `IS NULL` or `IS NOT NULL`
+    /// ([F180](../../../../docs/src/features/null-tests.md))
+    Null {
+        /// Whether it was written with a `NOT`, so that the field has to have a value
+        negated: bool,
+    },
 }
 
 /// A field constrained by a where clause, and what it is constrained to
@@ -303,6 +314,8 @@ impl WhereClause {
             WhereConstraint::Range(range) => {
                 Either::Bounds(range.lower.iter().chain(range.upper.iter()))
             }
+            // a null test names no literal
+            WhereConstraint::Null { .. } => Either::Values([].iter()),
         }
     }
 
@@ -311,7 +324,7 @@ impl WhereClause {
         // only a set of values has a set of values to hand back
         match &self.constraint {
             WhereConstraint::Values(values) => Some(values),
-            WhereConstraint::Range(_) => None,
+            WhereConstraint::Range(_) | WhereConstraint::Null { .. } => None,
         }
     }
 
@@ -320,19 +333,29 @@ impl WhereClause {
         // only a range has bounds to hand back
         match &self.constraint {
             WhereConstraint::Range(range) => Some(range),
-            WhereConstraint::Values(_) => None,
+            WhereConstraint::Values(_) | WhereConstraint::Null { .. } => None,
         }
+    }
+
+    /// Whether this clause asks if its field has a value, rather than what the value is
+    #[must_use]
+    pub fn is_null_test(&self) -> bool {
+        matches!(self.constraint, WhereConstraint::Null { .. })
     }
 
     /// The first value this clause named
     ///
-    /// A comparison cannot parse without a value, so every clause holds at least one and this
-    /// never panics. It is for the callers that only ever expect one value.
+    /// It is for the callers that only ever expect one value. A comparison cannot parse without one, so every
+    /// clause but a null test holds at least one.
+    ///
+    /// # Panics
+    ///
+    /// For a null test, which names no value.
     pub fn first(&self) -> &Value {
         &self
             .values()
             .next()
-            .expect("a where clause always names a value")
+            .expect("a where clause that is no null test names a value")
             .value
     }
 }
@@ -1295,6 +1318,62 @@ fn starts_with_in(input: &str) -> bool {
     }
 }
 
+/// The word some input begins with, which is empty where it begins with none
+///
+/// # Arguments
+///
+/// * `input` - The remaining input
+fn leading_word(input: &str) -> &str {
+    let end = input.find(|letter: char| !is_ident_continue(letter)).unwrap_or(input.len());
+    &input[..end]
+}
+
+/// Parse an `IS NULL` or an `IS NOT NULL`, if that is what follows a field
+/// ([F180](../../../../docs/src/features/null-tests.md))
+///
+/// # Arguments
+///
+/// * `input` - Mutable reference to the input string slice being parsed
+/// * `original` - The original complete query string (used to calculate positions)
+/// * `field` - The field it is asked of, named in any error
+///
+/// # Returns
+///
+/// The test, or none where no `IS` follows the field, which consumes nothing
+///
+/// # Errors
+///
+/// An `IS` with anything but `NULL` or `NOT NULL` after it.
+fn null_test(input: &mut &str, original: &str, field: &str) -> Result<Option<WhereConstraint>, ShqlParseError> {
+    // take the next word if it is this keyword, in any case
+    let take = |input: &mut &str, keyword: &str| {
+        let found = leading_word(input).eq_ignore_ascii_case(keyword);
+        if found {
+            *input = input[keyword.len()..].trim_start();
+        }
+        found
+    };
+    if !take(input, "IS") {
+        return Ok(None);
+    }
+    let negated = take(input, "NOT");
+    // the last word leaves what follows it, since a connective needs the whitespace before it
+    if !leading_word(input).eq_ignore_ascii_case("NULL") {
+        return Err(ShqlParseError::at_position(
+            format!(
+                "Expected NULL{} after '{field} IS{}'. A field is tested for a value with IS NULL or IS NOT NULL, and \
+                 compared with one by =",
+                if negated { "" } else { " or NOT NULL" },
+                if negated { " NOT" } else { "" },
+            ),
+            original.len() - input.len(),
+            original,
+        ));
+    }
+    *input = &input["NULL".len()..];
+    Ok(Some(WhereConstraint::Null { negated }))
+}
+
 /// Parse a single literal and record the span it occupied
 ///
 /// # Arguments
@@ -1487,7 +1566,8 @@ fn range_operator(input: &mut &str) -> Option<RangeOp> {
 /// Three spellings produce a set of values - `<field> = <value>`, `<field> IN (<values>)`, and
 /// the `OR` of two comparisons the caller folds together - since a field allowed to take
 /// several values is the same query however it was written. A fourth,
-/// `<field> <operator> <value>`, bounds one end of a range instead.
+/// `<field> <operator> <value>`, bounds one end of a range instead, and a fifth, `<field> IS [NOT] NULL`, names no
+/// value.
 ///
 /// # Arguments
 ///
@@ -1521,14 +1601,17 @@ fn comparison<'a>(input: &mut &'a str, original: &'a str) -> Result<WhereClause,
         // this operator bounds one end of a range rather than naming a value
         let _ = ws.parse_next(input);
         WhereConstraint::Range(operator.into_range(where_value(input, original, &field)?))
+    } else if let Some(test) = null_test(input, original, &field)? {
+        // whether the field has a value, whichever it is
+        test
     } else {
         // the only operator left that we support is equality
         let equals: winnow::Result<&str> = "=".parse_next(input);
         equals.map_err(|_| {
             ShqlParseError::at_position(
                 format!(
-                    "Expected an operator after field '{}'. SHQL supports =, IN, and the range \
-                     operators <, <=, >, and >= on a sort key",
+                    "Expected an operator after field '{}'. SHQL supports =, IN, IS NULL, IS NOT NULL \
+                     and the range operators <, <=, >, and >= on a sort key",
                     field
                 ),
                 original.len() - input.len(),
@@ -1702,6 +1785,10 @@ fn merge_field_clauses(
                 )
                 .with_fix(Some(fix)));
             }
+            // whether a field has a value is asked once, and is said already by a value it has to have
+            (WhereConstraint::Null { .. }, _) | (_, WhereConstraint::Null { .. }) => {
+                return Err(null_test_joined(&field, "AND", field_start, field_end, original));
+            }
             // a value and a range are two different questions about one field
             _ => {
                 return Err(ShqlParseError::new(
@@ -1718,6 +1805,27 @@ fn merge_field_clauses(
         }
     }
     Ok(merged)
+}
+
+/// Build the error for a null test joined to another condition on the same field
+///
+/// # Arguments
+///
+/// * `field` - The name of the field
+/// * `joined` - The keyword that joined the two
+/// * `field_start` - The start position of the second one's field name in the original query string
+/// * `field_end` - The end position of that field name in the original query string
+/// * `original` - The original complete query string (used to render the error)
+fn null_test_joined(field: &str, joined: &str, field_start: usize, field_end: usize, original: &str) -> ShqlParseError {
+    ShqlParseError::new(
+        format!(
+            "'{field}' is tested for a value and constrained again by {joined}. IS NULL and IS NOT NULL are each a \
+             field's only condition: a field held to a value has one"
+        ),
+        field_start,
+        field_end,
+        original,
+    )
 }
 
 /// Fold one end of a range into the range a field already had
@@ -1862,6 +1970,10 @@ fn where_conditions<'a>(
                         next.field_end,
                         original,
                     ));
+                }
+                // and a null test is its field's only condition
+                if previous.is_null_test() || next.is_null_test() {
+                    return Err(null_test_joined(&next.field, "OR", next.field_start, next.field_end, original));
                 }
                 // OR chooses between values, and two ranges are a union with no access path
                 let (WhereConstraint::Values(kept), WhereConstraint::Values(added)) =

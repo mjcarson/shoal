@@ -284,7 +284,12 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// ([F179](../../../docs/src/features/partition-totals.md)). The query and its answer are appended to enums a
 /// build before it cannot read, so no client sends one, and no node forwards one, until
 /// [`TOTALS_WIRE_VERSION`] is activated.
-pub const PROTOCOL_VERSION: u8 = 33;
+///
+/// Went to 34 when a scan came to ask whether a field has a value
+/// ([F180](../../../docs/src/features/null-tests.md)). No peer frame moved, and a scan that asks nothing of the kind
+/// keeps its bytes: no node of a cluster answers one that does until [`NULL_TESTS_WIRE_VERSION`] is activated, since a
+/// build before it refuses the page by name.
+pub const PROTOCOL_VERSION: u8 = 34;
 
 /// The wire version a cluster has to have activated before it accepts a conditional write
 ///
@@ -438,6 +443,11 @@ pub const GROUP_FIELDS_WIRE_VERSION: u8 = 32;
 /// one anyway refuses it by name before any of it is forwarded, since a build before it ends the connection of a query
 /// it cannot read ([F179](../../../docs/src/features/partition-totals.md)). A standalone node answers from its start.
 pub const TOTALS_WIRE_VERSION: u8 = 33;
+
+/// The wire version a cluster answers a scan that asks whether a field has a value at: below it such a page is
+/// refused by name, so no scan is answered by some of its nodes and refused by others
+/// ([F180](../../../docs/src/features/null-tests.md)). A standalone node answers one from its start.
+pub const NULL_TESTS_WIRE_VERSION: u8 = 34;
 
 /// The oldest wire version a peer of this build is spoken to
 ///

@@ -19,9 +19,10 @@ use crate::keymap::Action;
 /// A query that a cell implies
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Drill {
-    /// Every row with this value of a filter field
+    /// Every row with this value of a filter field, or with none of an optional one, whatever its role
+    /// ([F180](../../../../docs/src/features/null-tests.md))
     Filter,
-    /// How many rows have this value of a filter field, or are in the partition with this row's key, which the nodes
+    /// How many rows have this value of a filter field, have none of an optional one, or are in the partition with this row's key, which the nodes
     /// count ([F179](../../../../docs/src/features/partition-totals.md))
     Count,
     /// How many rows of the table have each value of this field, or each values together of those selected, which the
@@ -84,6 +85,19 @@ fn grouped_by<'a>(grid: &'a Grid, table: &str, columns: &[ColumnInfo]) -> Result
     fields.collect()
 }
 
+/// Whether a cell of an optional field holds no value
+///
+/// Only an option's own `None` is written so: whatever one holds is written inside a `Some`, and text in quotes.
+///
+/// # Arguments
+///
+/// * `grid` - The grid
+/// * `number` - The row's number
+/// * `info` - The cell's column
+fn is_empty(grid: &Grid, number: u64, info: &ColumnInfo) -> bool {
+    info.optional && grid.shown(number, info.name) == Some("None")
+}
+
 impl Drill {
     /// The query an action asks a cell for, if it asks for one
     ///
@@ -109,16 +123,17 @@ impl Drill {
     ///
     /// * `info` - The cell's column
     /// * `columns` - Every column of its table
+    /// * `empty` - Whether the cell holds no value, which a scan tests a field of any role for
     ///
     /// # Errors
     ///
     /// Why they do not, by the column's name or by those SHQL cannot name together.
-    fn fits(self, info: &ColumnInfo, columns: &[ColumnInfo]) -> Result<(), String> {
+    fn fits(self, info: &ColumnInfo, columns: &[ColumnInfo], empty: bool) -> Result<(), String> {
         // the role this needs of the cell, and what it is called
         let (has, needs) = match self {
-            Drill::Filter => (info.has_role(ColumnRole::Filter), "only a filter field's value can be scanned for"),
+            Drill::Filter => (empty || info.has_role(ColumnRole::Filter), "only a filter field's value can be scanned for"),
             Drill::Count => (
-                info.has_role(ColumnRole::Filter) || info.has_role(ColumnRole::Partition),
+                empty || info.has_role(ColumnRole::Filter) || info.has_role(ColumnRole::Partition),
                 "only a filter or a partition field's value can be counted by",
             ),
             // a field is grouped by for its type and not its role, which binding the statement judges
@@ -153,7 +168,7 @@ impl Drill {
     ///
     /// Why it cannot: there is no cell, it is of no table, or its field has another role.
     fn cell<S: QuerySupport>(self, grid: &Grid) -> Result<(&str, Vec<ColumnInfo>), String> {
-        let (_, at) = grid.cursor();
+        let (number, at) = grid.cursor();
         let Some(column) = grid.columns.get(at).filter(|_| !grid.rows.is_empty()) else {
             return Err("there is no cell to read on from".to_owned());
         };
@@ -167,7 +182,7 @@ impl Drill {
         let Some(info) = field else {
             return Err(format!("'{}' is no field of {table}", column.name));
         };
-        self.fits(info, &columns)?;
+        self.fits(info, &columns, is_empty(grid, number, info))?;
         Ok((table, columns))
     }
 
@@ -212,11 +227,14 @@ impl Drill {
         let partition = || each(&|info| info.has_role(ColumnRole::Partition), " AND ");
         let cell = grid.columns[at].name.as_str();
         let keyed = columns.iter().any(|info| info.name == cell && info.has_role(ColumnRole::Partition));
+        // a field with no value is tested for one, since only a filter field's is compared
+        let empty = columns.iter().any(|info| info.name == cell && is_empty(grid, number, info));
+        let held = || if empty { Ok(format!("{cell} IS NULL")) } else { compared(cell, "=") };
         let query = match self {
-            Drill::Filter => format!("SCAN {table} WHERE {}", compared(cell, "=")?),
+            Drill::Filter => format!("SCAN {table} WHERE {}", held()?),
             // a partition's rows are where its key says, so no more than it is read
             Drill::Count if keyed => format!("SELECT COUNT(*) FROM {table} WHERE {}", partition()?),
-            Drill::Count => format!("SCAN COUNT(*) FROM {table} WHERE {}", compared(cell, "=")?),
+            Drill::Count => format!("SCAN COUNT(*) FROM {table} WHERE {}", held()?),
             Drill::Group => format!("SCAN COUNT(*) FROM {table} GROUP BY {}", grouped_by(grid, table, &columns)?.join(", ")),
             Drill::Partition => partition_of::<S>(grid, number)?,
             Drill::NextRows => {

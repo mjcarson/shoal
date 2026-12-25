@@ -41,6 +41,10 @@ fn label(field: &HintField) -> String {
     if field.condition {
         return "if".to_owned();
     }
+    // and what only a null test may, by how one begins
+    if field.tested {
+        return "is".to_owned();
+    }
     field.roles.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ")
 }
 

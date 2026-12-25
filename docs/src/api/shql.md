@@ -25,6 +25,7 @@ where      := ws1 "WHERE" ws1 condition { ws "AND" ws1 condition }
 condition  := comparison { ws "OR" ws1 comparison }
 comparison := identifier ws ( "=" ws value
                             | "IN" ws "(" ws value { ws "," ws value } ws ")"
+                            | "IS" ws1 [ "NOT" ws1 ] "NULL"        (a SCAN's alone)
                             | range_op ws value )
 range_op   := ">=" | "<=" | ">" | "<"
 limit      := "LIMIT" ws1 digits
@@ -290,6 +291,9 @@ draws. It takes no `WHERE`: `SCAN` counts what a filter keeps.
   Since [F179](../features/partition-totals.md) a `SELECT` takes `COUNT(*)`, `SUM`, `MIN`, `MAX` and `AVG` too, over the rows its `WHERE`
   selects, and answers one total: `SELECT COUNT(*) FROM Credit WHERE person = 'x'`. It is bound by `QuerySupport::parse_total` and asked by
   `total_shql` or `total_text`, never `parse`. It refuses `LIMIT`, `GROUP BY` and any other count by name.
+- **`IS NULL` and `IS NOT NULL` are a `SCAN`'s alone.** Since [F180](../features/null-tests.md) its `WHERE` tests any optional field for a value, filter field
+  or not, for rows, aggregates and groups: `SCAN COUNT(*) FROM Visit WHERE country IS NOT NULL AND took IS NOT NULL`. A field that always has a value
+  is refused by name, and so is a test in a `SELECT`. A cluster answers one from wire 34.
 - ~~**No `INSERT`, `UPDATE`, or `DELETE`.** Writes must be built as typed queries.~~ Each is a statement since
   [F172](../features/shql-writes.md), [above](#writes). A write names one row, and may end with a
   condition ([F173](../features/shql-conditions.md)).
@@ -518,7 +522,8 @@ like `SortedGet` does, and both split across shards the same way.
 A field marked neither partition, sort, nor filter has no `FieldRole`, so no condition may name it.
 It is refused by what it was declared to do: `'data' is an update field of Movie, which this WHERE
 cannot name`. Only a name that is no field of the table is `Unknown field`. Both list the fields the
-statement may name and no others: keys and filters for a `SELECT`, filters alone for a `SCAN`.
+statement may name and no others: keys and filters for a `SELECT`, filters alone for a `SCAN`'s values. A `SCAN`'s null test names any optional
+field, and `NullTests::bind` takes it out before a role is looked at ([F180](../features/null-tests.md)).
 ~~It was called unknown while the list held every field, itself among them~~
 ([Resolved #28](../appendix/resolved/unknown-field-names-a-valid-one.md)).
 
@@ -722,7 +727,8 @@ reads, and it pairs each projection with the table it projects so the menu can s
 
 The operator slot is the one place the menu consults a field's role: `=` and `IN` are offered for
 every field, and `<`, `<=`, `>`, `>=` only for a sort key. Binding refuses a range anywhere else,
-so offering one there would walk a user straight into an error the menu could see coming.
+so offering one there would walk a user straight into an error the menu could see coming. In a `SCAN`, `IS` is offered for an optional field alone, and `=`
+and `IN` for a filter field alone ([F180](../features/null-tests.md)).
 
 A `SHOW` is completed by `parser/complete/show.rs`, and has no schema hint, as it names no field.
 

@@ -183,7 +183,8 @@ where
     let failed = |key: u64, error: AggregateError| {
         ServerError::GlommioGeneric(format!("an aggregate's row of partition {key:016x} did not fold: {error}"))
     };
-    let filter = spec.spec.filters.as_ref();
+    // whether each row is held to a filter or a null test, asked once (F180)
+    let filters = spec.filters_rows();
     let folds = grouped || !body.partial.terms.is_empty();
     for partition in partitions {
         let key = partition.key;
@@ -211,8 +212,8 @@ where
                 #[allow(clippy::cast_possible_truncation)]
                 steps.take(each as usize).await;
                 // a row the filter drops is read and never counted
-                if let Some(filter) = filter {
-                    let kept = spec.keeps_archived(filter, row);
+                if filters {
+                    let kept = spec.keeps_archived(row);
                     if !kept {
                         // what holding a row to a filter cost is not in its bytes
                         steps.offer().await;
@@ -233,7 +234,7 @@ where
                         .map_err(|error| failed(key, error))?;
                 }
                 // what a filter and a fold cost is not in a row's bytes either, so the core is offered up
-                if filter.is_some() || folds {
+                if filters || folds {
                     steps.offer().await;
                 }
             }

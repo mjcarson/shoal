@@ -1501,3 +1501,49 @@ fn a_fix_of_another_text_does_not_apply() {
     assert_eq!(fix.apply("日本"), None);
     assert_eq!(fix.after(2).apply("__abcd").as_deref(), Some("__axd"));
 }
+
+/// A null test is read in any case and spacing, names no value, and leaves what follows it to be read
+/// ([F180](../../../../../docs/src/features/null-tests.md))
+#[test]
+fn a_null_test_is_read_however_it_is_spelled() {
+    for (test, negated) in [("IS NULL", false), ("is null", false), ("Is  Not\tNull", true), ("IS NOT NULL", true)] {
+        for (after, conditions, limit) in [("", 1, None), (";", 1, None), (" AND b = 1", 2, None), (" LIMIT 5", 1, Some(5))] {
+            let query = format!("SCAN T WHERE a {test}{after}");
+            let parsed = ParsedScan::new(&query).unwrap_or_else(|error| panic!("{query}: {error}"));
+            assert_eq!((parsed.conditions.len(), parsed.limit), (conditions, limit), "{query}");
+            let clause = &parsed.conditions[0];
+            assert!(matches!(clause.constraint, WhereConstraint::Null { negated: read } if read == negated), "{query}");
+            assert!(clause.is_null_test() && clause.values().next().is_none(), "{query}");
+            assert!(clause.as_values().is_none() && clause.as_range().is_none(), "{query}");
+        }
+    }
+    // two fields each have their own, and an aggregate's WHERE takes them too
+    let parsed = ParsedScan::new("SCAN COUNT(*) FROM T WHERE a IS NOT NULL AND b IS NULL GROUP BY c").expect("it parses");
+    assert!(parsed.conditions.iter().all(WhereClause::is_null_test));
+}
+
+/// A null test that is cut short, and one joined to anything else on its field, is refused by what is wrong with it
+#[test]
+fn a_null_test_that_says_too_little_or_too_much_is_refused() {
+    for (query, says) in [
+        ("SCAN T WHERE a IS", "Expected NULL or NOT NULL after 'a IS'"),
+        ("SCAN T WHERE a IS 5", "Expected NULL or NOT NULL after 'a IS'"),
+        ("SCAN T WHERE a IS NOT", "Expected NULL after 'a IS NOT'"),
+        ("SCAN T WHERE a IS NOT 'x'", "Expected NULL after 'a IS NOT'"),
+        ("SCAN T WHERE a IS NULLS", "Expected NULL or NOT NULL"),
+        ("SCAN T WHERE a ISNULL", "Expected an operator after field 'a'"),
+        ("SCAN T WHERE a IS NULL AND a = 1", "constrained again by AND"),
+        ("SCAN T WHERE a > 1 AND a IS NOT NULL", "constrained again by AND"),
+        ("SCAN T WHERE a IS NULL AND a IS NOT NULL", "constrained again by AND"),
+        ("SCAN T WHERE a IS NULL OR a = 1", "constrained again by OR"),
+        ("SCAN T WHERE a = 1 OR a IS NULL", "constrained again by OR"),
+        ("SCAN T WHERE a IS NULL OR b IS NULL", "'a' cannot be OR'd with 'b'"),
+    ] {
+        let error = ParsedScan::new(query).expect_err(query);
+        assert!(error.message.contains(says), "{query} said {}", error.message);
+        assert_eq!(error.fix, None, "{query}");
+    }
+    // a field may be named as either keyword is
+    let parsed = ParsedScan::new("SCAN T WHERE is IS NOT NULL AND null = 1").expect("it parses");
+    assert_eq!([&parsed.conditions[0].field, &parsed.conditions[1].field], ["is", "null"]);
+}
