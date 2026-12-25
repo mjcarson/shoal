@@ -22,6 +22,9 @@
 //! **One burst is answered once.** Whatever was sent before the window was last cut was sent by the window before it, so its being
 //! shed says nothing of the one there is now.
 //!
+//! **A stall is no size.** A cluster that takes nothing for a while times out every wave of rows sent again, and each cuts the window, so
+//! one that was cut doubles until it is half of what was too much, and grows by a quarter from there.
+//!
 //! **A window is tried smaller before it is tried larger**, since a round is fast by chance often enough that one only ever tried larger
 //! creeps up for as long as the import runs.
 //!
@@ -134,6 +137,8 @@ pub struct Pace {
     pub ended: bool,
     /// Whether rows wait as long with half as many in flight, as far as was tried
     own_wait: bool,
+    /// What the window doubles up to after a cut, half of what was too much
+    opens_to: usize,
 }
 
 impl Pace {
@@ -161,6 +166,7 @@ impl Pace {
             timed_out: 0,
             ended: false,
             own_wait: false,
+            opens_to: 0,
         }
     }
 
@@ -299,6 +305,10 @@ impl Pace {
     ///
     /// * `now` - The time
     fn cut(&mut self, now: Instant) {
+        // a cut on the way back says that the cluster still takes nothing, not that half as much was too much
+        if self.window > self.opens_to {
+            self.opens_to = self.window / 2;
+        }
         self.window = (self.window / 2).max(ROWS_A_BUNDLE);
         // what the cluster took before is no longer what it takes
         (self.phase, self.best, self.stalls, self.cut) = (Phase::Climbing, None, 0, Some(now));
@@ -323,10 +333,13 @@ impl Pace {
         (self.began, self.done, self.held_back, self.mixed) = (now, 0, false, mixed);
     }
 
-    /// Grow the window by a quarter, to see whether that is faster
+    /// Grow the window by a quarter, or twofold on the way back from a cut, to see whether that is faster
     fn climb(&mut self) {
         self.phase = Phase::Climbing;
-        self.window += (self.window / 4).max(ROWS_A_BUNDLE);
+        self.window += match self.window * 2 <= self.opens_to {
+            true => self.window,
+            false => (self.window / 4).max(ROWS_A_BUNDLE),
+        };
     }
 
     /// Size the window by the rate of a round it held back
@@ -610,6 +623,29 @@ mod tests {
         cluster.now = sent + Duration::from_secs(21);
         cluster.run(&mut pace, 4_000);
         assert!(pace.window() >= before / 2, "{before} {pace:?}");
+    }
+
+    /// A cluster that took nothing for a while is soon given about half of what it was given before, and then more by a quarter
+    #[test]
+    fn a_window_is_soon_back_after_a_stall() {
+        let mut cluster = Cluster::of(100_000.0);
+        cluster.wait = Duration::from_millis(500);
+        let mut pace = Pace::new(cluster.now);
+        cluster.run(&mut pace, 4_000);
+        let before = pace.window();
+        assert!(before >= 6_400, "{pace:?}");
+        // every wave of rows that is sent again times out, until the least is in flight
+        while pace.window() > ROWS_A_BUNDLE {
+            cluster.now += Duration::from_secs(5);
+            pace.overloaded(Overload::TimedOut, 100, cluster.now, cluster.now);
+        }
+        cluster.flights.iter_mut().for_each(|at| *at += Duration::from_secs(40));
+        cluster.free = cluster.now;
+        let since = cluster.now;
+        while pace.window() < before / 5 {
+            cluster.run(&mut pace, 1);
+        }
+        assert!(cluster.now - since < Duration::from_secs(9), "{:?} {before} {pace:?}", cluster.now - since);
     }
 
     /// Only what says that a node has too much to do cuts a window

@@ -2023,7 +2023,8 @@ what the cluster takes ([`Pace`](code:shoalctl/src/imports/pace.rs::Pace)):
 - **It doubles only while a round takes under a second, and grows no more past two and a half**, since a row waits for about a round and a write is
   given five seconds. Past that half as many are tried, and kept only if as many rows land: a cluster on disks takes long over a write however few
   it is given.
-- **It halves when a write is shed or is not done in its time**, once for all that were sent before it halved, and then grows by a quarter at a time. Rows
+- **It halves when a write is shed or is not done in its time**, once for all that were sent before it halved. It then doubles
+  until it is half of what was too much, so that a cluster which stalls is soon given as many again, and grows by a quarter from there. Rows
   that are sent again go first and are held to it as new ones are. A lost
   connection or a group with no leader says nothing of the load, and changes nothing.
 

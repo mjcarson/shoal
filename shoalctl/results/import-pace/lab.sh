@@ -18,7 +18,7 @@ for host in europa titan hyperion; do
     $on sudo cpupower frequency-set -g performance > /dev/null
 done
 EOF
-sudo systemd-run --unit=shoal-import-pace --collect --uid="$(id -un)" -p "Environment=HOME=$HOME" -p "Environment=PATH=$PATH" \
+sudo systemd-run --unit=shoal-import-pace --collect --uid="$(id -un)" -p "Environment=HOME=$HOME" -p "Environment=PATH=$PATH" -p "Environment=LOG=${LOG:-}" \
     -p LimitMEMLOCK=infinity -p LimitNOFILE=524288 -p TimeoutStartSec=300 -p TimeoutStopSec=600 \
     -p "ExecStartPre=/bin/bash $HERE/hold.sh" -p "ExecStopPost=/bin/bash $HERE/restore.sh" \
     -p "StandardOutput=append:$HERE/lab.log" -p "StandardError=append:$HERE/lab.log" \
