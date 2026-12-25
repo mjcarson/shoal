@@ -2262,6 +2262,11 @@ cargo test -p shoal-core --lib a_grouped_walk_is_sized_by_what_its_rows_could_ad
 cargo test -p shoal --test scan_groups
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 grouped_aggregate_refused_below_wire_29
 cargo test -p shoalctl --test scan_pages --test grid -- group
+# a group by several fields (F178): the pair's fold and the ask's second version; each pair's rows; wire 32's gate; shoalctl's keys
+cargo test -p shoal-proto --lib -- groups
+cargo test -p shoal --test scan_groups a_count_by_two_fields_is_each_pairs_rows
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 group_by_several_refused_below_wire_32
+cargo test -p shoalctl --test drill several_columns_are_counted_by_together
 # what a cluster is running, listed and stopped (F176): the board of scans and the bundle a stop takes in shoal-core; a standalone
 # node's scans and split reads stopped from another client; a scan of three members stopped on all, and wire 30's gate; shoalctl's
 # tab over a stub node, and one shoalctl's scan stopped from another's. a dropped client's scan connection closes (Resolved #510)

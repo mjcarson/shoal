@@ -264,6 +264,7 @@ fn the_hint_agrees_with_the_binder() {
         "SCAN Film",
         "SCAN Film WHERE watched = true LIMIT 5",
         "SCAN COUNT(*), AVG(score) FROM Film WHERE title = 'x' GROUP BY watched",
+        "SCAN COUNT(*) FROM Film GROUP BY watched, title",
         "SCAN Reading UNDER sensor = 7",
         "SCAN Reading UNDER sensor = 7 FROM day = 2, minute = 3 TO day = 1, minute = 0 ROWS LIMIT 9",
         "INSERT INTO Film (id, title, watched, overview, score) VALUES (1, 'a', false, 'b', 1.5)",

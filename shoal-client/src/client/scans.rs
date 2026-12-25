@@ -1225,7 +1225,7 @@ impl<S: QuerySupport> Shoal<S> {
     ///
     /// * `token` - The checkpoint's bytes
     /// * `scan` - The same scan the checkpoint was taken from
-    /// * `grouped` - The same field to group by, columns and terms
+    /// * `grouped` - The same fields to group by, columns and terms
     ///
     /// # Errors
     ///

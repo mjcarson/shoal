@@ -561,7 +561,8 @@ which a standalone node grants only beside streams and cancels and a cluster nod
   an operation and a field's position. Its answer is `STREAMED` when it kept a row, its body chunks of kind 6
   (`Vec<GroupEntry>`), with no values in its head. A cluster answers one only once wire 29 is activated, refusing
   `WireVersion` before. A build before it refuses one `InvalidRequest` and keeps the connection, so it takes no
-  capability bit.
+  capability bit. An ask by two to six fields ([F178](../features/group-by-several-fields.md)) is version 2 of the same 80 bytes,
+  their count in byte 3 and their positions a `u16` each from byte 4, answered from wire 32.
 - **A scan someone else stopped** ([F176](../features/running-operations.md)) has its pages answered with one `Error` frame each of code
   `Stopped` (34), those in flight and any asked in the ten minutes after. It is not `Cancelled` (33), which a client drops as
   the acknowledgement of its own cancel.

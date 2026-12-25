@@ -291,8 +291,9 @@ pub enum AggregateColumn {
     Term(usize),
     /// `AVG(field)`: the sum at this index over the rows that had a value
     Average(usize),
-    /// The value a group is named by, a grouped statement's first column (F175)
-    Group,
+    /// The value of the field at this index among those grouped by, which name a group: a grouped statement's first
+    /// columns (F175, [F178](../../../../docs/src/features/group-by-several-fields.md))
+    Group(usize),
     /// `COUNT(field)`: the rows with a value, by the group column at this index
     Counted(usize),
     /// The rows with no value for the field the group column at this index counts
@@ -340,11 +341,11 @@ impl ShqlAggregate {
         let mut columns = Vec::with_capacity(parsed.aggregates.len());
         let mut headings = Vec::with_capacity(parsed.aggregates.len());
         let mut ask = GroupAsk::default();
-        // the group's own value first, headed by its field (F175)
-        if let Some(by) = &parsed.group_by {
+        // the group's own values first, each headed by its field (F175, F178)
+        for (index, by) in parsed.group_by.iter().enumerate() {
             let span = (by.start, by.end);
-            ask.by = Some(Self::key_field::<R>(&by.field, "grouped by", span, span, query)?);
-            columns.push(AggregateColumn::Group);
+            ask.by.push(Self::key_field::<R>(&by.field, "grouped by", span, span, query)?);
+            columns.push(AggregateColumn::Group(index));
             headings.push(by.field.clone());
         }
         for aggregate in &parsed.aggregates {
@@ -547,7 +548,7 @@ impl ShqlAggregate {
         self.rows_keyed(total, most, GroupKey::to_string)
     }
 
-    /// A total by group as [`rows`](Self::rows) draws it, each group's value written by the caller
+    /// A total by group as [`rows`](Self::rows) draws it, each group's value of each field written by the caller
     ///
     /// A string reading `NULL` and the group of no value are drawn alike by [`rows`](Self::rows), which a caller
     /// that has to tell them apart writes itself.
@@ -556,7 +557,7 @@ impl ShqlAggregate {
     ///
     /// * `total` - The total
     /// * `most` - The most groups to draw, none for every one
-    /// * `written` - A group's value as its cell
+    /// * `written` - A group's value of one field as its cell
     #[must_use]
     pub fn rows_keyed(
         &self,
@@ -568,13 +569,14 @@ impl ShqlAggregate {
             self.columns
                 .iter()
                 .map(|column| match column {
-                    AggregateColumn::Group => written(key),
+                    // the key's value of this field, a cell of its own
+                    AggregateColumn::Group(index) => key.fields().get(*index).map_or_else(String::new, &written),
                     column => Self::cell(*column, group.rows, &group.values, Some(group)),
                 })
                 .collect()
         };
         // one total of no row is still a total
-        if total.is_empty() && total.ask().by.is_none() {
+        if total.is_empty() && total.ask().by.is_empty() {
             return vec![draw(&GroupKey::Null, &Group::empty(total.ask(), total.terms()))];
         }
         total.largest(most).into_iter().map(|(key, group)| draw(key, group)).collect()
@@ -610,8 +612,8 @@ impl ShqlAggregate {
                     .map_or_else(null, |sum| (sum.as_f64() / value.counted as f64).to_string()),
                 _ => null(),
             },
-            // a group's value is written from its key, and a total of no groups has none
-            AggregateColumn::Group => null(),
+            // a group's values are written from its key, and a total of no groups has none
+            AggregateColumn::Group(_) => null(),
             AggregateColumn::Counted(index) | AggregateColumn::Distinct(index) => {
                 counted(index).map_or_else(null, |count| count.to_string())
             }

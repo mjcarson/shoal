@@ -180,7 +180,11 @@ fn a_scan_offers_its_aggregates_and_their_fields() {
     // what its aggregates are grouped by
     assert_eq!(asked("SCAN COUNT(*) FROM Film GROUP "), ["BY"]);
     assert_eq!(asked("SCAN COUNT(*) FROM Film GROUP BY "), ["id", "title", "watched", "score"]);
-    assert!(asked("SCAN COUNT(*) FROM Film GROUP BY title ").is_empty());
+    // whatever its filter names, and another until every one that can be is named
+    assert_eq!(asked("SCAN COUNT(*) FROM Film WHERE title = 'a' GROUP BY "), ["id", "title", "watched", "score"]);
+    assert_eq!(asked("SCAN COUNT(*) FROM Film GROUP BY title "), [","]);
+    assert_eq!(asked("SCAN COUNT(*) FROM Film GROUP BY title, "), ["id", "watched", "score"]);
+    assert!(asked("SCAN COUNT(*) FROM Film GROUP BY title, id, score, watched ").is_empty());
 }
 
 /// A LIST offers the schema's buckets and none of its tables

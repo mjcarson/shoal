@@ -59,7 +59,8 @@ the shards, a page's groups bounded, and the client's not.
 
 A grouped page is an aggregate's page ([F156](shard-aggregates.md)) that sets a bound on its answer's bytes, which no
 aggregate's page did. Its spec's bytes open with an 80-byte ask: the field grouped by, if any, and up to sixteen columns,
-each an operation and a field's position. Its answer has a body, of chunks of a new kind 6, each a run of whole groups:
+each an operation and a field's position. One of several fields is a second version of it, in the same bytes
+([F178](group-by-several-fields.md)). Its answer has a body, of chunks of a new kind 6, each a run of whole groups:
 a key, its rows, each term's value and each column's.
 
 A cluster answers one from wire 29 (`GROUP_WIRE_VERSION`), and a standalone node always. One below it refuses
@@ -104,8 +105,8 @@ A cluster answers one from wire 29 (`GROUP_WIRE_VERSION`), and a standalone node
 
 - **Grouping a large table by a unique field, or counting its distinct values exactly, can exhaust the client's memory.** This was
   accepted (Q65).
-- **`GROUP BY` takes one field.** Several are refused by name
-  ([todos](../appendix/todos.md#group-by-several-fields)).
+- ~~**`GROUP BY` takes one field.** Several are refused by name.~~ It takes up to six since
+  [F178](group-by-several-fields.md) (2026-12-25).
 - **No `HAVING`, `ORDER BY` or `LIMIT` over groups.** A client takes the largest with `Groups::largest`.
 - **One group's exact distinct values are archived in one step**, so a page with a single group of many holds its executor for
   up to its answer's bound, 1 MiB unless asked.

@@ -82,7 +82,7 @@ impl AggregateBody {
     ///
     /// # Arguments
     ///
-    /// * `ask` - The field to group by, and what to count of each group
+    /// * `ask` - The fields to group by, and what to count of each group
     /// * `terms` - The terms of each group
     #[must_use]
     pub fn grouped(ask: &GroupAsk, terms: &[AggregateTerm]) -> Self {

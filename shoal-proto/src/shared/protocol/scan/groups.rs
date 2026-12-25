@@ -169,6 +169,52 @@ mod tests {
         assert!(read_groups(&AlignedVec::new(), 0, 0).expect("no groups").is_empty());
     }
 
+    /// A group of one field's value keeps the bytes it had at wire 29, whatever kind of key came after it, so a
+    /// client and a node of two builds read one another's
+    #[test]
+    fn a_group_of_one_field_is_pinned_by_its_bytes() {
+        let mut keys = vec![GroupKey::Null, GroupKey::Bool(true), GroupKey::Int(-7), GroupKey::Float(1.5f64.to_bits())];
+        keys.extend([GroupKey::Text("a name past what is held inline".to_owned()), GroupKey::Uuid([7; 16])]);
+        keys.push(GroupKey::Time(crate::shared::groups::TimeKind::Date, 9, 0));
+        let entries = keys.into_iter().map(|key| GroupEntry { key, ..group("", 3) }).collect();
+        let body = body_of(&[entries]);
+        assert_eq!((body.len(), gxhash::gxhash64(&body, 0)), (864, 8_131_297_696_602_381_628));
+    }
+
+    /// Groups of six fields take no more bytes in a body than their page counted them as holding, short strings and
+    /// long
+    #[test]
+    fn groups_of_many_fields_encode_within_what_they_are_counted_as() {
+        use crate::shared::aggregates::{AggregateError, Number};
+        use crate::shared::groups::{GroupAsk, GroupKeyRef, GroupRow, Groups};
+        /// A row whose every field is one string
+        struct Row(String);
+        impl GroupRow for Row {
+            /// The string
+            fn key(&self, _position: u16) -> Result<GroupKeyRef<'_>, AggregateError> {
+                Ok(GroupKeyRef::Text(&self.0))
+            }
+            /// Every field has a value
+            fn is_filled(&self, _position: u16) -> Result<bool, AggregateError> {
+                Ok(true)
+            }
+            /// No field aggregates
+            fn number(&self, _position: u16) -> Result<Option<Number>, AggregateError> {
+                Ok(None)
+            }
+        }
+        for fields in [2, 6] {
+            for wide in [1, 9, 40] {
+                let ask = GroupAsk { by: (0..fields).collect(), columns: Vec::new() };
+                let mut groups = Groups::empty(&ask, &[]);
+                (0..200).for_each(|n| groups.add_row(&Row(format!("{n:0>wide$}"))).expect("the row folds"));
+                let counted = groups.bytes();
+                let encoded = body_of(&[groups.into_entries().collect()]).len() as u64;
+                assert!(encoded <= counted, "{fields} fields of {wide} bytes: {encoded} past {counted}");
+            }
+        }
+    }
+
     /// A body that cannot be right is refused: its length, its count of chunks, a head's fields, a root cut short
     #[test]
     fn a_body_that_cannot_be_right_is_refused() {

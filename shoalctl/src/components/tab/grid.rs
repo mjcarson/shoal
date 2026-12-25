@@ -295,6 +295,8 @@ pub struct Grid {
     total: bool,
     /// How many groups the total has, those not drawn yet among them, for one by group (F175)
     groups: Option<u64>,
+    /// How many columns, from the first, are the values a group is named by: one a field of its `GROUP BY` (F178)
+    keys: usize,
     /// The cell the cursor is on
     cursor: Spot,
     /// The cell a selection was started from
@@ -389,6 +391,7 @@ impl Grid {
             key,
             total: false,
             groups: None,
+            keys: 0,
             cursor: start,
             anchor: start,
             shape: Shape::Cell,
@@ -501,34 +504,39 @@ impl Grid {
         Grid { total: true, ..Self::new(columns, None) }
     }
 
-    /// A grid of an aggregate's total by group, a group a row under its value
-    /// ([F175](../../../../docs/src/features/grouped-aggregates.md))
+    /// A grid of an aggregate's total by group, a group a row under its value of each field it is grouped by
+    /// ([F175](../../../../docs/src/features/grouped-aggregates.md),
+    /// [F178](../../../../docs/src/features/group-by-several-fields.md))
     ///
     /// # Arguments
     ///
-    /// * `headings` - The heading of each column, the field grouped by first
+    /// * `headings` - The heading of each column, the fields grouped by first
+    /// * `keys` - How many fields it is grouped by
     #[must_use]
-    pub fn of_groups(headings: &[String]) -> Self {
+    pub fn of_groups(headings: &[String], keys: usize) -> Self {
         let mut grid = Self::of_aggregate(headings);
         // a group's value is written as a row writes the field, so a text that reads `NULL` is not drawn as a null
-        if let Some(value) = grid.columns.first_mut() {
+        for value in grid.columns.iter_mut().take(keys) {
             value.written = Written::Debug;
         }
-        grid.groups = Some(0);
+        (grid.groups, grid.keys) = (Some(0), keys);
         grid
     }
 
-    /// Say which column counts a group's rows and what field the groups are of, which its histogram goes by
+    /// Say which column counts a group's rows and what fields the groups are of, which its histogram goes by
     ///
     /// # Arguments
     ///
     /// * `counts` - The place of the statement's `COUNT(*)`, if it has one
-    /// * `info` - The field grouped by, if the schema describes it
+    /// * `infos` - The columns of the table, as far as the schema describes them
     #[must_use]
-    pub fn counted(mut self, counts: Option<usize>, info: Option<&ColumnInfo>) -> Self {
+    pub fn counted(mut self, counts: Option<usize>, infos: &[ColumnInfo]) -> Self {
         self.counts = counts;
-        if let (Some(value), Some(info)) = (self.columns.first_mut(), info) {
-            value.holds = Holds::of(info);
+        for value in self.columns.iter_mut().take(self.keys) {
+            // each column of a group's values is headed by its field
+            if let Some(info) = infos.iter().find(|info| info.name == value.name) {
+                value.holds = Holds::of(info);
+            }
         }
         self
     }
@@ -558,14 +566,13 @@ impl Grid {
     pub fn of_scan<S: QuerySupport>(scan: &ShqlScan) -> Self {
         // an aggregate's columns are its statement's, a scan's of rows its table's fields
         match &scan.aggregate {
-            // by group its rows are its groups', their value first
-            Some(aggregate) if aggregate.group.as_ref().is_some_and(|ask| ask.by.is_some()) => {
+            // by group its rows are its groups', their values first
+            Some(aggregate) if aggregate.group.as_ref().is_some_and(|ask| !ask.by.is_empty()) => {
                 let counts = aggregate.columns.iter().position(|column| *column == AggregateColumn::Count);
-                // what the groups' values are goes by the type of the field they are of
-                let field = aggregate.headings.first();
-                let info = S::table_columns(scan.table_name)
-                    .and_then(|columns| columns.into_iter().find(|info| Some(info.name) == field.map(String::as_str)));
-                Self::of_groups(&aggregate.headings).counted(counts, info.as_ref())
+                let keys = aggregate.group.as_ref().map_or(0, |ask| ask.by.len());
+                // what the groups' values are goes by the types of the fields they are of
+                let infos = S::table_columns(scan.table_name).unwrap_or_default();
+                Self::of_groups(&aggregate.headings, keys).counted(counts, &infos)
             }
             Some(aggregate) => Self::of_aggregate(&aggregate.headings),
             None => Self::of_rows::<S, _>(scan.table_name, &scan.headers),
@@ -985,6 +992,11 @@ impl Grid {
         self.groups.is_some()
     }
 
+    /// How many columns, from the first, are the values a group is named by, none for rows that are no groups
+    pub(super) fn group_keys(&self) -> usize {
+        self.keys
+    }
+
     /// Whether its rows are matched to another result's as they are now
     pub(crate) fn is_matched(&self) -> bool {
         self.side.is_some()
@@ -1327,7 +1339,8 @@ impl Grid {
     /// under the cursor is
     ///
     /// A total by group is of the field it is grouped by, whichever column the cursor is in, each group as many rows as
-    /// its `COUNT(*)` says. It is folded again only when a summary would be.
+    /// its `COUNT(*)` says. One by several is of the one the cursor is in, its rows summed over the others, or of the
+    /// first where the cursor is on a figure (F178). It is folded again only when a summary would be.
     ///
     /// # Errors
     ///
@@ -1344,7 +1357,10 @@ impl Grid {
                 Some(selection) if selection.shape != Shape::Cell => selection.rows,
                 _ => self.first()..=self.last(),
             },
-            column: if counts.is_some() { 0 } else { self.cursor.column },
+            column: match counts {
+                Some(_) if self.cursor.column >= self.keys => 0,
+                _ => self.cursor.column,
+            },
             revision: self.revision,
             gone: self.deletes.gone(self.first()),
         };

@@ -1360,7 +1360,7 @@ What is offered depends on where the cursor sits in the grammar:
 | After an aggregate | `FROM`, or `,` and another; then the tables the binder takes those aggregates of, or every table where it takes none |
 | After a `SCAN`'s table | `WHERE`, `LIMIT`, and `UNDER` where the table declares an order; after an aggregate's, `WHERE` and `GROUP BY` |
 | In a `SCAN`'s `WHERE` | The filter fields not yet named, and only the same one after `OR` |
-| After `GROUP BY` | The fields that can be a key |
+| After `GROUP BY` | The fields that can be a key; after one, `,` and another not yet named, up to six |
 | After `UNDER` | The table's placement fields not yet named, then `FROM`, `TO`, `ROWS` and `LIMIT` |
 | After `FROM` and `TO` of an ordered scan | Its order fields not yet named |
 | After `LIST` | The schema's buckets and no table, then `LIMIT` |
@@ -2247,10 +2247,12 @@ distinct counts. The figures measure nothing.
 - **The cursor stays on its row's number**, not on its group: a group may move up as its count grows.
 - **The rows of no value are a group too**, drawn `NULL` as a null is. A text that reads `NULL` is drawn as text.
 - **`Ctrl-c` keeps the groups drawn last**, said to be partial, and so does a page that is refused.
+- **By several fields** ([F178](../features/group-by-several-fields.md)) a row has a column for each, in the order the statement names
+  them, and a group is told from another by them all, in [results side by side](#results-side-by-side) and a watch.
 - **`COUNT(a, b)`, `COUNT(DISTINCT f)` and `APPROX_COUNT_DISTINCT(f)`** with no `GROUP BY` draw one row, as a total does. An estimate is
   drawn `~1234`.
-- **A field with a value a row takes this terminal's memory for every one**, since the client holds every group. No key writes a
-  `GROUP BY` yet ([todos](../appendix/todos.md#a-shoalctl-key-that-groups-by-a-column)).
+- **A field with a value a row takes this terminal's memory for every one**, since the client holds every group. ~~No key writes a
+  `GROUP BY` yet.~~ [`f h`](#from-a-value-to-a-query) writes one.
 
 ### A table's largest and busiest partitions
 
@@ -2395,7 +2397,8 @@ Since 2026-12-23 `H` (`Space h`) draws how often each value of the cursor's colu
 - **It is of the rows loaded, and says so** as [a summary](#a-selected-columns-summary) does: every row held, or those of a selection of
   more than the cell under the cursor. An edit counts once it is applied, and a deleted row no longer does.
 - **A whole table's is that of its groups.** `f h` runs `SCAN COUNT(*) FROM t GROUP BY f` and draws it so, and `H` draws any
-  [count by group](#a-count-by-group), whichever column the cursor is in. Each group weighs what its `COUNT(*)` says, and a statement
+  [count by group](#a-count-by-group), whichever column the cursor is in. A count by several fields is drawn by the one the
+  cursor is in, its rows summed over the others, or by the first from a figure's column. Each group weighs what its `COUNT(*)` says, and a statement
   without one is asked to name it. While it runs the smallest groups past 1,000 are counted together as not drawn yet.
 - **A frame costs nothing for it** while the rows, the selection and the column are as they were
   ([`Grid::histogram`](code:shoalctl/src/components/tab/grid.rs::Grid::histogram)). Folding a column of 10,000 rows took
@@ -2482,6 +2485,7 @@ the overlay lists the queries that this cell can be asked. For a row of `Credit`
 | `f f` | a filter field | `SCAN Credit WHERE job = 'Director'` |
 | `f c` | a filter field | `SCAN COUNT(*) FROM Credit WHERE job = 'Director'` |
 | `f h` | any field that [can be grouped by](../features/grouped-aggregates.md) | `SCAN COUNT(*) FROM Credit GROUP BY job` |
+| `f h` | several columns selected | `SCAN COUNT(*) FROM Credit GROUP BY title, job` |
 | `f p` | the partition key | `SELECT * FROM Credit WHERE person = 'Peter O''Toole'` |
 | `f n` | the sort key | `SELECT * FROM Credit WHERE person = 'Peter O''Toole' AND title > 'Movie 016' LIMIT 4` |
 | `f o` | a field that places or orders a [declared order](../features/declared-order.md) | `SCAN Rating UNDER movie = 1 FROM day = 5` |
@@ -2495,6 +2499,8 @@ the overlay lists the queries that this cell can be asked. For a row of `Credit`
 - **`f h` names no value**, so it is asked of a field whatever its role and whatever the cell holds. Its tab opens with
   [the histogram](#a-columns-histogram) up beside the groups, over the whole table: a `WHERE` of the statement the row came from
   is not carried over. A list, a map or an enum of the schema's own is refused by name.
+- **`f h` over a selection of several columns groups by them all**, left to right, up to six. A selection of whole rows picks no column, so
+  it groups by the cursor's.
 - **`f n` reads as many rows as the statement its row came from**: the `LIMIT` that ran, whatever the query box has said since,
   and none where there was none, which reads the rest of the partition.
 - **A partition key of several fields is named whole** by `f p` and `f n`, from any of its fields, with the row's own values:
@@ -2826,9 +2832,9 @@ of its own since 2026-12-23, and the query bar is edited by focusing it.
 
 There are two doctests — the crate-level example (`lib.rs`), which is compile-only (`no_run`),
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
-~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 11, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
+~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 13, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `hints.rs`, 10, `schema_hint.rs`, 8, `highlight.rs`, 9, `diagnosis.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 11, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 27, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `hints.rs`, 10, `schema_hint.rs`, 8, `highlight.rs`, 9, `diagnosis.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 12, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 27, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes

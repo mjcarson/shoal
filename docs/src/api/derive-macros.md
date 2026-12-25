@@ -292,6 +292,9 @@ let groups = client
     .await?;
 ```
 
+Each `.by` adds a field, up to six, and a group is then of each run of their values
+([F178](../features/group-by-several-fields.md)).
+
 Whether a field's type is a key is asked of the compiler at the concrete type, so an alias works, and a field whose type
 is none compiles and is refused by name where it is grouped by. A type of a schema's own named `{Row}Group` collides with it.
 

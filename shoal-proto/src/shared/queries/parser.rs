@@ -174,7 +174,7 @@
 //!   of one range. Two values for one field are a union, not an intersection, so that has to be
 //!   written with `IN` to say what it means.
 //! - No `ORDER BY` or `JOIN`, and no aggregates in a `SELECT`: a [`ParsedScan`] takes them, with a
-//!   `GROUP BY` of one field.
+//!   `GROUP BY` of up to six fields.
 //! - A write names one row: [`ParsedWrite`]'s `UPDATE` and `DELETE` take a whole key and no other
 //!   condition, and an `INSERT` takes one row.
 //! - A `WHERE` clause is mandatory, and it must constrain a partition key.
@@ -189,6 +189,7 @@ use winnow::prelude::*;
 use winnow::token::{take_till, take_while};
 
 use crate::client::{ShqlFix, ShqlParseError};
+use crate::shared::groups::MAX_GROUP_FIELDS;
 use crate::shared::traits::TableSchemaSupport;
 
 mod complete;
@@ -2068,7 +2069,8 @@ impl ParsedSelect {
 /// `COUNT(<field>, ..)` counts the rows with a value for each field, `COUNT(DISTINCT <field>)` a field's
 /// distinct values and `APPROX_COUNT_DISTINCT(<field>)` an estimate of them, and `GROUP BY <field>` after the
 /// `WHERE` answers every aggregate for each value of a field
-/// ([F175](../../../../docs/src/features/grouped-aggregates.md)).
+/// ([F175](../../../../docs/src/features/grouped-aggregates.md)), or for each values met together of several
+/// ([F178](../../../../docs/src/features/group-by-several-fields.md)).
 #[derive(Debug, Clone)]
 pub struct ParsedScan {
     /// The name of the table this scan reads
@@ -2081,8 +2083,8 @@ pub struct ParsedScan {
     pub limit: Option<usize>,
     /// The aggregates it asks, in the order written, or none for a scan of rows
     pub aggregates: Vec<ParsedAggregate>,
-    /// The field its aggregates are grouped by, none for one total
-    pub group_by: Option<ParsedGroupBy>,
+    /// The fields its aggregates are grouped by together, each once and in the order written, none for one total
+    pub group_by: Vec<ParsedGroupBy>,
     /// For `SCAN <table> UNDER ..`, a declared order's placement value and bounds, none for a scan of the
     /// whole table ([F169](../../../../docs/src/features/shql-ordered-scan.md))
     pub ordered: Option<ParsedOrdered>,
@@ -2223,7 +2225,7 @@ fn ordered_clause<'a>(
     }
 }
 
-/// The field a SCAN statement's aggregates are grouped by ([F175](../../../../docs/src/features/grouped-aggregates.md))
+/// A field a SCAN statement's aggregates are grouped by ([F175](../../../../docs/src/features/grouped-aggregates.md))
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedGroupBy {
     /// The field, as written
@@ -2234,7 +2236,8 @@ pub struct ParsedGroupBy {
     pub end: usize,
 }
 
-/// Parse a SCAN statement's `GROUP BY <field>`, from its keyword on
+/// Parse a SCAN statement's `GROUP BY <field>[, ..]`, from its keyword on
+/// ([F178](../../../../docs/src/features/group-by-several-fields.md))
 ///
 /// # Arguments
 ///
@@ -2243,30 +2246,43 @@ pub struct ParsedGroupBy {
 ///
 /// # Errors
 ///
-/// No `BY`, no field, or a second one, each pointing at where it went wrong.
-fn group_by(input: &mut &str, query: &str) -> Result<ParsedGroupBy, ShqlParseError> {
+/// No `BY`, no field, one named twice, or more than a page groups by, each pointing at where it went wrong.
+fn group_by(input: &mut &str, query: &str) -> Result<Vec<ParsedGroupBy>, ShqlParseError> {
     *input = &input["GROUP".len()..];
     let _ = ws.parse_next(input);
     if !starts_with_keyword(input, "BY") {
         return Err(ShqlParseError::at_position("Expected GROUP BY <field>", query.len() - input.len(), query));
     }
     *input = &input["BY".len()..];
-    let _ = ws.parse_next(input);
-    let start = query.len() - input.len();
-    let field = identifier
-        .parse_next(input)
-        .map_err(|_| ShqlParseError::at_position("Expected GROUP BY <field>", start, query))?;
-    let end = query.len() - input.len();
-    // a second field is refused as what it is, rather than as trailing input
-    let _ = ws.parse_next(input);
-    if input.starts_with(',') {
-        return Err(ShqlParseError::at_position(
-            "GROUP BY takes one field: grouping by several together is not supported",
-            query.len() - input.len(),
-            query,
-        ));
+    let mut fields: Vec<ParsedGroupBy> = Vec::new();
+    loop {
+        let _ = ws.parse_next(input);
+        let start = query.len() - input.len();
+        let field = identifier
+            .parse_next(input)
+            .map_err(|_| ShqlParseError::at_position("Expected GROUP BY <field>", start, query))?;
+        let end = query.len() - input.len();
+        // a field twice would name every group by one value written twice
+        if fields.iter().any(|named| named.field == field) {
+            return Err(ShqlParseError::new(format!("GROUP BY names '{field}' twice"), start, end, query));
+        }
+        // and a page has room to name so many
+        if fields.len() == MAX_GROUP_FIELDS {
+            return Err(ShqlParseError::new(
+                format!("GROUP BY takes at most {MAX_GROUP_FIELDS} fields"),
+                start,
+                end,
+                query,
+            ));
+        }
+        fields.push(ParsedGroupBy { field, start, end });
+        // another field after a comma, or the end of the clause
+        let _ = ws.parse_next(input);
+        match input.strip_prefix(',') {
+            Some(rest) => *input = rest,
+            None => return Ok(fields),
+        }
     }
-    Ok(ParsedGroupBy { field, start, end })
 }
 
 /// What one aggregate of a SCAN statement computes
@@ -2617,7 +2633,7 @@ impl ParsedScan {
             Vec::new()
         };
         let _ = ws.parse_next(&mut parsable);
-        // the field its aggregates are grouped by, which a scan of rows has none to group (F175)
+        // the fields its aggregates are grouped by, which a scan of rows has none to group (F175)
         let group_by = if starts_with_keyword(parsable, "GROUP") {
             if aggregates.is_empty() {
                 return Err(ShqlParseError::at_position(
@@ -2626,9 +2642,9 @@ impl ParsedScan {
                     query,
                 ));
             }
-            Some(group_by(&mut parsable, query)?)
+            group_by(&mut parsable, query)?
         } else {
-            None
+            Vec::new()
         };
         let _ = ws.parse_next(&mut parsable);
         // parse a LIMIT clause if one is present, reporting a malformed one rather than letting

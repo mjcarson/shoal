@@ -4004,6 +4004,17 @@ where
                             ),
                         ));
                     }
+                    // and by several fields together only past a version of its own (F178)
+                    if group.by.len() > 1 && activated < crate::shared::protocol::GROUP_FIELDS_WIRE_VERSION {
+                        return Err((
+                            ErrorCode::WireVersion,
+                            format!(
+                                "this cluster answers no aggregate grouped by several fields until their wire \
+                                 version, {}, is activated: it has activated {activated}",
+                                crate::shared::protocol::GROUP_FIELDS_WIRE_VERSION
+                            ),
+                        ));
+                    }
                 }
                 if let Some(why) = group.refusal(D::group_table(table).fields) {
                     return Err((ErrorCode::InvalidRequest, format!("{name}: {why}")));

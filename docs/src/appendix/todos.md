@@ -4159,8 +4159,9 @@ on, so it is wanted on any field, as a write's [condition](../features/condition
 
 ## `GROUP BY` several fields
 
-Left out of [F175](../features/grouped-aggregates.md), which refuses a second field by name. A key would be a run of values and the
-ask would name each field. Its 80 bytes have no room for more than one, so it takes a wire of its own.
+~~Left out of [F175](../features/grouped-aggregates.md), which refuses a second field by name. A key would be a run of values and the
+ask would name each field. Its 80 bytes have no room for more than one, so it takes a wire of its own.~~ Built as
+[F178](../features/group-by-several-fields.md) (2026-12-25), on wire 32. The ask's 80 bytes did have room, for six.
 
 ## What `SHOW LARGEST` and `SHOW BUSIEST PARTITIONS` leave out
 

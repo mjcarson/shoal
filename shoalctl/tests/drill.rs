@@ -367,6 +367,40 @@ async fn a_fields_values_are_counted_by_group() {
     assert!(refused(&app).contains("no table's rows"));
 }
 
+/// A selection over several columns counts their values together, in the columns' order whichever end the cursor is on, and
+/// one of whole rows counts the cursor's column alone
+#[tokio::test]
+async fn several_columns_are_counted_by_together() {
+    // the first column selected whole, and then the next two
+    for (on, pressed, query) in [
+        ("title", "CC", "SCAN COUNT(*) FROM Film GROUP BY title, year"),
+        ("title", "CCC", "SCAN COUNT(*) FROM Film GROUP BY title, year, adult"),
+        // a block of cells, made from its right end
+        ("year", "vh", "SCAN COUNT(*) FROM Film GROUP BY title, year"),
+        ("title", "C", "SCAN COUNT(*) FROM Film GROUP BY title"),
+        ("title", "x", "SCAN COUNT(*) FROM Film GROUP BY title"),
+    ] {
+        let mut app = over("Film", &FILM, &ALIEN, on).await;
+        keys(&mut app, pressed);
+        keys(&mut app, "fh");
+        ran(&app, query, "Film");
+        // its histogram is up as its first total comes, as one of a single field's is
+        let cells = query.split(',').count() + 1;
+        app.tabs.tabs[1].show_folded(vec![vec!["3".to_owned(); cells]], Some(1), 3, true);
+        assert_eq!(app.tabs.tabs[1].grid.as_ref().unwrap().rows_as, RowsAs::Histogram, "{pressed}");
+    }
+    // a list among them is no key, said by its name
+    let mut app = over("Film", &FILM, &ALIEN, "tagline").await;
+    keys(&mut app, "CCfh");
+    let why = refused(&app);
+    assert!(why.contains("'genres' cannot be grouped by"), "{why}");
+    // and more than a page groups by are too many
+    let mut app = over("Film", &FILM, &ALIEN, "id").await;
+    keys(&mut app, "CCCCCCCfh");
+    let why = refused(&app);
+    assert!(why.contains("GROUP BY takes at most 6 fields"), "{why}");
+}
+
 /// A partition key's value reads its partition
 #[tokio::test]
 async fn a_partition_key_is_selected() {

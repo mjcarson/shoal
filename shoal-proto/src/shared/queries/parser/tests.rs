@@ -1193,10 +1193,16 @@ fn a_scan_counts_fields_and_groups_by_one() {
     // each of several fields points at itself, and a field alone at its call
     assert_eq!(&query[parsed.aggregates[1].start..parsed.aggregates[1].end], "year");
     assert_eq!(&query[parsed.aggregates[2].start..parsed.aggregates[2].end], "count( distinct title )");
-    let by = parsed.group_by.expect("a field to group by");
-    assert_eq!((by.field.as_str(), &query[by.start..by.end]), ("year", "year"));
+    let by = |query: &str| -> Vec<(String, String)> {
+        let fields = ParsedScan::new(query).unwrap().group_by.into_iter();
+        fields.map(|by| (by.field, query[by.start..by.end].to_owned())).collect()
+    };
+    let named = |field: &str| (field.to_owned(), field.to_owned());
+    assert_eq!(by(query), [named("year")]);
+    // several, each pointing at itself, in the order written
+    assert_eq!(by("SCAN COUNT(*) FROM Movie GROUP BY year ,title,  id ;"), ["year", "title", "id"].map(named));
     assert_eq!(parsed.conditions.len(), 1);
-    assert!(ParsedScan::new("SCAN COUNT(*) FROM Movie").unwrap().group_by.is_none());
+    assert!(ParsedScan::new("SCAN COUNT(*) FROM Movie").unwrap().group_by.is_empty());
 }
 
 #[test]
@@ -1210,7 +1216,10 @@ fn an_aggregate_list_that_cannot_be_read_says_where() {
         ("SCAN APPROX_COUNT_DISTINCT(*) FROM Movie", "takes a field"),
         ("SCAN COUNT(*) FROM Movie GROUP year", "Expected GROUP BY"),
         ("SCAN COUNT(*) FROM Movie GROUP BY ;", "Expected GROUP BY <field>"),
-        ("SCAN COUNT(*) FROM Movie GROUP BY year, title", "GROUP BY takes one field"),
+        ("SCAN COUNT(*) FROM Movie GROUP BY year, ;", "Expected GROUP BY <field>"),
+        ("SCAN COUNT(*) FROM Movie GROUP BY year, title, year", "GROUP BY names 'year' twice"),
+        ("SCAN COUNT(*) FROM Movie GROUP BY a, b, c, d, e, f, g", "GROUP BY takes at most 6 fields"),
+        ("SCAN COUNT(*) FROM Movie GROUP BY year title", "Unexpected trailing input"),
         ("SCAN COUNT(*) FROM Movie GROUP BY year LIMIT 4", "no LIMIT"),
         ("SCAN Movie GROUP BY year", "GROUP BY groups aggregates"),
         ("SCAN SUM(*) FROM Movie", "SUM takes a field"),

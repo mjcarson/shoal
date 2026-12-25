@@ -274,7 +274,12 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// Went to 31 when a node came to name a table's largest partitions and those taking the most queries
 /// ([F177](../../../docs/src/features/hot-partitions.md)). No peer frame moved: a client asks each member itself,
 /// and asks none until [`PARTITIONS_WIRE_VERSION`] is activated, for the reason it waits for 30.
-pub const PROTOCOL_VERSION: u8 = 31;
+///
+/// Went to 32 when a scan's aggregate came to be grouped by several fields together
+/// ([F178](../../../docs/src/features/group-by-several-fields.md)). No peer frame moved, and an ask by one field
+/// keeps its bytes: no node of a cluster answers one by several until [`GROUP_FIELDS_WIRE_VERSION`] is activated,
+/// since a build before it refuses the page by name.
+pub const PROTOCOL_VERSION: u8 = 32;
 
 /// The wire version a cluster has to have activated before it accepts a conditional write
 ///
@@ -417,6 +422,12 @@ pub const RUNNING_WIRE_VERSION: u8 = 30;
 /// nothing is asked, since a build before it ends the connection of an admin request it cannot read
 /// ([F177](../../../docs/src/features/hot-partitions.md)). A standalone node answers from its start.
 pub const PARTITIONS_WIRE_VERSION: u8 = 31;
+
+/// The wire version a cluster answers an aggregate grouped by several fields at: below it such a page is refused by
+/// name, so no scan is answered by some of its nodes and refused by others
+/// ([F178](../../../docs/src/features/group-by-several-fields.md)). One by a single field needs
+/// [`GROUP_WIRE_VERSION`] alone. A standalone node answers either from its start.
+pub const GROUP_FIELDS_WIRE_VERSION: u8 = 32;
 
 /// The oldest wire version a peer of this build is spoken to
 ///

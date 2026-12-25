@@ -12,7 +12,7 @@ use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole};
 use shoal::traits::QuerySupport;
 
 use super::edits::read_debug;
-use super::grid::{Grid, Written};
+use super::grid::{Grid, Shape, Written};
 use crate::components::sidebar::Opened;
 use crate::keymap::Action;
 
@@ -23,7 +23,8 @@ pub enum Drill {
     Filter,
     /// How many rows have this value of a filter field, which the nodes count
     Count,
-    /// How many rows of the table have each value of this field, which the nodes count
+    /// How many rows of the table have each value of this field, or each values together of those selected, which the
+    /// nodes count
     Group,
     /// The partition with this row's key, every field of it
     Partition,
@@ -50,6 +51,36 @@ fn orders(info: &ColumnInfo) -> bool {
 /// * `role` - The role
 fn names(columns: &[ColumnInfo], role: ColumnRole) -> Vec<&'static str> {
     columns.iter().filter(|info| info.has_role(role)).map(|info| info.name).collect()
+}
+
+/// The fields a grid's cell is grouped by: those of every column a selection was made over, or the cell's own
+/// ([F178](../../../../docs/src/features/group-by-several-fields.md))
+///
+/// A selection of whole rows picks rows and no column, so it groups by the cursor's as a cell alone does.
+///
+/// # Arguments
+///
+/// * `grid` - The grid
+/// * `table` - The table its rows are of
+/// * `columns` - Every column of that table
+///
+/// # Errors
+///
+/// A column selected that is no field of the table's.
+fn grouped_by<'a>(grid: &'a Grid, table: &str, columns: &[ColumnInfo]) -> Result<Vec<&'a str>, String> {
+    let (_, at) = grid.cursor();
+    let picked = match grid.selection() {
+        Some(selection) if matches!(selection.shape, Shape::Block | Shape::Columns) => selection.columns,
+        _ => at..=at,
+    };
+    let fields = picked.filter_map(|at| grid.columns.get(at)).map(|column| {
+        // a figure beside a table's fields may be called what one of them is
+        match columns.iter().any(|info| info.name == column.name) && column.written == Written::Debug {
+            true => Ok(column.name.as_str()),
+            false => Err(format!("'{}' is no field of {table}", column.name)),
+        }
+    });
+    fields.collect()
 }
 
 impl Drill {
@@ -179,7 +210,7 @@ impl Drill {
         let query = match self {
             Drill::Filter => format!("SCAN {table} WHERE {}", compared(cell, "=")?),
             Drill::Count => format!("SCAN COUNT(*) FROM {table} WHERE {}", compared(cell, "=")?),
-            Drill::Group => format!("SCAN COUNT(*) FROM {table} GROUP BY {cell}"),
+            Drill::Group => format!("SCAN COUNT(*) FROM {table} GROUP BY {}", grouped_by(grid, table, &columns)?.join(", ")),
             Drill::Partition => partition_of::<S>(grid, number)?,
             Drill::NextRows => {
                 // the row's partition, then the end of what was read of it

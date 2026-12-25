@@ -358,6 +358,19 @@ async fn a_total_by_group_is_drawn_by_its_counts() {
     let histogram = ui.app.tabs.tabs[0].grid.as_mut().unwrap().histogram().unwrap().clone();
     assert_eq!((histogram.bars[0].label.as_str(), histogram.bars[0].count), ("10 – 14", 3));
     assert_eq!(histogram.bars.last().map(|bar| (bar.label.as_str(), bar.count)), Some(("95 – 99", 8)));
+    // one by several fields is of the field the cursor is in, summed over the others, and of the first on a figure
+    let mut ui = totalled("SCAN COUNT(*) FROM Film GROUP BY title, runtime").await;
+    let pairs = cells(&[&["\"Dune\"", "95", "8"], &["\"Dune\"", "12", "3"], &["None", "12", "2"], &["\"Alien\"", "12", "1"]]);
+    ui.app.tabs.tabs[0].show_folded(pairs, Some(4), 14, true);
+    let histogram = ui.app.tabs.tabs[0].grid.as_mut().unwrap().histogram().unwrap().clone();
+    assert_eq!((histogram.column.as_str(), histogram.nulls, histogram.rows), ("title", 2, 14));
+    assert_eq!(bars(&histogram), [("Dune", 11), ("Alien", 1)]);
+    ui.press(KeyCode::Right);
+    let histogram = ui.app.tabs.tabs[0].grid.as_mut().unwrap().histogram().unwrap().clone();
+    assert_eq!((histogram.column.as_str(), histogram.rows), ("runtime", 14));
+    assert_eq!((histogram.bars[0].label.as_str(), histogram.bars[0].count), ("10 – 14", 6));
+    ui.press(KeyCode::Right);
+    assert_eq!(ui.app.tabs.tabs[0].grid.as_mut().unwrap().histogram().unwrap().column, "title");
     // with no count of rows there is nothing to draw a group by
     let mut ui = totalled("SCAN COUNT(score) FROM Film GROUP BY title").await;
     ui.app.tabs.tabs[0].toggle_rows_as(RowsAs::Histogram);

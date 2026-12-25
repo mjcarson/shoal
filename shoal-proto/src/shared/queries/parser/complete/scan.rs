@@ -8,6 +8,8 @@ use super::{column_detail, columns_left, keyword_suggestion, Suggestion, Suggest
 use super::{is_keyword, is_literal, CompletionContext, Expecting, Token};
 use crate::shared::queries::parser::AggregateFunction;
 #[cfg(feature = "shql-complete")]
+use crate::shared::groups::MAX_GROUP_FIELDS;
+#[cfg(feature = "shql-complete")]
 use crate::shared::queries::parser::{ColumnInfo, ColumnRole};
 #[cfg(feature = "shql-complete")]
 use crate::shared::traits::QuerySupport;
@@ -66,8 +68,10 @@ pub enum ExpectingScan {
     },
     /// The `BY` of a `GROUP BY`
     By,
-    /// The name of the field aggregates are grouped by
+    /// The name of a field aggregates are grouped by
     GroupField,
+    /// Another field to group by, or the end of the scan
+    GroupEnd,
     /// The name of a field a clause of an ordered scan gives a value
     OrderField {
         /// The clause
@@ -210,7 +214,16 @@ impl ScanWalk {
             // the filters of either, and what an aggregate's are grouped by
             (Scan::TableEnd { .. }, _) if is("WHERE") => Scan::FilterField,
             (Scan::TableEnd { aggregated: true } | Scan::FilterEnd { aggregated: true }, _) if is("GROUP") => Scan::By,
-            (Scan::By, _) if is("BY") => Scan::GroupField,
+            // which names fields of its own, whatever the filter named
+            (Scan::By, _) if is("BY") => {
+                context.named.clear();
+                Scan::GroupField
+            }
+            (Scan::GroupField, Token::Ident(field)) => {
+                context.named.push(field.clone());
+                Scan::GroupEnd
+            }
+            (Scan::GroupEnd, Token::Comma) => Scan::GroupField,
             (Scan::FilterField | Scan::SameField, Token::Ident(field)) => {
                 // an OR names the field before it again
                 if !context.named.contains(field) {
@@ -343,6 +356,11 @@ pub(super) fn scan_candidates<S: QuerySupport>(expecting: &ExpectingScan, contex
     // the fields of a clause it has yet to name
     let left = |wanted: &dyn Fn(&ColumnInfo) -> bool| columns_left(&columns, &context.named, wanted);
     let filtered = |column: &ColumnInfo| column.has_role(ColumnRole::Filter);
+    // and those left to group by, none once a page would have no room to name another
+    let grouping = || {
+        let of = context.table.as_deref().unwrap_or_default();
+        if context.named.len() < MAX_GROUP_FIELDS { left(&|column| is_key::<S>(of, column.name)) } else { Vec::new() }
+    };
     // each aggregate with the paren it opens, since it is a table's name without it
     let functions = || {
         Function::NAMED.iter().map(|(name, _)| {
@@ -403,10 +421,10 @@ pub(super) fn scan_candidates<S: QuerySupport>(expecting: &ExpectingScan, contex
             next
         }
         Scan::By => vec![keyword("BY")],
-        Scan::GroupField => {
-            let of = context.table.as_deref().unwrap_or_default();
-            columns.iter().filter(|column| is_key::<S>(of, column.name)).map(field).collect()
-        }
+        Scan::GroupField => grouping().into_iter().map(field).collect(),
+        // nothing else follows a group, so nothing is offered once every field it can name is named
+        Scan::GroupEnd if grouping().is_empty() => Vec::new(),
+        Scan::GroupEnd => vec![sign(",", "another field")],
         Scan::OrderField { clause } => left(&|column| is_ordered_by(*clause, column)).into_iter().map(field).collect(),
         Scan::OrderEquals { .. } => vec![sign("=", "equals")],
         Scan::OrderValue { field, .. } => super::field_values::<S>(context, field),
@@ -434,7 +452,11 @@ pub(super) fn scan_candidates<S: QuerySupport>(expecting: &ExpectingScan, contex
 #[cfg(feature = "shql-complete")]
 pub(super) fn may_end<S: QuerySupport>(expecting: &ExpectingScan, context: &CompletionContext) -> bool {
     match expecting {
-        ExpectingScan::TableEnd { .. } | ExpectingScan::FilterEnd { .. } | ExpectingScan::RowsEnd | ExpectingScan::BucketEnd => true,
+        ExpectingScan::TableEnd { .. }
+        | ExpectingScan::FilterEnd { .. }
+        | ExpectingScan::GroupEnd
+        | ExpectingScan::RowsEnd
+        | ExpectingScan::BucketEnd => true,
         // a clause of an order is whole once each of its fields has a value
         ExpectingScan::OrderEnd { clause } => {
             let columns = context.table.as_ref().and_then(|table| S::table_columns(table)).unwrap_or_default();

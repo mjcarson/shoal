@@ -233,6 +233,7 @@ fn an_unknown_field_is_in_no_roles_colour() {
         "SCAN Film WHERE bogus = 1",
         "SCAN SUM(bogus) FROM Film",
         "SCAN COUNT(*) FROM Film GROUP BY bogus",
+        "SCAN COUNT(*) FROM Film GROUP BY title, bogus",
         "SCAN Reading UNDER bogus = 1",
         "INSERT INTO Film (id, bogus) VALUES (1, 2)",
         "UPDATE Film SET bogus = 1 WHERE id = 1",

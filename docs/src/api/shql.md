@@ -281,8 +281,9 @@ draws. It takes no `WHERE`: `SCAN` counts what a filter keeps.
   `SCAN` names aggregates: `SCAN COUNT(*), SUM(f), MIN(f), MAX(f), AVG(f) FROM <table> [WHERE <filter fields>]`,
   each page counting and folding its rows where they are, every field one marked `#[shoal(aggregate)]`, with no
   `LIMIT`. ~~There is still no grouping, no `COUNT(field)` and no `DISTINCT`.~~ Since [F175](../features/grouped-aggregates.md)
-  they take `GROUP BY <field>` after the `WHERE`, and `COUNT(a, b)`, `COUNT(DISTINCT f)` and `APPROX_COUNT_DISTINCT(f)`
-  beside the rest, of any field whose type fits and with no attribute. `GROUP BY` takes one field, and `COUNT(a, b)` counts
+  they take `GROUP BY <field>[, <field>]..` after the `WHERE`, and `COUNT(a, b)`, `COUNT(DISTINCT f)` and `APPROX_COUNT_DISTINCT(f)`
+  beside the rest, of any field whose type fits and with no attribute. ~~`GROUP BY` takes one field~~ `GROUP BY` takes up to six
+  fields, each named once, since [F178](../features/group-by-several-fields.md), and `COUNT(a, b)` counts
   each field by itself, with the rows that have no value for it beside it. There is no `HAVING`, and no `SELECT` aggregates.
 - ~~**No `INSERT`, `UPDATE`, or `DELETE`.** Writes must be built as typed queries.~~ Each is a statement since
   [F172](../features/shql-writes.md), [above](#writes). A write names one row, and may end with a

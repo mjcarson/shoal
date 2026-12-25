@@ -770,6 +770,10 @@ go through `shoal`.**
   scans' pace. **The busiest** are counted in `Shard::handle_query` alone, since a parked query runs again past it, in a sketch of
   4,096 (`server/partitions.rs`), **and only while somebody asks**: the list of counts is empty otherwise. The winners alone have a
   record read, for their key. `judge_table` says who may read a table whole, for a scan and this. Wire 31
+- Since [F178](docs/src/features/group-by-several-fields.md) a group is by up to six fields, answered by a cluster only once wire 32 is
+  activated (`GROUP_FIELDS_WIRE_VERSION`). **An ask of no field or one keeps version 1's bytes**, and one of several is version 2 in
+  the same 80. Its key is `GroupKey::Several`, **the last variant, so one field's answer keeps its bytes**, and a row's borrowed key
+  hashes as the kept one does. Wire 32
 - Since [F158](docs/src/features/bucket-listing-on-the-shard.md) a cluster lists a bucket only once wire 21 is activated
   (`LISTING_WIRE_VERSION`), a standalone node always. A listing is a scan page of kind 2: **its target is the bucket's
   `BucketId`, never its generated table** (`judge_listing` maps it, a page of kind 1 naming the table still refused

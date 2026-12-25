@@ -165,8 +165,8 @@ fn whole(grid: &Grid, paging: &Paging) -> bool {
 /// * `grid` - The grid
 pub(super) fn told_by(grid: &Grid) -> Result<Vec<usize>, String> {
     match (grid.is_total(), grid.is_grouped(), grid.key_columns()) {
-        // a group is told by its value, and one total is the only row there is
-        (true, true, _) => Ok(vec![0]),
+        // a group is told by its value of each field, and one total is the only row there is
+        (true, true, _) => Ok((0..grid.group_keys()).collect()),
         (true, false, _) => Ok(Vec::new()),
         (false, _, Some(key)) => Ok(key.to_vec()),
         (false, _, None) => Err("a result without every field of its rows' key has no rows to match".to_owned()),
@@ -470,10 +470,22 @@ mod tests {
         assert!(comparable(&total("3"), &grid("id at", &["a 1"])).is_err());
         // a group is told by its value, wherever it ranks
         let groups = |rows: &[&str]| {
-            let mut groups = Grid::of_groups(&["genre".to_owned(), "count(*)".to_owned()]);
+            let mut groups = Grid::of_groups(&["genre".to_owned(), "count(*)".to_owned()], 1);
             groups.push(rows.iter().map(|row| row.split(' ').map(str::to_owned).collect()).collect());
             groups
         };
+        // and one of two fields by both, two of which share the first
+        let pairs = |rows: &[&str]| {
+            let headings = ["genre", "year", "count(*)"].map(str::to_owned);
+            let mut pairs = Grid::of_groups(&headings, 2);
+            pairs.push(rows.iter().map(|row| row.split(' ').map(str::to_owned).collect()).collect());
+            pairs
+        };
+        let (one, other) = (pairs(&["drama 1 9", "drama 2 4"]), pairs(&["drama 2 9", "drama 1 9"]));
+        let both = matched(&one, &other);
+        assert_eq!(both.leader.standing(1), Some(&Standing::Differs(vec![2])));
+        assert!(!matches!(both.leader.standing(0), Some(Standing::Differs(_) | Standing::Alone)));
+        assert!(comparable(&one, &groups(&["drama 9"])).is_err());
         let (one, other) = (groups(&["drama 9", "crime 4"]), groups(&["crime 12", "drama 9"]));
         let both = matched(&one, &other);
         assert_eq!(drawn(&one, &other, &both), ("drama crime".to_owned(), "drama crime".to_owned()));

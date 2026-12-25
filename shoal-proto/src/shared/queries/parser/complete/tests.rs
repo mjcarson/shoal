@@ -495,7 +495,11 @@ fn walks_each_scan() {
         ("SCAN SUM(year) FROM Movie ", Scan::TableEnd { aggregated: true }, &[]),
         ("SCAN SUM(year) FROM Movie WHERE year = 1 ", Scan::FilterEnd { aggregated: true }, &["year"]),
         ("SCAN SUM(year) FROM Movie GROUP ", Scan::By, &[]),
-        ("SCAN SUM(year) FROM Movie WHERE year = 1 GROUP BY ", Scan::GroupField, &["year"]),
+        // what it is grouped by, named apart from its filter
+        ("SCAN SUM(year) FROM Movie WHERE year = 1 GROUP BY ", Scan::GroupField, &[]),
+        ("SCAN SUM(year) FROM Movie GROUP BY year ", Scan::GroupEnd, &["year"]),
+        ("SCAN SUM(year) FROM Movie GROUP BY year, ", Scan::GroupField, &["year"]),
+        ("SCAN SUM(year) FROM Movie GROUP BY year, day ", Scan::GroupEnd, &["year", "day"]),
         // an ordered scan's clauses, each with fields of its own
         ("SCAN Movie UNDER ", Scan::OrderField { clause: Under }, &[]),
         ("SCAN Movie UNDER year ", Scan::OrderEquals { clause: Under, field: "year".to_owned() }, &["year"]),
@@ -590,7 +594,8 @@ fn a_scan_with_nothing_to_offer_expects_nothing() {
         "SCAN SUM(year), Movie ",
         "SCAN COUNT(*) FROM Movie LIMIT ",
         "SCAN COUNT(*) FROM Movie UNDER ",
-        "SCAN COUNT(*) FROM Movie GROUP BY year ",
+        "SCAN COUNT(*) FROM Movie GROUP BY year LIMIT ",
+        "SCAN COUNT(*) FROM Movie GROUP BY year day ",
         "SCAN Movie UNDER year = 1 WHERE ",
         "SCAN Movie UNDER year > ",
         "SCAN Movie UNDER year = 1 TO day = 1 FROM ",

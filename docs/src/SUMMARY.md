@@ -242,6 +242,7 @@
   - [F175. Counts by group, distinct counts and a field's count](features/grouped-aggregates.md)
   - [F176. What a cluster is running, listed and stopped](features/running-operations.md)
   - [F177. A table's largest and busiest partitions](features/hot-partitions.md)
+  - [F178. `GROUP BY` several fields](features/group-by-several-fields.md)
 
 # Direction
 

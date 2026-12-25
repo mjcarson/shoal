@@ -528,6 +528,7 @@ standalone node always has it.
 | | | 29 | an aggregate by group (F175) |
 | | | 30 | what a member runs, listed and stopped (F176) |
 | | | 31 | a table's largest and busiest partitions (F177) |
+| | | 32 | an aggregate by several fields (F178) |
 
 ### Wire protocol
 

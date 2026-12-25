@@ -3,7 +3,8 @@
 //!
 //! A page asked for groups reads and filters exactly what an aggregate's page does
 //! ([F156](../../../../docs/src/features/shard-aggregates.md)), and folds each kept row into the group its field
-//! names: the group's rows, the aggregate's terms, and up to [`MAX_GROUP_COLUMNS`] columns, each the rows with a
+//! names, or the fields it names together
+//! ([F178](../../../../docs/src/features/group-by-several-fields.md)): the group's rows, the aggregate's terms, and up to [`MAX_GROUP_COLUMNS`] columns, each the rows with a
 //! value for a field, its distinct values, or a sketch of them. Its answer's body is the groups it met. A client
 //! folds the pages it accepts by key ([`Groups::fold`]), so a group met on many pages is one group. With no field
 //! to group by, every row is one group's.
@@ -37,21 +38,32 @@ mod sketch;
 mod tests;
 
 pub use key::{
-    AsKey, Emptied, Filled, GroupField, GroupKey, GroupKeyRef, GroupKind, Keyed, Probe, TimeKind, Unkeyed,
+    AsKey, Emptied, Filled, GroupField, GroupKey, GroupKeyRef, GroupKind, Keyed, Probe, SeveralRef, TimeKind,
+    Unkeyed,
 };
 pub use sketch::{Sketch, SKETCH_ERROR, SKETCH_REGISTERS};
 
 /// The most columns one page asks past its terms
 pub const MAX_GROUP_COLUMNS: usize = 16;
 
+/// The most fields one page groups its rows by together: as many as an ask's head has room for
+/// ([F178](../../../../docs/src/features/group-by-several-fields.md))
+pub const MAX_GROUP_FIELDS: usize = 6;
+
 /// The bytes a grouped page's ask takes at the front of its spec, a multiple of sixteen so the spec after it
 /// lies as it did: a head of sixteen and four a column
 pub const GROUP_ASK_BYTES: usize = 16 + MAX_GROUP_COLUMNS * 4;
 
-/// The version of a grouped page's ask, its first byte
+/// The version of a grouped page's ask by one field or none, its first byte
 const GROUP_ASK_VERSION: u8 = 1;
 
-/// An ask's flag: the rows are grouped by a field
+/// The version of a grouped page's ask by several fields, which a build before F178 refuses by name
+///
+/// An ask by one field is never written so, and keeps the bytes it had: a node of wire 29 answers it, and a
+/// token that carries it is still its scan's.
+const GROUP_ASK_SEVERAL: u8 = 2;
+
+/// An ask's flag: the rows are grouped by a field, or by several
 const ASK_GROUPED: u8 = 1 << 0;
 
 /// About what a group holds past its key's string, its terms and its columns: its place in the map and its key
@@ -90,11 +102,12 @@ pub struct GroupColumn {
     pub field: u16,
 }
 
-/// What a grouped page asks past its filter and its terms: the field its rows are grouped by, and its columns
+/// What a grouped page asks past its filter and its terms: the fields its rows are grouped by, and its columns
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GroupAsk {
-    /// The position of the field each row's group is named by, or none for one group of every row
-    pub by: Option<u16>,
+    /// The position of each field a row's group is named by, each once and in the order named, or none for one
+    /// group of every row
+    pub by: Vec<u16>,
     /// The columns, each once
     pub columns: Vec<GroupColumn>,
 }
@@ -105,15 +118,24 @@ impl GroupAsk {
     pub fn encode(&self) -> [u8; GROUP_ASK_BYTES] {
         // the head: the version, the flags, the count of columns and the field grouped by, the rest zero
         let mut raw = [0u8; GROUP_ASK_BYTES];
-        raw[0] = GROUP_ASK_VERSION;
+        raw[0] = if self.by.len() > 1 { GROUP_ASK_SEVERAL } else { GROUP_ASK_VERSION };
         // an ask of more columns than a page carries says one more, which is refused as it is read
         let columns = self.columns.len().min(MAX_GROUP_COLUMNS + 1);
         #[allow(clippy::cast_possible_truncation)]
         let count = columns as u8;
         raw[2] = count;
-        if let Some(by) = self.by {
+        if !self.by.is_empty() {
             raw[1] = ASK_GROUPED;
-            raw[4..6].copy_from_slice(&by.to_le_bytes());
+        }
+        // several fields are counted, and more than a page groups by says one more, refused as it is read
+        if self.by.len() > 1 {
+            #[allow(clippy::cast_possible_truncation)]
+            let fields = self.by.len().min(MAX_GROUP_FIELDS + 1) as u8;
+            raw[3] = fields;
+        }
+        // each field from the head's fourth byte, where one alone always lay
+        for (by, slot) in self.by.iter().zip(raw[4..16].chunks_exact_mut(2)) {
+            slot.copy_from_slice(&by.to_le_bytes());
         }
         // then each column: its op, a reserved byte and its field
         for (column, slot) in self.columns.iter().zip(raw[16..].chunks_exact_mut(4)) {
@@ -132,10 +154,10 @@ impl GroupAsk {
     /// # Errors
     ///
     /// Why the page is refused: a section too short, a version, an op or a reserved byte this build does not
-    /// read, more columns than a page carries, or one asked twice.
+    /// read, more columns or fields than a page carries, or one asked twice.
     pub fn read(spec: &[u8]) -> Result<Self, &'static str> {
         let raw = spec.get(..GROUP_ASK_BYTES).ok_or("a grouped page's ask is cut short")?;
-        if raw[0] != GROUP_ASK_VERSION {
+        if raw[0] != GROUP_ASK_VERSION && raw[0] != GROUP_ASK_SEVERAL {
             return Err("a grouped page's ask is of a version this node does not read");
         }
         let count = usize::from(raw[2]);
@@ -143,14 +165,32 @@ impl GroupAsk {
             return Err("a grouped page asks more columns than a page carries");
         }
         let grouped = raw[1] & ASK_GROUPED != 0;
+        // how many fields it groups by: several say so, and one or none is the first version's to ask
+        let several = raw[0] == GROUP_ASK_SEVERAL;
+        let fields = match (several, grouped) {
+            (true, true) => usize::from(raw[3]),
+            (true, false) => return Err("a grouped page's ask is by several fields and groups by none"),
+            (false, grouped) => usize::from(grouped),
+        };
+        if several && !(2..=MAX_GROUP_FIELDS).contains(&fields) {
+            return Err("a grouped page groups by fewer than two fields, or by more than a page groups by");
+        }
         // every byte with no meaning is zero, so a later build's field is never read as nothing
         let used = 16 + count * 4;
         if raw[1] & !ASK_GROUPED != 0
-            || raw[3] != 0
-            || (!grouped && raw[4..6] != [0, 0])
-            || raw[6..16].iter().chain(&raw[used..]).any(|byte| *byte != 0)
+            || (!several && raw[3] != 0)
+            || raw[4 + fields * 2..16].iter().chain(&raw[used..]).any(|byte| *byte != 0)
         {
             return Err("a grouped page's ask sets a flag or a reserved byte this node does not read");
+        }
+        let mut by = Vec::with_capacity(fields);
+        for slot in raw[4..4 + fields * 2].chunks_exact(2) {
+            let field = u16::from_le_bytes([slot[0], slot[1]]);
+            // a field twice would count a row's string past what its walk drew for it
+            if by.contains(&field) {
+                return Err("a grouped page groups by one field twice");
+            }
+            by.push(field);
         }
         let mut columns = Vec::with_capacity(count);
         for slot in raw[16..used].chunks_exact(4) {
@@ -172,10 +212,7 @@ impl GroupAsk {
             }
             columns.push(column);
         }
-        Ok(GroupAsk {
-            by: grouped.then(|| u16::from_le_bytes([raw[4], raw[5]])),
-            columns,
-        })
+        Ok(GroupAsk { by, columns })
     }
 
     /// Why a table cannot answer this ask, if it cannot: a field it does not have, or one whose values are no
@@ -194,7 +231,7 @@ impl GroupAsk {
             }
             Some(_) => None,
         };
-        if let Some(why) = self.by.and_then(|by| keyed(by, "groups by")) {
+        if let Some(why) = self.by.iter().find_map(|by| keyed(*by, "groups by")) {
             return Some(why);
         }
         self.columns.iter().find_map(|column| match column.op {
@@ -208,14 +245,26 @@ impl GroupAsk {
     }
 
     /// The most a kept row can add to a page's groups past the strings it holds itself, each counted at most
-    /// twice: a group of its own, and a value of each column
+    /// twice: a group of its own, under a value of each field it is grouped by, and a value of each column
+    ///
+    /// Twice holds only as no field is grouped by twice: a string is then in one key and one distinct value.
     ///
     /// # Arguments
     ///
     /// * `terms` - How many terms the page asks
     #[must_use]
     pub fn most_a_row(&self, terms: usize) -> u64 {
-        GROUP_BYTES + terms as u64 * TERM_BYTES + self.columns.len() as u64 * (COLUMN_BYTES + VALUE_BYTES)
+        GROUP_BYTES + self.parts_bytes() + terms as u64 * TERM_BYTES + self.columns.len() as u64 * (COLUMN_BYTES + VALUE_BYTES)
+    }
+
+    /// About what the values of a key of several fields hold past their strings; none for a key of one, which its
+    /// group's own bytes count
+    fn parts_bytes(&self) -> u64 {
+        if self.by.len() > 1 {
+            self.by.len() as u64 * VALUE_BYTES
+        } else {
+            0
+        }
     }
 }
 
@@ -290,7 +339,7 @@ impl GroupFields for NoGroups {
     }
 }
 
-/// What a scan by group asks: the field its rows are grouped by, and what is counted and folded of each group
+/// What a scan by group asks: the fields its rows are grouped by, and what is counted and folded of each group
 ///
 /// ```
 /// use shoal_proto::shared::aggregates::NoAggregates;
@@ -302,11 +351,11 @@ impl GroupFields for NoGroups {
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grouped<A, G> {
-    /// The field grouped by, and the columns
+    /// The fields grouped by, and the columns
     ask: GroupAsk,
     /// The terms, each once, in the order asked
     terms: Vec<AggregateTerm>,
-    /// Whether more terms or columns were asked than a page carries
+    /// Whether more fields, terms or columns were asked than a page carries
     overfull: bool,
     /// The table's fields the terms, and the groups and columns, name
     fields: PhantomData<(A, G)>,
@@ -326,12 +375,23 @@ impl<A: AggregateFields, G: GroupFields> Grouped<A, G> {
 
     /// Group the rows by a field's value, an optional field's empty rows a group of their own
     ///
+    /// Asked again of another field, the rows are grouped by the values of both together, up to
+    /// [`MAX_GROUP_FIELDS`], and a group's key is a [`GroupKey::Several`] of them in the order they were asked
+    /// ([F178](../../../../docs/src/features/group-by-several-fields.md)). A field asked twice is asked once.
+    ///
     /// # Arguments
     ///
     /// * `field` - The field
     #[must_use]
     pub fn by(mut self, field: G) -> Self {
-        self.ask.by = Some(field.position());
+        let position = field.position();
+        if !self.ask.by.contains(&position) {
+            if self.ask.by.len() < MAX_GROUP_FIELDS {
+                self.ask.by.push(position);
+            } else {
+                self.overfull = true;
+            }
+        }
         self
     }
 
@@ -449,7 +509,7 @@ impl<A: AggregateFields, G: GroupFields> Grouped<A, G> {
         self.with(AggregateOp::Sum, field)
     }
 
-    /// The field grouped by, and the columns
+    /// The fields grouped by, and the columns
     #[must_use]
     pub fn ask(&self) -> &GroupAsk {
         &self.ask
@@ -465,10 +525,11 @@ impl<A: AggregateFields, G: GroupFields> Grouped<A, G> {
     ///
     /// # Errors
     ///
-    /// More terms than [`MAX_AGGREGATE_TERMS`], or more columns than [`MAX_GROUP_COLUMNS`].
+    /// More terms than [`MAX_AGGREGATE_TERMS`], more columns than [`MAX_GROUP_COLUMNS`], or more fields to group by
+    /// than [`MAX_GROUP_FIELDS`].
     pub fn check(&self) -> Result<(), &'static str> {
         if self.overfull {
-            return Err("a scan by group asks more terms or columns than a page carries");
+            return Err("a scan by group asks more fields, terms or columns than a page carries");
         }
         Ok(())
     }
@@ -561,7 +622,8 @@ impl Group {
 /// One group as a page's answer carries it
 #[derive(Debug, Clone, Archive, Serialize, Deserialize)]
 pub struct GroupEntry {
-    /// The group's key, no value for the one group of a page that names no field to group by
+    /// The group's key, a value of each field for a page that groups by several, and no value for the one group of a
+    /// page that names none
     pub key: GroupKey,
     /// The rows in it, at least one
     pub rows: u64,
@@ -623,7 +685,7 @@ pub trait GroupRow {
 /// A node answers one a page, and a client folds the ones it accepts into its total, which is one too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Groups {
-    /// The field grouped by, and the columns of each group
+    /// The fields grouped by, and the columns of each group
     ask: GroupAsk,
     /// The terms of each group, in the order asked
     terms: Vec<AggregateTerm>,
@@ -640,7 +702,7 @@ impl Groups {
     ///
     /// # Arguments
     ///
-    /// * `ask` - The field to group by, and the columns of each group
+    /// * `ask` - The fields to group by, and the columns of each group
     /// * `terms` - The terms of each group
     #[must_use]
     pub fn empty(ask: &GroupAsk, terms: &[AggregateTerm]) -> Self {
@@ -653,7 +715,7 @@ impl Groups {
         }
     }
 
-    /// The field grouped by, and the columns of each group
+    /// The fields grouped by, and the columns of each group
     #[must_use]
     pub fn ask(&self) -> &GroupAsk {
         &self.ask
@@ -737,15 +799,27 @@ impl Groups {
     /// A field the table cannot answer for, a value of another kind than its term's so far, or an integer sum
     /// past 128 bits.
     pub fn add_row(&mut self, row: &impl GroupRow) -> Result<(), AggregateError> {
-        // with no field to group by, every row is one group's
-        let key = match self.ask.by {
-            Some(by) => row.key(by)?,
-            None => GroupKeyRef::Null,
+        // with no field to group by, every row is one group's; with several, their values lie side by side here,
+        // each borrowed from the row
+        let mut parts = [GroupKeyRef::Null; MAX_GROUP_FIELDS];
+        let key = match self.ask.by.as_slice() {
+            [] => GroupKeyRef::Null,
+            [by] => row.key(*by)?,
+            several => {
+                let parts = parts
+                    .get_mut(..several.len())
+                    .ok_or(AggregateError::Mismatch("a page groups by more fields than a page can"))?;
+                for (by, part) in several.iter().zip(parts.iter_mut()) {
+                    *part = row.key(*by)?;
+                }
+                GroupKeyRef::several(parts)
+            }
         };
         // a group not met before is the only one whose key is copied out of its row
         if !self.groups.contains_key(&key as &dyn AsKey) {
             let group = Group::empty(&self.ask, &self.terms);
             self.bytes += GROUP_BYTES
+                + self.ask.parts_bytes()
                 + key.heap()
                 + self.terms.len() as u64 * TERM_BYTES
                 + self.ask.columns.len() as u64 * COLUMN_BYTES;
@@ -868,10 +942,15 @@ impl Groups {
         let mut groups = Groups::empty(ask, terms);
         groups.groups.reserve(entries.len());
         for entry in entries {
-            // its key is one its field could have, or the one group's
-            let named = match ask.by {
-                Some(by) => kind_at(by).is_some_and(|kind| entry.key.is_of(kind)),
-                None => entry.key.is_null(),
+            // its key is one its field could have, a value of each for several, or the one group's
+            let is_of = |by: u16, key: &GroupKey| kind_at(by).is_some_and(|kind| key.is_of(kind));
+            let named = match (ask.by.as_slice(), &entry.key) {
+                ([], key) => key.is_null(),
+                ([by], key) => is_of(*by, key),
+                (several, GroupKey::Several(parts)) => {
+                    parts.len() == several.len() && several.iter().zip(parts).all(|(by, part)| is_of(*by, part))
+                }
+                _ => false,
             };
             if !named {
                 return Err("a group's key is no value of the field its page groups by");

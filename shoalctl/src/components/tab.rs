@@ -705,7 +705,7 @@ where
 {
     let mut total = running.no_groups()?;
     // a statement with no field to group by is one row, of no group
-    let by = aggregate.group.as_ref().is_some_and(|ask| ask.by.is_some());
+    let by = aggregate.group.as_ref().is_some_and(|ask| !ask.by.is_empty());
     let shown = |total: &Groups, most: Option<usize>| {
         let groups = by.then_some(total.len() as u64);
         (aggregate.rows_keyed(total, most, written_key), groups, total.rows())
