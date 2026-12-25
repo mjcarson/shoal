@@ -1,0 +1,56 @@
+# An import's A/B on disks, its write-ahead logs on them too: tmdb_cluster.yaml's hosts and schema with a name, ports and roots of its own, so it never meets the
+# tmdb deployment. europa's shards keep off cpus 12 to 15 and their threads: the importer runs on 12 to 14, and reef on 15.
+name: import-disk
+server: bin/node
+ports:
+  client: 13310
+  peer: 13311
+  control: 13312
+replication_factor: 3
+control_voters: 3
+groups:
+  bd795i:
+    storage:
+      latency: /hdd/shoal-import
+    resources:
+      cores: 6
+      exclude_cores: [12, 13, 14, 15]
+      memory: 8Gi
+      control_core_shared: false
+      object_cpus: [16]
+    devices:
+      - {path: /optane/shoal-import-disk-pool, class: ssd}
+    wal_commit_delay: 3ms
+    lead_weight: 2
+  v1000:
+    storage:
+      latency: /hdd/shoal-import
+    resources:
+      cores: 5
+      memory: 8Gi
+      control_core_shared: false
+      object_cpus: [1]
+    devices:
+      - {path: /xfs/shoal-import-disk-pool, class: ssd}
+    wal_commit_delay: 2ms
+tracing: Info
+user: shoal
+admin: admin
+# the schema declares a bucket, which has to be bound; nothing is put in it
+pools:
+  fast:
+    class: ssd
+    redundancy: {replicas: 3}
+    failure_domain: host
+buckets:
+  Posters: {pool: fast}
+nodes:
+- name: europa
+  address: 172.16.2.10
+  group: bd795i
+- name: titan
+  address: 172.16.2.4
+  group: v1000
+- name: hyperion
+  address: 172.16.2.5
+  group: v1000

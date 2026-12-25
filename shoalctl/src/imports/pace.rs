@@ -13,6 +13,9 @@
 //! **One burst is answered once.** Whatever was sent before the window was last cut was sent by the window before it, so its being
 //! shed says nothing of the one there is now.
 //!
+//! **A window is tried smaller before it is tried larger**, since a round is fast by chance often enough that one only ever tried larger
+//! creeps up for as long as the import runs.
+//!
 //! **A window grows by a bundle at least**, since one that grows by less has no more in flight and is taken for one that is no faster.
 
 use shoal::client::Errors;
@@ -36,7 +39,7 @@ const CLIMBS_AT: f64 = 1.05;
 /// How many rounds in a row are no faster before the window is taken to be large enough, since one may be slow by chance
 const STALLS: u32 = 2;
 
-/// How many rounds a window that is large enough is kept before a larger one is tried again
+/// How many rounds a window that is large enough is kept before a smaller one and then a larger are tried
 const ROUNDS_HELD: u32 = 8;
 
 /// How a node says that it is given more than it takes
@@ -76,6 +79,8 @@ enum Phase {
     Climbing,
     /// It is kept for this many rounds more
     Holding(u32),
+    /// It is a fifth smaller than the best, and stays so if that is as fast
+    Easing,
 }
 
 /// How many rows may be in flight, by what has landed so far
@@ -223,6 +228,12 @@ impl Pace {
         (self.began, self.done, self.held_back, self.mixed) = (now, 0, false, mixed);
     }
 
+    /// Grow the window by a quarter, to see whether that is faster
+    fn climb(&mut self) {
+        self.phase = Phase::Climbing;
+        self.window += (self.window / 4).max(ROWS_A_BUNDLE);
+    }
+
     /// Size the window by the rate of a round it held back
     ///
     /// # Arguments
@@ -232,11 +243,27 @@ impl Pace {
         let gain = match self.phase {
             Phase::Opening => OPENS_AT,
             Phase::Climbing => CLIMBS_AT,
-            // the last round it is kept for says what a larger window has to beat
+            // the last round it is kept for says what another window has to do as well as
             Phase::Holding(0) => {
-                self.phase = Phase::Climbing;
-                self.best = None;
-                CLIMBS_AT
+                self.best = Some((rate, self.window));
+                let eased = (self.window - self.window / 5).max(ROWS_A_BUNDLE);
+                if eased < self.window {
+                    (self.phase, self.window) = (Phase::Easing, eased);
+                } else {
+                    self.climb();
+                }
+                return;
+            }
+            Phase::Easing => {
+                let (best, window) = self.best.unwrap_or((rate, self.window));
+                if rate * CLIMBS_AT >= best {
+                    // as fast with fewer in flight, so those are what is kept
+                    self.phase = Phase::Holding(ROUNDS_HELD - 1);
+                } else {
+                    self.window = window;
+                    self.climb();
+                }
+                return;
             }
             Phase::Holding(rounds) => {
                 self.phase = Phase::Holding(rounds - 1);
@@ -246,10 +273,10 @@ impl Pace {
         if self.best.is_none_or(|(best, _)| rate >= best * gain) {
             self.best = Some((rate, self.window));
             self.stalls = 0;
-            self.window += match self.phase {
-                Phase::Opening => self.window,
-                _ => (self.window / 4).max(ROWS_A_BUNDLE),
-            };
+            match self.phase {
+                Phase::Opening => self.window *= 2,
+                _ => self.climb(),
+            }
             return;
         }
         self.stalls += 1;
@@ -330,6 +357,28 @@ mod tests {
         let mut pace = Pace::new(cluster.now);
         cluster.run(&mut pace, 2_000);
         assert!(pace.window() <= 2 * ROWS_AT_FIRST, "{pace:?}");
+    }
+
+    /// A cluster whose speed is never twice the same is not given more and more for the rounds that happened to be fast
+    #[test]
+    fn a_window_does_not_creep_up_on_a_noisy_cluster() {
+        let (mut most, mut said) = (0, Vec::new());
+        for seed in 1..=20_u64 {
+            // 40 ms of 100,000 rows a second are 4,000 rows
+            let mut cluster = Cluster::of(100_000.0);
+            let mut pace = Pace::new(cluster.now);
+            let mut state = seed;
+            for _ in 0..2_000 {
+                // from an eighth slower to an eighth faster, for about a round at a time
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                cluster.rate = 87_500.0 + ((state >> 33) % 25_000) as f64;
+                cluster.run(&mut pace, 40);
+            }
+            most = most.max(pace.window());
+            said.push(pace.window());
+        }
+        assert!(most <= 16_000, "{said:?}");
+        assert!(said.iter().all(|window| *window >= 2_400), "{said:?}");
     }
 
     /// A cluster that comes to take more is given more

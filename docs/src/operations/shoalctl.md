@@ -2017,8 +2017,8 @@ What a CSV value is read as:
 what the cluster takes ([`Pace`](code:shoalctl/src/imports/pace.rs::Pace)):
 
 - **It starts at 800**, and doubles for as long as that lands at least a tenth more rows a second. At most 64 MiB of the file is in flight.
-- **Once two rounds in a row are no faster** it goes back to the fewest rows that were as fast, keeps them for eight rounds, and then tries a quarter
-  more. A round is as many rows as may be in flight, and 25 ms at least. One in which something else held the rows back, such as the reading of the file, is
+- **Once two rounds in a row are no faster** it goes back to the rows it had when it was fastest and keeps them for eight rounds. Then it tries a fifth fewer,
+  which it keeps if that is as fast, and a quarter more if it is not. A round is as many rows as may be in flight, and 25 ms at least. One in which something else held the rows back, such as the reading of the file, is
   not judged, nor is the first after a change.
 - **It halves when a write is shed or is not done in its time**, once for all that were sent before it halved, and then grows by a quarter at a time. A lost
   connection or a group with no leader says nothing of the load, and changes nothing.
