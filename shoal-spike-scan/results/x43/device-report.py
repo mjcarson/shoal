@@ -100,7 +100,7 @@ def report(lines):
             if gated:
                 out.append(f"| The gate | {med(gated)} | {fmt(statistics.median(gated) / statistics.median(unpaced))} |")
             out.append("")
-        streams = sorted({stream_of(tag) for tag in tags if stream_of(tag)}, key=lambda s: (s[0], int(s[1:])))
+        streams = sorted({stream_of(tag) for tag in tags if stream_of(tag)}, key=lambda s: (s.rstrip("0123456789"), int(s.lstrip("abcdefghijklmnopqrstuvwxyz"))))
         for stream in streams:
             alone = tags.get(f"{stream}-alone", [])
             if not alone:
@@ -171,18 +171,24 @@ def report(lines):
     # prediction 7: Bulk at ioprio idle against best effort, on the disks' mq-deadline and the NVMe switched to it
     out.append("\n## Prediction 7, ioprio idle\n")
     out.append("Each stream's Standard p99 beside Bulk at ioprio idle over the same arm at best effort, on the same scheduler;")
-    out.append("then each cell of the priorities' pass, the NVMe switched to mq-deadline with Bulk at idle, over the same cell")
-    out.append("under none in the main rounds.\n")
+    out.append("then each arm of the priorities' pass, the NVMe switched to mq-deadline with Bulk at idle, over the same arm")
+    out.append("at best effort under none in the main rounds (its alone over theirs, the scheduler's own cost).\n")
     out.append("| Device | Stream | Arm | Best effort p99 µs | Idle p99 µs | Idle over best effort | Bulk MiB/s, best effort | Bulk MiB/s, idle |")
     out.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
     for device in sorted(lines):
         tags = lines[device]
         plain = lines.get(device.replace(" (mq-deadline)", ""), {})
         for tag in sorted(tags):
-            if tag.endswith("-idle"):
+            if device.endswith("(mq-deadline)"):
+                # the priorities' pass: each arm against the same arm at best effort under none in the main rounds,
+                # its stream named p<rate> for s<rate> and pn1000 for n1000
+                stream, _, arm = tag.partition("-")
+                if not stream.startswith("p"):
+                    continue
+                stream = stream[1:] if stream[1:].startswith("n") else "s" + stream[1:]
+                base = plain.get(f"{stream}-{arm.removesuffix('-idle')}", [])
+            elif tag.endswith("-idle"):
                 base = tags.get(tag[: -len("-idle")], [])
-            elif device.endswith("(mq-deadline)") and stream_of(tag) and not tag.endswith("-alone"):
-                base = plain.get(tag, [])
             else:
                 continue
             if not base:

@@ -29,7 +29,8 @@
 #     at `ioprio` idle under its `mq-deadline`.
 # PRIO_ONLY=1 is the priorities' pass: each NVMe switched to `mq-deadline` for the pass and put back on every way
 # out, its arms each rate alone, Bulk unpaced and at today's pace at `ioprio` idle, and each of CELLS (hold in µs,
-# depth) at idle, chosen from the rounds before it.
+# depth) at idle, chosen from the rounds before it; beside the WAL (`p<rate>`) and with none at 1,000 a second
+# (`pn1000`), where a 970 EVO's gate can open.
 #
 # **The link's leg.** x43-link serve on titan and hyperion (a unit each, stopped on every way out), driven from
 # europa: a Standard connection to titan at 2,000 requests a second, beside a Bulk stream from titan (one member)
@@ -301,6 +302,14 @@ arms_of() {
             echo "tag=bulk-unpaced bulk=unpaced $ar_time"
             echo "tag=bulk-pace bulk=pace $ar_time"
             echo "tag=bulk-gate bulk=gate hold_us=5000 depth=1 $ar_time"
+        elif [ "$ar_kind" != disk ]; then
+            # the priorities' pass with no WAL beside it too, where the gate can open on a 970 EVO
+            echo "tag=pn1000-alone std=1000 $ar_time"
+            echo "tag=pn1000-unpaced-idle std=1000 bulk=unpaced bulk_prio=24576 $ar_time"
+            echo "tag=pn1000-pace-idle std=1000 bulk=pace bulk_prio=24576 $ar_time"
+            for cell in $CELLS; do
+                echo "tag=pn1000-g${cell%,*}-d${cell#*,}-idle std=1000 bulk=gate hold_us=${cell%,*} depth=${cell#*,} bulk_prio=24576 $ar_time"
+            done
         fi | $ar_order
     )
     if [ $((ar_round % 2)) -eq 0 ] && [ -n "$ar_second" ]; then echo "$ar_second"; fi

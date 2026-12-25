@@ -286,6 +286,52 @@ Alone: p50 31.3 [31.1, 31.5] µs, p99 44.2 [44.2, 44.2] µs; the budget 144 µs.
 | g20000-d8 | 67.2 [67.2, 67.3] | 1.52 | yes | 31.5 [31.5, 31.5] | 86.8 [86.7, 87.0] | 1.000 [1.000, 1.000] | 1.00 | 1.00 | 0.00366 [0.00364, 0.00368] |
 | g20000-d16 | 80.4 [80.0, 80.8] | 1.82 | yes | 31.5 [31.5, 31.5] | 102 [101, 102] | 1.000 [1.000, 1.000] | 1.00 | 1.00 | 0.00627 [0.00627, 0.00628] |
 
+## europa-optane (mq-deadline)
+
+### p100: Standard at 100 a second, the WAL asked 600 and doing 600
+
+Alone: p50 33.7 [33.6, 33.8] µs, p99 54.7 [54.3, 55.0] µs; the budget 155 µs.
+
+| Arm | Std p99 µs | Of alone | Holds | Std p50 µs | Bulk MiB/s | Contended | Predicted (asked WAL) | Predicted (WAL done) | Bulk depth |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| pace-idle | 70.5 [67.6, 73.4] | 1.29 | yes | 32.6 [32.6, 32.7] | 82.5 [82.2, 82.8] | - | - | - | 0.106 [0.103, 0.109] |
+| unpaced-idle | 130 [129, 131] | 2.38 | yes | 58.6 [58.1, 59.0] | 1,444 [1,442, 1,445] | - | - | - | 9.90 [9.90, 9.90] |
+| g500-d16-idle | 121 [119, 124] | 2.22 | yes | 34.1 [34.1, 34.2] | 640 [631, 649] | 0.192 [0.184, 0.201] | 0.295 | 0.295 | 6.79 [6.50, 7.07] |
+| g5000-d16-idle | 66.4 [65.5, 67.3] | 1.21 | yes | 32.6 [32.6, 32.6] | 81.5 [79.9, 83.1] | 1.000 [1.000, 1.000] | 0.970 | 0.970 | 0.113 [0.0945, 0.132] |
+
+### p1000: Standard at 1,000 a second, the WAL asked 600 and doing 600
+
+Alone: p50 32.5 [32.5, 32.5] µs, p99 51.5 [50.9, 52.1] µs; the budget 151 µs.
+
+| Arm | Std p99 µs | Of alone | Holds | Std p50 µs | Bulk MiB/s | Contended | Predicted (asked WAL) | Predicted (WAL done) | Bulk depth |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| pace-idle | 45.3 [45.2, 45.4] | 0.880 | yes | 32.3 [32.3, 32.3] | 12.6 [12.4, 12.9] | - | - | - | 0.165 [0.165, 0.166] |
+| unpaced-idle | 128 [127, 129] | 2.49 | yes | 40.5 [40.5, 40.5] | 985 [977, 993] | - | - | - | 11.4 [11.4, 11.4] |
+| g500-d16-idle | 115 [114, 115] | 2.23 | yes | 32.9 [32.9, 33.0] | 348 [343, 352] | 0.503 [0.496, 0.510] | 0.551 | 0.551 | 4.80 [4.80, 4.80] |
+| g5000-d16-idle | 47.2 [46.6, 47.7] | 0.916 | yes | 32.3 [32.3, 32.3] | 13.5 [13.4, 13.6] | 1.000 [1.000, 1.000] | 1.000 | 1.000 | 0.173 [0.166, 0.180] |
+
+### p10000: Standard at 10,000 a second, the WAL asked 600 and doing 600
+
+Alone: p50 31.9 [31.8, 32.0] µs, p99 45.3 [45.2, 45.4] µs; the budget 145 µs.
+
+| Arm | Std p99 µs | Of alone | Holds | Std p50 µs | Bulk MiB/s | Contended | Predicted (asked WAL) | Predicted (WAL done) | Bulk depth |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| pace-idle | 46.1 [45.6, 46.6] | 1.02 | yes | 31.9 [31.9, 32.0] | 2.18 [2.14, 2.21] | - | - | - | 0.0751 [0.0705, 0.0798] |
+| unpaced-idle | 113 [112, 113] | 2.49 | yes | 32.6 [32.6, 32.7] | 199 [197, 202] | - | - | - | 14.6 [14.6, 14.6] |
+| g500-d16-idle | 47.0 [46.7, 47.3] | 1.04 | yes | 32.0 [31.9, 32.0] | 3.76 [3.54, 3.99] | 0.996 [0.995, 0.996] | 0.995 | 0.995 | 0.174 [0.153, 0.196] |
+| g5000-d16-idle | 45.6 [45.4, 45.8] | 1.01 | yes | 32.0 [31.9, 32.0] | 2.15 [2.10, 2.20] | 1.000 [1.000, 1.000] | 1.00 | 1.00 | 0.0754 [0.0748, 0.0759] |
+
+### pn1000: Standard at 1,000 a second, no WAL
+
+Alone: p50 33.4 [33.3, 33.5] µs, p99 56.2 [55.8, 56.6] µs; the budget 156 µs.
+
+| Arm | Std p99 µs | Of alone | Holds | Std p50 µs | Bulk MiB/s | Contended | Predicted (asked WAL) | Predicted (WAL done) | Bulk depth |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| pace-idle | 48.1 [47.0, 49.3] | 0.857 | yes | 31.0 [31.0, 31.0] | 35.9 [35.0, 36.8] | - | - | - | 0.253 [0.247, 0.259] |
+| unpaced-idle | 126 [126, 127] | 2.25 | yes | 49.7 [49.1, 50.3] | 1,221 [1,210, 1,232] | - | - | - | 10.8 [10.7, 10.8] |
+| g500-d16-idle | 120 [120, 120] | 2.13 | yes | 32.5 [32.5, 32.5] | 771 [771, 771] | 0.326 [0.324, 0.329] | 0.393 | 0.393 | 6.67 [6.59, 6.76] |
+| g5000-d16-idle | 56.1 [55.1, 57.1] | 0.998 | yes | 31.0 [30.9, 31.1] | 57.7 [55.8, 59.7] | 0.991 [0.990, 0.992] | 0.993 | 0.993 | 0.404 [0.385, 0.423] |
+
 ## hyperion-disk
 
 | Bulk alone | MiB a second, median [range] | Of unpaced |
@@ -568,6 +614,52 @@ Alone: p50 1,693 [1,691, 1,695] µs, p99 5,815 [5,758, 5,872] µs; the budget 6,
 | g20000-d4 | 5,447 [5,177, 5,716] | 0.937 | yes | 1,704 [1,703, 1,705] | 0.525 [0.507, 0.543] | 1.000 [1.000, 1.000] | 1.00 | 1.00 | 0.0594 [0.0586, 0.0603] |
 | g20000-d8 | 16,462 [5,735, 27,188] | 2.83 | no | 1,733 [1,693, 1,773] | 0.497 [0.493, 0.501] | 1.000 [1.000, 1.000] | 1.00 | 1.00 | 0.0739 [0.0601, 0.0876] |
 | g20000-d16 | 5,495 [5,321, 5,668] | 0.945 | yes | 1,712 [1,697, 1,726] | 0.510 [0.487, 0.533] | 1.000 [1.000, 1.000] | 1.00 | 1.00 | 0.0630 [0.0628, 0.0631] |
+
+## hyperion-ssd (mq-deadline)
+
+### p100: Standard at 100 a second, the WAL asked 600 and doing 300
+
+Alone: p50 1,681 [1,680, 1,682] µs, p99 5,992 [5,023, 6,960] µs; the budget 6,591 µs.
+
+| Arm | Std p99 µs | Of alone | Holds | Std p50 µs | Bulk MiB/s | Contended | Predicted (asked WAL) | Predicted (WAL done) | Bulk depth |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| pace-idle | 4,808 [4,388, 5,229] | 0.803 | yes | 1,646 [1,627, 1,665] | 0.446 [0.442, 0.451] | - | - | - | 0.0749 [0.0721, 0.0777] |
+| unpaced-idle | 7,156 [6,153, 8,158] | 1.19 | no | 1,974 [1,890, 2,057] | 45.6 [44.4, 46.9] | - | - | - | 15.3 [15.3, 15.3] |
+| g500-d16-idle | 5,568 [5,031, 6,106] | 0.929 | yes | 1,641 [1,602, 1,680] | 0.444 [0.432, 0.456] | 1.000 [1.000, 1.000] | 0.295 | 0.181 | 0.0727 [0.0711, 0.0744] |
+| g5000-d16-idle | 5,204 [5,019, 5,388] | 0.869 | yes | 1,601 [1,570, 1,632] | 0.445 [0.420, 0.470] | 1.000 [1.000, 1.000] | 0.970 | 0.865 | 0.0727 [0.0697, 0.0758] |
+
+### p1000: Standard at 1,000 a second, the WAL asked 600 and doing 299
+
+Alone: p50 1,634 [1,619, 1,649] µs, p99 5,621 [5,543, 5,699] µs; the budget 6,183 µs.
+
+| Arm | Std p99 µs | Of alone | Holds | Std p50 µs | Bulk MiB/s | Contended | Predicted (asked WAL) | Predicted (WAL done) | Bulk depth |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| pace-idle | 5,283 [4,944, 5,621] | 0.940 | yes | 1,643 [1,630, 1,656] | 0.279 [0.275, 0.282] | - | - | - | 0.104 [0.0971, 0.110] |
+| unpaced-idle | 5,856 [5,801, 5,911] | 1.04 | yes | 1,846 [1,845, 1,846] | 39.4 [39.2, 39.7] | - | - | - | 15.4 [15.4, 15.4] |
+| g500-d16-idle | 5,607 [5,326, 5,889] | 0.998 | yes | 1,624 [1,620, 1,629] | 0.284 [0.268, 0.300] | 1.000 [1.000, 1.000] | 0.551 | 0.478 | 0.101 [0.0996, 0.102] |
+| g5000-d16-idle | 5,655 [5,489, 5,821] | 1.01 | yes | 1,637 [1,625, 1,648] | 0.286 [0.282, 0.290] | 1.000 [1.000, 1.000] | 1.000 | 0.998 | 0.101 [0.0997, 0.102] |
+
+### p10000: Standard at 10,000 a second, the WAL asked 600 and doing 282
+
+Alone: p50 1,689 [1,678, 1,701] µs, p99 5,251 [5,111, 5,392] µs; the budget 5,776 µs.
+
+| Arm | Std p99 µs | Of alone | Holds | Std p50 µs | Bulk MiB/s | Contended | Predicted (asked WAL) | Predicted (WAL done) | Bulk depth |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| pace-idle | 5,804 [5,778, 5,829] | 1.11 | no | 1,704 [1,701, 1,708] | 0.195 [0.184, 0.205] | - | - | - | 0.142 [0.135, 0.149] |
+| unpaced-idle | 6,008 [5,972, 6,043] | 1.14 | no | 1,833 [1,830, 1,836] | 13.4 [13.4, 13.5] | - | - | - | 15.8 [15.8, 15.8] |
+| g500-d16-idle | 5,768 [5,451, 6,085] | 1.10 | yes | 1,704 [1,695, 1,714] | 0.194 [0.192, 0.196] | 1.000 [1.000, 1.000] | 0.995 | 0.994 | 0.143 [0.142, 0.144] |
+| g5000-d16-idle | 5,525 [5,457, 5,593] | 1.05 | yes | 1,696 [1,695, 1,696] | 0.194 [0.191, 0.198] | 1.000 [1.000, 1.000] | 1.00 | 1.00 | 0.148 [0.144, 0.153] |
+
+### pn1000: Standard at 1,000 a second, no WAL
+
+Alone: p50 143 [143, 143] µs, p99 173 [172, 174] µs; the budget 273 µs.
+
+| Arm | Std p99 µs | Of alone | Holds | Std p50 µs | Bulk MiB/s | Contended | Predicted (asked WAL) | Predicted (WAL done) | Bulk depth |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| pace-idle | 189 [189, 189] | 1.09 | yes | 144 [143, 144] | 1.96 [1.96, 1.96] | - | - | - | 0.0579 [0.0579, 0.0580] |
+| unpaced-idle | 411 [407, 415] | 2.38 | no | 176 [176, 176] | 260 [260, 260] | - | - | - | 12.3 [12.3, 12.3] |
+| g500-d16-idle | 388 [384, 393] | 2.25 | no | 167 [167, 168] | 208 [206, 211] | 0.390 [0.388, 0.391] | 0.393 | 0.393 | 7.88 [7.84, 7.92] |
+| g5000-d16-idle | 222 [221, 223] | 1.28 | yes | 148 [148, 149] | 6.37 [6.00, 6.74] | 0.992 [0.991, 0.993] | 0.993 | 0.993 | 0.254 [0.236, 0.272] |
 
 ## titan-disk
 
@@ -852,6 +944,52 @@ Alone: p50 1,691 [1,687, 1,694] µs, p99 5,832 [5,688, 5,976] µs; the budget 6,
 | g20000-d8 | 6,162 [6,156, 6,168] | 1.06 | yes | 1,700 [1,700, 1,701] | 0.505 [0.494, 0.516] | 1.000 [1.000, 1.000] | 1.00 | 1.00 | 0.0638 [0.0614, 0.0661] |
 | g20000-d16 | 5,834 [5,651, 6,017] | 1.00 | yes | 1,689 [1,684, 1,693] | 0.527 [0.497, 0.557] | 1.000 [1.000, 1.000] | 1.00 | 1.00 | 0.0617 [0.0583, 0.0651] |
 
+## titan-ssd (mq-deadline)
+
+### p100: Standard at 100 a second, the WAL asked 600 and doing 302
+
+Alone: p50 1,605 [1,594, 1,617] µs, p99 5,563 [5,322, 5,805] µs; the budget 6,120 µs.
+
+| Arm | Std p99 µs | Of alone | Holds | Std p50 µs | Bulk MiB/s | Contended | Predicted (asked WAL) | Predicted (WAL done) | Bulk depth |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| pace-idle | 5,043 [4,784, 5,303] | 0.907 | yes | 1,610 [1,571, 1,649] | 0.471 [0.464, 0.479] | - | - | - | 0.0683 [0.0679, 0.0687] |
+| unpaced-idle | 7,123 [6,861, 7,384] | 1.28 | no | 1,926 [1,926, 1,927] | 46.5 [46.2, 46.8] | - | - | - | 15.3 [15.3, 15.3] |
+| g500-d16-idle | 4,908 [4,563, 5,252] | 0.882 | yes | 1,627 [1,548, 1,705] | 0.437 [0.421, 0.452] | 1.000 [1.000, 1.000] | 0.295 | 0.182 | 0.0726 [0.0709, 0.0743] |
+| g5000-d16-idle | 5,605 [5,257, 5,953] | 1.01 | yes | 1,674 [1,661, 1,687] | 0.435 [0.416, 0.453] | 1.000 [1.000, 1.000] | 0.970 | 0.866 | 0.0768 [0.0720, 0.0817] |
+
+### p1000: Standard at 1,000 a second, the WAL asked 600 and doing 298
+
+Alone: p50 1,618 [1,608, 1,627] µs, p99 5,887 [5,706, 6,067] µs; the budget 6,475 µs.
+
+| Arm | Std p99 µs | Of alone | Holds | Std p50 µs | Bulk MiB/s | Contended | Predicted (asked WAL) | Predicted (WAL done) | Bulk depth |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| pace-idle | 5,474 [5,385, 5,564] | 0.930 | yes | 1,624 [1,621, 1,627] | 0.274 [0.272, 0.275] | - | - | - | 0.101 [0.100, 0.102] |
+| unpaced-idle | 6,947 [6,374, 7,519] | 1.18 | no | 1,860 [1,853, 1,866] | 39.0 [38.4, 39.7] | - | - | - | 15.4 [15.4, 15.4] |
+| g500-d16-idle | 5,500 [5,473, 5,526] | 0.934 | yes | 1,611 [1,601, 1,621] | 0.290 [0.270, 0.310] | 1.000 [1.000, 1.000] | 0.551 | 0.478 | 0.0985 [0.0982, 0.0988] |
+| g5000-d16-idle | 5,714 [5,435, 5,992] | 0.971 | yes | 1,602 [1,599, 1,606] | 0.288 [0.288, 0.289] | 1.000 [1.000, 1.000] | 1.000 | 0.998 | 0.102 [0.100, 0.104] |
+
+### p10000: Standard at 10,000 a second, the WAL asked 600 and doing 282
+
+Alone: p50 1,688 [1,684, 1,691] µs, p99 6,099 [6,024, 6,173] µs; the budget 6,709 µs.
+
+| Arm | Std p99 µs | Of alone | Holds | Std p50 µs | Bulk MiB/s | Contended | Predicted (asked WAL) | Predicted (WAL done) | Bulk depth |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| pace-idle | 6,015 [6,004, 6,026] | 0.986 | yes | 1,697 [1,693, 1,700] | 0.189 [0.177, 0.200] | - | - | - | 0.144 [0.136, 0.153] |
+| unpaced-idle | 5,929 [5,818, 6,040] | 0.972 | yes | 1,818 [1,816, 1,821] | 13.8 [13.7, 14.0] | - | - | - | 15.8 [15.8, 15.8] |
+| g500-d16-idle | 5,620 [5,411, 5,829] | 0.922 | yes | 1,684 [1,677, 1,691] | 0.198 [0.196, 0.200] | 1.000 [1.000, 1.000] | 0.995 | 0.994 | 0.139 [0.138, 0.139] |
+| g5000-d16-idle | 5,950 [5,949, 5,952] | 0.976 | yes | 1,693 [1,692, 1,693] | 0.186 [0.182, 0.190] | 1.000 [1.000, 1.000] | 1.00 | 1.00 | 0.133 [0.128, 0.139] |
+
+### pn1000: Standard at 1,000 a second, no WAL
+
+Alone: p50 144 [143, 144] µs, p99 214 [176, 252] µs; the budget 314 µs.
+
+| Arm | Std p99 µs | Of alone | Holds | Std p50 µs | Bulk MiB/s | Contended | Predicted (asked WAL) | Predicted (WAL done) | Bulk depth |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| pace-idle | 193 [191, 195] | 0.902 | yes | 144 [144, 144] | 1.97 [1.96, 1.98] | - | - | - | 0.0603 [0.0562, 0.0643] |
+| unpaced-idle | 402 [401, 404] | 1.88 | no | 177 [175, 178] | 258 [254, 261] | - | - | - | 12.3 [12.3, 12.4] |
+| g500-d16-idle | 385 [381, 389] | 1.80 | no | 168 [167, 168] | 208 [207, 210] | 0.388 [0.388, 0.388] | 0.393 | 0.393 | 7.84 [7.83, 7.84] |
+| g5000-d16-idle | 223 [222, 225] | 1.04 | yes | 150 [150, 150] | 6.47 [6.34, 6.61] | 0.992 [0.991, 0.993] | 0.993 | 0.993 | 0.227 [0.205, 0.248] |
+
 ## The best cell holding the budget, by device and stream
 
 | Device | Stream | Cell | Bulk MiB/s | Std p99 of alone |
@@ -860,15 +998,27 @@ Alone: p50 1,691 [1,687, 1,694] µs, p99 5,832 [5,688, 5,976] µs; the budget 6,
 | europa-optane | s100 | g500-d16 | 827 | 2.67 |
 | europa-optane | s1000 | g500-d8 | 527 | 2.65 |
 | europa-optane | s10000 | g500-d16 | 104 | 1.85 |
+| europa-optane (mq-deadline) | p100 | g500-d16-idle | 640 | 2.22 |
+| europa-optane (mq-deadline) | p1000 | g500-d16-idle | 348 | 2.23 |
+| europa-optane (mq-deadline) | p10000 | g500-d16-idle | 3.76 | 1.04 |
+| europa-optane (mq-deadline) | pn1000 | g500-d16-idle | 771 | 2.13 |
 | hyperion-ssd | n1000 | g5000-d16 | 27.6 | 1.35 |
 | hyperion-ssd | s100 | g500-d1 | 0.587 | 1.07 |
 | hyperion-ssd | s1000 | g5000-d1 | 0.567 | 1.05 |
 | hyperion-ssd | s10000 | g2000-d2 | 0.539 | 0.919 |
+| hyperion-ssd (mq-deadline) | p100 | g5000-d16-idle | 0.445 | 0.869 |
+| hyperion-ssd (mq-deadline) | p1000 | g5000-d16-idle | 0.286 | 1.01 |
+| hyperion-ssd (mq-deadline) | p10000 | g5000-d16-idle | 0.194 | 1.05 |
+| hyperion-ssd (mq-deadline) | pn1000 | g5000-d16-idle | 6.37 | 1.28 |
 | titan-disk | s40 | g500-d4 | 134 | 1.06 |
 | titan-ssd | n1000 | g5000-d16 | 26.8 | 1.36 |
 | titan-ssd | s100 | g500-d1 | 0.620 | 0.888 |
 | titan-ssd | s1000 | g5000-d1 | 0.579 | 0.894 |
 | titan-ssd | s10000 | g20000-d4 | 0.544 | 0.998 |
+| titan-ssd (mq-deadline) | p100 | g500-d16-idle | 0.437 | 0.882 |
+| titan-ssd (mq-deadline) | p1000 | g500-d16-idle | 0.290 | 0.934 |
+| titan-ssd (mq-deadline) | p10000 | g500-d16-idle | 0.198 | 0.922 |
+| titan-ssd (mq-deadline) | pn1000 | g5000-d16-idle | 6.47 | 1.04 |
 
 ## Prediction 3, the gate's contended share, by device and stream
 
@@ -885,6 +1035,10 @@ the formula says: those cells are counted apart, with their least share.
 | europa-optane | s100 | 30 | 16 | 1 of 10 | 20 | 1.000 |
 | europa-optane | s1000 | 30 | 26 | 6 of 10 | 20 | 1.000 |
 | europa-optane | s10000 | 30 | 30 | 10 of 10 | 20 | 1.000 |
+| europa-optane (mq-deadline) | p100 | 2 | 1 | 0 of 1 | 1 | 1.000 |
+| europa-optane (mq-deadline) | p1000 | 2 | 2 | 1 of 1 | 1 | 1.000 |
+| europa-optane (mq-deadline) | p10000 | 2 | 2 | 1 of 1 | 1 | 1.000 |
+| europa-optane (mq-deadline) | pn1000 | 2 | 1 | 1 of 2 | 0 | - |
 | hyperion-disk | s10 | 30 | 29 | 29 of 30 | 0 | - |
 | hyperion-disk | s100 | 30 | 5 | 5 of 30 | 0 | - |
 | hyperion-disk | s40 | 30 | 5 | 5 of 30 | 0 | - |
@@ -892,6 +1046,10 @@ the formula says: those cells are counted apart, with their least share.
 | hyperion-ssd | s100 | 30 | 15 | 0 of 15 | 15 | 1.000 |
 | hyperion-ssd | s1000 | 30 | 20 | 5 of 15 | 15 | 1.000 |
 | hyperion-ssd | s10000 | 30 | 30 | 15 of 15 | 15 | 1.000 |
+| hyperion-ssd (mq-deadline) | p100 | 2 | 1 | 0 of 1 | 1 | 1.000 |
+| hyperion-ssd (mq-deadline) | p1000 | 2 | 1 | 0 of 1 | 1 | 1.000 |
+| hyperion-ssd (mq-deadline) | p10000 | 2 | 2 | 1 of 1 | 1 | 1.000 |
+| hyperion-ssd (mq-deadline) | pn1000 | 2 | 2 | 2 of 2 | 0 | - |
 | titan-disk | s10 | 30 | 27 | 27 of 30 | 0 | - |
 | titan-disk | s100 | 30 | 5 | 5 of 30 | 0 | - |
 | titan-disk | s40 | 30 | 5 | 5 of 30 | 0 | - |
@@ -899,12 +1057,16 @@ the formula says: those cells are counted apart, with their least share.
 | titan-ssd | s100 | 30 | 15 | 0 of 15 | 15 | 1.000 |
 | titan-ssd | s1000 | 30 | 20 | 5 of 15 | 15 | 1.000 |
 | titan-ssd | s10000 | 30 | 30 | 15 of 15 | 15 | 1.000 |
+| titan-ssd (mq-deadline) | p100 | 2 | 1 | 0 of 1 | 1 | 1.000 |
+| titan-ssd (mq-deadline) | p1000 | 2 | 1 | 0 of 1 | 1 | 1.000 |
+| titan-ssd (mq-deadline) | p10000 | 2 | 2 | 1 of 1 | 1 | 1.000 |
+| titan-ssd (mq-deadline) | pn1000 | 2 | 2 | 2 of 2 | 0 | - |
 
 ## Prediction 7, ioprio idle
 
 Each stream's Standard p99 beside Bulk at ioprio idle over the same arm at best effort, on the same scheduler;
-then each cell of the priorities' pass, the NVMe switched to mq-deadline with Bulk at idle, over the same cell
-under none in the main rounds.
+then each arm of the priorities' pass, the NVMe switched to mq-deadline with Bulk at idle, over the same arm
+at best effort under none in the main rounds (its alone over theirs, the scheduler's own cost).
 
 | Device | Stream | Arm | Best effort p99 µs | Idle p99 µs | Idle over best effort | Bulk MiB/s, best effort | Bulk MiB/s, idle |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -914,15 +1076,75 @@ under none in the main rounds.
 | europa-disk | s100 | unpaced-idle | 1,070,452 | 71,534 | 0.0668 | 111 [110, 112] | 40.7 [38.3, 43.1] |
 | europa-disk | s40 | pace-idle | 41,352 | 22,902 | 0.554 | 3.47 [3.33, 3.61] | 0.473 [0.459, 0.487] |
 | europa-disk | s40 | unpaced-idle | 1,808,842 | 63,728 | 0.0352 | 135 [135, 135] | 82.2 [81.8, 82.6] |
+| europa-optane (mq-deadline) | p100 | alone | 53.1 | 54.7 | 1.03 | 0 [0, 0] | 0 [0, 0] |
+| europa-optane (mq-deadline) | p100 | g500-d16-idle | 142 | 121 | 0.857 | 827 [824, 829] | 640 [631, 649] |
+| europa-optane (mq-deadline) | p100 | g5000-d16-idle | 80.4 | 66.4 | 0.826 | 103 [103, 103] | 81.5 [79.9, 83.1] |
+| europa-optane (mq-deadline) | p100 | pace-idle | 87.6 | 70.5 | 0.805 | 103 [102, 103] | 82.5 [82.2, 82.8] |
+| europa-optane (mq-deadline) | p100 | unpaced-idle | 149 | 130 | 0.872 | 2,208 [2,204, 2,211] | 1,444 [1,442, 1,445] |
+| europa-optane (mq-deadline) | p1000 | alone | 50.1 | 51.5 | 1.03 | 0 [0, 0] | 0 [0, 0] |
+| europa-optane (mq-deadline) | p1000 | g500-d16-idle | 133 | 115 | 0.861 | 523 [522, 523] | 348 [343, 352] |
+| europa-optane (mq-deadline) | p1000 | g5000-d16-idle | 81.9 | 47.2 | 0.576 | 103 [103, 103] | 13.5 [13.4, 13.6] |
+| europa-optane (mq-deadline) | p1000 | pace-idle | 83.2 | 45.3 | 0.545 | 103 [102, 103] | 12.6 [12.4, 12.9] |
+| europa-optane (mq-deadline) | p1000 | unpaced-idle | 149 | 128 | 0.856 | 2,206 [2,204, 2,209] | 985 [977, 993] |
+| europa-optane (mq-deadline) | p10000 | alone | 44.2 | 45.3 | 1.03 | 0 [0, 0] | 0 [0, 0] |
+| europa-optane (mq-deadline) | p10000 | g500-d16-idle | 81.8 | 47.0 | 0.574 | 104 [104, 104] | 3.76 [3.54, 3.99] |
+| europa-optane (mq-deadline) | p10000 | g5000-d16-idle | 80.7 | 45.6 | 0.565 | 102 [101, 102] | 2.15 [2.10, 2.20] |
+| europa-optane (mq-deadline) | p10000 | pace-idle | 89.8 | 46.1 | 0.513 | 106 [105, 106] | 2.18 [2.14, 2.21] |
+| europa-optane (mq-deadline) | p10000 | unpaced-idle | 150 | 113 | 0.753 | 2,187 [2,185, 2,190] | 199 [197, 202] |
+| europa-optane (mq-deadline) | pn1000 | alone | 55.2 | 56.2 | 1.02 | 0 [0, 0] | 0 [0, 0] |
+| europa-optane (mq-deadline) | pn1000 | g500-d16-idle | 139 | 120 | 0.863 | 952 [946, 957] | 771 [771, 771] |
+| europa-optane (mq-deadline) | pn1000 | g5000-d16-idle | 87.4 | 56.1 | 0.641 | 118 [117, 118] | 57.7 [55.8, 59.7] |
+| europa-optane (mq-deadline) | pn1000 | pace-idle | 83.2 | 48.1 | 0.579 | 103 [103, 104] | 35.9 [35.0, 36.8] |
+| europa-optane (mq-deadline) | pn1000 | unpaced-idle | 149 | 126 | 0.849 | 2,215 [2,212, 2,217] | 1,221 [1,210, 1,232] |
 | hyperion-disk | s10 | pace-idle | 21,133 | 18,326 | 0.867 | 1.94 [1.92, 1.95] | 1.26 [1.22, 1.30] |
 | hyperion-disk | s10 | unpaced-idle | 76,603 | 29,849 | 0.390 | 125 [124, 126] | 121 [120, 121] |
 | hyperion-disk | s100 | pace-idle | 34,194 | 37,857 | 1.11 | 1.57 [1.49, 1.65] | 0.146 [0.103, 0.189] |
 | hyperion-disk | s100 | unpaced-idle | 128,847 | 58,321 | 0.453 | 71.8 [71.7, 71.9] | 43.3 [42.2, 44.4] |
 | hyperion-disk | s40 | pace-idle | 24,412 | 19,407 | 0.795 | 1.64 [1.62, 1.67] | 0.480 [0.455, 0.505] |
 | hyperion-disk | s40 | unpaced-idle | 104,625 | 43,790 | 0.419 | 101 [97.9, 104] | 83.4 [82.7, 84.2] |
+| hyperion-ssd (mq-deadline) | p100 | alone | 5,478 | 5,992 | 1.09 | 0 [0, 0] | 0 [0, 0] |
+| hyperion-ssd (mq-deadline) | p100 | g500-d16-idle | 5,416 | 5,568 | 1.03 | 0.529 [0.523, 0.535] | 0.444 [0.432, 0.456] |
+| hyperion-ssd (mq-deadline) | p100 | g5000-d16-idle | 5,841 | 5,204 | 0.891 | 0.549 [0.541, 0.557] | 0.445 [0.420, 0.470] |
+| hyperion-ssd (mq-deadline) | p100 | pace-idle | 5,132 | 4,808 | 0.937 | 0.546 [0.541, 0.551] | 0.446 [0.442, 0.451] |
+| hyperion-ssd (mq-deadline) | p100 | unpaced-idle | 6,990 | 7,156 | 1.02 | 48.4 [48.1, 48.7] | 45.6 [44.4, 46.9] |
+| hyperion-ssd (mq-deadline) | p1000 | alone | 5,027 | 5,621 | 1.12 | 0 [0, 0] | 0 [0, 0] |
+| hyperion-ssd (mq-deadline) | p1000 | g500-d16-idle | 5,261 | 5,607 | 1.07 | 0.529 [0.528, 0.529] | 0.284 [0.268, 0.300] |
+| hyperion-ssd (mq-deadline) | p1000 | g5000-d16-idle | 5,603 | 5,655 | 1.01 | 0.541 [0.534, 0.549] | 0.286 [0.282, 0.290] |
+| hyperion-ssd (mq-deadline) | p1000 | pace-idle | 5,514 | 5,283 | 0.958 | 0.526 [0.514, 0.537] | 0.279 [0.275, 0.282] |
+| hyperion-ssd (mq-deadline) | p1000 | unpaced-idle | 6,981 | 5,856 | 0.839 | 47.9 [47.3, 48.6] | 39.4 [39.2, 39.7] |
+| hyperion-ssd (mq-deadline) | p10000 | alone | 5,815 | 5,251 | 0.903 | 0 [0, 0] | 0 [0, 0] |
+| hyperion-ssd (mq-deadline) | p10000 | g500-d16-idle | 5,385 | 5,768 | 1.07 | 0.516 [0.509, 0.522] | 0.194 [0.192, 0.196] |
+| hyperion-ssd (mq-deadline) | p10000 | g5000-d16-idle | 6,248 | 5,525 | 0.884 | 0.512 [0.504, 0.520] | 0.194 [0.191, 0.198] |
+| hyperion-ssd (mq-deadline) | p10000 | pace-idle | 5,620 | 5,804 | 1.03 | 0.525 [0.519, 0.532] | 0.195 [0.184, 0.205] |
+| hyperion-ssd (mq-deadline) | p10000 | unpaced-idle | 5,838 | 6,008 | 1.03 | 47.9 [47.8, 48.1] | 13.4 [13.4, 13.5] |
+| hyperion-ssd (mq-deadline) | pn1000 | alone | 171 | 173 | 1.01 | 0 [0, 0] | 0 [0, 0] |
+| hyperion-ssd (mq-deadline) | pn1000 | g500-d16-idle | 449 | 388 | 0.865 | 298 [295, 300] | 208 [206, 211] |
+| hyperion-ssd (mq-deadline) | pn1000 | g5000-d16-idle | 231 | 222 | 0.960 | 27.6 [27.1, 28.1] | 6.37 [6.00, 6.74] |
+| hyperion-ssd (mq-deadline) | pn1000 | pace-idle | 224 | 189 | 0.840 | 21.6 [21.5, 21.7] | 1.96 [1.96, 1.96] |
+| hyperion-ssd (mq-deadline) | pn1000 | unpaced-idle | 481 | 411 | 0.854 | 800 [798, 801] | 260 [260, 260] |
 | titan-disk | s10 | pace-idle | 14,776 | 17,529 | 1.19 | 2.05 [2.00, 2.10] | 1.34 [1.34, 1.35] |
 | titan-disk | s10 | unpaced-idle | 77,858 | 38,043 | 0.489 | 183 [182, 183] | 174 [174, 175] |
 | titan-disk | s100 | pace-idle | 36,860 | 39,169 | 1.06 | 1.47 [1.46, 1.49] | 0.215 [0.215, 0.215] |
 | titan-disk | s100 | unpaced-idle | 174,687 | 48,865 | 0.280 | 110 [109, 110] | 56.9 [56.6, 57.3] |
 | titan-disk | s40 | pace-idle | 23,139 | 18,899 | 0.817 | 1.67 [1.67, 1.68] | 0.448 [0.443, 0.453] |
 | titan-disk | s40 | unpaced-idle | 75,986 | 38,244 | 0.503 | 150 [149, 151] | 120 [119, 121] |
+| titan-ssd (mq-deadline) | p100 | alone | 6,010 | 5,563 | 0.926 | 0 [0, 0] | 0 [0, 0] |
+| titan-ssd (mq-deadline) | p100 | g500-d16-idle | 5,872 | 4,908 | 0.836 | 0.538 [0.525, 0.551] | 0.437 [0.421, 0.452] |
+| titan-ssd (mq-deadline) | p100 | g5000-d16-idle | 5,115 | 5,605 | 1.10 | 0.553 [0.544, 0.563] | 0.435 [0.416, 0.453] |
+| titan-ssd (mq-deadline) | p100 | pace-idle | 5,579 | 5,043 | 0.904 | 0.535 [0.529, 0.541] | 0.471 [0.464, 0.479] |
+| titan-ssd (mq-deadline) | p100 | unpaced-idle | 7,384 | 7,123 | 0.965 | 48.2 [47.7, 48.8] | 46.5 [46.2, 46.8] |
+| titan-ssd (mq-deadline) | p1000 | alone | 5,968 | 5,887 | 0.986 | 0 [0, 0] | 0 [0, 0] |
+| titan-ssd (mq-deadline) | p1000 | g500-d16-idle | 5,765 | 5,500 | 0.954 | 0.526 [0.524, 0.528] | 0.290 [0.270, 0.310] |
+| titan-ssd (mq-deadline) | p1000 | g5000-d16-idle | 5,914 | 5,714 | 0.966 | 0.539 [0.537, 0.540] | 0.288 [0.288, 0.289] |
+| titan-ssd (mq-deadline) | p1000 | pace-idle | 5,469 | 5,474 | 1.00 | 0.521 [0.515, 0.528] | 0.274 [0.272, 0.275] |
+| titan-ssd (mq-deadline) | p1000 | unpaced-idle | 7,551 | 6,947 | 0.920 | 48.5 [48.3, 48.7] | 39.0 [38.4, 39.7] |
+| titan-ssd (mq-deadline) | p10000 | alone | 5,832 | 6,099 | 1.05 | 0 [0, 0] | 0 [0, 0] |
+| titan-ssd (mq-deadline) | p10000 | g500-d16-idle | 5,985 | 5,620 | 0.939 | 0.521 [0.517, 0.524] | 0.198 [0.196, 0.200] |
+| titan-ssd (mq-deadline) | p10000 | g5000-d16-idle | 5,974 | 5,950 | 0.996 | 0.512 [0.496, 0.528] | 0.186 [0.182, 0.190] |
+| titan-ssd (mq-deadline) | p10000 | pace-idle | 5,900 | 6,015 | 1.02 | 0.519 [0.515, 0.523] | 0.189 [0.177, 0.200] |
+| titan-ssd (mq-deadline) | p10000 | unpaced-idle | 6,384 | 5,929 | 0.929 | 47.9 [47.7, 48.1] | 13.8 [13.7, 14.0] |
+| titan-ssd (mq-deadline) | pn1000 | alone | 173 | 214 | 1.24 | 0 [0, 0] | 0 [0, 0] |
+| titan-ssd (mq-deadline) | pn1000 | g500-d16-idle | 472 | 385 | 0.816 | 296 [294, 298] | 208 [207, 210] |
+| titan-ssd (mq-deadline) | pn1000 | g5000-d16-idle | 236 | 223 | 0.948 | 26.8 [26.8, 26.8] | 6.47 [6.34, 6.61] |
+| titan-ssd (mq-deadline) | pn1000 | pace-idle | 227 | 193 | 0.849 | 21.3 [21.3, 21.4] | 1.97 [1.96, 1.98] |
+| titan-ssd (mq-deadline) | pn1000 | unpaced-idle | 482 | 402 | 0.835 | 799 [798, 800] | 258 [254, 261] |
