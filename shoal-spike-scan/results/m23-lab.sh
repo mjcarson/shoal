@@ -649,10 +649,12 @@ inventory() {
     else
         in_zen1_roots="      latency: /xfs/shoal-m23"
     fi
-    # a scan setting moved from the product's default for a trial run, as SCANS="device_reads: 16"
+    # a scan setting moved from the product's default for a trial run, as SCANS="device_reads: 16", several
+    # separated by "; " (X43's side C, 2026-12-24: "ceiling: 64GiB; trickle: 64GiB; device_time: 1s")
     if [ -n "${SCANS:-}" ]; then
         in_scans="scans:
-  $SCANS"
+  $(printf '%s\n' "$SCANS" | sed 's/; */\
+  /g')"
     else
         in_scans=""
     fi

@@ -86,6 +86,33 @@ on titan's and hyperion's 970 EVOs and disks. Two things changed how the leg is 
   depths of 1, 4 and 16. A round runs the WAL's arms straight after its warm-up, the order reversed and the two parts
   swapped every second round.
 
+*Noted while legs 1 and 4 were built, before either ran (2026-12-24).* How the lab branch does what the runs table
+says, where that differs from the plan; no prediction is changed:
+- **Leg 1's Critical get is named twice.** The client marks its bundle's frame with a flag (bit 9), and the shard's
+  relay hands a marked bundle to a Critical inbox the loop takes from before its own. The node is told which table's
+  partition reads are Critical (`SHOAL_SPIKE_CRITICAL_TABLE`, the archived `Cold`), and a read of it is spawned into
+  a Critical task queue (shares 2,000, latency 50 µs), the loader that spawns it running there too.
+  `SHOAL_SPIKE_CRITICAL_RING=latency` sends that queue's disk requests to the latency ring. The control sends the same
+  gets unmarked to a node told no Critical table. The harness is a test binary of its own, `shoal/tests/levels.rs`,
+  not a path of `page_holds`, so its tables stay out of that test's schema.
+- **Leg 4's gate counts the node's Standard I/O, not a device's.** Its count is kept in glommio's reactor: every file
+  read, write and sync a node submits from any queue but its shards' scan queue, until it completes, and when the
+  last ended. So a WAL's writes and syncs, merges, order-index writes, a driver's pages and a get's reads all shut the
+  gate, on any of the node's devices. On a Zen1 member the WAL and the archives share `/xfs`, so the count is the
+  device's; on europa's, every root is on the Optane. While shut the gate takes F128's share but neither F119's
+  ceiling nor its trickle; while open it takes none of the three.
+
+*Noted after leg 2's first full run, which is not quoted (2026-12-25).* The first run (2026-12-24, 22:07 to 00:15,
+every SSD round and the disks' first) found a fault of `x43-device`'s, not of the pace: it took a paced read's
+share time whole, so once the learned cost made a read's time pass the share's burst of 7.5 ms, that read was never
+let on and Bulk stalled for the rest of its arm. Beside the WAL a 970 EVO taught about 126 ps a byte, past the burst
+for a 64 KiB read, and titan's disk 449 ps a byte alone, so Bulk read nothing at today's pace there. It also took
+the ceiling's and the trickle's bytes before the share and kept them when the share refused. `ScanRead::take` takes
+a read a chunk at a time, each chunk no more than every bucket holds, its share first and given back on a refusal;
+`x43-device` now does the same (`73a24ef8`), and the whole leg runs again on it. The first run's lines are kept in
+`device/first-run/`. Its rows the fault never reached, the Optane's and the 970 EVOs' with no WAL, agreed across
+its two rounds; no prediction is changed.
+
 ## Predictions
 
 ### Leg 2, a device

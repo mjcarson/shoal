@@ -312,7 +312,8 @@ DIRS_MADE=""
 dirs_clean() {
     for dc in $DIRS_MADE; do
         dc_host=${dc%%:*}; dc_dir=${dc#*:}
-        on "$dc_host" "sudo pkill -x x43-device; sudo rm -rf $dc_dir"
+        # the device program gone before its files, so none is held open while they are removed
+        on "$dc_host" "sudo pkill -x x43-device; while pgrep -x x43-device > /dev/null; do sleep 1; done; sudo rm -rf $dc_dir"
         changed "$dc_host: $dc_dir removed"
     done
     DIRS_MADE=""
@@ -441,7 +442,10 @@ run_link() {
         rl_out="$OUT/link/${QUICK:+quick-}link-r$rl_r.jsonl"
         rl_retrans="$OUT/link/${QUICK:+quick-}retrans-r$rl_r.txt"
         rm -f "$rl_out" "$rl_retrans"
-        link_arms_of "$rl_r" | while read -r la_tag la_members la_mode la_hold la_rate; do
+        # the round's arms read from a file, never a pipe, so the loop runs in this shell: an arm's fq is in FQ_SET
+        # for the trap, and a failed arm ends the run
+        link_arms_of "$rl_r" > "$LAB/run/link-r$rl_r.arms"
+        while read -r la_tag la_members la_mode la_hold la_rate; do
             echo "== $(date -u +%FT%TZ) link r$rl_r $la_tag"
             la_bulk=""
             if [ "$la_members" != - ]; then
@@ -451,10 +455,10 @@ run_link() {
             la_before=$(retrans)
             taskset -c $DRIVER_CPUS "$BIN/x43-link" drive --std "titan:$PORT" --bulk "$la_bulk" --mode "$la_mode" \
                 --hold-us "$la_hold" --share 0.25 --link-mbit 1000 --rate "$la_rate" --secs "$LINK_SECS" --warm "$LINK_WARM" \
-                --tag "$la_tag" --out "$rl_out" > /dev/null || die "the link arm $la_tag failed"
+                --tag "$la_tag" --out "$rl_out" < /dev/null > /dev/null || die "the link arm $la_tag failed"
             echo "$la_tag before $la_before after $(retrans)" >> "$rl_retrans"
             fq_clean
-        done
+        done < "$LAB/run/link-r$rl_r.arms"
         rl_r=$((rl_r + 1))
     done
 }
