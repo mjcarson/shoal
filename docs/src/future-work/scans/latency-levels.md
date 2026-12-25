@@ -3,8 +3,12 @@
 **Proposed 2026-11-22, not built.** The user asked, after [M27's exit](m27-exit.md), whether a request could name its
 latency need among two or three levels in place of a scan's fixed pace, so a scan is slow only where something faster
 needs the resources it would take, and so queries are not the highest priority by default. This page is the design;
-[Q63](contract.md#questions-to-answer) settles its choices, [X43](spikes.md#x43-latency-levels-priced) measures what it
-rests on, and [M40](milestones.md#m40-latency-levels-a-request-names) builds it.
+[Q63](contract.md#questions-to-answer) settles its choices, [X43](spikes.md#x43-latency-levels-priced) ~~measures~~ measured what it
+rests on ([its record](latency-levels-priced.md), 2026-12-25), and [M40](milestones.md#m40-latency-levels-a-request-names) builds it.
+**What X43 moved**: a Critical request's way in is Critical's too; a device's hold is its kind's, 0.5 ms on an Optane
+and 5 ms on a 970 EVO, and a disk keeps today's pace; a link keeps F147's share; and the latency ring is built. On
+M23's cluster the gate read `Big` alone at its unpaced rate and kept the cell within W7's budget beside a whole scan,
+but 200 inserts a second kept it shut.
 
 ## Context
 
@@ -119,6 +123,11 @@ as they do now.
   than a spawn into another handle.
 - **What a step yields to is unchanged**: Bulk's steps yield where scan steps yield now, on `need_preempt`, which a
   higher level's work coming in raises through the latency ring.
+- **A Critical request's way in is Critical's too.** [X43](latency-levels-priced.md#leg-1-the-cpu-a-critical-get-by-its-queue-and-its-ring)
+  found a Critical inbox and task queue alone took a Critical get's p99 beside Standard gets at saturation to 0.84 of
+  the same get sent with no level, and the latency ring to 0.60. The rest was the bundle's way in: the connection's
+  reader and the shard's relay, run in the queues the saturating load shares. So a Critical request's frame is read
+  and relayed in Critical's queue as well.
 - **A table's compaction and an order index's merges stay where they are.** Their debt is the writes': a compactor
   held behind a steady foreground holds a node past its memory
   ([item 216](../../appendix/known-issues.md#216-writes-faster-than-a-nodes-merges-hold-it-past-its-memory-budget)),
@@ -135,14 +144,26 @@ A device's pace (`TablePace`, `server/scans.rs`, one a device a node's shards sh
   and writes on the device's slices. Each level keeps the last time one of
   its I/Os was in flight on a cache line of the shard's own, as F119's foreground counters are.
 - **Critical and Standard I/O is never held.** Whether Standard is held to a depth while Critical is in flight is
-  X43's to answer.
+  ~~X43's to answer~~ M40's to measure: X43's device leg ran Standard and Bulk alone.
 - **Bulk I/O is work-conserving with a floor.** While no Standard or Critical I/O has been in flight on the device
   within a hold time, Bulk may keep up to sixteen reads in flight and is paced by nothing. Otherwise it is held to its
   floor: one read in flight, or a few, and the floor's share of the device's time a second, F128's share with
   item 449 fixed ([Resolved #449](../../appendix/resolved/scan-cost-taught-by-device-bytes.md)). **The share becomes a floor under contention, not a ceiling always.**
+- **The hold and the depth are a kind of device's** ([X43](latency-levels-priced.md#leg-2-a-device-the-gate-by-hold-and-depth)).
+  A 0.5 ms hold kept W7's budget on europa's Optane beside every stream and read ten times today's pace beside a light
+  one; a 970 EVO needed 5 ms, and read 1.28 times today's pace beside a steady stream. Depth set the tail on the Optane
+  once the gate was shut, and only Bulk's rate on a 970 EVO. **A disk keeps today's pace**: no hold and depth kept the
+  budget on two disks of three.
+- **A WAL on the scan's device keeps the gate shut.** A 970 EVO's WAL flushing back to back was in flight the whole
+  time, and the flushes its reads waited behind taught the floor a cost fifty times its own
+  ([O250](../../appendix/optimizations.md#o250-a-devices-learned-scan-cost-counts-the-flushes-its-reads-wait-behind)).
 - **Each SQE carries its level's I/O priority** (`ioprio`: real time, best effort, idle), a change in glommio's fork.
   The lab's disks run `mq-deadline`, which honours it; the NVMe's `none` ignores it. It costs nothing where it does
-  nothing.
+  nothing. X43 found idle cut a disk's Standard p99 beside an unpaced scan to 0.03 to 0.50 of best effort's, though it
+  kept no budget
+  ([O251](../../appendix/optimizations.md#o251-a-disks-scan-reads-take-the-best-effort-class-where-idle-cuts-the-foregrounds-tail)),
+  and on an NVMe switched to `mq-deadline` it only took Bulk's rate. The real-time class is refused a process
+  without `CAP_SYS_ADMIN` or `CAP_SYS_NICE`, which the lab's nodes lack.
 
 [X18](table-reads-paced.md) is why the gate counts what F119's idle check did not. Idle gating changed nothing there
 because it never engaged: a device rarely had a foreground read in flight with the cell's rows warm, and the cell's
@@ -152,14 +173,20 @@ its bytes.
 
 ### A link
 
-F147's pace binds always. Under levels a connection's level sets its socket's priority (`SO_PRIORITY`), and **a Bulk
+F147's pace binds always. Under levels a connection's level sets its socket's priority (`SO_PRIORITY`), and ~~**a Bulk
 connection is paced to its floor's share of its link only while a Standard or Critical connection has sent on that link
 within the hold time**, unpaced otherwise: the device's gate, a link at a time, the pace set again at most once a
-millisecond a connection. The other way is the host's queueing discipline: `sch_fq`'s three bands by a packet's priority
-(Linux 6.8 and later). Every lab NIC runs `fq_codel`, which has none, and fq's bands weight rather than order. Neither
-way governs a switch port two senders share, as a client's port is when every member answers its scan. [M24's
+millisecond a connection.~~ **a link keeps F147's share**
+([X43](latency-levels-priced.md#leg-3-a-link-the-gate-against-f147s-share-and-fqs-bands)). With two members answering
+one gigabit client, a link's gate left a Standard connection's p99 at 3.7 to 3.8 times the share's: the member whose
+Bulk stream filled the client's port beside the other answered no Standard request, so its gate never shut.
+
+The other way is the host's queueing discipline: `sch_fq`'s three bands by a packet's priority (Linux 6.8 and later).
+Every lab NIC runs `fq_codel`, which has none, and fq's bands weight rather than order. Neither way governs a switch
+port two senders share, as a client's port is when every member answers its scan. [M24's
 confirmation](../../appendix/resolved/paced-scan-reads-and-inserts.md) found any steady quarter of the lab's gigabit
-doubling the cell's read p99, so that case is X43's too.
+doubling the cell's read p99, ~~so that case is X43's too~~ and X43 measured it there: `fq`'s bands
+held a Standard connection worse than the share with one member (1.96 and 2.84 times its p99) and with two (4.49).
 
 ### Places and memory
 
@@ -195,7 +222,8 @@ for an arm and its event. A client without a level sends `00`, its kinds' defaul
 - **Every foreground disk read on the latency ring.** glommio's own warning: a ring that completes at every read
   preempts at every read, and stops meaning anything.
 - **The kernel's I/O priority alone.** The lab's NVMe run `none`, which ignores it; `mq-deadline` on them costs a lock
-  a request, which X43 can price but which is not a default to choose blind.
+  a request, which X43 can price but which is not a default to choose blind. X43 priced it: under `mq-deadline` idle
+  bought an NVMe's Standard tail only by taking Bulk's rate, and on a disk cut the tail without keeping the budget.
 - **A deadline a request names, an SLO.** A scheduler can order levels; what a deadline bounds, a query's
   `query_deadline` already does.
 - **The pace kept and its share raised.** It still binds on an idle cluster, and raises the cell's tail when it does
@@ -237,6 +265,8 @@ since places by level are served in turn. Both are among M27's fixes.
 
 ## How it would be measured
 
+**Measured** (2026-12-24 and 25): [X43's record](latency-levels-priced.md).
+
 [X43](spikes.md#x43-latency-levels-priced), on the lab before any of it is built:
 
 1. **The cpu**: a Critical get beside Standard gets at saturation and a Bulk scan's steps, three queues on a lab
@@ -272,6 +302,16 @@ rule.
 - **Two levels or three**: Critical exists so the default need not be the highest; without it Standard is the
   highest and the default both.
 - **The old settings**: read as the floor's for a release, or refused by name at a node's start?
+- **The gate's hold by kind of device** (X43): 0.5 ms on an Optane and 5 ms on a 970 EVO, set by the device's class, or
+  learned from what an open gate costs a Standard read?
+- **A disk's level** (X43): today's pace, its Bulk reads at idle
+  ([O251](../../appendix/optimizations.md#o251-a-disks-scan-reads-take-the-best-effort-class-where-idle-cuts-the-foregrounds-tail)),
+  or both?
+- **Critical's `ioprio`** (X43): best effort's highest level, or real time where a deployment grants the capability?
+- **What a WAL's syncs count for** (X43): a gate that counts each as Standard I/O was shut through a whole scan of
+  `Big` by 200 inserts a second across three members, so a Bulk scan reads at its floor whenever anything writes.
+  Every sync, the syncs past a rate, or none where the WAL has a device of its own
+  ([X44](host-settings-priced.md))?
 
 ## Related
 

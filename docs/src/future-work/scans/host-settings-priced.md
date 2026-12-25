@@ -224,7 +224,7 @@ too.
 - **What neither buys: the foreground's reads beside a scan.** With the flushes gone, the scan read faster within the
   same share of its device's time ([F128](../../features/device-time-pace.md)). So the cell's gets waited behind scan
   reads as long as they had waited behind flushes. Only a smaller share buys those reads anything, which is
-  [X43](spikes.md#x43-latency-levels-priced)'s question.
+  [X43](spikes.md#x43-latency-levels-priced)'s question ([answered](latency-levels-priced.md) 2026-12-25).
 
 ## Limitations
 

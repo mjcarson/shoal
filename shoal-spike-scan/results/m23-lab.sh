@@ -176,8 +176,16 @@ LOAD="--workloads read100 --bundles 1 --tables Cell:1 --duration 5 --warmup 1 --
 # EVENT_TIMEOUT cuts every round's scan event sooner (O155's run, 2026-11-08): at two scan reads a device a
 # whole scan of Big outlasted 1,200 s beside the cell, whose feed then wrapped at a million inserts
 EVENT_TIMEOUT=${EVENT_TIMEOUT:-1200}
+# the paced stream beside every arm of a Big round, Keyword's inserts a second, 0 for none (X43): a device's gate
+# that counts a WAL's syncs as Standard I/O is shut by it, so Big's arm alone is alone only without it
+PACED_RATE=${PACED_RATE:-200}
+if [ "$PACED_RATE" = 0 ]; then
+    PACED=""
+else
+    PACED="--paced Keyword --paced-workload insert100 --paced-rate $PACED_RATE"
+fi
 COMMON="--preloaded --yes-events --workloads rw50 --bundles 1 --tables Cell:1 --on-exhaust wrap \
---paced Keyword --paced-workload insert100 --paced-rate 200 --event-at 30 --event-timeout $EVENT_TIMEOUT --runs 1"
+$PACED --event-at 30 --event-timeout $EVENT_TIMEOUT --runs 1"
 # every cell arm warmed 100 s before it measures: about 75 s into a cell's steady synced writes the
 # lab's 970 EVOs change from a flush of 0.9 ms to one of 3 ms, and the cell's inserts fall to three
 # fifths of their rate there and stay (item 351, the-cells-fall-is-the-drives.md), so an arm measured
@@ -1719,6 +1727,8 @@ big_round() {
             printf '%s\n' "$br_common" | grep -q -- "--event-timeout $ALT_EVENT_TIMEOUT" || die "COMMON carries no event timeout to cut"
         fi
     fi
+    # the paced stream beside its arms, which a gate counting a WAL's syncs is shut by (X43)
+    printf 'paced Keyword inserts: %s a second\n' "$PACED_RATE" > "$br_dir/paced.txt"
     if [ "$br_common" = "$COMMON" ]; then
         printf '%s\n' "${SCANS:-the product's defaults}" > "$br_dir/scans.txt"
     else
@@ -2384,7 +2394,7 @@ cmd_start() {
         --setenv=AB_A_POLL="$AB_A_POLL" --setenv=AB_B_POLL="$AB_B_POLL" --setenv=AB_C_POLL="$AB_C_POLL" --setenv=POLL="$POLL" \
         --setenv=AB_A_WALDEV="$AB_A_WALDEV" --setenv=AB_B_WALDEV="$AB_B_WALDEV" --setenv=AB_C_WALDEV="$AB_C_WALDEV" \
         --setenv=WALDEV="$WALDEV" --setenv=NULL_GB="$NULL_GB" --setenv=POLL_FEWER_OK="$POLL_FEWER_OK" \
-        --setenv=BIGCELL_ONLY="${BIGCELL_ONLY:-}" --setenv=RUN_KERNEL="$RUN_KERNEL" --setenv=CELL_RATES="$CELL_RATES" \
+        --setenv=BIGCELL_ONLY="${BIGCELL_ONLY:-}" --setenv=PACED_RATE="$PACED_RATE" --setenv=RUN_KERNEL="$RUN_KERNEL" --setenv=CELL_RATES="$CELL_RATES" \
         sh -c "exec sh $LAB/run/m23-lab.sh run >> $LAB/run/m23.log 2>&1"
     echo "started m23-lab; tail -f $LAB/run/m23.log"
 }

@@ -113,6 +113,14 @@ a read a chunk at a time, each chunk no more than every bucket holds, its share 
 `device/first-run/`. Its rows the fault never reached, the Optane's and the 970 EVOs' with no WAL, agreed across
 its two rounds; no prediction is changed.
 
+*Noted after leg 4's quick pass, before its full rounds (2026-12-25).* M23's harness writes into `Keyword` at 200
+inserts a second beside every arm of a `Big` round, `Big`'s scan alone among them, so prediction 17's "nothing
+written" was not so. A copy of each insert on each of three members kept titan's 970 EVO at about 740 writes a
+second through that arm, one every 1.4 ms, inside a 5 ms hold, and the gate stayed shut: in the quick pass's one
+round a side B read `Big` alone at 100,789 partitions a second, A at 102,135 and C at 314,398. The full rounds run
+with the paced stream off (`PACED_RATE=0`, a setting `m23-lab.sh` takes since), so `Big` alone is alone, as
+prediction 17 has it; the quick pass's figures with the stream on are quoted as found. No prediction is changed.
+
 ## Predictions
 
 ### Leg 2, a device

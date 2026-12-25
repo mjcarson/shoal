@@ -49,7 +49,7 @@ filesystem.
 | ✅ X40 | Saved positions between pages, priced, [reported](saved-positions-priced.md): built as F150 | Whether W5's optional row is built | M24 | ~~An afternoon~~ Done 2026-11-15 |
 | ✅ X41 | A scan answer's hop between shards, priced, [reported](answer-hop-priced.md): measured, not taken | Whether W6's hand-off is built | M24 | ~~An afternoon to build, half a day on the lab~~ Done 2026-11-15, in process |
 | ✅ X42 | Scan work on executors of its own, priced, [reported](scan-executors-priced.md): measured, not taken | Q37, asked again after M25 | M25, F157's figures | Done 2026-11-18, in process |
-| X43 | Latency levels, priced ([below](#x43-latency-levels-priced)) | Q63 | Item 449 | Two days to build, a day on the lab |
+| ✅ X43 | Latency levels, priced, [reported](latency-levels-priced.md): the latency ring built, a device's gate by kind, the link at F147's share | Q63 | Item 449 | ~~Two days to build, a day on the lab~~ Done 2026-12-25 |
 | ✅ X44 | Polled NVMe queues and the WAL apart, priced, [reported](host-settings-priced.md): polling measured, not worth taking; the WAL apart worth taking | What W42's two host-level levers buy, for [Tuning](../../operations/tuning.md) | M23 | ~~A day to build, six hours on the lab~~ Done 2026-11-27 |
 
 ## The spikes
@@ -315,8 +315,25 @@ run.
 
 ### X43. Latency levels, priced
 
+**Reported 2026-12-25** ([the record](latency-levels-priced.md)), four legs on the lab. Each clause has its answer.
+- **The latency ring stays.** It took 318 µs off a Critical get's p99 beside Standard gets at saturation, so
+  `m40-latency-ring` is built. A Critical queue alone bought a sixth, not half: the connection's reader and the
+  relay must be Critical too.
+- **A device, by kind.** europa's Optane takes the gate at a 0.5 ms hold, and a 970 EVO at 5 ms or more; a disk keeps
+  today's pace, no hold and depth keeping the budget on two disks of three.
+- **The whole takes the gate where nothing is written.** On M23's cluster the gate read `Big` alone at 0.995 of its
+  unpaced rate, 5.9 times today's pace, and kept the cell within W7's budget beside a whole scan, as today's pace
+  does, where the pace lifted broke it. A steady 200 inserts a second kept the gate shut.
+- **A link keeps F147's share.** Where two members answered one gigabit client, every gate left a Standard
+  connection's p99 at 3.7 to 3.8 times the share's.
+- **Found on the way**: [O250](../../appendix/optimizations.md#o250-a-devices-learned-scan-cost-counts-the-flushes-its-reads-wait-behind),
+  a learned cost counting the flushes its reads wait behind, and
+  [O251](../../appendix/optimizations.md#o251-a-disks-scan-reads-take-the-best-effort-class-where-idle-cuts-the-foregrounds-tail),
+  a disk's scan reads at the idle class.
+
 **Planned 2026-11-22**, from [W43](latency-levels.md), the user's proposal after M27's exit that a request name its
-latency need among a few levels in place of a scan's fixed pace. Nothing of it is built.
+latency need among a few levels in place of a scan's fixed pace. ~~Nothing of it is built.~~ Its lab branch was built
+and thrown away.
 
 | Field | |
 | --- | --- |

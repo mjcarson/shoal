@@ -21,47 +21,55 @@ nodes:
     docs: ["../latency-levels.md#a-shards-cpu"]
     description:
       why: "A shard's loop takes its messages in the order they came and a request's tasks run in the queue its kind chose, so a Critical get waits behind a burst of Standard ones."
-      what: "The loop handles the highest level it holds a message of, a lower level guaranteed one within a bound, and a request's tasks run in its level's task queue."
+      what: "The loop handles the highest level it holds a message of, a lower level guaranteed one within a bound, and a request's tasks run in its level's task queue, from the connection's reader and the relay to its reads."
+      details: "X43 (2026-12-25, `docs/src/future-work/scans/latency-levels-priced.md`) gave only the shard's inbox and a partition read a Critical queue, and that took a Critical get's p99 beside Standard saturation to 0.84 of the same get sent with no level, the latency ring to 0.60: the rest was the connection's reader and the shard's relay, run in the queues the saturating load shares. So a Critical request's frame is read and relayed in Critical's queue too."
     acceptance:
       - integration: "On a shard saturated by Standard gets, a Critical get is answered ahead of the queue"
       - integration: "Under a steady higher level a Bulk message is handled within its bound"
+      - perf: "A Critical get's p99 beside Standard gets at saturation within half the same get's sent with no level"
   - id: "m40-latency-ring"
     title: "A Critical read's completion on the latency ring"
-    optional: true
     needs: ["m40-shard"]
-    helps: ["m40-exit"]
     docs: ["../latency-levels.md#glommios-rings-and-queues-read-for-this"]
     description:
       why: "A Critical read that completes while a Bulk step runs waits for the next preempt timer, since a disk read's completion lands on the main ring."
-      what: "glommio's fork routes a Critical request's disk reads to the latency ring, so their completion preempts at once; built only if X43 finds it buys a Critical get 20 µs or more at its p99."
+      what: "glommio's fork routes a Critical request's disk reads to the latency ring, so their completion preempts at once."
+      details: "~~Built only if X43 finds it buys a Critical get 20 µs or more at its p99.~~ X43 found it does (2026-12-25, `docs/src/future-work/scans/latency-levels-priced.md`): beside Standard gets at saturation on europa the latency ring took a Critical get's p99 from 1,125 µs on the main ring to 806, 318 µs [316, 321] paired by run, and beside saturation and Bulk pages both by 208 [147, 216], disjoint; alone it made no difference. So it is a step, no longer optional. X43's lab branch marks a task queue for the ring in glommio's fork (`spike_queue_latency_ring`, read in `Reactor::ring_for_source`)."
+    acceptance:
+      - unit: "A read from a Critical task queue is submitted on the latency ring, and one from any other queue on the main ring"
+      - perf: "A Critical get's p99 beside Standard gets at saturation is at least 20 µs lower on the latency ring than on the main ring"
   - id: "m40-device"
     title: "A device's gate by level"
     needs: ["m40-wire", "I449"]
     docs: ["../latency-levels.md#a-device"]
     description:
       why: "A device's scans are held to their ceiling and their share of its time whether anything else uses the device or not, and its foreground is judged by reads alone, never by a WAL's syncs."
-      what: "Every I/O on a device is counted at its level, a WAL's syncs and a merge's writes among them; Critical and Standard are never held, and Bulk reads up to its depth unpaced while nothing higher was in flight within its hold, and is held to its floor otherwise."
+      what: "Every I/O on a device is counted at its level, a WAL's syncs and a merge's writes among them; Critical and Standard are never held, and on a solid state device Bulk reads up to its depth unpaced while nothing higher was in flight within its kind's hold, and is held to its floor otherwise; a rotational device keeps today's pace."
+      details: "X43 (2026-12-25, `docs/src/future-work/scans/latency-levels-priced.md`): a 0.5 ms hold kept W7's budget on europa's Optane beside every stream it ran; a 970 EVO needed 5 ms or more, at any depth; no hold and depth kept the budget on hyperion's or europa's disk, so a disk keeps today's pace by the spike's clause. A gate that counts every WAL sync as Standard was shut through a whole scan of Big by 200 inserts a second across three members; what a sync counts for is Q63's. O250 (a learned cost counting flushes) bears on the floor beside a WAL."
     acceptance:
       - unit: "Every I/O on a device is counted at its level, a WAL's syncs among them"
-      - integration: "A Bulk scan alone on an idle device is paced by nothing, and beside Standard reads is held to its floor"
+      - integration: "A Bulk scan alone on an idle solid state device is paced by nothing, and beside Standard reads is held to its floor"
+      - integration: "A Bulk scan on a rotational device is paced as today, whatever else uses it"
   - id: "m40-ioprio"
     title: "Each SQE's I/O priority by level"
     needs: ["m40-device"]
     docs: ["../latency-levels.md#a-device"]
     description:
       why: "A device whose scheduler orders by priority, as the lab's disks' `mq-deadline` does, sees every request at one, since nothing sets an SQE's `ioprio`."
-      what: "glommio's fork sets each SQE's `ioprio` from its task queue's level: real time for Critical, best effort for Standard, idle for Bulk."
+      what: "glommio's fork sets each SQE's `ioprio` from its task queue's level: ~~real time~~ best effort's highest level for Critical, best effort for Standard, idle for Bulk."
+      details: "X43 (2026-12-25, `docs/src/future-work/scans/latency-levels-priced.md`): the real-time class is refused a process without CAP_SYS_ADMIN or CAP_SYS_NICE, which the lab's nodes lack. Bulk at idle cut a disk's Standard p99 beside an unpaced scan to 0.03 to 0.50 of best effort's without keeping W7's budget, and mq-deadline serves idle only while no best-effort request waits or after prio_aging_expire (10 s), so whether a disk's Bulk takes idle is Q63's (O251). On an NVMe switched to mq-deadline idle only took Bulk's rate."
     acceptance:
       - unit: "A read from each level's task queue carries its level's `ioprio` in its SQE"
   - id: "m40-link"
-    title: "A link's gate by level"
+    title: "A link's levels, Bulk at F147's share"
     needs: ["m40-wire"]
     docs: ["../latency-levels.md#a-link"]
     description:
-      why: "A scan's answers leave a node at a quarter of its link whether anything else is on the link or not."
-      what: "A connection's socket takes its level's priority, and a Bulk connection is paced to its floor's share only while a higher level has sent on its link within the hold, unpaced otherwise."
+      why: "A scan's answers leave a node at a quarter of its link whether anything else is on the link or not, and no connection says what level its answers are."
+      what: "A connection's socket takes its level's priority, a Bulk connection keeps F147's share of its link, and a Standard or Critical connection is never paced."
+      details: "~~A Bulk connection paced to its floor's share only while a higher level has sent on its link within the hold, unpaced otherwise.~~ X43 (2026-12-25, `docs/src/future-work/scans/latency-levels-priced.md`) found a link's gate left a Standard connection's p99 at 3.7 to 3.8 times the share's where two members answered one gigabit client, the member filling the port answering no Standard request, so by the spike's clause the link keeps F147's share. fq's bands held worse than the share with one member and two."
     acceptance:
-      - integration: "A Bulk scan's answers on an idle link are paced by nothing, and beside a Standard connection by its floor's share"
+      - integration: "A Bulk scan's answers are paced to F147's share of the link, and a Standard connection's beside them are not paced"
   - id: "m40-admission"
     title: "A shard's scan places and its scan budget by level"
     needs: ["m40-wire", "I446"]
@@ -91,7 +99,7 @@ nodes:
       - integration: "A capture's arm at each level records its requests and its waits under its level"
   - id: "m40-review"
     title: "M40's review and sweep"
-    needs: ["m40-shard", "m40-device", "m40-ioprio", "m40-link", "m40-admission", "m40-objects", "m40-bench"]
+    needs: ["m40-shard", "m40-latency-ring", "m40-device", "m40-ioprio", "m40-link", "m40-admission", "m40-objects", "m40-bench"]
     docs: ["../milestones.md#m40-latency-levels-a-request-names"]
     description:
       why: "Nothing has read M40's whole change as one, for defects or for what a client could reach by naming a level."
@@ -115,5 +123,6 @@ M40's steps as planned on 2026-11-22, before Q63 is settled, so they are a sketc
 first, since every other step reads it; then each resource's ordering of the levels, a shard's cpu, a device, a link, a
 shard's places and the object store's executors; the bench and the figures; a review; and the exit on the lab. Only
 these arrows are needs: every step reads the wire's level; a device's gate needs item 449's cost learned right and a
-shard's places item 446's turn; the object store needs a shard's levels and a device's gate. The latency ring is
-optional, built only if X43 finds it buys a Critical read enough.
+shard's places item 446's turn; the object store needs a shard's levels and a device's gate. The latency ring ~~is
+optional, built only if X43 finds it buys a Critical read enough~~ is a step since X43 found it took 318 µs off a
+Critical get's p99 beside Standard saturation ([its record](../latency-levels-priced.md)).

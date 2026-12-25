@@ -3652,6 +3652,26 @@ nodes:
       details: "Found by O234's cut-over (2026-12-24, `shoal-spike-scan/results/o234/README.md#the-cut-over`). Measured, not placed: resident (`what_a_resident_lookup_costs`) a lookup of titles of the rows' length cost 19.04 ns a row at 4 values against 14.39 at 5, 18.62 at 8 against 13.08 at 10, and 18.03 at 16 against 13.79 at 20; archived (`what_a_lookup_costs`) 13.47 at 4 against 11.52 at 6. A probe that misses passes more held slots in a half-full table, each a value confirmed by `==`. Ways to weigh: a table of at least four times its values, or a slot keeping a few bits of its value's hash."
     acceptance:
       - performance: { text: "what_a_resident_lookup_costs shows a lookup of titles of the rows' length costing a row as much at 4, 8 and 16 values as at 5, 10 and 20, within its runs' spread" }
+  - id: "O250"
+    title: "O250 A device's learned scan cost counts the flushes its reads wait behind"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o250-a-devices-learned-scan-cost-counts-the-flushes-its-reads-wait-behind"]
+    description:
+      why: "A device's scan cost a byte is the time any scan read was in flight over the bytes read, so a read queued behind a WAL flush charges the flush to the scan, and beside one writer on a 970 EVO F128's share read 0.5 MiB a second."
+      what: "A device's learned scan cost leaves out the time a sync was in flight on it, so a paced scan beside a writing foreground reads its share of the device's own read time."
+      details: "Found by X43's device leg (2026-12-25, `docs/src/future-work/scans/latency-levels-priced.md`). Measured in `x43-device`, a copy of `TablePace`'s learning, not in a node: on a 970 EVO beside one WAL writer whose 16 KiB writes and `fdatasync`s ran back to back (282 to 302 syncs a second), the paced reads learned about 156,000 ps a byte against 3,200 with no WAL, so F128's 75 ms a second read 0.47 to 0.62 MiB a second against 21.6. On europa's Optane, whose syncs flush nothing, the WAL left the pace at 103 MiB a second. Likely part of why X44's WAL apart read Big 1.42 times as fast. Ways to weigh: a window that leaves out the time a sync was in flight on the device, or a cost taught only by windows no sync crossed."
+    acceptance:
+      - performance: { text: "x43-device's s arms at today's pace on a 970 EVO learn a cost a byte within twice what its n1000 arm learns, beside a WAL flushing back to back" }
+  - id: "O251"
+    title: "O251 A disk's scan reads take the best-effort class, where idle cuts the foreground's tail"
+    optional: true
+    docs: ["../../../appendix/optimizations.md#o251-a-disks-scan-reads-take-the-best-effort-class-where-idle-cuts-the-foregrounds-tail"]
+    description:
+      why: "glommio sets no SQE's ioprio, so a scan's reads on a disk under mq-deadline queue beside a get's at best effort, and Bulk at idle took a foreground read's p99 beside an unpaced scan to 0.03 to 0.50 of it."
+      what: "Q63 decides whether a rotational device's scan reads take the idle class under the levels, measured against the floor a rebuild and a scrub must keep."
+      details: "Found by X43's device leg (2026-12-25, `docs/src/future-work/scans/latency-levels-priced.md`), the surprise its predictions named. On the lab's three disks under `mq-deadline`, Standard 4 KiB reads at 10, 40 and 100 a second: Bulk unpaced at idle took Standard's p99 to 0.28 to 0.50 of best effort's on the Zen1 disks and 0.03 to 0.07 on europa's (1.8 s to 55 to 72 ms), Bulk keeping 0.37 to 0.97 of its rate, still 1.5 to 3.8 times alone. Beside today's pace, idle kept W7's budget on five streams of nine where best effort kept two, Bulk reading a fourteenth to two thirds of its paced rate. On an NVMe switched to `mq-deadline` idle only took Bulk's rate. `mq-deadline` dispatches idle only while no best-effort request waits, or after `prio_aging_expire` (10 s), so idle cannot carry W43's floor. glommio's fork fills a queue's ioprio on X43's lab branch (`spike_queue_ioprio`)."
+    acceptance:
+      - performance: { text: "A node's scan reads on a disk at idle keep W7's budget beside a Standard stream where best effort does not, with the floor's reads still served" }
   - id: "I491"
     title: "Item 491: a scrub is called served from the groups one member counts"
     status: done

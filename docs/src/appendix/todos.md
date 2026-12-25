@@ -4146,6 +4146,11 @@ names in [`ScanPage`'s reserved bytes](../future-work/scans/cursor-and-pages.md)
 measures it yet. The lab can, once europa is on 2.5 GbE: titan's and hyperion's gigabit clients scanning a node on
 europa with the cell beside them, which `m24-exit-lab.sh` runs with `NODE_HOST`.
 
+**Measured in part by [X43](../future-work/scans/latency-levels-priced.md#leg-3-a-link-the-gate-against-f147s-share-and-fqs-bands)**
+(2026-12-25), with no Shoal in it: europa is on 2.5 GbE, and a Bulk stream from it paced at F147's quarter of its
+own link, 625 Mbit a second, beside one from titan at 250, answered hyperion's gigabit port. A Standard connection
+to titan beside the two had a p99 of 1.18 ms, against 0.611 beside titan's alone.
+
 ## An operator's walk and a driver's paced on the wire
 
 Left out of F147 too. Only a client's scan answers are paced. A driver's walk crosses the peer lanes, and an

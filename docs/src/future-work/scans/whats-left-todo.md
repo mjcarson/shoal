@@ -1166,8 +1166,8 @@ Standard is the default of queries and Bulk of whole scans. A level is no glommi
 sorted by the kind of I/O, and none orders a device. Each level is a task queue on a shard's cpu, and a gate by level on
 each device and link, where Bulk takes everything idle and is held to a floor while a higher level is there.
 
-[X43](spikes.md#x43-latency-levels-priced) prices each mechanism on the lab, against the pace with item 449's cost
-learned right, and [Q63](contract.md#questions-to-answer) is settled with the user on its figures. M40's steps are a
+[X43](spikes.md#x43-latency-levels-priced) ~~prices~~ priced each mechanism on the lab, against the pace with item 449's cost
+learned right ([its record](latency-levels-priced.md), 2026-12-25), and [Q63](contract.md#questions-to-answer) is settled with the user on its figures. M40's steps are a
 sketch Q63 may move; only these arrows are needs: every step reads the wire's level, a device's gate needs item 449 and a
 shard's places item 446, and the object store needs a shard's levels and a device's gate.
 

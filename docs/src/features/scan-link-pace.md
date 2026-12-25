@@ -144,7 +144,9 @@ the scans get a pool of their own.
 - **The node sees its own link alone.** A client on a slower link than its node's is not protected:
   a node on 2.5 GbE paces a scan at a share of 2.5 Gbit/s, which can fill a client's gigabit. Its own
   ask is filed in [the todos](../appendix/todos.md#a-clients-own-asked-pace-for-its-scans), with the run on a
-  2.5 GbE europa that measures it.
+  2.5 GbE europa that measures it. [X43](../future-work/scans/latency-levels-priced.md#leg-3-a-link-the-gate-against-f147s-share-and-fqs-bands)
+  measured it with no Shoal in it: europa's share (625 Mbit a second) beside titan's (250) into hyperion's gigabit
+  port took a Standard connection's p99 from 0.611 ms beside titan's share alone to 1.18.
 - **Speeds are read at the start.** A link that renegotiates its speed, or an address added later, is
   paced as it was read, the unknown link's speed for the latter.
 - **An interface that misreports**, as a container's veth reports 10 Gbit/s, is paced at that.

@@ -210,7 +210,11 @@ both new settings through to every node's file as written
   spreads over a page.
 - **A cost learned beside a busy foreground is higher**, so the scan slows there, which is what the
   share is for. A device kept busy can hold a scan below its trickle, as a disk's share always does
-  (0.6 MiB a second at 75 ms). A scan still never stops while its device answers.
+  (0.6 MiB a second at 75 ms). A scan still never stops while its device answers. **A flush counts too**: a read
+  queued behind a WAL's flush is in flight for the whole flush, and beside one WAL writer flushing back to back a
+  copy of the pace learned about 156,000 ps a byte on a 970 EVO against 3,200 with none, and read 0.5 MiB a second
+  ([X43](../future-work/scans/latency-levels-priced.md#leg-2-a-device-the-gate-by-hold-and-depth),
+  [O250](../appendix/optimizations.md#o250-a-devices-learned-scan-cost-counts-the-flushes-its-reads-wait-behind)).
 - **A scan alone is held to its share too.** The idle check cannot tell a node with no foreground
   from one whose foreground is warm, where X18 found the cell's tails came from. So on a 970 EVO a
   scan alone reads about 32 MiB a second, where F119's reached the 100 MiB ceiling, and W12's rate

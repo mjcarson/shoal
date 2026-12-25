@@ -7957,3 +7957,28 @@ from the scan budget by its length (`held_bytes`), not by the room it sits in.
 | **Blocks** | Nothing |
 | **Tradeoff** | A larger table is more of a page's or a get's build and memory, 4 bytes a slot. Bits of the hash in a slot leave fewer for its position, which bounds how many values a lookup holds |
 | **Benchmark** | `what_a_resident_lookup_costs` and `what_a_lookup_costs` (`shoal-proto/src/shared/filters.rs`), ns a row by values named, and `what_a_title_lookup_costs` (`shoal/tests/scan_cpu.rs`), the shard's cpu a page, before and after; and `String`'s cut-over measured again |
+
+
+### O250. A device's learned scan cost counts the flushes its reads wait behind
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, not scheduled. Found by [X43](../future-work/scans/latency-levels-priced.md)'s device leg (2026-12-25). Nothing waits on it; M40's floor is the same share at the same cost |
+| **Impact** | **Measured in a copy of the pace, not in a node.** `x43-device` learns a cost a byte as `TablePace` does, the time any scan read was in flight over the bytes the scans read, in windows of a mebibyte. On a 970 EVO beside one WAL writer whose 16 KiB writes and `fdatasync`s ran back to back (282 to 302 syncs a second), its paced reads learned about 156,000 ps a byte, against 3,200 on the same drive with no WAL. So F128's 75 ms a second read 0.47 to 0.62 MiB a second there, against 21.6 beside reads alone. A read queued behind a flush is in flight for the whole flush, so the flush's time is charged to the scan's bytes. On europa's Optane, whose syncs flush nothing, the WAL left the pace where it was (103 MiB a second beside it and without). It is likely part of why [X44](../future-work/scans/host-settings-priced.md)'s WAL on a device of its own read `Big` 1.42 times as fast beside a light stream |
+| **Difficulty** | Moderate. A window that leaves out the time a sync was in flight on the device, or a cost taught only by windows no sync crossed; the device's syncs are counted already where the WAL issues them |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | A cost without the flushes reads more beside a WAL, and those reads wait behind the flushes as the foreground's do: the share is then of the reads' own time, not of what the device spent. Under the levels it is a floor, so the trade is a Bulk scan's rate beside a writing foreground against that foreground's tail |
+| **Benchmark** | `x43-device`'s `s` arms at today's pace on a 970 EVO (`cost_ps` and Bulk MiB a second), before and after; on a node, a whole scan of `Big` beside the cell (`m23-lab.sh`'s `BIGCELL_ONLY`) and the cell's read p99 beside it |
+
+### O251. A disk's scan reads take the best-effort class, where idle cuts the foreground's tail
+
+| | |
+| --- | --- |
+| **Rank** | **optional**, not scheduled; [Q63](../future-work/scans/contract.md#questions-to-answer)'s to place under the levels. Found by [X43](../future-work/scans/latency-levels-priced.md)'s device leg (2026-12-25), the surprise its predictions named |
+| **Impact** | **Measured in a standalone program, not in a node.** On the lab's three disks under `mq-deadline`, Standard 4 KiB reads at 10, 40 and 100 a second, two rounds: Bulk unpaced at `ioprio` idle took Standard's p99 to 0.28 to 0.50 of best effort's on the Zen1 disks and to 0.03 to 0.07 on europa's (1.8 s to 55 to 72 ms), Bulk keeping 0.37 to 0.97 of its rate; still 1.5 to 3.8 times Standard alone. Beside today's pace, idle kept W7's budget on five streams of nine where best effort kept two, Bulk reading a fourteenth to two thirds of its paced rate. glommio sets no SQE's `ioprio` today. On an NVMe switched to `mq-deadline` (X43's priorities' pass) idle was no ordering: it took Standard's p99 to 0.58 to 0.96 of `none`'s at best effort beside a stream with no WAL by taking Bulk's rate, to between a tenth and four fifths of it, so a gate that holds W7's budget at best effort beats it there |
+| **Difficulty** | Low. glommio's fork fills a task queue's `ioprio` into each disk operation's SQE on X43's lab branch (`spike_queue_ioprio`, its reads, writes and syncs, never an open or close); a node would mark its scan queue idle on a rotational device |
+| **Depends on** | Nothing |
+| **Blocks** | Nothing |
+| **Tradeoff** | `mq-deadline` dispatches an idle request only while no best-effort one waits, or once it has waited `prio_aging_expire` (10 s on the lab's disks), so beside a steady foreground a scan at idle reads a fraction of its paced rate, and W43's floor (a rebuild or a scrub finishes under any load) cannot be idle's. The real-time class is refused a process without `CAP_SYS_ADMIN` or `CAP_SYS_NICE` |
+| **Benchmark** | `x43-device`'s `-idle` arms against the same arms at best effort, on each disk under `mq-deadline` |

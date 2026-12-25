@@ -6,16 +6,17 @@ docs: ["../latency-levels.md", "../whats-left-todo.md#latency-levels-a-request-n
 nodes:
   - id: "X43"
     title: "X43 Latency levels, priced"
-    status: "in-progress"
+    status: done
     needs: ["I449", "x43steps"]
     docs: ["../spikes.md#x43-latency-levels-priced"]
     description:
       why: "A scan's pace binds on an idle cluster, its devices' share and a quarter of its link with nothing else on them, and whether a lowest level could take what the others leave and still keep W7's budget is unmeasured."
-      what: "Once run, each level's mechanism is priced on the lab: glommio's task queues and its latency ring for the cpu, a device's gate by level and the kernel's I/O priority, a link's gate or the host's queueing bands, and the reference cell beside a whole scan at Bulk."
+      what: "Each level's mechanism is priced on the lab: the latency ring is built, a Critical level must reach the connection's reader and relay, a device's gate holds by its kind (0.5 ms Optane, 5 ms 970 EVO) while a disk keeps today's pace, and a link keeps F147's share."
+      details: "Reported 2026-12-25 (`docs/src/future-work/scans/latency-levels-priced.md`, its predictions in `shoal-spike-scan/results/x43/predictions.md`). Legs 2 and 3 ran as standalone programs and legs 1 and 4 on a lab branch never merged (`target/lab/x43/wt`, `x43-spike`), by the user's decision of 2026-12-24. The whole, on M23's cluster with nothing written, read Big alone at 0.995 of its unpaced rate under the gate and kept the cell within W7's budget beside a whole scan; 200 inserts a second across three members kept the gate shut. Found: O250, O251; what a WAL's syncs count for is a question for Q63."
     acceptance:
-      - feature: "Each leg's predictions are committed before its first run"
-      - feature: "The record answers each of the spike's three clauses with figures: a device's gate on each kind of device, the latency ring's 20 µs, and a link's gate where two members answer one client"
-      - feature: "spikes.md's X43 says Reported, and latency-levels.md and Q63 carry what it settled"
+      - feature: { text: "Each leg's predictions are committed before its first run", test: "shoal-spike-scan/results/x43/predictions.md", status: "met" }
+      - feature: { text: "The record answers each of the spike's three clauses with figures: a device's gate on each kind of device, the latency ring's 20 µs, and a link's gate where two members answer one client", test: "docs/src/future-work/scans/latency-levels-priced.md", status: "met" }
+      - feature: { text: "spikes.md's X43 says Reported, and latency-levels.md and Q63 carry what it settled", test: "docs/src/future-work/scans/spikes.md", status: "met" }
   - id: "Q63"
     title: "Q63 Which latency levels a request names"
     needs: ["X43"]
