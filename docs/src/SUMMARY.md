@@ -834,6 +834,7 @@
   - [501. An object with no checksum](appendix/resolved/an-object-with-no-checksum.md)
   - [502. A page's answer timed when it was read](appendix/resolved/a-pages-answer-timed-when-read.md)
   - [507. The cluster tab signed in to the leader](appendix/resolved/cluster-tab-leader-signed-in.md)
+  - [509. An import's receive and the guard](appendix/resolved/import-receive-guard.md)
   - [510. A dropped client's scan connection](appendix/resolved/dropped-scans-connections.md)
 - [TODOs and Unbuilt Work](appendix/todos.md)
 - [Review, August 2026](appendix/review-2026-08.md)

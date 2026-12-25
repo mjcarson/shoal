@@ -883,6 +883,19 @@ where
     }
 }
 
+/// Wait for the next bundle read from a file, or for its reader to end
+///
+/// It may be raced in a `select!`: a tokio receive that is dropped takes nothing from its channel, where a kanal one can lose
+/// what it was handed (#152). The receiver's type is named here so that a channel changed to kanal's does not compile.
+///
+/// # Arguments
+///
+/// * `read` - The bundles, as the file's reader sends them
+async fn next_read(read: &mut mpsc::Receiver<Result<Bundle, String>>) -> Option<Result<Bundle, String>> {
+    // the reader drops its end once the file is read, which ends this with none
+    read.recv().await
+}
+
 /// Send the rows of a file that was checked, each bundle that was sent waited for whatever ends it
 ///
 /// # Arguments
@@ -968,7 +981,7 @@ where
                     outcome.failed.get_or_insert(why);
                 }
             }
-            got = read.recv(), if next.is_none() && !ended && !halted => match got {
+            got = next_read(&mut read), if next.is_none() && !ended && !halted => match got {
                 Some(Ok(bundle)) => next = Some(bundle),
                 Some(Err(why)) => outcome.failed = Some(why),
                 None => ended = true,
@@ -979,7 +992,7 @@ where
     // the first row that was not sent is the one held back, or the next that was read
     if stopped || outcome.failed.is_some() {
         if next.is_none() && !ended {
-            next = read.recv().await.and_then(Result::ok);
+            next = next_read(&mut read).await.and_then(Result::ok);
         }
         outcome.unsent = next.and_then(|bundle| bundle.rows.first().map(|out| out.row.line));
     }
