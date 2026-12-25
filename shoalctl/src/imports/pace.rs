@@ -8,7 +8,13 @@
 //! would otherwise be taken for a cluster that is full. The round after the window changed is not judged either, since rows sent by
 //! the window before it land in it: judged, it reads as slower than it is, and the next as a gain that was not one.
 //!
+//! A row waits for about as long as a round lasts, and one that waits five seconds is timed out unless its cluster says otherwise, so a
+//! window is not grown past a second's worth of rows, and is halved at two.
+//!
 //! # Invariants
+//!
+//! **Rows that are sent again are held to the window as new ones are, and go first.** A window that held back new rows alone would send
+//! all that a full node turned away again at once, and again.
 //!
 //! **One burst is answered once.** Whatever was sent before the window was last cut was sent by the window before it, so its being
 //! shed says nothing of the one there is now.
@@ -41,6 +47,12 @@ const STALLS: u32 = 2;
 
 /// How many rounds a window that is large enough is kept before a smaller one and then a larger are tried
 const ROUNDS_HELD: u32 = 8;
+
+/// The longest a round lasts for the window to grow after it, since its rows would wait for longer still
+const GROWS_UNDER: Duration = Duration::from_secs(1);
+
+/// How long a round lasts for the window to be halved, well before the five seconds a write is given
+const SLOW: Duration = Duration::from_secs(2);
 
 /// How a node says that it is given more than it takes
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,7 +102,9 @@ pub struct Pace {
     window: usize,
     /// How many are
     flying: usize,
-    /// The most that were at once
+    /// How many are waiting to be sent again
+    waiting: usize,
+    /// The most that were in flight at once
     most: usize,
     /// What the next round does to the window
     phase: Phase,
@@ -112,6 +126,8 @@ pub struct Pace {
     pub shed: u64,
     /// How many times one was not done in its time
     pub timed_out: u64,
+    /// Whether no more rows are to be sent for the first time
+    pub ended: bool,
 }
 
 impl Pace {
@@ -125,6 +141,7 @@ impl Pace {
         Pace {
             window: ROWS_AT_FIRST,
             flying: 0,
+            waiting: 0,
             most: 0,
             phase: Phase::Opening,
             best: None,
@@ -136,6 +153,7 @@ impl Pace {
             cut: None,
             shed: 0,
             timed_out: 0,
+            ended: false,
         }
     }
 
@@ -153,19 +171,62 @@ impl Pace {
 
     /// Whether these rows may be sent now, noting that the window held them back where they may not
     ///
-    /// Asked only of rows that nothing else holds back.
+    /// Asked only of rows that nothing else holds back, and none are taken while others wait to be sent again.
     ///
     /// # Arguments
     ///
     /// * `rows` - How many they are
     pub fn takes(&mut self, rows: usize) -> bool {
-        // one bundle may always go, however small the window
-        let takes = self.flying == 0 || self.flying + rows <= self.window;
+        let takes = self.waiting == 0 && self.fits(rows);
         self.held_back |= !takes;
         takes
     }
 
-    /// Note that rows were sent for the first time
+    /// Whether the window has room for these rows
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - How many they are
+    fn fits(&self, rows: usize) -> bool {
+        // one bundle may always go, however small the window
+        self.flying == 0 || self.flying + rows <= self.window
+    }
+
+    /// Note that rows which were in flight are to be sent again
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - How many
+    pub fn put_back(&mut self, rows: usize) {
+        self.flying = self.flying.saturating_sub(rows);
+        self.waiting += rows;
+    }
+
+    /// Whether rows that were put back may be sent again now, taking them as sent if so
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - How many they are
+    pub fn takes_again(&mut self, rows: usize) -> bool {
+        let takes = self.fits(rows);
+        if takes {
+            self.gave_up(rows);
+            self.sent(rows);
+        }
+        self.held_back |= !takes;
+        takes
+    }
+
+    /// Note that rows which were put back will not be sent again
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - How many
+    pub fn gave_up(&mut self, rows: usize) {
+        self.waiting = self.waiting.saturating_sub(rows);
+    }
+
+    /// Note that rows were sent
     ///
     /// # Arguments
     ///
@@ -185,13 +246,18 @@ impl Pace {
         self.flying = self.flying.saturating_sub(rows);
         self.done += rows;
         let lasted = now.saturating_duration_since(self.began);
+        // not waited out to its end, since what is late is what would end it
+        if self.held_back && lasted >= SLOW && self.window > ROWS_A_BUNDLE {
+            self.cut(now);
+            return;
+        }
         if self.done < self.window || lasted < ROUND_LEAST {
             return;
         }
         // a round with room to spare says nothing of the window, nor does one with another window's rows
         let before = self.window;
         if self.held_back && !self.mixed {
-            self.judge(self.done as f64 / lasted.as_secs_f64());
+            self.judge(self.done as f64 / lasted.as_secs_f64(), lasted < GROWS_UNDER);
         }
         self.begin(now, self.window != before);
     }
@@ -212,6 +278,15 @@ impl Pace {
         if self.cut.is_some_and(|cut| sent_at <= cut) {
             return;
         }
+        self.cut(now);
+    }
+
+    /// Halve the window, and begin again from there
+    ///
+    /// # Arguments
+    ///
+    /// * `now` - The time
+    fn cut(&mut self, now: Instant) {
         self.window = (self.window / 2).max(ROWS_A_BUNDLE);
         // what the cluster took before is no longer what it takes
         (self.phase, self.best, self.stalls, self.cut) = (Phase::Climbing, None, 0, Some(now));
@@ -239,7 +314,8 @@ impl Pace {
     /// # Arguments
     ///
     /// * `rate` - How many rows a second were done with
-    fn judge(&mut self, rate: f64) {
+    /// * `grows` - Whether it was short enough for the window to grow
+    fn judge(&mut self, rate: f64, grows: bool) {
         let gain = match self.phase {
             Phase::Opening => OPENS_AT,
             Phase::Climbing => CLIMBS_AT,
@@ -249,19 +325,23 @@ impl Pace {
                 let eased = (self.window - self.window / 5).max(ROWS_A_BUNDLE);
                 if eased < self.window {
                     (self.phase, self.window) = (Phase::Easing, eased);
-                } else {
+                } else if grows {
                     self.climb();
+                } else {
+                    self.phase = Phase::Holding(ROUNDS_HELD - 1);
                 }
                 return;
             }
             Phase::Easing => {
                 let (best, window) = self.best.unwrap_or((rate, self.window));
-                if rate * CLIMBS_AT >= best {
-                    // as fast with fewer in flight, so those are what is kept
-                    self.phase = Phase::Holding(ROUNDS_HELD - 1);
-                } else {
+                let slower = rate * CLIMBS_AT < best;
+                if slower {
                     self.window = window;
-                    self.climb();
+                }
+                // as fast with fewer in flight, those are what is kept
+                match slower && grows {
+                    true => self.climb(),
+                    false => self.phase = Phase::Holding(ROUNDS_HELD - 1),
                 }
                 return;
             }
@@ -274,6 +354,7 @@ impl Pace {
             self.best = Some((rate, self.window));
             self.stalls = 0;
             match self.phase {
+                _ if !grows => self.phase = Phase::Holding(ROUNDS_HELD - 1),
                 Phase::Opening => self.window *= 2,
                 _ => self.climb(),
             }
@@ -405,6 +486,49 @@ mod tests {
             pace.done(ROWS_A_BUNDLE, now);
         }
         assert_eq!(pace.window(), ROWS_AT_FIRST);
+    }
+
+    /// Rows are not left to wait until they time out, by a cluster that is slow or one that comes to be
+    #[test]
+    fn a_window_is_kept_to_what_lands_in_time() {
+        // each row it is given makes it no faster and the next wait longer
+        let mut cluster = Cluster::of(1_000.0);
+        let mut pace = Pace::new(cluster.now);
+        for bundles in 0..2_000 {
+            cluster.run(&mut pace, 1);
+            assert!(bundles < 100 || pace.window() <= 2_000, "{pace:?}");
+        }
+        // one that lands more with more in flight is not given what it takes seconds to land either
+        let mut cluster = Cluster::of(100_000.0);
+        let mut pace = Pace::new(cluster.now);
+        cluster.run(&mut pace, 2_000);
+        let before = pace.window();
+        cluster.rate = 1_000.0;
+        cluster.run(&mut pace, 400);
+        assert!(before > 2_000 && pace.window() <= 2_000, "{before} {pace:?}");
+    }
+
+    /// Rows that are sent again wait for room in the window, and new ones wait for them
+    #[test]
+    fn rows_sent_again_go_first_and_are_held_to_the_window() {
+        let now = Instant::now();
+        let mut pace = Pace::new(now);
+        for _ in 0..ROWS_AT_FIRST / ROWS_A_BUNDLE {
+            assert!(pace.takes(ROWS_A_BUNDLE));
+            pace.sent(ROWS_A_BUNDLE);
+        }
+        // all of them are shed, which halves the window
+        pace.overloaded(Overload::Shed, 800, now, now + Duration::from_millis(1));
+        pace.put_back(ROWS_AT_FIRST);
+        assert!(!pace.takes(ROWS_A_BUNDLE), "none of the rows that were shed was sent again yet");
+        let again = (0..8).filter(|_| pace.takes_again(ROWS_A_BUNDLE)).count();
+        assert_eq!(again * ROWS_A_BUNDLE, pace.window());
+        // the others go as those land, or are given up, and then new ones do
+        pace.done(400, now + Duration::from_millis(2));
+        assert_eq!((0..3).filter(|_| pace.takes_again(ROWS_A_BUNDLE)).count(), 3);
+        assert!(!pace.takes(ROWS_A_BUNDLE), "one bundle that was shed was not sent again yet");
+        pace.gave_up(ROWS_A_BUNDLE);
+        assert!(pace.takes(ROWS_A_BUNDLE));
     }
 
     /// Bundles shed together cut the window once, it is never under a bundle, and it grows again once rows land

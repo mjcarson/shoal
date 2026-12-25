@@ -2020,7 +2020,9 @@ what the cluster takes ([`Pace`](code:shoalctl/src/imports/pace.rs::Pace)):
 - **Once two rounds in a row are no faster** it goes back to the rows it had when it was fastest and keeps them for eight rounds. Then it tries a fifth fewer,
   which it keeps if that is as fast, and a quarter more if it is not. A round is as many rows as may be in flight, and 25 ms at least. One in which something else held the rows back, such as the reading of the file, is
   not judged, nor is the first after a change.
-- **It halves when a write is shed or is not done in its time**, once for all that were sent before it halved, and then grows by a quarter at a time. A lost
+- **It stops growing once a round takes a second, and halves at two**, since a row waits for about a round and a write is given five seconds.
+- **It halves when a write is shed or is not done in its time**, once for all that were sent before it halved, and then grows by a quarter at a time. Rows
+  that are sent again go first and are held to it as new ones are. A lost
   connection or a group with no leader says nothing of the load, and changes nothing.
 
 The title says how many rows are done, of how many, and how many a second. As an import ends, [the log](#the-log) is told, at `info`, how many rows were shed and
@@ -2032,7 +2034,7 @@ What becomes of a row that does not land:
 | Its answer | What is done |
 | --- | --- |
 | It was refused, as by `IF NOT EXISTS`, or is too large | It goes to the refused file, and the import goes on |
-| The node did not run it: it was shedding, had no leader or no quorum | It is sent again, for up to 30 s |
+| The node did not run it: it was shedding, had no leader or no quorum | It is sent again, for up to 30 s, what it waits for other rows not counted |
 | Nobody knows: the connection was lost, or the write timed out | It is sent again where rows replace, which is safe. With `IF NOT EXISTS` a second try could be refused for the first's row, so it goes to the refused file as one that *may have been inserted*, and the import stops |
 | Anything else, such as no [grant](../features/authorization.md) | It goes to the refused file, and the import stops |
 
@@ -2854,7 +2856,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 13, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `hints.rs`, 10, `schema_hint.rs`, 8, `highlight.rs`, 9, `diagnosis.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 14, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 27, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 10, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `hints.rs`, 10, `schema_hint.rs`, 8, `highlight.rs`, 9, `diagnosis.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 14, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 27, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 11, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes

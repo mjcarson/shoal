@@ -62,7 +62,7 @@ const BUNDLE_BYTES: usize = 1 << 20;
 /// How much of a file is in flight at most, unless one row is more, so that wide rows do not fill memory
 const FLIGHT_BYTES: usize = 64 << 20;
 
-/// How long a row its node did not take is sent again for
+/// How long a row its node did not take is sent again for, what it waits for other rows not counted
 const PATIENCE: Duration = Duration::from_secs(30);
 
 /// How long is waited before a row is first sent again
@@ -725,6 +725,37 @@ fn paced(pace: &Mutex<Pace>) -> MutexGuard<'_, Pace> {
     pace.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Wait until rows may be sent again, saying whether they may
+///
+/// The wait for others to land is no fault of these rows, so it is not counted against how long they are tried for. It is once the import
+/// has stopped, so that an import whose cluster takes nothing ends about when its first rows are given up.
+///
+/// # Arguments
+///
+/// * `pace` - The pace, which has taken them as sent if they may be
+/// * `rows` - How many they are
+/// * `pause` - How long they wait at least
+/// * `since` - When they were first sent, put later by how long they waited for others
+async fn turn(pace: &Mutex<Pace>, rows: usize, pause: Duration, since: &mut Instant) -> bool {
+    tokio::time::sleep(pause).await;
+    loop {
+        {
+            let mut pace = paced(pace);
+            if pace.takes_again(rows) {
+                return true;
+            }
+            if pace.ended && since.elapsed() > PATIENCE {
+                return false;
+            }
+        }
+        let began = Instant::now();
+        tokio::time::sleep(PAUSE_FIRST).await;
+        if !paced(pace).ended {
+            *since += began.elapsed();
+        }
+    }
+}
+
 /// Send a bundle, and again those of its rows that may yet land, until each has landed or is refused
 ///
 /// # Arguments
@@ -732,7 +763,7 @@ fn paced(pace: &Mutex<Pace>) -> MutexGuard<'_, Pace> {
 /// * `shoal` - The client to send through
 /// * `bundle` - The bundle
 /// * `if_absent` - Whether its rows go in only where none has their key
-/// * `pace` - What is told of each row a node had no room or time for
+/// * `pace` - What says when rows may be sent again, and is told what came of each
 /// * `stop` - Whether the import was asked to stop, after which nothing is sent again
 async fn deliver<S>(
     shoal: &Shoal<S>,
@@ -759,8 +790,9 @@ where
 {
     let Bundle { rows: mut waiting, keys, bytes } = bundle;
     let mut came = Delivered { keys, bytes, ..Delivered::default() };
-    let (since, mut pause) = (Instant::now(), PAUSE_FIRST);
+    let (mut since, mut pause) = (Instant::now(), PAUSE_FIRST);
     loop {
+        let tried = waiting.len();
         // bind each as it is sent, since a bound row cannot be kept to be sent again
         let (mut queries, mut sent) = (shoal.query(), Vec::with_capacity(waiting.len()));
         for Outgoing { row, insert } in waiting.drain(..) {
@@ -780,6 +812,7 @@ where
             }
         }
         if sent.is_empty() {
+            paced(pace).done(tried, Instant::now());
             return came;
         }
         let mut sent = sent.into_iter();
@@ -818,9 +851,14 @@ where
             }
             again.extend(sent.filter_map(|out| came.settle(out, fate(&error, false), if_absent)));
         }
-        // told before the rows are sent again, since those that were not sent yet are to wait
-        if let Some((how, rows)) = overload {
-            paced(pace).overloaded(how, rows, sent_at, Instant::now());
+        // told before any is sent again, since that too is held to what the node takes
+        {
+            let (mut pace, now) = (paced(pace), Instant::now());
+            if let Some((how, rows)) = overload {
+                pace.overloaded(how, rows, sent_at, now);
+            }
+            pace.done(tried - again.len(), now);
+            pace.put_back(again.len());
         }
         let Some((_, why)) = again.first() else { return came };
         if since.elapsed() + pause > PATIENCE {
@@ -830,9 +868,13 @@ where
         let stopped = came.stop.is_some()
             || tokio::select! {
                 () = asked(&mut stop) => true,
-                () = tokio::time::sleep(pause) => false,
+                going = turn(pace, again.len(), pause, &mut since) => !going,
             };
         if stopped {
+            let mut pace = paced(pace);
+            pace.gave_up(again.len());
+            pace.ended |= came.stop.is_some();
+            drop(pace);
             came.refused.extend(again.into_iter().map(|(out, why)| (out.row, why)));
             return came;
         }
@@ -912,7 +954,6 @@ where
                 for key in &keys {
                     held.remove(key);
                 }
-                paced(&pace).done(usize::try_from(landed).unwrap_or(usize::MAX) + rows.len(), Instant::now());
                 outcome.landed += landed;
                 outcome.skipped += skipped;
                 outcome.refused += rows.len() as u64 - skipped;

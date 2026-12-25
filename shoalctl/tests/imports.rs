@@ -306,6 +306,36 @@ async fn a_shed_write_shrinks_the_rows_in_flight() {
     }
 }
 
+/// Rows that were turned away are sent again no faster than the node takes them, so one that comes to have less room while many are in
+/// flight is not sent them all again and again
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_are_sent_again_as_fast_as_they_are_taken() {
+    command().await;
+    let test = "rows_are_sent_again_as_fast_as_they_are_taken";
+    let ui = Session::over(&[], Vec::new(), true).await;
+    let load = ui.node.load.clone();
+    *load.takes.lock().unwrap() = Duration::from_millis(40);
+    // it has room for anything until four times the first rows are in flight, and then for two bundles
+    let short = async {
+        while load.waiting.load(Ordering::SeqCst) < 4 * ROWS_AT_FIRST {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        load.room.store(2 * ROWS_A_BUNDLE, Ordering::SeqCst);
+        load.came.lock().unwrap().len()
+    };
+    let dir = TempDir::new().expect("a directory");
+    let path = file(&dir, "a.csv", &(HEAD.to_owned() + &(0..20_000).map(|id| line(id, "x")).collect::<String>()));
+    let statement = import(&path, "IF NOT EXISTS");
+    let args = ["-e", statement.as_str()];
+    let (came, short) = tokio::join!(shoalctl(test, &ui.addr, &args, ""), async {
+        tokio::time::timeout(PATIENCE, short).await.expect("the rows in flight never grew")
+    });
+    assert_eq!((came.status, came.stderr.as_str()), (Some(0), "imported 20,000 rows into Film\n"));
+    let came = load.came.lock().unwrap();
+    let turned = came[short..].iter().filter(|(_, taken)| !taken).count();
+    assert!(turned * 5 <= (came.len() - short) * 2, "{turned} of {} bundles were turned away", came.len() - short);
+}
+
 /// Put a statement in the box and press `Enter`
 ///
 /// # Arguments
