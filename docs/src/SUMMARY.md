@@ -449,6 +449,7 @@
   - [26, 39. A multi-partition get answered in an arbitrary order](appendix/resolved/partition-order.md)
   - [27. SHQL could not express a string containing a single quote](appendix/resolved/shql-quote-escape.md)
   - [28. SHQL "Unknown field" named the field it listed as valid](appendix/resolved/unknown-field-names-a-valid-one.md)
+  - [29. SHQL rejected exponent notation with a misleading error](appendix/resolved/shql-float-exponent.md)
   - [30, 120, 121. A partition read landed on a copy already in memory](appendix/resolved/resident-copy-collision.md)
   - [31. Multi-log recovery discarded already-replayed intents](appendix/resolved/multi-log-recovery.md)
   - [32. A disconnected client was never cleaned up](appendix/resolved/client-gone-broadcast.md)

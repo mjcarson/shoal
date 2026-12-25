@@ -1692,7 +1692,7 @@ sent**.
 | Held back | For example |
 | --- | --- |
 | What only a later word would say | `SELECT * FROM Movie`, with no `WHERE` yet |
-| A string, a sign, a number or a clause still open at the end | `WHERE title = 'He`, `LIMIT`, `IF NOT` |
+| A string, a sign, a number or a clause still open at the end | `WHERE title = 'He`, `score = 2.`, `score = 1e-`, `LIMIT`, `IF NOT` |
 | The word at the cursor, while it may be the start of a keyword or of a name of the schema | `FROM Mov`. It is marked once the cursor leaves it |
 | One field of a key while another is still needed | `WHERE cinema = 1`, of a key of two |
 | A partition key not named yet, wherever the cursor is | `WHERE title = 'a'`, of a table keyed by `id`. The hint names it as needed, and `Enter` underlines the clause ([Resolved #49](../appendix/resolved/coarse-parse-error-spans.md)) |
@@ -1727,6 +1727,7 @@ A mistake marked as it is typed offers its own in the bottom rule: `Unknown tabl
 | A `SELECT *` with no partition key, or no `WHERE` | The `SCAN` of its filters, its `LIMIT` kept |
 | A field given twice by `AND` | The `IN` list of its values, each once, where the field was first named |
 | A table, bucket or field that is no name of the schema | The nearest name the clause may use |
+| A float with no digits on one side of its point | The float with a `0` there, `0.5` for `.5` |
 
 - **Nothing is run.** The query is there to read, `Enter` runs it, and `Ctrl-z` takes the fix back as one edit. The cursor stays where it was in the text.
 - **A `SCAN` is offered only where the binder takes it**: none for a query that names a sort key, a range or part of a key, none under `EXPLAIN`, which takes no

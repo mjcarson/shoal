@@ -277,6 +277,82 @@ fn parses_float_literals() {
 }
 
 #[test]
+/// A float may be written with an exponent, with a point or without one
+fn parses_floats_with_an_exponent() {
+    for (typed, float) in [
+        ("1e9", 1e9),
+        ("1E9", 1e9),
+        ("1e+9", 1e9),
+        ("2.5e-3", 2.5e-3),
+        ("-1.5E+3", -1500.0),
+        ("+1e0", 1.0),
+        ("1e007", 1e7),
+        ("1.7976931348623157e308", f64::MAX),
+        // too small to be told from nothing, which rounds as any other digit a float cannot hold does
+        ("1e-400", 0.0),
+    ] {
+        let query = format!("SELECT * FROM Movie WHERE rating = {typed} LIMIT 1");
+        let condition = parse_one(&query);
+        // it is a float even where it is whole, and is where it was written
+        assert_eq!(condition.first(), &Value::from(float), "{typed}");
+        let found = &values_of(&condition)[0];
+        assert_eq!(&query[found.start..found.end], typed);
+    }
+    // in a list and at the end of a range
+    let list = parse_one("SELECT * FROM Movie WHERE rating IN (1e1, 2, 3.5e0)");
+    let values: Vec<&Value> = list.values().map(|found| &found.value).collect();
+    assert_eq!(values, [&Value::from(10.0), &Value::from(2), &Value::from(3.5)]);
+    let range = parse_one("SELECT * FROM Movie WHERE rating > 1e-1");
+    assert_eq!(range_of(&range).lower.as_ref().expect("a lower bound").value.value, Value::from(0.1));
+}
+
+#[test]
+/// A number that is no float is blamed whole, by a refusal that says what a float looks like
+fn a_malformed_float_is_refused_by_the_form_it_takes() {
+    let sides = "digits on both sides of its point";
+    let exponent = "digits after its 'e'";
+    let large = "larger than a float can hold";
+    for (typed, says, fixed) in [
+        (".5", sides, Some("0.5")),
+        ("5.", sides, Some("5.0")),
+        ("-.5", sides, Some("-0.5")),
+        ("+5.", sides, Some("+5.0")),
+        (".5e3", sides, Some("0.5e3")),
+        ("5.E-3", sides, Some("5.0E-3")),
+        // more than one thing is wrong with these, so no one rewrite is implied
+        (".5e", sides, None),
+        ("5.e400", sides, None),
+        ("1e", exponent, None),
+        ("1e+", exponent, None),
+        ("2.5E-", exponent, None),
+        ("1e400", large, None),
+        ("-1.5e999", large, None),
+    ] {
+        for (before, after) in [("rating = ", " AND id = 1"), ("rating IN (1, ", ", 2)"), ("rating >= ", ""), ("id = 1 OR id = ", "")] {
+            let query = format!("SELECT * FROM Movie WHERE {before}{typed}{after}");
+            let error = ParsedSelect::new(&query).expect_err("it is refused");
+            assert!(error.message.contains("Expected a value for field") && error.message.contains(says), "{query}: {error}");
+            assert_eq!(&query[error.start..error.end], typed, "{query}: {error}");
+            // and what it offers is that number written right, and nothing else changed
+            let applied = error.fix.map(|fix| fix.apply(&query).expect("it is of this query"));
+            let right = fixed.map(|fixed| format!("SELECT * FROM Movie WHERE {before}{fixed}{after}"));
+            assert_eq!(applied, right, "{query}");
+            if let Some(right) = right {
+                parse(&right);
+            }
+        }
+    }
+    // a word against a number is no exponent, and is still what is left over
+    assert!(parse_err("SELECT * FROM Movie WHERE id = 1else").contains("trailing input: 'else'"));
+    // and what holds no digit is no number at all
+    for typed in [".", "-", "-.", "e9"] {
+        let error = ParsedSelect::new(&format!("SELECT * FROM Movie WHERE id = {typed}")).expect_err("it is refused");
+        assert!(error.message.contains("must be a quoted string"), "{typed}: {error}");
+        assert_eq!(error.fix, None, "{typed}");
+    }
+}
+
+#[test]
 /// Boolean and null literals parse without regard to case
 fn parses_boolean_and_null_literals() {
     // booleans in either case

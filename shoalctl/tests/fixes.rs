@@ -185,6 +185,8 @@ fn a_statement_inside_another_is_fixed_in_place() {
         ("EXPLAIN SELECT * FROM Film WHERE id = 1 AND id = 2", Some("EXPLAIN SELECT * FROM Film WHERE id IN (1, 2)")),
         ("EXPLAIN SELECT * FROM Film WHERE title = 'a'", None),
         ("EXPLAIN SELECT * FROM Film", None),
+        ("EXPLAIN UPDATE Film SET score = .5 WHERE id = 1", Some("EXPLAIN UPDATE Film SET score = 0.5 WHERE id = 1")),
+        ("WATCH 5s SELECT * FROM Film WHERE id = 5.", Some("WATCH 5s SELECT * FROM Film WHERE id = 5.0")),
         ("IMPORT ./a.csv INTO Flim", Some("IMPORT ./a.csv INTO Film")),
         ("IMPORT ./a.csv INTO", None),
     ] {

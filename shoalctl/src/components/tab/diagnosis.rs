@@ -253,6 +253,17 @@ fn lacks_its_key(statement: &str, blamed: (usize, usize)) -> bool {
     parser::ParsedSelect::new(statement).is_ok_and(|select| select.where_span == blamed)
 }
 
+/// Whether the end of a query is no number yet and a digit more would make it one, such as a `-`, a `5.` or a `1e`
+///
+/// # Arguments
+///
+/// * `tail` - The end of the query, from what is blamed on
+fn number_goes_on(tail: &str) -> bool {
+    // one that is whole already is wrong for what it is, such as a number given to a text
+    let is_number = |text: &str| parser::parse_literal(text).is_ok_and(|value| value.is_number());
+    !is_number(tail) && is_number(&format!("{tail}0"))
+}
+
 /// The mistake in a query that typing on cannot put right, if there is one
 ///
 /// # Arguments
@@ -285,8 +296,8 @@ pub fn mistake<S: QuerySupport>(query: &str, cursor: usize) -> Option<QueryError
     let tail = query[error.start..].trim();
     let typing = query[cursor..].trim().is_empty();
     let touching = typing && !query[..cursor].ends_with(char::is_whitespace);
-    // a string, a sign, a number's point or a clause that is still open
-    let open = tail.matches('\'').count() % 2 == 1 || (touching && matches!(tail, "-" | "+" | ".")) || ends_in_keywords(tail, touching);
+    // a string, a number or a clause that is still open
+    let open = tail.matches('\'').count() % 2 == 1 || (touching && number_goes_on(tail)) || ends_in_keywords(tail, touching);
     if typing && open {
         return None;
     }

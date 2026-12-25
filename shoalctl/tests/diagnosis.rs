@@ -134,6 +134,8 @@ const GOOD: &[&str] = &[
     "SCAN Reading UNDER sensor = 7 FROM day = 2, minute = 3 TO day = 1, minute = 0 ROWS LIMIT 9",
     "INSERT INTO Film (id, title, watched, overview, score, note) VALUES (1, 'a', false, 'b', -1.5, null) IF NOT EXISTS",
     "UPDATE Film SET title = 'a', overview = 'b' WHERE id = 1 IF watched = true AND score = 2.5",
+    "UPDATE Film SET overview = 'b' WHERE id = 1 IF score = -2.5e-3 AND watched = true",
+    "INSERT INTO Film (id, title, watched, overview, score) VALUES (1, 'a', false, 'b', 1E+9)",
     "DELETE FROM Seat WHERE cinema = 1 AND screen = 2 AND row = 'a' AND number = 3 IF taken_by = null",
     "LIST Posters",
     "LIST Posters LIMIT 100",
@@ -209,6 +211,12 @@ fn a_mistake_is_marked_where_it_is() {
         ("SELECT * FROM Film WHERE id = 'a'", "'a'"),
         ("SELECT * FROM Film WHERE watched = 1", "1"),
         ("SELECT * FROM Film WHERE id != 1", "!= 1"),
+        // a number no digit typed after it makes a float, and one left before it was whole
+        ("UPDATE Film SET overview = 'b' WHERE id = 1 IF score = .5", ".5"),
+        ("UPDATE Film SET overview = 'b' WHERE id = 1 IF score = 1e400", "1e400"),
+        ("UPDATE Film SET overview = 'b' WHERE id = 1 IF score = 5. ", "5."),
+        ("UPDATE Film SET overview = 'b' WHERE id = 1 IF score = 1e- AND watched = true", "1e-"),
+        ("SELECT * FROM Film WHERE id = 1e9", "1e9"),
         // a mistake early in a query of several lines, on its own line alone
         ("SELECT * FROM Film WHERE id != 1\nLIMIT 5", "!= 1"),
         // shoalctl's own statements, once the word is left

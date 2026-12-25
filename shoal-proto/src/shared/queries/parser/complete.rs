@@ -326,10 +326,27 @@ pub(super) fn tokenize(head: &str) -> Vec<Token> {
             // a numeric literal, which can't start an identifier so it must be a number
             _ => {
                 // consume the rest of this number
-                while let Some((_, next)) = chars.peek() {
-                    if !next.is_ascii_digit() && *next != '.' {
+                let mut last = current;
+                while let Some((at, next)) = chars.peek().copied() {
+                    // an exponent is part of its number, and its sign with it, once it is no word
+                    if matches!(next, 'e' | 'E') && (last.is_ascii_digit() || last == '.') {
+                        let after = &head[at + 1..];
+                        let digits = after.strip_prefix(['-', '+']).unwrap_or(after);
+                        if digits.starts_with(is_ident_continue) && !digits.starts_with(|c: char| c.is_ascii_digit()) {
+                            break;
+                        }
+                        // step over the `e`, and over the sign if there is one
+                        chars.next();
+                        if digits.len() < after.len() {
+                            chars.next();
+                        }
+                        last = next;
+                        continue;
+                    }
+                    if !next.is_ascii_digit() && next != '.' {
                         break;
                     }
+                    last = next;
                     chars.next();
                 }
                 tokens.push(Token::Number);

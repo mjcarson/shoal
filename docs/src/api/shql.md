@@ -28,7 +28,8 @@ range_op   := ">=" | "<=" | ">" | "<"
 limit      := "LIMIT" ws1 digits
 value      := string | float | integer | boolean | null
 string     := "'" { any character except "'" | "''" } "'"
-float      := ["-"|"+"] digits "." digits
+float      := ["-"|"+"] digits ( "." digits [exponent] | exponent )
+exponent   := ("e"|"E") ["-"|"+"] digits
 integer    := ["-"|"+"] digits
 boolean    := "true" | "false"        (case-insensitive)
 null       := "null"                  (case-insensitive)
@@ -268,10 +269,11 @@ literal := value | "[" [literal {"," literal}] "]" | "{" [string ":" literal {",
   expressed at all.~~ A quote inside a literal is written twice, as SQL writes it: `'it''s'` is
   `it's` ([Resolved #27](../appendix/resolved/shql-quote-escape.md)). There is still no backslash
   escape, so a backslash is an ordinary character.
-- **No exponent form for floats, and digits required on both sides of the point.**
-  `float_number` is `(opt(sign), digit1, ".", digit1)` (`float_number`, `parser.rs`), so `1e9`, `.5`, and
-  `5.` all fail. `1e9` is especially confusing: it parses as the integer `1` and then fails as
-  trailing input.
+- ~~**No exponent form for floats, and**~~ **Digits are required on both sides of a float's point.** A float may have an
+  exponent since 2026-12-25, with a point or without one: `1e9`, `2.5e-3`. `.5` and `5.` are refused on the number itself,
+  saying the form a float takes and offering `0.5` and `5.0`
+  ([Resolved #29](../appendix/resolved/shql-float-exponent.md)). `1e9` is a float however whole it is, so an integer field
+  refuses it by its type.
 - **The `WHERE` clause is mandatory.** `ParsedSelect::new` checks for the keyword before
   parsing and reports its absence directly:
 
@@ -626,6 +628,7 @@ the span is not of that text. The message is unchanged.
 | `Missing partition key in WHERE clause`, or no `WHERE` at all | `SELECT * FROM T` becomes `SCAN T`, and the rest stays as typed |
 | `'x' is constrained twice by AND` | `x IN (..)` where the field was first named, each value once |
 | An unknown table, bucket or field | The nearest name that place may hold |
+| A float with no digits on one side of its point | The float with a `0` there: `0.5` for `.5`, `5.0` for `5.` |
 
 A `SCAN` is offered only if the schema's own binder takes the rewritten text, so no rule of what a scan may name is written twice, and only for `SELECT *`, since a
 `SCAN` returns whole rows. A name is offered only where one candidate is strictly nearest and at most a third of its length away. shoalctl draws the fix and
@@ -743,9 +746,9 @@ by `shoalctl/tests/completion.rs`.
 - ~~String literals have no escape syntax, so they cannot contain a single quote.~~ A quote is
   written twice inside a literal, so a row whose partition key holds an apostrophe is reachable
   ([Resolved #27](../appendix/resolved/shql-quote-escape.md)).
-- Floats need digits on both sides of the point and have no exponent form, and `1e9` fails with
-  a misleading trailing-input error
-  ([#29](../appendix/known-issues.md#29-shql-rejects-exponent-notation-with-a-misleading-error)).
+- Floats need digits on both sides of the point ~~and have no exponent form, and `1e9` fails with
+  a misleading trailing-input error~~. An exponent is read since
+  [Resolved #29](../appendix/resolved/shql-float-exponent.md), and never printed.
 - There is no `ORDER BY`. Rows come back in the order the query named its partitions, and in
   sort-key order within each of them, which is what `LIMIT` takes the first of. Sorting across
   partitions is up to the caller.

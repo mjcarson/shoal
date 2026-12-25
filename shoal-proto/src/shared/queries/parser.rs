@@ -19,7 +19,8 @@
 //! limit      := "LIMIT" ws1 digits
 //! value      := string | float | integer | boolean | null
 //! string     := "'" { any character except "'" | "''" } "'"
-//! float      := ["-" | "+"] digits "." digits
+//! float      := ["-" | "+"] digits ( "." digits [exponent] | exponent )
+//! exponent   := ("e" | "E") ["-" | "+"] digits
 //! integer    := ["-" | "+"] digits
 //! boolean    := "true" | "false"
 //! null       := "null"
@@ -178,7 +179,7 @@
 //!   condition, and an `INSERT` takes one row.
 //! - A `WHERE` clause is mandatory, and it must constrain a partition key.
 //! - A string literal's only escape is a quote written twice.
-//! - Floats need digits on both sides of the point and have no exponent form.
+//! - A float needs digits on both sides of its point: `.5` and `5.` are refused, each with the float it is offered instead.
 
 use serde_json::Value;
 use std::any;
@@ -988,10 +989,19 @@ fn null_literal(input: &mut &str) -> winnow::Result<Value> {
         .parse_next(input)
 }
 
+/// Parse the exponent of a float: its `e`, a sign if it has one, and its digits
+///
+/// # Arguments
+///
+/// * `input` - Mutable reference to the input string slice being parsed
+fn exponent(input: &mut &str) -> winnow::Result<()> {
+    (alt(("e", "E")), opt(alt(("-", "+"))), digit1).void().parse_next(input)
+}
+
 /// Parse a floating-point number
 ///
-/// Parses a number with a decimal point (e.g., 3.14, -0.5, +42.0). A literal too large to be
-/// represented as a finite `f64` is a parse error rather than a panic.
+/// Parses a number with a decimal point, an exponent or both (e.g., 3.14, -0.5, 1e9, 2.5e-3). A literal
+/// too large to be represented as a finite `f64` is a parse error rather than a panic.
 ///
 /// # Arguments
 ///
@@ -1001,19 +1011,106 @@ fn null_literal(input: &mut &str) -> winnow::Result<Value> {
 ///
 /// A Value::Number containing the parsed float on success, or a parse error
 fn float_number(input: &mut &str) -> winnow::Result<Value> {
-    (opt(alt(("-", "+"))), digit1, ".", digit1)
-        .try_map(
-            |(sign, int_part, _, dec_part): (Option<&str>, &str, &str, &str)| {
-                // rebuild the literal with its sign so we can parse it as one float
-                let float_str = format!("{}{}.{}", sign.unwrap_or(""), int_part, dec_part);
-                // parse the literal, failing this branch if it does not fit in an f64
-                let value: f64 = float_str.parse().map_err(|_| InvalidNumber)?;
-                // json has no representation for infinity or NaN so reject those too
-                let number = serde_json::Number::from_f64(value).ok_or(InvalidNumber)?;
-                Ok::<Value, InvalidNumber>(Value::Number(number))
-            },
-        )
+    // a point with digits after it and maybe an exponent, or an exponent alone
+    let fraction = alt(((".", digit1, opt(exponent)).void(), exponent));
+    (opt(alt(("-", "+"))), digit1, fraction)
+        // the literal as written, which is one float as Rust reads one too
+        .take()
+        .try_map(|literal: &str| {
+            // parse the literal, failing this branch if it does not fit in an f64
+            let value: f64 = literal.parse().map_err(|_| InvalidNumber)?;
+            // json has no representation for infinity or NaN so reject those too
+            let number = serde_json::Number::from_f64(value).ok_or(InvalidNumber)?;
+            Ok::<Value, InvalidNumber>(Value::Number(number))
+        })
         .parse_next(input)
+}
+
+/// Why a number that was meant as a float is not one
+struct RefusedNumber {
+    /// How long the number is as it was written, in bytes
+    len: usize,
+    /// What is wrong with it, and the form it should have taken
+    why: &'static str,
+    /// The float it was meant as, where only one could have been
+    meant: Option<String>,
+}
+
+impl RefusedNumber {
+    /// Read the number some input begins with, if it is written as a float and is none
+    ///
+    /// [`value`] reads as much of such a number as is an integer, and what is left is then blamed as though it had
+    /// nothing to do with the number, so this is asked first
+    /// ([Resolved #29](../../../../docs/src/appendix/resolved/shql-float-exponent.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `input` - The input a value is about to be read from
+    fn read(input: &str) -> Option<Self> {
+        // how many digits are at the front of some text
+        let digits = |text: &str| text.len() - text.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        // the sign, and the digits before the point
+        let unsigned = input.strip_prefix(['-', '+']).unwrap_or(input);
+        let sign = &input[..input.len() - unsigned.len()];
+        let (whole, mut rest) = unsigned.split_at(digits(unsigned));
+        // the point, and the digits after it
+        let mut decimals = None;
+        if let Some(after) = rest.strip_prefix('.') {
+            let (found, left) = after.split_at(digits(after));
+            decimals = Some(found);
+            rest = left;
+        }
+        // what holds no digit is no number, and is refused as whatever else it is
+        if whole.is_empty() && decimals.is_none_or(str::is_empty) {
+            return None;
+        }
+        // the exponent, whose digits may be missing, unless its `e` is the start of a word
+        let mut power = None;
+        let from_exponent = rest;
+        if let Some(after) = rest.strip_prefix(['e', 'E']) {
+            let unsigned = after.strip_prefix(['-', '+']).unwrap_or(after);
+            let found = digits(unsigned);
+            if found > 0 || !after.starts_with(is_ident_continue) {
+                power = Some(found);
+                rest = &unsigned[found..];
+            }
+        }
+        let len = input.len() - rest.len();
+        let exponent = &from_exponent[..from_exponent.len() - rest.len()];
+        // digits missing on either side of the point are the noughts they stand for
+        if let Some(decimals) = decimals.filter(|decimals| whole.is_empty() || decimals.is_empty()) {
+            let or_nought = |digits: &str| if digits.is_empty() { "0".to_owned() } else { digits.to_owned() };
+            let meant = format!("{sign}{}.{}{exponent}", or_nought(whole), or_nought(decimals));
+            // which is what was meant only if nothing else is wrong with it
+            let meant = Some(meant).filter(|meant| RefusedNumber::read(meant).is_none());
+            let why = "a float has digits on both sides of its point, as 0.5 and 2.5e-3 do";
+            return Some(RefusedNumber { len, why, meant });
+        }
+        // an exponent of no digits is no exponent
+        if power == Some(0) {
+            let why = "an exponent has digits after its 'e', as those of 1e9 and 2.5e-3 do";
+            return Some(RefusedNumber { len, why, meant: None });
+        }
+        // and what is a float in form may be past the largest there is
+        let float = decimals.is_some() || power.is_some();
+        if float && input[..len].parse::<f64>().is_ok_and(f64::is_infinite) {
+            return Some(RefusedNumber { len, why: "it is larger than a float can hold", meant: None });
+        }
+        None
+    }
+
+    /// The refusal of the statement this number is in, which blames the number alone
+    ///
+    /// # Arguments
+    ///
+    /// * `what` - What the number was given for
+    /// * `start` - Where the number starts in the statement
+    /// * `original` - The statement
+    fn refuse(self, what: &str, start: usize, original: &str) -> ShqlParseError {
+        let end = start + self.len;
+        let message = format!("Expected a value for {what}, and '{}' is not one: {}", &original[start..end], self.why);
+        ShqlParseError::new(message, start, end, original).with_fix(self.meant.map(|meant| ShqlFix::new(start, end, meant)))
+    }
 }
 
 /// Parse an integer number
@@ -1205,6 +1302,10 @@ fn where_value<'a>(
 ) -> Result<WhereValue, ShqlParseError> {
     // track the position before and after parsing the value
     let start = original.len() - input.len();
+    // a float written wrong is refused whole, before the integer it begins with is taken for it
+    if let Some(refused) = RefusedNumber::read(input) {
+        return Err(refused.refuse(&format!("field '{field}'"), start, original));
+    }
     // parse the value we are checking
     let literal = value.parse_next(input).map_err(|_| {
         ShqlParseError::at_position(

@@ -436,3 +436,22 @@ fn a_write_with_nothing_to_offer_expects_nothing() {
         assert_eq!(at_end(typed).expecting, Expecting::Nothing, "after '{typed}'");
     }
 }
+
+/// A number is one token with its exponent, so what follows it is expected as after any other
+#[test]
+fn an_exponent_is_part_of_its_number() {
+    for number in ["1e9", "2.5e-3", "-1.5E+3", "+1e0"] {
+        let query = format!("SELECT * FROM Movie WHERE id = {number} ");
+        assert_eq!(at_end(&query).expecting, Expecting::Continuation, "{query}");
+        let query = format!("SELECT * FROM Movie WHERE id IN ({number}, {number}) AND ");
+        assert_eq!(at_end(&query).expecting, Expecting::Field, "{query}");
+        let query = format!("UPDATE Movie SET data = {number} WHERE ");
+        assert_eq!(at_end(&query).expecting, Expecting::Write(ExpectingWrite::KeyField), "{query}");
+        // and so is one whose sign is typed and whose digits are not
+        let typed = number.trim_end_matches(|c: char| c.is_ascii_digit());
+        if typed.ends_with(['-', '+']) {
+            let query = format!("SELECT * FROM Movie WHERE id = {typed}");
+            assert_eq!(at_end(&query).expecting, Expecting::Continuation, "{query}");
+        }
+    }
+}

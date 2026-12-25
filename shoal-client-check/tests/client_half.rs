@@ -1131,6 +1131,39 @@ fn a_conditional_write_binds_to_the_typed_query() {
     assert_eq!((error.message.as_str(), error.span), ("'title' is named twice", None));
 }
 
+/// A float is bound as it is written, its exponent with it, and one that is malformed is refused by the form it takes
+/// ([Resolved #29](../../docs/src/appendix/resolved/shql-float-exponent.md))
+#[test]
+fn a_float_binds_with_its_exponent() {
+    use shoal_client_check::{FilmFilter, FilmGet, WriteCheckDbClient};
+    for (typed, float) in [("1e9", 1e9), ("2.5e-3", 2.5e-3), ("-1.5E+3", -1500.0), ("1e0", 1.0)] {
+        // a read's filter is the typed query's, byte for byte
+        let query = format!("SELECT * FROM Film WHERE id = 1 AND rating = {typed}");
+        let bound = WriteCheckDbClient::parse(&query).unwrap_or_else(|error| panic!("'{query}': {error}"));
+        let filter = FilmFilter {
+            rating: Some(vec![float]),
+            ..FilmFilter::default()
+        };
+        assert_eq!(wire(&bound), wire(&FilmGet::new(vec![1]).filters(filter).into()), "{query}");
+        // and a write's value is
+        let statement = format!("UPDATE Film SET rating = {typed} WHERE id = 1");
+        let bound = WriteCheckDbClient::parse_write(&statement).unwrap_or_else(|error| panic!("'{statement}': {error}"));
+        let plain = format!("UPDATE Film SET rating = {float:?} WHERE id = 1");
+        let plain = WriteCheckDbClient::parse_write(&plain).unwrap_or_else(|error| panic!("'{plain}': {error}"));
+        assert_eq!(wire(&bound), wire(&plain), "{statement}");
+    }
+    // a malformed one says what a float looks like
+    let query = "SELECT * FROM Film WHERE id = 1 AND rating = .5";
+    let error = WriteCheckDbClient::parse(query).expect_err("a float with no digit before its point bound");
+    assert!(error.message.contains("a float has digits on both sides of its point, as 0.5 and 2.5e-3 do"), "{error}");
+    assert_eq!(&query[error.start..error.end], ".5");
+    // and a float is no whole number, however whole it is, which is said of all of it
+    let query = "SELECT * FROM Film WHERE id = 1e9";
+    let error = WriteCheckDbClient::parse(query).expect_err("a float bound to a whole number's field");
+    assert!(error.message.contains("Type mismatch for field 'id'"), "{error}");
+    assert_eq!(&query[error.start..error.end], "1e9");
+}
+
 /// An `IF` names any field but those of the key, which are refused by their role (F174)
 #[test]
 fn an_if_refuses_a_field_by_its_role() {

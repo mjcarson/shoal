@@ -30,8 +30,8 @@ use serde_json::{Map, Value};
 use winnow::prelude::*;
 
 use super::{
-    ColumnInfo, ColumnRole, field_roles, identifier, is_ident_continue, rename, starts_with_in, string_literal, value,
-    ws,
+    ColumnInfo, ColumnRole, RefusedNumber, field_roles, identifier, is_ident_continue, rename, starts_with_in,
+    string_literal, value, ws,
 };
 use crate::client::{ShqlFix, ShqlParseError};
 use crate::shared::queries::{Conditional, ConditionalWrite};
@@ -465,6 +465,10 @@ impl<'a> Reader<'a> {
         }
         if self.input.starts_with('{') {
             return self.map(what, depth);
+        }
+        // a float written wrong is refused whole, before the integer it begins with is taken for it
+        if let Some(refused) = RefusedNumber::read(self.input) {
+            return Err(refused.refuse(what, self.at(), self.original));
         }
         // remember what is left, so a literal that runs on into a word points at its start
         let before = self.input;
@@ -915,7 +919,7 @@ fn write_literal(value: &Value, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         Value::Null => f.write_str("null"),
         Value::Bool(flag) => write!(f, "{flag}"),
         // a float is written with a point, which is what parses it back as a float, and never with the
-        // exponent serde_json would give it, which SHQL has no literal for
+        // exponent serde_json would give it, though SHQL reads one
         Value::Number(number) if number.is_f64() => {
             let digits = number.as_f64().unwrap_or_default().to_string();
             let point = if digits.contains('.') { "" } else { ".0" };
