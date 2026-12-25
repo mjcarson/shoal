@@ -2543,6 +2543,13 @@ cargo test -p tmdb-dataset --test shoalctl_scripts   # and the UI opened in a pt
 cargo test -p shoalctl --lib imports     # `imports::pace` too: how many rows are in flight, over a made-up cluster and its clock
 cargo test -p shoalctl --test imports    # a stub that takes a while, or has room for so many rows (`films::Load`)
 cargo test -p tmdb-dataset --test shoalctl_imports -- --nocapture   # prints how long the 100,000 took
+# an import's pace on the lab (2026-12-25), on side clusters of titan, hyperion and europa with their storage on NVMe and on /hdd, the tmdb
+# cluster stopped meanwhile and started again by the unit's ExecStopPost. Build on jove, copy `target/lab/import-pace/bin` and the scripts to
+# the same path on europa, and run there; side A keeps 32 bundles in flight (`side-a.patch` on 5fe4f43b). About 30 minutes for six pairs
+SIDES=B bash shoalctl/results/import-pace/build.sh <commit>
+bash lab.sh 2000000 400000 300000 0 6      # rows: NVMe narrow, NVMe wide, disk narrow, disk wide; pairs. 0 leaves one out
+LOG=debug bash lab.sh 0 0 0 100000 6       # each round of the pace in its import's log; disks stall under this one (item 513)
+python3 -I report.py captures/*/runs.txt   # `sudo systemctl stop shoal-import-pace` ends a run early and restores the hosts
 # how a session reads (2026-12-24): `SET`'s level, page, deadline and node, over stub nodes that keep each query's options and every page; and
 # `Shoal::pinned` on a cluster of three
 cargo test -p shoalctl --lib session

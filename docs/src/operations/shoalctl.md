@@ -2050,6 +2050,19 @@ as it is. It is written as rows are refused, so an import that stops leaves it. 
 **An import that stops says where**: how many rows landed, and the line of the first that was not sent. `Ctrl-c` stops one once the
 bundles in flight are answered.
 
+**It was measured against 32 bundles in flight** on side clusters of titan, hyperion and europa (2026-12-25, six rounds a side,
+[the report](../../../shoalctl/results/import-pace/README.md)):
+
+| Storage and rows | 32 bundles, rows a second | Following the cluster | |
+| --- | --- | --- | --- |
+| NVMe, narrow | 59,079 (55,735 to 64,356) | 64,919 (59,557 to 74,234) | 1.10 times, ranges overlapping |
+| NVMe, 1.7 KB | 24,364 (23,620 to 25,248) | 25,020 (24,251 to 27,630) | 1.03 times, ranges overlapping |
+| Hard disks, narrow | 7,421 (6,184 to 8,453) | 38,047 (23,015 to 49,464) | **5.1 times, ranges disjoint** |
+
+100,000 rows of 1.7 KB on hard disks stopped early in five imports of six with 32 bundles and four of six without, since the cluster itself
+[takes nothing for half a minute at times](../appendix/known-issues.md#513-a-cluster-whose-logs-are-on-disks-can-take-no-write-for-half-a-minute-under-sustained-wide-writes). No write
+was shed in any run, so whether fewer are is not shown.
+
 A hundred thousand keyword rows took 3.0 s to be checked and imported, 0.4 s of it the check (jove, 2026-12-24, the median of three runs,
 the node and shoalctl both debug builds), with the 32 bundles in flight it had then. With 8 it took as long.
 
