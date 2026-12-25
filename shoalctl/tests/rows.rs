@@ -178,12 +178,19 @@ async fn a_selection_of_rows_is_a_delete_a_row() {
     let mut ui = Session::over(&films, films.to_vec(), true).await;
     ui.go(1, SCORE);
     ui.keys("xxd");
-    let delete = |film: &Film| format!("DELETE FROM Film WHERE id = {} IF title = '{}'", film.id, film.title);
+    // each is held to every field shown that is not of its key
+    let delete = |film: &Film| {
+        format!(
+            "DELETE FROM Film WHERE id = {} IF title = '{}' AND overview = '{}' AND score = 7 AND tagline = 'It''s \"on\"' \
+             AND runtime = 100",
+            film.id, film.title, film.overview
+        )
+    };
     let deletes = [delete(&films[0]), delete(&films[1])];
     assert_eq!(ui.previewed(), deletes);
     let shown = ui.drawn();
     assert!(shown.contains("2 rows are deleted, each on its own"), "{shown}");
-    assert!(deletes.iter().all(|delete| shown.contains(delete)), "{shown}");
+    assert!(shown.contains("refused if any field of its row has changed since it was shown"), "{shown}");
     // forgotten, it is nothing
     ui.press(KeyCode::Esc);
     assert!(ui.previewed().is_empty() && ui.drawn().contains("Heat"));
@@ -198,6 +205,20 @@ async fn a_selection_of_rows_is_a_delete_a_row() {
     let mut keys = [(true, films[0].get_partition_key()), (true, films[1].get_partition_key())];
     keys.sort_unstable();
     assert_eq!(deleted, keys);
+}
+
+/// A field whose value cannot be read back, or that the answer does not show, is left out of a delete's `IF`, and its
+/// preview names it
+#[tokio::test]
+async fn a_delete_names_the_fields_it_is_not_held_to() {
+    let mut ui = Session::over(&[film(1, "Heat")], vec![], true).await;
+    let headers = ["id", "title", "overview", "score", "tagline"];
+    let row = ["1", r#""Heat""#, r#""o""#, "Score { of: 7 }", "None"].map(str::to_owned).to_vec();
+    ui.app.tabs.tabs[0].show_rows("Film", &headers, vec![row]);
+    ui.press(KeyCode::Char('d'));
+    assert_eq!(ui.previewed(), ["DELETE FROM Film WHERE id = 1 IF title = 'Heat' AND overview = 'o' AND tagline = null"]);
+    let shown = ui.drawn();
+    assert!(shown.contains("a change to score and runtime since is lost, as it is not shown or could not be read"), "{shown}");
 }
 
 /// A deleted row stays where it was, struck through and locked, and can be copied to put it back

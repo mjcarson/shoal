@@ -1036,6 +1036,29 @@ fn shown_row<S: QuerySupport>(grid: &Grid, number: u64, table: &str, columns: &[
     EditedRow::read(number, table, key.into_iter().map(judged), filters.map(judged))
 }
 
+/// Read the fields of a row that neither name it nor are filters out of a grid, for its delete to be held to
+///
+/// One that is not shown, or whose value cannot be read back, is left out, which the delete's preview says.
+///
+/// # Arguments
+///
+/// * `grid` - The grid
+/// * `row` - The row, as it was read
+/// * `columns` - Its table's fields
+fn other_fields<S: QuerySupport>(grid: &Grid, row: &EditedRow, columns: &[ColumnInfo]) -> Vec<WriteField> {
+    columns
+        .iter()
+        // the key and the filter fields are named already
+        .filter(|info| row.key.iter().chain(&row.condition).all(|field| field.name != info.name))
+        .filter_map(|info| {
+            let value = read_debug(grid.shown(row.number, info.name)?)?;
+            // a value its type does not take was read as something it is not
+            let holds = S::table_field_validator(&row.table, info.name).is_none_or(|judge| judge(&value).is_ok());
+            holds.then(|| WriteField::new(info.name, value))
+        })
+        .collect()
+}
+
 /// Open the cell under a grid's cursor
 ///
 /// # Arguments
@@ -3282,8 +3305,13 @@ impl<S: QuerySupport> Tab<S> {
         }
         let rows = grid.numbers(selection.rows).filter(|number| !grid.deletes.deleted(*number));
         let deletes: Vec<_> = rows
-            .map(|number| shown_row::<S>(grid, number, table, &columns).map(|row| (row.clone(), row.delete())))
-            .collect::<Result<_, _>>()?;
+            .map(|number| {
+                let row = shown_row::<S>(grid, number, table, &columns)?;
+                // a delete takes every field with it, so it is held to each that is shown
+                let delete = row.delete(other_fields::<S>(grid, &row, &columns));
+                Ok((row, delete))
+            })
+            .collect::<Result<_, String>>()?;
         if deletes.is_empty() {
             return Err("every row selected was deleted already".to_owned());
         }

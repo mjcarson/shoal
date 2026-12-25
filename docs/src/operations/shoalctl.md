@@ -1585,14 +1585,19 @@ previews the `INSERT`, and a second `Enter` sends it:
 
 ```text
 2 rows are deleted, each on its own: some may land where others are refused
-refused if a field its IF names has changed; a row changed in any other since it was shown is deleted
+refused if any field of its row has changed since it was shown
 
-DELETE FROM Film WHERE id = 1 IF title = 'Heat'
+DELETE FROM Film WHERE id = 1 IF title = 'Heat' AND overview = 'overview 1' AND score = 7 AND tagline = null
 
-DELETE FROM Film WHERE id = 2 IF title = 'Ronin'
+DELETE FROM Film WHERE id = 2 IF title = 'Ronin' AND overview = 'overview 2' AND score = 7 AND tagline = null
 ```
 
-- **A delete is held to the row that was shown** as an update is, by an `IF` of each filter field the answer has.
+- **A delete is held to the whole row that was shown**, by an `IF` of ~~each filter field~~ every field the answer has that is not of
+  the key, since 2026-12-25. A row changed in any of them since is refused `RowMismatch` and stays, so **no change is deleted
+  unseen**. A field the answer does not show, or whose value cannot be read back, is left out of the `IF`, and the preview names it.
+  A key or filter field that cannot be read still refuses the row.
+- **A cluster takes these from wire 28**, as it does an edit. One below it refuses the delete by that number and the row stays:
+  activate the wire, or type a `DELETE` that names filter fields alone.
 - **A deleted row stays where it was, struck through**, until the next query. It cannot be edited, its staged edits go with
   it, and it can be copied, which is how it is put back.
 - **One that is not deleted turns red**, with the reason on the line under the rows while the cursor is on it.
