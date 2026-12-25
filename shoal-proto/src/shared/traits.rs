@@ -694,6 +694,16 @@ pub trait TableRowFormat {
 
     /// Convert this row's field values to strings for display
     fn row_values(&self) -> Vec<String>;
+
+    /// Convert some of this row's field values to strings, as [`TableRowFormat::row_values`] does, reading
+    /// none of the others
+    ///
+    /// A name the row has no field of is left out.
+    ///
+    /// # Arguments
+    ///
+    /// * `names` - The fields, in the order their values are wanted
+    fn values_of(&self, names: &[&str]) -> Vec<String>;
 }
 
 /// The core traits that all tables require

@@ -144,6 +144,8 @@ pub enum AppEvent<S: QuerySupport> {
         read: components::ScanRead,
         /// Whether the scan has ended
         done: bool,
+        /// What the rows do not say of themselves, if there is anything
+        caution: Option<String>,
     },
     /// Pages of a scan that handed out no row, so there is nothing of them to show but how far it has got
     ScanProgress {

@@ -8,16 +8,18 @@
 
 use std::ops::Range;
 
-use super::complete::{is_keyword, tokenize_placed, CompletionContext, Expecting, ExpectingScan, ExpectingWrite, Token, Walk};
+use super::complete::{
+    is_keyword, tokenize_placed, CompletionContext, Expecting, ExpectingScan, ExpectingShow, ExpectingWrite, Token, Walk,
+};
 use super::hint::{schema_hint, SchemaHint};
 use super::{AggregateFunction, ColumnInfo, ColumnRole};
 use crate::shared::traits::QuerySupport;
 
 /// Every word of SHQL that is no name
-pub const KEYWORDS: [&str; 33] = [
+pub const KEYWORDS: [&str; 39] = [
     "SELECT", "FROM", "WHERE", "AND", "OR", "IN", "LIMIT", "SCAN", "UNDER", "TO", "ROWS", "GROUP", "BY", "COUNT", "SUM", "MIN", "MAX",
     "AVG", "APPROX_COUNT_DISTINCT", "DISTINCT", "INSERT", "INTO", "VALUES", "IF", "NOT", "EXISTS", "UPDATE", "SET", "DELETE", "LIST",
-    "TRUE", "FALSE", "NULL",
+    "SHOW", "LARGEST", "BUSIEST", "PARTITIONS", "OF", "OVER", "TRUE", "FALSE", "NULL",
 ];
 
 /// What a part of a statement is
@@ -60,6 +62,8 @@ enum Place {
     Function,
     /// Where a keyword or a literal is
     Word,
+    /// Where the unit of a time is, right after its number
+    Unit,
     /// Past a mistake or the end, where the grammar says nothing
     Lost,
 }
@@ -88,7 +92,11 @@ fn place(expecting: &Expecting, word: &str, next: Option<&Token>) -> Place {
         // a scan's first name is an aggregate's if a paren follows it, and its table's if not
         Expecting::Scan(Scan::Source) if next == Some(&Token::OpenParen) => Place::Function,
         Expecting::Scan(Scan::Aggregate) => Place::Function,
-        Expecting::Star | Expecting::Table | Expecting::Scan(Scan::Source | Scan::AggregateTable | Scan::Bucket) => Place::Name,
+        Expecting::Star
+        | Expecting::Table
+        | Expecting::Scan(Scan::Source | Scan::AggregateTable | Scan::Bucket)
+        | Expecting::Show(ExpectingShow::Table) => Place::Name,
+        Expecting::Show(ExpectingShow::WindowUnit) => Place::Unit,
         Expecting::Nothing => Place::Lost,
         _ => Place::Word,
     }
@@ -164,6 +172,8 @@ fn paint_word(place: Place, word: &str, next: Option<&Token>, typing: bool, fiel
             _ => Paint::Name,
         },
         Place::Name => Paint::Name,
+        // a time is one value, though its number and its unit are two tokens
+        Place::Unit => Paint::Value,
         Place::Function if AggregateFunction::from_name(word).is_some() => Paint::Keyword,
         Place::Function => Paint::Name,
         Place::Word | Place::Lost => {

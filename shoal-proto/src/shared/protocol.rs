@@ -53,6 +53,7 @@ pub mod error;
 pub mod fingerprint;
 pub mod handshake;
 pub mod object;
+pub mod partitions;
 pub mod peer;
 pub mod read;
 pub mod running;
@@ -269,7 +270,11 @@ use trace::{TraceContext, TRACE_CONTEXT_LEN};
 /// ([F176](../../../docs/src/features/running-operations.md)). No peer frame moved: a client asks each member
 /// itself, and asks none until [`RUNNING_WIRE_VERSION`] is activated, since a build before it ends the connection
 /// of an admin request it cannot read.
-pub const PROTOCOL_VERSION: u8 = 30;
+///
+/// Went to 31 when a node came to name a table's largest partitions and those taking the most queries
+/// ([F177](../../../docs/src/features/hot-partitions.md)). No peer frame moved: a client asks each member itself,
+/// and asks none until [`PARTITIONS_WIRE_VERSION`] is activated, for the reason it waits for 30.
+pub const PROTOCOL_VERSION: u8 = 31;
 
 /// The wire version a cluster has to have activated before it accepts a conditional write
 ///
@@ -407,6 +412,11 @@ pub const GROUP_WIRE_VERSION: u8 = 29;
 /// nothing is asked, since a build before it ends the connection of an admin request it cannot read
 /// ([F176](../../../docs/src/features/running-operations.md)). A standalone node answers from its start.
 pub const RUNNING_WIRE_VERSION: u8 = 30;
+
+/// The wire version a client asks a cluster's members for a table's largest and busiest partitions at: below it
+/// nothing is asked, since a build before it ends the connection of an admin request it cannot read
+/// ([F177](../../../docs/src/features/hot-partitions.md)). A standalone node answers from its start.
+pub const PARTITIONS_WIRE_VERSION: u8 = 31;
 
 /// The oldest wire version a peer of this build is spoken to
 ///

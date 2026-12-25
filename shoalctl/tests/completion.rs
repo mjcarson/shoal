@@ -373,7 +373,7 @@ fn opens_when_the_options_are_known() {
     // an empty query box already knows the only words a statement can start with, a read's first
     let mut tab = Tab::<TestDbClient>::new("test");
     tab.refresh_completions(false);
-    assert_eq!(offered(&tab), vec!["SELECT", "SCAN", "LIST", "INSERT", "UPDATE", "DELETE"]);
+    assert_eq!(offered(&tab), vec!["SELECT", "SCAN", "LIST", "SHOW", "INSERT", "UPDATE", "DELETE"]);
     // and after FROM it knows every table it could read
     let tab = typed("SELECT * FROM ");
     assert!(tab.completion.is_open());

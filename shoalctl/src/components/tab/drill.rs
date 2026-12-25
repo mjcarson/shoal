@@ -12,7 +12,7 @@ use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole};
 use shoal::traits::QuerySupport;
 
 use super::edits::read_debug;
-use super::grid::Grid;
+use super::grid::{Grid, Written};
 use crate::components::sidebar::Opened;
 use crate::keymap::Action;
 
@@ -127,7 +127,9 @@ impl Drill {
         let Some((table, columns)) = described else {
             return Err("these are no table's rows, so none of their values can be read on from".to_owned());
         };
-        let Some(info) = columns.iter().find(|info| info.name == column.name) else {
+        // a figure beside a table's fields may be called what one of them is
+        let field = columns.iter().find(|info| info.name == column.name && column.written == Written::Debug);
+        let Some(info) = field else {
             return Err(format!("'{}' is no field of {table}", column.name));
         };
         self.fits(info, &columns)?;

@@ -7742,7 +7742,7 @@ where
 
 /// A walked partition's bytes where an archive can be accessed from them
 /// ([F134](../../../../docs/src/features/walked-records-uncopied.md))
-enum Placed<'a> {
+pub(super) enum Placed<'a> {
     /// Where they lie, at a sixteen byte boundary
     InPlace(&'a [u8]),
     /// A copy, of bytes that lie off one
@@ -7767,7 +7767,7 @@ impl std::ops::Deref for Placed<'_> {
 /// # Arguments
 ///
 /// * `bytes` - The bytes
-fn placed(bytes: &[u8]) -> Placed<'_> {
+pub(super) fn placed(bytes: &[u8]) -> Placed<'_> {
     // rkyv lays a u128 at a sixteen byte boundary, so bytes that start off one are copied
     if (bytes.as_ptr() as usize) % RECORD_BYTES_ALIGN == 0 {
         Placed::InPlace(bytes)

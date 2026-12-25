@@ -10,6 +10,7 @@ pub mod meter;
 pub mod migrate;
 mod objects;
 mod outbox;
+pub mod partitions;
 mod placement;
 pub use placement::{LedStripes, ReclaimTarget, RecoveryWork, ScrubGroup};
 mod reads;
@@ -3541,6 +3542,9 @@ pub(super) struct Shard<D: ShoalDatabase> {
     /// one bundle - the same key the tables use for their own partial results. Every one
     /// expires at its bundle's deadline ([F41](../../../docs/src/features/read-consistency.md)).
     gathering: gather::Gathers<D::TableNames, <D::ClientType as QuerySupport>::ResponseKinds>,
+    /// What this shard counts or sizes for those who asked after its partitions, nothing unless somebody did
+    /// ([F177](../../../docs/src/features/hot-partitions.md))
+    partitions: partitions::PartitionsAsked<D::TableNames>,
     /// The attempt the next bundle this shard coordinates is minted with
     ///
     /// Per shard rather than per node: a bundle's attempt only has to be unique among the
@@ -3938,6 +3942,7 @@ where
             authorizer,
             uncommitted,
             gathering: gather::Gathers::default(),
+            partitions: partitions::PartitionsAsked::default(),
             next_attempt: 1,
             read_stats: crate::server::replication::ReadStats::default(),
             hops: crate::shared::protocol::stats::HopCounters::default(),
@@ -4226,6 +4231,11 @@ where
                 | crate::shared::protocol::admin::AdminKind::Stop { .. }
         ) {
             self.admin_running(tx, id, principal, &request);
+            return;
+        }
+        // and a table's largest and busiest partitions, by the shards that hold them (F177)
+        if let crate::shared::protocol::admin::AdminKind::Partitions(ask) = request.kind {
+            self.admin_partitions(tx, client, id, ask);
             return;
         }
         let Some(control) = self.control.clone() else {
@@ -6391,6 +6401,11 @@ where
         // this is the per query half of what `decoded` used to hold whole, and unlike
         // `decoded` it is paid on the shard that reads the row rather than on the coordinator
         meta.stamps.mark_query_decoded();
+        // count it for whoever asked which partitions are busiest, here alone: a query parked or held for a
+        // barrier runs again past this ([F177](../../../docs/src/features/hot-partitions.md))
+        if self.partitions.is_counting() {
+            self.count_partitions(&query);
+        }
         // execute it now that it is a query rather than bytes
         self.execute_query(meta, query, span, gathered_meta).await
     }
@@ -8164,6 +8179,8 @@ where
                 ServerMsg::ScanServed(served) => self.handle_scan_served(&served),
                 // the shard an admin request reached asks what this one's split reads are, or stops one (F176)
                 ServerMsg::Running(call) => self.handle_running(*call).await?,
+                // or for a table's largest or busiest partitions, as does this shard's own work for one (F177)
+                ServerMsg::Partitions(call) => self.handle_partitions(*call)?,
                 // start an object operation a connection read (F80)
                 ServerMsg::Object {
                     client,

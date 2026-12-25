@@ -3072,6 +3072,12 @@ impl<T: ShoalSortedTable> SortedPartition<T> {
         })
     }
 
+    /// Whether this partition holds any row that is no tombstone, from its counts alone
+    #[must_use]
+    pub fn has_live_row(&self) -> bool {
+        self.rows.len() > self.tombstones
+    }
+
     /// Check if this partition is empty
     pub fn is_empty(&self) -> bool {
         // check if our rows is empty

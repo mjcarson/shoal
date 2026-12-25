@@ -547,6 +547,32 @@ fn walks_a_list() {
     assert_eq!(at_end("LIST Posters LIMIT ").expecting, Expecting::LimitCount);
 }
 
+/// Each part of a `SHOW` is expected in its turn
+#[test]
+fn walks_a_show() {
+    use crate::shared::queries::parser::ExpectingShow as Show;
+    for (typed, expected) in [
+        ("SHOW ", Show::Rank),
+        ("SHOW LARGEST ", Show::Partitions),
+        ("show busiest partitions ", Show::Of),
+        ("SHOW LARGEST PARTITIONS OF ", Show::Table),
+        ("SHOW LARGEST PARTITIONS OF Movie ", Show::TableEnd { busiest: false }),
+        ("SHOW BUSIEST PARTITIONS OF Movie ", Show::TableEnd { busiest: true }),
+        ("SHOW BUSIEST PARTITIONS OF Movie OVER ", Show::Window),
+        // the time is the word being typed until it is left
+        ("SHOW BUSIEST PARTITIONS OF Movie OVER 10", Show::Window),
+        ("SHOW BUSIEST PARTITIONS OF Movie OVER 10s ", Show::WindowEnd),
+    ] {
+        assert_eq!(at_end(typed).expecting, Expecting::Show(expected), "after '{typed}'");
+    }
+    assert_eq!(at_end("SHOW LARGEST PARTITIONS OF Movie ").table.as_deref(), Some("Movie"));
+    assert_eq!(at_end("SHOW BUSIEST PARTITIONS OF Movie OVER 10s LIMIT ").expecting, Expecting::LimitCount);
+    // only a count has a time, and nothing follows a limit
+    for typed in ["SHOW LARGEST PARTITIONS OF Movie OVER ", "SHOW LARGEST PARTITIONS OF Movie LIMIT 5 ", "SHOW Movie ", "SHOW LARGEST OF "] {
+        assert_eq!(at_end(typed).expecting, Expecting::Nothing, "after '{typed}'");
+    }
+}
+
 /// Nothing is expected after a scan's or a listing's last clause, or once one is malformed
 #[test]
 fn a_scan_with_nothing_to_offer_expects_nothing() {

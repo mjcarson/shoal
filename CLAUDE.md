@@ -527,6 +527,7 @@ standalone node always has it.
 | | | 28 | a write held to any field of its row (F174) |
 | | | 29 | an aggregate by group (F175) |
 | | | 30 | what a member runs, listed and stopped (F176) |
+| | | 31 | a table's largest and busiest partitions (F177) |
 
 ### Wire protocol
 

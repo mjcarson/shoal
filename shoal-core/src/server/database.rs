@@ -599,6 +599,44 @@ where
     /// * `tablet` - The tablet
     fn tablet_counts(&self, table: Self::TableNames, tablet: u16) -> crate::server::tables::walk::TabletCounts;
 
+    /// What a table holds in memory of each partition of a tablet, and how it lies over the archives
+    /// ([F177](../../../docs/src/features/hot-partitions.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table
+    /// * `tablet` - The tablet
+    fn resident_sizes(
+        &self,
+        table: Self::TableNames,
+        tablet: u16,
+    ) -> std::collections::HashMap<u64, crate::server::tables::sizes::ResidentSize>;
+
+    /// The key of a partition as a table's memory has it, which a bucket's generated table never says (F177)
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table
+    /// * `id` - The partition
+    ///
+    /// # Errors
+    ///
+    /// Fails if a row of it cannot be archived.
+    fn resident_key(&self, table: Self::TableNames, id: u64) -> Result<crate::server::tables::sizes::ResidentKey, ServerError>;
+
+    /// The key of the partition an archived record of a table is of, from a row in it: none for a record that
+    /// holds no row, and for a bucket's generated table (F177)
+    ///
+    /// # Arguments
+    ///
+    /// * `table` - The table
+    /// * `bytes` - The record
+    ///
+    /// # Errors
+    ///
+    /// Fails if the bytes do not validate as a partition of the table.
+    fn record_key(table: Self::TableNames, bytes: &[u8]) -> Result<Option<Vec<String>>, ServerError>;
+
     /// An encode step of some of a table's planned partitions, each as a fresh lookup of its key
     /// finds it: the first as a step of one partition takes it, and each after it whole into the
     /// room the step has left or not at all

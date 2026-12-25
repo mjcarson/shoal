@@ -31,16 +31,18 @@ use super::{ColumnInfo, ColumnRole, FieldRole, TypeValidator};
 use crate::shared::traits::QuerySupport;
 
 mod scan;
+mod show;
 
 #[cfg(test)]
 mod tests;
 
 pub use scan::{ExpectingScan, OrderClause};
+pub use show::ExpectingShow;
 
 /// The kind of thing the grammar expects at the cursor
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Expecting {
-    /// The keyword that starts a statement: a read's `SELECT`, `SCAN` or `LIST`, or a write's `INSERT`, `UPDATE` or `DELETE`
+    /// The keyword that starts a statement: a read's `SELECT`, `SCAN`, `LIST` or `SHOW`, or a write's `INSERT`, `UPDATE` or `DELETE`
     Select,
     /// The `*` that asks for whole rows, or the name of a projection
     Star,
@@ -90,6 +92,8 @@ pub enum Expecting {
     Write(ExpectingWrite),
     /// A part of a `SCAN` or a `LIST` that no `SELECT` has
     Scan(ExpectingScan),
+    /// A part only a `SHOW` has
+    Show(ExpectingShow),
     /// Nothing at all, either because the query is already complete or because it is malformed
     Nothing,
 }
@@ -613,6 +617,8 @@ pub(super) struct Walk {
     writing: WriteWalk,
     /// How far they have got as a scan or a listing
     scanning: scan::ScanWalk,
+    /// How far they have got as a `SHOW`
+    showing: show::ShowWalk,
 }
 
 impl Default for Walk {
@@ -622,6 +628,7 @@ impl Default for Walk {
             expecting: Expecting::Select,
             writing: WriteWalk::default(),
             scanning: scan::ScanWalk::default(),
+            showing: show::ShowWalk::default(),
         }
     }
 }
@@ -640,9 +647,10 @@ impl Walk {
         if current == Expecting::Nothing {
             return;
         }
-        // a write has a walk of its own past its first keyword, and so do a scan and a listing
+        // a write has a walk of its own past its first keyword, and so do a scan with a listing, and a SHOW
         let own = self.writing.step(&current, token, context);
-        if let Some(next) = own.or_else(|| self.scanning.step(&current, token, context)) {
+        let own = own.or_else(|| self.scanning.step(&current, token, context));
+        if let Some(next) = own.or_else(|| self.showing.step(&current, token, context)) {
             self.expecting = next;
             return;
         }
@@ -1167,6 +1175,7 @@ fn may_end<S: QuerySupport>(context: &CompletionContext) -> bool {
             columns_left(&columns, &context.named, &is_keyed).is_empty()
         }
         Expecting::Scan(expecting) => scan::may_end::<S>(expecting, context),
+        Expecting::Show(expecting) => show::may_end(*expecting),
         _ => false,
     }
 }
@@ -1185,6 +1194,8 @@ fn runs<S: QuerySupport>(query: &str) -> bool {
         S::parse_scan(query).is_ok()
     } else if super::is_list(query) {
         super::ParsedList::new(query).is_ok_and(|list| S::bucket_names().contains(&list.bucket_name.as_str()))
+    } else if super::is_show(query) {
+        crate::shared::queries::ShqlShow::parse::<S>(query).is_ok()
     } else if super::is_write(query) {
         S::parse_write(query).is_ok()
     } else {
@@ -1202,7 +1213,7 @@ fn runs<S: QuerySupport>(query: &str) -> bool {
 fn candidates<S: QuerySupport>(context: &CompletionContext, before: &str) -> Vec<Suggestion> {
     match &context.expecting {
         // the keywords and punctuation that hold a query together
-        Expecting::Select => ["SELECT", "SCAN", "LIST", "INSERT", "UPDATE", "DELETE"]
+        Expecting::Select => ["SELECT", "SCAN", "LIST", "SHOW", "INSERT", "UPDATE", "DELETE"]
             .iter()
             .map(|keyword| keyword_suggestion(keyword, &context.word))
             .collect(),
@@ -1210,6 +1221,8 @@ fn candidates<S: QuerySupport>(context: &CompletionContext, before: &str) -> Vec
         Expecting::Write(expecting) => write_candidates::<S>(expecting, context),
         // and those only a scan or a listing has
         Expecting::Scan(expecting) => scan::scan_candidates::<S>(expecting, context, before),
+        // and those only a SHOW has
+        Expecting::Show(expecting) => show::show_candidates::<S>(*expecting, context),
         // a query asks for whole rows with a star, or for a subset of them by naming one of
         // this databases projections. the table is not known yet at this point in the query,
         // so every projection is offered and binding is what rejects one of another table

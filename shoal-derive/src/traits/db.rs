@@ -594,6 +594,43 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             #table_names_ident::#variant_ident => self.#field_ident.tablet_counts(tablet),
         }
     });
+    // build our partition size arms, and those that say a partition's key from memory and from a record; a
+    // bucket's generated tables are shown to nobody, so their keys are never said (F177)
+    let resident_sizes_arms = schema.tables.iter().map(|table| {
+        let field_ident = &table.access;
+        let variant_ident = &table.row;
+        quote! {
+            #table_names_ident::#variant_ident => self.#field_ident.resident_sizes(tablet),
+        }
+    });
+    let resident_key_arms = schema.tables.iter().map(|table| {
+        let field_ident = &table.access;
+        let variant_ident = &table.row;
+        if table.bucket.is_some() {
+            return quote! {
+                #table_names_ident::#variant_ident => Ok(::shoal::server::tables::sizes::ResidentKey::Deleted),
+            };
+        }
+        quote! {
+            #table_names_ident::#variant_ident => self.#field_ident.resident_key(id),
+        }
+    });
+    let record_key_arms = schema.tables.iter().map(|table| {
+        let variant_ident = &table.row;
+        if table.bucket.is_some() {
+            return quote! {
+                #table_names_ident::#variant_ident => Ok(None),
+            };
+        }
+        // read as the kind of partition its table writes
+        let read = match table.kind {
+            crate::tables::TableKinds::Sorted => format_ident!("sorted_record_key"),
+            crate::tables::TableKinds::Unsorted => format_ident!("unsorted_record_key"),
+        };
+        quote! {
+            #table_names_ident::#variant_ident => ::shoal::server::tables::sizes::#read::<#variant_ident>(bytes),
+        }
+    });
     // build our encode tablet arms, an encode step of a table's planned partitions (F137)
     let encode_tablet_arms = schema.tables.iter().map(|table| {
         let field_ident = &table.access;
@@ -1115,6 +1152,27 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
             fn tablet_counts(&self, table: Self::TableNames, tablet: u16) -> ::shoal::server::tables::walk::TabletCounts {
                 match table {
                     #(#tablet_counts_arms)*
+                }
+            }
+
+            /// What a table holds in memory of each partition of a tablet (F177)
+            fn resident_sizes(&self, table: Self::TableNames, tablet: u16) -> ::std::collections::HashMap<u64, ::shoal::server::tables::sizes::ResidentSize> {
+                match table {
+                    #(#resident_sizes_arms)*
+                }
+            }
+
+            /// The key of a partition as a table's memory has it (F177)
+            fn resident_key(&self, table: Self::TableNames, id: u64) -> Result<::shoal::server::tables::sizes::ResidentKey, ::shoal::server::ServerError> {
+                match table {
+                    #(#resident_key_arms)*
+                }
+            }
+
+            /// The key of the partition an archived record of a table is of (F177)
+            fn record_key(table: Self::TableNames, bytes: &[u8]) -> Result<Option<Vec<String>>, ::shoal::server::ServerError> {
+                match table {
+                    #(#record_key_arms)*
                 }
             }
 

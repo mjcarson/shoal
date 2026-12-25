@@ -5,9 +5,9 @@
 [Cyan]│[White]S[DarkGray]ELECT[White] [Cyan]│
 [Cyan]└[White on #5A5A78 BOLD] SELECT keyword [Cyan]─┘
 [Magenta]┌[White on #3C3C3C] SCAN [DarkGray on #3C3C3C]keyword [Magenta]─┐
-[Magenta]│[White on #3C3C3C] LIST [DarkGray on #3C3C3C]keyword [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [DarkGray] │ [Cyan BOLD]score[DarkGray] │ [Cyan BOLD]tagline [DarkGray] │ [Cyan BOLD]runtime[] [Magenta]│
-[Magenta]│[White on #3C3C3C] INSERT [DarkGray on #3C3C3C]keyword [Black on Cyan]#[DarkGray] │ [White]Heat [DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Magenta]│
-[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Ronin[DarkGray] │ [White]{"cut": "final", "minutes": # "tags"…[DarkGray] │ [White] #[DarkGray] │ [DarkGray ITALIC]NULL [DarkGray] │ [White] #[] [Magenta]│
+[Magenta]│[White on #3C3C3C] SHOW [DarkGray on #3C3C3C]keyword [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [DarkGray] │ [Cyan BOLD]score[DarkGray] │ [Cyan BOLD]tagline [DarkGray] │ [Cyan BOLD]runtime[] [Magenta]│
+[Magenta]│[White on #3C3C3C] LIST [DarkGray on #3C3C3C]keyword [Black on Cyan]#[DarkGray] │ [White]Heat [DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Magenta]│
+[Magenta]│[White on #3C3C3C] INSERT [DarkGray on #3C3C3C]keyword [White]#[DarkGray] │ [White]Ronin[DarkGray] │ [White]{"cut": "final", "minutes": # "tags"…[DarkGray] │ [White] #[DarkGray] │ [DarkGray ITALIC]NULL [DarkGray] │ [White] #[] [Magenta]│
 [Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Stale[DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Magenta]│
 [Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Alien[DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Magenta]│
 [Magenta]│[DarkGray]# rows[] [Magenta]│

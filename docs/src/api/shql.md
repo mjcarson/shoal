@@ -13,7 +13,7 @@ mean — see [shoalctl](../operations/shoalctl.md#writing-queries).
 
 ## Grammar
 
-A `SELECT`'s. The writes' is [below](#writes), and `SCAN` and `LIST` are under
+A `SELECT`'s. The writes' is [below](#writes), and so is [`SHOW`'s](#show). `SCAN` and `LIST` are under
 [What it does not support](#what-it-does-not-support).
 
 ```
@@ -232,6 +232,28 @@ literal := value | "[" [literal {"," literal}] "]" | "{" [string ":" literal {",
   update's or a delete's names ~~filter fields alone~~ any field that is not of the key, each with `=`, and a row that is
   missing or holds another value refuses the write. A cluster takes one of filter fields alone from wire 7, and one that
   names any other field from wire 28 ([F174](../features/conditions-on-any-field.md)).
+
+## `SHOW`
+
+Since [F177](../features/hot-partitions.md) (2026-12-25) a table's largest partitions, and those its queries name most, are asked for by a
+statement of their own:
+
+```
+show    := "SHOW" ws1 ( "LARGEST" ws1 of | "BUSIEST" ws1 of [ws1 "OVER" ws1 time] ) [ws limit] [ws ";"]
+of      := "PARTITIONS" ws1 "OF" ws1 identifier
+time    := digits ( "ms" | "s" | "m" )
+```
+
+```sql
+SHOW LARGEST PARTITIONS OF Movie
+SHOW BUSIEST PARTITIONS OF MovieByKeyword OVER 30s LIMIT 5
+```
+
+`LIMIT` is 20 unless written, from 1 to 1,000, and `OVER` 10s, from 1s to 60s. One out of bounds is refused where it is written. A row is
+the table's partition fields, then `bytes`, or `queries`, `reads`, `writes` and `per_second`. The fields are null for a partition that holds no row.
+
+It is parsed by `ParsedShow::new`, bound by `ShqlShow::parse` and asked by `show_shql`, whose answer [`ShqlShow::row`](code:shoal-proto/src/shared/queries/show.rs::ShqlShow::row)
+draws. It takes no `WHERE`: `SCAN` counts what a filter keeps.
 
 ## What it does not support
 
@@ -695,6 +717,8 @@ reads, and it pairs each projection with the table it projects so the menu can s
 The operator slot is the one place the menu consults a field's role: `=` and `IN` are offered for
 every field, and `<`, `<=`, `>`, `>=` only for a sort key. Binding refuses a range anywhere else,
 so offering one there would walk a user straight into an error the menu could see coming.
+
+A `SHOW` is completed by `parser/complete/show.rs`, and has no schema hint, as it names no field.
 
 A `SCAN`, its aggregates, an ordered scan and a `LIST` are completed too, since 2026-12-25. `parser/complete/scan.rs` walks them: each position is an
 [`ExpectingScan`](code:shoal-proto/src/shared/queries/parser/complete/scan.rs::ExpectingScan), and a `WHERE`'s operators and values are the read's own arms.

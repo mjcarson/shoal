@@ -258,7 +258,7 @@ fn an_unknown_field_is_in_no_roles_colour() {
 #[test]
 fn every_statement_is_coloured() {
     use Role::{Filter, Keyword, PartitionKey, SortKey, Text, Value};
-    let cases: [(&str, &[(&str, Role)]); 12] = [
+    let cases: [(&str, &[(&str, Role)]); 13] = [
         ("SCAN Film WHERE watched = true", &[("SCAN", Keyword), ("Film", Text), ("WHERE", Keyword), ("watched", Filter), ("true", Value)]),
         // a scan names no field by its key, so a key is a field of no role there
         ("SCAN Film WHERE id = 1", &[("SCAN", Keyword), ("Film", Text), ("WHERE", Keyword), ("id", Text), ("1", Value)]),
@@ -294,6 +294,20 @@ fn every_statement_is_coloured() {
             ],
         ),
         ("LIST Posters LIMIT 3", &[("LIST", Keyword), ("Posters", Text), ("LIMIT", Keyword), ("3", Value)]),
+        (
+            "SHOW BUSIEST PARTITIONS OF Film OVER 10s LIMIT 3",
+            &[
+                ("SHOW", Keyword),
+                ("BUSIEST", Keyword),
+                ("PARTITIONS", Keyword),
+                ("OF", Keyword),
+                ("Film", Text),
+                ("OVER", Keyword),
+                ("10s", Value),
+                ("LIMIT", Keyword),
+                ("3", Value),
+            ],
+        ),
         (
             "INSERT INTO Film (id, title, note) VALUES (1, ['a', {'b':2}], NULL) IF NOT EXISTS",
             &[

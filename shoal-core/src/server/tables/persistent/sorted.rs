@@ -38,6 +38,7 @@ use crate::server::tables::walk::{
     aligned, encode_batch, Captured, EncodeBatch, EncodeFit, EncodeRoom, EncodeTook, Folded, COUNT_ROWS,
     FoldRoom, Look, PendingWalk, PieceAsk, SortKeys, StepCopy, StepSerializer, WalkBounds, WalkFolding, WalkPart,
 };
+use crate::server::tables::sizes::{self, ResidentKey, ResidentSize};
 use crate::server::tables::ResidentPartitions;
 use crate::server::tables::persistent::{
     adjust_memory_usage, apply_failure, corrupt_archive, eviction_totals, settle_resident_read,
@@ -60,7 +61,7 @@ use crate::shared::queries::{
 use crate::shared::queries::{SortedUpdate, UnsortedGet};
 use crate::shared::responses::{Response, ResponseAction, ResponseError};
 use crate::shared::traits::{
-    RkyvSupport, ShoalProjection, ShoalSortedTable, ShoalTableSupport, TableNameSupport,
+    RkyvSupport, ShoalProjection, ShoalSortedTable, ShoalTableSupport, TableNameSupport, TableRowFormat,
 };
 use crate::storage::{
     link_released, FullArchiveMap, IntentReadSupport, LoaderMsg, Loaders, LogFault,
@@ -4884,6 +4885,63 @@ where
         crate::server::tables::walk::TabletCounts {
             resident: self.partitions.tablet_map(tablet).map_or(0, |map| map.len()),
             archived: self.storage.archive_tablet_partitions(tablet),
+        }
+    }
+
+    /// What this table holds in memory of each partition of a tablet, and how it lies over the archives
+    /// ([F177](../../../../docs/src/features/hot-partitions.md))
+    ///
+    /// A step of the loop over one tablet's resident partitions, each sized from the count it keeps.
+    ///
+    /// # Arguments
+    ///
+    /// * `tablet` - The tablet
+    #[must_use]
+    pub fn resident_sizes(&self, tablet: u16) -> HashMap<u64, ResidentSize> {
+        let held = self.partitions.tablet_map(tablet).into_iter().flatten();
+        held.map(|(id, entry)| {
+            let bytes = entry.size() as u64;
+            let size = match entry {
+                // rows written where the archives may hold more of the partition
+                MaybeLoaded::Loaded { partition, .. } if partition.check_disk => ResidentSize::Over(bytes),
+                // a whole one with nothing but tombstones left hides its archived copy
+                MaybeLoaded::Loaded { partition, .. } if !partition.has_live_row() => ResidentSize::Deleted,
+                _ => ResidentSize::Whole(bytes),
+            };
+            (*id, size)
+        })
+        .collect()
+    }
+
+    /// The key of a partition as this table's memory has it (F177)
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The partition
+    ///
+    /// # Errors
+    ///
+    /// Fails if a row of it cannot be archived.
+    pub fn resident_key(&self, id: u64) -> Result<ResidentKey, ServerError>
+    where
+        <R as Archive>::Archived: TableRowFormat,
+    {
+        let Some(entry) = self.partitions.get(&id) else {
+            return Ok(ResidentKey::Archived);
+        };
+        match entry {
+            MaybeLoaded::Loaded { partition, .. } => match partition.live_row_values().next() {
+                Some(row) => sizes::key_of(row).map(ResidentKey::Named),
+                // nothing but deletes, over what the archives hold or in place of it
+                None if partition.check_disk => Ok(ResidentKey::Archived),
+                None => Ok(ResidentKey::Deleted),
+            },
+            // every row of a partition has its key, so the first piece's first does
+            MaybeLoaded::Accessible(read) => Ok(read
+                .pieces()
+                .iter()
+                .find_map(|piece| piece.archived().live_row_values().next())
+                .map_or(ResidentKey::Deleted, |row| ResidentKey::Named(row.values_of(&sizes::key_fields::<R>())))),
         }
     }
 

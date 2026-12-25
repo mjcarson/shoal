@@ -241,6 +241,7 @@
   - [F174. A condition on any field of a row](features/conditions-on-any-field.md)
   - [F175. Counts by group, distinct counts and a field's count](features/grouped-aggregates.md)
   - [F176. What a cluster is running, listed and stopped](features/running-operations.md)
+  - [F177. A table's largest and busiest partitions](features/hot-partitions.md)
 
 # Direction
 

@@ -397,8 +397,8 @@ fn rank(role: ColumnRole) -> u8 {
 
 /// Say what a partially typed statement may name of its table, and what it still has to
 ///
-/// Nothing is said of a statement that names no table of the schema yet, of a `LIST`, whose bucket has no field to name, or of a table a
-/// bucket generated, which no statement reaches.
+/// Nothing is said of a statement that names no table of the schema yet, of a `LIST`, whose bucket has no field to name, of a `SHOW`,
+/// which takes none, or of a table a bucket generated, which no statement reaches.
 ///
 /// # Arguments
 ///

@@ -54,6 +54,7 @@ mod link;
 pub mod messages;
 pub mod objects;
 pub mod routing;
+pub mod partitions;
 pub mod running;
 pub mod scans;
 pub mod steps;

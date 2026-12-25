@@ -2271,6 +2271,14 @@ cargo test -p shoal --test cluster_fixture -- --test-threads 6 from_another_clie
 cargo test -p shoalctl --test running
 cargo test -p tmdb-dataset --test shoalctl_running
 cargo test -p shoal --test scans a_dropped_client_closes_its_scans_connections
+# a table's largest and busiest partitions (F177): the sketch and the folds; a standalone node's, in memory, archived and restarted;
+# three members' put together, and wire 31's gate; the statement in shoalctl's menu, and its rows over a real node
+cargo test -p shoal-core --lib -- server::partitions server::shard::partitions
+cargo test -p shoal-client --lib partitions
+cargo test -p shoal --test partitions
+cargo test -p shoal --test cluster_fixture -- --test-threads 6 clusters_partitions_are_put_together tables_partitions_are_said
+cargo test -p shoalctl --test completion_statements a_show_offers
+cargo test -p tmdb-dataset --test shoalctl_partitions
 # a tablet's walk that stops at its own bound reads on in the same page (Resolved #429), its progress moved first, so a
 # later walk's refusal ends the page at the last key it covered; and an answer with no body holds its connection's place
 # until it is written (Resolved #430)

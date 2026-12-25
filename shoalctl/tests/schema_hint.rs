@@ -300,7 +300,7 @@ fn the_hint_agrees_with_the_binder() {
 #[test]
 fn what_names_no_table_has_no_hint() {
     let generated = SchemaDbClient::served().generated[0].0;
-    for query in ["", "SEL", "SELECT * FROM", "SELECT * FROM Fil", "LIST Posters", "SCAN COUNT(", "SOURCE ./a", "'", "= = ="] {
+    for query in ["", "SEL", "SELECT * FROM", "SELECT * FROM Fil", "LIST Posters", "SHOW LARGEST PARTITIONS OF Film ", "SCAN COUNT(", "SOURCE ./a", "'", "= = ="] {
         assert_eq!(schema_hint::<SchemaDbClient>(query), None, "{query}");
     }
     assert_eq!(schema_hint::<SchemaDbClient>(&format!("SELECT * FROM {generated} WHERE ")), None);

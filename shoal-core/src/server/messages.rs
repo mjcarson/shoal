@@ -603,6 +603,9 @@ where
     /// What this shard's split reads are, or a stop of one, asked by the shard an admin request reached
     /// ([F176](../../../docs/src/features/running-operations.md))
     Running(Box<crate::server::shard::running::RunningCall>),
+    /// What a table's largest or busiest partitions here are, asked by the shard an admin request reached or by
+    /// this shard's own work for one ([F177](../../../docs/src/features/hot-partitions.md))
+    Partitions(Box<crate::server::shard::partitions::PartitionsCall>),
     /// An object operation a client's connection read, with a put's bytes once they are all in
     ///
     /// Handed to the shard coordinating the connection, which checks the bucket and its grant and
@@ -1266,6 +1269,7 @@ impl<D: ShoalDatabase> ServerMsg<D> {
             ServerMsg::ScanFrame { .. } => "message:ScanFrame",
             ServerMsg::ScanServed(_) => "message:ScanServed",
             ServerMsg::Running(_) => "message:Running",
+            ServerMsg::Partitions(_) => "message:Partitions",
             ServerMsg::Query { .. } => "message:Query",
             ServerMsg::Released { .. } => "message:Released",
             ServerMsg::Gathered { .. } => "message:Gathered",
@@ -1351,6 +1355,7 @@ impl<D: ShoalDatabase> ServerMsg<D> {
             }
             // each shard is asked on a message of its own, so one that does not answer is known (F176)
             ServerMsg::Running(_) => return Err("What is running is asked of each shard by name"),
+            ServerMsg::Partitions(_) => return Err("A table's partitions are asked of each shard by name"),
             // a forward is handed to the shard that accepted it and is never broadcast
             ServerMsg::Forward { .. } => {
                 return Err("A forwarded bundle is only ever handed to the shard that accepted it")

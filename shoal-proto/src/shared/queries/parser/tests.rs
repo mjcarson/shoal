@@ -1253,6 +1253,40 @@ fn a_list_names_its_bucket_and_limit() {
     }
 }
 
+/// A `SHOW` names a table, what its partitions are ranked by, and for how long and how many, and anything else is refused
+/// where it starts ([F177](../../../../../docs/src/features/hot-partitions.md))
+#[test]
+fn a_show_names_its_table_window_and_limit() {
+    use std::time::Duration;
+    assert!(is_show("  show largest") && !is_show("SHOWN x") && !is_show("LIST Posters"));
+    let plain = ParsedShow::new("SHOW LARGEST PARTITIONS OF Movie").unwrap();
+    assert_eq!((plain.by, plain.table_name.as_str(), plain.table_span, plain.limit), (ShowBy::Largest, "Movie", (27, 32), 20));
+    // a count is for ten seconds unless it says
+    let busiest = |secs| ShowBy::Busiest { window: Duration::from_secs(secs) };
+    assert_eq!(ParsedShow::new("SHOW BUSIEST PARTITIONS OF Movie").unwrap().by, busiest(10));
+    let whole = ParsedShow::new("show busiest  partitions of Movie over 1m limit 1000 ;").unwrap();
+    assert_eq!((whole.by, whole.limit), (busiest(60), 1000));
+    for (statement, at, says) in [
+        ("SHOW", 4, "LARGEST or BUSIEST"),
+        ("SHOW TABLES", 5, "LARGEST or BUSIEST"),
+        ("SHOW LARGEST", 12, "PARTITIONS"),
+        ("SHOW LARGEST PARTITIONS Movie", 24, "Expected OF"),
+        ("SHOW LARGEST PARTITIONS OF", 26, "a table"),
+        ("SHOW LARGEST PARTITIONS OF Movie OVER 10s", 33, "only for the BUSIEST"),
+        ("SHOW BUSIEST PARTITIONS OF Movie OVER 10", 38, "from 1s to 60s"),
+        ("SHOW BUSIEST PARTITIONS OF Movie OVER 999ms", 38, "from 1s to 60s"),
+        ("SHOW BUSIEST PARTITIONS OF Movie OVER 61s", 38, "from 1s to 60s"),
+        ("SHOW BUSIEST PARTITIONS OF Movie LIMIT 5 OVER 10s", 41, "trailing"),
+        ("SHOW LARGEST PARTITIONS OF Movie LIMIT 0", 33, "from 1 to 1000"),
+        ("SHOW LARGEST PARTITIONS OF Movie LIMIT 1001", 33, "from 1 to 1000"),
+        ("SHOW LARGEST PARTITIONS OF Movie WHERE id = 1", 33, "trailing"),
+    ] {
+        let error = ParsedShow::new(statement).unwrap_err();
+        assert_eq!(error.start, at, "{statement}: {error}");
+        assert!(error.to_string().contains(says), "{statement}: {error}");
+    }
+}
+
 /// An ordered SCAN names its placement with UNDER, its bounds with FROM and TO, whole rows with ROWS and a
 /// limit, each clause a field once with `=` (F169)
 #[test]

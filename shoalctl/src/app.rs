@@ -3743,7 +3743,14 @@ where
                 rows,
                 read,
                 done,
-            } => self.handle_scan_page(tab_id, &alive, rows, read, done),
+                caution,
+            } => {
+                self.handle_scan_page(tab_id, &alive, rows, read, done);
+                // said under the rows it is of, which are those shown once a page that ends its read is in
+                if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                    tab.caution(&alive, caution);
+                }
+            }
             AppEvent::ScanTotal { tab_id, alive, folded } => self.handle_scan_total(tab_id, &alive, &folded),
             AppEvent::WatchDue { tab_id, watch } => {
                 // a tab closed since has nothing to run

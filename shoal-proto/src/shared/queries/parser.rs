@@ -197,13 +197,15 @@ mod fix;
 mod hint;
 #[cfg(feature = "shql-complete")]
 mod paint;
+mod show;
 mod write;
 
 #[cfg(test)]
 mod tests;
 
-pub use complete::{analyze, CompletionContext, Expecting, ExpectingScan, ExpectingWrite, OrderClause};
+pub use complete::{analyze, CompletionContext, Expecting, ExpectingScan, ExpectingShow, ExpectingWrite, OrderClause};
 pub use fix::{aggregated_field, nearest, offer_scan, rename, rename_column, rename_field, rename_table};
+pub use show::{is_show, read_time, ParsedShow, ShowBy};
 
 pub use write::{
     check_delete, check_insert, check_update, is_write, literal, names_filters_alone, parse_literal,

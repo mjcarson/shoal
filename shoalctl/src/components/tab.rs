@@ -20,7 +20,8 @@ use shoal::shared::identity::{BucketId, NodeId};
 use shoal::shared::placement::TABLET_COUNT;
 use shoal::shared::protocol::read::ReadLevel;
 use shoal::shared::protocol::scan::TabletSet;
-use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole, ParsedSelect, ParsedWrite, TypeValidator, WriteField};
+use shoal::shared::queries::ShqlShow;
+use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole, ParsedSelect, ParsedWrite, ShowBy, TypeValidator, WriteField};
 use shoal::traits::QuerySupport;
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -45,6 +46,7 @@ use crate::keymap::Action;
 use crate::log::LogLines;
 use crate::notices::{Finished, Outcome};
 use crate::resume::KeptTab;
+use crate::reads::read_show;
 use crate::script::{self, Halt, Script, Shown, Transcript};
 use crate::session::{Session, Set};
 use crate::tasks;
@@ -446,13 +448,24 @@ impl<S: QuerySupport> Pager<S> {
     /// * `rows` - The page's rows, or why the scan was refused
     /// * `done` - Whether the scan has ended
     async fn send(&mut self, rows: Result<Vec<Vec<String>>, Errors>, done: bool) -> bool {
+        self.send_said(rows, done, None).await
+    }
+
+    /// Send what [`Pager::send`] does, and what the rows do not say of themselves
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - The page's rows, or why the read was refused
+    /// * `done` - Whether it has ended
+    /// * `caution` - What there is to say, if there is anything
+    async fn send_said(&mut self, rows: Result<Vec<Vec<String>>, Errors>, done: bool, caution: Option<String>) -> bool {
         let rows = rows.map_err(|error| {
             self.read.refused = Some(progress::named(&error));
             format!("{error:?}")
         });
         let (tab_id, alive, read) = (self.tab_id, self.view.alive.clone(), std::mem::take(&mut self.read));
         self.posted = Instant::now();
-        self.app_tx.send(AppEvent::ScanPage { tab_id, alive, rows, read, done }).await.is_ok()
+        self.app_tx.send(AppEvent::ScanPage { tab_id, alive, rows, read, done, caution }).await.is_ok()
     }
 
     /// Show an aggregate's total in place of the one before it, false once nobody takes it
@@ -762,6 +775,25 @@ where
         Ok(running) => pager.show(running).await,
         Err(error) => drop(pager.send(Err(error), true).await),
     }
+}
+
+/// Ask every member for a table's largest or busiest partitions, for a tab
+/// ([F177](../../../docs/src/features/hot-partitions.md))
+///
+/// # Arguments
+///
+/// * `pager` - What sends them to the tab
+/// * `show` - The statement, as SHQL bound it
+async fn run_show<S>(mut pager: Pager<S>, show: ShqlShow)
+where
+    S: QuerySupport + Send + Sync + 'static,
+{
+    let session = pager.session.clone();
+    // they come whole, so the one page ends it
+    match read_show(&session, &show).await {
+        Ok((rows, caution)) => pager.send_said(Ok(rows), true, caution).await,
+        Err(error) => pager.send(Err(error), true).await,
+    };
 }
 
 /// How long a listing being browsed gathers objects for between two posts of them to its tree
@@ -1587,6 +1619,34 @@ impl<S: QuerySupport> Tab<S> {
     pub fn open_list(&mut self, list: &shoal::shared::queries::ShqlList) {
         self.open(Grid::of_listing(), format!("listing {}...", list.bucket_name), list.limit);
         self.scan.progress = Progress::of_every_tablet();
+    }
+
+    /// Start waiting for a table's largest or busiest partitions, saying how long a count of its queries takes
+    ///
+    /// # Arguments
+    ///
+    /// * `show` - The statement, as SHQL bound it
+    pub fn open_show(&mut self, show: &ShqlShow) {
+        let waiting = match show.by {
+            ShowBy::Largest => format!("sizing the partitions of {}...", show.table_name),
+            ShowBy::Busiest { window } => format!("counting the queries of {} for {window:?}...", show.table_name),
+        };
+        self.open(Grid::of_show::<S>(show), waiting, Some(show.limit.into()));
+    }
+
+    /// Say what the rows of a read do not say of themselves, for as long as they are shown
+    ///
+    /// # Arguments
+    ///
+    /// * `alive` - The read's flag, whose rows are shown unless something was being done to those before
+    /// * `caution` - What there is to say, if there is anything
+    pub(crate) fn caution(&mut self, alive: &Arc<std::sync::atomic::AtomicBool>, caution: Option<String>) {
+        if caution.is_some()
+            && self.runs(alive)
+            && let Some(grid) = &mut self.grid
+        {
+            grid.caution = caution;
+        }
     }
 
     /// Start browsing a bucket as a tree of its objects' paths
@@ -3886,7 +3946,7 @@ where
                 self.scan.task = Some(tasks::spawn(reading, self.lost_listing(app_tx)));
             }
             // rows and totals are read as they are looked at
-            read @ (Statement::List(_) | Statement::Ordered(_) | Statement::Scan(_) | Statement::Get(_)) => {
+            read @ (Statement::List(_) | Statement::Show(_) | Statement::Ordered(_) | Statement::Scan(_) | Statement::Get(_)) => {
                 let query = self.query.clone();
                 self.run_read(read, &query, session, app_tx);
                 self.begin_run(&query);
@@ -3932,6 +3992,7 @@ where
             // a SCAN is shown a page at a time
             Statement::Scan(scan) => self.open_scan(scan),
             Statement::List(list) => self.open_list(list),
+            Statement::Show(show) => self.open_show(show),
             // an ordered SCAN of a declared order, its entries or rows shown a page at a time as a scan's (F169)
             Statement::Ordered(ordered) => self.open_ordered(ordered),
             Statement::Get(get) => {
@@ -3969,6 +4030,7 @@ where
         let lost = self.lost_pages(view, app_tx);
         Some(match statement {
             Statement::List(list) => tasks::spawn(run_list::<S>(pager, list), lost),
+            Statement::Show(show) => tasks::spawn(run_show::<S>(pager, show), lost),
             Statement::Ordered(_) => tasks::spawn(run_ordered::<S>(pager, query.to_owned()), lost),
             Statement::Scan(scan) => tasks::spawn(run_scan::<S>(pager, scan), lost),
             // run it off the loop, which draws and takes keys meanwhile
@@ -4051,6 +4113,10 @@ where
             Statement::List(list) => {
                 (view.limit, view.progress) = (list.limit, Progress::of_every_tablet());
                 Some(Grid::of_listing())
+            }
+            Statement::Show(show) => {
+                view.limit = Some(show.limit.into());
+                Some(Grid::of_show::<S>(show))
             }
             Statement::Ordered(ordered) => {
                 view.limit = ordered.limit;
@@ -4712,6 +4778,7 @@ where
                         rows: Err(said),
                         read: ScanRead { refused: Some("shoalctl failed".to_owned()), ..ScanRead::default() },
                         done: true,
+                        caution: None,
                     })
                     .await;
             })

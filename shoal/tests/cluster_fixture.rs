@@ -35290,6 +35290,93 @@ async fn what_runs_is_listed_only_once_its_wire_version_is_activated() -> Result
     Ok(())
 }
 
+/// A cluster's largest and busiest partitions are said once however many members hold them, and a member that is
+/// gone is named ([F177](../../docs/src/features/hot-partitions.md))
+///
+/// Three nodes at a factor of three. One note is ten times the size of the rest and is as large as one copy of it,
+/// not as three. Its queries are every member's together: sixty reads through clients pinned to each member, and
+/// writes through a member that does not lead it, each counted once. Then a member is killed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clusters_partitions_are_put_together() -> Result<(), FixtureError> {
+    use shoal::shared::protocol::partitions::{PartitionWeight, PartitionsAsk, PartitionsBy};
+    let mut cluster = Cluster::builder()
+        .cluster(3, CoreClaim::Count(1))
+        .replication_factor(3)
+        .start()
+        .await?;
+    cluster.wait_voters(0, 3)?;
+    activate_newest(&mut cluster)?;
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    let addrs = [0, 1, 2].map(|at| cluster.node(at).endpoints.client.to_string());
+    let keys: Vec<u64> = (0..100).collect();
+    write_notes_batch(&addrs[0], &keys, &"n".repeat(500)).await?;
+    write_note(&addrs[0], 42, &"n".repeat(5000)).await.map_err(ok)?;
+    wait_digests_equal(&mut cluster, &[0, 1, 2], "Note", Duration::from_secs(30))?;
+    let client = std::sync::Arc::new(routed(&addrs[1]).await?);
+    let ask = |by| PartitionsAsk { table: shoal::shared::identity::TableId::of("Note"), by, limit: 5 };
+    let sized = client.partitions(ask(PartitionsBy::Bytes { within_ms: 10_000 })).await.map_err(ok)?;
+    assert!(sized.unreached.is_empty() && sized.silent_shards.is_empty() && sized.tablets_left.is_empty(), "{sized:?}");
+    assert_eq!(sized.rows[0].key.as_deref(), Some(&["42".to_owned()][..]), "{sized:?}");
+    let (largest, next) = (sized.rows[0].weight.rank(), sized.rows[1].weight.rank());
+    // one copy of it, where three would be fifteen thousand
+    assert!((5000..10_000).contains(&largest) && largest > 4 * next, "{sized:?}");
+    let counting = {
+        let client = client.clone();
+        tokio::spawn(async move { client.partitions(ask(PartitionsBy::Queries { window_ms: 5000 })).await })
+    };
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    for addr in &addrs {
+        let pinned = pinned(addr).await.map_err(ok)?;
+        for _ in 0..20 {
+            pinned.send_one(NoteGet::new(vec![7])).await.map_err(ok)?;
+        }
+        // two members of the three do not lead the note's group, and send these on to the one that does
+        for _ in 0..5 {
+            pinned.send_one(Note { key: 7, text: "again".to_owned() }).await.map_err(ok)?;
+        }
+    }
+    let busy = counting.await.expect("the count's task").map_err(ok)?;
+    assert_eq!(busy.rows[0].key.as_deref(), Some(&["7".to_owned()][..]), "{busy:?}");
+    assert_eq!(busy.rows[0].weight, PartitionWeight::Queries { reads: 60, writes: 15 }, "{busy:?}");
+    // a member that is gone is named, and the others' copies answer for its
+    cluster.kill(2)?;
+    let left = client.partitions(ask(PartitionsBy::Bytes { within_ms: 5000 })).await.map_err(ok)?;
+    assert_eq!((left.unreached.len(), left.rows[0].weight.rank()), (1, largest), "{left:?}");
+    Ok(())
+}
+
+/// A cluster is not asked for a table's partitions before the wire version that answers it is activated, since a
+/// member built before would end the connection ([F177](../../docs/src/features/hot-partitions.md))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tables_partitions_are_said_only_once_their_wire_version_is_activated() -> Result<(), FixtureError> {
+    use shoal::shared::protocol::error::ErrorCode;
+    use shoal::shared::protocol::partitions::{PartitionsAsk, PartitionsBy};
+    use shoal::shared::protocol::PARTITIONS_WIRE_VERSION;
+    let mut cluster = Cluster::builder().cluster(1, CoreClaim::Count(1)).start().await?;
+    cluster.wait_voters(0, 1)?;
+    let addr = cluster.node(0).endpoints.client.to_string();
+    let ok = |error: shoal::Errors| FixtureError::NotReady(format!("{error:?}"));
+    write_note(&addr, 1, "kept").await.map_err(ok)?;
+    let below = PARTITIONS_WIRE_VERSION - 1;
+    let activated = cluster.node_mut(0).command(&format!("ACTIVATE {below}"))?;
+    assert!(activated["ok"]["version"].is_number(), "{activated}");
+    wait_activated(&mut cluster, 0, below, Duration::from_secs(30))?;
+    let client = routed(&addr).await?;
+    let ask = PartitionsAsk {
+        table: shoal::shared::identity::TableId::of("Note"),
+        by: PartitionsBy::Bytes { within_ms: 5000 },
+        limit: 5,
+    };
+    let refused = client.partitions(ask).await;
+    assert!(matches!(&refused, Err(shoal::Errors::Server { code: ErrorCode::WireVersion, .. })), "{refused:?}");
+    // the client goes on
+    let (notes, _, _) = scan_notes(client.scan(cluster::schema::NoteScan::new())).await?;
+    assert_eq!(notes.len(), 1);
+    activate_newest(&mut cluster)?;
+    assert_eq!(client.partitions(ask).await.map_err(ok)?.rows.len(), 1);
+    Ok(())
+}
+
 /// A cluster answers no aggregate before its aggregates' wire version is activated, though it answers
 /// scans of rows, and answers one once it is (F156)
 ///

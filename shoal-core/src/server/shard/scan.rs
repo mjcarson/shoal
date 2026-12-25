@@ -3865,6 +3865,54 @@ where
             rkyv::rancor::Strategy<rkyv::de::Pool, rkyv::rancor::Error>,
         >,
 {
+    /// Whether a connection may read a table whole, and by what name not: the table and its name
+    ///
+    /// A table this schema lacks, a bucket's generated table, whoever asks, a table not committed, and a principal
+    /// without `scan` on it, in that order.
+    ///
+    /// # Arguments
+    ///
+    /// * `client` - The connection
+    /// * `table_id` - The table
+    pub(super) fn judge_table(&self, client: Uuid, table_id: TableId) -> Result<(D::TableNames, &'static str), (ErrorCode, String)> {
+        let Some(table) = D::table_of_id(table_id) else {
+            return Err((
+                ErrorCode::UnknownOperation,
+                format!("this schema has no table with the identity {table_id}"),
+            ));
+        };
+        let position = table.position();
+        let name = <D::ClientType as QuerySupport>::table_names()
+            .get(position)
+            .copied()
+            .unwrap_or("?");
+        // a bucket's generated table is reached only through its listing, whoever asks (F79)
+        if let Some(bucket) = table.bucket() {
+            return Err((
+                ErrorCode::GeneratedTable,
+                format!("{name} is generated for bucket {bucket}, and no client scans it"),
+            ));
+        }
+        if self.uncommitted.get(position).copied().unwrap_or(false) {
+            return Err((
+                ErrorCode::UncommittedTable,
+                format!("{name} is not in the cluster's committed schema yet"),
+            ));
+        }
+        // a scan reads a table whole, which reading its rows by key never grants
+        if let Some(access) = self.restricted_access(client) {
+            let held = access.on(position);
+            if !held.contains(Privileges::SCAN) {
+                let principal = self.principals.get(&client).cloned().unwrap_or_default();
+                return Err((
+                    ErrorCode::Unauthorized,
+                    format!("{principal} may not scan {name}: it holds {held} on it"),
+                ));
+            }
+        }
+        Ok((table, name))
+    }
+
     /// Whether this node answers a page a connection sent, and by what name if not
     ///
     /// In the order a page is refused in: tablets cut otherwise, and a listing that asks for more
@@ -3910,41 +3958,7 @@ where
             return self.judge_ordered(client, page);
         }
         let table_id = TableId(page.target);
-        let Some(table) = D::table_of_id(table_id) else {
-            return Err((
-                ErrorCode::UnknownOperation,
-                format!("this schema has no table with the identity {table_id}"),
-            ));
-        };
-        let position = table.position();
-        let name = <D::ClientType as QuerySupport>::table_names()
-            .get(position)
-            .copied()
-            .unwrap_or("?");
-        // a bucket's generated table is reached only through its listing, whoever asks (F79)
-        if let Some(bucket) = table.bucket() {
-            return Err((
-                ErrorCode::GeneratedTable,
-                format!("{name} is generated for bucket {bucket}, and no client scans it"),
-            ));
-        }
-        if self.uncommitted.get(position).copied().unwrap_or(false) {
-            return Err((
-                ErrorCode::UncommittedTable,
-                format!("{name} is not in the cluster's committed schema yet"),
-            ));
-        }
-        // a scan reads a table whole, which reading its rows by key never grants
-        if let Some(access) = self.restricted_access(client) {
-            let held = access.on(position);
-            if !held.contains(Privileges::SCAN) {
-                let principal = self.principals.get(&client).cloned().unwrap_or_default();
-                return Err((
-                    ErrorCode::Unauthorized,
-                    format!("{principal} may not scan {name}: it holds {held} on it"),
-                ));
-            }
-        }
+        let (table, name) = self.judge_table(client, table_id)?;
         // the client's build of the table is the node's
         if <D::ClientType as QuerySupport>::table_fingerprint_of(table_id) != Some(page.fingerprint) {
             return Err((

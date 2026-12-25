@@ -34,6 +34,7 @@ use crate::server::tables::walk::{
     aligned, encode_batch, Captured, EncodeBatch, EncodeFit, EncodeTook, Folded, Look, PendingWalk, StepCopy,
     StepSerializer, WalkBounds, WalkPart,
 };
+use crate::server::tables::sizes::{self, ResidentKey, ResidentSize};
 use crate::server::tables::ResidentPartitions;
 use crate::server::tables::persistent::{
     adjust_memory_usage, open, read_not_asked, refuse, shed, storage_write, unreadable, ApplyStep,
@@ -57,7 +58,7 @@ use crate::shared::queries::{
 };
 use crate::shared::responses::{Response, ResponseAction, ResponseError};
 use crate::shared::traits::{
-    RkyvSupport, ShoalProjection, ShoalTableSupport, ShoalUnsortedTable, TableNameSupport,
+    RkyvSupport, ShoalProjection, ShoalTableSupport, ShoalUnsortedTable, TableNameSupport, TableRowFormat,
 };
 
 /// Decode one part of a committed command, or the refusal its apply answers with when it does not decode
@@ -3518,6 +3519,56 @@ where
         crate::server::tables::walk::TabletCounts {
             resident: self.partitions.tablet_map(tablet).map_or(0, |map| map.len()),
             archived: self.storage.archive_tablet_partitions(tablet),
+        }
+    }
+
+    /// What this table holds in memory of each partition of a tablet, and how it lies over the archives
+    /// ([F177](../../../../docs/src/features/hot-partitions.md))
+    ///
+    /// A step of the loop over one tablet's resident partitions, each sized from the count it keeps.
+    ///
+    /// # Arguments
+    ///
+    /// * `tablet` - The tablet
+    #[must_use]
+    pub fn resident_sizes(&self, tablet: u16) -> HashMap<u64, ResidentSize> {
+        let held = self.partitions.tablet_map(tablet).into_iter().flatten();
+        held.map(|(id, entry)| {
+            // an unsorted partition is one row, so what is in memory is all of it
+            let live = match entry {
+                MaybeLoaded::Loaded { partition, .. } => matches!(partition.row, MaybeRow::Row(_)),
+                MaybeLoaded::Accessible(read) => matches!(read.archived().row, ArchivedMaybeRow::Row(_)),
+            };
+            (*id, if live { ResidentSize::Whole(entry.size() as u64) } else { ResidentSize::Deleted })
+        })
+        .collect()
+    }
+
+    /// The key of a partition as this table's memory has it (F177)
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The partition
+    ///
+    /// # Errors
+    ///
+    /// Fails if a row of it cannot be archived.
+    pub fn resident_key(&self, id: u64) -> Result<ResidentKey, ServerError>
+    where
+        <R as Archive>::Archived: TableRowFormat,
+    {
+        let Some(entry) = self.partitions.get(&id) else {
+            return Ok(ResidentKey::Archived);
+        };
+        match entry {
+            MaybeLoaded::Loaded { partition, .. } => match &partition.row {
+                MaybeRow::Row(row) => sizes::key_of(row).map(ResidentKey::Named),
+                MaybeRow::Tombstone => Ok(ResidentKey::Deleted),
+            },
+            MaybeLoaded::Accessible(read) => Ok(match &read.archived().row {
+                ArchivedMaybeRow::Row(row) => ResidentKey::Named(row.values_of(&sizes::key_fields::<R>())),
+                ArchivedMaybeRow::Tombstone => ResidentKey::Deleted,
+            }),
         }
     }
 

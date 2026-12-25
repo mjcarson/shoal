@@ -194,6 +194,21 @@ fn a_list_offers_buckets_and_no_table() {
     assert!(asked("SCAN Post").is_empty());
 }
 
+/// A SHOW offers what it may rank by and the schema's tables, and a window to the busiest alone
+#[test]
+fn a_show_offers_its_rankings_and_tables() {
+    assert_eq!(asked("SHOW "), ["LARGEST", "BUSIEST"]);
+    assert_eq!(asked("show b"), ["busiest"]);
+    assert_eq!(asked("SHOW LARGEST "), ["PARTITIONS"]);
+    assert_eq!(asked("SHOW LARGEST PARTITIONS "), ["OF"]);
+    // no table a bucket generated is among them, as a scan has none
+    assert_eq!(asked("SHOW LARGEST PARTITIONS OF "), ["Film", "Review", "Reading"]);
+    assert_eq!(asked("SHOW LARGEST PARTITIONS OF Film "), ["LIMIT"]);
+    assert_eq!(asked("SHOW BUSIEST PARTITIONS OF Film "), ["OVER", "LIMIT"]);
+    assert_eq!(asked("SHOW BUSIEST PARTITIONS OF Film OVER 5s "), ["LIMIT"]);
+    assert!(asked("SHOW BUSIEST PARTITIONS OF Film OVER 5s LIMIT 3 ").is_empty());
+}
+
 /// An UNDER offers the fields that place a table's rows, and a FROM and a TO those that order them
 #[test]
 fn an_ordered_scan_offers_placement_then_order_fields() {
@@ -226,6 +241,8 @@ const TOKENS: &[&[&str]] = &[
     ],
     &["SCAN", "Reading", "UNDER", "sensor", "=", "7", "TO", "day", "=", "1", ",", "minute", "=", "0", "ROWS"],
     &["LIST", "Posters", "LIMIT", "100"],
+    &["SHOW", "LARGEST", "PARTITIONS", "OF", "Film", "LIMIT", "5"],
+    &["SHOW", "BUSIEST", "PARTITIONS", "OF", "Review", "OVER", "5s", "LIMIT", "5"],
     &["SELECT", "*", "FROM", "Film", "WHERE", "id", "=", "1", "AND", "title", "=", "'a'", "LIMIT", "3"],
     &["DELETE", "FROM", "Film", "WHERE", "id", "=", "1", "IF", "watched", "=", "true", "AND", "title", "=", "'a'"],
 ];
@@ -271,6 +288,8 @@ fn a_statement_that_runs_keeps_the_menu_shut() {
         "SCAN Reading UNDER sensor = 7",
         "SCAN Reading UNDER sensor = 7 ROWS",
         "LIST Posters",
+        "SHOW LARGEST PARTITIONS OF Film",
+        "SHOW BUSIEST PARTITIONS OF Film OVER 5s",
         "SELECT * FROM Film WHERE id = 1",
         "SELECT * FROM Film WHERE id = 1 AND watched = true",
         "DELETE FROM Film WHERE id = 1 IF watched = true",

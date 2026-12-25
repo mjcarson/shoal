@@ -4,11 +4,12 @@
 //! row, so they share what is here: each page is handed to a [`RowSink`], and the next is asked for only once it was taken.
 
 use rkyv::Archive;
+use shoal::client::partitions::ClusterPartitions;
 use shoal::client::scans::{PageFacts, Scan};
 use shoal::client::Errors;
 use shoal::shared::aggregates::Partial;
 use shoal::shared::groups::Groups;
-use shoal::shared::queries::{ShqlAggregate, ShqlScan};
+use shoal::shared::queries::{ShqlAggregate, ShqlScan, ShqlShow};
 use shoal::traits::QuerySupport;
 
 use crate::components::{Statement, refusal, written_key};
@@ -35,6 +36,67 @@ pub(crate) trait RowSink: Send {
     ///
     /// * `facts` - What it was
     fn read(&mut self, _facts: &PageFacts) {}
+
+    /// Hear what the rows do not say of themselves, such as a member that did not answer
+    ///
+    /// # Arguments
+    ///
+    /// * `said` - What there is to say
+    fn caution(&mut self, _said: &str) {}
+}
+
+/// The most identities of partitions with no key that are said
+const UNNAMED_SAID: usize = 3;
+
+/// Read a table's largest or busiest partitions, as rows and what there is to say of them all
+///
+/// # Arguments
+///
+/// * `session` - What to read through, and how
+/// * `show` - The statement
+///
+/// # Errors
+///
+/// What it was refused as.
+pub(crate) async fn read_show<S>(session: &Session<S>, show: &ShqlShow) -> Result<(Vec<Vec<String>>, Option<String>), Errors>
+where
+    S: QuerySupport + Send + Sync + 'static,
+{
+    let found = session.show(show).await?;
+    let rows = found.rows.iter().map(|row| show.row(row, found.window_ms)).collect();
+    Ok((rows, cautions(&found)))
+}
+
+/// What there is to say of partitions beside their rows, if there is anything: what was not read, not counted or
+/// not named
+///
+/// # Arguments
+///
+/// * `found` - The partitions
+fn cautions(found: &ClusterPartitions) -> Option<String> {
+    let mut said = Vec::new();
+    // what is missing altogether first, since it may hide the largest
+    for (node, why) in &found.unreached {
+        said.push(format!("{node} did not answer: {why}"));
+    }
+    if !found.silent_shards.is_empty() {
+        let shards: Vec<String> = found.silent_shards.iter().map(|(node, shard)| format!("{shard} of {node}")).collect();
+        said.push(format!("no answer in time from shard {}", shards.join(", ")));
+    }
+    for (node, left) in &found.tablets_left {
+        said.push(format!("{node} ran out of time with {left} tablets to go: SET DEADLINE gives it longer"));
+    }
+    if found.undercount > 0 {
+        said.push(format!("a partition may have {} more queries than are shown", found.undercount));
+    }
+    // a row with no key is known by its identity alone, which its cells do not say
+    let unnamed: Vec<u64> = found.rows.iter().filter(|row| row.key.is_none()).map(|row| row.id).collect();
+    if !unnamed.is_empty() {
+        let ids: Vec<String> = unnamed.iter().take(UNNAMED_SAID).map(|id| format!("{id:016x}")).collect();
+        let more = if unnamed.len() > UNNAMED_SAID { ", ..." } else { "" };
+        said.push(format!("{} with no key hold no row: {}{more}", unnamed.len(), ids.join(", ")));
+    }
+    (!said.is_empty()).then(|| said.join("; "))
 }
 
 /// Hand every page of a scan to a sink
@@ -97,7 +159,7 @@ where
     sink.rows(&rows).await
 }
 
-/// Read a `SCAN`, an ordered `SCAN` or a `LIST` to its end, a page taken before the next is asked for
+/// Read a `SCAN`, an ordered `SCAN` or a `LIST` to its end, a page taken before the next is asked for, or a `SHOW`
 ///
 /// # Arguments
 ///
@@ -119,6 +181,15 @@ where
             Some(aggregate) => total(session, scan, &aggregate, sink).await,
             None => pages(session.scan(|shoal| shoal.scan_shql(scan)).map_err(said)?.start().await.map_err(said)?, sink).await,
         },
+        // it is answered whole, and what its rows do not say is told apart from them
+        Statement::Show(show) => {
+            let (rows, caution) = read_show(session, &show).await.map_err(said)?;
+            sink.rows(&rows).await?;
+            if let Some(caution) = caution {
+                sink.caution(&caution);
+            }
+            Ok(())
+        }
         Statement::List(list) => pages(session.scan(|shoal| shoal.list_shql(list)).map_err(said)?.start().await.map_err(said)?, sink).await,
         Statement::Ordered(ordered) => {
             let mut running = session.ordered(|shoal| shoal.ordered_shql(ordered)).map_err(said)?.start().await.map_err(said)?;

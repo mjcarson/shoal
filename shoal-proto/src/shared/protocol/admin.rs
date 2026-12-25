@@ -235,6 +235,13 @@ pub enum AdminKind {
         /// What to stop
         target: super::running::RunningId,
     },
+    /// A table's largest partitions on the node asked, or those most of the queries it serves name
+    /// ([F177](../../../../docs/src/features/hot-partitions.md))
+    ///
+    /// Answered with a [`PartitionsAnswer`](super::partitions::PartitionsAnswer) by the shard the request
+    /// reached, on a standalone node too, to whoever may scan the table, since it names their keys. Nothing is
+    /// counted before it is asked, and nothing is committed.
+    Partitions(super::partitions::PartitionsAsk),
     /// Suspend or resume the grace a down member is removed after
     Maintenance {
         /// The member
@@ -719,6 +726,7 @@ impl AdminKind {
             AdminKind::ResolveStripe { .. } => "resolve_stripe",
             AdminKind::Running => "running",
             AdminKind::Stop { .. } => "stop",
+            AdminKind::Partitions(_) => "partitions",
         }
     }
 }

@@ -328,6 +328,7 @@ before it reads as not describing the current code. No capture was taken for it.
 
 ## Related
 
+- [F177. A table's largest and busiest partitions](hot-partitions.md), which names what makes a tablet's figures what they are
 - [F46](capacity-rebalancing.md): its capacity reports are the path the figures ride, and its
   plans are what `PlanProgress` follows.
 - [F45](replica-migration.md): its `MoveStats` hold the timings.

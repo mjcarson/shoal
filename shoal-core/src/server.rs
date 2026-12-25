@@ -40,6 +40,7 @@ pub mod loop_profile;
 pub mod meta;
 pub mod node;
 pub mod objects;
+pub mod partitions;
 pub mod peer;
 pub mod recover;
 pub mod rehome;

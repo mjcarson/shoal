@@ -8,6 +8,7 @@ mod condition;
 pub mod parser;
 pub mod ordered;
 pub mod scan;
+mod show;
 mod sorted;
 mod unsorted;
 
@@ -18,6 +19,7 @@ use super::traits::{QuerySupport, RkyvSupport};
 pub use condition::*;
 pub use ordered::{shql_ordered_entries, shql_ordered_rows, OrderedScan, ShqlOrdered};
 pub use scan::{shql_rows, AggregateColumn, ScanSpec, ShqlAggregate, ShqlList, ShqlScan, TableScan};
+pub use show::ShqlShow;
 pub use sorted::*;
 pub use unsorted::*;
 

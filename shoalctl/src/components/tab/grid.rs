@@ -22,8 +22,8 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 use shoal::serde_json::Value;
-use shoal::shared::queries::{AggregateColumn, ShqlList, ShqlScan};
-use shoal::shared::queries::parser::{self, ColumnInfo, FieldInfo, FieldRole};
+use shoal::shared::queries::{AggregateColumn, ShqlList, ShqlScan, ShqlShow};
+use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole, FieldInfo, FieldRole};
 use shoal::traits::QuerySupport;
 use std::collections::VecDeque;
 use std::ops::RangeInclusive;
@@ -367,6 +367,8 @@ pub struct Grid {
     pub editor: Option<CellEditor>,
     /// What is said under the rows in place of how many there are, if anything is
     pub note: Option<Note>,
+    /// What the rows do not say of themselves, such as a member that did not answer, said for as long as they are shown
+    pub caution: Option<String>,
 }
 
 impl Grid {
@@ -423,6 +425,7 @@ impl Grid {
             deletes: Deletes::default(),
             editor: None,
             note: None,
+            caution: None,
         }
     }
 
@@ -569,6 +572,25 @@ impl Grid {
         }
     }
 
+    /// A grid of a table's largest or busiest partitions, each under its key and with no row to edit or delete
+    /// ([F177](../../../../docs/src/features/hot-partitions.md))
+    ///
+    /// It is named for its table, so a partition is opened from its row as it is from one of the table's.
+    ///
+    /// # Arguments
+    ///
+    /// * `show` - The statement, as SHQL bound it
+    #[must_use]
+    pub fn of_show<S: QuerySupport>(show: &ShqlShow) -> Self {
+        // the key's fields are written as a row writes them, and the figures are bare numbers
+        let keys = show.keys.iter().map(|key| Column::new(*key, Written::Debug));
+        let figures = show.figures().iter().map(|figure| Column::new(*figure, Written::Number));
+        // a field of the table's may be called what a figure is, so its key's alone describe a column
+        let described = S::table_columns(show.table_name)
+            .map(|columns| columns.into_iter().filter(|column| column.has_role(ColumnRole::Partition)).collect());
+        Self::new(keys.chain(figures).collect(), None).named(show.table_name).described(described)
+    }
+
     /// A grid of rows of a table the schema describes, named for it
     ///
     /// # Arguments
@@ -583,9 +605,10 @@ impl Grid {
     /// The columns, as what writes rows takes them, each with what judges its values where it is a table's field
     #[must_use]
     pub fn fields<S: QuerySupport>(&self) -> Vec<Field> {
-        let judge = |name: &str| S::table_field_validator(self.table.as_deref()?, name);
+        // a figure beside a table's fields is none of them, whatever it is called
+        let judge = |it: &Column| S::table_field_validator(self.table.as_deref().filter(|_| it.written == Written::Debug)?, &it.name);
         let columns = self.columns.iter();
-        columns.map(|it| Field { name: it.name.clone(), written: it.written, validator: judge(&it.name) }).collect()
+        columns.map(|it| Field { name: it.name.clone(), written: it.written, validator: judge(it) }).collect()
     }
 
     /// Hold at most [`SCAN_VIEW_ROWS`] rows, letting the earliest go
@@ -693,6 +716,7 @@ impl Grid {
         }
         (self.rows, self.dropped, self.groups) = (new.rows, new.dropped, new.groups);
         (self.cost, self.limit, self.answered) = (new.cost, new.limit, Instant::now());
+        self.caution = new.caution;
         // a delete that landed was of a row by the number it had then
         self.deletes = Deletes::default();
         let place = self.cursor.row.min(self.last()).max(self.first());
@@ -2143,6 +2167,11 @@ impl Grid {
             line.push_span(Span::styled(BETWEEN, theme.fg(Role::Muted)));
         } else if let Some(gone) = self.changes.as_ref().and_then(Changes::gone) {
             line.push_span(Span::styled(gone, changed(theme)));
+            line.push_span(Span::styled(BETWEEN, theme.fg(Role::Muted)));
+        }
+        // what the rows leave out may be what they were asked for
+        if let Some(caution) = &self.caution {
+            line.push_span(Span::styled(caution.clone(), theme.fg(Role::Warning)));
             line.push_span(Span::styled(BETWEEN, theme.fg(Role::Muted)));
         }
         // and that the order is this screen's goes before all of it, so that no pane is too narrow to say so

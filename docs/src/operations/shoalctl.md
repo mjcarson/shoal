@@ -1323,7 +1323,7 @@ when there is no room. Matching is fuzzy and smart-cased, so `mov` finds `Movie`
 suggestion is also shown dimmed after the cursor.
 
 Unlike helix there is no trigger length: the menu opens wherever the grammar knows what could
-come next, including with nothing typed at all. A brand new query box already shows `SELECT`, with `SCAN`, `LIST`, `INSERT`, `UPDATE` and `DELETE` under it.
+come next, including with nothing typed at all. A brand new query box already shows `SELECT`, with `SCAN`, `LIST`, `SHOW`, `INSERT`, `UPDATE` and `DELETE` under it.
 That works because every position that allows something *unbounded* — the count after `LIMIT`,
 the value of a numeric field, the body of a string — offers nothing, so an empty list ~~is the
 only gate the menu needs~~ keeps it shut.
@@ -1337,7 +1337,7 @@ What is offered depends on where the cursor sits in the grammar:
 
 | Position | Suggestions |
 | --- | --- |
-| Start of a query | `SELECT`, `SCAN`, `LIST`, `INSERT`, `UPDATE` and `DELETE`, and nothing once it is a [`SET`](#how-a-session-reads); after `SELECT`, `*` and every projection in the database, then `FROM` |
+| Start of a query | `SELECT`, `SCAN`, `LIST`, `SHOW`, `INSERT`, `UPDATE` and `DELETE`, and nothing once it is a [`SET`](#how-a-session-reads); after `SELECT`, `*` and every projection in the database, then `FROM` |
 | After `FROM` | Every table in the schema |
 | After a table | `WHERE`, then its fields |
 | After `WHERE`, `AND`, or `OR` | The table's fields, partition keys first, annotated with role and type |
@@ -1363,6 +1363,7 @@ What is offered depends on where the cursor sits in the grammar:
 | After `UNDER` | The table's placement fields not yet named, then `FROM`, `TO`, `ROWS` and `LIMIT` |
 | After `FROM` and `TO` of an ordered scan | Its order fields not yet named |
 | After `LIST` | The schema's buckets and no table, then `LIMIT` |
+| After `SHOW` | `LARGEST` and `BUSIEST`, then `PARTITIONS`, `OF` and every table; after the table `LIMIT`, and `OVER` for the busiest |
 
 Which fields can be a key, and which tables an aggregate fits, is asked of the binder with a short statement of its own, so the menu cannot drift from it. What
 follows `EXPLAIN`, `WATCH` or `SOURCE` is not completed.
@@ -1397,7 +1398,7 @@ is why what is needed comes first.
 - **A field is needed until it has a value**, not only a name. A partition key given a range is still needed, since a partition is found by its exact key.
 - **Each field is named once**, under all its roles that matter in the statement, and muted once the query names it. `?` after a type says it may be null.
 - Fields that do not fit are left out from the end, and `+3` says three were. Past three needs the rest are counted the same way.
-- An `EXPLAIN` or a `WATCH` is hinted by the statement it is of. A `LIST`, a `SOURCE`, a `SET`, an import and an operation in the cluster tab have no hint.
+- An `EXPLAIN` or a `WATCH` is hinted by the statement it is of. A `LIST`, a `SHOW`, a `SOURCE`, a `SET`, an import and an operation in the cluster tab have no hint.
 - `GROUP BY` and `COUNT(<field>)` take fields of any role, or of none, that the line does not name.
 
 ### The query in colour
@@ -1848,7 +1849,7 @@ alignment on wide characters.~~ The rows are drawn in a grid of cells since 2026
 
 ### The grid
 
-An answer's rows, whether a `SELECT`'s, a `SCAN`'s, an aggregate's or a limited `LIST`'s, are cells under a
+An answer's rows, whether a `SELECT`'s, a `SCAN`'s, an aggregate's, a `SHOW`'s or a limited `LIST`'s, are cells under a
 cursor ([`Grid`](code:shoalctl/src/components/tab/grid.rs::Grid), `shoalctl/src/components/tab/grid.rs`). Text, which is a cluster tab's frames and an
 answer with no rows in it, is still scrolled by its lines.
 
@@ -1871,7 +1872,7 @@ answer with no rows in it, is still scrolled by its lines.
 - **A column is at most 40 wide** ([`COLUMN_CAP`](code:shoalctl/src/components/tab/grid.rs::COLUMN_CAP)), and a wider value is cut with an ellipsis. The whole
   value is still held, ~~and nothing shows it yet~~ and [a key shows the row whole](#a-row-shown-whole) since 2026-12-23.
 - **A row knows its key**: the values of its partition and sort fields, or an object's path. A
-  projection that leaves one out has no key, and neither has an aggregate.
+  projection that leaves one out has no key, and neither has an aggregate or a [`SHOW`](#a-tables-largest-and-busiest-partitions).
 - **An edit is drawn over its cell**, yellow while it is staged and red once refused, and the line under the rows counts them
   beside the rows ([Editing a cell](#editing-a-cell)). The values the rows arrived as are kept under them.
 - **A row that was deleted is struck through**, and one whose delete was refused is red ([Inserting and deleting
@@ -2106,7 +2107,7 @@ Matching 10,000 rows with 10,000, which each page of a scan compared does again,
 
 ### Watching a query
 
-`WATCH 5s <SELECT, SCAN or LIST>` runs a query, then again every 5 seconds, and marks what changed since 2026-12-24
+`WATCH 5s <SELECT, SCAN, LIST or SHOW>` runs a query, then again every 5 seconds, and marks what changed since 2026-12-24
 ([`Watch`](code:shoalctl/src/components/tab/watching.rs::Watch)). It is shoalctl's own statement and never reaches a node. The interval is written as a
 deadline is, `500ms`, `5s` or `2m`, is 2s if left out, and is 100ms at least. **`W` (plain `Space W`) watches the query the rows shown answer, every 2s**, and
 stops a watch:
@@ -2239,6 +2240,36 @@ distinct counts. The figures measure nothing.
   drawn `~1234`.
 - **A field with a value a row takes this terminal's memory for every one**, since the client holds every group. No key writes a
   `GROUP BY` yet ([todos](../appendix/todos.md#a-shoalctl-key-that-groups-by-a-column)).
+
+### A table's largest and busiest partitions
+
+Since 2026-12-25 two statements say which partitions make a node fuller or busier than the rest ([F177](../features/hot-partitions.md)):
+
+```text
+┌ Query ───────────────────────────────────────────────────────┐
+│SHOW BUSIEST PARTITIONS OF MovieRelease OVER 5s LIMIT 3       │
+└──────────────────────────────────────────────────────────────┘
+┌Results───────────────────────────────────────────────────────┐
+│# │ year │ month │  id │ queries │ reads │ writes │ per_second│
+│1 │ 2007 │     6 │  77 │     462 │   356 │    106 │       92.4│
+│2 │ 2000 │    11 │  70 │       4 │     4 │      0 │        0.8│
+│3 │ 2003 │     2 │ 193 │       4 │     4 │      0 │        0.8│
+│3 rows, its LIMIT was reached                                 │
+└──────────────────────────────────────────────────────────────┘
+```
+
+- **`SHOW LARGEST PARTITIONS OF <table>`** ranks them by the bytes of one copy. No row is read but those that name the partitions shown.
+- **`SHOW BUSIEST PARTITIONS OF <table> OVER 10s`** counts the queries that name each from when it is run, so it answers once that time is up. Nothing
+  from before is known, and scans are not counted.
+- 20 are shown unless a `LIMIT` says otherwise, 1,000 at most.
+- **`f p` opens the partition under the cursor** as [its `SELECT`](#from-a-value-to-a-query). The rows are sorted, copied and exported as any others are, and
+  written by [a script](#running-a-script). They are no rows of the table, so none can be edited or deleted here.
+- **What is missing is said under the rows**, and on stderr by a script: a member or a shard that did not answer, tablets there was no time for, how many more
+  queries a partition may have had, and the partitions whose key is `NULL` as they hold no row, by their identities.
+- A pass over the partitions has 60 seconds, or the session's [deadline](#how-a-session-reads).
+- **It asks every member**, so a session pinned to one by `SET NODE` is refused. It needs `scan` on the table, and a cluster at wire 31.
+- [Watched](#watching-a-query), its rows are matched whole, since their figures are no key: one whose figures moved is a new row.
+- `Ctrl-c` stops waiting. The nodes go on until the time is up, and count for four at once at most.
 
 ### A selected column's summary
 

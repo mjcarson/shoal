@@ -4162,6 +4162,17 @@ on, so it is wanted on any field, as a write's [condition](../features/condition
 Left out of [F175](../features/grouped-aggregates.md), which refuses a second field by name. A key would be a run of values and the
 ask would name each field. Its 80 bytes have no room for more than one, so it takes a wire of its own.
 
+## What `SHOW LARGEST` and `SHOW BUSIEST PARTITIONS` leave out
+
+Left out of [F177](../features/hot-partitions.md) (2026-12-25), none of it asked for yet:
+
+- **Listed and stopped.** A pass or a count is not among [what a cluster is running](../features/running-operations.md), so another client cannot stop one, and one
+  its own client gave up on goes on until its time is up.
+- **History.** Queries are counted from the ask on. A count kept always would be paid for by every query, which the user chose against.
+- **Scans.** A scan names no partition, so it is in no count. The tablets it reads are in the [figures](../features/cluster-stats.md).
+- **Rows and records.** A partition's rows, and the records its chain is of, are in the map beside its bytes, and no column says them.
+- **A key for its rows.** A watched `SHOW` matches whole rows, since a grid's key is also what an edit names.
+
 ## A shoalctl key that groups by a column
 
 A key on a grid's cell that writes `SCAN COUNT(*) FROM <table> GROUP BY <the cursor's field>` and runs it, as

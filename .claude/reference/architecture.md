@@ -763,6 +763,13 @@ go through `shoal`.**
   acknowledgement; **the write relay writes the answers of a bundle someone else stopped** (`CancelBoard::was_stopped`, asked only of
   one already covered) and drops those of one its client cancelled; a write is never stopped. `viewer_of` alone says who sees
   what. Both of the board's tables are bounded, and a scan past the bound runs unlisted, never refused. Wire 30
+- Since [F177](docs/src/features/hot-partitions.md) `Shoal::partitions` and `show_shql` name a table's largest partitions, or those its
+  queries name most: `AdminKind::Partitions`, answered by the member asked and sent to a cluster only once wire 31 is activated
+  (`PARTITIONS_WIRE_VERSION`). Every shard is asked by a `ServerMsg::Partitions` (`shard/partitions.rs`). **The largest** are a pass on a
+  task: a tablet's resident sizes from the loop, laid over its chains' bytes from the archive map (`tables/sizes.rs`), at the
+  scans' pace. **The busiest** are counted in `Shard::handle_query` alone, since a parked query runs again past it, in a sketch of
+  4,096 (`server/partitions.rs`), **and only while somebody asks**: the list of counts is empty otherwise. The winners alone have a
+  record read, for their key. `judge_table` says who may read a table whole, for a scan and this. Wire 31
 - Since [F158](docs/src/features/bucket-listing-on-the-shard.md) a cluster lists a bucket only once wire 21 is activated
   (`LISTING_WIRE_VERSION`), a standalone node always. A listing is a scan page of kind 2: **its target is the bucket's
   `BucketId`, never its generated table** (`judge_listing` maps it, a page of kind 1 naming the table still refused

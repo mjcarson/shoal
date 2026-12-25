@@ -38,6 +38,21 @@ type Decode<T> = fn(Value) -> Result<T, serde_json::Error>;
 /// How long a member is waited for, past the two seconds it waits for its own shards
 const MEMBER_WAIT: Duration = Duration::from_secs(5);
 
+/// What a cluster is not asked until it has activated a wire
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Gate {
+    /// The wire version
+    pub(super) wire: u8,
+    /// What it gates, as the start of a sentence that says from when
+    pub(super) what: &'static str,
+}
+
+/// The gate of what is running (F176)
+const RUNNING: Gate = Gate {
+    wire: RUNNING_WIRE_VERSION,
+    what: "what is running is listed and stopped",
+};
+
 /// One operation, as every member that is running it says
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClusterOp {
@@ -201,7 +216,7 @@ impl<S: QuerySupport> Shoal<S> {
     /// Fails if the cluster has not activated [`RUNNING_WIRE_VERSION`], and if no member answered.
     #[instrument(name = "Shoal::running", skip_all, err(Debug))]
     pub async fn running(&self) -> Result<ClusterRunning, Errors> {
-        let (answers, unreached) = self.ask_members(AdminKind::Running, false, serde_json::from_value::<RunningAnswer>).await?;
+        let (answers, unreached) = self.ask_members(AdminKind::Running, false, RUNNING, MEMBER_WAIT, serde_json::from_value::<RunningAnswer>).await?;
         Ok(fold(answers, unreached))
     }
 
@@ -221,7 +236,7 @@ impl<S: QuerySupport> Shoal<S> {
     pub async fn stop(&self, target: RunningId) -> Result<ClusterStop, Errors> {
         // a member held down may still be serving, so every one is asked
         let (answers, unreached) = self
-            .ask_members(AdminKind::Stop { target }, true, serde_json::from_value::<StopAnswer>)
+            .ask_members(AdminKind::Stop { target }, true, RUNNING, MEMBER_WAIT, serde_json::from_value::<StopAnswer>)
             .await?;
         Ok(ClusterStop {
             found: answers.iter().any(|(_, answer)| answer.found),
@@ -234,26 +249,30 @@ impl<S: QuerySupport> Shoal<S> {
     ///
     /// # Arguments
     ///
-    /// * `kind` - What is asked, one of the two kinds the wire gates
+    /// * `kind` - What is asked
     /// * `down` - Whether a member the cluster holds down is asked too
+    /// * `gate` - The wire a cluster has to have activated to be asked it
+    /// * `wait` - How long each member is waited for
     /// * `decode` - What reads an answer
     ///
     /// # Errors
     ///
     /// Fails if the wire is not activated, and with the first member's error if none answered.
-    async fn ask_members<T>(
+    pub(super) async fn ask_members<T>(
         &self,
         kind: AdminKind,
         down: bool,
+        gate: Gate,
+        wait: Duration,
         decode: Decode<T>,
     ) -> Result<(Vec<(NodeId, T)>, Vec<(NodeId, String)>), Errors> {
-        let clustered = self.running_is_served().await?;
+        let clustered = self.is_served(gate).await?;
         let request = asking(kind);
         // a standalone node, or the one node this client's endpoints reach, is asked over its own pool
         let members = match (clustered && self.router.is_some()).then(|| self.topology()).flatten() {
             Some(topology) if !topology.members.is_empty() => topology.members,
             _ => {
-                let response = self.admin_within(None, &request).await?;
+                let response = self.admin_within(None, &request, wait).await?;
                 return Ok((vec![(response.node, read_as(response, decode)?)], Vec::new()));
             }
         };
@@ -265,7 +284,7 @@ impl<S: QuerySupport> Shoal<S> {
             }
             let request = &request;
             asks.push(async move {
-                let answer = self.admin_within(Some(member.node), request).await.and_then(|answer| read_as(answer, decode));
+                let answer = self.admin_within(Some(member.node), request, wait).await.and_then(|answer| read_as(answer, decode));
                 (member.node, answer)
             });
         }
@@ -286,52 +305,55 @@ impl<S: QuerySupport> Shoal<S> {
         }
     }
 
-    /// Send an admin request and wait for its answer for as long as a member is waited for
+    /// Send an admin request and wait for its answer for a while
     ///
     /// # Arguments
     ///
     /// * `node` - The member to ask, or none for whichever node the endpoints reach
     /// * `request` - What is asked
-    async fn admin_within(&self, node: Option<NodeId>, request: &AdminRequest) -> Result<AdminResponse, Errors> {
+    /// * `wait` - How long to wait
+    async fn admin_within(&self, node: Option<NodeId>, request: &AdminRequest, wait: Duration) -> Result<AdminResponse, Errors> {
         let answer = async {
             match node {
                 Some(node) => self.admin_on(node, request).await,
                 None => self.admin(request).await,
             }
         };
-        tokio::time::timeout(MEMBER_WAIT, answer).await.unwrap_or_else(|_| {
+        tokio::time::timeout(wait, answer).await.unwrap_or_else(|_| {
             Err(Errors::Server {
                 query_id: None,
                 index: None,
                 code: ErrorCode::Timeout,
-                msg: format!("no answer in {}s", MEMBER_WAIT.as_secs()),
+                msg: format!("no answer in {}s", wait.as_secs()),
             })
         })
     }
 
-    /// Whether the node reached is a cluster's, refusing by name a cluster that does not list what it runs
+    /// Whether the node reached is a cluster's, refusing by name a cluster that is not to be asked yet
+    ///
+    /// # Arguments
+    ///
+    /// * `gate` - The wire it has to have activated
     ///
     /// # Errors
     ///
-    /// Fails with `WireVersion` where the cluster has activated less than [`RUNNING_WIRE_VERSION`].
-    async fn running_is_served(&self) -> Result<bool, Errors> {
-        let response = self.admin_within(None, &asking(AdminKind::Members)).await?;
+    /// Fails with `WireVersion` where the cluster has activated less than the gate's.
+    async fn is_served(&self, gate: Gate) -> Result<bool, Errors> {
+        let response = self.admin_within(None, &asking(AdminKind::Members), MEMBER_WAIT).await?;
         let members = match response.outcome {
             // a node in no cluster has nothing to activate, and refuses to say who its members are
             Err(error) if error.code == ErrorCode::Unavailable as u16 => return Ok(false),
             outcome => read_as(AdminResponse { outcome, ..response }, Ok)?,
         };
         let activated = members["wire"]["activated"].as_u64().unwrap_or(0);
-        if activated >= u64::from(RUNNING_WIRE_VERSION) {
+        if activated >= u64::from(gate.wire) {
             return Ok(true);
         }
         Err(Errors::Server {
             query_id: None,
             index: None,
             code: ErrorCode::WireVersion,
-            msg: format!(
-                "what is running is listed and stopped from wire version {RUNNING_WIRE_VERSION}, and this cluster has activated {activated}"
-            ),
+            msg: format!("{} from wire version {}, and this cluster has activated {activated}", gate.what, gate.wire),
         })
     }
 }
