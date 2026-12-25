@@ -2,6 +2,7 @@
 //!
 //! The rows in flight are held to a window. It grows for as long as more of them in flight land more of them a second, and shrinks
 //! when a node says that it is given too much. Nothing here reads a clock or sends anything: a [`Pace`] is told what happened and when.
+//! Each round and each cut is a DEBUG event, so `log_level: debug` shows how a window came to be what it is.
 //!
 //! What lands is judged by rounds. A round is over once a window's worth of rows is done with, and only one in which the window is
 //! what held the next row back says anything of the window: a file that is read slower than it is sent, or two rows of one key,
@@ -9,7 +10,9 @@
 //! the window before it land in it: judged, it reads as slower than it is, and the next as a gain that was not one.
 //!
 //! A row waits for about as long as a round lasts, and one that waits five seconds is timed out unless its cluster says otherwise, so a
-//! window is not grown past a second's worth of rows, and is halved at two.
+//! window is doubled only under a second's worth of rows, and not grown at all past two and a half. One that takes longer is tried at half
+//! its size, and kept there only if as many rows land: a cluster on disks takes long over a write however few it is given, and fewer in
+//! flight would only land fewer.
 //!
 //! # Invariants
 //!
@@ -27,6 +30,7 @@
 use shoal::client::Errors;
 use shoal::shared::protocol::error::ErrorCode;
 use std::time::{Duration, Instant};
+use tracing::{Level, event};
 
 use super::ROWS_A_BUNDLE;
 
@@ -48,11 +52,11 @@ const STALLS: u32 = 2;
 /// How many rounds a window that is large enough is kept before a smaller one and then a larger are tried
 const ROUNDS_HELD: u32 = 8;
 
-/// The longest a round lasts for the window to grow after it, since its rows would wait for longer still
-const GROWS_UNDER: Duration = Duration::from_secs(1);
+/// The longest a round lasts for the window to double after it, since its rows may wait for twice as long then
+const DOUBLES_UNDER: Duration = Duration::from_secs(1);
 
-/// How long a round lasts for the window to be halved, well before the five seconds a write is given
-const SLOW: Duration = Duration::from_secs(2);
+/// How long a round lasts for the window to grow no more and half of it to be tried, well before the five seconds a write is given
+const SLOW: Duration = Duration::from_millis(2_500);
 
 /// How a node says that it is given more than it takes
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +132,8 @@ pub struct Pace {
     pub timed_out: u64,
     /// Whether no more rows are to be sent for the first time
     pub ended: bool,
+    /// Whether rows wait as long with half as many in flight, as far as was tried
+    own_wait: bool,
 }
 
 impl Pace {
@@ -154,6 +160,7 @@ impl Pace {
             shed: 0,
             timed_out: 0,
             ended: false,
+            own_wait: false,
         }
     }
 
@@ -246,19 +253,24 @@ impl Pace {
         self.flying = self.flying.saturating_sub(rows);
         self.done += rows;
         let lasted = now.saturating_duration_since(self.began);
-        // not waited out to its end, since what is late is what would end it
-        if self.held_back && lasted >= SLOW && self.window > ROWS_A_BUNDLE {
-            self.cut(now);
-            return;
-        }
         if self.done < self.window || lasted < ROUND_LEAST {
             return;
         }
         // a round with room to spare says nothing of the window, nor does one with another window's rows
         let before = self.window;
         if self.held_back && !self.mixed {
-            self.judge(self.done as f64 / lasted.as_secs_f64(), lasted < GROWS_UNDER);
+            self.judge(self.done as f64 / lasted.as_secs_f64(), lasted);
         }
+        event!(
+            Level::DEBUG,
+            msg = "an import's round",
+            rows = self.done,
+            lasted_ms = u64::try_from(lasted.as_millis()).unwrap_or(u64::MAX),
+            judged = self.held_back && !self.mixed,
+            before,
+            window = self.window,
+            phase = ?self.phase,
+        );
         self.begin(now, self.window != before);
     }
 
@@ -290,6 +302,14 @@ impl Pace {
         self.window = (self.window / 2).max(ROWS_A_BUNDLE);
         // what the cluster took before is no longer what it takes
         (self.phase, self.best, self.stalls, self.cut) = (Phase::Climbing, None, 0, Some(now));
+        self.own_wait = false;
+        event!(
+            Level::DEBUG,
+            msg = "an import's window cut",
+            window = self.window,
+            shed = self.shed,
+            timed_out = self.timed_out
+        );
         self.begin(now, true);
     }
 
@@ -314,14 +334,22 @@ impl Pace {
     /// # Arguments
     ///
     /// * `rate` - How many rows a second were done with
-    /// * `grows` - Whether it was short enough for the window to grow
-    fn judge(&mut self, rate: f64, grows: bool) {
+    /// * `lasted` - How long it took, which is about how long each row waited
+    fn judge(&mut self, rate: f64, lasted: Duration) {
+        let grows = lasted < SLOW;
+        // half is tried once for rows that wait too long, unless it was and landed fewer
+        if !grows && !self.own_wait && self.phase != Phase::Easing && self.window > ROWS_A_BUNDLE {
+            self.best = Some((rate, self.window));
+            (self.phase, self.window) = (Phase::Easing, (self.window / 2).max(ROWS_A_BUNDLE));
+            self.own_wait = true;
+            return;
+        }
         let gain = match self.phase {
             Phase::Opening => OPENS_AT,
             Phase::Climbing => CLIMBS_AT,
             // the last round it is kept for says what another window has to do as well as
             Phase::Holding(0) => {
-                self.best = Some((rate, self.window));
+                (self.best, self.own_wait) = (Some((rate, self.window)), false);
                 let eased = (self.window - self.window / 5).max(ROWS_A_BUNDLE);
                 if eased < self.window {
                     (self.phase, self.window) = (Phase::Easing, eased);
@@ -337,9 +365,12 @@ impl Pace {
                 let slower = rate * CLIMBS_AT < best;
                 if slower {
                     self.window = window;
+                } else {
+                    // the wait was the window's, and half of this one may be tried too
+                    self.own_wait = false;
                 }
                 // as fast with fewer in flight, those are what is kept
-                match slower && grows {
+                match slower && grows && !self.own_wait {
                     true => self.climb(),
                     false => self.phase = Phase::Holding(ROUNDS_HELD - 1),
                 }
@@ -355,7 +386,7 @@ impl Pace {
             self.stalls = 0;
             match self.phase {
                 _ if !grows => self.phase = Phase::Holding(ROUNDS_HELD - 1),
-                Phase::Opening => self.window *= 2,
+                Phase::Opening if lasted < DOUBLES_UNDER => self.window *= 2,
                 _ => self.climb(),
             }
             return;
@@ -383,6 +414,8 @@ mod tests {
     struct Cluster {
         /// How many rows a second it lands
         rate: f64,
+        /// How long it takes to answer a bundle that does not wait for others
+        wait: Duration,
         /// The time
         now: Instant,
         /// When it is done with the last bundle it was given
@@ -399,7 +432,13 @@ mod tests {
         /// * `rate` - How many rows a second it lands
         fn of(rate: f64) -> Self {
             let now = Instant::now();
-            Cluster { rate, now, free: now, flights: VecDeque::new() }
+            Cluster {
+                rate,
+                wait: LATENCY,
+                now,
+                free: now,
+                flights: VecDeque::new(),
+            }
         }
 
         /// Send it bundles by a pace until so many were answered
@@ -414,7 +453,7 @@ mod tests {
                 while pace.takes(ROWS_A_BUNDLE) {
                     pace.sent(ROWS_A_BUNDLE);
                     self.free = self.free.max(self.now) + Duration::from_secs_f64(ROWS_A_BUNDLE as f64 / self.rate);
-                    self.flights.push_back(self.free + LATENCY);
+                    self.flights.push_back(self.free + self.wait);
                 }
                 self.now = self.flights.pop_front().expect("a bundle is in flight");
                 pace.done(ROWS_A_BUNDLE, self.now);
@@ -506,6 +545,26 @@ mod tests {
         cluster.rate = 1_000.0;
         cluster.run(&mut pace, 400);
         assert!(before > 2_000 && pace.window() <= 2_000, "{before} {pace:?}");
+    }
+
+    /// A cluster that takes long over a write however few it is given, as one on disks does, is given no fewer for it
+    #[test]
+    fn a_wait_that_is_the_clusters_own_shrinks_no_window() {
+        // more in flight land more at every size here, so the window grows though each round takes over a second
+        let mut cluster = Cluster::of(100_000.0);
+        cluster.wait = Duration::from_millis(1_300);
+        let mut pace = Pace::new(cluster.now);
+        cluster.run(&mut pace, 1_000);
+        assert!(pace.window() >= 3_200, "{pace:?}");
+        // and one that comes to take three seconds is tried with half as many, and given as many as before again
+        let before = pace.window();
+        cluster.wait = Duration::from_secs(3);
+        let mut least = before;
+        for _ in 0..4_000 {
+            cluster.run(&mut pace, 1);
+            least = least.min(pace.window());
+        }
+        assert!(least >= before * 2 / 5, "{before} {least} {pace:?}");
     }
 
     /// Rows that are sent again wait for room in the window, and new ones wait for them

@@ -2020,7 +2020,9 @@ what the cluster takes ([`Pace`](code:shoalctl/src/imports/pace.rs::Pace)):
 - **Once two rounds in a row are no faster** it goes back to the rows it had when it was fastest and keeps them for eight rounds. Then it tries a fifth fewer,
   which it keeps if that is as fast, and a quarter more if it is not. A round is as many rows as may be in flight, and 25 ms at least. One in which something else held the rows back, such as the reading of the file, is
   not judged, nor is the first after a change.
-- **It stops growing once a round takes a second, and halves at two**, since a row waits for about a round and a write is given five seconds.
+- **It doubles only while a round takes under a second, and grows no more past two and a half**, since a row waits for about a round and a write is
+  given five seconds. Past that half as many are tried, and kept only if as many rows land: a cluster on disks takes long over a write however few
+  it is given.
 - **It halves when a write is shed or is not done in its time**, once for all that were sent before it halved, and then grows by a quarter at a time. Rows
   that are sent again go first and are held to it as new ones are. A lost
   connection or a group with no leader says nothing of the load, and changes nothing.

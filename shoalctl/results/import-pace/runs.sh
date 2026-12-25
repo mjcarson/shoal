@@ -19,19 +19,32 @@ for host in $hosts; do
     on=; [ "$host" = europa ] || on="ssh $host"
     $on sudo install -d -o shoal "$root/shoal-import-$kind-pool"
 done
-bin/loader-B bootstrap -i "$kind.yml"
-# a cluster whose logs are on disks elects its groups for minutes, and takes hardly a write until it has: nothing is counted until
-# three small imports in a row were taken in under three seconds each
-[ -s settle.csv ] || python3 -I rows.py narrow 5000 settle.csv
-quick=0 began=$(date +%s)
-while [ $quick -lt 3 ]; do
-    [ $(($(date +%s) - began)) -lt 900 ] || { echo "$kind never settled" | tee -a "$out/runs.txt"; exit 1; }
-    at=$(date +%s%3N)
-    if XDG_STATE_HOME=$out/settling bin/loader-B tui -i "$kind.yml" -e "IMPORT '$HERE/settle.csv' INTO MovieByKeyword" > /dev/null 2>&1 \
-        && [ $(($(date +%s%3N) - at)) -lt 3000 ]; then quick=$((quick + 1)); else quick=0; fi
-    sleep 2
+# a bootstrap on disks can be refused for a version that moved under it, and is begun again from nothing
+for try in 1 2 3 4; do
+    bin/loader-B bootstrap -i "$kind.yml" && break
+    [ $try -lt 4 ] || exit 1
+    bin/loader-B destroy -i "$kind.yml" --yes
+    for host in $hosts; do
+        root=/xfs; [ "$host" = europa ] && root=/optane
+        on=; [ "$host" = europa ] || on="ssh $host"
+        $on sudo install -d -o shoal "$root/shoal-import-$kind-pool"
+    done
 done
-echo "$kind settled after $(($(date +%s) - began)) s" | tee -a "$out/runs.txt"
+# Wait until the cluster takes writes as it did when nothing had been asked of it: until three small imports in a row were taken in under
+# three seconds each. One whose logs are on disks elects its groups for minutes after its start, and again once it was given more than it
+# takes, and a run begun meanwhile would be of what came before it.
+settle() {
+    quick=0 began=$(date +%s)
+    while [ $quick -lt 3 ]; do
+        [ $(($(date +%s) - began)) -lt 900 ] || { echo "$kind never settled" | tee -a "$out/runs.txt"; exit 1; }
+        at=$(date +%s%3N)
+        if XDG_STATE_HOME=$out/settling bin/loader-B tui -i "$kind.yml" -e "IMPORT '$HERE/settle.csv' INTO MovieByKeyword" > /dev/null 2>&1 \
+            && [ $(($(date +%s%3N) - at)) -lt 3000 ]; then quick=$((quick + 1)); else quick=0; fi
+        sleep 2
+    done
+    echo $(($(date +%s) - began))
+}
+[ -s settle.csv ] || python3 -I rows.py narrow 5000 settle.csv
 for table in narrow wide; do
     rows=$2 name=MovieByKeyword; [ $table = wide ] && rows=$3 && name=Movie
     [ "$rows" = 0 ] && continue
@@ -44,13 +57,14 @@ for table in narrow wide; do
     done
     for run in $order; do
         side=${run#*:} round=${run%:*} home=$out/$table-$round-${run#*:}
-        rm -rf "$home"; mkdir -p "$home/config"
+        rm -rf "$home"; mkdir -p "$home/config/shoal"
+        # each round of the pace is in the log of a run made with LOG=debug, which none that is compared is
+        [ -z "${LOG:-}" ] || printf 'shoalctl: {log_level: %s}\n' "$LOG" > "$home/config/shoal/config.yaml"
+        settled=$(settle)
         code=0
         XDG_CONFIG_HOME=$home/config XDG_STATE_HOME=$home/state taskset -c 12-14,28-30 \
             bin/loader-$side tui -i "$kind.yml" -e "IMPORT '$file' INTO $name" > "$home/said" 2>&1 || code=$?
-        echo "$kind $table $round $side exit=$code $(grep -rh 'an import ended' "$home/state" | sed 's/.*an import ended//' | tr -d '"')" | tee -a "$out/runs.txt"
-        # what the import wrote is flushed before the next begins
-        sleep 5
+        echo "$kind $table $round $side settled=$settled exit=$code $(grep -rh 'an import ended' "$home/state" | sed 's/.*an import ended//' | tr -d '"')" | tee -a "$out/runs.txt"
     done
     bin/loader-B tui -i "$kind.yml" -e "SCAN COUNT(*) FROM $name" > "$out/$table-count" 2>&1 || true
     echo "$kind $table counted $(tr '\n' ' ' < "$out/$table-count") of $rows" | tee -a "$out/runs.txt"
