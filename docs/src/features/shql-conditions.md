@@ -66,7 +66,8 @@ A cluster below wire 7 takes no condition, one below 28 none on a field that is 
 - **One value a field.** A filter may take any of several, but no edit needs it, and `=` alone keeps an `IF` reading as
   the row it expects.
 - **The menu offers `IF` only once a letter of it is typed**, and an `AND` after a whole condition too. An open menu
-  takes `Enter`, so offering an optional word after a space would stop `Enter` from running a finished statement.
+  takes `Enter`, so offering an optional word after a space would stop `Enter` from running a finished statement. Since 2026-12-25 `Ctrl-Space` offers
+  them after a space too, and [every statement that runs](../operations/shoalctl.md#autocompletion) keeps the menu shut.
 
 ## Alternatives rejected
 
@@ -87,7 +88,7 @@ A cluster below wire 7 takes no condition, one below 28 none on a field that is 
 
 - **A condition that is parsed is printed**, since shoalctl previews the printed statement and sends the parsed one.
 - **A binder never answers a write without the condition its statement had.**
-- **Nothing optional is offered after a whole statement until it is begun.**
+- **Nothing optional is offered after a whole statement until it is begun**, or asked for with `Ctrl-Space`.
 
 ## Performance
 

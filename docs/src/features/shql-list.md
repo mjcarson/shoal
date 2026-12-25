@@ -58,7 +58,8 @@ closes.
 - **No prefix, delimiter or order**, which are [M28](../future-work/scans/milestones.md#m28-the-ordered-listing)'s.
 - ~~shoalctl's paging of it was not driven by hand.~~ It was on 2026-12-23, to a `LIMIT` of 2,500, on a standalone node and a
   cluster of three.
-- **No completion of `LIST` or of a bucket's name**: shoalctl completes `SELECT` alone, and no more `SCAN` than `LIST`.
+- ~~**No completion of `LIST` or of a bucket's name**: shoalctl completes `SELECT` alone, and no more `SCAN` than `LIST`.~~ Both are completed
+  [since 2026-12-25](../operations/shoalctl.md#autocompletion).
 - **The level is a listing's default**, `Quorum`. No SHQL clause names another.
 
 ## Invariants to uphold

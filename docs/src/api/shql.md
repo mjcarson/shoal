@@ -669,7 +669,7 @@ working, and kept meaning the opposite of what it says.
 ## Completion
 
 A third, optional stage answers a different question: given a query and a cursor, what could be
-typed next? `shoal-core/src/shared/queries/parser/complete.rs` holds it.
+typed next? `shoal-proto/src/shared/queries/parser/complete.rs` holds it.
 
 `analyze(query, cursor)` walks the text behind the cursor with a forgiving scanner — the real
 parser is no help here since it fails outright on the half-written text a query box is full of —
@@ -695,6 +695,14 @@ reads, and it pairs each projection with the table it projects so the menu can s
 The operator slot is the one place the menu consults a field's role: `=` and `IN` are offered for
 every field, and `<`, `<=`, `>`, `>=` only for a sort key. Binding refuses a range anywhere else,
 so offering one there would walk a user straight into an error the menu could see coming.
+
+A `SCAN`, its aggregates, an ordered scan and a `LIST` are completed too, since 2026-12-25. `parser/complete/scan.rs` walks them: each position is an
+[`ExpectingScan`](code:shoal-proto/src/shared/queries/parser/complete/scan.rs::ExpectingScan), and a `WHERE`'s operators and values are the read's own arms.
+An aggregate is written before its table, so its table is looked for past the cursor. What the schema's roles do not say (which fields can be a key, which
+tables an aggregate fits) is asked of `QuerySupport::parse_scan` with a short statement, so **a clause added to the grammar needs a position there** and
+nothing in the derive. `shoalctl/tests/completion_statements.rs` types whole statements a token at a time and holds each next token to be among those offered.
+
+`Completions::whole` says the query runs as it stands. The suggestions are all still there, and it is for the caller to keep a menu shut over them.
 
 `shoalctl` renders the result; see [its docs](../operations/shoalctl.md#autocompletion).
 

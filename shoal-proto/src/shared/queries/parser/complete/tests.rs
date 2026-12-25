@@ -4,7 +4,8 @@
 //! actual table and field names is covered by the tests in the `shoal` crate, where a real
 //! database schema is available.
 
-use super::{analyze, Expecting, ExpectingWrite};
+use super::{analyze, Expecting, ExpectingScan, ExpectingWrite, OrderClause};
+use crate::shared::queries::parser::AggregateFunction;
 
 /// Analyze a query with the cursor at the end of it
 ///
@@ -453,5 +454,125 @@ fn an_exponent_is_part_of_its_number() {
             let query = format!("SELECT * FROM Movie WHERE id = {typed}");
             assert_eq!(at_end(&query).expecting, Expecting::Continuation, "{query}");
         }
+    }
+}
+
+/// Each part of a scan is expected in its turn, and the clause's fields are kept
+#[test]
+fn walks_each_scan() {
+    use AggregateFunction as Function;
+    use ExpectingScan as Scan;
+    use OrderClause::{From, To, Under};
+    let argument = |function| Scan::Argument { function };
+    let end = |function| Scan::ArgumentEnd { function };
+    let rows = false;
+    // the text before the cursor, what it expects, and the fields its clause has named
+    let cases: Vec<(&str, Scan, &[&str])> = vec![
+        ("SCAN ", Scan::Source, &[]),
+        ("scan Mo", Scan::Source, &[]),
+        ("SCAN Movie ", Scan::TableEnd { aggregated: rows }, &[]),
+        ("SCAN Movie WHERE ", Scan::FilterField, &[]),
+        ("SCAN Movie WHERE year = 1 ", Scan::FilterEnd { aggregated: rows }, &["year"]),
+        ("SCAN Movie WHERE year IN (1, 2) ", Scan::FilterEnd { aggregated: rows }, &["year"]),
+        ("SCAN Movie WHERE year = 1 OR ", Scan::SameField, &["year"]),
+        ("SCAN Movie WHERE year = 1 OR year = 2 AND ", Scan::FilterField, &["year"]),
+        // an aggregate, known by its paren, and what it is of
+        ("SCAN COUNT(", argument(Function::Count), &[]),
+        ("SCAN count (* ", end(Function::Count), &[]),
+        ("SCAN COUNT(DISTINCT ", argument(Function::CountDistinct), &[]),
+        ("SCAN COUNT(DISTINCT year ", end(Function::CountDistinct), &[]),
+        ("SCAN COUNT(year ", end(Function::CountOf), &[]),
+        ("SCAN COUNT(year, ", argument(Function::CountOf), &[]),
+        ("SCAN SUM(", argument(Function::Sum), &[]),
+        ("SCAN SUM(year ", end(Function::Sum), &[]),
+        ("SCAN SUM(year) ", Scan::AggregateEnd, &[]),
+        ("SCAN SUM(year), ", Scan::Aggregate, &[]),
+        ("SCAN SUM(year), MAX ", Scan::OpenArgument { function: Function::Max }, &[]),
+        // a field may be named as the keyword is
+        ("SCAN COUNT(distinct) ", Scan::AggregateEnd, &[]),
+        ("SCAN COUNT(distinct, ", argument(Function::CountOf), &[]),
+        ("SCAN SUM(year) FROM ", Scan::AggregateTable, &[]),
+        ("SCAN SUM(year) FROM Movie ", Scan::TableEnd { aggregated: true }, &[]),
+        ("SCAN SUM(year) FROM Movie WHERE year = 1 ", Scan::FilterEnd { aggregated: true }, &["year"]),
+        ("SCAN SUM(year) FROM Movie GROUP ", Scan::By, &[]),
+        ("SCAN SUM(year) FROM Movie WHERE year = 1 GROUP BY ", Scan::GroupField, &["year"]),
+        // an ordered scan's clauses, each with fields of its own
+        ("SCAN Movie UNDER ", Scan::OrderField { clause: Under }, &[]),
+        ("SCAN Movie UNDER year ", Scan::OrderEquals { clause: Under, field: "year".to_owned() }, &["year"]),
+        ("SCAN Movie UNDER year = ", Scan::OrderValue { clause: Under, field: "year".to_owned() }, &["year"]),
+        ("SCAN Movie UNDER year = 1 ", Scan::OrderEnd { clause: Under }, &["year"]),
+        ("SCAN Movie UNDER year = 1, ", Scan::OrderField { clause: Under }, &["year"]),
+        ("SCAN Movie UNDER year = 1 FROM ", Scan::OrderField { clause: From }, &[]),
+        ("SCAN Movie UNDER year = 1 FROM day = 'a' TO ", Scan::OrderField { clause: To }, &[]),
+        ("SCAN Movie UNDER year = 1 TO day = 'a' ", Scan::OrderEnd { clause: To }, &["day"]),
+        ("SCAN Movie UNDER year = 1 ROWS ", Scan::RowsEnd, &["year"]),
+    ];
+    for (typed, expecting, named) in cases {
+        let context = at_end(typed);
+        assert_eq!(context.expecting, Expecting::Scan(expecting), "after '{typed}'");
+        assert_eq!(context.named, named, "after '{typed}'");
+        // the table is known as soon as it is named
+        assert_eq!(context.table.is_some(), typed.contains("Movie"), "after '{typed}'");
+    }
+    // a condition is walked as a read's is
+    let year = || "year".to_owned();
+    assert_eq!(at_end("SCAN Movie WHERE year ").expecting, Expecting::Operator { field: year() });
+    assert_eq!(at_end("SCAN Movie WHERE year = ").expecting, Expecting::Value { field: year() });
+    assert_eq!(at_end("SCAN Movie WHERE year IN (1 ").expecting, Expecting::ListContinuation { field: year() });
+    for typed in ["SCAN Movie LIMIT ", "SCAN Movie WHERE year = 1 LIMIT ", "SCAN Movie UNDER year = 1 LIMIT ", "SCAN Movie UNDER year = 1 ROWS LIMIT "] {
+        assert_eq!(at_end(typed).expecting, Expecting::LimitCount, "after '{typed}'");
+    }
+}
+
+/// An aggregate is of the table named after the cursor, which no other part of a statement looks for
+#[test]
+fn an_aggregates_table_is_found_past_the_cursor() {
+    let typed = "SCAN SUM(ye";
+    let context = analyze("SCAN SUM(year), COUNT(*) FROM Movie WHERE year = 1", typed.len());
+    assert_eq!(context.table.as_deref(), Some("Movie"));
+    assert_eq!(context.word, "ye");
+    // where there is none yet, there is none
+    assert_eq!(analyze("SCAN SUM(year) FROM ", typed.len()).table, None);
+    assert_eq!(analyze("SELECT * FROM Movie", "SELECT ".len()).table, None);
+}
+
+/// Each part of a listing is expected in its turn
+#[test]
+fn walks_a_list() {
+    assert_eq!(at_end("LIST ").expecting, Expecting::Scan(ExpectingScan::Bucket));
+    assert_eq!(at_end("list Pos").expecting, Expecting::Scan(ExpectingScan::Bucket));
+    assert_eq!(at_end("LIST Posters ").expecting, Expecting::Scan(ExpectingScan::BucketEnd));
+    // a bucket is no table
+    assert_eq!(at_end("LIST Posters ").table, None);
+    assert_eq!(at_end("LIST Posters LIMIT ").expecting, Expecting::LimitCount);
+}
+
+/// Nothing is expected after a scan's or a listing's last clause, or once one is malformed
+#[test]
+fn a_scan_with_nothing_to_offer_expects_nothing() {
+    for typed in [
+        "SCAN Movie; ",
+        "SCAN Movie LIMIT 5 ",
+        "SCAN Movie GROUP ",
+        "SCAN Movie ROWS ",
+        "SCAN Movie FROM ",
+        "SCAN Movie(",
+        "SCAN SUM(* ",
+        "SCAN SUM(year, ",
+        "SCAN COUNT(*, ",
+        "SCAN COUNT(DISTINCT year, ",
+        "SCAN SUM(year), Movie ",
+        "SCAN COUNT(*) FROM Movie LIMIT ",
+        "SCAN COUNT(*) FROM Movie UNDER ",
+        "SCAN COUNT(*) FROM Movie GROUP BY year ",
+        "SCAN Movie UNDER year = 1 WHERE ",
+        "SCAN Movie UNDER year > ",
+        "SCAN Movie UNDER year = 1 TO day = 1 FROM ",
+        "SCAN Movie UNDER year = 1 ROWS TO ",
+        "LIST Posters WHERE ",
+        "LIST Posters LIMIT 5 ",
+        "LIST Posters; ",
+    ] {
+        assert_eq!(at_end(typed).expecting, Expecting::Nothing, "after '{typed}'");
     }
 }

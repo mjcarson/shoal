@@ -200,7 +200,7 @@ mod write;
 #[cfg(test)]
 mod tests;
 
-pub use complete::{analyze, CompletionContext, Expecting, ExpectingWrite};
+pub use complete::{analyze, CompletionContext, Expecting, ExpectingScan, ExpectingWrite, OrderClause};
 pub use fix::{aggregated_field, nearest, offer_scan, rename, rename_column, rename_field, rename_table};
 
 pub use write::{
@@ -2285,6 +2285,16 @@ pub enum AggregateFunction {
 }
 
 impl AggregateFunction {
+    /// Every name a function is spelled by, in the order they are offered in
+    pub(crate) const NAMED: [(&'static str, Self); 6] = [
+        ("COUNT", AggregateFunction::Count),
+        ("SUM", AggregateFunction::Sum),
+        ("MIN", AggregateFunction::Min),
+        ("MAX", AggregateFunction::Max),
+        ("AVG", AggregateFunction::Avg),
+        ("APPROX_COUNT_DISTINCT", AggregateFunction::ApproxCountDistinct),
+    ];
+
     /// The function a name spells, ignoring case
     ///
     /// # Arguments
@@ -2292,17 +2302,10 @@ impl AggregateFunction {
     /// * `name` - The name
     #[must_use]
     pub fn from_name(name: &str) -> Option<Self> {
-        [
-            ("COUNT", AggregateFunction::Count),
-            ("APPROX_COUNT_DISTINCT", AggregateFunction::ApproxCountDistinct),
-            ("SUM", AggregateFunction::Sum),
-            ("MIN", AggregateFunction::Min),
-            ("MAX", AggregateFunction::Max),
-            ("AVG", AggregateFunction::Avg),
-        ]
-        .into_iter()
-        .find(|(spelled, _)| spelled.eq_ignore_ascii_case(name))
-        .map(|(_, function)| function)
+        Self::NAMED
+            .iter()
+            .find(|(spelled, _)| spelled.eq_ignore_ascii_case(name))
+            .map(|(_, function)| *function)
     }
 
     /// The function's name, as SHQL spells it

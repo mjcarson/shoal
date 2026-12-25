@@ -373,7 +373,7 @@ fn opens_when_the_options_are_known() {
     // an empty query box already knows the only words a statement can start with, a read's first
     let mut tab = Tab::<TestDbClient>::new("test");
     tab.refresh_completions(false);
-    assert_eq!(offered(&tab), vec!["SELECT", "INSERT", "UPDATE", "DELETE"]);
+    assert_eq!(offered(&tab), vec!["SELECT", "SCAN", "LIST", "INSERT", "UPDATE", "DELETE"]);
     // and after FROM it knows every table it could read
     let tab = typed("SELECT * FROM ");
     assert!(tab.completion.is_open());
@@ -729,8 +729,11 @@ fn enter_is_only_taken_while_the_menu_is_open() {
     let mut tab = typed("SELECT * FROM Movie WHERE id = 5");
     assert!(!tab.completion.is_open());
     assert!(!menu_takes(&mut tab, key(KeyCode::Enter)));
-    // closing a menu that is up frees enter the same way
+    // and so does a statement that runs as it stands, whatever could follow it
     let mut tab = typed("SELECT * FROM Movie WHERE id = 5 ");
+    assert!(!menu_takes(&mut tab, key(KeyCode::Enter)));
+    // closing a menu that is up frees enter the same way
+    let mut tab = typed("SELECT * FROM Movie WHERE title = 'a' ");
     assert!(tab.completion.is_open());
     tab.completion.close();
     assert!(!menu_takes(&mut tab, key(KeyCode::Enter)));

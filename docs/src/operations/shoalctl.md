@@ -1080,9 +1080,10 @@ a line, and `Ctrl-k` opens [the palette](#the-palette).
 
 `Enter` only submits the query when the menu is closed, so how a query gets run depends on where
 it ends. `SELECT * FROM Movie WHERE id = 550` ends on a value that could be anything, which puts
-nothing on offer, so the first `Enter` submits. Type a trailing space and the menu comes back
+nothing on offer, so the first `Enter` submits. ~~Type a trailing space and the menu comes back
 with `AND`/`OR`/`LIMIT`/`;` — there, `Esc` then `Enter` runs it, or accept `;` and press `Enter`,
-since a terminated query has nothing left to suggest.
+since a terminated query has nothing left to suggest.~~ Since 2026-12-25 a trailing space keeps the menu shut too, since [the
+statement runs as it stands](#autocompletion): `Enter` runs it, and `Ctrl-Space` offers `AND`, `OR`, `LIMIT` and `;`.
 
 ~~Mouse clicks are captured and routed to panes (`app.rs:472`).~~ The mouse does what the next section says.
 
@@ -1284,16 +1285,21 @@ when there is no room. Matching is fuzzy and smart-cased, so `mov` finds `Movie`
 suggestion is also shown dimmed after the cursor.
 
 Unlike helix there is no trigger length: the menu opens wherever the grammar knows what could
-come next, including with nothing typed at all. A brand new query box already shows `SELECT`, with `INSERT`, `UPDATE` and `DELETE` under it.
+come next, including with nothing typed at all. A brand new query box already shows `SELECT`, with `SCAN`, `LIST`, `INSERT`, `UPDATE` and `DELETE` under it.
 That works because every position that allows something *unbounded* — the count after `LIMIT`,
-the value of a numeric field, the body of a string — offers nothing, so an empty list is the
-only gate the menu needs.
+the value of a numeric field, the body of a string — offers nothing, so an empty list ~~is the
+only gate the menu needs~~ keeps it shut.
+
+**A statement that runs as it stands keeps the menu shut too, so `Enter` runs it** (since 2026-12-25, for every statement, `SELECT` included). An open menu
+takes `Enter`, and after `SCAN Movie ` there is always a `WHERE` to offer. `Ctrl-Space` opens the menu there all the same, and so does the first letter of
+another clause. A `SELECT` that still lacks its key does not run, so `AND` is offered as before. [`Completions::whole`](code:shoal-proto/src/shared/queries/parser/complete.rs::Completions)
+says which it is, from the parser and the binder themselves.
 
 What is offered depends on where the cursor sits in the grammar:
 
 | Position | Suggestions |
 | --- | --- |
-| Start of a query | `SELECT`, `INSERT`, `UPDATE` and `DELETE`, and nothing once it is a [`SET`](#how-a-session-reads); after `SELECT`, `*` and every projection in the database, then `FROM` |
+| Start of a query | `SELECT`, `SCAN`, `LIST`, `INSERT`, `UPDATE` and `DELETE`, and nothing once it is a [`SET`](#how-a-session-reads); after `SELECT`, `*` and every projection in the database, then `FROM` |
 | After `FROM` | Every table in the schema |
 | After a table | `WHERE`, then its fields |
 | After `WHERE`, `AND`, or `OR` | The table's fields, partition keys first, annotated with role and type |
@@ -1306,9 +1312,22 @@ What is offered depends on where the cursor sits in the grammar:
 | In an `INSERT`'s list of fields | Every column not yet named, those it needs first |
 | After `SET` | The table's update fields not yet named, and nothing else |
 | In a write's `WHERE` | The key's fields not yet named, and `AND` only while one is left |
-| After a whole write | `IF`, and `AND` after a condition, only once a letter of it is typed, so `Enter` runs the statement |
+| After a whole write | `IF`, and `AND` after a condition, once a letter of it is typed or by `Ctrl-Space`, so `Enter` runs the statement |
 | In a write's `IF` | `NOT EXISTS` in an `INSERT`, and otherwise the table's filter fields not yet named |
 | At a list or map field's value, in a write | `[` or `{` |
+| After `SCAN` | Every table, then `COUNT(`, `SUM(`, `MIN(`, `MAX(`, `AVG(` and `APPROX_COUNT_DISTINCT(` |
+| Inside `SUM(`, `MIN(`, `MAX(` or `AVG(` | The aggregate fields of the table a `FROM` further on names, and until one does every table's, each saying whose it is |
+| Inside `COUNT(` | `*`, `DISTINCT` and every field; after `DISTINCT`, and inside `APPROX_COUNT_DISTINCT(`, the fields that can be a key |
+| After an aggregate | `FROM`, or `,` and another; then the tables the binder takes those aggregates of, or every table where it takes none |
+| After a `SCAN`'s table | `WHERE`, `LIMIT`, and `UNDER` where the table declares an order; after an aggregate's, `WHERE` and `GROUP BY` |
+| In a `SCAN`'s `WHERE` | The filter fields not yet named, and only the same one after `OR` |
+| After `GROUP BY` | The fields that can be a key |
+| After `UNDER` | The table's placement fields not yet named, then `FROM`, `TO`, `ROWS` and `LIMIT` |
+| After `FROM` and `TO` of an ordered scan | Its order fields not yet named |
+| After `LIST` | The schema's buckets and no table, then `LIMIT` |
+
+Which fields can be a key, and which tables an aggregate fits, is asked of the binder with a short statement of its own, so the menu cannot drift from it. What
+follows `EXPLAIN`, `WATCH` or `SOURCE` is not completed.
 
 Only fields that can appear in a `WHERE` clause are offered. A field marked `#[shoal(update)]`
 and nothing else has no role, so the parser rejects it — and the menu never suggests it.
@@ -2752,11 +2771,11 @@ rows.
   2026-12-23. ~~`LIST <bucket> [LIMIT n]` browses a bucket the same way since
   [F160](../features/shql-list.md)~~ `LIST <bucket> LIMIT n` pages through a bucket the same way since [F160](../features/shql-list.md), ~~its paging not
   driven by hand~~ paged by hand to its limit on 2026-12-23, and `LIST <bucket>` opens [its tree](#browsing-a-bucket) since 2026-12-23, driven by hand on a standalone node over 10,000
-  objects. No `SCAN` or `LIST` is completed, though [the sidebar](#the-schemas-sidebar) writes both. An object is [previewed](#previewing-an-object) since the same day: one stored
+  objects. ~~No `SCAN` or `LIST` is completed, though [the sidebar](#the-schemas-sidebar) writes both.~~ [Both are completed](#autocompletion) since 2026-12-25. An object is [previewed](#previewing-an-object) since the same day: one stored
   compressed is drawn as hex, not decompressed, text in no language but JSON is coloured, ~~images are not drawn,~~ and the
   wheel scrolls the tree and never the object. An
   ordered `SCAN <table> UNDER ..` pages a declared order's placement value the same way since
-  [F169](../features/shql-ordered-scan.md), 200 entries or rows a page, uncompleted ~~and undriven by hand~~ too. All three were paged by hand
+  [F169](../features/shql-ordered-scan.md), 200 entries or rows a page, ~~uncompleted and undriven by hand too~~. All three were paged by hand
   to their ends on 2026-12-23, on a standalone node and on a cluster of three on one machine (jove), whose `openraft` was the published one, without Shoal's patches.
 - [The stats tab](#the-stats-tab)'s charts have a gap for the time it was hidden, since nothing was read. Shown beside
   [the sidebar](#the-schemas-sidebar), each reads the figures for itself. A chart's right edge moves as an answer comes, every two seconds,

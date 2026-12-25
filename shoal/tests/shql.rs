@@ -755,7 +755,7 @@ fn fuzzy_matches_table_names() {
 /// Keywords are suggested in the case the user is typing them in
 fn suggests_keywords_in_the_typed_case() {
     // an empty word gets the canonical upper case keyword
-    assert_eq!(suggest_text(""), vec!["SELECT", "INSERT", "UPDATE", "DELETE"]);
+    assert_eq!(suggest_text(""), vec!["SELECT", "SCAN", "LIST", "INSERT", "UPDATE", "DELETE"]);
     // a lower case word keeps the query lower case
     assert_eq!(suggest_text("sel"), vec!["select"]);
     // an upper case word stays upper case

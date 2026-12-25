@@ -589,6 +589,8 @@ async fn cancel_does_nothing_where_nothing_runs() {
     // over an open menu the first closes it, and the second cancels
     run(&mut app, &sent, SELECT).await;
     press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+    // a statement that runs opens none by itself, so it is asked for
+    press(&mut app, KeyCode::Char(' '), KeyModifiers::CONTROL);
     assert!(app.tabs.tabs[0].completion.is_open());
     cancel(&mut app);
     assert!(!app.tabs.tabs[0].completion.is_open() && app.tabs.tabs[0].waiting().is_some());

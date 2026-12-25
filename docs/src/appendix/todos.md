@@ -4182,12 +4182,13 @@ and reserved bytes could carry it, its terms already in the token's digest: a to
 client before it refuses by name. Left out because a caller that writes a checkpoint down can write a total beside
 it, and a token would have to be judged against a total nobody signs.
 
-## ~~shoalctl's running total, and~~ SHQL's completion of `SCAN`
+## ~~shoalctl's running total, and SHQL's completion of `SCAN`~~
 
 Left out of F156. ~~shoalctl folds an aggregate whole and draws its total once, so a long count shows only how
 long it has run until it ends; a running total redrawn a page at a time would show it moving.~~ shoalctl draws
-[a running total](../operations/shoalctl.md#an-aggregates-running-total) since 2026-12-23. What is left is the query box's completion
-(`parser/complete.rs`), which knows nothing of `SCAN`, its aggregates or their fields, as it knew nothing of `SCAN` before.
+[a running total](../operations/shoalctl.md#an-aggregates-running-total) since 2026-12-23. ~~What is left is the query box's completion
+(`parser/complete.rs`), which knows nothing of `SCAN`, its aggregates or their fields, as it knew nothing of `SCAN` before.~~
+The query box [completes a `SCAN`, its aggregates, an ordered scan and a `LIST`](../operations/shoalctl.md#autocompletion) since 2026-12-25, so nothing of this is left.
 
 ## M27: the rest of the order index
 
