@@ -15,10 +15,13 @@ use shoalctl::AppEvent;
 use shoalctl::app::App;
 use shoalctl::exports::Format;
 use shoalctl::guard::Access;
-use shoalctl::imports::{BUNDLES, Import, ROWS_A_BUNDLE};
+use shoalctl::imports::pace::ROWS_AT_FIRST;
+use shoalctl::imports::{Import, ROWS_A_BUNDLE};
 use shoalctl::keymap::Action;
 use shoalctl::settings::Settings;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 use tempfile::TempDir;
 use tokio::sync::Semaphore;
 
@@ -237,6 +240,72 @@ async fn the_later_row_of_a_key_stays() {
     assert!(asked.bundles.iter().all(|ids| ids.iter().filter(|id| **id == 0).count() <= 1));
 }
 
+/// The rows in flight grow past what an import starts with for as long as more of them land more a second
+#[tokio::test(flavor = "multi_thread")]
+async fn the_rows_in_flight_grow_past_the_first() {
+    command().await;
+    let test = "the_rows_in_flight_grow_past_the_first";
+    let ui = Session::over(&[], Vec::new(), true).await;
+    *ui.node.load.takes.lock().unwrap() = Duration::from_millis(40);
+    let dir = TempDir::new().expect("a directory");
+    let path = file(&dir, "a.csv", &(HEAD.to_owned() + &(0..20_000).map(|id| line(id, "x")).collect::<String>()));
+    let came = shoalctl(test, &ui.addr, &["-e", &import(&path, "")], "").await;
+    assert_eq!((came.status, came.stderr.as_str()), (Some(0), "imported 20,000 rows into Film\n"));
+    let came = ui.node.load.came.lock().unwrap();
+    let most = |bundles: &[(usize, bool)]| bundles.iter().map(|(waiting, _)| *waiting).max().unwrap_or(0);
+    // none is sent past the first until some have landed
+    assert_eq!(most(&came[..ROWS_AT_FIRST / ROWS_A_BUNDLE]), ROWS_AT_FIRST);
+    assert!(most(&came) >= 4 * ROWS_AT_FIRST, "{}", most(&came));
+}
+
+/// A node that has no room or time for a write is given fewer rows at once, and more again once it takes them
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shed_write_shrinks_the_rows_in_flight() {
+    command().await;
+    let test = "a_shed_write_shrinks_the_rows_in_flight";
+    let dir = TempDir::new().expect("a directory");
+    let path = file(&dir, "a.csv", &(HEAD.to_owned() + &(0..40_000).map(|id| line(id, "x")).collect::<String>()));
+    for code in [ErrorCode::Shedding, ErrorCode::OutcomeUnknown] {
+        let ui = Session::over(&[], Vec::new(), true).await;
+        let load = ui.node.load.clone();
+        *load.takes.lock().unwrap() = Duration::from_millis(40);
+        *load.fails.lock().unwrap() = code;
+        // it has room for less than the import would come to
+        let room = ROWS_AT_FIRST + 4 * ROWS_A_BUNDLE;
+        load.room.store(room, Ordering::SeqCst);
+        // and for anything once it was sent some more bundles after the first it turned away
+        let freed = async {
+            loop {
+                let since = {
+                    let came = load.came.lock().unwrap();
+                    came.iter().position(|(_, taken)| !taken).map(|first| came.len() - first)
+                };
+                if since.is_some_and(|since| since >= 40) {
+                    load.room.store(usize::MAX, Ordering::SeqCst);
+                    return load.came.lock().unwrap().len();
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let statement = import(&path, "");
+        let args = ["-e", statement.as_str()];
+        let (came, freed) = tokio::join!(shoalctl(test, &ui.addr, &args, ""), async {
+            tokio::time::timeout(PATIENCE, freed).await.expect("no write was turned away")
+        });
+        assert_eq!((came.status, came.stderr.as_str()), (Some(0), "imported 40,000 rows into Film\n"), "{code:?}");
+        // every row landed, and only once
+        assert_eq!(inserted(&ui), (0..40_000).collect::<Vec<_>>());
+        let came = load.came.lock().unwrap();
+        let first = came.iter().position(|(_, taken)| !taken).expect("one was turned away");
+        // once the first are done with, the node is not given as many again: a window that was not cut comes back to 1,600 rows
+        let burst = came[first..freed].iter().position(|(_, taken)| *taken).expect("the node took rows again");
+        let again = came[first + burst..freed].iter().map(|(waiting, _)| *waiting).max().unwrap_or(0);
+        assert!(again < 2 * ROWS_AT_FIRST, "{code:?}: {:?}", &came[first..freed]);
+        let most = came[freed..].iter().map(|(waiting, _)| *waiting).max().unwrap_or(0);
+        assert!(most > room, "{code:?}: {most}");
+    }
+}
+
 /// Put a statement in the box and press `Enter`
 ///
 /// # Arguments
@@ -318,7 +387,7 @@ async fn a_cancelled_import_says_what_it_had_sent() {
     let mut ui = Session::over(&[], Vec::new(), true).await;
     let gate = ui.node.gate.clone();
     gate.forget_permits(Semaphore::MAX_PERMITS);
-    let many = (BUNDLES + 20) * ROWS_A_BUNDLE;
+    let many = ROWS_AT_FIRST + 20 * ROWS_A_BUNDLE;
     let rows: String = (0..many as u64).map(|id| line(id, "x")).collect();
     let path = file(&dir, "a.csv", &(HEAD.to_owned() + &rows));
     submit(&mut ui, &import(&path, ""));
@@ -327,19 +396,19 @@ async fn a_cancelled_import_says_what_it_had_sent() {
     // one bundle is answered, and one more takes its place
     gate.add_permits(1);
     ui.app.events().try_send(AppEvent::Tick).expect("the UI is gone");
-    until(&mut ui, "importing: 100 of 5,200 rows, 1%").await;
+    until(&mut ui, "importing: 100 of 2,800 rows, 3%").await;
     let full = async {
-        while ui.node.asked.lock().unwrap().bundles.len() < BUNDLES.min(8) {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        while ui.node.asked.lock().unwrap().bundles.len() < ROWS_AT_FIRST / ROWS_A_BUNDLE + 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
     tokio::time::timeout(PATIENCE, full).await.expect("no bundles were in flight together");
     ui.control('c');
     until(&mut ui, "none after them is sent").await;
     gate.add_permits(1_000);
-    let sent = (BUNDLES + 1) * ROWS_A_BUNDLE;
+    let sent = ROWS_AT_FIRST + ROWS_A_BUNDLE;
     let shown = until(&mut ui, "on were not sent").await;
-    let said = format!("imported 3,300 rows into Film; the rows from line {} on were not sent", sent + 2);
+    let said = format!("imported 900 rows into Film; the rows from line {} on were not sent", sent + 2);
     assert!(shown.contains(&said), "{shown}");
     tokio::time::sleep(QUIET).await;
     assert_eq!(inserted(&ui), (0..sent as u64).collect::<Vec<_>>());

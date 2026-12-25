@@ -2013,8 +2013,18 @@ What a CSV value is read as:
 | Anything, for a string | Its text as it is, `1917` and `[Rec]` too |
 | Anything, for any other type | JSON, such as a number, `true` or a list, or else a string, as a date or a UUID is written |
 
-**Rows are sent in bundles of 100, with 32 in flight.** A bundle ends at 1 MiB of the file too, and at most 64 MiB is in flight. The title
-says how many rows are done, of how many, and how many a second. Two rows of one key are never in flight together, so the later in the file is the one that stays.
+**Rows are sent in bundles of 100**, one ending at 1 MiB of the file too. ~~32 are in flight~~ Since 2026-12-25 how many rows are in flight follows
+what the cluster takes ([`Pace`](code:shoalctl/src/imports/pace.rs::Pace)):
+
+- **It starts at 800**, and doubles for as long as that lands at least a tenth more rows a second. At most 64 MiB of the file is in flight.
+- **Once two rounds in a row are no faster** it goes back to the fewest rows that were as fast, keeps them for eight rounds, and then tries a quarter
+  more. A round is as many rows as may be in flight, and 25 ms at least. One in which something else held the rows back, such as the reading of the file, is
+  not judged, nor is the first after a change.
+- **It halves when a write is shed or is not done in its time**, once for all that were sent before it halved, and then grows by a quarter at a time. A lost
+  connection or a group with no leader says nothing of the load, and changes nothing.
+
+The title says how many rows are done, of how many, and how many a second. As an import ends, [the log](#the-log) is told, at `info`, how many rows were shed and
+the most that were in flight. Two rows of one key are never in flight together, so the later in the file is the one that stays.
 (One key spelled two ways is found where only case and punctuation differ. A time written in two offsets is not.)
 
 What becomes of a row that does not land:
@@ -2034,7 +2044,7 @@ as it is. It is written as rows are refused, so an import that stops leaves it. 
 bundles in flight are answered.
 
 A hundred thousand keyword rows took 3.0 s to be checked and imported, 0.4 s of it the check (jove, 2026-12-24, the median of three runs,
-the node and shoalctl both debug builds). With 8 bundles in flight it took as long.
+the node and shoalctl both debug builds), with the 32 bundles in flight it had then. With 8 it took as long.
 
 ### A row shown whole
 
@@ -2844,7 +2854,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 13, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `hints.rs`, 10, `schema_hint.rs`, 8, `highlight.rs`, 9, `diagnosis.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 14, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 27, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 8, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `hints.rs`, 10, `schema_hint.rs`, 8, `highlight.rs`, 9, `diagnosis.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 14, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 27, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 10, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes

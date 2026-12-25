@@ -24,10 +24,11 @@ use shoal::shared::responses::{GetRows, Response, ResponseAction, ResponseError}
 use shoal::traits::{PartitionKeySupport, QuerySupport, RkyvSupport};
 use shoalctl::app::App;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::OwnedWriteHalf;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use uuid::Uuid;
@@ -178,6 +179,33 @@ fn answered(id: Uuid, index: usize, data: ResponseAction<Film>, end: bool) -> Ve
     [&header.encode()[..], id.as_bytes(), &minted, &payload].concat()
 }
 
+/// How much a stub node takes at once, and what it was given
+pub struct Load {
+    /// How long it takes to answer a bundle of inserts
+    pub takes: Mutex<Duration>,
+    /// How many rows it has room for, those of a bundle past it each failing
+    pub room: AtomicUsize,
+    /// What they are answered
+    pub fails: Mutex<ErrorCode>,
+    /// How many rows it was sent and has not answered
+    pub waiting: AtomicUsize,
+    /// How many of those there were as each bundle came, that bundle's among them, and whether it was put
+    pub came: Mutex<Vec<(usize, bool)>>,
+}
+
+impl Default for Load {
+    /// The load of a node that answers at once and has room for anything
+    fn default() -> Self {
+        Load {
+            takes: Mutex::default(),
+            room: AtomicUsize::new(usize::MAX),
+            fails: Mutex::new(ErrorCode::Shedding),
+            waiting: AtomicUsize::default(),
+            came: Mutex::default(),
+        }
+    }
+}
+
 /// A stub node: the rows a read of each finds, and what it was asked
 #[derive(Clone)]
 pub struct Node {
@@ -195,6 +223,8 @@ pub struct Node {
     pub reads_gate: Arc<Semaphore>,
     /// Whether it refuses each get of the query box
     pub refuses_gets: Arc<AtomicBool>,
+    /// How much it takes at once
+    pub load: Arc<Load>,
 }
 
 impl Node {
@@ -216,6 +246,36 @@ impl Node {
         rows.retain(|other| other.id != row.id);
         rows.push(row);
         ResponseAction::Insert(true)
+    }
+
+    /// Answer a bundle of inserts, beside whatever else came on its connection
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The bundle's id
+    /// * `inserts` - Whether each is held to no row having its key, and its row
+    /// * `writing` - The connection it came on
+    async fn put(self, id: Uuid, inserts: Vec<(bool, Film)>, writing: Arc<tokio::sync::Mutex<OwnedWriteHalf>>) {
+        let count = inserts.len();
+        let waiting = self.load.waiting.fetch_add(count, Ordering::SeqCst) + count;
+        let taken = waiting <= self.load.room.load(Ordering::SeqCst);
+        self.load.came.lock().unwrap().push((waiting, taken));
+        let (takes, fails) = (*self.load.takes.lock().unwrap(), *self.load.fails.lock().unwrap());
+        tokio::time::sleep(takes).await;
+        self.gate.acquire().await.expect("the gate is never closed").forget();
+        let mut frames = Vec::new();
+        for (index, (held, row)) in inserts.into_iter().enumerate() {
+            let data = match taken {
+                true => self.insert(held, row),
+                false => ResponseAction::Error(ResponseError::new(fails, "it has no room")),
+            };
+            frames.extend(answered(id, index, data, index + 1 == count));
+        }
+        self.load.waiting.fetch_sub(count, Ordering::SeqCst);
+        if self.answers {
+            // a client that is gone has nobody to tell
+            let _ = writing.lock().await.write_all(&frames).await;
+        }
     }
 
     /// Accept one connection's handshake, then answer each query it sends
@@ -240,6 +300,9 @@ impl Node {
             max_body_log2: 0,
         };
         sock.write_all(&ack.frame(max).expect("an ack frame")).await?;
+        // a bundle of inserts that is held back holds up no other, so each is answered by a task of its own
+        let (mut sock, writing) = sock.into_split();
+        let writing = Arc::new(tokio::sync::Mutex::new(writing));
         let mut head = [0u8; protocol::HEADER_LEN];
         loop {
             sock.read_exact(&mut head).await?;
@@ -275,14 +338,7 @@ impl Node {
             let first = options.is_some().then_some(Write::Update).unwrap_or_else(|| asked_for(&bundle.queries[0]));
             if let Some(inserts) = inserts {
                 self.asked.lock().unwrap().bundles.push(inserts.iter().map(|(_, row)| row.id).collect());
-                self.gate.acquire().await.expect("the gate is never closed").forget();
-                let last = inserts.len() - 1;
-                for (index, (held, row)) in inserts.into_iter().enumerate() {
-                    let data = self.insert(held, row);
-                    if self.answers {
-                        sock.write_all(&answered(id, index, data, index == last)).await?;
-                    }
-                }
+                tokio::spawn(self.clone().put(id, inserts, writing.clone()));
                 continue;
             }
             // a get counts as asked while it is held back
@@ -340,7 +396,7 @@ impl Node {
                 }
             };
             if self.answers {
-                sock.write_all(&answered(id, 0, data, true)).await?;
+                writing.lock().await.write_all(&answered(id, 0, data, true)).await?;
             }
         }
     }
@@ -371,7 +427,7 @@ impl Session {
     pub async fn over(films: &[Film], reads: Vec<Film>, answers: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("failed to bind a listener");
         let addr = listener.local_addr().expect("a bound listener has an address").to_string();
-        let node = Node { rows: Arc::new(Mutex::new(reads)), answers, asked: Arc::default(), fails: Arc::default(), gate: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)), reads_gate: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)), refuses_gets: Arc::default() };
+        let node = Node { rows: Arc::new(Mutex::new(reads)), answers, asked: Arc::default(), fails: Arc::default(), gate: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)), reads_gate: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)), refuses_gets: Arc::default(), load: Arc::default() };
         // take every connection the client's pool opens
         let serving = node.clone();
         tokio::spawn(async move {

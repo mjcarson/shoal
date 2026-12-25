@@ -20,6 +20,8 @@
 //! rows replace: under `IF NOT EXISTS` its second try could be refused for the row its first one left.
 //!
 //! **Two rows of one key are never in flight together**, so the later of them in the file is the one that stays.
+//!
+//! How many rows are in flight follows what the cluster takes ([`Pace`]).
 
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
@@ -36,22 +38,23 @@ use std::fs::{File, Metadata};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{mpsc, watch};
+use tracing::{Level, event};
 
 use crate::components::{count, grouped, path_typed};
 use crate::exports::Format;
 use crate::script::asked;
 
+pub mod pace;
 pub mod rows;
 
+use pace::{Overload, Pace};
 use rows::{Broken, Cell, Held, Object, RefusedFile, Row, RowReader};
 
 /// How many rows a bundle holds at most, as decided with the user (2026-12-24)
 pub const ROWS_A_BUNDLE: usize = 100;
-
-/// How many bundles are in flight at once, as decided with the user (2026-12-24) until it follows the cluster's load
-pub const BUNDLES: usize = 32;
 
 /// How much of a file a bundle holds at most, unless one row is more
 const BUNDLE_BYTES: usize = 1 << 20;
@@ -711,6 +714,17 @@ impl Delivered {
     }
 }
 
+/// An import's pace, for as long as it takes to read or tell it something
+///
+/// It is never held over an `.await`.
+///
+/// # Arguments
+///
+/// * `pace` - The pace
+fn paced(pace: &Mutex<Pace>) -> MutexGuard<'_, Pace> {
+    pace.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Send a bundle, and again those of its rows that may yet land, until each has landed or is refused
 ///
 /// # Arguments
@@ -718,8 +732,15 @@ impl Delivered {
 /// * `shoal` - The client to send through
 /// * `bundle` - The bundle
 /// * `if_absent` - Whether its rows go in only where none has their key
+/// * `pace` - What is told of each row a node had no room or time for
 /// * `stop` - Whether the import was asked to stop, after which nothing is sent again
-async fn deliver<S>(shoal: &Shoal<S>, bundle: Bundle, if_absent: bool, mut stop: watch::Receiver<bool>) -> Delivered
+async fn deliver<S>(
+    shoal: &Shoal<S>,
+    bundle: Bundle,
+    if_absent: bool,
+    pace: &Mutex<Pace>,
+    mut stop: watch::Receiver<bool>,
+) -> Delivered
 where
     S: QuerySupport + Send + Sync + 'static,
     S::QueryKinds: Send,
@@ -763,6 +784,8 @@ where
         }
         let mut sent = sent.into_iter();
         let mut again = Vec::new();
+        // how a node said that it has too much to do, and of how many rows
+        let (sent_at, mut overload) = (Instant::now(), None::<(Overload, u64)>);
         // the answers come in the rows' order, a refused row's among them
         let lost = match shoal.send_with(queries, &SendOptions::new()).await {
             Err(error) => Some(error),
@@ -775,7 +798,12 @@ where
                         let Some(out) = sent.next() else { break None };
                         match answer.suceeded(QuerySuceededOpts::default()) {
                             Ok(()) => came.landed += 1,
-                            Err(error) => again.extend(came.settle(out, fate(&error, true), if_absent)),
+                            Err(error) => {
+                                if let Some(how) = Overload::of(&error) {
+                                    overload.get_or_insert((how, 0)).1 += 1;
+                                }
+                                again.extend(came.settle(out, fate(&error, true), if_absent));
+                            }
                         }
                     }
                     Ok(None) => break Some(Errors::StreamAlreadyTerminated),
@@ -785,7 +813,14 @@ where
         };
         // whatever ended the bundle is of every row that was not answered
         if let Some(error) = lost {
+            if let Some(how) = Overload::of(&error) {
+                overload.get_or_insert((how, 0)).1 += sent.len() as u64;
+            }
             again.extend(sent.filter_map(|out| came.settle(out, fate(&error, false), if_absent)));
+        }
+        // told before the rows are sent again, since those that were not sent yet are to wait
+        if let Some((how, rows)) = overload {
+            paced(pace).overloaded(how, rows, sent_at, Instant::now());
         }
         let Some((_, why)) = again.first() else { return came };
         if since.elapsed() + pause > PATIENCE {
@@ -848,19 +883,22 @@ where
             let _ = bundles.blocking_send(Err(why));
         }
     });
+    let (began, pace) = (Instant::now(), Mutex::new(Pace::new(Instant::now())));
     let (mut flights, mut held, mut bytes) = (FuturesUnordered::new(), HashSet::<u64>::new(), 0);
     let (mut next, mut ended, mut stopped) = (None::<Bundle>, false, *stop.borrow());
     loop {
         let halted = stopped || outcome.failed.is_some();
         // send the next once there is room for it, and no row in flight has a key of its
         let ready = next.take_if(|bundle| {
-            let room = flights.is_empty() || (flights.len() < BUNDLES && bytes + bundle.bytes <= FLIGHT_BYTES);
-            !halted && room && bundle.keys.is_disjoint(&held)
+            let room = flights.is_empty() || bytes + bundle.bytes <= FLIGHT_BYTES;
+            // the pace is asked last, since it takes what it refuses for held back by it alone
+            !halted && room && bundle.keys.is_disjoint(&held) && paced(&pace).takes(bundle.rows.len())
         });
         if let Some(bundle) = ready {
             bytes += bundle.bytes;
             held.extend(&bundle.keys);
-            flights.push(deliver(shoal, bundle, checked.import.if_absent, stop.clone()));
+            paced(&pace).sent(bundle.rows.len());
+            flights.push(deliver(shoal, bundle, checked.import.if_absent, &pace, stop.clone()));
         }
         // with nothing in flight, what is left is only what will not be sent
         if flights.is_empty() && (halted || (ended && next.is_none())) {
@@ -870,7 +908,11 @@ where
             Some(came) = flights.next(), if !flights.is_empty() => {
                 let Delivered { landed, skipped, refused: rows, stop: why, keys, bytes: of } = came;
                 bytes -= of;
-                held.retain(|key| !keys.contains(key));
+                // no other bundle in flight has a key of its
+                for key in &keys {
+                    held.remove(key);
+                }
+                paced(&pace).done(usize::try_from(landed).unwrap_or(usize::MAX) + rows.len(), Instant::now());
                 outcome.landed += landed;
                 outcome.skipped += skipped;
                 outcome.refused += rows.len() as u64 - skipped;
@@ -899,6 +941,20 @@ where
             next = read.recv().await.and_then(Result::ok);
         }
         outcome.unsent = next.and_then(|bundle| bundle.rows.first().map(|out| out.row.line));
+    }
+    {
+        let pace = paced(&pace);
+        event!(
+            Level::INFO,
+            msg = "an import ended",
+            landed = outcome.landed,
+            refused = outcome.refused,
+            took_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
+            shed = pace.shed,
+            timed_out = pace.timed_out,
+            most_in_flight = pace.most(),
+            window = pace.window(),
+        );
     }
     // dropped, so that a reader with more to send ends
     drop(read);

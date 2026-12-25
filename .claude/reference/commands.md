@@ -2540,8 +2540,8 @@ cargo test -p shoalctl --test script
 cargo test -p tmdb-dataset --test shoalctl_scripts   # and the UI opened in a pty where nothing names an inventory (Resolved #496)
 # rows imported (2026-12-24): the readers of CSV and JSON and the refused file; what refuses a file, what is sent again, a cancel and the
 # preview, over `shoalctl/tests/films/mod.rs`, whose node fails the inserts a test names; and 100,000 rows and a round trip on a node
-cargo test -p shoalctl --lib imports
-cargo test -p shoalctl --test imports
+cargo test -p shoalctl --lib imports     # `imports::pace` too: how many rows are in flight, over a made-up cluster and its clock
+cargo test -p shoalctl --test imports    # a stub that takes a while, or has room for so many rows (`films::Load`)
 cargo test -p tmdb-dataset --test shoalctl_imports -- --nocapture   # prints how long the 100,000 took
 # how a session reads (2026-12-24): `SET`'s level, page, deadline and node, over stub nodes that keep each query's options and every page; and
 # `Shoal::pinned` on a cluster of three
