@@ -2020,6 +2020,8 @@ what the cluster takes ([`Pace`](code:shoalctl/src/imports/pace.rs::Pace)):
 - **Once two rounds in a row are no faster** it goes back to the rows it had when it was fastest and keeps them for eight rounds. Then it tries a fifth fewer,
   which it keeps if that is as fast, and a quarter more if it is not. A round is as many rows as may be in flight, and 25 ms at least. One in which something else held the rows back, such as the reading of the file, is
   not judged, nor is the first after a change.
+- **Under 3,200 rows it grows without being judged**, unless a node shed some. That is what every import had in flight before, and on disks, where a round of a
+  hundred rows takes as long as one of three thousand, chance would shrink it.
 - **It doubles only while a round takes under a second, and grows no more past two and a half**, since a row waits for about a round and a write is
   given five seconds. Past that half as many are tried, and kept only if as many rows land: a cluster on disks takes long over a write however few
   it is given.

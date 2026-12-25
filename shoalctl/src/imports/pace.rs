@@ -22,6 +22,10 @@
 //! **One burst is answered once.** Whatever was sent before the window was last cut was sent by the window before it, so its being
 //! shed says nothing of the one there is now.
 //!
+//! **Only a node that says it is given too much is given fewer than 3,200.** The rounds of a cluster on disks take from half a second to four
+//! with a hundred rows in flight as with three thousand, so judged by them a window that small goes up and down by chance, and what it lands
+//! goes with it. Below that a window grows back without being judged after writes that timed out, and is judged after some were shed.
+//!
 //! **A stall is no size.** A cluster that takes nothing for a while times out every wave of rows sent again, and each cuts the window, so
 //! one that was cut doubles until it is half of what was too much, and grows by a quarter from there.
 //!
@@ -39,6 +43,9 @@ use super::ROWS_A_BUNDLE;
 
 /// How many rows are in flight at first, as decided with the user (2026-12-25)
 pub const ROWS_AT_FIRST: usize = 8 * ROWS_A_BUNDLE;
+
+/// How many rows are in flight before it is asked whether more are faster, which is what every import had before one had a pace
+const ROWS_UNJUDGED: usize = 32 * ROWS_A_BUNDLE;
 
 /// The least a round lasts, since the rate of a shorter one is mostly chance
 const ROUND_LEAST: Duration = Duration::from_millis(25);
@@ -139,6 +146,8 @@ pub struct Pace {
     own_wait: bool,
     /// What the window doubles up to after a cut, half of what was too much
     opens_to: usize,
+    /// Whether a node turned rows away since the window was last as large as what is not judged
+    full: bool,
 }
 
 impl Pace {
@@ -167,6 +176,7 @@ impl Pace {
             ended: false,
             own_wait: false,
             opens_to: 0,
+            full: false,
         }
     }
 
@@ -264,7 +274,14 @@ impl Pace {
         }
         // a round with room to spare says nothing of the window, nor does one with another window's rows
         let before = self.window;
-        if self.held_back && !self.mixed {
+        if self.held_back && self.window < self.least() {
+            // so few are given more whether or not that was faster, unless they wait too long as it is
+            match self.phase {
+                _ if lasted >= SLOW => {}
+                Phase::Opening => self.window *= 2,
+                _ => self.climb(),
+            }
+        } else if self.held_back && !self.mixed {
             self.judge(self.done as f64 / lasted.as_secs_f64(), lasted);
         }
         event!(
@@ -277,7 +294,17 @@ impl Pace {
             window = self.window,
             phase = ?self.phase,
         );
+        self.full &= self.window < ROWS_UNJUDGED;
         self.begin(now, self.window != before);
+    }
+
+    /// The rows in flight that are not judged, and that a round which was slow shrinks the window to at most
+    fn least(&self) -> usize {
+        // a node that turns rows away says how many it has room for, as one that takes long does not
+        match self.full {
+            true => ROWS_A_BUNDLE,
+            false => ROWS_UNJUDGED,
+        }
     }
 
     /// Note that a node was given more than it takes, halving the window unless it was cut since these rows were sent
@@ -296,6 +323,7 @@ impl Pace {
         if self.cut.is_some_and(|cut| sent_at <= cut) {
             return;
         }
+        self.full |= overload == Overload::Shed;
         self.cut(now);
     }
 
@@ -342,7 +370,7 @@ impl Pace {
         };
     }
 
-    /// Size the window by the rate of a round it held back
+    /// Size the window by the rate of a round it held back, never to less than what is not judged
     ///
     /// # Arguments
     ///
@@ -351,9 +379,9 @@ impl Pace {
     fn judge(&mut self, rate: f64, lasted: Duration) {
         let grows = lasted < SLOW;
         // half is tried once for rows that wait too long, unless it was and landed fewer
-        if !grows && !self.own_wait && self.phase != Phase::Easing && self.window > ROWS_A_BUNDLE {
+        if !grows && !self.own_wait && self.phase != Phase::Easing && self.window > self.least() {
             self.best = Some((rate, self.window));
-            (self.phase, self.window) = (Phase::Easing, (self.window / 2).max(ROWS_A_BUNDLE));
+            (self.phase, self.window) = (Phase::Easing, (self.window / 2).max(self.least()));
             self.own_wait = true;
             return;
         }
@@ -363,7 +391,7 @@ impl Pace {
             // the last round it is kept for says what another window has to do as well as
             Phase::Holding(0) => {
                 (self.best, self.own_wait) = (Some((rate, self.window)), false);
-                let eased = (self.window - self.window / 5).max(ROWS_A_BUNDLE);
+                let eased = (self.window - self.window / 5).max(self.least());
                 if eased < self.window {
                     (self.phase, self.window) = (Phase::Easing, eased);
                 } else if grows {
@@ -485,11 +513,11 @@ mod tests {
         // however long it runs it does not creep up
         cluster.run(&mut pace, 20_000);
         assert!((3_200..=9_600).contains(&pace.window()), "{pace:?}");
-        // a cluster that is full with less is given less
+        // a cluster that is full with less is given no more than what is not judged
         let mut cluster = Cluster::of(5_000.0);
         let mut pace = Pace::new(cluster.now);
         cluster.run(&mut pace, 2_000);
-        assert!(pace.window() <= 2 * ROWS_AT_FIRST, "{pace:?}");
+        assert!(pace.window() <= ROWS_UNJUDGED * 5 / 4, "{pace:?}");
     }
 
     /// A cluster whose speed is never twice the same is not given more and more for the rounds that happened to be fast
@@ -523,7 +551,7 @@ mod tests {
         let before = pace.window();
         cluster.rate = 200_000.0;
         cluster.run(&mut pace, 5_000);
-        assert!(pace.window() >= 3 * before, "{before} {pace:?}");
+        assert!(pace.window() >= 2 * before, "{before} {pace:?}");
     }
 
     /// A round in which the window held nothing back does not change it
@@ -548,7 +576,7 @@ mod tests {
         let mut pace = Pace::new(cluster.now);
         for bundles in 0..2_000 {
             cluster.run(&mut pace, 1);
-            assert!(bundles < 100 || pace.window() <= 2_000, "{pace:?}");
+            assert!(bundles < 100 || pace.window() <= ROWS_UNJUDGED, "{pace:?}");
         }
         // one that lands more with more in flight is not given what it takes seconds to land either
         let mut cluster = Cluster::of(100_000.0);
@@ -556,8 +584,8 @@ mod tests {
         cluster.run(&mut pace, 2_000);
         let before = pace.window();
         cluster.rate = 1_000.0;
-        cluster.run(&mut pace, 400);
-        assert!(before > 2_000 && pace.window() <= 2_000, "{before} {pace:?}");
+        cluster.run(&mut pace, 1_000);
+        assert!(before > ROWS_UNJUDGED && pace.window() <= ROWS_UNJUDGED * 5 / 4, "{before} {pace:?}");
     }
 
     /// A cluster that takes long over a write however few it is given, as one on disks does, is given no fewer for it
@@ -578,6 +606,29 @@ mod tests {
             least = least.min(pace.window());
         }
         assert!(least >= before * 2 / 5, "{before} {least} {pace:?}");
+    }
+
+    /// A cluster whose every write takes long, and never twice the same, is not given fewer and fewer for the rounds that happened to be slow
+    #[test]
+    fn a_window_does_not_creep_down_on_a_noisy_cluster() {
+        let mut said = Vec::new();
+        for seed in 1..=20_u64 {
+            let mut cluster = Cluster::of(100_000.0);
+            let mut pace = Pace::new(cluster.now);
+            let mut state = seed;
+            let mut windows = Vec::new();
+            for _ in 0..200 {
+                // from half a second to two for each round, however few are in flight
+                state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                cluster.wait = Duration::from_millis(500 + (state >> 33) % 1_500);
+                let bundles = pace.window() / ROWS_A_BUNDLE;
+                cluster.run(&mut pace, bundles);
+                windows.push(pace.window());
+            }
+            windows.sort_unstable();
+            said.push((windows[10], windows[100]));
+        }
+        assert!(said.iter().all(|(low, usual)| *low >= 2_400 && *usual >= 3_200), "{said:?}");
     }
 
     /// Rows that are sent again wait for room in the window, and new ones wait for them
