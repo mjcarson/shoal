@@ -246,6 +246,7 @@
   - [F179. Totals of a partition, folded on its shard](features/partition-totals.md)
   - [F180. Whether a field has a value, in a scan's `WHERE`](features/null-tests.md)
   - [F181. A `SCAN` of a projection in SHQL](features/shql-scan-projection.md)
+  - [F182. A standalone node's figures](features/standalone-stats.md)
 
 # Direction
 

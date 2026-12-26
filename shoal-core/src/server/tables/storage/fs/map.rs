@@ -1016,6 +1016,16 @@ impl TabletUsage {
         }
     }
 
+    /// What every tablet holds, summed
+    #[must_use]
+    pub fn total(&self) -> GroupUsage {
+        GroupUsage {
+            bytes: self.bytes.iter().sum(),
+            partitions: self.partitions.iter().sum(),
+            chained: self.chained.iter().sum(),
+        }
+    }
+
     /// Count a partition's entry onto its tablet
     ///
     /// # Arguments
@@ -2312,6 +2322,15 @@ impl ArchiveMap {
     #[must_use]
     pub fn usage_over(&self, tablets: &[u16]) -> GroupUsage {
         self.usage.borrow().over(tablets)
+    }
+
+    /// What the archives hold over every tablet, summed in place from the counters
+    ///
+    /// What a shard that hosts no groups reports a table by
+    /// ([F182](../../../../../../docs/src/features/standalone-stats.md)).
+    #[must_use]
+    pub fn usage_total(&self) -> GroupUsage {
+        self.usage.borrow().total()
     }
 
     /// Which state the usage counters are in, so a sum taken over them is taken again only once
@@ -3898,6 +3917,9 @@ mod tests {
                 assert_eq!(in_place.partitions, sum(&copy.partitions), "partitions over {tablets:?}");
                 assert_eq!(in_place.chained, sum(&copy.chained), "chains over {tablets:?}");
             }
+            // and the whole table's is every tablet's (F182)
+            assert_eq!(map.usage_total(), map.usage_over(&all));
+            assert_eq!(map.usage_total().partitions, 40);
             // and the figures are the partitions' own: tablet 7's two, 9's chain, 11's none
             assert_eq!(map.usage_over(&[7]).partitions, 2);
             assert_eq!(map.usage_over(&[7]).bytes, 107 + 64);

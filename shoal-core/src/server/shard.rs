@@ -18,6 +18,7 @@ pub mod repair;
 pub mod restore;
 pub mod running;
 mod snapshots;
+mod stats;
 pub mod scan;
 pub mod walk;
 
@@ -4238,6 +4239,11 @@ where
             self.admin_partitions(tx, client, id, ask);
             return;
         }
+        // and a standalone node's figures by its shards, since it has no control thread to hold them (F182)
+        if let (None, crate::shared::protocol::admin::AdminKind::Stats { table }) = (&self.control, &request.kind) {
+            self.admin_stats(tx, id, table.clone());
+            return;
+        }
         let Some(control) = self.control.clone() else {
             let answer = refuse(AdminError::new(
                 ErrorCode::Unavailable,
@@ -8199,6 +8205,8 @@ where
                 ServerMsg::Running(call) => self.handle_running(*call).await?,
                 // or for a table's largest or busiest partitions, as does this shard's own work for one (F177)
                 ServerMsg::Partitions(call) => self.handle_partitions(*call)?,
+                // or what this shard holds and counts, for a standalone node's figures (F182)
+                ServerMsg::Figures(reply) => self.handle_figures(&reply),
                 // start an object operation a connection read (F80)
                 ServerMsg::Object {
                     client,

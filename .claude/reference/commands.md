@@ -2298,6 +2298,11 @@ cargo test -p shoal --test cluster_fixture -- --test-threads 6 from_another_clie
 cargo test -p shoalctl --test running
 cargo test -p tmdb-dataset --test shoalctl_running
 cargo test -p shoal --test scans a_dropped_client_closes_its_scans_connections
+# a standalone node's figures (F182): what its tables and bucket hold once compacted and after a restart, narrowed, and its rates; the
+# tracker over shards with no groups; and a bench by `--addr` that reads them
+cargo test -p shoal --test standalone_stats
+cargo test -p shoal-core --lib stats
+cargo test -p bench-dataset --test bench_run
 # a table's largest and busiest partitions (F177): the sketch and the folds; a standalone node's, in memory, archived and restarted;
 # three members' put together, and wire 31's gate; the statement in shoalctl's menu, and its rows over a real node
 cargo test -p shoal-core --lib -- server::partitions server::shard::partitions

@@ -45,8 +45,9 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
     what both places did before.
   - For `--addr`: through the address, with no credentials, the way the driver connects.
   - `hand_poller` and the sampler both use it.
-- **A read that never answers is said once and recorded.** A standalone node refuses the read, as
-  does a node that requires credentials the bench does not have. The run logs why once, and the
+- **A read that never answers is said once and recorded.** ~~A standalone node refuses the read, as
+  does a node that requires credentials the bench does not have.~~ A node that requires credentials the bench does not have refuses
+  it. A standalone node answers it since [F182](../../features/standalone-stats.md), so its runs hold its figures. The run logs why once, and the
   capture records it as `RunResult.figures_unread`, which `bench show` and `bench compare` print.
 - **The sampler's wait ends when its arm does.** A sampler that slept out its two seconds after the
   arm ended would have added up to two seconds to every run of an `--addr` capture. It now waits on
@@ -79,7 +80,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
 | --- | --- |
 | `bench-dataset` `stats::a_run_by_addr_records_the_nodes_answers` | The capture's server series is empty for a cluster node reached by `--addr` |
 | `bench-dataset` `stats::every_metric_that_should_move_does` | The figures are read off the same node beside a real run; it fails if the node's figures stop reaching the view |
-| `bench-dataset` `bench_run::a_run_against_one_node_writes_a_capture_that_compares` | A standalone node's runs no longer say why they read no figures |
+| `bench-dataset` `bench_run::a_run_against_one_node_writes_a_capture_that_compares` | ~~A standalone node's runs no longer say why they read no figures~~ Since [F182](../../features/standalone-stats.md), a standalone node's runs hold none of its figures |
 
 ## Related
 

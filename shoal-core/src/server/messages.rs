@@ -606,6 +606,9 @@ where
     /// What a table's largest or busiest partitions here are, asked by the shard an admin request reached or by
     /// this shard's own work for one ([F177](../../../docs/src/features/hot-partitions.md))
     Partitions(Box<crate::server::shard::partitions::PartitionsCall>),
+    /// What this shard holds and counts, asked by the shard a read of a standalone node's figures reached
+    /// ([F182](../../../docs/src/features/standalone-stats.md))
+    Figures(kanal::Sender<crate::server::replication::ShardReplication>),
     /// An object operation a client's connection read, with a put's bytes once they are all in
     ///
     /// Handed to the shard coordinating the connection, which checks the bucket and its grant and
@@ -1270,6 +1273,7 @@ impl<D: ShoalDatabase> ServerMsg<D> {
             ServerMsg::ScanServed(_) => "message:ScanServed",
             ServerMsg::Running(_) => "message:Running",
             ServerMsg::Partitions(_) => "message:Partitions",
+            ServerMsg::Figures(_) => "message:Figures",
             ServerMsg::Query { .. } => "message:Query",
             ServerMsg::Released { .. } => "message:Released",
             ServerMsg::Gathered { .. } => "message:Gathered",
@@ -1356,6 +1360,7 @@ impl<D: ShoalDatabase> ServerMsg<D> {
             // each shard is asked on a message of its own, so one that does not answer is known (F176)
             ServerMsg::Running(_) => return Err("What is running is asked of each shard by name"),
             ServerMsg::Partitions(_) => return Err("A table's partitions are asked of each shard by name"),
+            ServerMsg::Figures(_) => return Err("A node's figures are asked of each shard by name"),
             // a forward is handed to the shard that accepted it and is never broadcast
             ServerMsg::Forward { .. } => {
                 return Err("A forwarded bundle is only ever handed to the shard that accepted it")

@@ -147,7 +147,7 @@ hold is counted by connection.
   its own, which is what a page reaches.
 - **No view shows the figures yet.** `shed_share`, `shed_held` and `stalled` are in a node's `ScanPageFigures`
   beside F144's, which shoaladm's stats view does not read either: it reads a cluster's members, which answer no
-  client's scan before M25, and a standalone node answers no stats remotely. They are read in process today, and
+  client's scan before M25, and ~~a standalone node answers no stats remotely~~ a standalone node answers its own only since [F182](standalone-stats.md). They are read in process today, and
   the stats view takes the client page figures with M25.
 
 ## Invariants to uphold

@@ -275,6 +275,22 @@ impl IntegrityStats {
     }
 }
 
+/// What a shard that hosts no tablet groups holds of one table
+/// ([F182](../../../../docs/src/features/standalone-stats.md))
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TableHolding {
+    /// The table, by the name the schema spells it
+    pub table: String,
+    /// Tablets the shard hosts
+    pub tablets: u64,
+    /// Bytes the shard's archives of the table hold
+    pub bytes: u64,
+    /// Partitions they hold
+    pub partitions: u64,
+    /// Partitions they hold as a base with fragments over it
+    pub chained: u64,
+}
+
 /// What one shard reports about every group it hosts
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ShardReplication {
@@ -282,6 +298,10 @@ pub struct ShardReplication {
     pub shard: usize,
     /// Every group, in group order
     pub groups: Vec<GroupReport>,
+    /// What it holds of each table, from a shard that hosts no groups alone: a standalone node's
+    /// ([F182](../../../../docs/src/features/standalone-stats.md))
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tables: Vec<TableHolding>,
     /// Bytes proposed through this shard and not yet answered, across every group
     pub pending_bytes: usize,
     /// Bytes every volatile group's log holds together

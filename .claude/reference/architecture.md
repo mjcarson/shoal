@@ -770,6 +770,11 @@ go through `shoal`.**
   scans' pace. **The busiest** are counted in `Shard::handle_query` alone, since a parked query runs again past it, in a sketch of
   4,096 (`server/partitions.rs`), **and only while somebody asks**: the list of counts is empty otherwise. The winners alone have a
   record read, for their key. `judge_table` says who may read a table whole, for a scan and this. Wire 31
+- Since [F182](docs/src/features/standalone-stats.md) a standalone node answers `AdminKind::Stats` about itself, as the leader of a
+  cluster of one (`shard/stats.rs`). Each shard is asked for its report by a `ServerMsg::Figures` **only when somebody reads**, and a
+  task folds them with the one `NodeStatsTracker` in `Comms`, which starts again after 30 s unread. **A shard that does not answer
+  refuses the read**, since a sum without it makes a table look smaller. `ShardReplication::tables` says what a shard with no groups
+  holds, **and is empty on a cluster node**, whose copies it would count as led. Per-table write rates read zero there
 - Since [F178](docs/src/features/group-by-several-fields.md) a group is by up to six fields, answered by a cluster only once wire 32 is
   activated (`GROUP_FIELDS_WIRE_VERSION`). **An ask of no field or one keeps version 1's bytes**, and one of several is version 2 in
   the same 80. Its key is `GroupKey::Several`, **the last variant, so one field's answer keeps its bytes**, and a row's borrowed key

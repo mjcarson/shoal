@@ -24,7 +24,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tracing::instrument;
 use uuid::Uuid;
@@ -50,6 +50,9 @@ pub const STATS_EVERY_REPORTS: u32 = 4;
 
 /// How many of its figures' intervals a member may miss before its rates are read as stale
 pub const STALE_AFTER_INTERVALS: u64 = 3;
+
+/// How long a node that ticks only when read goes unread before its rates start again (F182)
+const UNREAD_FOR: Duration = Duration::from_secs(30);
 
 /// The time constants of the three windows, in seconds
 const WINDOW_SECS: [f64; 3] = [10.0, 60.0, 300.0];
@@ -455,6 +458,35 @@ pub struct NodeStatsTracker {
 }
 
 impl NodeStatsTracker {
+    /// Take one tick because somebody asked, on a node that takes none by itself
+    ///
+    /// A standalone node has no control thread to tick on, so its rates are over the time between
+    /// two reads. After [`UNREAD_FOR`] with none the tracker starts again, and the read is a first
+    /// one with every rate zero: a ten second window over a quiet hour would be that hour's average
+    /// ([F182](../../../../docs/src/features/standalone-stats.md)).
+    ///
+    /// # Arguments
+    ///
+    /// * `node` - The node
+    /// * `now` - When the tick is taken
+    /// * `now_ms` - The same, in milliseconds since the epoch, for the figures' timestamp
+    /// * `shards` - Every shard's report
+    /// * `free_bytes` - The free bytes on the node's storage, zero when it could not read them
+    pub fn tick_when_read(
+        &mut self,
+        node: NodeId,
+        now: Instant,
+        now_ms: u64,
+        shards: &BTreeMap<usize, Arc<ShardReplication>>,
+        free_bytes: u64,
+    ) -> NodeStats {
+        // nobody has read these for so long that the readings before say nothing of now
+        if self.last.is_some_and(|last| now.saturating_duration_since(last) > UNREAD_FOR) {
+            *self = NodeStatsTracker::default();
+        }
+        self.tick(node, now, now_ms, shards, free_bytes)
+    }
+
     /// Take one tick: read every shard's newest report and derive the node's figures
     ///
     /// The first tick only records where the counters stand, and reports every rate as zero.
@@ -520,6 +552,18 @@ impl NodeStatsTracker {
                     tick.led.absorb(&gained);
                     led_gains.push((group.group, group.table_name.clone(), gained));
                 }
+            }
+            // a shard that hosts no groups says what it holds a table at a time, and leads all of it,
+            // since nobody else holds a copy; its writes are not counted by table (F182)
+            for held in &report.tables {
+                let figures = &mut ticks.entry(held.table.clone()).or_default().figures;
+                figures.tablets += held.tablets;
+                figures.tablets_led += held.tablets;
+                figures.partitions += held.partitions;
+                figures.partitions_led += held.partitions;
+                figures.chained += held.chained;
+                figures.bytes += held.bytes;
+                figures.bytes_led += held.bytes;
             }
         }
         // the groups gone since the tick before are forgotten with it
@@ -1154,12 +1198,10 @@ fn eta_ms(progress: &PlanProgress) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
     use crate::server::control::migrate::{GroupMove, MovePhase, MoveStats};
     use crate::server::control::plan::{PlanKind, PlanPhase, PlanStep};
-    use crate::server::replication::GroupReport;
+    use crate::server::replication::{GroupReport, TableHolding};
     use crate::shared::identity::{ShardAddr, TableId};
 
     /// A group report for one table with cumulative counters
@@ -1236,6 +1278,54 @@ mod tests {
                 ..ShardReplication::default()
             },
         )])
+    }
+
+    /// What two shards that host no groups hold is one table's, hosted and led alike (F182)
+    #[test]
+    fn a_table_held_with_no_groups_is_summed_over_the_shards() {
+        // each shard's share of one table, the second's with a chain
+        let report = |shard: usize, partitions: u64, chained: u64| ShardReplication {
+            shard,
+            tables: vec![TableHolding {
+                table: "Film".to_string(),
+                tablets: 2048,
+                bytes: partitions * 100,
+                partitions,
+                chained,
+            }],
+            ..ShardReplication::default()
+        };
+        let shards = shared([(0, report(0, 35, 0)), (1, report(1, 25, 3))]);
+        let stats = NodeStatsTracker::default().tick(NodeId(Uuid::new_v4()), Instant::now(), 1, &shards, 0);
+        assert_eq!(stats.tables.len(), 1);
+        // the table's own row, and the node's total, which is that one table's
+        for held in [&stats.tables[0], &stats.total] {
+            assert_eq!((held.partitions, held.bytes, held.tablets, held.chained), (60, 6000, 4096, 3));
+            assert_eq!((held.partitions_led, held.bytes_led, held.tablets_led), (60, 6000, 4096));
+            assert_eq!((held.groups, held.groups_led), (0, 0));
+        }
+    }
+
+    /// A tracker ticked only when read has rates between two reads, and none at the first after a long quiet (F182)
+    #[test]
+    fn a_tracker_long_unread_starts_again() {
+        let answered = |inserts: u64| {
+            let mut queries = QueryCounters::default();
+            queries.answers[0] = inserts;
+            shared([(0, ShardReplication { queries, ..ShardReplication::default() })])
+        };
+        let mut tracker = NodeStatsTracker::default();
+        let (node, start) = (NodeId(Uuid::new_v4()), Instant::now());
+        let mut rate = |secs: u64, inserts: u64| {
+            let at = start + Duration::from_secs(secs);
+            let stats = tracker.tick_when_read(node, at, 1, &answered(inserts), 0);
+            stats.queries.ops.first().map_or(0.0, |op| op.rate.r10s)
+        };
+        assert_eq!(rate(0, 100), 0.0);
+        assert!((rate(2, 300) - 100.0).abs() < 1e-6);
+        // an hour on, what was answered meanwhile is no rate of now's, and the next read has one again
+        assert_eq!(rate(3602, 900_000), 0.0);
+        assert!((rate(3604, 900_100) - 50.0).abs() < 1e-6);
     }
 
     /// The busiest led groups come busiest first, idle ones left out, and no more than the cap

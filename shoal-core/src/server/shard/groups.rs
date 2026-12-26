@@ -56,7 +56,7 @@ use crate::server::replication::snapshot::{
 use crate::server::replication::{
     ApplyOutcome, ApplyWaitEnd, BarrierAnswer, CommandResult, PlacementAnswer, DataConfig, GroupMachine, GroupNetwork,
     GroupReport, IntegrityStats, Lease, MachineState, ProposalOutcome, Remembered, ReplicationVerb,
-    ResultKind, RpcFailure, ShardNetwork, ShardPeer, ShardReplication, SnapshotStats, Stall,
+    ResultKind, RpcFailure, ShardNetwork, ShardPeer, ShardReplication, SnapshotStats, Stall, TableHolding,
 };
 use crate::server::ring::Ring;
 use crate::server::stage_profile::{StageDurability, StageOp, Stamp};
@@ -4157,6 +4157,10 @@ where
         let Some(replication) = self.replication.as_ref() else {
             return ShardReplication {
                 shard: self.shard_id,
+                // what it holds of each table, which no group says for it (F182)
+                tables: self.table_holdings(),
+                // and what each bucket's last reclamation pass found here
+                buckets: self.meta_client.buckets(),
                 reads: self.read_stats,
                 memory_bytes: u64::try_from(*self.memory_usage.borrow()).unwrap_or(u64::MAX),
                 archive_map_bytes: u64::try_from(self.table_map.index_bytes()).unwrap_or(u64::MAX),
@@ -4197,6 +4201,34 @@ where
         let mut groups = Vec::with_capacity(replication.groups.len());
         self.build_group_reports(None, usize::MAX, &mut groups, parts);
         self.finish_replication_report(groups, parts)
+    }
+
+    /// What this shard holds of each table, for one that hosts no groups to say it by
+    /// ([F182](../../../../docs/src/features/standalone-stats.md))
+    ///
+    /// Nothing on a cluster node, whose shard has groups to come: these would count it as leading
+    /// what it only holds a copy of.
+    fn table_holdings(&self) -> Vec<TableHolding> {
+        if self.control.is_some() {
+            return Vec::new();
+        }
+        // the hosting deals every table's tablets alike
+        let hosted = self.hosting.tablets_per_executor();
+        let tablets = hosted.get(self.shard_id).map_or(0, |tablets| *tablets as u64);
+        <D::ClientType as QuerySupport>::table_names()
+            .iter()
+            .filter_map(|name| {
+                // a table kept in memory alone has no archives, and holds nothing in them
+                let usage = self.table_map.table_usage(D::table_of_id(TableId::of(name))?);
+                Some(TableHolding {
+                    table: (*name).to_string(),
+                    tablets,
+                    bytes: usage.bytes,
+                    partitions: usage.partitions,
+                    chained: usage.chained,
+                })
+            })
+            .collect()
     }
 
     /// What a group's tablets hold in its table's archives, summed again only once the table's map
@@ -4405,6 +4437,8 @@ where
         parts.mark("report:profile");
         let report = ShardReplication {
             shard: self.shard_id,
+            // each group says what it holds of its table
+            tables: Vec::new(),
             recovery,
             // what each bucket holds in the groups this shard leads, and its operations (F93)
             buckets: self.meta_client.buckets(),

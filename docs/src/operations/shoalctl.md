@@ -2509,7 +2509,8 @@ line under the cursor, and under that when they were read.
   `partial` over the sum of those that can be read. A member that stays down keeps the figures as they were.
 - **A zero is never drawn**, since a table just written says it as an empty one does. The line has its name alone, and the foot
   `nothing counted yet`, or the statement that opens it where no member spoke of it.
-- **A standalone node has none**, since it answers no admin read, and the foot says so.
+- ~~**A standalone node has none**, since it answers no admin read, and the foot says so.~~ **A standalone node has them too**, since
+  [F182](../features/standalone-stats.md) (2026-12-26). One built before that refuses the read, and the foot says so.
 - **A sidebar too narrow** for both drops the bytes, then the count, and never any of a name.
 
 ### From a value to a query

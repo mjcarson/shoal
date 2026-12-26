@@ -92,9 +92,9 @@ async fn a_run_against_one_node_writes_a_capture_that_compares() {
             if let Some(verify) = &run.verify {
                 assert_eq!(verify.lost, 0, "{} lost acknowledged inserts", arm.id);
             }
-            // a node that is no cluster member keeps no figures, which the run records
-            assert!(run.server_series.is_empty(), "{}: {:?}", arm.id, run.server_series);
-            assert!(run.figures_unread.is_some(), "{} does not say why it read no figures", arm.id);
+            // a node that is no cluster member answers its own figures (F182), read as each run began
+            assert_eq!(run.figures_unread, None, "{}", arm.id);
+            assert!(!run.server_series.is_empty(), "{} read no figures of its node", arm.id);
             // and a node started by hand has no host to read the devices of, which it says (F71)
             assert!(run.devices.is_empty(), "{}: {:?}", arm.id, run.devices);
             assert!(

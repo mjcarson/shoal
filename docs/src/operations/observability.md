@@ -333,8 +333,8 @@ There are still no counters and no gauges in the sense of something scrapeable. 
 latency,~~ Queue depth, ~~resident bytes,~~ cache hit rate, and the number of blocked queries are all
 unobservable except by inference from spans. A cluster node's throughput by kind and its p50
 and p99 latency are read through `Stats` since [F65](../features/query-figures-home-tab.md),
-and its resident bytes since [F52](../features/cluster-stats.md); a standalone node answers
-none of it.
+and its resident bytes since [F52](../features/cluster-stats.md); ~~a standalone node answers
+none of it~~ a standalone node answers them too since [F182](../features/standalone-stats.md).
 
 The one exception is recovery, which does keep counts —
 [`RecoveryStats`](../storage/recovery.md#what-recovery-discards), reachable in-process through
@@ -665,7 +665,8 @@ For running Shoal anywhere real, the gaps are:
 - **No introspection.** No way to ask a running server for its ~~shard count, table list,~~
   resident bytes, LRU depth, or compaction backlog. A cluster node answers its shard count,
   its tables, its tablet groups, tablets, archived partitions and archived bytes through
-  `Stats` since [F52](../features/cluster-stats.md); a standalone node answers none of it.
+  `Stats` since [F52](../features/cluster-stats.md); ~~a standalone node answers none of it~~ a standalone node
+  answers all but the groups, of which it has none, since [F182](../features/standalone-stats.md).
 - **No slow-query log.**
 - **No structured error reporting to clients** — server-side failures are panics
   ([Wire Protocol](../architecture/wire-protocol.md#limitations)).

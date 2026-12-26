@@ -246,7 +246,8 @@ open plans
 - **Figures from a member that has stopped reporting stay held.** They are marked `stale` after
   three of their intervals (`STALE_AFTER_INTERVALS`), and shoalctl blanks their rates and marks
   the age with `!`.
-- **Cluster nodes only.** A standalone node refuses admin requests, so it has no `Stats`.
+- ~~**Cluster nodes only.** A standalone node refuses admin requests, so it has no `Stats`.~~ A standalone node answers it about
+  itself since [F182](standalone-stats.md), with its per-table write rates at zero.
 - **No metrics endpoint.** This is a read an operator's tool polls. Nothing is pushed to a
   monitoring system, and the rest of [Observability](../operations/observability.md#what-is-missing)'s
   list is still open.
