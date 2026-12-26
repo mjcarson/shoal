@@ -43,6 +43,7 @@ use crate::progress::{BenchEvent, Phase, Progress};
 use crate::results::{CleanupFacts, SecondPhase, SecondSample, VerifyFacts};
 use crate::seed::Seeded;
 use crate::spec::ReadLevel;
+use shoal::shared::levels::LatencyLevel;
 use crate::window::{OpKind, Outcome, Window};
 
 pub mod endpoint;
@@ -889,7 +890,7 @@ impl<E: ObjectEndpoint> ObjectDriver<E> {
                         if object >= count {
                             return;
                         }
-                        let (outcome, sent, _) = put(&*client, &dataset, size, object).await;
+                        let (outcome, sent, _) = put(&*client, &dataset, size, object, None).await;
                         if matches!(outcome, Outcome::Ok(_)) {
                             space.acked.lock().expect("the acknowledged").insert(object);
                         }
@@ -921,6 +922,8 @@ impl<E: ObjectEndpoint> ObjectDriver<E> {
     /// * `stream_name` - The name the picks' stream is drawn under, the arm's id and run
     /// * `clock` - The arm's clock, started by the caller
     /// * `progress` - Where each second is sent
+    /// * `latency` - The latency level its every operation is sent at, or none for their default
+    ///   ([F180](../../docs/src/features/bench-latency-levels.md))
     #[allow(clippy::too_many_arguments)]
     pub async fn run_arm(
         &self,
@@ -931,6 +934,7 @@ impl<E: ObjectEndpoint> ObjectDriver<E> {
         stream_name: &str,
         clock: Arc<ArmClock>,
         progress: &Progress,
+        latency: Option<LatencyLevel>,
     ) -> ArmOutcome {
         // every stream's seconds, and the namespaces this arm's size reads and writes
         let streams = arm.concurrency.max(1);
@@ -984,7 +988,7 @@ impl<E: ObjectEndpoint> ObjectDriver<E> {
                             }
                             let object = next % dataset.description.objects;
                             let (outcome, sent, received) =
-                                put(&*client, dataset, size, object).await;
+                                put(&*client, dataset, size, object, latency).await;
                             if matches!(outcome, Outcome::Ok(_)) {
                                 space.acked.lock().expect("the acknowledged").insert(object);
                             }
@@ -996,7 +1000,7 @@ impl<E: ObjectEndpoint> ObjectDriver<E> {
                             let object = draw.below(preloaded);
                             let whole = matches!(op, Op::Get);
                             let (outcome, received) =
-                                read(&*client, dataset, size, object, whole, level).await;
+                                read(&*client, dataset, size, object, whole, level, latency).await;
                             (if whole { "get" } else { "stat" }, outcome, 0, received)
                         }
                         Op::Patch => {
@@ -1006,7 +1010,7 @@ impl<E: ObjectEndpoint> ObjectDriver<E> {
                             let room = object_len(dataset, size, object).saturating_sub(mix.patch_bytes) / PATCH_BYTES;
                             let offset = draw.below(room.max(1)) * PATCH_BYTES;
                             let (outcome, sent) =
-                                patch(&*client, dataset, size, object, offset, mix.patch_bytes).await;
+                                patch(&*client, dataset, size, object, offset, mix.patch_bytes, latency).await;
                             ("patch", outcome, sent, 0)
                         }
                     };
@@ -1418,11 +1422,14 @@ fn failed(error: &EndpointError) -> Outcome {
 /// * `dataset` - Its dataset
 /// * `size` - The size, or none for the description's own
 /// * `object` - Its index
+/// * `latency` - The latency level it is put at, if the arm names one; a preload's never does
+///   ([F180](../../docs/src/features/bench-latency-levels.md))
 async fn put<E: ObjectEndpoint>(
     client: &E,
     dataset: &ObjectDataset,
     size: Option<u64>,
     object: u64,
+    latency: Option<LatencyLevel>,
 ) -> (Outcome, u64, u64) {
     // the bytes are made on the stream that sends them, and timed with the put
     let started = Instant::now();
@@ -1430,7 +1437,7 @@ async fn put<E: ObjectEndpoint>(
     let path = object_path(dataset, size, object);
     let sent = bytes.len() as u64;
     // the endpoint is handed a reference of its own, so the bytes are freed once the time is taken
-    match client.put(dataset, &path, bytes.clone()).await {
+    match client.put_leveled(dataset, &path, bytes.clone(), latency).await {
         Ok(()) => (Outcome::Ok(started.elapsed()), sent, 0),
         Err(error) => (failed(&error), sent, 0),
     }
@@ -1450,6 +1457,8 @@ async fn put<E: ObjectEndpoint>(
 /// * `object` - Its index
 /// * `offset` - Where in it the write starts
 /// * `len` - How many bytes it writes, fewer past the object's end
+/// * `latency` - The latency level it is written at, if the arm names one
+///   ([F180](../../docs/src/features/bench-latency-levels.md))
 async fn patch<E: ObjectEndpoint>(
     client: &E,
     dataset: &ObjectDataset,
@@ -1457,6 +1466,7 @@ async fn patch<E: ObjectEndpoint>(
     object: u64,
     offset: u64,
     len: u64,
+    latency: Option<LatencyLevel>,
 ) -> (Outcome, u64) {
     let started = Instant::now();
     // the object's own bytes at the offset, made again on the stream that sends them
@@ -1467,7 +1477,7 @@ async fn patch<E: ObjectEndpoint>(
     let bytes = Bytes::from(bytes);
     let sent = bytes.len() as u64;
     let path = object_path(dataset, size, object);
-    match client.write_at(dataset, &path, offset, bytes.clone()).await {
+    match client.write_at_leveled(dataset, &path, offset, bytes.clone(), latency).await {
         Ok(()) => (Outcome::Ok(started.elapsed()), sent),
         Err(error) => (failed(&error), sent),
     }
@@ -1485,6 +1495,8 @@ async fn patch<E: ObjectEndpoint>(
 /// * `object` - Its index
 /// * `whole` - Whether to read its bytes, or only stat it
 /// * `level` - The level it is read at
+/// * `latency` - The latency level it is read at, if the arm names one
+///   ([F180](../../docs/src/features/bench-latency-levels.md))
 async fn read<E: ObjectEndpoint>(
     client: &E,
     dataset: &ObjectDataset,
@@ -1492,13 +1504,14 @@ async fn read<E: ObjectEndpoint>(
     object: u64,
     whole: bool,
     level: ReadLevel,
+    latency: Option<LatencyLevel>,
 ) -> (Outcome, u64) {
     let started = Instant::now();
     let path = object_path(dataset, size, object);
     let answered = if whole {
-        client.get(dataset, &path, level).await.map(Some)
+        client.get_leveled(dataset, &path, level, latency).await.map(Some)
     } else {
-        client.stat(dataset, &path, level).await.map(|()| None)
+        client.stat_leveled(dataset, &path, level, latency).await.map(|()| None)
     };
     match answered {
         Ok(bytes) => {
@@ -1800,7 +1813,7 @@ mod tests {
         };
         let clock = crate::driver::ArmClock::start(std::time::Duration::from_millis(200));
         let outcome = driver
-            .run_arm(&arm, std::time::Duration::ZERO, std::time::Duration::from_millis(200), 7, mix, clock, &crate::progress::Progress::none())
+            .run_arm(&arm, std::time::Duration::ZERO, std::time::Duration::from_millis(200), 7, mix, clock, &crate::progress::Progress::none(), None)
             .await;
         crate::window::Window::sum(&outcome.seconds)
     }

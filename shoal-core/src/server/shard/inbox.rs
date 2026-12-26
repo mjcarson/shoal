@@ -83,6 +83,18 @@ impl QueueLevel {
         }
     }
 
+    /// The level a request names that this queue orders, none for System's, which no request names
+    /// ([F180](../../../../docs/src/features/bench-latency-levels.md))
+    #[must_use]
+    pub const fn request_level(self) -> Option<LatencyLevel> {
+        match self {
+            QueueLevel::System => None,
+            QueueLevel::Critical => Some(LatencyLevel::Critical),
+            QueueLevel::Standard => Some(LatencyLevel::Standard),
+            QueueLevel::Bulk => Some(LatencyLevel::Bulk),
+        }
+    }
+
     /// The name a figure and a log line give this level
     #[must_use]
     pub const fn name(self) -> &'static str {
@@ -178,6 +190,11 @@ pub struct LeveledInbox<M> {
     len: usize,
     /// The same count, where every shard of the node reads it beside this shard's channel's length
     shared: Arc<AtomicUsize>,
+    /// The messages taken after waiting here, a count a level a request names, Critical's first
+    /// ([F180](../../../../docs/src/features/bench-latency-levels.md))
+    held: [u64; LatencyLevel::ALL.len()],
+    /// Of them, those taken ahead of a higher level's by their level's bound, a count a level (F180)
+    forced: [u64; LatencyLevel::ALL.len()],
 }
 
 impl<M> LeveledInbox<M> {
@@ -194,7 +211,17 @@ impl<M> LeveledInbox<M> {
             next_seq: 0,
             len: 0,
             shared,
+            held: [0; LatencyLevel::ALL.len()],
+            forced: [0; LatencyLevel::ALL.len()],
         }
+    }
+
+    /// The messages of each level a request names taken after waiting here, and of them those taken ahead of a higher
+    /// level's by their bound, each Critical's first; a message that came alone is taken as it came and never held
+    /// ([F180](../../../../docs/src/features/bench-latency-levels.md))
+    #[must_use]
+    pub fn held(&self) -> ([u64; LatencyLevel::ALL.len()], [u64; LatencyLevel::ALL.len()]) {
+        (self.held, self.forced)
     }
 
     /// Whether no message is held, which is all the loop asks while every message is Standard: one length check
@@ -281,6 +308,11 @@ impl<M> LeveledInbox<M> {
         self.bounds[chosen].passed_since = None;
         self.len -= 1;
         self.shared.fetch_sub(1, Ordering::Relaxed);
+        // counted at the level a request named, System's never (F180)
+        if let Some(level) = QueueLevel::ALL[chosen].request_level() {
+            self.held[level.index()] += 1;
+            self.forced[level.index()] += u64::from(forced);
+        }
         Some((
             held.msg,
             Taken {
@@ -574,5 +606,32 @@ mod tests {
             Instant::now()
         });
         assert_eq!(read.get(), 1);
+    }
+
+    /// Every message taken after waiting is counted at the level a request named, and those taken ahead of a higher
+    /// level's by their bound counted as forced beside them, System's counted at none
+    /// ([F180](../../../../docs/src/features/bench-latency-levels.md))
+    #[test]
+    fn each_levels_takes_and_forced_takes_are_counted() {
+        let (mut inbox, _) = inbox();
+        let start = Instant::now();
+        // a Bulk message behind a steady Critical one, and a System message above them both
+        inbox.push("bulk", Placement::At(QueueLevel::Bulk));
+        inbox.push("system", Placement::At(QueueLevel::System));
+        inbox.push("critical", Placement::At(QueueLevel::Critical));
+        assert_eq!(inbox.pop(|| start).unwrap().0, "system");
+        assert_eq!(inbox.pop(|| start).unwrap().0, "critical");
+        // Critical steady past Bulk's bound: Bulk is taken ahead of it, forced
+        inbox.push("critical", Placement::At(QueueLevel::Critical));
+        let (msg, taken) = inbox.pop(|| start + FORCED_EVERY).unwrap();
+        assert_eq!((msg, taken.forced), ("bulk", true));
+        assert_eq!(inbox.pop(|| start + FORCED_EVERY).unwrap().0, "critical");
+        // and a Standard message taken alone in turn
+        inbox.push("standard", Placement::At(QueueLevel::Standard));
+        assert_eq!(inbox.pop(|| start + FORCED_EVERY).unwrap().0, "standard");
+        // each level a request names counted, Critical's first, and System's at none
+        let (held, forced) = inbox.held();
+        assert_eq!(held, [2, 1, 1], "two Critical, one Standard and one Bulk taken");
+        assert_eq!(forced, [0, 0, 1], "the Bulk message alone was forced");
     }
 }

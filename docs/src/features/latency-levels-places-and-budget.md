@@ -42,7 +42,9 @@ is M40's admission step (`m40-admission`). Two choices were made with the user o
 - `place_next` fills each level's free places from that level's own queue, Critical first.
 - A shed names the level at the end of its message: *"this shard is reading 1 scan pages and holds 4 more waiting
   for a place, at bulk"*.
-- A node's figures still sum the levels. `queue_peak` is the largest that any one level's queue held.
+- ~~A node's figures still sum the levels.~~ A node's `ScanPageFigures` still sum the levels, and since
+  [F180](bench-latency-levels.md) its `NodeStats::levels` counts each level's pages, queued pages, waits and sheds apart.
+  `queue_peak` is the largest that any one level's queue held.
 
 **The scan budget serves its draws by level, then by arrival** ([`LeveledTurns`](code:shoal-core/src/server/turns.rs::LeveledTurns), `shoal-core/src/server/turns.rs`).
 
@@ -100,8 +102,10 @@ is M40's admission step (`m40-admission`). Two choices were made with the user o
   that many tasks. The scan budget, never per level, bounds their memory.
 - **The places are not configured per level.** Each level takes `pages_in_flight`. Filed in
   [todos](../appendix/todos.md#scan-places-by-level-a-setting-of-their-own).
-- **The figures sum the levels.** A node's `ScanPageFigures` count every level together, and `Budget::forced` is
-  not in a node's figures. Filed in [todos](../appendix/todos.md#scan-place-figures-by-level).
+- ~~**The figures sum the levels.** A node's `ScanPageFigures` count every level together, and `Budget::forced` is
+  not in a node's figures. Filed in [todos](../appendix/todos.md#scan-place-figures-by-level).~~ Since
+  [F180](bench-latency-levels.md) a node's figures count each level's pages, queued pages and sheds apart, and the scan
+  budget's forced draws a level (`LevelFigures::budget_forced`); `ScanPageFigures` still sum them.
 - **A forced Bulk draw holds back every `try_draw`, Critical's too,** for the time it takes to draw, a few
   microseconds once room is there.
 - **Within the scan queue, a Standard page's task still runs beside Bulk pages' tasks.** Every page runs in the scan

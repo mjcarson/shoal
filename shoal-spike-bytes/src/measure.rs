@@ -629,6 +629,8 @@ impl Load {
             picker,
             inserts: false,
             pace: self.pace,
+            // at its requests' default level (F180)
+            latency: None,
         };
         Ok(driver.run_arm(&settings, clock, &Progress::none()).await)
     }

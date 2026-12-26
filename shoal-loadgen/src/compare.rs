@@ -541,6 +541,7 @@ mod tests {
                 event: EventKind::None,
                 runs: rates.iter().map(|rate| run(*rate)).collect(),
                 rate: None,
+                level: None,
             }],
             complete: true,
             error: None,

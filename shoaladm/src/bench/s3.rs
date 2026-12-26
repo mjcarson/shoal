@@ -230,6 +230,12 @@ impl BenchS3Args {
                 spec.read_level
             ));
         }
+        // and a latency level is a Shoal request's, which no S3 operation names, so no arm may claim one (F180)
+        if !spec.levels.is_empty() {
+            problems.push(
+                "--levels names a Shoal request's latency level, which no S3 operation names".to_string(),
+            );
+        }
         if self.endpoints.as_ref().is_none_or(|List(endpoints)| endpoints.is_empty()) {
             problems.push("no --endpoints were given: the store's S3 endpoints, as http://host:port".to_string());
         }
@@ -613,7 +619,7 @@ async fn run_arms(
         };
         progress.send(BenchEvent::Phase(if spec.warmup > 0 { Phase::Warmup } else { Phase::Measure }));
         let outcome = objects
-            .run_arm(object, warmup, duration, spec.seed, &format!("{}/{}", arm.id, arm.run), clock, progress)
+            .run_arm(object, warmup, duration, spec.seed, &format!("{}/{}", arm.id, arm.run), clock, progress, None)
             .await;
         watcher.abort();
         // the hosts again once the last answer is in, before the read back

@@ -578,6 +578,7 @@ mod tests {
             event: EventKind::None,
             runs: vec![run(0), run(1)],
             rate: None,
+            level: None,
         };
         let spec = BenchSpec {
             runs: 2,
@@ -689,6 +690,7 @@ mod tests {
                 event: EventKind::None,
                 runs: vec![run.clone(), run],
                 rate: None,
+                level: None,
             }],
             complete: true,
             error: None,

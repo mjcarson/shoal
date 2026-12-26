@@ -4379,6 +4379,11 @@ busy, and Critical has as many places as Bulk.
 
 ## Scan place figures by level
 
+**Done by [F180](../features/bench-latency-levels.md)** (2026-12-26): a node's `NodeStats::levels` counts each level's
+pages, queued pages, waits and sheds apart, and the scan budget's forced draws a level (`budget_forced`), beside the
+`ScanPageFigures` that still sum them. A list of them was a new record of its own (`LevelsFigures`), not a change to
+`ScanFigures`. What follows is the todo as it was filed.
+
 Left by [F178](../features/latency-levels-places-and-budget.md) (2026-12-26). A node's `ScanPageFigures` sum every
 level's pages, queued pages and sheds, and `queue_peak` is the largest any one level's queue held. How often the scan
 budget served a passed-over draw (`Budget::forced`) is counted, but not in a node's figures.
@@ -4412,3 +4417,30 @@ so a Critical one read after a full room of Bulk ones waits for that room.
 - **Why not yet.** A Bulk request on a lane is a rebuild's or a move's piece, sent one at a time by its driver, or a
   client's Bulk read, so a lane's queue rarely holds more than a few Bulk requests. No test or lab run has shown a
   Critical object request waiting on one. M40's exit (`m40-exit`) is the run that would show it.
+
+## Levels in the stats view
+
+Left by [F180](../features/bench-latency-levels.md) (2026-12-26). A node reports its requests and waits by latency level
+(`NodeStats::levels`) and a capture keeps them, but `shoaladm stats` shows none of them.
+
+- **What it would be.** A panel, or a column of the queries tab, of each level's answers a second, p50 and p99, held and
+  forced takes, pages queued and shed, and Bulk's gate takes, for the node and each member.
+- **Why not yet.** Decided with the user on 2026-12-26 while planning F180: M40's exit reads a capture, and nothing
+  judged live waits on it.
+
+## Latency levels in the bench wizard
+
+Left by [F180](../features/bench-latency-levels.md) (2026-12-26). `shoaladm bench run` takes `--levels`,
+`--event-level` and `--paced-level`, and a spec file their fields, but the bench's wizard asks for none.
+
+- **What it would be.** A field for each in the wizard's run form, written to the spec it saves.
+- **Why not yet.** A spec file or the flags name them, and M40's exit is run from a lab script.
+
+## A device's figures by level with scans off
+
+Left by [F180](../features/bench-latency-levels.md) (2026-12-26). A node's `device_ios`, `gate_open` and `gate_shut`
+a level are read from its scan resources' paces, which hold the object store's devices too. With `scans.enabled:
+false` a node keeps no table pace and the object store's paces are its own, so all three read zero.
+
+- **What it would be.** The object store's paces handed to the shard's figures whether scans are on or off.
+- **Why not yet.** Every lab node and M40's exit run with scans on.

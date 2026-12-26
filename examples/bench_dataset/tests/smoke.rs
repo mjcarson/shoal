@@ -116,6 +116,8 @@ async fn every_workload_runs_against_a_node_and_loses_nothing() {
                 picker,
                 inserts: workload.writes(),
                 pace: None,
+                // at its requests' default level (F180)
+                latency: None,
             };
             let clock = ArmClock::start(settings.warmup + settings.duration);
             let outcome = driver.run_arm(&settings, clock, &progress).await;

@@ -1833,6 +1833,10 @@ fn server_sample(model: &crate::cluster::stats::StatsModel, at_ms: u64) -> (Serv
         if !stats.write_sheds.is_zero() {
             sample.write_sheds.insert(name.clone(), stats.write_sheds);
         }
+        // and its requests and their waits at each latency level, once it counted any (F180)
+        if !stats.levels.is_zero() {
+            sample.levels.insert(name.clone(), stats.levels);
+        }
         sample.memory.insert(
             name,
             MemberMemory {
@@ -2270,10 +2274,14 @@ where
                 }
             }
         };
-        Some(Arc::new(scans))
+        Some(scans)
     } else {
         None
     };
+    // the scan event's driver at the event's level and the arm's at its own, each its members' clients shared
+    // ([F180](../../../docs/src/features/bench-latency-levels.md))
+    let event_scans = scans.as_ref().map(|scans: &ScanDriver<S>| Arc::new(scans.at_level(spec.event_level)));
+    let scans = scans.map(|scans| Arc::new(scans.at_level(arm.level)));
     // what the event needs, ready before the clock starts
     let plan = match (&admin, arm.event) {
         (_, EventKind::None) | (None, _) => None,
@@ -2329,6 +2337,8 @@ where
                 inserts: arm.workload.inserts(),
                 // an arm offered at a rate sends on its schedule, a closed loop's as answers come (F170)
                 pace: arm.rate,
+                // and at its level, if it names one (F180)
+                latency: arm.level,
             })
         }
     };
@@ -2364,6 +2374,8 @@ where
                 picker,
                 inserts: paced.workload.inserts(),
                 pace: Some(paced.per_sec),
+                // at its own level, apart from the main load's (F180)
+                latency: paced.level,
             };
             Some((paced_driver, paced, paced_settings))
         }
@@ -2457,7 +2469,7 @@ where
         (Some(plan), Some(admin)) => Some(tokio::spawn(super::events::run::<S>(
             plan,
             admin.clone(),
-            scans.clone(),
+            event_scans.clone(),
             returning,
             clock.clone(),
             restore.clone(),
@@ -2482,6 +2494,8 @@ where
                         &format!("{}/{}", arm.id, arm.run),
                         clock.clone(),
                         progress,
+                        // at its level, if it names one (F180)
+                        arm.level,
                     )
                     .await
             }

@@ -17,6 +17,7 @@ use bytes::Bytes;
 
 use super::ObjectDataset;
 use crate::spec::ReadLevel;
+use shoal::shared::levels::LatencyLevel;
 
 /// How an endpoint's failure is read by the driver
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,6 +83,17 @@ impl EndpointError {
     #[must_use]
     pub fn no_level(level: ReadLevel) -> Self {
         EndpointError::unsupported(&format!("read level ({level:?})"))
+    }
+
+    /// The refusal of an operation at a latency level an endpoint has no way to ask for
+    /// ([F180](../../../docs/src/features/bench-latency-levels.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The level asked for
+    #[must_use]
+    pub fn no_latency(level: LatencyLevel) -> Self {
+        EndpointError::unsupported(&format!("latency level ({})", level.name()))
     }
 }
 
@@ -163,5 +175,107 @@ pub trait ObjectEndpoint: Send + Sync + 'static {
         // nothing is sent: the refusal is the endpoint's own
         let _ = (dataset, path, offset, bytes);
         async { Err(EndpointError::unsupported("write in place")) }
+    }
+
+    /// Put a whole object at a latency level, or at the store's default for none
+    /// ([F180](../../../docs/src/features/bench-latency-levels.md))
+    ///
+    /// An endpoint with no levels puts at none as `put` does and refuses any level by name, never sending it as
+    /// another.
+    ///
+    /// # Arguments
+    ///
+    /// * `dataset` - The bucket's dataset
+    /// * `path` - The object's path
+    /// * `bytes` - Its bytes, which the caller keeps until it has taken the time
+    /// * `latency` - The latency level, if the arm names one
+    fn put_leveled(
+        &self,
+        dataset: &ObjectDataset,
+        path: &str,
+        bytes: Bytes,
+        latency: Option<LatencyLevel>,
+    ) -> impl Future<Output = Result<(), EndpointError>> + Send {
+        async move {
+            // no level is the operation it always was, and a level is refused by name
+            match latency {
+                None => self.put(dataset, path, bytes).await,
+                Some(level) => Err(EndpointError::no_latency(level)),
+            }
+        }
+    }
+
+    /// Read a whole object at a read level and a latency level, as `put_leveled` puts one (F180)
+    ///
+    /// # Arguments
+    ///
+    /// * `dataset` - The bucket's dataset
+    /// * `path` - The object's path
+    /// * `level` - The read level, as for `get`
+    /// * `latency` - The latency level, if the arm names one
+    fn get_leveled(
+        &self,
+        dataset: &ObjectDataset,
+        path: &str,
+        level: ReadLevel,
+        latency: Option<LatencyLevel>,
+    ) -> impl Future<Output = Result<Bytes, EndpointError>> + Send {
+        async move {
+            // no level is the operation it always was, and a level is refused by name
+            match latency {
+                None => self.get(dataset, path, level).await,
+                Some(latency) => Err(EndpointError::no_latency(latency)),
+            }
+        }
+    }
+
+    /// Read what is known of an object at a read level and a latency level, as `put_leveled` puts one (F180)
+    ///
+    /// # Arguments
+    ///
+    /// * `dataset` - The bucket's dataset
+    /// * `path` - The object's path
+    /// * `level` - The read level, as for `stat`
+    /// * `latency` - The latency level, if the arm names one
+    fn stat_leveled(
+        &self,
+        dataset: &ObjectDataset,
+        path: &str,
+        level: ReadLevel,
+        latency: Option<LatencyLevel>,
+    ) -> impl Future<Output = Result<(), EndpointError>> + Send {
+        async move {
+            // no level is the operation it always was, and a level is refused by name
+            match latency {
+                None => self.stat(dataset, path, level).await,
+                Some(latency) => Err(EndpointError::no_latency(latency)),
+            }
+        }
+    }
+
+    /// Write part of an object in place at a latency level, as `put_leveled` puts one (F180)
+    ///
+    /// # Arguments
+    ///
+    /// * `dataset` - The bucket's dataset
+    /// * `path` - The object's path
+    /// * `offset` - Where in it the bytes go
+    /// * `bytes` - The bytes
+    /// * `latency` - The latency level, if the arm names one
+    fn write_at_leveled(
+        &self,
+        dataset: &ObjectDataset,
+        path: &str,
+        offset: u64,
+        bytes: Bytes,
+        latency: Option<LatencyLevel>,
+    ) -> impl Future<Output = Result<(), EndpointError>> + Send {
+        async move {
+            // no level is the operation it always was, and a level is refused by name
+            match latency {
+                None => self.write_at(dataset, path, offset, bytes).await,
+                Some(level) => Err(EndpointError::no_latency(level)),
+            }
+        }
     }
 }

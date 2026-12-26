@@ -158,8 +158,9 @@ pub struct LeveledTurns {
     mask: AtomicU8,
     /// How many places are taken, read without the lock
     waiting: AtomicUsize,
-    /// How many times a waiter served next was forced, which a test and a node's figures read
-    forced: AtomicU64,
+    /// How many times a waiter served next was forced, a count a level, Critical's first, which a test and a node's
+    /// figures read ([F180](../../../docs/src/features/bench-latency-levels.md))
+    forced: [AtomicU64; LEVELS],
     /// How long a lower level's head waits passed over before it is forced
     forced_after: Duration,
 }
@@ -183,7 +184,7 @@ impl LeveledTurns {
             state: Mutex::new(LeveledState::default()),
             mask: AtomicU8::new(0),
             waiting: AtomicUsize::new(0),
-            forced: AtomicU64::new(0),
+            forced: std::array::from_fn(|_| AtomicU64::new(0)),
             forced_after,
         }
     }
@@ -270,7 +271,18 @@ impl LeveledTurns {
     /// How many times a waiter served next was forced, passed over past its bound
     #[must_use]
     pub fn forced(&self) -> u64 {
-        self.forced.load(Ordering::Relaxed)
+        self.forced.iter().map(|count| count.load(Ordering::Relaxed)).sum()
+    }
+
+    /// How many times a waiter of one level served next was forced, passed over past its bound
+    /// ([F180](../../../docs/src/features/bench-latency-levels.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The level
+    #[must_use]
+    pub fn forced_at(&self, level: LatencyLevel) -> u64 {
+        self.forced[level.index()].load(Ordering::Relaxed)
     }
 
     /// Bring the waiter served next and the mask up to now, under the lock
@@ -323,7 +335,7 @@ impl LeveledTurns {
                 state.served = None;
             } else if !served.forced && forced[served.level] {
                 state.served = Some(Served { forced: true, ..served });
-                self.forced.fetch_add(1, Ordering::Relaxed);
+                self.forced[served.level].fetch_add(1, Ordering::Relaxed);
             } else if !served.forced && state.queues[..served.level].iter().any(|queue| !queue.is_empty()) {
                 state.served = None;
             }
@@ -335,7 +347,7 @@ impl LeveledTurns {
                 .min_by_key(|level| state.passed[*level].map(|(ticket, since)| (since, ticket)));
             state.served = match longest {
                 Some(level) => {
-                    self.forced.fetch_add(1, Ordering::Relaxed);
+                    self.forced[level].fetch_add(1, Ordering::Relaxed);
                     state.queues[level].front().map(|&ticket| Served {
                         ticket,
                         level,
@@ -524,6 +536,12 @@ mod tests {
         let critical = turns.enter(LatencyLevel::Critical, past);
         assert!(bulk.is_mine(past) && !critical.is_mine(past));
         assert_eq!(turns.forced(), 1);
+        // counted at the level it was forced at, Bulk's (F180)
+        assert_eq!(
+            LatencyLevel::ALL.map(|level| turns.forced_at(level)),
+            [0, 0, 1],
+            "a forced waiter is counted at its level"
+        );
         // gone, the highest level's head is served again
         drop(bulk);
         assert!(critical.is_mine(past));

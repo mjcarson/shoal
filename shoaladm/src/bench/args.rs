@@ -10,6 +10,7 @@ use shoal_loadgen::feed::Preload;
 use shoal_loadgen::keys::KeyDistribution;
 use shoal_loadgen::objects::ObjectMix;
 use shoal_loadgen::scans::{ScanCopies, ScanPath};
+use shoal::shared::levels::LatencyLevel;
 use shoal::shared::pools::ByteSize;
 use shoal_loadgen::spec::{
     BenchSpec, BetweenArms, EventKind, Mode, OnExhaust, Paced, ReadLevel, Reads, Routing, Workload,
@@ -391,6 +392,11 @@ pub struct BenchRunArgs {
     /// The bundle sizes, comma separated
     #[clap(long, value_parser = list::<usize>)]
     pub bundles: Option<List<usize>>,
+    /// The latency levels every arm runs at, comma separated: critical, standard, bulk; each level an arm of its own
+    /// named `at-<level>` before its event, and every arm at its requests' defaults if not given (F180). Critical
+    /// needs the `critical` grant on a node that authenticates
+    #[clap(long, value_parser = list::<LatencyLevel>)]
+    pub levels: Option<List<LatencyLevel>>,
     /// The events, comma separated: none, kill, stop, rebalance, decommission, remove, repair, backup,
     /// device_fail, device_add, deep_scrub, device_drain (those four an object arm's alone), scan (a
     /// table arm's)
@@ -470,6 +476,10 @@ pub struct BenchRunArgs {
     /// window; once if not given (F171)
     #[clap(long)]
     pub event_repeat: Option<u32>,
+    /// The latency level the `scan` event's scan or listing runs at: critical, standard or bulk; its default, bulk,
+    /// if not given (F180)
+    #[clap(long)]
+    pub event_level: Option<LatencyLevel>,
     /// The node an event acts on: an inventory name, `leader`, or `last`
     #[clap(long)]
     pub victim: Option<String>,
@@ -499,6 +509,10 @@ pub struct BenchRunArgs {
     /// How many streams the paced stream sends on, spread over the members; one if not given
     #[clap(long)]
     pub paced_workers: Option<usize>,
+    /// The latency level the paced stream sends at: critical, standard or bulk; its default, standard, if not given
+    /// (F180)
+    #[clap(long)]
+    pub paced_level: Option<LatencyLevel>,
     /// Do not read back every acknowledged insert after its arm
     #[clap(long)]
     pub no_verify_acks: bool,
@@ -614,6 +628,13 @@ impl BenchRunArgs {
         if let Some(List(bundles)) = &self.bundles {
             spec.bundles.clone_from(bundles);
         }
+        // the levels every arm runs at, a flag's over a spec file's (F180)
+        if let Some(List(levels)) = &self.levels {
+            spec.levels.clone_from(levels);
+        }
+        if self.event_level.is_some() {
+            spec.event_level = self.event_level;
+        }
         if let Some(List(events)) = &self.events {
             spec.events.clone_from(events);
         }
@@ -684,6 +705,10 @@ impl BenchRunArgs {
             }
             if let Some(workers) = self.paced_workers {
                 paced.workers = workers;
+            }
+            // and its level, apart from the main load's (F180)
+            if self.paced_level.is_some() {
+                paced.level = self.paced_level;
             }
         }
         // each file's own preload over the file's, a flag's over a spec file's (F104)
@@ -836,6 +861,7 @@ impl BenchRunArgs {
                 ("--paced-rate", self.paced_rate.is_some()),
                 ("--paced-workload", self.paced_workload.is_some()),
                 ("--paced-workers", self.paced_workers.is_some()),
+                ("--paced-level", self.paced_level.is_some()),
             ] {
                 if given {
                     problems.push(format!("{flag} sets the paced stream, which needs --paced <table>"));
@@ -1216,5 +1242,40 @@ mod tests {
         // and a count that is no number at the line
         let words = ["shoaladm", "bench", "run", "--dataset", "d", "--event-repeat", "x"];
         assert!(Cli::try_parse_from(words).is_err());
+    }
+
+    /// The level flags reach the spec: `--levels` a list every arm is run at, `--event-level` the scan event's and
+    /// `--paced-level` the paced stream's, each over a spec file's, and the paced level is refused without a paced
+    /// stream ([F180](../../docs/src/features/bench-latency-levels.md))
+    #[test]
+    fn levels_event_level_and_paced_level_reach_the_spec() {
+        use shoal::shared::levels::LatencyLevel;
+        let args = |line: &[&str]| match parse(line) {
+            BenchCommand::Run(args) => args,
+            other => panic!("not a run: {other:?}"),
+        };
+        // none named: every arm at its requests' defaults, and no level in the spec
+        let plain = args(&["run", "--dataset", "d", "--workloads", "read100"]).spec().unwrap();
+        assert!(plain.levels.is_empty());
+        assert_eq!(plain.event_level, None);
+        // each flag reaches its field
+        let run = args(&[
+            "run", "--dataset", "d", "--workloads", "read100", "--levels", "critical,bulk", "--events", "scan",
+            "--event-table", "Item", "--event-level", "standard", "--paced", "Review", "--paced-level", "critical",
+        ]);
+        let spec = run.spec().unwrap();
+        assert_eq!(spec.levels, vec![LatencyLevel::Critical, LatencyLevel::Bulk]);
+        assert_eq!(spec.event_level, Some(LatencyLevel::Standard));
+        assert_eq!(spec.paced.as_ref().and_then(|paced| paced.level), Some(LatencyLevel::Critical));
+        // the arms each name their level before their event
+        let ids: Vec<String> = spec.arms().into_iter().map(|arm| arm.id.0).collect();
+        assert!(ids.contains(&"read100/b1/at-critical/scan".to_string()), "{ids:?}");
+        assert!(ids.contains(&"read100/b1/at-bulk/scan".to_string()), "{ids:?}");
+        // a level no node knows is refused as the flag is read
+        assert!(Cli::try_parse_from(["shoaladm", "bench", "run", "--dataset", "d", "--levels", "urgent"]).is_err());
+        // and a paced level with no paced stream is refused by name
+        let run = args(&["run", "--dataset", "d", "--workloads", "read100", "--paced-level", "bulk"]);
+        let spec = run.spec().unwrap();
+        assert!(run.problems(&spec).iter().any(|problem| problem.contains("--paced-level")), "{:?}", run.problems(&spec));
     }
 }

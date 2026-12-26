@@ -120,7 +120,8 @@ Three things W43 had not seen changed its wire design, each decided with the use
 - ~~**The level of a bundle the object layer builds on a shard is none**: an object's bundles to its generated tables take a
   bundle's default (m40-objects).~~ Since [F179](latency-levels-in-the-object-store.md) an object operation's bundles to its generated tables carry its
   level, and a background driver's go at Standard.
-- **`shoal-bench` and `shoaladm bench` name no level** (m40-bench).
+- ~~**`shoal-bench` and `shoaladm bench` name no level** (m40-bench).~~ Since [F180](bench-latency-levels.md)
+  `shoaladm bench` runs an arm, its scan event and its paced stream at a level. **`shoal-bench` names none.**
 - **`At` has no `exists`**: `at(level).send_one(..)` of an `Exists` query reads the same.
 
 ## Invariants to uphold

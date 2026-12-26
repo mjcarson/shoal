@@ -5913,6 +5913,8 @@ where
             archived.base_index.to_native() as usize,
             archived.queries.len(),
             base,
+            // the level its answers are counted and timed at: the one it named, or a bundle's default (F180)
+            LatencyLevel::or_default(latency, RequestKind::Queries),
         );
         // route every query in the bundle to the shards that answer it
         self.send_to_shard(

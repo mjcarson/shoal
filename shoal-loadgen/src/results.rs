@@ -433,6 +433,12 @@ pub struct ServerSample {
     /// shed nothing
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub write_sheds: BTreeMap<String, shoal::shared::protocol::stats::WriteSheds>,
+    /// Each live member's requests at each latency level since it started, with their waits and its devices' and
+    /// scan budget's figures by level, by the name the stats view gives it; empty in a capture from before
+    /// [F180](../../docs/src/features/bench-latency-levels.md) or of members that counted nothing by level. Each
+    /// figure but a percentile is counted since the member started, so an arm's is its last sample less its first
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub levels: BTreeMap<String, shoal::shared::protocol::stats::LevelsFigures>,
 }
 
 /// Why an arm ended before its time
@@ -1007,6 +1013,11 @@ pub struct ArmResult {
     /// every capture from before F170 reads as it did
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate: Option<f64>,
+    /// The latency level its requests named, its id's `/at-<level>`
+    /// ([F180](../../docs/src/features/bench-latency-levels.md)); left out of an arm at none, so every capture from
+    /// before F180 reads as it did
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<shoal::shared::levels::LatencyLevel>,
 }
 
 /// One benchmark run, whole
@@ -1071,6 +1082,7 @@ impl Capture {
             event: arm.event,
             runs: Vec::new(),
             rate: arm.rate,
+            level: arm.level,
         });
         self.arms.last_mut().expect("an arm was just added")
     }
@@ -1309,6 +1321,36 @@ mod tests {
         // and one with none writes none
         let none = serde_json::to_string(&ServerSample::default()).expect("written");
         assert!(!none.contains("write_sheds"), "{none}");
+    }
+
+    /// A sample from before latency levels reads with none, one whose member counted requests at a level reads back as
+    /// written, and a sample whose members counted none writes none
+    /// ([F180](../../docs/src/features/bench-latency-levels.md))
+    #[test]
+    fn a_server_sample_from_before_levels_reads_with_none() {
+        use super::ServerSample;
+        use shoal::shared::protocol::stats::LevelsFigures;
+        // one from before F180, as a capture of it holds one
+        let old: ServerSample =
+            serde_json::from_str(r#"{"at_ms": 1000, "answers_per_sec": {}, "p99_ms": null}"#).expect("an old sample");
+        assert!(old.levels.is_empty());
+        // one whose member answered three Critical bundles and held a Bulk page reads back as written
+        let mut levels = LevelsFigures::default();
+        levels.critical.answers = 3;
+        levels.critical.p99_us = Some(180);
+        levels.bulk.queued = 1;
+        let mut sample = ServerSample {
+            at_ms: 2000,
+            ..ServerSample::default()
+        };
+        sample.levels.insert("titan".to_string(), levels);
+        let back: ServerSample =
+            serde_json::from_str(&serde_json::to_string(&sample).expect("written")).expect("read back");
+        assert_eq!(back, sample);
+        assert_eq!(back.levels["titan"].critical.answers, 3);
+        // and one with none writes none
+        let none = serde_json::to_string(&ServerSample::default()).expect("written");
+        assert!(!none.contains("levels"), "{none}");
     }
 
     /// A sample keeps each member's scan steps by shard with their cpus and reads back as written,

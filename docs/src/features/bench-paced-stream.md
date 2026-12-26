@@ -50,6 +50,7 @@ was:
 | `workload` | `--paced-workload` | `read100` | Reads, inserts or both; a supplied kind is refused, since a kind is the schema's and not a table's |
 | `per_sec` | `--paced-rate` | 20 | The rate it offers, over all its streams |
 | `workers` | `--paced-workers` | 1 | How many streams it sends on, spread over the members as the main load's are |
+| `level` | `--paced-level` | none, Standard | The latency level it sends at, apart from the main load's ([F180](bench-latency-levels.md)) |
 
 These are refused:
 
@@ -59,7 +60,8 @@ These are refused:
 - a table not in the dataset, or the dataset's only table, which would leave the main load
   nothing (since [F80](object-wire.md), not when the run's main load is object arms, whose bucket
   is no table: that is how a small query's tail is read beside an object stream);
-- `--paced-rate`, `--paced-workload` or `--paced-workers` without `--paced`.
+- `--paced-rate`, `--paced-workload`, `--paced-workers` or, since [F180](bench-latency-levels.md), `--paced-level`
+  without `--paced`.
 
 An attached run whose paced stream inserts needs `--yes-write`, as a workload that inserts does
 (`BenchSpec::writes`). The wizard passes a paced stream from the flags or the spec file through

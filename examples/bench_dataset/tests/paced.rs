@@ -93,6 +93,8 @@ fn settings(
         picker,
         inserts: workload.inserts(),
         pace,
+        // at its requests' default level (F180)
+        latency: None,
     }
 }
 

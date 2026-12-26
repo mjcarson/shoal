@@ -46,6 +46,7 @@ use uuid::Uuid;
 
 use crate::server::replication::QueryCounters;
 use crate::server::stage_profile::Stamp;
+use crate::shared::levels::LatencyLevel;
 use crate::shared::protocol::stats::{query_op_index, CancelCounters, QUERY_OPS};
 use crate::shared::responses::ResponseActionNames;
 
@@ -165,6 +166,9 @@ struct BundleClock {
     len: usize,
     /// How many of their answers are still to be written
     left: usize,
+    /// The latency level the frame's bundle runs at, which its answers are counted and timed at
+    /// ([F180](../../../../docs/src/features/bench-latency-levels.md))
+    level: LatencyLevel,
 }
 
 impl BundleClock {
@@ -198,6 +202,11 @@ pub struct QueryMeter {
     bytes_in: Cell<u64>,
     /// How many timed answers fell in each latency bucket, by kind
     latency: Box<[[Cell<u64>; LATENCY_BUCKETS]; OPS]>,
+    /// Timed answers written, by the latency level of their bundle, Critical's first
+    /// ([F180](../../../../docs/src/features/bench-latency-levels.md))
+    level_answers: [Cell<u64>; LatencyLevel::ALL.len()],
+    /// How many timed answers fell in each latency bucket, by the latency level of their bundle (F180)
+    level_latency: Box<[[Cell<u64>; LATENCY_BUCKETS]; LatencyLevel::ALL.len()]>,
     /// How many bundle frames have arrived, which picks the ones that are timed
     frames: Cell<u64>,
     /// The clocks of the frames being timed, by client and bundle id
@@ -217,6 +226,8 @@ impl Default for QueryMeter {
             latency: Box::new(std::array::from_fn(|_| {
                 std::array::from_fn(|_| Cell::new(0))
             })),
+            level_answers: std::array::from_fn(|_| Cell::new(0)),
+            level_latency: Box::new(std::array::from_fn(|_| std::array::from_fn(|_| Cell::new(0)))),
             frames: Cell::new(0),
             clocks: RefCell::new(GxHashMap::default()),
             cancels: Cell::new(CancelCounters::default()),
@@ -256,7 +267,9 @@ impl QueryMeter {
     /// * `base_index` - The index of its first query
     /// * `len` - How many queries it holds
     /// * `base` - When its last byte came off the socket
-    pub fn arrived(&self, client: Uuid, bundle: Uuid, base_index: usize, len: usize, base: Stamp) {
+    /// * `level` - The latency level the bundle runs at, which its answers are counted and timed at
+    ///   ([F180](../../../../docs/src/features/bench-latency-levels.md))
+    pub fn arrived(&self, client: Uuid, bundle: Uuid, base_index: usize, len: usize, base: Stamp, level: LatencyLevel) {
         // only one frame in so many is timed, and an empty one has nothing to time
         let frame = self.frames.get();
         self.frames.set(frame.wrapping_add(1));
@@ -268,6 +281,7 @@ impl QueryMeter {
             base_index,
             len,
             left: len,
+            level,
         };
         let mut clocks = self.clocks.borrow_mut();
         // a shard already timing as many frames as it should ever hold times no more
@@ -361,10 +375,15 @@ impl QueryMeter {
                 None => return,
             },
         };
-        // the wait from the frame's arrival to this answer's write, if it was written
+        // the wait from the frame's arrival to this answer's write, if it was written, by its kind and by its
+        // bundle's level (F180)
         if let Some((op, now)) = written {
             let micros = now.since(clock.base) / 1000;
-            bump(&self.latency[op][bucket_of(micros)], 1);
+            let bucket = bucket_of(micros);
+            bump(&self.latency[op][bucket], 1);
+            let level = clock.level.index();
+            bump(&self.level_answers[level], 1);
+            bump(&self.level_latency[level][bucket], 1);
         }
         // the frame's last answer releases its clock
         clock.left = clock.left.saturating_sub(1);
@@ -425,16 +444,26 @@ impl QueryMeter {
             bytes_out: std::array::from_fn(|op| self.bytes_out[op].get()),
             bytes_in: self.bytes_in.get(),
             // each kind's buckets, the empty ones past its slowest wait left off
-            latency: std::array::from_fn(|op| {
-                let buckets = &self.latency[op];
-                let used = buckets
-                    .iter()
-                    .rposition(|bucket| bucket.get() > 0)
-                    .map_or(0, |last| last + 1);
-                buckets[..used].iter().map(Cell::get).collect()
-            }),
+            latency: std::array::from_fn(|op| used_buckets(&self.latency[op])),
+            // and each level's answers and buckets, the same way (F180)
+            level_answers: std::array::from_fn(|level| self.level_answers[level].get()),
+            level_latency: std::array::from_fn(|level| used_buckets(&self.level_latency[level])),
         }
     }
+}
+
+/// A set of latency buckets as a report carries them: the empty ones past the slowest wait left off
+///
+/// # Arguments
+///
+/// * `buckets` - The buckets
+fn used_buckets(buckets: &[Cell<u64>; LATENCY_BUCKETS]) -> Vec<u64> {
+    // up to the last bucket holding a wait
+    let used = buckets
+        .iter()
+        .rposition(|bucket| bucket.get() > 0)
+        .map_or(0, |last| last + 1);
+    buckets[..used].iter().map(Cell::get).collect()
 }
 
 #[cfg(test)]
@@ -507,7 +536,7 @@ mod tests {
         let base = Stamp::now();
         // a bundle of three came in, and its three gets were answered 100us, 200us and 1ms on
         meter.read(300);
-        meter.arrived(client, bundle, 0, 3, base);
+        meter.arrived(client, bundle, 0, 3, base, LatencyLevel::Standard);
         assert_eq!(meter.timing(), 1);
         meter.answered(client, bundle, 0, 0, 40, after(base, 100));
         meter.answered(client, bundle, 1, 0, 40, after(base, 200));
@@ -532,8 +561,8 @@ mod tests {
         assert!(counters.latency[2].is_empty());
         // a streamed query's two frames under one id are told apart by their indexes
         let stream = Uuid::new_v4();
-        meter.arrived(client, stream, 0, 2, base);
-        meter.arrived(client, stream, 2, 2, after(base, 5000));
+        meter.arrived(client, stream, 0, 2, base, LatencyLevel::Standard);
+        meter.arrived(client, stream, 2, 2, after(base, 5000), LatencyLevel::Standard);
         meter.answered(client, stream, 3, 2, 8, after(base, 5010));
         meter.answered(client, stream, 2, 2, 8, after(base, 5020));
         assert_eq!(meter.timing(), 1, "the first frame is still owed");
@@ -545,8 +574,8 @@ mod tests {
         meter.answered(client, stream, 1, 2, 8, after(base, 40));
         assert_eq!(meter.timing(), 0);
         // the same id from another client is another bundle
-        meter.arrived(client, bundle, 0, 1, base);
-        meter.arrived(other, bundle, 0, 1, base);
+        meter.arrived(client, bundle, 0, 1, base, LatencyLevel::Standard);
+        meter.arrived(other, bundle, 0, 1, base, LatencyLevel::Standard);
         assert_eq!(meter.timing(), 2);
         // a relay that ends forgets only its own client's clocks
         meter.forget(client);
@@ -569,7 +598,7 @@ mod tests {
         let bundle = Uuid::new_v4();
         let base = Stamp::now();
         // a bundle of two, one answered and one cancelled before it was written
-        meter.arrived(client, bundle, 0, 2, base);
+        meter.arrived(client, bundle, 0, 2, base, LatencyLevel::Standard);
         meter.answered(client, bundle, 0, 0, 40, after(base, 100));
         assert_eq!(meter.timing(), 1);
         meter.abandoned(client, bundle, 1);
@@ -608,7 +637,7 @@ mod tests {
             let bundle = bundles[(round as usize) % bundles.len()];
             let base = Stamp::now();
             meter.read(64);
-            meter.arrived(client, bundle, 0, 1, base);
+            meter.arrived(client, bundle, 0, 1, base, LatencyLevel::Standard);
             meter.answered(client, bundle, 0, 0, 128, Stamp::now());
         }
         let per_query = started.elapsed().as_nanos() / u128::from(rounds);
@@ -623,5 +652,35 @@ mod tests {
             "meter: {per_query}ns per timed one-query bundle, {per_answer}ns per untimed answer"
         );
         assert_eq!(meter.timing(), 0);
+    }
+
+    /// Each answer is counted and timed at the latency level of the bundle it answers, beside its kind, and an
+    /// answer a cancel left unwritten at none ([F180](../../../../docs/src/features/bench-latency-levels.md))
+    #[test]
+    fn an_answer_is_counted_and_timed_at_its_bundles_level() {
+        let meter = QueryMeter::default();
+        let client = Uuid::new_v4();
+        let base = Stamp::now();
+        // a Critical bundle of two gets and a Bulk bundle of one
+        let (critical, bulk) = (Uuid::new_v4(), Uuid::new_v4());
+        meter.arrived(client, critical, 0, 2, base, LatencyLevel::Critical);
+        meter.arrived(client, bulk, 0, 1, base, LatencyLevel::Bulk);
+        // the Critical bundle's answers at 100 us and 300 us, the Bulk one's at 5 ms
+        meter.answered(client, critical, 0, 0, 10, base.plus_nanos(100_000));
+        meter.answered(client, critical, 1, 0, 10, base.plus_nanos(300_000));
+        meter.answered(client, bulk, 0, 0, 10, base.plus_nanos(5_000_000));
+        // and a Standard bundle whose one answer a cancel left unwritten
+        let standard = Uuid::new_v4();
+        meter.arrived(client, standard, 0, 1, base, LatencyLevel::Standard);
+        meter.abandoned(client, standard, 0);
+        let counters = meter.counters();
+        // counted at their levels, Critical's first, and the abandoned one at none
+        assert_eq!(counters.level_answers, [2, 0, 1]);
+        // each timed in its level's buckets, and every one in its kind's too
+        assert_eq!(counters.level_latency[0][bucket_of(100)], 1);
+        assert_eq!(counters.level_latency[0][bucket_of(300)], 1);
+        assert_eq!(counters.level_latency[2][bucket_of(5_000)], 1);
+        assert!(counters.level_latency[1].is_empty(), "{:?}", counters.level_latency[1]);
+        assert_eq!(counters.latency[0].iter().sum::<u64>(), 3);
     }
 }

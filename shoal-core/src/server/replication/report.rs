@@ -12,6 +12,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::shared::identity::{GroupId, ShardAddr, TableId};
+use crate::shared::levels::LatencyLevel;
 use crate::shared::protocol::stats::{QUERY_OPS, WriteCounters};
 
 /// What the appends one shard sent one member came to, over every group it sent them for
@@ -394,6 +395,11 @@ pub struct ShardReplication {
     /// ([M23](../../../../docs/src/future-work/scans/milestones.md#m23-the-walk-rebuilt-for-load))
     #[serde(default)]
     pub scans: crate::shared::protocol::stats::ScanFigures,
+    /// What this shard's requests at each latency level came to and waited for, with the node's devices' and scan
+    /// budget's figures by level as this shard read them
+    /// ([F180](../../../../docs/src/features/bench-latency-levels.md))
+    #[serde(default)]
+    pub levels: crate::shared::protocol::stats::LevelsFigures,
     /// The cpu this shard's executor is pinned to, if one, so its node can keep its scan steps
     /// beside it ([item 353](../../../../docs/src/appendix/resolved/capture-allocations.md))
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -476,6 +482,12 @@ pub struct QueryCounters {
     /// ([`crate::server::shard::meter::bucket_of`]), by kind, the empty buckets past a kind's
     /// slowest wait left off
     pub latency: [Vec<u64>; QUERY_OPS.len()],
+    /// Timed answers written, by the latency level of their bundle, Critical's first
+    /// ([F180](../../../../docs/src/features/bench-latency-levels.md))
+    pub level_answers: [u64; LatencyLevel::ALL.len()],
+    /// How many timed answers fell in each latency bucket, by the latency level of their bundle, the empty buckets
+    /// past a level's slowest wait left off (F180)
+    pub level_latency: [Vec<u64>; LatencyLevel::ALL.len()],
 }
 
 impl QueryCounters {
@@ -504,6 +516,15 @@ impl QueryCounters {
                     })
                     .collect()
             }),
+            // and each level's, the same way (F180)
+            level_answers: std::array::from_fn(|level| gained(self.level_answers[level], prev.level_answers[level])),
+            level_latency: std::array::from_fn(|level| {
+                self.level_latency[level]
+                    .iter()
+                    .enumerate()
+                    .map(|(bucket, now)| gained(*now, prev.level_latency[level].get(bucket).copied().unwrap_or(0)))
+                    .collect()
+            }),
         }
     }
 
@@ -527,6 +548,17 @@ impl QueryCounters {
             }
         }
         self.bytes_in = self.bytes_in.saturating_add(other.bytes_in);
+        // and each level's answers and buckets, the same way (F180)
+        for level in 0..self.level_answers.len() {
+            self.level_answers[level] = self.level_answers[level].saturating_add(other.level_answers[level]);
+            let buckets = &mut self.level_latency[level];
+            if buckets.len() < other.level_latency[level].len() {
+                buckets.resize(other.level_latency[level].len(), 0);
+            }
+            for (total, count) in buckets.iter_mut().zip(&other.level_latency[level]) {
+                *total = total.saturating_add(*count);
+            }
+        }
     }
 }
 

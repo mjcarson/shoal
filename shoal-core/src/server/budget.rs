@@ -432,6 +432,17 @@ impl Budget {
     pub fn forced(&self) -> u64 {
         self.turns.as_ref().map_or(0, LeveledTurns::forced)
     }
+
+    /// How many times a draw of one level, passed over past its bound, was served next, none on a budget without turns
+    /// ([F180](../../../docs/src/features/bench-latency-levels.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The level
+    #[must_use]
+    pub fn forced_at(&self, level: LatencyLevel) -> u64 {
+        self.turns.as_ref().map_or(0, |turns| turns.forced_at(level))
+    }
 }
 
 #[cfg(test)]

@@ -3476,6 +3476,8 @@ where
             watch.progressed();
         }
         self.walks.client.queued += 1;
+        // and at its level (F180)
+        self.walks.by_level.of_mut(latency).queued += 1;
         let queue = &mut self.walks.level_mut(latency).place_queue;
         queue.push_back(super::walk::QueuedPage {
             call,
@@ -3530,6 +3532,9 @@ where
             figures.placed_ahead += u64::from(passed);
             let waited = u64::try_from(now.saturating_duration_since(page.queued).as_micros()).unwrap_or(u64::MAX);
             figures.queued_us = figures.queued_us.saturating_add(waited);
+            // and at its level (F180)
+            let at_level = self.walks.by_level.of_mut(latency);
+            at_level.queued_us = at_level.queued_us.saturating_add(waited);
             let budget = self.scans.budget.clone();
             let loop_tx = self.shard_local_tx.clone();
             let super::walk::QueuedPage { mut call, first, .. } = page;
@@ -3680,6 +3685,9 @@ pub struct Served {
     pub tablets_refused: u64,
     /// The code it was refused with, if it was
     pub refused: Option<ErrorCode>,
+    /// The latency level it ran at, which its figures are counted at
+    /// ([F180](../../../../docs/src/features/bench-latency-levels.md))
+    pub latency: LatencyLevel,
 }
 
 /// The reply a page that was read is answered with: its head and sections, and its body as the
@@ -4150,6 +4158,7 @@ where
             self.walks.client.refused += 1;
             self.walks.client.shed += 1;
             self.walks.client.shed_held += 1;
+            self.walks.by_level.of_mut(page.latency_level()).shed += 1;
             let why = format!(
                 "{holder}'s scan answers waiting to be written hold its share of this node's scan budget already"
             );
@@ -4189,6 +4198,7 @@ where
             Serve::Full => {
                 self.walks.client.refused += 1;
                 self.walks.client.shed += 1;
+                self.walks.by_level.of_mut(page.latency_level()).shed += 1;
                 let why = format!(
                     "this connection owes {SCAN_PAGES_A_CONNECTION} pages of scans already, their answers written or not"
                 );
@@ -4261,6 +4271,7 @@ where
                 bytes: 0,
                 tablets_refused: 0,
                 refused: None,
+                latency: page.latency_level(),
             };
             let reply = match outcome {
                 Some(Ok(read)) => {
@@ -4300,6 +4311,22 @@ where
         figures
     }
 
+    /// This shard's figures by latency level: its scan pages and the messages its loop held a level, with the node's
+    /// devices' I/O, their gates' Bulk takes and the scan budget's forced draws as this shard reads them
+    /// ([F180](../../../../docs/src/features/bench-latency-levels.md))
+    pub(super) fn level_figures(&self) -> crate::shared::protocol::stats::LevelsFigures {
+        // its pages, and the node's devices and budget
+        let mut levels = self.walks.level_figures(&self.scans);
+        // and what its loop's inbox held and forced at each level
+        let (held, forced) = self.inbox.held();
+        for level in LatencyLevel::ALL {
+            let figures = levels.of_mut(level);
+            figures.held = held[level.index()];
+            figures.forced = forced[level.index()];
+        }
+        levels
+    }
+
     /// Forget a page this shard coordinated, and count what it came to
     ///
     /// # Arguments
@@ -4336,6 +4363,10 @@ where
                 figures.shed += 1;
             }
         }
+        // and at the level it ran at: answered, or shed (F180)
+        let level = self.walks.by_level.of_mut(served.latency);
+        level.pages += u64::from(served.ended.is_some());
+        level.shed += u64::from(served.refused == Some(ErrorCode::Shedding));
     }
 }
 

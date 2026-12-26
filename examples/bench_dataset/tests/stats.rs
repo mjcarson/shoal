@@ -475,3 +475,192 @@ async fn a_clusters_ordered_scan_is_recorded_by_its_tablets_pages() {
     }
     pool.exit().expect("the node stops");
 }
+
+/// Activate a cluster of one's newest wire, as a deployment's bootstrap activates it
+///
+/// # Arguments
+///
+/// * `pool` - The node
+fn activate_newest(pool: &ShoalPool<Catalog>) {
+    use shoal::shared::protocol::PROTOCOL_VERSION;
+    // the newest wire, against the version the node holds now
+    let response = tokio::task::block_in_place(|| {
+        let version = pool.topology().expect("a topology").version;
+        pool.admin(AdminRequest {
+            op: shoal::uuid::Uuid::new_v4(),
+            expected_version: version,
+            kind: AdminKind::Activate { wire: PROTOCOL_VERSION },
+        })
+    })
+    .expect("an admin answer");
+    assert!(matches!(response.outcome, Ok(AdminOutcome::Applied { .. })), "{:?}", response.outcome);
+}
+
+/// A capture's arm at each latency level records its requests and its waits under its level
+/// ([F180](../../../docs/src/features/bench-latency-levels.md))
+///
+/// A cluster of one with no authentication, which allows Critical, its newest wire activated: three arms of gets,
+/// one a level, each named and marked by its level. In each arm's server series its own level's answers grow and are
+/// timed; a level no arm has asked for yet reads nothing, and the first arm's level grows no further in the last
+/// arm, whose window opens a whole arm after the first arm's last answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_captures_arm_at_each_level_records_its_requests_and_waits_under_its_level() {
+    use shoal::shared::levels::LatencyLevel;
+    use shoal::shared::protocol::stats::LevelsFigures;
+    use shoal_loadgen::results::ServerSample;
+    let storage = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let ports = (PEER_PORTS.0 + 40, PEER_PORTS.1 + 40);
+    let mut pool = ShoalPool::<Catalog>::start(conf(&storage, ports)).expect("the node starts");
+    let addr = pool.ready(Duration::from_secs(60)).expect("the node is ready").to_string();
+    initialize(&pool, &addr).await;
+    activate_newest(&pool);
+    let out = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let dataset = format!("{}/dataset", env!("CARGO_MANIFEST_DIR"));
+    let dir = out.path().join("levels").display().to_string();
+    // gets at each level, an arm a level, each long enough for the node's figures to be sampled
+    bench(&[
+        "run", "--addr", &addr, "--dataset", &dataset, "--workloads", "read100", "--levels",
+        "critical,standard,bulk", "--bundles", "1", "--duration", "6", "--warmup", "0", "--runs", "1",
+        "--workers", "2", "--on-exhaust", "wrap", "--yes-write", "--allow-dirty", "--basic", "--out", &dir,
+    ])
+    .await
+    .expect("the run finishes");
+    let capture = Capture::read(&out.path().join("levels")).expect("a capture");
+    assert!(capture.complete, "{:?}", capture.error);
+    assert_eq!(capture.spec.levels, LatencyLevel::ALL.to_vec());
+    assert_eq!(capture.arms.len(), 3, "{:?}", capture.arms.iter().map(|arm| &arm.id).collect::<Vec<_>>());
+    // the one member's figures by level in a sample, none before it counted any
+    let figures = |sample: &ServerSample| -> LevelsFigures { sample.levels.values().next().copied().unwrap_or_default() };
+    // the index each level's arm ran at, the arms kept in the order they ran
+    let ran_at = |level: LatencyLevel| {
+        capture.arms.iter().position(|arm| arm.level == Some(level)).unwrap_or_else(|| panic!("no arm at {level:?}"))
+    };
+    for (index, arm) in capture.arms.iter().enumerate() {
+        // each arm named and marked by its level
+        let level = arm.level.unwrap_or_else(|| panic!("{} names no level", arm.id.0));
+        assert_eq!(arm.id.0, format!("read100/b1/at-{}/none", level.name()));
+        let series = &arm.runs[0].server_series;
+        let (first, last) = match (series.first(), series.last()) {
+            (Some(first), Some(last)) => (figures(first), figures(last)),
+            _ => panic!("{} has no server series", arm.id.0),
+        };
+        let grown = |level: LatencyLevel| last.of(level).answers.saturating_sub(first.of(level).answers);
+        // its requests counted at its level as it ran, and timed there
+        assert!(grown(level) > 0, "{}'s answers never grew at its level: {series:?}", arm.id.0);
+        assert!(
+            series.iter().any(|sample| figures(sample).of(level).p99_us.is_some()),
+            "{}'s waits were never timed at its level: {series:?}",
+            arm.id.0
+        );
+        // and Critical and Bulk, which nothing but their arm asks for, counted nowhere else
+        for other in [LatencyLevel::Critical, LatencyLevel::Bulk] {
+            if other == level {
+                continue;
+            }
+            let other_at = ran_at(other);
+            if other_at > index {
+                // a level whose arm has not run yet reads nothing at all
+                assert!(
+                    series.iter().all(|sample| figures(sample).of(other).answers == 0),
+                    "{} counted {other:?} answers before any were asked for: {series:?}",
+                    arm.id.0
+                );
+            } else if other_at + 1 < index {
+                // and one whose arm ended a whole arm ago grows no further
+                assert_eq!(grown(other), 0, "{} counted {other:?} answers after its arm: {series:?}", arm.id.0);
+            }
+        }
+    }
+    pool.exit().expect("the node stops");
+}
+
+/// A client's scan at a latency level is counted at that level, apart from a scan at another, and the levels' pages
+/// add up to every page the node answered ([F180](../../../docs/src/features/bench-latency-levels.md))
+///
+/// The scan driver a bench's scan arm reads through, its level set as a scan arm at a level sets it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scan_arm_at_a_level_records_its_pages_under_it() {
+    use shoal::shared::levels::LatencyLevel;
+    use shoal_loadgen::dataset::Dataset;
+    use shoal_loadgen::driver::{send_options, ArmClock, Driver};
+    use shoal_loadgen::feed::{prepare, ScanOptions};
+    use shoal_loadgen::progress::Progress;
+    use shoal_loadgen::scans::{ScanDriver, ScanMember, ScanPath};
+    use shoal_loadgen::spec::ReadLevel;
+    use shoal_loadgen::window::Window;
+    use std::sync::Mutex;
+    let storage = tempfile::TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let ports = (PEER_PORTS.0 + 50, PEER_PORTS.1 + 50);
+    let mut pool = ShoalPool::<Catalog>::start(conf(&storage, ports)).expect("the node starts");
+    let addr = pool.ready(Duration::from_secs(60)).expect("the node is ready").to_string();
+    initialize(&pool, &addr).await;
+    activate_newest(&pool);
+    // the catalog's preload, through the driver
+    let client = Arc::new(Shoal::<CatalogClient>::new(&addr).await.expect("the client connects"));
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("dataset");
+    let dataset = Dataset::open::<CatalogClient>(&root).expect("the dataset is usable");
+    let tables: Vec<_> = dataset
+        .files
+        .iter()
+        .map(|file| prepare::<CatalogClient>(file, &ScanOptions::default()).expect("the file scans"))
+        .collect();
+    let driver = Driver::new(vec![client.clone()], tables, send_options(ReadLevel::Default), 4);
+    let (preloaded, _) = driver.preload(64, 256, &Progress::none()).await;
+    assert_eq!(Window::sum(&preloaded).insert.failed(), 0);
+    // a scan driver through a client routed by topology, at Standard and at Bulk
+    let routed = Arc::new(
+        Shoal::<CatalogClient>::builder()
+            .endpoint(&addr)
+            .routing(shoal::client::Routing::Topology)
+            .build()
+            .await
+            .expect("a routed client"),
+    );
+    let scans = ScanDriver::new(vec![ScanMember {
+        name: "one".to_string(),
+        node: Some(pool.identity().node),
+        client: client.clone(),
+    }])
+    .with_path(ScanPath::Pages, Some(routed));
+    let (standard, bulk) = (scans.at_level(Some(LatencyLevel::Standard)), scans.at_level(Some(LatencyLevel::Bulk)));
+    assert_eq!(standard.level(), Some(LatencyLevel::Standard));
+    // a whole scan at Standard, asked until the activation reaches the node's map
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let at_standard = loop {
+        let clock = ArmClock::start(Duration::from_secs(120));
+        let end = standard.scan_whole("Item", 4, 7, &clock, &Arc::new(Mutex::new(Vec::new()))).await;
+        if end.finished || Instant::now() > deadline {
+            break end;
+        }
+        assert!(
+            end.failure.as_deref().is_some_and(|why| why.contains("WireVersion")),
+            "a scan failed otherwise: {end:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(at_standard.finished, "{at_standard:?}");
+    // then twice at Bulk
+    for _ in 0..2 {
+        let clock = ArmClock::start(Duration::from_secs(120));
+        let end = bulk.scan_whole("Item", 4, 7, &clock, &Arc::new(Mutex::new(Vec::new()))).await;
+        assert!(end.finished, "{end:?}");
+    }
+    // the node's figures, read until a report holds every page of all three scans
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let (levels, answered) = loop {
+        let view = shoaladm::cluster::stats::read_stats(&client, None).await.expect("the node's figures");
+        let stats = view.members.iter().find_map(shoaladm::cluster::stats::live).cloned();
+        if let Some(stats) = &stats {
+            let levels = stats.levels;
+            if levels.bulk.pages >= 2 * at_standard.pages && levels.standard.pages >= at_standard.pages {
+                break (levels, stats.scans.client.answered);
+            }
+        }
+        assert!(Instant::now() < deadline, "the scans' pages were never counted at their levels: {stats:?}");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    // each scan's pages at its own level, none at Critical, and every page the node answered at some level
+    assert_eq!(levels.critical.pages, 0, "{levels:?}");
+    assert_eq!(levels.critical.pages + levels.standard.pages + levels.bulk.pages, answered, "{levels:?}");
+    pool.exit().expect("the node stops");
+}

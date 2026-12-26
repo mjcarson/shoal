@@ -14,6 +14,7 @@ use crate::feed::Preload;
 use crate::keys::KeyDistribution;
 use crate::objects::{size_label, ObjectArm, ObjectMix};
 use crate::scans::{ScanArm, ScanCopies, ScanPath};
+use shoal::shared::levels::LatencyLevel;
 use shoal::shared::pools::ByteSize;
 
 /// A workload: what share of an arm's operations are reads, inserts and each supplied kind, by weight
@@ -446,6 +447,10 @@ pub struct Paced {
     /// How many streams it sends on, spread over the members as the main load's are
     #[serde(default = "Paced::default_workers")]
     pub workers: usize,
+    /// The latency level it sends at, or none for its requests' default, Standard
+    /// ([F180](../../docs/src/features/bench-latency-levels.md)); left out when none, so no earlier spec's digest moves
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<LatencyLevel>,
 }
 
 impl Paced {
@@ -461,6 +466,7 @@ impl Paced {
             workload: Paced::default_workload(),
             per_sec: Paced::default_per_sec(),
             workers: Paced::default_workers(),
+            level: None,
         }
     }
 
@@ -696,6 +702,15 @@ pub struct BenchSpec {
     /// it, when none is named, and left out then, so no earlier spec's digest moves
     #[serde(skip_serializing_if = "is_once")]
     pub event_repeat: u32,
+    /// The latency levels every arm runs at, each an arm of its own whose id names it, `/at-critical` before its event
+    /// ([F180](../../docs/src/features/bench-latency-levels.md)); none runs every arm at its requests' defaults, as
+    /// every spec before it did, and is left out then, so no earlier spec's digest moves and no arm's id
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub levels: Vec<LatencyLevel>,
+    /// The latency level the `scan` event's scan or listing runs at, or none for its default, Bulk (F180); left out
+    /// when none, so no earlier spec's digest moves
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_level: Option<LatencyLevel>,
 }
 
 /// Whether a count is one, which a spec leaves out as every spec before it was written
@@ -801,6 +816,8 @@ impl Default for BenchSpec {
             order_tables: Vec::new(),
             order_rows: false,
             event_repeat: 1,
+            levels: Vec::new(),
+            event_level: None,
         }
     }
 }
@@ -865,6 +882,20 @@ pub struct ArmPlan {
     /// left out of a closed loop's arm
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate: Option<f64>,
+    /// The latency level the arm's requests name, its id's `/at-<level>`, or none for their defaults
+    /// ([F180](../../docs/src/features/bench-latency-levels.md)); left out of an arm at none
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<LatencyLevel>,
+}
+
+/// The part an arm at a latency level adds to its id before its event, `/at-critical`, and nothing for an arm at
+/// none, whose id is what it was before levels ([F180](../../docs/src/features/bench-latency-levels.md))
+///
+/// # Arguments
+///
+/// * `level` - The arm's level, if it names one
+fn level_part(level: Option<LatencyLevel>) -> String {
+    level.map(|level| format!("/at-{}", level.name())).unwrap_or_default()
 }
 
 impl ArmPlan {
@@ -968,6 +999,36 @@ impl BenchSpec {
         }
         if self.event_repeat > 1 && !self.events.contains(&EventKind::Scan) {
             problems.push("--event-repeat repeats the scan event, and no `scan` event was given (--events)".to_string());
+        }
+        // a level is named by a client's request, which an admin walk is not, and the event's level is the scan
+        // event's alone ([F180](../../docs/src/features/bench-latency-levels.md))
+        if self.scan_path == ScanPath::Walk && !self.levels.is_empty() && !self.scan_tables.is_empty() {
+            problems.push(
+                "--levels names a level for a scan arm, which the admin walk (--scan-path walk) cannot; scan through \
+                 client pages (--scan-path pages)"
+                    .to_string(),
+            );
+        }
+        if let Some(level) = self.event_level {
+            if !self.events.contains(&EventKind::Scan) {
+                problems.push(format!(
+                    "--event-level {} sets the scan event's level, and no `scan` event was given (--events)",
+                    level.name()
+                ));
+            }
+            if self.scan_path == ScanPath::Walk {
+                problems.push(format!(
+                    "--event-level {} names a level for the scan event, which the admin walk (--scan-path walk) cannot; \
+                     scan through client pages (--scan-path pages)",
+                    level.name()
+                ));
+            }
+        }
+        // two arms at one level would be one arm
+        let mut named = self.levels.clone();
+        named.sort_by_key(|level| level.index());
+        if named.windows(2).any(|pair| pair[0] == pair[1]) {
+            problems.push("--levels names a level twice".to_string());
         }
         if self.order_rows && self.order_tables.is_empty() && self.event_table.is_none() {
             problems.push("order_rows reads whole rows of the ordered tables or the event's, and no table is named".to_string());
@@ -1103,15 +1164,23 @@ impl BenchSpec {
         } else {
             self.overrides.iter().map(Some).collect()
         };
+        // and a level each, or none, its requests' defaults, as every arm before levels ran (F180)
+        let levels: Vec<Option<LatencyLevel>> = if self.levels.is_empty() {
+            vec![None]
+        } else {
+            self.levels.iter().copied().map(Some).collect()
+        };
         let mut steady = Vec::new();
         let mut eventful = Vec::new();
         for event in self.events.iter().filter(|event| !event.on_devices()) {
             for over in &overrides {
                 for workload in &self.workloads {
-                    for bundle in &self.bundles {
+                    for (bundle, level) in self.bundles.iter().flat_map(|bundle| levels.iter().map(move |level| (bundle, *level))) {
+                        // its level named before its event, and nothing for none (F180)
+                        let at = level_part(level);
                         let id = match over {
-                            Some(over) => format!("{}/b{bundle}/{}/{}", workload.name, over.name, event.as_str()),
-                            None => format!("{}/b{bundle}/{}", workload.name, event.as_str()),
+                            Some(over) => format!("{}/b{bundle}/{}{at}/{}", workload.name, over.name, event.as_str()),
+                            None => format!("{}/b{bundle}{at}/{}", workload.name, event.as_str()),
                         };
                         // a workload offered at a rate keeps a second of each worker's share in flight, as
                         // the paced stream does, so its own depth never holds a scheduled send back (F170)
@@ -1131,6 +1200,7 @@ impl BenchSpec {
                             object: None,
                             scan: None,
                             rate,
+                            level,
                         };
                         if *event == EventKind::None {
                             steady.push(arm);
@@ -1157,11 +1227,13 @@ impl BenchSpec {
             for over in &overrides {
                 for mix in &self.objects {
                     for size in &sizes {
-                        for conc in &concurrency {
+                        for (conc, level) in concurrency.iter().flat_map(|conc| levels.iter().map(move |level| (conc, *level))) {
                             let label = size_label(*size);
+                            // its level named before its event, and nothing for none (F180)
+                            let at = level_part(level);
                             let id = match over {
-                                Some(over) => format!("{}/{label}/c{conc}/{}/{}", mix.name, over.name, event.as_str()),
-                                None => format!("{}/{label}/c{conc}/{}", mix.name, event.as_str()),
+                                Some(over) => format!("{}/{label}/c{conc}/{}{at}/{}", mix.name, over.name, event.as_str()),
+                                None => format!("{}/{label}/c{conc}{at}/{}", mix.name, event.as_str()),
                             };
                             // only the arms named by the start of their ids, when any are (F94)
                             if !self.object_only.is_empty()
@@ -1190,6 +1262,7 @@ impl BenchSpec {
                                 }),
                                 scan: None,
                                 rate: None,
+                                level,
                             };
                             if *event == EventKind::None {
                                 steady.push(arm);
@@ -1211,7 +1284,7 @@ impl BenchSpec {
         for event in self.events.iter().filter(|event| event.fits_scans()) {
             for over in &overrides {
                 for table in &self.scan_tables {
-                    for stream in &streams {
+                    for (stream, level) in streams.iter().flat_map(|stream| levels.iter().map(move |level| (stream, *level))) {
                         let mut id = format!("scan/{table}");
                         if let Some(stream) = stream {
                             id.push_str(&format!("/c{stream}"));
@@ -1219,6 +1292,8 @@ impl BenchSpec {
                         if let Some(over) = over {
                             id.push_str(&format!("/{}", over.name));
                         }
+                        // its level named before its event, and nothing for none (F180)
+                        id.push_str(&level_part(level));
                         id.push_str(&format!("/{}", event.as_str()));
                         let arm = ArmPlan {
                             id: ArmId(id),
@@ -1243,6 +1318,7 @@ impl BenchSpec {
                                 rows: false,
                             }),
                             rate: None,
+                            level,
                         };
                         steady.push(arm);
                     }
@@ -1254,7 +1330,7 @@ impl BenchSpec {
         for event in self.events.iter().filter(|event| event.fits_scans()) {
             for over in &overrides {
                 for bucket in &self.list_buckets {
-                    for stream in &streams {
+                    for (stream, level) in streams.iter().flat_map(|stream| levels.iter().map(move |level| (stream, *level))) {
                         let mut id = format!("list/{bucket}");
                         if let Some(stream) = stream {
                             id.push_str(&format!("/c{stream}"));
@@ -1262,6 +1338,8 @@ impl BenchSpec {
                         if let Some(over) = over {
                             id.push_str(&format!("/{}", over.name));
                         }
+                        // its level named before its event, and nothing for none (F180)
+                        id.push_str(&level_part(level));
                         id.push_str(&format!("/{}", event.as_str()));
                         steady.push(ArmPlan {
                             id: ArmId(id),
@@ -1286,6 +1364,7 @@ impl BenchSpec {
                                 rows: false,
                             }),
                             rate: None,
+                            level,
                         });
                     }
                 }
@@ -1298,7 +1377,7 @@ impl BenchSpec {
             for over in &overrides {
                 for table in &self.order_tables {
                     for rows in order_bodies {
-                        for stream in &streams {
+                        for (stream, level) in streams.iter().flat_map(|stream| levels.iter().map(move |level| (stream, *level))) {
                             let mut id = format!("order/{table}");
                             if *rows {
                                 id.push_str("/rows");
@@ -1309,6 +1388,8 @@ impl BenchSpec {
                             if let Some(over) = over {
                                 id.push_str(&format!("/{}", over.name));
                             }
+                            // its level named before its event, and nothing for none (F180)
+                            id.push_str(&level_part(level));
                             id.push_str(&format!("/{}", event.as_str()));
                             steady.push(ArmPlan {
                                 id: ArmId(id),
@@ -1333,6 +1414,7 @@ impl BenchSpec {
                                     rows: *rows,
                                 }),
                                 rate: None,
+                                level,
                             });
                         }
                     }
@@ -1379,6 +1461,8 @@ impl BenchSpec {
 mod tests {
     use super::{ArmPlan, BenchSpec, EventKind, Mode, Override, Paced, Routing, Workload};
     use crate::scans::{ScanCopies, ScanPath};
+    use shoal::shared::levels::LatencyLevel;
+    use shoal::shared::pools::ByteSize;
     use std::collections::BTreeMap;
 
     /// The named workloads and custom weights parse, and nonsense does not
@@ -1829,6 +1913,162 @@ mod tests {
         assert_eq!(back.scan_path, ScanPath::Count);
         assert_ne!(count.digest(), pages.digest());
         assert_eq!("count".parse::<ScanPath>(), Ok(ScanPath::Count));
+    }
+
+    /// An arm at a latency level names it before its event, every kind of arm is run once a level, and an arm at none
+    /// keeps the id it had before levels ([F180](../../docs/src/features/bench-latency-levels.md))
+    #[test]
+    fn an_arm_at_a_level_is_named_by_it_and_one_at_none_keeps_its_id() {
+        // a table arm, an object arm, a scan, a listing and an ordered read, each beside no event
+        let spec = BenchSpec {
+            dataset: "data".into(),
+            workloads: vec!["read100".parse().unwrap()],
+            bundles: vec![1],
+            objects: vec!["get100".parse().unwrap()],
+            object_sizes: vec![ByteSize(4096)],
+            concurrency: vec![4],
+            scan_tables: vec!["Item".to_string()],
+            list_buckets: vec!["Images".to_string()],
+            order_tables: vec!["Reading".to_string()],
+            ..BenchSpec::default()
+        };
+        let plain: Vec<String> = spec.arms().into_iter().map(|arm| arm.id.0).collect();
+        // at two levels, every arm twice, each named by its level and carrying it
+        let leveled = BenchSpec {
+            levels: vec![LatencyLevel::Critical, LatencyLevel::Bulk],
+            ..spec.clone()
+        };
+        let arms = leveled.arms();
+        assert_eq!(arms.len(), plain.len() * 2);
+        for expected in [
+            "read100/b1/at-critical/none",
+            "read100/b1/at-bulk/none",
+            "get100/s4k/c4/at-critical/none",
+            "scan/Item/at-bulk/none",
+            "list/Images/at-critical/none",
+            "order/Reading/at-bulk/none",
+        ] {
+            let arm = arms.iter().find(|arm| arm.id.0 == expected).unwrap_or_else(|| panic!("{expected} is missing"));
+            let level = if expected.contains("at-critical") { LatencyLevel::Critical } else { LatencyLevel::Bulk };
+            assert_eq!(arm.level, Some(level), "{expected}");
+        }
+        // an arm at none names no level and carries none, its id what it was
+        assert!(spec.arms().iter().all(|arm| arm.level.is_none() && !arm.id.0.contains("/at-")));
+        assert!(plain.contains(&"read100/b1/none".to_string()), "{plain:?}");
+        // and an arm at a level writes it, one at none writes nothing of it
+        let written = serde_json::to_string(&arms[0]).expect("an arm writes");
+        assert!(written.contains("\"level\""), "{written}");
+        let written = serde_json::to_string(&spec.arms()[0]).expect("an arm writes");
+        assert!(!written.contains("\"level\""), "{written}");
+    }
+
+    /// A spec naming no level, no event level and no paced level writes none of them, so its digest is what it was
+    /// before levels; each named moves it ([F180](../../docs/src/features/bench-latency-levels.md))
+    #[test]
+    fn a_spec_naming_no_level_digests_as_before() {
+        // the spec `table_arm_ids_are_unchanged` pins, whose digest predates every level
+        let spec = BenchSpec {
+            dataset: "data".into(),
+            workloads: ["read100", "insert100", "rw50", "read90", "read:7,insert:3"]
+                .into_iter()
+                .map(|name| name.parse().unwrap())
+                .collect(),
+            bundles: vec![1, 16],
+            overrides: vec![Override {
+                name: "fast".to_string(),
+                set: BTreeMap::new(),
+            }],
+            events: vec![EventKind::None, EventKind::Stop],
+            runs: 1,
+            routing: Routing::Endpoints,
+            scan_path: ScanPath::Walk,
+            ..BenchSpec::default()
+        };
+        assert_eq!(spec.digest(), "95b060505630a0d20ebe958212e654470e9209fe42a349267e67fccee777d74f");
+        let written = serde_yaml::to_string(&spec).expect("a spec writes");
+        assert!(!written.contains("levels") && !written.contains("event_level"), "{written}");
+        // a file naming none reads as none
+        let read: BenchSpec = serde_yaml::from_str("dataset: data\npaced:\n  table: Review\n").expect("a spec reads");
+        assert!(read.levels.is_empty() && read.event_level.is_none());
+        assert_eq!(read.paced.and_then(|paced| paced.level), None);
+        // and each named measures something else, and says so
+        let levels = BenchSpec {
+            levels: vec![LatencyLevel::Bulk],
+            ..spec.clone()
+        };
+        let event = BenchSpec {
+            event_level: Some(LatencyLevel::Standard),
+            ..spec.clone()
+        };
+        let paced = BenchSpec {
+            paced: Some(Paced {
+                level: Some(LatencyLevel::Critical),
+                ..Paced::new("Review")
+            }),
+            ..spec.clone()
+        };
+        let unleveled = BenchSpec {
+            paced: Some(Paced::new("Review")),
+            ..spec.clone()
+        };
+        assert_ne!(levels.digest(), spec.digest());
+        assert_ne!(event.digest(), spec.digest());
+        assert_ne!(paced.digest(), unleveled.digest());
+        // and a level reads back from a file as it was written
+        let back: BenchSpec = serde_yaml::from_str(&serde_yaml::to_string(&levels).unwrap()).unwrap();
+        assert_eq!(back.levels, vec![LatencyLevel::Bulk]);
+    }
+
+    /// A level is refused where no request could name it: a scan arm's or the scan event's through the admin walk,
+    /// the event's level beside no scan event, and a level named twice
+    /// ([F180](../../docs/src/features/bench-latency-levels.md))
+    #[test]
+    fn a_level_with_the_admin_walk_is_refused() {
+        // a scan arm at a level through client pages is fine
+        let pages = BenchSpec {
+            dataset: "data".into(),
+            workloads: Vec::new(),
+            scan_tables: vec!["Item".to_string()],
+            levels: vec![LatencyLevel::Bulk],
+            scan_path: ScanPath::Pages,
+            ..BenchSpec::default()
+        };
+        assert!(pages.problems().is_empty(), "{:?}", pages.problems());
+        // through the admin walk it is refused
+        let walk = BenchSpec {
+            scan_path: ScanPath::Walk,
+            ..pages.clone()
+        };
+        assert!(walk.problems().iter().any(|problem| problem.contains("--scan-path walk")), "{:?}", walk.problems());
+        // but a table arm at a level beside the walk is not, since no scan arm walks
+        let table = BenchSpec {
+            workloads: vec!["read100".parse().unwrap()],
+            scan_tables: Vec::new(),
+            ..walk.clone()
+        };
+        assert!(table.problems().is_empty(), "{:?}", table.problems());
+        // the event's level beside no scan event, or through the walk, is refused
+        let no_event = BenchSpec {
+            event_level: Some(LatencyLevel::Standard),
+            ..table.clone()
+        };
+        assert!(no_event.problems().iter().any(|problem| problem.contains("no `scan` event")), "{:?}", no_event.problems());
+        let walked_event = BenchSpec {
+            events: vec![EventKind::Scan],
+            event_table: Some("Item".to_string()),
+            ..no_event.clone()
+        };
+        assert!(
+            walked_event.problems().iter().any(|problem| problem.contains("--event-level standard")),
+            "{:?}",
+            walked_event.problems()
+        );
+        // and a level named twice
+        let twice = BenchSpec {
+            levels: vec![LatencyLevel::Bulk, LatencyLevel::Critical, LatencyLevel::Bulk],
+            ..pages.clone()
+        };
+        assert!(twice.problems().iter().any(|problem| problem.contains("twice")), "{:?}", twice.problems());
     }
 
     /// An object arm's id is the key every comparison of it joins on, so the ids and the digest

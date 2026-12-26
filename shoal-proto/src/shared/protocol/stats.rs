@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::shared::identity::NodeId;
+use crate::shared::levels::LatencyLevel;
 use crate::shared::protocol::scan::ScanEnded;
 use crate::shared::responses::ResponseActionNames;
 
@@ -861,6 +862,12 @@ pub struct NodeStats {
     /// Left out of the frame while nothing was shed, and zero from a build before item 357's fix.
     #[serde(default, skip_serializing_if = "WriteSheds::is_zero")]
     pub write_sheds: WriteSheds,
+    /// What each latency level asked of the node and waited for since it started
+    /// ([F180](../../../../docs/src/features/bench-latency-levels.md))
+    ///
+    /// Left out of the frame while no level counted anything, and zero from a build before F180.
+    #[serde(default, skip_serializing_if = "LevelsFigures::is_zero")]
+    pub levels: LevelsFigures,
 }
 
 /// What shed a write: the bound it would have passed, decided before anything of it was applied
@@ -2456,6 +2463,140 @@ impl ScanFigures {
     }
 }
 
+/// What one latency level asked of a node and waited for, since the node started
+/// ([F180](../../../../docs/src/features/bench-latency-levels.md))
+///
+/// A shard counts its own requests and waits; a device's and the scan budget's figures are the node's, which every
+/// shard reports alike, so a node's figures sum the first and take the second from the shard that read the most. A
+/// figure's level is the one its request ran at: the one it named, or its kind's default
+/// ([F173](../../../../docs/src/features/latency-levels-on-the-wire.md)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LevelFigures {
+    /// The answers written to the node's clients at this level, every kind's, each timed from its bundle's arrival
+    pub answers: u64,
+    /// The median time from such an answer's bundle arriving to its being written, in whole microseconds, over roughly
+    /// the last ten seconds, as F65's are; none when too few were timed
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p50_us: Option<u64>,
+    /// The 99th percentile of the same
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p99_us: Option<u64>,
+    /// The messages that waited in a shard loop's inbox at this level behind another before the loop took them
+    /// ([F174](../../../../docs/src/features/latency-levels-in-the-shard.md)); a message that came alone is taken as it
+    /// came and never held
+    pub held: u64,
+    /// Of them, those taken ahead of a higher level's by this level's bound (F174)
+    pub forced: u64,
+    /// The scan pages answered at this level
+    pub pages: u64,
+    /// The scan pages that found this level's places full and waited on their shard for one
+    /// ([F178](../../../../docs/src/features/latency-levels-places-and-budget.md))
+    pub queued: u64,
+    /// Microseconds the pages placed from this level's queue waited in it (F178)
+    pub queued_us: u64,
+    /// The scan pages shed at this level: their places' queue full, their connection's pages owed, or no room in the
+    /// scan budget
+    pub shed: u64,
+    /// The scan budget's draws at this level served next once passed over past their bound (F178)
+    pub budget_forced: u64,
+    /// The I/Os counted at this level on the node's devices, the tables' and the object store's
+    /// ([F175](../../../../docs/src/features/latency-levels-at-a-device.md),
+    /// [F179](../../../../docs/src/features/latency-levels-in-the-object-store.md))
+    pub device_ios: u64,
+    /// The Bulk takes the node's devices' gates let through open (F175); zero at Critical and Standard, which a gate
+    /// never holds
+    pub gate_open: u64,
+    /// The Bulk takes the node's devices' gates held to their floor while shut (F175)
+    pub gate_shut: u64,
+}
+
+impl LevelFigures {
+    /// Add another shard's figures of this level to these: its own counts summed, and the node's taken once
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other shard's figures of the same level
+    pub fn absorb(&mut self, other: &LevelFigures) {
+        // each shard's own requests and waits
+        self.answers += other.answers;
+        self.held += other.held;
+        self.forced += other.forced;
+        self.pages += other.pages;
+        self.queued += other.queued;
+        self.queued_us += other.queued_us;
+        self.shed += other.shed;
+        // the node's own figures only ever grow, so the later read is the larger
+        self.budget_forced = self.budget_forced.max(other.budget_forced);
+        self.device_ios = self.device_ios.max(other.device_ios);
+        self.gate_open = self.gate_open.max(other.gate_open);
+        self.gate_shut = self.gate_shut.max(other.gate_shut);
+        // and the slower of two percentiles, as a node's slowest member is read
+        self.p50_us = self.p50_us.max(other.p50_us);
+        self.p99_us = self.p99_us.max(other.p99_us);
+    }
+}
+
+/// What each latency level asked of a node and waited for, since the node started
+/// ([F180](../../../../docs/src/features/bench-latency-levels.md))
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LevelsFigures {
+    /// Critical's
+    pub critical: LevelFigures,
+    /// Standard's
+    pub standard: LevelFigures,
+    /// Bulk's
+    pub bulk: LevelFigures,
+}
+
+impl LevelsFigures {
+    /// One level's figures
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The level
+    #[must_use]
+    pub fn of(&self, level: LatencyLevel) -> &LevelFigures {
+        match level {
+            LatencyLevel::Critical => &self.critical,
+            LatencyLevel::Standard => &self.standard,
+            LatencyLevel::Bulk => &self.bulk,
+        }
+    }
+
+    /// One level's figures, to count into
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The level
+    pub fn of_mut(&mut self, level: LatencyLevel) -> &mut LevelFigures {
+        match level {
+            LatencyLevel::Critical => &mut self.critical,
+            LatencyLevel::Standard => &mut self.standard,
+            LatencyLevel::Bulk => &mut self.bulk,
+        }
+    }
+
+    /// Add another shard's figures to these, a level at a time
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other shard's figures
+    pub fn absorb(&mut self, other: &LevelsFigures) {
+        // each level folded on its own
+        for level in LatencyLevel::ALL {
+            self.of_mut(level).absorb(other.of(level));
+        }
+    }
+
+    /// Whether no level counted anything, as a build before F180 reports
+    #[must_use]
+    pub fn is_zero(&self) -> bool {
+        *self == LevelsFigures::default()
+    }
+}
+
 /// One kind of a shard's scan steps, counted as a capture needs them to say which shard a long
 /// step was on ([item 353](../../../../docs/src/appendix/resolved/capture-allocations.md))
 ///
@@ -3001,6 +3142,7 @@ impl NodeStats {
             object_cache: CacheReport::default(),
             objects: ObjectWork::default(),
             write_sheds: WriteSheds::default(),
+            levels: LevelsFigures::default(),
         }
     }
 
@@ -3537,6 +3679,59 @@ mod tests {
         let back: NodeStats =
             serde_json::from_str(&serde_json::to_string(&shed).expect("written")).expect("read");
         assert_eq!(back.write_sheds, node);
+    }
+
+    /// A node's figures by level sum each shard's own requests and waits, take the node's device and budget figures
+    /// once, and keep the slower percentile; a frame without them reads as none, and none is left out of a frame
+    /// ([F180](../../../../docs/src/features/bench-latency-levels.md))
+    #[test]
+    fn levels_figures_sum_a_shards_own_and_take_the_nodes_once() {
+        use crate::shared::levels::LatencyLevel;
+        // a shard that held two Critical messages, one forced, and answered a Bulk page after a queued wait
+        let mut one = LevelsFigures::default();
+        one.critical.held = 2;
+        one.critical.forced = 1;
+        one.bulk.pages = 1;
+        one.bulk.queued = 1;
+        one.bulk.queued_us = 300;
+        // the node's devices as this shard read them: Bulk's gate held one take of three, and 40 Standard I/Os
+        one.bulk.gate_open = 2;
+        one.bulk.gate_shut = 1;
+        one.standard.device_ios = 40;
+        one.bulk.p99_us = Some(2_000);
+        // a second shard, which read the node's figures later
+        let mut two = LevelsFigures::default();
+        two.critical.held = 3;
+        two.bulk.pages = 4;
+        two.bulk.shed = 1;
+        two.bulk.gate_open = 5;
+        two.bulk.gate_shut = 1;
+        two.standard.device_ios = 50;
+        two.bulk.p99_us = Some(3_000);
+        two.critical.p50_us = Some(500);
+        let mut node = one;
+        node.absorb(&two);
+        // each shard's own summed
+        assert_eq!((node.critical.held, node.critical.forced), (5, 1));
+        assert_eq!((node.bulk.pages, node.bulk.queued, node.bulk.queued_us, node.bulk.shed), (5, 1, 300, 1));
+        // the node's taken once, the later read the larger
+        assert_eq!((node.bulk.gate_open, node.bulk.gate_shut, node.standard.device_ios), (5, 1, 50));
+        // the slower percentile, and a known one over an unknown
+        assert_eq!((node.bulk.p99_us, node.critical.p50_us), (Some(3_000), Some(500)));
+        assert_eq!(node.of(LatencyLevel::Bulk).pages, 5);
+        // a node's figures without the field, as a build before F180 sends them
+        let mut old = serde_json::to_value(NodeStats::empty(crate::shared::identity::NodeId(uuid::Uuid::nil())))
+            .expect("figures as json");
+        old.as_object_mut().expect("an object").remove("levels");
+        let read: NodeStats = serde_json::from_value(old).expect("read without it");
+        assert!(read.levels.is_zero());
+        // nothing counted is left out of the frame, and what was is written and read back
+        let written = serde_json::to_string(&read).expect("written");
+        assert!(!written.contains("\"levels\""), "{written}");
+        let counted = NodeStats { levels: node, ..read };
+        let back: NodeStats =
+            serde_json::from_str(&serde_json::to_string(&counted).expect("written")).expect("read");
+        assert_eq!(back.levels, node);
     }
 
     /// A step that held its loop so many microseconds, all of them on its own cpu

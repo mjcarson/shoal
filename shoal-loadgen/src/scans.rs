@@ -48,6 +48,7 @@ use serde::{Deserialize, Serialize};
 use shoal::client::scans::PageFacts;
 use shoal::client::Shoal;
 use shoal::shared::identity::{NodeId, TableId};
+use shoal::shared::levels::LatencyLevel;
 use shoal::shared::placement::TABLET_COUNT;
 use shoal::shared::protocol::admin::{AdminKind, AdminOutcome, AdminRequest, WalkAnswer, WalkClass};
 use shoal::shared::protocol::error::ErrorCode;
@@ -277,6 +278,9 @@ pub struct ScanDriver<S: QuerySupport> {
     /// Each declared table's placement values, as an ordered SCAN's `UNDER` names them, drawn from the
     /// rows the preload wrote ([F168](../../docs/src/features/bench-ordered-scans.md))
     placements: BTreeMap<String, Arc<Vec<String>>>,
+    /// The latency level a client's scans, counts, listings and ordered scans name, or none for their default, Bulk;
+    /// an admin walk names none ([F180](../../docs/src/features/bench-latency-levels.md))
+    level: Option<LatencyLevel>,
 }
 
 /// What one tablet's walk came to
@@ -750,7 +754,35 @@ where
             path: ScanPath::Walk,
             pages: None,
             placements: BTreeMap::new(),
+            level: None,
         }
+    }
+
+    /// The same driver, its clients' scans at a latency level, or at their default for none
+    /// ([F180](../../docs/src/features/bench-latency-levels.md))
+    ///
+    /// An arm's scans and its scan event's go through one cluster's members at levels of their own, so each takes a
+    /// driver of its own, its members' clients shared.
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The level, or none
+    #[must_use]
+    pub fn at_level(&self, level: Option<LatencyLevel>) -> Self {
+        ScanDriver {
+            members: self.members.clone(),
+            copies: self.copies,
+            path: self.path,
+            pages: self.pages.clone(),
+            placements: self.placements.clone(),
+            level,
+        }
+    }
+
+    /// The latency level a client's scans name, if one (F180)
+    #[must_use]
+    pub fn level(&self) -> Option<LatencyLevel> {
+        self.level
     }
 
     /// This driver, its ordered scans drawing each declared table's placement values from these (F168)
@@ -886,6 +918,11 @@ where
         let builder = match client.ordered_text(&query) {
             Ok((builder, _)) => builder.copies(self.copies.client_prefer()),
             Err(error) => return Err(format!("{query} could not be bound: {error:?}")),
+        };
+        // at the driver's level, if it names one (F180)
+        let builder = match self.level {
+            Some(level) => builder.latency(level),
+            None => builder,
         };
         let mut running = match builder.start().await {
             Ok(running) => running,
@@ -1256,13 +1293,7 @@ where
         let mut handles = Vec::with_capacity(homes.len());
         for (stream, home) in homes.into_iter().enumerate() {
             // each stream a driver of its own over the same members, their clients shared
-            let driver = ScanDriver {
-                members: self.members.clone(),
-                copies: self.copies,
-                path: self.path,
-                pages: self.pages.clone(),
-                placements: self.placements.clone(),
-            };
+            let driver = self.at_level(self.level);
             let table = table.to_string();
             let routes = routes.clone();
             let queue = queue.clone();
@@ -1391,10 +1422,13 @@ where
                 return client_end(started, false, 0, 0, Some(format!("{table} cannot be scanned: {error}")));
             }
         };
-        let running = match client
-            .scan_shql(scan)
-            .copies(self.copies.client_prefer())
-            .pages_in_flight(streams.max(1))
+        // at the driver's level, if it names one (F180)
+        let builder = client.scan_shql(scan).copies(self.copies.client_prefer()).pages_in_flight(streams.max(1));
+        let builder = match self.level {
+            Some(level) => builder.latency(level),
+            None => builder,
+        };
+        let running = match builder
             .start()
             .await
         {
@@ -1438,10 +1472,13 @@ where
                 return client_end(started, false, 0, 0, Some(format!("{table} cannot be counted: {error}")));
             }
         };
-        let running = match client
-            .aggregate_shql(scan)
-            .copies(self.copies.client_prefer())
-            .pages_in_flight(streams.max(1))
+        // at the driver's level, if it names one (F180)
+        let builder = client.aggregate_shql(scan).copies(self.copies.client_prefer()).pages_in_flight(streams.max(1));
+        let builder = match self.level {
+            Some(level) => builder.latency(level),
+            None => builder,
+        };
+        let running = match builder
             .start()
             .await
         {
@@ -1490,10 +1527,13 @@ where
             return client_end(started, false, 0, 0, Some(format!("{bucket} is not a bucket of this schema")));
         };
         let objects = S::object_queries(id).map_or(bucket, |ops| ops.object_table());
-        let running = match client
-            .listing(id)
-            .copies(self.copies.client_prefer())
-            .pages_in_flight(streams.max(1))
+        // at the driver's level, if it names one (F180)
+        let builder = client.listing(id).copies(self.copies.client_prefer()).pages_in_flight(streams.max(1));
+        let builder = match self.level {
+            Some(level) => builder.latency(level),
+            None => builder,
+        };
+        let running = match builder
             .start()
             .await
         {

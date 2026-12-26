@@ -1273,6 +1273,10 @@ pub(super) struct Walks {
     owed: HashMap<Uuid, ConnOwed>,
     /// What this shard's connections' pages came to, which its report carries beside its classes
     pub(super) client: crate::shared::protocol::stats::ScanPageFigures,
+    /// What this shard's connections' pages came to at each latency level, its answered, queued, waited and shed
+    /// pages, which its report carries beside its classes
+    /// ([F180](../../../../docs/src/features/bench-latency-levels.md))
+    pub(super) by_level: crate::shared::protocol::stats::LevelsFigures,
     /// What this shard's pages did since it started, a class each, which its report carries to
     /// the node's figures ([M23](../../../../docs/src/future-work/scans/milestones.md#m23-the-walk-rebuilt-for-load))
     figures: ScanFigures,
@@ -1491,6 +1495,7 @@ impl Walks {
             served: HashMap::new(),
             owed: HashMap::new(),
             client: crate::shared::protocol::stats::ScanPageFigures::default(),
+            by_level: crate::shared::protocol::stats::LevelsFigures::default(),
             figures: ScanFigures::default(),
             encodes: EncodeCosts::default(),
             shard,
@@ -1910,6 +1915,36 @@ impl Walks {
         figures.specs_read = specs_read;
         figures.spec_bytes_read = spec_bytes_read;
         figures
+    }
+
+    /// This shard's pages by latency level, with the node's devices' I/O by level, their gates' Bulk takes and the
+    /// scan budget's forced draws as this shard reads them, which every shard reports alike
+    /// ([F180](../../../../docs/src/features/bench-latency-levels.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `resources` - The node's scan budget and paces
+    pub(super) fn level_figures(&self, resources: &crate::server::scans::ScanResources) -> crate::shared::protocol::stats::LevelsFigures {
+        // the shard's own pages a level
+        let mut levels = self.by_level;
+        for level in LatencyLevel::ALL {
+            // the draws of the level the budget served forced
+            let figures = levels.of_mut(level);
+            figures.budget_forced = resources.budget.forced_at(level);
+            // and the I/Os counted at it on every device, the object store's among them (F179)
+            if let Some(paces) = resources.paces.as_ref() {
+                figures.device_ios = paces.all().iter().map(|pace| pace.counted(level)).sum();
+            }
+        }
+        // and Bulk's takes every device's gate let on and held to their floor, the only level a gate holds (F175)
+        if let Some(paces) = resources.paces.as_ref() {
+            for pace in paces.all() {
+                let (open, shut) = pace.gate_takes();
+                levels.bulk.gate_open += open;
+                levels.bulk.gate_shut += shut;
+            }
+        }
+        levels
     }
 
     /// How many pages of a class may be read at once on this shard

@@ -44,6 +44,7 @@ use crate::pick::{Pick, Picker};
 use crate::progress::{BenchEvent, Progress};
 use crate::results::{EndedEarly, SecondPhase, SecondSample, VerifyFacts};
 use crate::spec::{OnExhaust, ReadLevel};
+use shoal::shared::levels::LatencyLevel;
 use crate::window::{OpKind, Outcome, Window};
 
 /// How long a worker waits for its next answer before it says what it is still owed
@@ -363,6 +364,9 @@ struct Shared<K> {
     kinds: Vec<Supplied<K>>,
     /// The rate a paced arm's operations are offered at, a second over every worker
     pace: Option<f64>,
+    /// The latency level an arm's bundles name, over the driver's options; none for their default, as a preload's
+    /// and a read back's always are ([F180](../../docs/src/features/bench-latency-levels.md))
+    latency: Option<LatencyLevel>,
 }
 
 impl<K> Shared<K> {
@@ -600,6 +604,9 @@ pub struct ArmSettings {
     /// none for a closed loop, which sends as answers come back
     /// ([F72](../../docs/src/features/bench-paced-stream.md))
     pub pace: Option<f64>,
+    /// The latency level its bundles name, or none for their default, Standard
+    /// ([F180](../../docs/src/features/bench-latency-levels.md))
+    pub latency: Option<LatencyLevel>,
 }
 
 /// The process's own cpu time so far, in clock ticks, from `/proc/self/stat`
@@ -780,6 +787,8 @@ where
             work: Work::Arm(Arc::new(settings.picker.clone())),
             kinds: self.kinds.clone(),
             pace: settings.pace,
+            // and at its level, if it names one (F180)
+            latency: settings.latency,
         });
         let warmup_secs = settings.warmup.as_secs() as usize;
         let measured_end = warmup_secs + settings.duration.as_secs() as usize;
@@ -840,6 +849,7 @@ where
             work: Work::Load,
             kinds: self.kinds.clone(),
             pace: None,
+            latency: None,
         });
         let (seconds, _) = self.drive(shared, progress, None).await;
         for table in &self.tables {
@@ -906,6 +916,7 @@ where
             work: Work::Queries(Arc::new(Mutex::new(queries))),
             kinds: self.kinds.clone(),
             pace: None,
+            latency: None,
         });
         let (seconds, _) = self.drive(shared, progress, None).await;
         Window::sum(&seconds)
@@ -931,7 +942,11 @@ where
         for worker in 0..self.workers {
             let client = self.clients[worker % self.clients.len()].clone();
             let shared = shared.clone();
-            let options = self.options.clone();
+            // the driver's options, at the arm's level when it names one (F180)
+            let options = match shared.latency {
+                Some(level) => self.options.clone().latency(level),
+                None => self.options.clone(),
+            };
             handles.push(tokio::spawn(async move {
                 worker_loop(client, worker, shared, options).await;
             }));

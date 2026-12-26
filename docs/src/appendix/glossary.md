@@ -471,7 +471,9 @@ operation carries one only to a node whose hello ack set `READS_LATENCY_LEVELS`
 ([F173](../features/latency-levels-on-the-wire.md)). Distinct from a read's **level** (`ReadLevel`), which says what state
 a read is served from. Carried and judged since F173; ~~honoured by M40's later steps~~ honoured on a shard's loop and
 its task queues since [F174](../features/latency-levels-in-the-shard.md), and on devices, links and admission by M40's later steps
-([W43](../future-work/scans/latency-levels.md)).
+([W43](../future-work/scans/latency-levels.md)). A node counts each level's requests and waits apart in its figures
+(`NodeStats::levels`), and the bench runs an arm at one (`--levels`, an arm id's `at-<level>`) since
+[F180](../features/bench-latency-levels.md).
 
 **I/O priority** — What a read or a write asks of its device's scheduler, the kernel's `ioprio` in its SQE: a class
 and a level within it. Each **latency level**'s is a level of best effort, Critical's 0 (the highest), Standard's none of

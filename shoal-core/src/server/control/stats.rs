@@ -34,8 +34,9 @@ use super::plan::{PlanRecord, StepState};
 use crate::server::replication::{QueryCounters, ShardReplication};
 use crate::server::shard::meter::{percentile, LATENCY_SAMPLE_EVERY, OPS};
 use crate::shared::identity::{GroupId, NodeId};
+use crate::shared::levels::LatencyLevel;
 use crate::shared::protocol::stats::{
-    query_op_index, CancelCounters, CancelStats, GroupRate, HopCounters, HopStats, NodeStats,
+    query_op_index, CancelCounters, CancelStats, GroupRate, HopCounters, HopStats, LevelsFigures, NodeStats,
     OpStats, PlanProgress, QueryStats, Rates, ShardScanSteps, TableStats, WriteCounters, WriteRates,
     QUERY_OPS,
 };
@@ -250,6 +251,31 @@ struct QueryWindows {
     bytes_in: Windows,
     /// Each kind's timed answers per latency bucket, weighted by their age
     latency: [Vec<f64>; OPS],
+    /// Each latency level's timed answers per latency bucket, weighted by their age, Critical's first
+    /// ([F180](../../../../docs/src/features/bench-latency-levels.md))
+    level_latency: [Vec<f64>; LatencyLevel::ALL.len()],
+}
+
+/// Age a set of weighted latency buckets by an interval's decay and add the interval's timed answers at full weight
+///
+/// # Arguments
+///
+/// * `buckets` - The weighted buckets
+/// * `gained` - The interval's timed answers per bucket
+/// * `decay` - What every earlier answer is still worth after the interval
+#[allow(clippy::cast_precision_loss)]
+fn age_buckets(buckets: &mut Vec<f64>, gained: &[u64], decay: f64) {
+    // as long as the longer of the two
+    if buckets.len() < gained.len() {
+        buckets.resize(gained.len(), 0.0);
+    }
+    // the earlier waits aged, and this interval's added at full weight
+    for bucket in buckets.iter_mut() {
+        *bucket *= decay;
+    }
+    for (bucket, count) in buckets.iter_mut().zip(gained) {
+        *bucket += *count as f64;
+    }
 }
 
 impl QueryWindows {
@@ -268,18 +294,33 @@ impl QueryWindows {
             self.answers[op].observe(gained.answers[op] as f64 / dt, dt);
             self.bytes_out[op].observe(gained.bytes_out[op] as f64 / dt, dt);
             // the earlier waits aged, and this interval's added at full weight
-            let buckets = &mut self.latency[op];
-            if buckets.len() < gained.latency[op].len() {
-                buckets.resize(gained.latency[op].len(), 0.0);
-            }
-            for bucket in buckets.iter_mut() {
-                *bucket *= decay;
-            }
-            for (bucket, count) in buckets.iter_mut().zip(&gained.latency[op]) {
-                *bucket += *count as f64;
-            }
+            age_buckets(&mut self.latency[op], &gained.latency[op], decay);
+        }
+        // and each latency level's, the same way (F180)
+        for (buckets, gained) in self.level_latency.iter_mut().zip(&gained.level_latency) {
+            age_buckets(buckets, gained, decay);
         }
         self.bytes_in.observe(gained.bytes_in as f64 / dt, dt);
+    }
+
+    /// Each latency level's answers since the node's shards started and their waits over roughly the last ten
+    /// seconds, in whole microseconds, into a node's figures by level
+    /// ([F180](../../../../docs/src/features/bench-latency-levels.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `totals` - What the node's shards have counted since they started
+    /// * `levels` - The node's figures by level, to fill
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn fill_levels(&self, totals: &QueryCounters, levels: &mut LevelsFigures) {
+        // a quantile of a level's buckets, rounded to a whole microsecond
+        let micros = |buckets: &[f64], quantile: f64| percentile(buckets, quantile).map(|wait| wait.round() as u64);
+        for level in LatencyLevel::ALL {
+            let figures = levels.of_mut(level);
+            figures.answers = totals.level_answers[level.index()];
+            figures.p50_us = micros(&self.level_latency[level.index()], 0.5);
+            figures.p99_us = micros(&self.level_latency[level.index()], 0.99);
+        }
     }
 
     /// The node's query figures: every kind it has answered, and every kind but failures together
@@ -571,6 +612,11 @@ impl NodeStatsTracker {
         for report in shards.values() {
             stats.scans.absorb(&report.scans);
         }
+        // and what every shard's requests at each latency level came to, beside the node's devices and scan budget
+        // by level ([F180](../../../../docs/src/features/bench-latency-levels.md))
+        for report in shards.values() {
+            stats.levels.absorb(&report.levels);
+        }
         // each shard's scan steps kept apart with the cpu its executor is pinned to, in shard order,
         // so a long step can be read beside that cpu's interrupts; none while no shard took one
         // ([item 353](../../../../docs/src/appendix/resolved/capture-allocations.md))
@@ -706,6 +752,8 @@ impl NodeStatsTracker {
             self.queries.observe(&query_gained, dt);
         }
         stats.queries = self.queries.stats(&query_totals);
+        // and each latency level's answers and waits beside its other figures (F180)
+        self.queries.fill_levels(&query_totals, &mut stats.levels);
         // the hops the node took for its clients, read shard by shard the same way (F74)
         let mut hop_gained = HopCounters::default();
         let mut hop_totals = HopCounters::default();
@@ -1501,6 +1549,55 @@ mod tests {
         assert_eq!(get.answers_total, 160);
         assert_eq!(get.p99_ms, None, "a quiet node's waits fade out");
         assert_eq!(quiet.queries.p50_ms, None);
+    }
+
+    /// Each latency level's answers have their own count and percentiles, apart from every other level's, and every
+    /// shard's requests by level are the node's beside them
+    /// ([F180](../../../../docs/src/features/bench-latency-levels.md))
+    #[test]
+    fn each_levels_answers_have_their_own_percentiles() {
+        use crate::server::shard::meter::bucket_of;
+        // two shards: Critical answers waiting `critical` microseconds and Bulk ones `bulk`, each shard holding two
+        // Critical messages in its inbox
+        let leveled = |answered: u64, critical: u64, bulk: u64| -> BTreeMap<usize, Arc<ShardReplication>> {
+            (0..2usize)
+                .map(|shard| {
+                    let mut queries = QueryCounters::default();
+                    queries.level_answers = [answered, 0, answered];
+                    let mut fast = vec![0; bucket_of(critical) + 1];
+                    fast[bucket_of(critical)] = answered;
+                    let mut slow = vec![0; bucket_of(bulk) + 1];
+                    slow[bucket_of(bulk)] = answered;
+                    queries.level_latency = [fast, Vec::new(), slow];
+                    let mut levels = LevelsFigures::default();
+                    levels.critical.held = 2;
+                    let report = ShardReplication {
+                        shard,
+                        queries,
+                        levels,
+                        ..ShardReplication::default()
+                    };
+                    (shard, Arc::new(report))
+                })
+                .collect()
+        };
+        let node = NodeId(Uuid::new_v4());
+        let mut tracker = NodeStatsTracker::default();
+        let start = Instant::now();
+        // a baseline, then a second of 100 Critical answers of 200 us and 100 Bulk ones of 8 ms a shard
+        tracker.tick(node, start, 1, &leveled(0, 200, 8_000), 0);
+        let stats = tracker.tick(node, start + Duration::from_secs(1), 2, &leveled(100, 200, 8_000), 0);
+        // each level counted on its own, Standard's at none
+        let levels = stats.levels;
+        assert_eq!((levels.critical.answers, levels.standard.answers, levels.bulk.answers), (200, 0, 200));
+        // and each with its own waits, each within its bucket's quarter
+        let critical = levels.critical.p99_us.expect("a Critical p99");
+        let bulk = levels.bulk.p99_us.expect("a Bulk p99");
+        assert!((150..=250).contains(&critical), "{critical}");
+        assert!((6_000..=10_000).contains(&bulk), "{bulk}");
+        assert_eq!(levels.standard.p99_us, None, "no Standard answer was timed");
+        // and every shard's held messages are the node's
+        assert_eq!(levels.critical.held, 4);
     }
 
     /// Every shard's hops become the node's rates, and nothing hopped leaves them out of the frame

@@ -107,6 +107,11 @@ four named workloads at bundles 1, 16 and 64. A run that names no workload opens
 terminal that explains each one and chooses the whole run ([F67](bench-run-wizard.md)); with no
 terminal it runs the defaults and says so.
 
+**Latency levels** (`--levels critical,standard,bulk`, since [F180](bench-latency-levels.md)) run every arm once a
+level, each named by its level before its event (`read100/b1/at-critical/none`). An arm at none sends at its
+requests' defaults and keeps the id it had before levels. A capture keeps each member's requests and waits by level
+beside its server series (`ServerSample::levels`).
+
 **Each worker** (eight by default, spread over the members) does the following:
 
 - opens an unordered stream;
@@ -191,7 +196,8 @@ An event runs beside an arm's workers on the arm's own clock, leaving marks:
   (rotated unless named, read as followers on client pages; followers, leaders or voters,
   [X38](../future-work/scans/copies-two-ways.md)); done at its last page, the arm cut at its marks. Since
   [F171](bench-get-pass-and-event-repeat.md) `--event-repeat N` scans it whole N times back to back between the
-  same two marks.
+  same two marks. Since [F180](bench-latency-levels.md) `--event-level` names the latency level it scans at, Bulk if
+  not given.
 
 Each admin operation is the cluster tab's own line, followed through the record it writes. The
 arm keeps running until it is done, up to `--event-timeout` past its time.

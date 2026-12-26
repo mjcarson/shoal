@@ -167,6 +167,8 @@ async fn run(driver: &Driver<CatalogClient>, workload: &str) -> Window {
         picker,
         inserts: workload.inserts(),
         pace: None,
+        // at its requests' default level (F180)
+        latency: None,
     };
     let clock = ArmClock::start(settings.warmup + settings.duration);
     let outcome = driver.run_arm(&settings, clock, &Progress::none()).await;

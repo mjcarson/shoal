@@ -4338,6 +4338,8 @@ where
                 write_sheds: crate::server::sheds::figures(),
                 // and what its walk pages did, by class (M23)
                 scans: self.scan_figures(),
+                // and its requests by latency level (F180)
+                levels: self.level_figures(),
                 cpu: self.walks.cpu(),
                 // and what held its loop, in a `loop-profile` build (O140)
                 loop_profile: self.loop_figures(),
@@ -4578,6 +4580,8 @@ where
             write_sheds: crate::server::sheds::figures(),
             // and what its walk pages did, by class (M23)
             scans: self.scan_figures(),
+            // and its requests by latency level (F180)
+            levels: self.level_figures(),
             cpu: self.walks.cpu(),
             object_cache: self
                 .object_store

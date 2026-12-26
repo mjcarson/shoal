@@ -98,6 +98,8 @@ async fn run(driver: &ObjectDriver<Shoal<CatalogClient>>, mix: &str) -> Window {
             &format!("{mix}/sd/c8/none/0"),
             clock,
             &Progress::none(),
+            // at its requests' default level (F180)
+            None,
         )
         .await;
     Window::sum(&outcome.seconds)
