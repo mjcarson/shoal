@@ -466,6 +466,13 @@ a read is served from. Carried and judged since F173; ~~honoured by M40's later 
 its task queues since [F174](../features/latency-levels-in-the-shard.md), and on devices, links and admission by M40's later steps
 ([W43](../future-work/scans/latency-levels.md)).
 
+**I/O priority** — What a read or a write asks of its device's scheduler, the kernel's `ioprio` in its SQE: a class
+and a level within it. Each **latency level**'s is a level of best effort, Critical's 0 (the highest), Standard's none of
+its own and Bulk's 7 (the lowest), carried by a task queue (glommio's `IoPriority`, `set_io_priority`) and by a scan's
+page and walks at their page's level (`level_queues::at_level`); only reads and writes carry one
+([F176](../features/latency-levels-io-priority.md)). mq-deadline reads its class alone and `none` reads nothing, so
+on the lab's devices the levels order nothing.
+
 **Leveled inbox** — A shard's messages drained from its channel at each turn into a queue a level, System, Critical,
 Standard and Bulk, the highest level's head taken first and a lower level's within its bound, 10 ms and fifty holds
 (`LeveledInbox`, [F174](../features/latency-levels-in-the-shard.md)). A client's cancel and its connection's end are **fences** in it, behind every

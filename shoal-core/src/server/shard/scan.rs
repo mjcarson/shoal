@@ -2987,8 +2987,10 @@ where
         let page = task.id;
         let (reply, watch) = (call.reply, call.progress);
         let (principal, scan) = (call.principal.clone(), call.scan);
+        // its reads at its page's level's I/O priority, though it runs in the scan queue whatever its level (F176)
+        let level = task.ask.latency;
         let spawned = glommio::spawn_local_into(
-            async move {
+            crate::server::level_queues::at_level(level, async move {
                 // the task's own cpu read across its polls alone, its waits for its walks never
                 // counted as its work (F157), its polls by the wall (item 375), its own cpu too unless
                 // a test asked for its thread's clock (O212), and what an ordered page counted of
@@ -3007,7 +3009,7 @@ where
                         kept_dropped,
                     })))
                     .await;
-            },
+            }),
             self.scan_priority,
         );
         match spawned {

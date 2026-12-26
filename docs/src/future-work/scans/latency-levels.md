@@ -74,7 +74,8 @@ current head (`4fb93d2`):
   Since [O224](../../appendix/optimizations.md#o224-a-scans-poll-ends-only-at-its-queues-preempt-timer-which-a-gets-arrival-cannot-cut-short)
   a task may also ask for a preemption by its own clock (the fork's `yield_if_past`), honoured until the next io poll;
   a scan's steps do, at `scans.poll_budget`.
-- **Every SQE has an `ioprio` field** (`uring_sys`), which nothing sets.
+- **Every SQE has an `ioprio` field** (`uring_sys`), which ~~nothing sets~~ a read's and a write's take from their task
+  queue, or a scope over it, since [F176](../../features/latency-levels-io-priority.md).
 
 So **a level is not a ring.** The rings are three submission paths sorted by the kind of I/O. Every ring's requests to
 one device land in the same device queue, so none orders the device: every NVMe on the lab runs the `none` scheduler,
@@ -170,7 +171,8 @@ node that asks no authentication, is held to nothing.
 
 **Built as [F175](../../features/latency-levels-at-a-device.md)** (2026-12-26), as this section says but where it
 says otherwise: the object store's slices are left to m40-objects, a merge is counted as one job rather than write
-by write, and each SQE's `ioprio` is m40-ioprio's. A root may name its `media`, which overrides the kernel's probe.
+by write, and ~~each SQE's `ioprio` is m40-ioprio's~~ each SQE's `ioprio` is
+[F176](../../features/latency-levels-io-priority.md)'s. A root may name its `media`, which overrides the kernel's probe.
 
 A device's pace (`TablePace`, `server/scans.rs`, one a device a node's shards share) becomes **a gate by level**:
 
@@ -199,7 +201,9 @@ A device's pace (`TablePace`, `server/scans.rs`, one a device a node's shards sh
   the WAL has a device of its own ([X44](host-settings-priced.md)).
 - **Each SQE carries its level's I/O priority** (`ioprio`: ~~real time, best effort, idle~~ since [Q63](contract.md#q63-the-latency-levels-a-request-names-2026-12-25) a
   level of best effort each, Critical's the highest, Standard's the default and Bulk's the lowest, never real time and
-  idle on no device by default), a change in glommio's fork.
+  idle on no device by default), a change in glommio's fork. **Built as
+  [F176](../../features/latency-levels-io-priority.md)** (2026-12-26): a task queue's priority, a read's and a write's
+  SQE alone carrying it, and a scan's page and walks, which run in the scan queue whatever their level, at their page's.
   The lab's disks run `mq-deadline`, which honours it; the NVMe's `none` ignores it. It costs nothing where it does
   nothing. X43 found idle cut a disk's Standard p99 beside an unpaced scan to 0.03 to 0.50 of best effort's, though it
   kept no budget
@@ -374,6 +378,7 @@ rule.
 | `a_critical_request_without_its_grant_is_refused` | M40 | An integration test: a request naming Critical without its grant is refused by name |
 | `a_node_before_levels_runs_a_named_one_at_its_default` | M40 | An integration test: a node built before levels answers a request naming one at its kind's default |
 | `every_io_on_a_device_is_counted_at_its_level` | M40 | A unit test: every I/O on a device is counted at its level, a WAL's syncs among them |
+| `a_read_in_each_levels_queue_carries_its_levels_io_priority` | M40 | A unit test: a read from each level's task queue carries its level's `ioprio`, a level of best effort each ([F176](../../features/latency-levels-io-priority.md)) |
 | `all_never_includes_critical` | M40 | A unit test: `all` is read, write and scan, never `critical`, so Critical is granted by name alone (Q63) |
 | `an_old_scans_pace_key_is_refused_by_name` | M40 | An integration test: a node whose configuration sets a `scans.*` pace key refuses to start, naming the `levels.bulk` key that replaced it (Q63) |
 

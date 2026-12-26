@@ -3937,11 +3937,13 @@ where
             &format!("CriticalPriority:{}", info.name),
         );
         // named on this thread before any table is built, so each table's loader spawns a read into its level's
-        // queue: Critical's here, Bulk's the scan queue, Standard's the loader's own (F174)
+        // queue: Critical's here, Bulk's the scan queue, Standard's the loader's own (F174); Critical's and Bulk's
+        // queues at their level's I/O priority (F176)
         crate::server::level_queues::install(crate::server::level_queues::LevelQueues {
             critical: critical_priority,
             bulk: scan_priority,
-        });
+        })
+        .map_err(|error| ServerError::GlommioGeneric(format!("a level's task queue took no I/O priority: {error}")))?;
         // build an archive map across all tables
         let table_map = FullArchiveMap::default();
         // start with an empty loader channel map

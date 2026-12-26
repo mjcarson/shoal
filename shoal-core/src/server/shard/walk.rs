@@ -3280,8 +3280,10 @@ where
             }),
         };
         let (held_table, class) = (ask.table.0, ask.class);
-        let spawned = glommio::spawn_local_into(
-            async move {
+        // a scan's reads at its page's level's I/O priority, which the scan queue's is not unless the page is
+        // Bulk, and a driver's at its queue's, its level never read (F176)
+        let scan_level = matches!(class, WalkClass::Scan).then_some(ask.latency);
+        let reads = async move {
                 // a test may hold a class's reads, so the page stays in flight (F116), until its
                 // waiter gives it up (item 355)
                 faults::wait_walk_reads(held_table, class, || {
@@ -3301,9 +3303,12 @@ where
                         holds,
                     })
                     .await;
-            },
-            queue,
-        );
+            };
+        let reads = match scan_level {
+            Some(level) => futures::future::Either::Left(crate::server::level_queues::at_level(level, reads)),
+            None => futures::future::Either::Right(reads),
+        };
+        let spawned = glommio::spawn_local_into(reads, queue);
         match spawned {
             Ok(task) => {
                 task.detach();

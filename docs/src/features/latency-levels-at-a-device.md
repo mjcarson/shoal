@@ -138,7 +138,8 @@ Two choices were made with the user on 2026-12-26:
   snapshot's install, a restore. None of them runs beside a scan's foreground in the lab's workloads.
 - **A Standard or Critical page is bounded by nothing at its device**: no place and no depth, only its own page's
   reads and `scans.pages_in_flight`.
-- **No SQE carries its level's I/O priority yet.** That is [m40-ioprio](../future-work/scans/latency-levels.md#a-device).
+- ~~**No SQE carries its level's I/O priority yet.** That is [m40-ioprio](../future-work/scans/latency-levels.md#a-device).~~
+  Each read's and write's SQE carries its level's since [F176](latency-levels-io-priority.md).
 
 ## Invariants to uphold
 
@@ -195,7 +196,8 @@ The ordered pages' pacing tests in `shoal/tests/ordered_pages.rs` name their pag
 - [F119. Table reads paced by a device's idle time](scan-pacing.md),
   [F128. A scan's pace in its device's time](device-time-pace.md) and
   [F147. A scan's answers paced by a share of their link](scan-link-pace.md)
-- [F173](latency-levels-on-the-wire.md) and [F174](latency-levels-in-the-shard.md), M40's first two steps
+- [F173](latency-levels-on-the-wire.md) and [F174](latency-levels-in-the-shard.md), M40's first two steps, and
+  [F176](latency-levels-io-priority.md), its fourth
 - [O208](../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device), struck
 - [O250](../appendix/optimizations.md#o250-a-devices-learned-scan-cost-counts-the-flushes-its-reads-wait-behind)
   and [O252](../appendix/optimizations.md#o252-a-solid-state-devices-hold-learned-from-what-an-open-gate-costs-its-standard-reads)

@@ -2998,6 +2998,14 @@ reef test -p shoal --test scan_admission --test ordered_pages
 SHOAL_TEST_ROTATIONAL=1 reef test -p shoal --test scan_admission --test ordered_pages --test tablet_walk
 reef test -p shoaladm --lib -- render form
 reef test -p shoal-bench --test deploy_render
+# m40-ioprio (F176, 2026-12-26): each SQE's I/O priority by level. The fork's rows read each SQE filled back from a
+# cfg(test) record in fill_sqe: a read in each queue at its priority (and the kernel taking best effort 0 and 7 with no
+# privilege), a scope honoured and never reaching a spawned task's first poll, only reads and writes carrying one. Run
+# them once more with GLOMMIO_TEST_POLLIO_ROOTDIR on a real device (an Optane's XFS) so the reads are direct; /tmp is a
+# tmpfs on europa. Shoal's rows read glommio::executor().io_priority() in each level's queue and under at_level
+cd ../glommio/glommio && cargo test --lib -- --test-threads 4 io::priority
+mkdir -p /optane/shoal-target/glommio-test && cd ../glommio/glommio && GLOMMIO_TEST_POLLIO_ROOTDIR=/optane/shoal-target/glommio-test cargo test --lib -- --test-threads 4 io::priority
+reef test -p shoal-core --lib level_queues
 ```
 
 ## 13. Other stores' S3 endpoints and the store comparison

@@ -883,6 +883,17 @@ go through `shoal`.**
   `CRITICAL_CONNECTION` (bit 10, on `Hello` and `HelloAck` alone, echoed before the proof) and whose principal may
   name Critical has both relays spawned into `CriticalPriority` for its life. The client sets
   `StreamConfig::critical_connections` (two) apart for its Critical bundles. No frame moved, no wire version
+- Since [F176](docs/src/features/latency-levels-io-priority.md) every task queue in glommio's fork has an I/O priority
+  (`io::IoPriority`, none until `ExecutorProxy::set_io_priority`), which a source takes as `Reactor::new_source`
+  makes it and `fill_sqe` writes into its SQE's `ioprio` after the prep. `level_queues::install` sets
+  `CriticalPriority` to best effort 0 and the scan queue to best effort 7; every other queue carries none (Q63: a level
+  of best effort each, never real time, idle on no device). A scan's page (`shard/scan.rs`) and a scan's walk
+  (`shard/walk.rs`, `WalkClass::Scan`) run under `level_queues::at_level` (glommio's `io::with_io_priority`), so
+  they read at their page's level in the scan queue. **Only a read's and a write's SQE carry an `ioprio`**
+  (`UringOpDescriptor::carries_io_priority`): on a socket's send, receive and accept the field holds flags, and older
+  kernels refuse a nonzero one on an fsync, fallocate, open, close and statx. **A scoped priority never reaches a task
+  spawned inside it**: `LocalExecutor::spawn` takes the scope out around a task's inline first poll. **A task that
+  serves a level other than its queue's runs under `at_level`**, or its reads carry its queue's
 - Since [F97](docs/src/features/disk-reads-by-queue.md) a read from a pool of copies on disks
   (`PoolSpec::is_rotational`) asks the current holder with the fewest reads queued first
   (`ObjectStore::queue_of`: a local slice's foreground in flight and never fewer than the reads this

@@ -71,14 +71,15 @@ nodes:
 
   - id: "m40-ioprio"
     title: "Each SQE's I/O priority by level"
+    status: "done"
     needs: ["m40-device"]
-    docs: ["../latency-levels.md#a-device"]
+    docs: ["../latency-levels.md#a-device", "../../../features/latency-levels-io-priority.md"]
     description:
       why: "A device whose scheduler orders by priority, as the lab's disks' `mq-deadline` does, sees every request at one, since nothing sets an SQE's `ioprio`."
-      what: "glommio's fork sets each SQE's `ioprio` from its task queue's level, each a level of best effort: ~~real time~~ its highest for Critical, its default for Standard and ~~idle~~ its lowest for Bulk, never real time and idle on no device by default."
-      details: "X43 (2026-12-25, `docs/src/future-work/scans/latency-levels-priced.md`): the real-time class is refused a process without CAP_SYS_ADMIN or CAP_SYS_NICE, which the lab's nodes lack. Bulk at idle cut a disk's Standard p99 beside an unpaced scan to 0.03 to 0.50 of best effort's without keeping W7's budget, and mq-deadline serves idle only while no best-effort request waits or after prio_aging_expire (10 s). On an NVMe switched to mq-deadline idle only took Bulk's rate. Q63 (2026-12-25, `docs/src/future-work/scans/contract.md`) kept every level best effort: real time would put a Critical read ahead of System's WAL syncs, and idle cannot carry Bulk's floor, so O251 stays optional. mq-deadline orders by class, so on the lab the levels order nothing; a scheduler that reads a level within its class does, which is why the step stays."
+      what: "glommio's fork sets each read's and write's SQE `ioprio` from its task queue's level, each a level of best effort: ~~real time~~ its highest for Critical, its default for Standard and ~~idle~~ its lowest for Bulk, never real time and idle on no device by default; a scan's page and walks, which run in the scan queue whatever their level, carry their page's."
+      details: "X43 (2026-12-25, `docs/src/future-work/scans/latency-levels-priced.md`): the real-time class is refused a process without CAP_SYS_ADMIN or CAP_SYS_NICE, which the lab's nodes lack. Bulk at idle cut a disk's Standard p99 beside an unpaced scan to 0.03 to 0.50 of best effort's without keeping W7's budget, and mq-deadline serves idle only while no best-effort request waits or after prio_aging_expire (10 s). On an NVMe switched to mq-deadline idle only took Bulk's rate. Q63 (2026-12-25, `docs/src/future-work/scans/contract.md`) kept every level best effort: real time would put a Critical read ahead of System's WAL syncs, and idle cannot carry Bulk's floor, so O251 stays optional. mq-deadline orders by class, so on the lab the levels order nothing; a scheduler that reads a level within its class does, which is why the step stays. Built as F176 (2026-12-26), glommio's fork at d1085c4. Decided with the user while planning: a scan's page and its walks, which run in the scan queue whatever their level (F174), carry their page's level, through a scoped priority in glommio's fork (`io::with_io_priority`, shoal's `level_queues::at_level`), never a task spawned inside it; and the step is a feature of its own. As built: a task queue's priority is set once at the shard's start and taken by a source as it is made; only a read's and a write's SQE carry it, since the field holds flags on a socket's ops and older kernels refuse it on a sync, so a WAL's syncs carry none; Standard's queues carry none of their own. No lab A/B was run: the lab's schedulers order nothing by level."
     acceptance:
-      - unit: "A read from each level's task queue carries its level's `ioprio` in its SQE"
+      - unit: { text: "A read from each level's task queue carries its level's `ioprio` in its SQE", test: "shoal-core/src/server/level_queues.rs::tests::a_read_in_each_levels_queue_carries_its_levels_io_priority", status: met }
   - id: "m40-link"
     title: "A link's levels, Bulk at F147's share"
     needs: ["m40-wire"]
