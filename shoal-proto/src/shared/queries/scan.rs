@@ -319,9 +319,10 @@ impl<R: ShoalTableSupport, P: ShoalProjection<Row = R>> TableScan<R, P> {
 /// A scan parsed from SHQL: its table by name and its spec in bytes, for a caller that does not
 /// know the table's type
 ///
-/// `QuerySupport::parse_scan` builds one from `SCAN <table> [WHERE ...] [LIMIT n]`
-/// ([F146](../../../../docs/src/features/shql-scan.md)). It scans whole rows in the rows body, and
-/// hands each row out as the strings a table of results is drawn from.
+/// `QuerySupport::parse_scan` builds one from `SCAN [<projection> FROM] <table> [WHERE ...] [LIMIT n]`
+/// ([F146](../../../../docs/src/features/shql-scan.md)). It scans whole rows, or one of the table's projections of
+/// them ([F181](../../../../docs/src/features/shql-scan-projection.md)), in the rows body, and hands each out as the
+/// strings a table of results is drawn from.
 #[derive(Debug, Clone)]
 pub struct ShqlScan {
     /// The table it reads
@@ -741,9 +742,10 @@ impl ShqlAggregate {
     }
 }
 
-/// Read a page's body of whole rows into each row's values as strings
+/// Read a page's body of rows into each row's values as strings
 ///
-/// What a [`ShqlScan`] of table `R` reads its pages with.
+/// What a [`ShqlScan`] that hands out `P` reads its pages with: a projection of its table, or the table's row, which
+/// is its own ([F181](../../../../docs/src/features/shql-scan-projection.md)).
 ///
 /// # Arguments
 ///
@@ -753,13 +755,13 @@ impl ShqlAggregate {
 /// # Errors
 ///
 /// A body that is not what its answer describes, none of its rows handed out.
-pub fn shql_rows<R>(body: AlignedVec, expect: &PageExpect<'_>) -> Result<Vec<Vec<String>>, Errors>
+pub fn shql_rows<P>(body: AlignedVec, expect: &PageExpect<'_>) -> Result<Vec<Vec<String>>, Errors>
 where
-    R: ShoalTableSupport + ShoalProjection<Row = R>,
-    <R as Archive>::Archived: TableRowFormat,
-    ArchivedGetRows<R>: rkyv::Portable + for<'a> rkyv::bytecheck::CheckBytes<PartitionValidator<'a>>,
+    P: ShoalProjection,
+    <P as Archive>::Archived: TableRowFormat,
+    ArchivedGetRows<P>: rkyv::Portable + for<'a> rkyv::bytecheck::CheckBytes<PartitionValidator<'a>>,
 {
-    let page = RowsPage::<R>::read(body, expect)?;
+    let page = RowsPage::<P>::read(body, expect)?;
     Ok(page.rows().map(TableRowFormat::row_values).collect())
 }
 

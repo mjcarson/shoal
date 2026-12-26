@@ -631,7 +631,10 @@ fn a_scan_with_nothing_to_offer_expects_nothing() {
         "SCAN Movie LIMIT 5 ",
         "SCAN Movie GROUP ",
         "SCAN Movie ROWS ",
-        "SCAN Movie FROM ",
+        "SCAN MovieTitle FROM Movie UNDER ",
+        "SCAN MovieTitle FROM Movie FROM ",
+        "SCAN MovieTitle FROM Movie GROUP ",
+        "SCAN COUNT(*) FROM Movie FROM ",
         "SCAN Movie(",
         "SCAN SUM(* ",
         "SCAN SUM(year, ",
@@ -652,6 +655,23 @@ fn a_scan_with_nothing_to_offer_expects_nothing() {
     ] {
         assert_eq!(at_end(typed).expecting, Expecting::Nothing, "after '{typed}'");
     }
+}
+
+/// A name before a scan's FROM is a projection's, and the table's fields and clauses are of what follows it
+/// ([F181](../../../../../../docs/src/features/shql-scan-projection.md))
+#[test]
+fn a_projection_stands_before_the_table_of_a_scan() {
+    let expecting = |typed: &str, table: Option<&str>, expecting: ExpectingScan| {
+        let context = at_end(typed);
+        assert_eq!((context.expecting, context.table.as_deref()), (Expecting::Scan(expecting), table), "after '{typed}'");
+    };
+    // which of the two a name is, only a FROM says
+    expecting("SCAN MovieTitle ", Some("MovieTitle"), ExpectingScan::TableEnd { aggregated: false });
+    expecting("SCAN MovieTitle FROM ", None, ExpectingScan::ProjectionTable);
+    expecting("scan MovieTitle from Movie ", Some("Movie"), ExpectingScan::ProjectionTableEnd);
+    expecting("SCAN MovieTitle FROM Movie WHERE ", Some("Movie"), ExpectingScan::FilterField);
+    expecting("SCAN MovieTitle FROM Movie WHERE year = 1 ", Some("Movie"), ExpectingScan::FilterEnd { aggregated: false });
+    assert_eq!(at_end("SCAN MovieTitle FROM Movie LIMIT ").expecting, Expecting::LimitCount);
 }
 
 /// Each token is kept with the bytes it was read from, and nothing but whitespace is between two

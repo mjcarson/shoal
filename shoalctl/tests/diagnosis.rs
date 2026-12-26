@@ -9,7 +9,7 @@ use deepsize2::DeepSizeOf;
 use films::{PATIENCE, Session, film};
 use ratatui::style::Modifier;
 use rkyv::{Archive, Deserialize, Serialize};
-use shoal::{ShoalSortedTable, ShoalUnsortedTable};
+use shoal::{ShoalProjection, ShoalSortedTable, ShoalUnsortedTable};
 use shoalctl::AppEvent;
 use shoalctl::components::{Diagnosis, PAUSE, Statement, TabKind, mistake};
 use std::time::{Duration, Instant};
@@ -36,6 +36,18 @@ pub struct Film {
     pub score: f64,
     /// A note, which has no role and may be left out
     pub note: Option<String>,
+}
+
+/// A film's title alone, as a scan may hand its rows out
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalProjection, PartialEq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_projection(table = "Film")]
+pub struct FilmTitle {
+    /// The film
+    #[shoal(partition)]
+    pub id: u64,
+    /// Its title
+    pub title: String,
 }
 
 /// A table whose partition and sort keys are each of two fields
@@ -86,6 +98,7 @@ pub struct Posters;
 #[shoal::db(client)]
 pub struct SchemaDb {
     /// The films
+    #[shoal(projections(FilmTitle))]
     pub film: PersistentUnsortedTable<Film, FileSystem>,
     /// The seats
     pub seat: PersistentSortedTable<Seat, FileSystem>,
@@ -129,6 +142,9 @@ const GOOD: &[&str] = &[
     "SELECT * FROM Seat WHERE screen = 1 AND cinema = 2 AND number = 3 AND row = 'a' LIMIT 4",
     "SCAN Film",
     "SCAN Film WHERE watched = false LIMIT 5",
+    "SCAN FilmTitle FROM Film",
+    "scan FilmTitle\nfrom Film where watched = true and note is null limit 5;",
+    "WATCH 5s SCAN FilmTitle FROM Film",
     "SCAN COUNT(*), AVG(score) FROM Film WHERE title = 'x' GROUP BY watched",
     "SCAN COUNT(*) FROM Film GROUP BY watched, title",
     "SCAN Film WHERE note IS NULL AND watched = true LIMIT 5",
@@ -200,6 +216,12 @@ fn a_mistake_is_marked_where_it_is() {
         ("SELECT COUNT(*) FROM Flim WHERE id = 1", "Flim"),
         ("SCAN Flim UNDER sensor = 1", "Flim"),
         ("UPDATE Flim SET title = 'a' WHERE id = 1", "Flim"),
+        // a projection of no such table, one the table has not, and one that is given no FROM at all
+        ("SCAN FilmTitle FROM Flim", "Flim"),
+        ("SCAN FilmTitel FROM Film", "FilmTitel"),
+        ("SCAN FilmTitle FROM Seat", "FilmTitle"),
+        ("SCAN FilmTitle WHERE watched = true", "FilmTitle"),
+        ("SCAN FilmTitle FRMO", "FRMO"),
         // a field tested for a value it always has, and one tested where only a scan does
         ("SCAN Film WHERE title IS NULL", "title"),
         ("SELECT * FROM Film WHERE id = 1 AND note IS NOT NULL", "note"),

@@ -77,6 +77,8 @@ projection belonging to a different table, with the offsets of the name it was g
 'ReviewSource' is not a projection of Movie. Its projections are: ["MovieSummary"]
 ```
 
+A `SCAN` names one the same way, `SCAN MovieSummary FROM Movie`, since [F181](shql-scan-projection.md).
+
 **Everything else about a get is unchanged.** A projection decides what a row comes back as and
 nothing about which rows come back, so filters, limits, sort keys, sort ranges, partition ordering
 and disk loads all behave exactly as they did.

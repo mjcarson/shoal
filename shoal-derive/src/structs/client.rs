@@ -290,14 +290,55 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
     // optional field for a value (F180)
     let scan_arms = tables
         .iter()
+        .zip(projections)
         .zip(&schema.tables)
         .filter(|(_, table)| table.bucket.is_none())
-        .map(|(table, _)| {
+        .map(|((table, declared), _)| {
         let inner_type = &table.inner_type;
         let archived_inner = format_ident!("Archived{}", inner_type);
         let table_name_str = inner_type.to_string();
+        // the names of this table's projections, for refusing any other by
+        let projection_strs: Vec<String> = declared.iter().map(ToString::to_string).collect();
+        let projection_enum = format_ident!("{}Projection", inner_type);
+        // what each projection's rows are handed out as: its variant, its columns and what reads its pages (F181)
+        let projection_arms = declared.iter().map(|projection| {
+            let projection_str = projection.to_string();
+            let archived_projection = format_ident!("Archived{}", projection);
+            quote! {
+                #projection_str => (
+                    #projection_enum::#projection,
+                    <#archived_projection as ::shoal::shared::traits::TableRowFormat>::headers(),
+                    ::shoal::shared::queries::shql_rows::<#projection>,
+                ),
+            }
+        });
         quote! {
             #table_name_str => {
+                // what its rows are handed out as, which every kind of row is read by a function of its own for
+                type Read = fn(
+                    ::shoal::rkyv::util::AlignedVec,
+                    &::shoal::shared::protocol::scan::PageExpect<'_>,
+                ) -> Result<Vec<Vec<String>>, ::shoal::client::Errors>;
+                let (projection, headers, read): (_, _, Read) = match &parsed.projection {
+                    // a projection named has to be one this table declared
+                    Some(named) => match named.name.as_str() {
+                        #(#projection_arms)*
+                        _ => {
+                            return Err(::shoal::shared::queries::parser::refused_projection(
+                                named,
+                                #table_name_str,
+                                &[#(#projection_strs),*],
+                                query,
+                            ));
+                        }
+                    },
+                    // and none asks for every field of each row
+                    None => (
+                        #projection_enum::Full,
+                        <#archived_inner as ::shoal::shared::traits::TableRowFormat>::headers(),
+                        ::shoal::shared::queries::shql_rows::<#inner_type>,
+                    ),
+                };
                 // whether a field has a value is asked of any optional one, whatever its role
                 let (nulls, conditions) = ::shoal::shared::queries::NullTests::bind::<#inner_type>(
                     #table_name_str,
@@ -354,10 +395,10 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                         })?;
                     }
                 }
-                // the scan's spec: the filter its conditions name, and every field of each row
+                // the scan's spec: the filter its conditions name, and the fields of each row it hands out
                 let spec = ::shoal::shared::queries::ScanSpec::<#inner_type> {
                     filters: <#inner_type>::shql_build_filters(&conditions, query)?,
-                    projection: ::core::default::Default::default(),
+                    projection,
                 };
                 let spec = <::shoal::shared::queries::ScanSpec<#inner_type> as ::shoal::shared::traits::RkyvSupport>::serialize(&spec)
                     .map_err(|error| ::shoal::client::ShqlParseError::new(
@@ -382,10 +423,10 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                 Ok(::shoal::shared::queries::ShqlScan {
                     table: ::shoal::shared::identity::TableId::of(#table_name_str),
                     table_name: #table_name_str,
-                    headers: <#archived_inner as ::shoal::shared::traits::TableRowFormat>::headers(),
+                    headers,
                     spec,
                     limit: parsed.limit.map(|limit| limit as u64),
-                    read: ::shoal::shared::queries::shql_rows::<#inner_type>,
+                    read,
                     aggregate,
                 })
             }
@@ -460,23 +501,12 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                 Some(named) => match named.name.as_str() {
                     #(#projection_arms)*
                     _ => {
-                        // annotated because a table with no projections has an empty list here
-                        let known: &[&str] = &[#(#projection_strs),*];
-                        return Err(::shoal::client::ShqlParseError::new(
-                            format!(
-                                "'{}' is not a projection of {}. Its projections are: {:?}",
-                                named.name,
-                                #table_name_str_for_projection,
-                                known,
-                            ),
-                            named.start,
-                            named.end,
+                        return Err(::shoal::shared::queries::parser::refused_projection(
+                            named,
+                            #table_name_str_for_projection,
+                            &[#(#projection_strs),*],
                             query,
-                        ).with_fix(::shoal::shared::queries::parser::rename(
-                            &named.name,
-                            (named.start, named.end),
-                            known.iter().copied(),
-                        )));
+                        ));
                     }
                 },
                 // a query that wrote a star asked for every field of every row
@@ -994,15 +1024,11 @@ pub fn add(stream: &mut proc_macro2::TokenStream, schema: &Schema) {
                 match parsed.table_name.as_str() {
                     #(#scan_arms)*
                     #(#generated_scan_arms)*
-                    _ => Err(::shoal::client::ShqlParseError::new(
-                        format!("Unknown table '{}'", parsed.table_name),
-                        parsed.table_span.0,
-                        parsed.table_span.1,
-                        query,
-                    ).with_fix(::shoal::shared::queries::parser::rename_table::<Self>(
+                    _ => Err(::shoal::shared::queries::parser::refused_scan_table::<Self>(
                         &parsed.table_name,
                         parsed.table_span,
-                    ))),
+                        query,
+                    )),
                 }
             }
 

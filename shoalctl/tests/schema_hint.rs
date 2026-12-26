@@ -11,7 +11,7 @@ use ratatui::style::Color;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::shared::queries::parser::{SchemaHint, schema_hint};
 use shoal::traits::QuerySupport;
-use shoal::{ShoalSortedTable, ShoalUnsortedTable};
+use shoal::{ShoalProjection, ShoalSortedTable, ShoalUnsortedTable};
 use shoalctl::components::{CompletionMenu, Statement, Tab, TabKind, TabQueryBar};
 use shoalctl::theme::{Role, Theme};
 
@@ -37,6 +37,18 @@ pub struct Film {
     pub score: f64,
     /// A note, which has no role and may be left out
     pub note: Option<String>,
+}
+
+/// A film's title alone, as a scan may hand its rows out
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalProjection, PartialEq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_projection(table = "Film")]
+pub struct FilmTitle {
+    /// The film
+    #[shoal(partition)]
+    pub id: u64,
+    /// Its title
+    pub title: String,
 }
 
 /// A table whose partition and sort keys are each of two fields
@@ -87,6 +99,7 @@ pub struct Posters;
 #[shoal::db(client)]
 pub struct SchemaDb {
     /// The films
+    #[shoal(projections(FilmTitle))]
     pub film: PersistentUnsortedTable<Film, FileSystem>,
     /// The seats
     pub seat: PersistentSortedTable<Seat, FileSystem>,
@@ -275,6 +288,7 @@ fn the_hint_agrees_with_the_binder() {
         "SCAN Film",
         "SCAN Film WHERE watched = true LIMIT 5",
         "SCAN Film WHERE note IS NOT NULL AND watched = true",
+        "SCAN FilmTitle FROM Film WHERE watched = true LIMIT 5",
         "SCAN COUNT(*), AVG(score) FROM Film WHERE title = 'x' GROUP BY watched",
         "SCAN COUNT(*) FROM Film GROUP BY watched, title",
         "SCAN Reading UNDER sensor = 7",
@@ -359,6 +373,36 @@ fn the_line_follows_the_query() {
     let mut tab = typed("SELECT * FROM Film");
     tab.kind = TabKind::Cluster;
     assert!(!draw(&tab, 80, false).0.concat().contains("needs"));
+}
+
+/// A SCAN of rows names its table's projections before its fields, until it names one or goes on to a clause
+/// ([F181](../../docs/src/features/shql-scan-projection.md))
+#[test]
+fn a_scan_names_its_tables_projections() {
+    for query in ["SCAN Film", "SCAN Film ", "scan Film WHE", "WATCH 5s SCAN Film"] {
+        assert!(rule(query, 100).contains(" Film · as FilmTitle · filter title String, "), "{query}: {}", rule(query, 100));
+    }
+    // they are seen where the fields are not
+    assert!(rule("SCAN Film", 34).contains(" Film · as FilmTitle +3 "), "{}", rule("SCAN Film", 34));
+    // one that names a projection says the fields it may filter by, whether or not the projection has them
+    let named = hint("SCAN FilmTitle FROM Film ");
+    assert_eq!((named.table, named.projections.len()), ("Film", 0));
+    assert_eq!(fields("SCAN FilmTitle FROM Film WHERE "), fields("SCAN Film WHERE "));
+    // and no other statement may be given one there, nor a table that has none
+    for query in [
+        "SCAN Film WHERE ",
+        "SCAN Film LIMIT ",
+        "SCAN COUNT(*) FROM Film",
+        "SELECT * FROM Film",
+        "DELETE FROM Film",
+        "UPDATE Film",
+        "SCAN Seat",
+        "SCAN Reading UNDER ",
+    ] {
+        assert!(hint(query).projections.is_empty(), "{query}");
+    }
+    // nothing is said of a projection whose table is yet to be named
+    assert_eq!(schema_hint::<SchemaDbClient>("SCAN FilmTitle "), None);
 }
 
 /// Where there is no room whole fields are left out from the end and counted, and what is needed is kept

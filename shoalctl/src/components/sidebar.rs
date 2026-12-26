@@ -421,8 +421,8 @@ impl Sidebar {
 
     /// The statement that opens what the cursor is on, if it is on anything
     ///
-    /// A table, or a column or a projection of it, is scanned and a bucket listed. A declared order is read under a
-    /// value that only the user has, so its statement stops where the first goes.
+    /// A table, or a column of it, is scanned, a projection scanned as itself, and a bucket listed. A declared order is
+    /// read under a value that only the user has, so its statement stops where the first goes.
     #[must_use]
     pub fn under_cursor(&self) -> Option<Opened> {
         let (at, part, _) = self.lines().get(self.cursor).copied()?;
@@ -435,6 +435,11 @@ impl Sidebar {
                 let head = format!("SCAN {name} UNDER ");
                 let cursor = head.len() + places.first().map_or(0, String::len);
                 Opened { query: format!("{head}{}", places.join(", ")), label: (*name).to_owned(), cursor, runs: false }
+            }
+            // a projection is of its table, whose rows are cut to it where they are (F181)
+            (Kind::Table { projections, .. }, Part::Projection(at)) => {
+                let query = format!("SCAN {} FROM {name}", projections[at]);
+                Opened { label: (*name).to_owned(), cursor: query.len(), query, runs: true }
             }
             _ => entry.opened(),
         })

@@ -93,6 +93,8 @@ belonging to a different table, is a binding error naming the ones that would ha
 'ReviewSource' is not a projection of Movie. Its projections are: ["MovieSummary"]
 ```
 
+A `SCAN` names one the same way, `SCAN MovieSummary FROM Movie WHERE watched = true`, since [F181](../features/shql-scan-projection.md).
+
 ## Range operators
 
 A **sort key** — and only a sort key — can be bounded rather than matched, with `<`, `<=`, `>`,
@@ -324,7 +326,7 @@ draws. It takes no `WHERE`: `SCAN` counts what a filter keeps.
   `SELECT * FROM Movie;` does not parse. Since the only access path is by partition key, a
   full scan is not expressible ~~anyway~~ as a `SELECT`. ~~A scan is planned as a statement of its
   own~~ Since [F146](../features/shql-scan.md) a scan is a statement of its own,
-  `SCAN <table> [WHERE <filter fields>] [LIMIT n]`, parsed by `ParsedScan::new` and bound by
+  `SCAN [<projection> FROM] <table> [WHERE <filter fields>] [LIMIT n]`, its projection since [F181](../features/shql-scan-projection.md), parsed by `ParsedScan::new` and bound by
   `QuerySupport::parse_scan`, which leaves `SELECT`'s mandatory key as it is: `SCAN` refuses a key,
   and `parse` refuses a `SCAN`. A `SCAN` of aggregates is known by the parenthesis after its first name
   (`ParsedAggregate`), bound to the table's fields by the generated binder (`ShqlAggregate::bind`) and asked
@@ -658,13 +660,14 @@ the span is not of that text. The message is unchanged.
 
 | Refusal | The fix |
 | --- | --- |
-| `Missing partition key in WHERE clause`, or no `WHERE` at all | `SELECT * FROM T` becomes `SCAN T`, and the rest stays as typed |
+| `Missing partition key in WHERE clause`, or no `WHERE` at all | `SELECT * FROM T` becomes `SCAN T`, `SELECT P FROM T` becomes `SCAN P FROM T`, and the rest stays as typed |
+| `'P' is a projection of T, not a table`, of a `SCAN P` | `SCAN P FROM T` |
 | `'x' is constrained twice by AND` | `x IN (..)` where the field was first named, each value once |
-| An unknown table, bucket or field | The nearest name that place may hold |
+| An unknown table, bucket, projection or field | The nearest name that place may hold |
 | A float with no digits on one side of its point | The float with a `0` there: `0.5` for `.5`, `5.0` for `5.` |
 
-A `SCAN` is offered only if the schema's own binder takes the rewritten text, so no rule of what a scan may name is written twice, and only for `SELECT *`, since a
-`SCAN` returns whole rows. A name is offered only where one candidate is strictly nearest and at most a third of its length away. shoalctl draws the fix and
+A `SCAN` is offered only if the schema's own binder takes the rewritten text, so no rule of what a scan may name is written twice. ~~It is offered only for `SELECT *`, since a
+`SCAN` returns whole rows.~~ One of a projection is offered the `SCAN` of that projection since [F181](../features/shql-scan-projection.md). A name is offered only where one candidate is strictly nearest and at most a third of its length away. shoalctl draws the fix and
 [`Tab` applies it](../operations/shoalctl.md#the-fix-an-error-offers).
 
 ## Design notes
@@ -723,7 +726,8 @@ accepts and what type it is. No extra code is generated for it.
 The projection slot offers the star and every projection in the database. The table is not known
 yet at that point in the query — it comes after `FROM` — so all of them are offered and binding is
 what rejects one belonging to another table. `QuerySupport::projection_names` is what the menu
-reads, and it pairs each projection with the table it projects so the menu can say so.
+reads, and it pairs each projection with the table it projects so the menu can say so. After `SCAN` they follow the tables, and once one is
+named only the table that has it is offered, as the binder says ([F181](../features/shql-scan-projection.md)).
 
 The operator slot is the one place the menu consults a field's role: `=` and `IN` are offered for
 every field, and `<`, `<=`, `>`, `>=` only for a sort key. Binding refuses a range anywhere else,

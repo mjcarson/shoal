@@ -1205,6 +1205,13 @@ fn runs<S: QuerySupport>(query: &str) -> bool {
     }
 }
 
+/// Every projection of the schema, each with the table it is of
+#[cfg(feature = "shql-complete")]
+fn projections<S: QuerySupport>() -> impl Iterator<Item = Suggestion> {
+    let named = S::projection_names().iter();
+    named.map(|(projection, table)| Suggestion::new(*projection, SuggestionKind::Projection, format!("projection of {table}")))
+}
+
 /// Build every candidate that could follow the cursor, before any filtering
 ///
 /// # Arguments
@@ -1230,13 +1237,7 @@ fn candidates<S: QuerySupport>(context: &CompletionContext, before: &str) -> Vec
         // so every projection is offered and binding is what rejects one of another table
         Expecting::Star => {
             std::iter::once(Suggestion::new("*", SuggestionKind::Keyword, "all columns"))
-                .chain(S::projection_names().iter().map(|(projection, table)| {
-                    Suggestion::new(
-                        *projection,
-                        SuggestionKind::Projection,
-                        format!("projection of {table}"),
-                    )
-                }))
+                .chain(projections::<S>())
                 // or for totals of them, and no row at all (F179)
                 .chain(scan::functions(&context.word, true))
                 .collect()

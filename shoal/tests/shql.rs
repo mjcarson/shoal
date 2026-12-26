@@ -1173,6 +1173,60 @@ fn rejects_a_projection_of_another_table() {
     );
 }
 
+/// A `SCAN` names a projection as a `SELECT` does, and is bound to that projection's columns and its table's filter
+/// ([F181](../../docs/src/features/shql-scan-projection.md))
+#[test]
+fn a_scan_of_a_projection_binds_to_it() {
+    use shoal::shared::queries::ScanSpec;
+    for (query, limit) in [
+        ("SCAN MovieSummary FROM Movie", None),
+        ("  scan MovieSummary\nfrom  Movie where watched = true LIMIT 5 ;", Some(5)),
+    ] {
+        let scan = ShqlDbClient::parse_scan(query).unwrap_or_else(|error| panic!("{query}: {error}"));
+        assert_eq!((scan.table_name, scan.limit), ("Movie", limit), "{query}");
+        assert_eq!(scan.headers, ["id", "title"], "{query}");
+        let spec = ScanSpec::<Movie>::read(&scan.spec).expect("a spec its table reads");
+        assert_eq!(spec.projection, MovieProjection::MovieSummary, "{query}");
+        assert_eq!(spec.filters.is_some(), limit.is_some(), "{query}");
+    }
+    // a sorted table's too
+    let scan = ShqlDbClient::parse_scan("SCAN ReviewSource FROM Review").expect("it binds");
+    assert_eq!(scan.headers, ["movie", "source"]);
+    // and one that names none is of whole rows still
+    let scan = ShqlDbClient::parse_scan("SCAN Movie").expect("it binds");
+    let spec = ScanSpec::<Movie>::read(&scan.spec).expect("a spec its table reads");
+    assert_eq!(spec.projection, MovieProjection::Full);
+}
+
+/// A name a `SCAN` gives before its `FROM` that is no projection of the table is refused where it is written, naming those the table has
+/// ([F181](../../docs/src/features/shql-scan-projection.md))
+#[test]
+fn a_scan_refuses_a_name_that_is_no_projection() {
+    for (query, name, fix) in [
+        ("SCAN Nothing FROM Movie", "Nothing", None),
+        ("SCAN MovieSumary FROM Movie WHERE title = 'a'", "MovieSumary", Some("SCAN MovieSummary FROM Movie WHERE title = 'a'")),
+        // another table's, and the table itself
+        ("SCAN ReviewSource FROM Movie", "ReviewSource", None),
+        ("SCAN Movie FROM Movie", "Movie", None),
+    ] {
+        let error = ShqlDbClient::parse_scan(query).expect_err(query);
+        assert_eq!(&query[error.start..error.end], name, "{query}");
+        assert_eq!(error.message, format!("'{name}' is not a projection of Movie. Its projections are: [\"MovieSummary\"]"), "{query}");
+        assert_eq!(error.fix.and_then(|fix| fix.apply(query)).as_deref(), fix, "{query}");
+    }
+    // one that is given no FROM is no table, and is offered the one it is of where the rest would do
+    for (query, fix) in [
+        ("SCAN MovieSummary", Some("SCAN MovieSummary FROM Movie")),
+        ("SCAN MovieSummary WHERE watched = true", Some("SCAN MovieSummary FROM Movie WHERE watched = true")),
+        ("SCAN MovieSummary WHERE nope = true", None),
+    ] {
+        let error = ShqlDbClient::parse_scan(query).expect_err(query);
+        assert_eq!(&query[error.start..error.end], "MovieSummary", "{query}");
+        assert!(error.message.contains("is a projection of Movie, not a table"), "{query}: {error}");
+        assert_eq!(error.fix.and_then(|fix| fix.apply(query)).as_deref(), fix, "{query}");
+    }
+}
+
 #[test]
 /// Every projection in the database is offered where the star goes
 ///
@@ -1252,6 +1306,11 @@ fn a_select_with_no_key_is_offered_its_scan() {
         // and one that names none since it has no WHERE
         ("SELECT * FROM Movie", "SCAN Movie"),
         ("SELECT * FROM Movie LIMIT 5;", "SCAN Movie LIMIT 5;"),
+        // a projection stays the one it was (F181)
+        ("SELECT MovieSummary FROM Movie WHERE title = 'Alien'", "SCAN MovieSummary FROM Movie WHERE title = 'Alien'"),
+        ("select MovieSummary\nfrom Movie\nwhere watched = true limit 5;", "SCAN MovieSummary FROM Movie\nwhere watched = true limit 5;"),
+        ("SELECT MovieSummary FROM Movie", "SCAN MovieSummary FROM Movie"),
+        ("SELECT ReviewSource FROM Review WHERE source = 'web'", "SCAN ReviewSource FROM Review WHERE source = 'web'"),
         // one of aggregates, the same ones of a scan (F179)
         ("SELECT COUNT(*) FROM Movie WHERE title = 'Alien'", "SCAN COUNT(*) FROM Movie WHERE title = 'Alien'"),
         ("select count(*) FROM Movie", "SCAN count(*) FROM Movie"),
@@ -1268,9 +1327,9 @@ fn no_scan_is_offered_that_would_not_do() {
         // a sort key, and a range, which no scan names
         "SELECT * FROM Review WHERE reviewer = 'ann'",
         "SELECT * FROM Review WHERE reviewer > 'ann' AND source = 'web'",
-        // a projection, whose rows are not whole
-        "SELECT MovieSummary FROM Movie WHERE title = 'Alien'",
-        "SELECT MovieSummary FROM Movie",
+        // a projection of another table
+        "SELECT ReviewSource FROM Movie WHERE title = 'Alien'",
+        "SELECT ReviewSource FROM Movie",
         // a key that is named, and wrongly
         "SELECT * FROM Movie WHERE id > 1",
         // something else wrong besides

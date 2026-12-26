@@ -421,6 +421,23 @@ fn a_scan_draws_into_the_grid() {
     assert!(drawn[4].starts_with("3 │ 550 │ Fight"), "{drawn:#?}");
 }
 
+/// A scan of a projection is drawn under the projection's own columns, and its rows are its table's
+/// ([F181](../../docs/src/features/shql-scan-projection.md))
+#[test]
+fn a_scan_of_a_projection_draws_its_columns_alone() {
+    let mut state = TabState::<GridDbClient>::default();
+    let scan: ShqlScan = <GridDbClient as QuerySupport>::parse_scan("SCAN FilmTitle FROM Film").expect("the scan binds");
+    state.tabs[0].open_scan(&scan);
+    let names = scan.headers.clone();
+    state.tabs[0].show_scan_page(Ok(vec![names.iter().map(|_| "7".to_owned()).collect()]), true);
+    let grid = state.tabs[0].grid.as_ref().expect("a scan has a grid");
+    assert_eq!(grid.columns.iter().map(|column| column.name.as_str()).collect::<Vec<_>>(), names);
+    assert_eq!(grid.table.as_deref(), Some("Film"));
+    // fewer than the table has, which is what a projection is for
+    let table = <GridDbClient as QuerySupport>::table_columns("Film").expect("the schema has films");
+    assert!(names.len() < table.len());
+}
+
 /// An aggregate's total is one row under its statement's headings, `NULL` where it folded nothing
 #[test]
 fn an_aggregate_draws_into_the_grid() {

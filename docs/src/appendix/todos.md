@@ -1853,7 +1853,7 @@ on disk. A range changes what is deserialized and what crosses the wire, not wha
 ### Projections — built
 
 A get can be answered with a named subset of a table's fields instead of whole rows, in the typed
-API and in SHQL, and it reads only those fields out of an archived partition
+API and in SHQL, as a scan can ([F181](../features/shql-scan-projection.md)), and it reads only those fields out of an archived partition
 ([F2](../features/projections.md)). Four pieces of what a projection could be were deliberately left
 out.
 

@@ -1354,12 +1354,13 @@ What is offered depends on where the cursor sits in the grammar:
 | After a whole write | `IF`, and `AND` after a condition, once a letter of it is typed or by `Ctrl-Space`, so `Enter` runs the statement |
 | In a write's `IF` | `NOT EXISTS` in an `INSERT`, and otherwise the table's filter fields not yet named |
 | At a list or map field's value, in a write | `[` or `{` |
-| After `SCAN` | Every table, then `COUNT(`, `SUM(`, `MIN(`, `MAX(`, `AVG(` and `APPROX_COUNT_DISTINCT(` |
+| After `SCAN` | Every table, then every projection, then `COUNT(`, `SUM(`, `MIN(`, `MAX(`, `AVG(` and `APPROX_COUNT_DISTINCT(` |
 | Inside `SUM(`, `MIN(`, `MAX(` or `AVG(` | The aggregate fields of the table a `FROM` further on names, and until one does every table's, each saying whose it is |
 | Inside `COUNT(` | `*`, `DISTINCT` and every field; after `DISTINCT`, and inside `APPROX_COUNT_DISTINCT(`, the fields that can be a key |
 | Inside a `SELECT`'s aggregate | `*` for `COUNT(`, and the aggregate fields for the rest; then a `WHERE` as any `SELECT`'s, and no `LIMIT` |
 | After a `SCAN`'s `WHERE` | The filter fields and every optional field; then `=` and `IN` for a filter field, and `IS NULL` and `IS NOT NULL` for an optional one |
 | After an aggregate | `FROM`, or `,` and another; then the tables the binder takes those aggregates of, or every table where it takes none |
+| After a `SCAN`'s projection | `FROM`, then the table it is of, then `WHERE` and `LIMIT` ([F181](../features/shql-scan-projection.md)) |
 | After a `SCAN`'s table | `WHERE`, `LIMIT`, and `UNDER` where the table declares an order; after an aggregate's, `WHERE` and `GROUP BY` |
 | In a `SCAN`'s `WHERE` | The filter fields not yet named, and only the same one after `OR` |
 | After `GROUP BY` | The fields that can be a key; after one, `,` and another not yet named, up to six |
@@ -1402,6 +1403,8 @@ is why what is needed comes first.
 - **Each field is named once**, under all its roles that matter in the statement, and muted once the query names it. `?` after a type says it may be null.
 - Fields that do not fit are left out from the end, and `+3` says three were. Past three needs the rest are counted the same way.
 - An `EXPLAIN` or a `WATCH` is hinted by the statement it is of. A `LIST`, a `SHOW`, a `SOURCE`, a `SET`, an import and an operation in the cluster tab have no hint.
+- **A `SCAN` of rows names its table's projections before its fields**, as `Film · as FilmTitle · filter title String`, until it names one or goes on to a clause
+  ([F181](../features/shql-scan-projection.md)). A narrow box leaves out the fields first.
 - `GROUP BY` and `COUNT(<field>)` take fields of any role, or of none, that the line does not name.
 
 ### The query in colour
@@ -1634,7 +1637,8 @@ identifier is not, so `from movie` fails while `from Movie` works.
 
 **`WHERE` is mandatory and must constrain a partition key** in a `SELECT`. Every get starts by
 locating a partition, so ~~there is no way to express a full scan~~ a `SELECT` cannot express a full
-scan; `SCAN Movie` does, as a statement of its own ([F146](../features/shql-scan.md)), shown a page
+scan; `SCAN Movie` does, as a statement of its own ([F146](../features/shql-scan.md)), and `SCAN MovieSummary FROM Movie` is sent that projection's
+fields alone ([F181](../features/shql-scan-projection.md)), shown a page
 at a time: ~~move the cursor down past the last row, or scroll to it, for the next page~~ the next page is asked for as the
 cursor or the view comes [within a screen of the last row](#paging-a-scan), since 2026-12-23. The tab keeps the latest
 10,000 rows, the line under them saying how many earlier ones it let go, and an [export](#exporting-rows) writes them all
@@ -1816,14 +1820,15 @@ A mistake marked as it is typed offers its own in the bottom rule: `Unknown tabl
 
 | What is wrong | What is offered |
 | --- | --- |
-| A `SELECT *` with no partition key, or no `WHERE` | The `SCAN` of its filters, its `LIMIT` kept |
+| A `SELECT` with no partition key, or no `WHERE` | The `SCAN` of its filters, of the same projection if it names one, its `LIMIT` kept |
+| A `SCAN` of a projection with no `FROM` | Its `FROM` and the table it is of |
 | A field given twice by `AND` | The `IN` list of its values, each once, where the field was first named |
-| A table, bucket or field that is no name of the schema | The nearest name the clause may use |
+| A table, bucket, projection or field that is no name of the schema | The nearest name the clause may use |
 | A float with no digits on one side of its point | The float with a `0` there, `0.5` for `.5` |
 
 - **Nothing is run.** The query is there to read, `Enter` runs it, and `Ctrl-z` takes the fix back as one edit. The cursor stays where it was in the text.
 - **A `SCAN` is offered only where the binder takes it**: none for a query that names a sort key, a range or part of a key, none under `EXPLAIN`, which takes no
-  `SCAN`, and none for a `SELECT` of a projection, since a `SCAN` reads whole rows.
+  `SCAN`~~, and none for a `SELECT` of a projection, since a `SCAN` reads whole rows~~. A `SELECT` of a projection is offered one since [F181](../features/shql-scan-projection.md).
 - **A name is offered only where one is nearest**, at most a third of its letters away, two swapped counting as one. A field that is real, and of a role the clause does
   not take, is not misspelt and is offered nothing.
 - **A fix is of the query it was offered for** and is never put in another: the first edit takes it away with its error.
@@ -2474,8 +2479,8 @@ The keys are the same in both presets. A click goes to a line, and the wheel mov
 - **A table holds** a line for each column, with its type (`?` after it if it is optional) and every role it was declared
   with, then its projections, then its [declared order](../features/declared-order.md) if it has one. A line too wide for the
   sidebar has its type and roles in the foot.
-- **Opening writes the statement into the query box and runs it**: `SCAN <table>` for a table, or a column or a projection
-  of it, and `LIST <bucket>` for a bucket, which opens [its tree](#browsing-a-bucket).
+- **Opening writes the statement into the query box and runs it**: `SCAN <table>` for a table or a column of it,
+  `SCAN <projection> FROM <table>` for a projection since [F181](../features/shql-scan-projection.md), and `LIST <bucket>` for a bucket, which opens [its tree](#browsing-a-bucket).
 - **`Ctrl-t` counts a table's rows** from any line of it, by the statement `SCAN COUNT(*) FROM <table>`, opened and run the same way
   ([`Sidebar::count_under_cursor`](code:shoalctl/src/components/sidebar.rs::Sidebar::count_under_cursor)). The total [moves as it
   runs](#an-aggregates-running-total). A bucket has no such statement, so its line's foot does not name the key.
@@ -2916,7 +2921,7 @@ rows.
   edited in place~~ and a cell is [edited in place](#editing-a-cell) since 2026-12-23, as rows are [inserted from a form and
   deleted from the grid](#inserting-and-deleting-rows).
 - ~~Every query must name a partition key, so there is no way to browse a table.~~ A `SELECT` must
-  name a partition key; `SCAN <table> [WHERE <filter fields and null tests>] [LIMIT n]` browses a table a page at a
+  name a partition key; `SCAN [<projection> FROM] <table> [WHERE <filter fields and null tests>] [LIMIT n]` browses a table a page at a
   time since [F146](../features/shql-scan.md), on a standalone node. ~~Its paging has not been driven
   by hand yet.~~ Its paging was driven by hand on one on 2026-12-22, 6,000 rows to their last. ~~An aggregate's `SCAN` is folded whole before its total is drawn, with no running total
   ([F156](../features/shard-aggregates.md)).~~ An aggregate's `SCAN` draws [its total as it runs](#an-aggregates-running-total) since

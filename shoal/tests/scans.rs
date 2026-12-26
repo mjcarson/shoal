@@ -2088,6 +2088,39 @@ async fn shql_scan_names_filters_and_refuses_a_key() -> Result<(), TestError> {
     Ok(())
 }
 
+/// SHQL's `SCAN` of a projection hands out only its fields, under a filter on a field it leaves out and under a limit
+/// ([F181](../../docs/src/features/shql-scan-projection.md))
+#[tokio::test]
+async fn shql_scans_a_projection_of_its_table() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool, _, rows) = start(&temp_dir, 400, 500).await?;
+    // each statement, the films it keeps and how many of them it hands out
+    let kept = |year: Option<u32>| rows.iter().filter(|row| year.is_none_or(|year| row.year == year)).count();
+    for (query, year, count) in [
+        ("SCAN FilmTitle FROM Film", None, kept(None)),
+        ("SCAN FilmTitle FROM Film WHERE year = 1985", Some(1985), kept(Some(1985))),
+        ("SCAN FilmTitle FROM Film WHERE year = 1985 LIMIT 3;", Some(1985), 3),
+    ] {
+        let scan = DriveDbClient::parse_scan(query).expect(query);
+        assert_eq!(scan.headers, ["id", "title"], "{query}");
+        let mut scanned = client.scan_shql(scan).start().await?;
+        let mut ids = BTreeSet::new();
+        while let Some(row) = scanned.next().await {
+            let row = row?;
+            // the film's own title beside its key, and nothing of the year it was kept by or of its body
+            let id = row[0].parse::<u64>().expect("an id");
+            let film = rows.iter().find(|film| film.id == id).expect("a film that was written");
+            assert_eq!(row, [id.to_string(), format!("{:?}", film.title)], "{query}");
+            assert!(year.is_none_or(|year| film.year == year), "{query} kept {film:?}");
+            assert!(ids.insert(id), "{query} handed out {id} twice");
+        }
+        assert_eq!(ids.len(), count, "{query}");
+    }
+    drop(pool);
+    Ok(())
+}
+
 /// SHQL's `SCAN` of aggregates binds each to its table's fields, folds its total where the rows are, and
 /// draws it as a row of the statement's columns; one that names a field that does not aggregate or a limit
 /// is refused where it is written, and each kind of statement is refused by the other's call

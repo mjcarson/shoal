@@ -275,6 +275,14 @@ async fn opening_a_table_scans_it_and_a_bucket_lists_it() {
     press(&mut app, KeyCode::Down);
     press(&mut app, KeyCode::Enter);
     assert_eq!((app.tabs.tabs.len(), active(&app)), (3, ("SCAN Credit", "Credit")));
+    // and a projection's its table cut to that projection (F181)
+    press(&mut app, KeyCode::Tab);
+    press(&mut app, KeyCode::Esc);
+    keys(&mut app, "filmname");
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    assert_eq!((app.tabs.tabs.len(), active(&app)), (4, ("SCAN FilmName FROM Film", "Film")));
+    assert!(app.tabs.tabs[3].elapsed().is_some() && app.tabs.tabs[3].error.is_none());
 }
 
 /// A table is counted from any line of it, by a statement left in the query box, and a bucket is not

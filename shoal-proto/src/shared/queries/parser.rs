@@ -210,7 +210,9 @@ mod write;
 mod tests;
 
 pub use complete::{analyze, CompletionContext, Expecting, ExpectingScan, ExpectingShow, ExpectingWrite, OrderClause};
-pub use fix::{aggregated_field, nearest, offer_scan, rename, rename_column, rename_field, rename_table};
+pub use fix::{
+    aggregated_field, nearest, offer_scan, refused_projection, refused_scan_table, rename, rename_column, rename_field, rename_table,
+};
 pub use show::{is_show, read_time, ParsedShow, ShowBy};
 
 pub use write::{
@@ -2198,10 +2200,11 @@ impl ParsedSelect {
 
 /// A parsed SCAN statement: a table read whole, by its filter fields alone
 ///
-/// `SCAN <table> [WHERE <filter conditions>] [LIMIT <n>][;]`. A statement of its own, so a
+/// `SCAN [<projection> FROM] <table> [WHERE <filter conditions>] [LIMIT <n>][;]`. A statement of its own, so a
 /// `SELECT` that forgets its partition key is still an error and never quietly a scan
 /// ([F146](../../../../docs/src/features/shql-scan.md)). Whether a condition names a filter field
-/// is a question only the generated binder can answer, as for a select.
+/// is a question only the generated binder can answer, as for a select, and so is whether a name before a
+/// `FROM` is one of the table's projections ([F181](../../../../docs/src/features/shql-scan-projection.md)).
 ///
 /// `SCAN <aggregate>, ... FROM <table> [WHERE <filter conditions>][;]` asks an aggregate instead, each
 /// page answering its part of it ([F156](../../../../docs/src/features/shard-aggregates.md)): `COUNT(*)`,
@@ -2218,6 +2221,9 @@ pub struct ParsedScan {
     pub table_name: String,
     /// Where that name was written, for the error the binder raises when no table has it
     pub table_span: Span,
+    /// The projection its rows are handed out as, or none for whole rows
+    /// ([F181](../../../../docs/src/features/shql-scan-projection.md))
+    pub projection: Option<ParsedProjection>,
     /// The uncategorized conditions of its WHERE clause, none when it has no clause
     pub conditions: Vec<WhereClause>,
     /// Optional limit on the number of rows to hand out
@@ -2698,6 +2704,31 @@ pub fn is_ordered_scan(query: &str) -> bool {
     starts_with_keyword(rest.trim_start(), "UNDER")
 }
 
+/// Parse a SCAN statement's `<projection> FROM`, taking nothing where its first name is a table's
+///
+/// # Arguments
+///
+/// * `input` - What is left of the statement after its keyword and the whitespace after that
+/// * `query` - The statement, for where the name was written
+fn scan_projection(input: &mut &str, query: &str) -> Option<ParsedProjection> {
+    // the name is a projection's only once a FROM is seen after it, so nothing is taken until then
+    let mut rest = *input;
+    let start = query.len() - rest.len();
+    let name = identifier.parse_next(&mut rest).ok()?;
+    let end = query.len() - rest.len();
+    // the FROM is a word of its own
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let after = rest.trim_start();
+    if !starts_with_keyword(after, "FROM") {
+        return None;
+    }
+    // the table's name is what follows, past the whitespace after the FROM
+    *input = after["FROM".len()..].trim_start();
+    Some(ParsedProjection { name, start, end })
+}
+
 impl ParsedScan {
     /// Parse a complete SHQL SCAN statement (returns intermediate representation)
     ///
@@ -2735,6 +2766,9 @@ impl ParsedScan {
             }
         };
         let _ = ws.parse_next(&mut parsable);
+        // a projection, known by the FROM right after its name, which no table's name has: an ordered scan's comes
+        // only after its UNDER (F181)
+        let projection = if aggregates.is_empty() { scan_projection(&mut parsable, query) } else { None };
         // the table it reads
         let table_start = query.len() - parsable.len();
         let table_name = identifier.parse_next(&mut parsable).map_err(|e| {
@@ -2748,6 +2782,14 @@ impl ParsedScan {
                 return Err(ShqlParseError::at_position(
                     "An ordered SCAN hands out entries or rows, never an aggregate",
                     at,
+                    query,
+                ));
+            }
+            // nor are its rows cut to a projection's fields: an entry is what it has in place of one
+            if projection.is_some() {
+                return Err(ShqlParseError::at_position(
+                    "An ordered SCAN hands out entries or whole rows, never a projection",
+                    query.len() - parsable.trim_start().len(),
                     query,
                 ));
             }
@@ -2842,6 +2884,7 @@ impl ParsedScan {
         Ok(ParsedScan {
             table_name,
             table_span,
+            projection,
             conditions,
             limit,
             aggregates,

@@ -245,6 +245,7 @@
   - [F178. `GROUP BY` several fields](features/group-by-several-fields.md)
   - [F179. Totals of a partition, folded on its shard](features/partition-totals.md)
   - [F180. Whether a field has a value, in a scan's `WHERE`](features/null-tests.md)
+  - [F181. A `SCAN` of a projection in SHQL](features/shql-scan-projection.md)
 
 # Direction
 

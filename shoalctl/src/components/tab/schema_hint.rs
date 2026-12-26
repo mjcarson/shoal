@@ -86,11 +86,16 @@ pub(super) fn line<S: QuerySupport>(query: &str, width: usize, theme: &Theme) ->
     let muted = theme.fg(Role::Muted);
     // a space at either end keeps it off the rule it is drawn in
     let width = width.checked_sub(2).filter(|width| *width > 0)?;
-    // the table and what is needed come first, and are cut only where nothing else is left to leave out
+    // the table, what is needed and its projections come first, and are cut only where nothing else is left to leave out
     let mut parts: Vec<(String, Style)> = vec![(hint.table.to_owned(), theme.fg(Role::Header).add_modifier(Modifier::BOLD))];
     if !hint.needs.is_empty() {
         parts.push((BETWEEN.to_owned(), muted));
         parts.push((needed(&hint), theme.fg(Role::Warning)));
+    }
+    // what its rows may be cut to is said before its fields, which a narrow box leaves out first (F181)
+    if !hint.projections.is_empty() {
+        parts.push((format!("{BETWEEN}as "), muted));
+        parts.push((hint.projections.join(", "), theme.fg(Role::Header)));
     }
     let mut used: usize = parts.iter().map(|(text, _)| text.width()).sum();
     // then as many fields as fit, with room kept to count those that do not

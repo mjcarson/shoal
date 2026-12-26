@@ -96,7 +96,7 @@ fn place(expecting: &Expecting, word: &str, next: Option<&Token>) -> Place {
         Expecting::Scan(Scan::Aggregate) => Place::Function,
         Expecting::Star
         | Expecting::Table
-        | Expecting::Scan(Scan::Source | Scan::AggregateTable | Scan::Bucket)
+        | Expecting::Scan(Scan::Source | Scan::ProjectionTable | Scan::AggregateTable | Scan::Bucket)
         | Expecting::Show(ExpectingShow::Table) => Place::Name,
         // the NULL of a null test is no value
         Expecting::Scan(Scan::Null | Scan::NotNull) => Place::Keyword,

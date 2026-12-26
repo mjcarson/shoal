@@ -1172,6 +1172,36 @@ fn a_scan_names_its_aggregates_before_from() {
     assert!(ParsedScan::new("SCAN count").unwrap().aggregates.is_empty());
 }
 
+/// A name before a SCAN's FROM is a projection and the table is what follows, and no other SCAN has one
+/// ([F181](../../../../../docs/src/features/shql-scan-projection.md))
+#[test]
+fn a_scan_names_a_projection_before_its_from() {
+    for (query, table, limit) in [
+        ("SCAN MovieTitle FROM Movie", "Movie", None),
+        ("scan  MovieTitle\n from\tMovie where title = 'x' limit 3;", "Movie", Some(3)),
+        // a table may be called what a keyword is
+        ("SCAN MovieTitle FROM From", "From", None),
+    ] {
+        let parsed = ParsedScan::new(query).unwrap_or_else(|error| panic!("{query}: {error}"));
+        let named = parsed.projection.expect("it names one");
+        assert_eq!((named.name.as_str(), &query[named.start..named.end]), ("MovieTitle", "MovieTitle"));
+        assert_eq!((parsed.table_name.as_str(), &query[parsed.table_span.0..parsed.table_span.1]), (table, table));
+        assert_eq!(parsed.limit, limit);
+    }
+    // whole rows, aggregates and an order name none, though two of them have a FROM
+    for query in ["SCAN Movie", "SCAN COUNT(*) FROM Movie", "SCAN Reading UNDER sensor = 1 FROM day = 2", "SCAN FROM"] {
+        assert!(ParsedScan::new(query).unwrap_or_else(|error| panic!("{query}: {error}")).projection.is_none(), "{query}");
+    }
+    // an order's rows are cut to none, and a star is what naming none is
+    let query = "SCAN Value FROM Reading UNDER sensor = 1";
+    let error = ParsedScan::new(query).expect_err("an order of a projection");
+    assert!(error.message.contains("never a projection"), "{error}");
+    assert!(query[error.start..].starts_with("UNDER"), "{error}");
+    for query in ["SCAN * FROM Movie", "SCAN MovieTitle FROM", "SCAN MovieTitle FROM ", "SCAN MovieTitle, Other FROM Movie", "SCAN A B FROM Movie"] {
+        assert!(ParsedScan::new(query).is_err(), "{query}");
+    }
+}
+
 /// A SCAN counts a field's rows, each of several by itself, and its distinct values, and groups by one field after
 /// its WHERE ([F175](../../../../../docs/src/features/grouped-aggregates.md))
 #[test]

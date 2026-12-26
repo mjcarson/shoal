@@ -152,6 +152,7 @@ fn may_go_on<S: QuerySupport>(query: &str, of: &str, cursor: usize) -> bool {
         .iter()
         .copied()
         .chain(S::bucket_ids().into_iter().map(|(name, _)| name))
+        .chain(S::projection_names().iter().map(|(name, _)| *name))
         .chain(columns.iter().map(|column| column.name));
     // a name is told by its case, as the binder tells it
     if begins_a_keyword(word) || names.clone().any(|name| name.len() > word.len() && name.starts_with(word)) {
@@ -194,9 +195,13 @@ fn table_named(statement: &str) -> Option<(usize, &str)> {
         .map(|word| (word.as_ptr() as usize - statement.as_ptr() as usize, word));
     let (_, first) = words.next()?;
     let is = |word: &str, known: &str| word.eq_ignore_ascii_case(known);
-    // a scan names its table at once, unless it names aggregates first
+    // a scan names its table at once, unless it names aggregates or a projection first
     if is(first, "SCAN") {
         let (at, word) = words.next()?;
+        let mut after = words.clone();
+        if after.next().is_some_and(|(_, next)| is(next, "FROM")) {
+            return after.next();
+        }
         if !statement[at + word.len()..].trim_start().starts_with('(') {
             return Some((at, word));
         }
@@ -214,6 +219,21 @@ fn table_named(statement: &str) -> Option<(usize, &str)> {
     words.next()
 }
 
+/// What follows a projection that a `SCAN` names with no `FROM` after it, or nothing where it names none so
+///
+/// # Arguments
+///
+/// * `statement` - The statement
+fn projection_scanned<S: QuerySupport>(statement: &str) -> Option<&str> {
+    super::statement::after(statement, "SCAN")?;
+    let (at, name) = table_named(statement)?;
+    let is_projection = S::projection_names().iter().any(|(projection, _)| *projection == name);
+    let rest = &statement[at + name.len()..];
+    // where a FROM came before the name, it is a table's place it is in
+    let first = statement[..at].split_whitespace().count() == 1;
+    (first && is_projection && !S::table_names().contains(&name)).then_some(rest)
+}
+
 /// The mistake a statement's table is, if the schema has none of its name and the cursor has left it or it begins no other
 ///
 /// # Arguments
@@ -224,6 +244,10 @@ fn table_named(statement: &str) -> Option<(usize, &str)> {
 fn unknown_table<S: QuerySupport>(query: &str, of: &str, cursor: usize) -> Option<QueryError> {
     let (at, name) = table_named(of)?;
     let start = query.len() - of.len() + at;
+    // a projection scanned with no FROM is no misspelt table, and the binder says what it lacks
+    if projection_scanned::<S>(of).is_some() {
+        return None;
+    }
     if S::table_names().contains(&name) || (word_at(query, cursor).0 == start && may_go_on::<S>(query, of, cursor)) {
         return None;
     }
@@ -279,6 +303,11 @@ pub fn mistake<S: QuerySupport>(query: &str, cursor: usize) -> Option<QueryError
     let cursor = if query.is_char_boundary(cursor) { cursor } else { query.len() };
     // an `EXPLAIN` and a `WATCH` are judged by the statement each is of
     let of = explains(query).or_else(|| watches(query).map(|(_, of)| of)).unwrap_or(query);
+    // a projection whose FROM is yet to be typed, or is being, lacks only what comes next
+    let begins_from = |rest: &str| "FROM".get(..rest.len()).is_some_and(|start| start.eq_ignore_ascii_case(rest));
+    if cursor == query.len() && projection_scanned::<S>(of).is_some_and(|rest| begins_from(rest.trim())) {
+        return None;
+    }
     // a table there is none of comes before whatever else is wrong, and is wrong whatever the rest lacks
     if let Some(unknown) = unknown_table::<S>(query, of, cursor) {
         return Some(unknown);

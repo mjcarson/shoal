@@ -31,8 +31,12 @@ pub enum OrderClause {
 /// The kind of thing the grammar of a `SCAN` or a `LIST` expects at the cursor
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExpectingScan {
-    /// The table a `SCAN` reads, or the first of its aggregates
+    /// The table a `SCAN` reads, or the projection or the first of the aggregates it names before one
     Source,
+    /// The table a projection is of ([F181](../../../../../../docs/src/features/shql-scan-projection.md))
+    ProjectionTable,
+    /// A clause of a scan of a projection that has named its table, or its end, which is never an order's
+    ProjectionTableEnd,
     /// Another aggregate
     Aggregate,
     /// The `(` after an aggregate's name
@@ -230,6 +234,15 @@ impl ScanWalk {
                     None => return Expecting::Nothing,
                 }
             }
+            // or a projection's, once a FROM says it is
+            (Scan::TableEnd { aggregated: false }, _) if is("FROM") => {
+                context.table = None;
+                Scan::ProjectionTable
+            }
+            (Scan::ProjectionTable, Token::Ident(name)) => {
+                context.table = Some(name.clone());
+                Scan::ProjectionTableEnd
+            }
             (Scan::Aggregate, Token::Ident(name)) => match Function::from_name(name) {
                 Some(function) => Scan::OpenArgument { function },
                 None => return Expecting::Nothing,
@@ -262,7 +275,7 @@ impl ScanWalk {
                 Scan::TableEnd { aggregated: true }
             }
             // the filters of either, and what an aggregate's are grouped by
-            (Scan::TableEnd { .. }, _) if is("WHERE") => Scan::FilterField,
+            (Scan::TableEnd { .. } | Scan::ProjectionTableEnd, _) if is("WHERE") => Scan::FilterField,
             (Scan::TableEnd { aggregated: true } | Scan::FilterEnd { aggregated: true } | Scan::NullEnd { aggregated: true }, _) if is("GROUP") => Scan::By,
             // which names fields of its own, whatever the filter named
             (Scan::By, _) if is("BY") => {
@@ -302,6 +315,7 @@ impl ScanWalk {
             // the limit of anything that hands out rows, entries or objects
             (
                 Scan::TableEnd { aggregated: false }
+                | Scan::ProjectionTableEnd
                 | Scan::FilterEnd { aggregated: false }
                 | Scan::NullEnd { aggregated: false }
                 | Scan::OrderEnd { .. }
@@ -408,6 +422,17 @@ pub(super) fn functions(word: &str, total: bool) -> impl Iterator<Item = Suggest
         })
 }
 
+/// The projection a scan names where its table would be, if it is one and no table has its name
+///
+/// # Arguments
+///
+/// * `context` - Where the cursor sits in the statement
+#[cfg(feature = "shql-complete")]
+fn projection_alone<S: QuerySupport>(context: &CompletionContext) -> Option<&'static str> {
+    let name = context.table.as_deref().filter(|name| !S::table_names().contains(name))?;
+    S::projection_names().iter().map(|(projection, _)| *projection).find(|projection| *projection == name)
+}
+
 /// Build every candidate that could follow the cursor in a part only a `SCAN` or a `LIST` has
 ///
 /// # Arguments
@@ -439,8 +464,18 @@ pub(super) fn scan_candidates<S: QuerySupport>(expecting: &ExpectingScan, contex
     let functions = || functions(&context.word, total);
     let table = |name: &str| Suggestion::new(name, SuggestionKind::Table, "table");
     match expecting {
-        // a table is what most scans read, so those come first
-        Scan::Source => S::served().tables.into_iter().map(table).chain(functions()).collect(),
+        // a table is what most scans read, so those come first, then what its rows may be cut to
+        Scan::Source => {
+            let tables = S::served().tables.into_iter().map(table);
+            tables.chain(super::projections::<S>()).chain(functions()).collect()
+        }
+        // only a table that has the projection
+        Scan::ProjectionTable => {
+            let fits = |name: &&str| S::parse_scan(&format!("{before}{name}")).is_ok();
+            S::served().tables.into_iter().filter(fits).map(table).collect()
+        }
+        // an order is read whole or in its entries, so its clauses are not offered
+        Scan::ProjectionTableEnd => vec![keyword("WHERE"), keyword("LIMIT")],
         Scan::Aggregate => functions().collect(),
         Scan::OpenArgument { .. } => vec![sign("(", "start of its field")],
         Scan::Argument { function: Function::Count } if total => vec![sign("*", "every row")],
@@ -470,6 +505,8 @@ pub(super) fn scan_candidates<S: QuerySupport>(expecting: &ExpectingScan, contex
             let offered = if fitting.is_empty() { tables } else { fitting };
             offered.into_iter().map(table).collect()
         }
+        // a projection has yet to say whose it is
+        Scan::TableEnd { aggregated: false } if projection_alone::<S>(context).is_some() => vec![keyword("FROM")],
         Scan::TableEnd { aggregated: true } => vec![keyword("WHERE"), keyword("GROUP")],
         Scan::TableEnd { aggregated: false } => {
             let mut clauses = vec![keyword("WHERE")];
@@ -537,7 +574,10 @@ pub(super) fn scan_candidates<S: QuerySupport>(expecting: &ExpectingScan, contex
 #[cfg(feature = "shql-complete")]
 pub(super) fn may_end<S: QuerySupport>(expecting: &ExpectingScan, context: &CompletionContext) -> bool {
     match expecting {
-        ExpectingScan::TableEnd { .. }
+        // a projection alone names no table
+        ExpectingScan::TableEnd { aggregated: false } => projection_alone::<S>(context).is_none(),
+        ExpectingScan::TableEnd { aggregated: true }
+        | ExpectingScan::ProjectionTableEnd
         | ExpectingScan::FilterEnd { .. }
         | ExpectingScan::NullEnd { .. }
         | ExpectingScan::GroupEnd

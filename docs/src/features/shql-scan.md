@@ -63,7 +63,8 @@ table's types: `ScanBuilder<'a, S, T>` and `Scan<'a, S, T>` are typed by what a 
 and a scan is its table's id, its spec's bytes and a reader. A typed scan and a parsed one differ in
 nothing after `start`.
 
-A parsed scan asks for whole rows in the rows body. SHQL's `SCAN` names no projection.
+A parsed scan asks for whole rows in the rows body. ~~SHQL's `SCAN` names no projection.~~ It names one before a `FROM`, as
+`SCAN MovieSummary FROM Movie`, since [F181](shql-scan-projection.md).
 
 ### shoalctl
 
@@ -125,8 +126,9 @@ streams, retries, tokens and cancels are one piece of code.
 **Rows as JSON.** Each row would be serialized by one process and parsed by the same process to be
 drawn. `TableRowFormat` already gives a row's values as the strings a table is drawn from.
 
-**A projection clause on `SCAN`.** `SELECT <Projection> FROM` has one. It is a small addition, left
-out because nothing here needs it and the typed scan has it.
+~~**A projection clause on `SCAN`.** `SELECT <Projection> FROM` has one. It is a small addition, left
+out because nothing here needs it and the typed scan has it.~~ Built by [F181](shql-scan-projection.md) on 2026-12-26, once shoalctl
+needed it.
 
 **shoalctl reading the whole scan and then paging locally.** It would read a whole table to show a
 screen of it.
@@ -179,5 +181,6 @@ Nothing on a query's path changed. `SCAN`'s own rate is the driver's, measured a
 ## Related
 
 - [F145](scan-driver.md): the driver both kinds of scan run on.
+- [F181](shql-scan-projection.md): a scan of a projection.
 - [SHQL](../api/shql.md), [shoalctl](../operations/shoalctl.md).
 - [W10](../future-work/scans/api.md): the design.
