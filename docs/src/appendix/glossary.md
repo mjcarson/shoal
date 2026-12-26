@@ -358,7 +358,8 @@ shard is already holding ([F27](../features/grouped-responses.md)).
 
 **Conditional write** — An insert, a delete or an update applied only if the row under its key is
 as its writer expects: `Absent`, `Matches` the table's own filter, or `Holds` a value in any of its fields
-([F174](../features/conditions-on-any-field.md)) (`WriteCondition`). Judged
+([F174](../features/conditions-on-any-field.md)), or `HoldsSame` where that value has a `NaN` in it
+([F185](../features/conditions-on-a-nan.md)) (`WriteCondition`). Judged
 where the write is applied: at apply in committed order on a cluster, and as the table handles
 it on a standalone node. A write whose condition does not hold is a *refusal*
 ([F68](../features/conditional-writes.md)).

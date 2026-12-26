@@ -4219,6 +4219,21 @@ mod tests {
         ) -> bool {
             held.as_str() == row.data.as_str()
         }
+
+        /// A test row is the same as a payload in any case, so that a test tells which judgement was asked
+        fn is_held_same(held: &Self::Held, row: &Self) -> bool {
+            held.eq_ignore_ascii_case(&row.data)
+        }
+
+        /// A test row is the same as a payload in any case
+        fn is_held_same_archived(held: &Self::Held, row: &<Self as Archive>::Archived) -> bool {
+            held.eq_ignore_ascii_case(row.data.as_str())
+        }
+
+        /// No payload is a `NaN`
+        fn names_nan(_held: &Self::Held) -> bool {
+            false
+        }
     }
 
     /// The subsets of a test rows fields a get can be answered with
@@ -4608,6 +4623,10 @@ mod tests {
                     WriteCondition::Holds(Box::new("three".to_owned())),
                     UnsortedWrite::Delete { partition_key: 0, names: Default::default() },
                 ),
+                // one that takes what is the same for what is equal folds where the one before it does not (F185)
+                conditional(WriteCondition::Holds(Box::new("SIX".to_owned())), update("seven")),
+                conditional(WriteCondition::HoldsSame(Box::new("SIX".to_owned())), update("eight")),
+                conditional(WriteCondition::HoldsSame(Box::new("SIX".to_owned())), update("nine")),
             ],
         );
         // the row holds the writes that held and nothing the refused ones carried
@@ -4615,7 +4634,7 @@ mod tests {
         let MaybeRow::Row(row) = &loaded[&0].row else {
             panic!("the row was deleted by a refused write");
         };
-        assert_eq!(row.data, "six");
+        assert_eq!(row.data, "eight");
     }
 
     #[test]
@@ -5032,6 +5051,10 @@ mod tests {
             conditional(WriteCondition::Absent, insert("four")),
             conditional(WriteCondition::Holds(Box::new("three".to_owned())), insert("stale")),
             conditional(WriteCondition::Holds(Box::new("four".to_owned())), insert("five")),
+            // one that takes what is the same for what is equal is applied where the one before it is not (F185)
+            conditional(WriteCondition::Holds(Box::new("FIVE".to_owned())), insert("six")),
+            conditional(WriteCondition::HoldsSame(Box::new("FIVE".to_owned())), insert("seven")),
+            conditional(WriteCondition::HoldsSame(Box::new("FIVE".to_owned())), insert("eight")),
         ];
         let mut stats = RecoveryStats::default();
         SortedPartition::<TestRow>::apply_intents(&mut loaded, 0, intents, &mut stats);
@@ -5039,7 +5062,7 @@ mod tests {
         assert_eq!(
             live(&loaded[&0]),
             vec![
-                ("a".to_owned(), "five".to_owned()),
+                ("a".to_owned(), "seven".to_owned()),
                 ("b".to_owned(), "neighbour".to_owned())
             ]
         );
@@ -7300,6 +7323,21 @@ mod tests {
             ) -> bool {
                 held.as_str() == row.data.as_str()
             }
+
+            /// This row is held to its payload
+            fn is_held_same(held: &Self::Held, row: &Self) -> bool {
+                *held == row.data
+            }
+
+            /// This row is held to its payload
+            fn is_held_same_archived(held: &Self::Held, row: &<Self as Archive>::Archived) -> bool {
+                held.as_str() == row.data.as_str()
+            }
+
+            /// No payload is a `NaN`
+            fn names_nan(_held: &Self::Held) -> bool {
+                false
+            }
         }
 
         impl ShoalSortedTable for Bare {
@@ -7514,6 +7552,33 @@ mod tests {
         assert!(matches!(matches, Older::Matches(filter) if filter == "x"));
         // and the one it does not is refused
         assert!(read(&archive(WriteCondition::Holds(Box::new("x".to_owned())))).is_err());
+    }
+
+    /// A build from before a write could be held to a `NaN` refuses the bytes of one that is, and reads the three kinds it
+    /// knows as it always did ([F185](../../../../docs/src/features/conditions-on-a-nan.md))
+    #[test]
+    fn an_older_build_refuses_a_condition_on_a_nan() {
+        /// A condition as a build before F185 declares it
+        #[derive(Debug, Archive, Serialize, Deserialize)]
+        enum Older {
+            /// No row is stored
+            Absent,
+            /// A row is stored that passes this filter
+            Matches(String),
+            /// A row is stored that holds these values
+            Holds(Box<String>),
+        }
+        let archive = |condition: WriteCondition<TestRow>| {
+            rkyv::to_bytes::<rkyv::rancor::Error>(&condition).expect("a condition archives")
+        };
+        let read = |bytes: &[u8]| rkyv::from_bytes::<Older, rkyv::rancor::Error>(bytes);
+        let held = || Box::new("x".to_owned());
+        assert!(matches!(read(&archive(WriteCondition::Absent)), Ok(Older::Absent)));
+        let matches = read(&archive(WriteCondition::Matches("x".to_owned()))).expect("a filter reads");
+        assert!(matches!(matches, Older::Matches(filter) if filter == "x"));
+        let holds = read(&archive(WriteCondition::Holds(held()))).expect("a value reads");
+        assert!(matches!(holds, Older::Holds(value) if *value == "x"));
+        assert!(read(&archive(WriteCondition::HoldsSame(held()))).is_err());
     }
 
     /// A stripe commit's row is read from a named insert and a named conditional insert as it is from a plain one,

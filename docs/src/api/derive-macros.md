@@ -434,7 +434,9 @@ Since [F174](../features/conditions-on-any-field.md) the derives also write `Mov
 `Option` of its type, and `write.if_holds(MovieHeld { overview: Some(old), ..Default::default() })` applies the write only
 if the row holds each value named. A field that is an `Option` itself is held to no value by `Some(None)`.
 `ShoalTableSupport::is_held` and `is_held_archived` judge it. **Every field's type must therefore be `PartialEq`**, with
-its own type; the row need not be.
+its own type; the row need not be. Values with a `NaN` in them are judged by `is_held_same` and `is_held_same_archived`, which
+take any `NaN` for the same ([F185](../features/conditions-on-a-nan.md)). A field of your own type that holds a float is judged
+so only if the type implements `HeldField`.
 
 ### Filter
 

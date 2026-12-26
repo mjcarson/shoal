@@ -3,6 +3,7 @@
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
+use shoal::shared::queries::{Conditional, ConditionalWrite, WriteCondition};
 use shoal::traits::{QuerySupport, RkyvSupport};
 use shoal::ShoalUnsortedTable;
 
@@ -90,4 +91,36 @@ fn a_nonfinite_float_names_the_type_that_refuses_it() {
             assert!(error.message.contains(says), "'{statement}': {error}");
         }
     }
+}
+
+/// An `IF` that names a `NaN`, in a filter field alone or beside others, binds to the values the row has to hold, and any
+/// other to what it always did (F185)
+#[test]
+fn an_if_on_a_nan_binds_to_the_kind_that_holds_one() {
+    let delete = || GaugeDelete::new(1);
+    let none = GaugeHeld::default;
+    for (condition, held) in [
+        ("low = NaN", GaugeHeld { low: Some(f64::NAN), ..none() }),
+        ("low = 1.5 AND high = NaN", GaugeHeld { low: Some(1.5), high: Some(Some(f32::NAN)), ..none() }),
+        ("readings = [1.5, NaN]", GaugeHeld { readings: Some(vec![1.5, f64::NAN]), ..none() }),
+    ] {
+        let statement = format!("DELETE FROM Gauge WHERE id = 1 IF {condition}");
+        let bound = GaugeDbClient::parse_write(&statement).unwrap_or_else(|error| panic!("'{statement}': {error}"));
+        let typed = delete().if_holds(held.clone());
+        assert!(matches!(typed.condition, WriteCondition::HoldsSame(_)), "{statement}");
+        assert_eq!(wire(&bound), wire(&typed.into()), "{statement}");
+        // which is not the kind that a `NaN` never meets
+        let older = Conditional { write: delete(), condition: WriteCondition::Holds(Box::new(held)) };
+        assert_ne!(wire(&bound), wire(&older.into()), "{statement}");
+    }
+    // an infinity is a filter's still, and a field that is no filter's is held as before
+    let bound = GaugeDbClient::parse_write("DELETE FROM Gauge WHERE id = 1 IF low = inf").expect("it binds");
+    let filter = GaugeFilter { low: Some(vec![f64::INFINITY]), ..GaugeFilter::default() };
+    assert_eq!(wire(&bound), wire(&delete().if_matches(filter).into()));
+    let bound = GaugeDbClient::parse_write("DELETE FROM Gauge WHERE id = 1 IF readings = [inf]").expect("it binds");
+    let older = Conditional {
+        write: delete(),
+        condition: WriteCondition::Holds(Box::new(GaugeHeld { readings: Some(vec![f64::INFINITY]), ..none() })),
+    };
+    assert_eq!(wire(&bound), wire(&older.into()));
 }

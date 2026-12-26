@@ -83,11 +83,11 @@ pub fn add(
         })
         .collect();
     // hold an update or a delete to its row where its statement has an IF, whose fields are checked by then. one that
-    // names filter fields alone is the table's filter, which a cluster takes from an earlier wire than any other
+    // names filter fields alone, and no `NaN`, is the table's filter, which a cluster takes from an earlier wire than any other
     let bound = quote! {
         if condition.is_empty() {
             Ok(::shoal::shared::queries::parser::BoundWrite::Plain(write))
-        } else if ::shoal::shared::queries::parser::names_filters_alone::<Self>(condition) {
+        } else if ::shoal::shared::queries::parser::fits_filter::<Self>(condition) {
             let filters = #filter_name { #(#held_fields),* };
             Ok(::shoal::shared::queries::parser::BoundWrite::Conditional(
                 ::shoal::shared::queries::ConditionalWrite::if_matches(write, filters),

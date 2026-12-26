@@ -1069,8 +1069,7 @@ fn shown_row<S: QuerySupport>(grid: &Grid, number: u64, table: &str, columns: &[
 
 /// Read the fields of a row that neither name it nor are filters out of a grid, for its delete to be held to
 ///
-/// One that is not shown, or whose value cannot be read back or holds a `NaN`, which equals nothing, is left out, which the
-/// delete's preview says.
+/// One that is not shown, or whose value cannot be read back, is left out, which the delete's preview says.
 ///
 /// # Arguments
 ///
@@ -1085,8 +1084,7 @@ fn other_fields<S: QuerySupport>(grid: &Grid, row: &EditedRow, columns: &[Column
         .filter_map(|info| {
             // a value its type does not take was read as something it is not
             let judge = S::table_field_validator(&row.table, info.name);
-            let value = read_typed(grid.shown(row.number, info.name)?, judge)?;
-            (!value.holds_nan()).then(|| WriteField::new(info.name, value))
+            read_typed(grid.shown(row.number, info.name)?, judge).map(|value| WriteField::new(info.name, value))
         })
         .collect()
 }

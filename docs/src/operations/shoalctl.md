@@ -1509,8 +1509,8 @@ back, as one [edited in its cell](#editing-a-cell) or [inserted from a form](#in
 **An `IF` holds a write to the row it was meant for** ([F173](../features/shql-conditions.md)). An update's or a delete's
 names any field that is not of the key, each with `=`, joined by `AND`. A write whose condition does not hold changes nothing and
 is told by what was found: `RowExists`, `RowMissing` or `RowMismatch`. A cluster takes conditions on filter fields
-from wire 7 and on any other from wire 28 ([F174](../features/conditions-on-any-field.md)), and one below either refuses
-them by that number.
+from wire 7, on any other from wire 28 ([F174](../features/conditions-on-any-field.md)) and on a `NaN` from wire 35
+([F185](../features/conditions-on-a-nan.md)), and one below any of these refuses them by that number.
 
 ### Editing a cell
 
@@ -1539,9 +1539,9 @@ UPDATE Film SET score = 8 WHERE id = 1 IF title = 'Heat' AND score = 7
 - **An update is held to the row that was shown** by an `IF` of each filter field the answer has, and of the value
   each edited field was shown holding. A row where one of them has changed is refused `RowMismatch`, and one deleted
   `RowMissing`, so **a value somebody else set since is never written over unseen**. A field you did not edit is not held,
-  nor changed. An edited field whose shown value cannot be read back, or is a `NaN`, which equals nothing, is left out of the `IF`, and the preview names it. So is a filter
-  field shown as a `NaN` ([F184](../features/shql-nonfinite-floats.md)).
-- **A cluster takes these from wire 28.** One below it refuses the update by that number and the edit stays staged:
+  nor changed. An edited field whose shown value cannot be read back is left out of the `IF`, and the preview names it. One shown as a `NaN` is
+  held to it since [F185](../features/conditions-on-a-nan.md), as a filter field is.
+- **A cluster takes these from wire 28**, and one whose `IF` names a `NaN` from wire 35. One below it refuses the update by that number and the edit stays staged:
   activate the wire (`shoaladm upgrade --activate`) and press `w` again.
 - **They are not a transaction.** Each row's is sent and answered on its own, eight at once. A row that lands is read back
   and shown as the node now has it. One that does not keeps its edits, in red, with the reason on the line under the
@@ -1602,9 +1602,10 @@ DELETE FROM Film WHERE id = 2 IF title = 'Ronin' AND overview = 'overview 2' AND
 
 - **A delete is held to the whole row that was shown**, by an `IF` of ~~each filter field~~ every field the answer has that is not of
   the key, since 2026-12-25. A row changed in any of them since is refused `RowMismatch` and stays, so **no change is deleted
-  unseen**. A field the answer does not show, whose value cannot be read back, or that is a `NaN`, is left out of the `IF`, and the preview names it.
+  unseen**. A field the answer does not show, or whose value cannot be read back, is left out of the `IF`, and the preview names it. One that is a `NaN` is held to since
+  [F185](../features/conditions-on-a-nan.md).
   A key or filter field that cannot be read still refuses the row.
-- **A cluster takes these from wire 28**, as it does an edit. One below it refuses the delete by that number and the row stays:
+- **A cluster takes these from wire 28**, or 35 where the `IF` names a `NaN`, as it does an edit. One below it refuses the delete by that number and the row stays:
   activate the wire, or type a `DELETE` that names filter fields alone.
 - **A deleted row stays where it was, struck through**, until the next query. It cannot be edited, its staged edits go with
   it, and it can be copied, which is how it is put back.

@@ -798,7 +798,11 @@ cargo test -p shoal --test cluster_fixture -- --test-threads 6 a_plan_move_that_
 # race through three nodes, a refused retry, a compaction and restart, the wire 7 gate - is four
 # `conditional` tests in the fixture. a cluster refuses one until `activate 7`. one held to any field
 # (F174, `if_holds`) needs `activate 28`: `held_write` in the fixture, and `frozen_bytes` after any
-# change to `WriteCondition`
+# change to `WriteCondition`. one held to a `NaN` (F185) needs `activate 35`: its gate is `shoalctl_nonfinite_floats`'s, on a
+# cluster of one (ports 24825 and 24826), and what is the same is `held::tests` in shoal-proto
+cargo test -p shoal-proto --lib held::
+cargo test -p shoal-client-check --test nonfinite_floats
+cargo test -p tmdb-dataset --test shoalctl_nonfinite_floats
 cargo test -p shoal --test conditional_writes
 cargo test -p shoal --test cluster_fixture -- --test-threads 6 conditional held_write
 cargo test -p shoal-core --lib frozen_bytes

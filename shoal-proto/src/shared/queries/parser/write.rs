@@ -1160,21 +1160,24 @@ pub(crate) fn may_condition(column: &ColumnInfo) -> bool {
     !keyed || column.has_role(ColumnRole::Filter)
 }
 
-/// Whether every field a condition names is a filter field of its table
+/// Whether a condition can be judged by its table's filter: every field it names is a filter field, and none is held to a
+/// `NaN`
 ///
-/// Such a condition is sent as the table's filter, which a cluster takes from an earlier wire version than one that
-/// names any other field (F174).
+/// Such a condition is sent as the filter, which a cluster takes from an earlier wire version than one that names any
+/// other field (F174). A filter passes no row by a `NaN`, so a condition that names one is sent as the values the row has to
+/// hold ([F185](../../../../../docs/src/features/conditions-on-a-nan.md)).
 ///
 /// # Arguments
 ///
 /// * `condition` - The fields the write's `IF` names
 #[must_use]
-pub fn names_filters_alone<T: TableSchemaSupport>(condition: &[WriteField]) -> bool {
+pub fn fits_filter<T: TableSchemaSupport>(condition: &[WriteField]) -> bool {
     let columns = T::columns();
     condition.iter().all(|field| {
-        columns
-            .iter()
-            .any(|column| column.name == field.name && column.has_role(ColumnRole::Filter))
+        !field.value.holds_nan()
+            && columns
+                .iter()
+                .any(|column| column.name == field.name && column.has_role(ColumnRole::Filter))
     })
 }
 

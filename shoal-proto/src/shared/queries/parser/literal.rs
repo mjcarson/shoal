@@ -106,7 +106,9 @@ impl Literal {
         serde_json::to_string(self).unwrap_or_default()
     }
 
-    /// Whether this is a `NaN` or a list or a map that holds one, so that no field's value equals what it is read as
+    /// Whether this is a `NaN` or a list or a map that holds one, so that no filter finds a row by it
+    ///
+    /// A write can be held to one all the same ([F185](../../../../../docs/src/features/conditions-on-a-nan.md)).
     #[must_use]
     pub fn holds_nan(&self) -> bool {
         match self {

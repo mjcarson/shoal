@@ -20,8 +20,8 @@ a row, a delete of it was not held to that field, and a row whose *filter* field
   are read in any case, `infinity` too, and an infinity may have a `+`. They are printed as shoalctl's grid shows them.
 - **A field that is no float refuses each, naming its type**: `invalid type: floating point \`inf\`, expected u64`.
 - **shoalctl reads them back from its grid by the field's type.** A row that holds an infinity is copied, and its edit and delete are held to it.
-- **No write of shoalctl's is held to a `NaN`.** The field is left out of the `IF` and the preview names it. Such a row can now be edited and deleted whichever
-  field holds the `NaN`.
+- ~~**No write of shoalctl's is held to a `NaN`.** The field is left out of the `IF` and the preview names it.~~ Such a row can now be edited and deleted whichever
+  field holds the `NaN`, and each is held to it since [F185](conditions-on-a-nan.md).
 - **A file has them as text**, `"inf"`, `"-inf"` and `"NaN"`, since JSON has no number for them. An [`IMPORT`](../operations/shoalctl.md#importing-rows) reads that text as the
   float where the field takes a float and no text.
 
@@ -42,14 +42,15 @@ Nothing changed on the wire or in a node, so it needs no wire of its own.
 
 ## Alternatives rejected
 
-- **Holding a write to a `NaN`.** It equals nothing, so the write would always be refused.
+- ~~**Holding a write to a `NaN`.** It equals nothing, so the write would always be refused.~~ Built as [F185](conditions-on-a-nan.md), by a condition of its own kind.
 - **Refusing `WHERE score = NaN`.** It matches no row, which is what `==` says of it, and the typed query does the same.
 - **Exporting them as `null`**, as serde_json does. An import would then write no value, or refuse the row.
 - **Reading `"inf"` as a float wherever it is found in a file.** A film may be called that.
 
 ## Limitations
 
-- **A condition on a `NaN` never holds**, so a change to a field that was shown as one is not seen by an edit or a delete.
+- ~~**A condition on a `NaN` never holds**, so a change to a field that was shown as one is not seen by an edit or a delete.~~ One does since
+  [F185](conditions-on-a-nan.md).
 - **A number too large for an `f32` becomes an infinity in it**: `1e300` is one, as it is from JSON. One past an `f64`, `1e400`, is refused.
 - **A type that takes both text and a float gets the text** from a file or the grid.
 
@@ -57,7 +58,9 @@ Nothing changed on the wire or in a node, so it needs no wire of its own.
 
 - **What prints a literal and what reads one agree on these.** An edit is sent as its printed text.
 - **A literal equals itself**, a `NaN` too, since a preview is told from what is sent by it.
-- **Whatever makes an `IF` for the user leaves out a value that [`holds_nan`](code:shoal-proto/src/shared/queries/parser/literal.rs::Literal::holds_nan).**
+- ~~**Whatever makes an `IF` for the user leaves out a value that `holds_nan`.**~~ What makes a *filter* does, since a filter matches no row by one:
+  [`fits_filter`](code:shoal-proto/src/shared/queries/parser/write.rs::fits_filter) and shoalctl's `WHERE`s ask
+  [`holds_nan`](code:shoal-proto/src/shared/queries/parser/literal.rs::Literal::holds_nan).
 - **What reads a grid's text as a value goes through `read_typed`** with the field's type, never `read_debug` alone.
 
 ## Performance
@@ -79,7 +82,7 @@ One test failed once, `rows_are_sent_again_as_fast_as_they_are_taken`, and fails
 | `complete/tests.rs` `a_nonfinite_float_is_a_value` | what completion offers after one, signed or not |
 | `shoal-client-check` `nonfinite_floats.rs` | each bound to the typed query's bytes with no engine, and each refusal's type |
 | `shoalctl` `edits.rs` `a_nonfinite_float_is_read_by_its_fields_type` | a grid's `inf` read as a float or as a word by the field |
-| `shoalctl` `edits.rs` `no_write_is_held_to_a_nan` | an update held to a `NaN`, which never lands |
+| `shoalctl` `edits.rs` ~~`no_write_is_held_to_a_nan`~~ `a_write_is_held_to_a_nan` | ~~an update held to a `NaN`, which never lands~~ a `NaN` typed over a `NaN` staged as an edit |
 | `shoalctl` `exports.rs` `a_value_keeps_its_kind` | an export that loses one as `null` |
 | `shoalctl` `imports.rs` `a_nonfinite_float_is_read_by_its_fields_type` | a file's text read as a float, or left as text, by the field |
 | `shoalctl` `diagnosis.rs`, `highlight.rs` | one marked as a mistake while it is typed, or not coloured as a value |

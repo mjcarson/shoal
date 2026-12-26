@@ -218,7 +218,7 @@ pub use literal::{nonfinite, Literal};
 pub use show::{is_show, read_time, ParsedShow, ShowBy};
 
 pub use write::{
-    check_delete, check_insert, check_update, is_write, literal, names_filters_alone, parse_literal,
+    check_delete, check_insert, check_update, fits_filter, is_write, literal, parse_literal,
     read_condition_field, read_field, read_set_field,
     BoundWrite, ParsedDelete, ParsedInsert, ParsedUpdate, ParsedWrite, Span, WriteError, WriteField, WriteTable,
     LITERAL_NESTING_CAP,

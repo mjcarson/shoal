@@ -11,7 +11,7 @@
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::client::Errors;
-use shoal::shared::queries::{ConditionRefusal, ConditionalInsert, ConditionalWrite};
+use shoal::shared::queries::{Conditional, ConditionRefusal, ConditionalInsert, ConditionalWrite, WriteCondition};
 use shoal::shared::traits::RkyvSupport;
 use shoal::storage::FileSystem;
 use shoal::tables::{
@@ -115,6 +115,40 @@ pub struct Profile {
     pub score: f64,
 }
 
+/// A dial, one to a partition, with a float in each place a row holds one (F185)
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "CondDb")]
+pub struct Dial {
+    /// The dial
+    #[shoal(partition)]
+    pub id: String,
+    /// What it reads
+    #[shoal(filter, update)]
+    pub level: f64,
+    /// What it read before, if anything
+    #[shoal(update)]
+    pub last: Option<f32>,
+    /// Every reading, some of which it missed
+    pub trace: Vec<Option<f64>>,
+}
+
+/// A reading of a dial, many to a partition (F185)
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalSortedTable, PartialEq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "CondDb")]
+pub struct Reading {
+    /// The dial it is of
+    #[shoal(partition)]
+    pub dial: String,
+    /// Which reading it is
+    #[shoal(sort)]
+    pub slot: u64,
+    /// What was read
+    #[shoal(update)]
+    pub level: f64,
+}
+
 /// The test database: every kind of table a conditional write can be sent to
 #[db]
 pub struct CondDb {
@@ -128,6 +162,10 @@ pub struct CondDb {
     pub mem_entry: EphemeralSortedTable<MemEntry>,
     /// Persistent and unsorted, with no filter field at all
     pub profile: PersistentUnsortedTable<Profile, FileSystem>,
+    /// Persistent and unsorted, of floats
+    pub dial: PersistentUnsortedTable<Dial, FileSystem>,
+    /// Persistent and sorted, of floats
+    pub reading: PersistentSortedTable<Reading, FileSystem>,
 }
 
 /// The client this database is spoken to with
@@ -902,4 +940,105 @@ async fn a_condition_names_a_field_of_any_kind() -> Result<(), TestError> {
         cycle_server(&temp_dir).await?;
     }
     Ok(())
+}
+
+/// A write held to a `NaN` lands on a row that holds one, whatever its bits and however deep in its field, and is refused by
+/// any other value, resident and on disk (F185)
+#[tokio::test]
+async fn a_write_held_to_a_nan_follows_the_row() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let mismatch = Some(ConditionRefusal::RowMismatch);
+    // a `NaN` with a sign and a payload, which no other here has
+    let odd = f64::from_bits(f64::NAN.to_bits() | (1 << 63) | 7);
+    // judge every place a float is held without changing any, the rows resident and then on disk alone
+    for resident in [true, false] {
+        let (client, pool) = utils::start::<CondDb>(&temp_dir).await?;
+        if resident {
+            let trace = vec![None, Some(f64::NAN), Some(1.5)];
+            client.send_one(Dial { id: "nan".to_owned(), level: odd, last: Some(f32::NAN), trace }).await?;
+            client.send_one(Dial { id: "one".to_owned(), level: 1.0, last: None, trace: Vec::new() }).await?;
+            client.send_one(Reading { dial: "nan".to_owned(), slot: 1, level: f64::NAN }).await?;
+            client.send_one(Reading { dial: "nan".to_owned(), slot: 2, level: 2.0 }).await?;
+        }
+        // an update that sets nothing, so each is judged on the same row
+        let dial = |id: &str, held| {
+            DialUpdate { partition_key: id.to_owned(), level: None, last: None }.if_holds(held)
+        };
+        let none = DialHeld::default;
+        for (id, held, refused) in [
+            ("nan", DialHeld { level: Some(f64::NAN), ..none() }, None),
+            ("nan", DialHeld { level: Some(1.0), ..none() }, mismatch),
+            ("nan", DialHeld { last: Some(Some(f32::NAN)), ..none() }, None),
+            ("nan", DialHeld { last: Some(None), ..none() }, mismatch),
+            ("nan", DialHeld { trace: Some(vec![None, Some(odd), Some(1.5)]), ..none() }, None),
+            ("nan", DialHeld { trace: Some(vec![None, Some(odd), Some(2.5)]), ..none() }, mismatch),
+            ("nan", DialHeld { trace: Some(vec![None, Some(odd)]), ..none() }, mismatch),
+            // every field named has to hold, beside the one that is a `NaN`
+            ("nan", DialHeld { level: Some(f64::NAN), last: Some(Some(1.0)), ..none() }, mismatch),
+            ("one", DialHeld { level: Some(f64::NAN), ..none() }, mismatch),
+            ("one", DialHeld { last: Some(Some(f32::NAN)), ..none() }, mismatch),
+            ("one", DialHeld { trace: Some(vec![Some(f64::NAN)]), ..none() }, mismatch),
+        ] {
+            assert_eq!(refusal_of(&client, dial(id, held.clone())).await?, refused, "{id}: {held:?}, resident: {resident}");
+        }
+        // and a row of a sorted partition as well
+        for (slot, refused) in [(1, None), (2, mismatch)] {
+            let update = ReadingUpdate { partition_key: "nan".to_owned(), sort_key: slot, level: None };
+            let held = ReadingHeld { level: Some(f64::NAN), ..ReadingHeld::default() };
+            assert_eq!(refusal_of(&client, update.if_holds(held)).await?, refused, "slot {slot}, resident: {resident}");
+        }
+        pool.exit()?;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // compacted into its archive before it is read from there
+        cycle_server(&temp_dir).await?;
+    }
+    Ok(())
+}
+
+/// The first of two writes held to one `NaN` lands and the second is refused, and a restart replays what was answered (F185)
+///
+/// A condition of the kind that was there before is still refused by a `NaN`, whoever sends it: one is in a log already,
+/// and has to be judged at replay as it was at apply.
+#[tokio::test]
+async fn a_write_held_to_a_nan_is_replayed_as_it_was_answered() -> Result<(), TestError> {
+    let temp_dir = utils::test_dir();
+    let mismatch = Some(ConditionRefusal::RowMismatch);
+    let (client, pool) = utils::start::<CondDb>(&temp_dir).await?;
+    client.send_one(Dial { id: "a".to_owned(), level: f64::NAN, last: None, trace: Vec::new() }).await?;
+    client.send_one(Dial { id: "b".to_owned(), level: f64::NAN, last: None, trace: Vec::new() }).await?;
+    let held = || DialHeld { level: Some(f64::NAN), ..DialHeld::default() };
+    let set = |id: &str, level| DialUpdate { partition_key: id.to_owned(), level: Some(level), last: None };
+    // the older kind, built by hand since `if_holds` makes it of no `NaN`
+    let older = Conditional { write: set("b", 9.0), condition: WriteCondition::Holds(Box::new(held())) };
+    assert_eq!(refusal_of(&client, older).await?, mismatch);
+    assert_eq!(refusal_of(&client, set("a", 1.0).if_holds(held())).await?, None);
+    assert_eq!(refusal_of(&client, set("a", 2.0).if_holds(held())).await?, mismatch);
+    pool.exit()?;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    // what the log replays holds the first write and neither of the others
+    let (client, pool) = utils::start::<CondDb>(&temp_dir).await?;
+    assert_eq!(read_level(&client, "a").await?, Some(1.0));
+    assert!(read_level(&client, "b").await?.is_some_and(f64::is_nan));
+    // and a row is deleted held to its `NaN`
+    let delete = DialDelete::new("b".to_owned()).if_holds(held());
+    assert_eq!(refusal_of(&client, delete).await?, None);
+    assert_eq!(read_level(&client, "b").await?, None);
+    pool.exit()?;
+    Ok(())
+}
+
+/// Read what a dial reads, if there is one
+///
+/// # Arguments
+///
+/// * `client` - The client to read with
+/// * `id` - The dial
+async fn read_level(client: &Client, id: &str) -> Result<Option<f64>, TestError> {
+    // ask for this one partition
+    let response = answer_of(client, DialGet::new(vec![id.to_owned()])).await?;
+    // an empty get is no row
+    let Some(rows) = response.access::<Dial>()? else {
+        return Ok(None);
+    };
+    Ok(rows.first().map(|archived| Dial::deserialize(archived).expect("a dial deserializes").level))
 }

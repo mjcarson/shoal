@@ -55,7 +55,8 @@ An integer is any an `i128` or a `u128` holds since [F183](../features/shql-wide
 one past every type as `it is larger than any integer type holds`.
 
 A float may be `inf`, `-inf` or `NaN` since [F184](../features/shql-nonfinite-floats.md), and a field that is no float refuses each naming its type. **A `NaN` equals nothing**, itself
-included, so `WHERE score = NaN` matches no row and an `IF` on one never holds.
+included, so `WHERE score = NaN` matches no row ~~and an `IF` on one never holds~~. An `IF` is met by a field that holds any `NaN`, since
+[F185](../features/conditions-on-a-nan.md).
 
 Identifiers follow the same rules Rust does, which is to say
 [UAX #31](https://www.unicode.org/reports/tr31/): an `XID_Start` character or an underscore,
@@ -243,7 +244,8 @@ literal := value | "[" [literal {"," literal}] "]" | "{" [string ":" literal {",
 - ~~**There is no `IF`.**~~ **An `IF` holds a write to its row** since [F173](../features/shql-conditions.md). An
   update's or a delete's names ~~filter fields alone~~ any field that is not of the key, each with `=`, and a row that is
   missing or holds another value refuses the write. A cluster takes one of filter fields alone from wire 7, and one that
-  names any other field from wire 28 ([F174](../features/conditions-on-any-field.md)).
+  names any other field from wire 28 ([F174](../features/conditions-on-any-field.md)). One that names a `NaN` in any field
+  it takes from wire 35 ([F185](../features/conditions-on-a-nan.md)).
 
 ## `SHOW`
 

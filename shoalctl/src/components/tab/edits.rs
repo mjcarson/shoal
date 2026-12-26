@@ -249,8 +249,7 @@ pub struct EditedRow {
     pub key: Vec<WriteField>,
     /// Its filter fields as they were shown, which an edit and a delete are both conditional on
     ///
-    /// What else each is held to is its own: an edit the fields it sets, and a delete every other one shown. One that
-    /// holds a `NaN` is left out, since a `NaN` equals nothing and a write held to one is always refused.
+    /// What else each is held to is its own: an edit the fields it sets, and a delete every other one shown.
     pub condition: Vec<WriteField>,
 }
 
@@ -277,11 +276,7 @@ impl EditedRow {
             number,
             table: table.to_owned(),
             key: key.into_iter().map(read).collect::<Result<_, _>>()?,
-            condition: filters
-                .into_iter()
-                .map(read)
-                .filter(|field| !field.as_ref().is_ok_and(|field| field.value.holds_nan()))
-                .collect::<Result<_, _>>()?,
+            condition: filters.into_iter().map(read).collect::<Result<_, _>>()?,
         })
     }
 
@@ -503,8 +498,8 @@ impl Edits {
     /// The `UPDATE` of each edited row, in the order the rows were first edited, held to its row's filter fields and to
     /// the value each field it sets was shown holding
     ///
-    /// A field whose shown value could not be read or holds a `NaN`, which equals nothing, is set without being held to anything: its update's `SET` names it
-    /// and its `IF` does not, which is how the preview tells it.
+    /// A field whose shown value could not be read is set without being held to anything: its update's `SET` names it and its
+    /// `IF` does not, which is how the preview tells it.
     #[must_use]
     pub fn updates(&self) -> Vec<(EditedRow, ParsedWrite)> {
         let mut updates: Vec<(EditedRow, ParsedUpdate)> = Vec::new();
@@ -525,7 +520,7 @@ impl Edits {
             };
             let update = &mut updates[at].1;
             // hold the field to what it was shown holding, once, whether it is a filter field already or edited twice
-            if let Some(shown) = edit.shown.as_ref().filter(|shown| !shown.holds_nan())
+            if let Some(shown) = edit.shown.as_ref()
                 && update.condition.iter().all(|field| field.name != edit.set.name)
             {
                 update.condition.push(WriteField::new(edit.set.name.as_str(), shown.clone()));
@@ -732,10 +727,10 @@ mod tests {
         assert_eq!(read("Infinity", make_validator::<f64>()), None);
     }
 
-    /// No write is held to a `NaN`, which equals nothing, while an infinity is held to as any value is, and a `NaN` typed over
-    /// a `NaN` is no edit (F184)
+    /// An edit and a delete are held to a `NaN` as to any value (F185), in a filter field and in the one that is edited, and
+    /// a `NaN` typed over a `NaN` is no edit (F184)
     #[test]
-    fn no_write_is_held_to_a_nan() {
+    fn a_write_is_held_to_a_nan() {
         let float: TypeValidator = make_validator::<f64>();
         let row = |low| EditedRow::read(1, "Gauge", [("id", "1", None)], [("low", low, Some(float))]).expect("a row that reads");
         let info = ColumnInfo::of::<f64>("high", &[]);
@@ -749,8 +744,8 @@ mod tests {
             edits.updates().iter().map(|(_, update)| update.to_string()).collect::<Vec<_>>()
         };
         assert_eq!(sent("-inf", f64::INFINITY, "1.5"), ["UPDATE Gauge SET high = 1.5 WHERE id = 1 IF low = -inf AND high = inf"]);
-        assert_eq!(sent("NaN", f64::NAN, "-inf"), ["UPDATE Gauge SET high = -inf WHERE id = 1"]);
+        assert_eq!(sent("NaN", f64::NAN, "-inf"), ["UPDATE Gauge SET high = -inf WHERE id = 1 IF low = NaN AND high = NaN"]);
         assert!(sent("1.0", f64::NAN, "nan").is_empty() && sent("1.0", f64::INFINITY, "Infinity").is_empty());
-        assert_eq!(row("NaN").delete(Vec::new()).to_string(), "DELETE FROM Gauge WHERE id = 1");
+        assert_eq!(row("NaN").delete(Vec::new()).to_string(), "DELETE FROM Gauge WHERE id = 1 IF low = NaN");
     }
 }

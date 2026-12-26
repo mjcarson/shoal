@@ -1,5 +1,6 @@
 //! Rows holding an infinity or a `NaN`, copied, edited, deleted, exported and imported in shoalctl over a node
-//! ([F184](../../../docs/src/features/shql-nonfinite-floats.md))
+//! ([F184](../../../docs/src/features/shql-nonfinite-floats.md)), and held to a `NaN` one holds
+//! ([F185](../../../docs/src/features/conditions-on-a-nan.md))
 //!
 //! What a literal, a cell and a file's value are read as is tested with no engine in `shoal-proto`'s and shoalctl's own
 //! tests. This is the same rows as a node archives, compares and prints them.
@@ -10,17 +11,25 @@ use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::client::Shoal;
-use shoal::server::conf::{Conf, DefaultStorageSettings, Networking, Resources, Storage};
+use shoal::server::conf::{Cluster, Conf, DefaultStorageSettings, Networking, Resources, Storage};
+use shoal::server::{AdminKind, AdminRequest};
+use shoal::shared::protocol::admin::AdminOutcome;
+use shoal::shared::protocol::{HELD_WIRE_VERSION, NAN_HELD_WIRE_VERSION};
+use shoal::shared::queries::parser::ParsedWrite;
 use shoal::storage::fs::conf::{FileSystemLatencyWriterConf, FileSystemTableConf, FileSystemThroughputWriterConf};
+use shoal::traits::QuerySupport;
 use shoal::{FileSystem, PersistentUnsortedTable, ShoalPool, ShoalUnsortedTable};
 use shoalctl::app::App;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 /// How long the node's start and each answer is waited for
 const PATIENCE: Duration = Duration::from_secs(60);
+
+/// The peer and control ports of the cluster of one, under 32768
+const CLUSTER_PORTS: (u16, u16) = (24_825, 24_826);
 
 /// Every field of a gauge, in the order it holds them
 const FIELDS: [&str; 5] = ["id", "low", "high", "last", "readings"];
@@ -270,10 +279,9 @@ fn a_row_holding_an_infinity_is_copied_and_its_delete_held_to_it() {
     });
 }
 
-/// A row holding a `NaN` is edited and deleted with the `NaN` left out of what each is held to, which the preview says, since
-/// a write held to one never lands (F184)
+/// A row holding a `NaN` is edited and deleted held to it, in the field that is edited, a filter field and a list (F185)
 #[test]
-fn a_row_holding_a_nan_is_still_edited_and_deleted() {
+fn a_row_holding_a_nan_is_edited_and_deleted_held_to_it() {
     over_a_node(async |addr, _| {
         let mut screen = Screen::over(addr).await;
         screen.write("INSERT INTO Gauge (id, low, high, last, readings) VALUES (1, NaN, nan, inf, [NaN])", "inserted one row into Gauge").await;
@@ -287,19 +295,133 @@ fn a_row_holding_a_nan_is_still_edited_and_deleted() {
         screen.keys("-inf");
         screen.press(KeyCode::Enter);
         screen.press(KeyCode::Char('w'));
-        assert_eq!(screen.previewed(), ["UPDATE Gauge SET high = -inf WHERE id = 1"]);
+        assert_eq!(screen.previewed(), ["UPDATE Gauge SET high = -inf WHERE id = 1 IF low = NaN AND high = NaN"]);
         let shown = screen.drawn();
-        assert!(shown.contains("high was shown holding could not be read, or is a NaN"), "{shown}");
+        assert!(!shown.contains("could not be read"), "{shown}");
         screen.send("updated 1 row").await;
         assert_eq!(screen.read(1).await[2], "-inf");
-        // what is a NaN still is named as what the delete is not held to
+        // the delete is held to every field, those that are a NaN still among them
         screen.press(KeyCode::Char('d'));
-        assert_eq!(screen.previewed(), ["DELETE FROM Gauge WHERE id = 1 IF high = -inf AND last = inf"]);
+        assert_eq!(screen.previewed(), ["DELETE FROM Gauge WHERE id = 1 IF low = NaN AND high = -inf AND last = inf AND readings = [NaN]"]);
         let shown = screen.drawn();
-        assert!(shown.contains("a change to low and readings since is lost"), "{shown}");
+        assert!(shown.contains("refused if any field of its row has changed since it was shown"), "{shown}");
         screen.send("deleted 1 row").await;
         assert!(screen.read(1).await.is_empty());
     });
+}
+
+/// A row whose `NaN` another client changed since it was shown is neither deleted nor written over, and is deleted once it
+/// has been read again (F185)
+#[test]
+fn a_row_whose_nan_was_changed_since_is_not_deleted() {
+    over_a_node(async |addr, _| {
+        let mut screen = Screen::over(addr).await;
+        screen.write("INSERT INTO Gauge (id, low, high, last, readings) VALUES (1, 0.5, NaN, null, [])", "inserted one row into Gauge").await;
+        assert_eq!(screen.read(1).await[1..], ["0.5", "NaN", "None", "[]"]);
+        // the field that was a NaN is given a number, held to the NaN as it was
+        let mut other = Screen::over(addr).await;
+        other.write("UPDATE Gauge SET high = 9.5 WHERE id = 1 IF high = NaN", "updated one row of Gauge").await;
+        screen.press(KeyCode::Char('d'));
+        assert_eq!(screen.previewed(), ["DELETE FROM Gauge WHERE id = 1 IF low = 0.5 AND high = NaN AND last = null AND readings = []"]);
+        screen.send("RowMismatch").await;
+        // the row stays as the other client left it
+        assert_eq!(screen.read(1).await[2], "9.5");
+        screen.press(KeyCode::Char('d'));
+        screen.send("deleted 1 row").await;
+        assert!(screen.read(1).await.is_empty());
+    });
+}
+
+/// Ask a cluster node for an admin change until it is applied
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `kind` - The change
+fn admin(pool: &ShoalPool<GaugeDb>, kind: AdminKind) {
+    let op = shoal::uuid::Uuid::new_v4();
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let version = pool.topology().expect("a topology").version;
+        let request = AdminRequest { op, expected_version: version, kind: kind.clone() };
+        match pool.admin(request).expect("an admin answer").outcome {
+            Ok(AdminOutcome::Applied { .. } | AdminOutcome::Repeated { .. }) => return,
+            other => {
+                assert!(Instant::now() < deadline, "{kind:?} was never applied: {other:?}");
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+    }
+}
+
+/// Activate a wire version on a cluster of one, and wait until its map says so
+///
+/// # Arguments
+///
+/// * `pool` - The node
+/// * `wire` - The version
+fn activate(pool: &ShoalPool<GaugeDb>, wire: u8) {
+    admin(pool, AdminKind::Activate { wire });
+    let deadline = Instant::now() + PATIENCE;
+    while pool.map().expect("a map").activated_wire < wire {
+        assert!(Instant::now() < deadline, "wire {wire} was never activated");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// A cluster below wire 35 refuses a write held to a `NaN` by that number and proposes nothing, while one held to any other
+/// value lands, and takes it once the wire is activated (F185)
+#[test]
+fn a_write_held_to_a_nan_is_refused_below_wire_35() {
+    // a directory on a real filesystem, since direct IO is off on a tmpfs
+    let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("a directory for the node");
+    let cluster = Cluster::default()
+        .bootstrap(true)
+        .control_core(0)
+        .control_core_shared(true)
+        .replication_factor(1)
+        .port(CLUSTER_PORTS.0)
+        .control_port(CLUSTER_PORTS.1);
+    let mut pool = ShoalPool::<GaugeDb>::start(conf(&dir).cluster(cluster)).expect("the node started");
+    let addr = pool.ready(PATIENCE).expect("the node is ready").to_string();
+    admin(&pool, AdminKind::Initialize { nodes: vec![pool.identity().node] });
+    // the wire a condition on any field needs, and no later one
+    activate(&pool, HELD_WIRE_VERSION);
+    let runtime = tokio::runtime::Runtime::new().expect("a runtime for the UI");
+    runtime.block_on(async {
+        let shoal = Shoal::<GaugeDbClient>::new(&addr).await.expect("failed to connect");
+        let bind = |statement: &str| {
+            GaugeDbClient::bind_write(&ParsedWrite::new(statement).expect("a write")).expect("the write binds")
+        };
+        // a cluster's node admits no write until its map places its tablets
+        let deadline = Instant::now() + PATIENCE;
+        while let Err(error) = shoal.send_one(bind("INSERT INTO Gauge (id, low, high, last, readings) VALUES (1, NaN, 2.0, null, [])")).await {
+            assert!(Instant::now() < deadline, "the row was never taken: {error:?}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        // refused by name, in the UI's delete and in a statement, and nothing is changed
+        let mut screen = Screen::over(&addr).await;
+        screen.read(1).await;
+        screen.press(KeyCode::Char('d'));
+        assert_eq!(screen.previewed(), ["DELETE FROM Gauge WHERE id = 1 IF low = NaN AND high = 2.0 AND last = null AND readings = []"]);
+        screen.send("a write held to a NaN needs wire version 35 activated, and this cluster has activated 28").await;
+        let held = "UPDATE Gauge SET high = 3.0 WHERE id = 1 IF low = NaN";
+        let refused = shoal.send_one(bind(held)).await.err().map(|error| format!("{error:?}")).unwrap_or_default();
+        assert!(refused.contains("needs wire version 35 activated"), "{refused}");
+        assert_eq!(screen.read(1).await[2], "2.0");
+        // one held to a field that is no filter, and no NaN, needs no more than it did
+        shoal.send_one(bind("UPDATE Gauge SET high = 2.5 WHERE id = 1 IF high = 2.0")).await.expect("it lands at wire 28");
+        // past the wire it lands, and a stale one is refused by the row
+        tokio::task::block_in_place(|| activate(&pool, NAN_HELD_WIRE_VERSION));
+        shoal.send_one(bind(held)).await.expect("it lands at wire 35");
+        assert_eq!(screen.read(1).await[2], "3.0");
+        let stale = shoal.send_one(bind("DELETE FROM Gauge WHERE id = 1 IF high = NaN")).await;
+        assert!(format!("{:?}", stale.err()).contains("RowMismatch"));
+        assert_eq!(screen.read(1).await[2], "3.0");
+    });
+    // the client goes before its node does
+    drop(runtime);
+    pool.exit().expect("the node stopped");
 }
 
 /// A row holding each float JSON has no number for is exported in every format and imported back as it was (F184)

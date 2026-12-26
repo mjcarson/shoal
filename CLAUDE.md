@@ -531,6 +531,7 @@ standalone node always has it.
 | | | 32 | an aggregate by several fields (F178) |
 | | | 33 | a partition's totals (F179) |
 | | | 34 | whether a field has a value (F180) |
+| | | 35 | a write held to a `NaN` (F185) |
 
 ### Wire protocol
 

@@ -847,6 +847,11 @@ go through `shoal`.**
   disk judge alike. **A variant appended to `WriteCondition` is boxed**, so no earlier query or intent moves a byte
   (`a_filterless_tables_conditions_archive_to_frozen_bytes`). SHQL binds an `IF` of filter fields alone to `Matches`,
   which wire 7 takes. Wire 28
+- Since [F185](docs/src/features/conditions-on-a-nan.md) `if_holds` makes `WriteCondition::HoldsSame` of values with a `NaN` in
+  them (`names_nan`), which any `NaN` in its place holds: **a cluster proposes one only once wire 35 is activated**
+  (`NAN_HELD_WIRE_VERSION`). Judged by `is_held_same` and `is_held_same_archived`, through `HeldProbe`, which asks a field's
+  `HeldField` and otherwise its `==`. **What a logged condition answers never changes**: `is_held` stays `==`, `HeldField`'s impls
+  stay as they are, and a new judgement is a new variant behind a wire of its own. Wire 35
 - Since [O203](docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot) a sorted
   partition's chain keeps the live rows of its base and pieces (`ChainEntry::rows`), logged as a boxed
   `MapIntent::Counted` and paged in a counted slot, 32 bytes, its page's format word 1: **a cluster counts a chain only
