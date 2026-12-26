@@ -7,7 +7,7 @@ use crossterm::event::{
     Event, EventStream, KeyEvent, KeyEventKind, MouseButton, MouseEventKind,
 };
 use futures::StreamExt;
-use kanal::{AsyncReceiver, AsyncSender};
+use kanal::AsyncSender;
 use ratatui::backend::Backend;
 use ratatui::layout::{Direction, Position, Rect};
 use ratatui::{DefaultTerminal, Frame, Terminal};
@@ -17,6 +17,7 @@ use shoal::client::{Errors, ListedObject, Shoal, ShoalResponse};
 use shoal::shared::protocol::error::ErrorCode;
 use shoal::shared::queries::parser;
 use shoal::traits::QuerySupport;
+use shoal_channel::KeptReceiver;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -217,8 +218,8 @@ pub struct App<S: QuerySupport + Send + Sync> {
     following: Option<Following>,
     /// A channel to send App events over
     app_tx: AsyncSender<AppEvent<S>>,
-    /// A channel to receive App events over
-    app_rx: AsyncReceiver<AppEvent<S>>,
+    /// A channel to receive App events over, whose receive in progress outlives a step that is given up
+    app_rx: KeptReceiver<AppEvent<S>>,
     /// The current mode of the application
     pub mode: Mode,
     /// The state for all tabs
@@ -421,7 +422,7 @@ where
             session,
             pinning: None,
             app_tx,
-            app_rx,
+            app_rx: KeptReceiver::new(app_rx),
             mode: Mode::Normal,
             tabs,
             query_area: None,
@@ -3721,12 +3722,15 @@ where
 
     /// Wait for one event, handle it and draw, returning whether there may be another
     ///
+    /// One given up while it waits for the event loses nothing: the next has it. One given up while an editor has the terminal
+    /// leaves the terminal and the query with the editor.
+    ///
     /// # Arguments
     ///
     /// * `terminal` - The terminal to draw on
     pub async fn step<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<bool, B::Error> {
         // with the channel closed there is nothing more to handle
-        let Ok(event) = self.app_rx.recv().await else {
+        let Ok(event) = self.app_rx.next().await else {
             return Ok(false);
         };
         // time that passes changes nothing that is kept

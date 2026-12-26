@@ -20,7 +20,9 @@ use shoal::shared::protocol::{self, Flags, Header, MessageType};
 use shoal::traits::QuerySupport;
 use shoalctl::app::{App, QueryResult};
 use shoalctl::components::{Folded, FoldedSlot, Grid, ScanRead};
+use std::pin::pin;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Waker};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -563,6 +565,28 @@ async fn an_idle_ui_is_sent_no_tick() {
         screen.contains("Alien") && screen.contains("1 row, then cancelled"),
         "{screen}"
     );
+}
+
+/// A step given up as an event reaches it loses nothing, and the next one handles the event
+#[tokio::test(flavor = "multi_thread")]
+async fn a_step_given_up_loses_no_event() {
+    let (mut app, _sent) = holding().await;
+    let mut terminal = terminal();
+    let events = app.events();
+    {
+        // the step waits, as one under a timeout does before its time is up
+        let mut step = pin!(app.step(&mut terminal));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(step.as_mut().poll(&mut cx).is_pending());
+        // a key is handed straight to its receive, and then the step is given up
+        let key = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+        let typed = shoalctl::AppEvent::Terminal(Event::Key(key));
+        events.send(typed).await.expect("the loop is gone");
+    }
+    // the next step has the key
+    let stepped = tokio::time::timeout(PATIENCE, app.step(&mut terminal)).await;
+    stepped.expect("the key was lost with the step given up").expect("failed to draw");
+    assert_eq!(app.tabs.tabs[0].query, "x");
 }
 
 /// The cancel key does nothing where nothing runs, and closes an open menu before it cancels

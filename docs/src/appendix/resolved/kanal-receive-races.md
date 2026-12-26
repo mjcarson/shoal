@@ -94,6 +94,15 @@ the workspace and fails on either of two shapes:
 
 Run against copies of the unfixed files, it names all of them.
 
+### shoalctl's loop
+
+**Since 2026-12-26 shoalctl's loop keeps its receive too.** `App::step` awaited a bare `.recv()`, which the UI's own loop
+never gives up. Its tests did: nine of its test files put a `timeout` around a step and went on with the UI, and lost the event
+that came just then ([Tests That Fail Under Load](../flaky-tests.md#left-the-page)). The guard names none of it, since it reads
+a race's own text, and there the receive is a call away. `App` holds a `KeptReceiver` now, so a step may be given up while it
+waits for an event. With a wait given up every 200 µs, `a_run_waits_for_a_selection` failed 14 runs of 40 before and none of 40
+after.
+
 ## Alternatives rejected
 
 - **`select_biased!` with the receive first.** Bias decides which ready branch wins, but a timer
@@ -115,6 +124,8 @@ Run against copies of the unfixed files, it names all of them.
 - **Never race a bare kanal receive.** That means no `select!`, no `timeout` and no `race`
   around a `.recv()` future, anywhere, tests included. Race a `KeptReceiver`'s `next`. The guard
   test fails otherwise.
+- **The guard sees a race and its receive only where one text holds both.** A function that awaits a bare `.recv()` can be
+  raced by whoever calls it, so one that anything may give up keeps its receive, as shoalctl's `App::step` does.
 - **A tokio receive may be raced, through a function whose parameter names tokio's receiver.** The guard goes by the name
   `.recv()` and cannot tell whose it is ([Resolved #509](import-receive-guard.md)). The type keeps the function to tokio's.
 - **A `KeptReceiver` must outlive every race it takes part in**, or the value in its pending
@@ -144,6 +155,7 @@ Run against copies of the unfixed files, it names all of them.
 | `shoal-channel`: `try_next_takes_what_is_queued_and_reports_a_close` | `try_next` stops taking queued values, or hides a closed channel |
 | `shoal-channel`: `no_bare_kanal_receive_is_raced` | Any bare receive raced anywhere in the workspace, including the fifteen this fixed |
 | `shoal-channel`: `the_scan_finds_each_shape` | The scan stops recognising a race, and the guard above passes vacuously |
+| `shoalctl`, `cancel.rs`: `a_step_given_up_loses_no_event` | A key handed to a step that is then given up is lost, and the next step waits for good |
 | `persistent_unsorted_table` and `persistent_sorted_table`: `a_compaction_that_meets_an_unreadable_archive_is_tried_again` | The job loss this item was filed on, at the rate the suite meets it |
 
 ## Related
