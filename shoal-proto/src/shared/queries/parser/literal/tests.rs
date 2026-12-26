@@ -4,25 +4,25 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
 
 use serde::de::DeserializeOwned;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::Literal;
 
 /// A struct of one unnamed field
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Meters(u64);
 
 /// A struct of two unnamed fields
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Pair(u8, String);
 
 /// A struct of nothing
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Nothing;
 
 /// A struct of named fields, one of which may be left out
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 struct Place {
     /// A field that has to be there
     name: String,
@@ -31,7 +31,7 @@ struct Place {
 }
 
 /// A struct that takes no field but its own
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Strict {
     /// Its only field
@@ -39,7 +39,7 @@ struct Strict {
 }
 
 /// An enum with a variant of each kind
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 enum Shape {
     /// One of nothing
     Point,
@@ -55,7 +55,7 @@ enum Shape {
 }
 
 /// An enum told by what it holds alone
-#[derive(Debug, PartialEq, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 enum Either {
     /// A number
@@ -185,6 +185,54 @@ fn a_literal_is_read_as_its_json_is() {
     reads_as_json_does::<Strict>();
     reads_as_json_does::<Shape>();
     reads_as_json_does::<Either>();
+}
+
+/// Hold the literal of a value to what serde_json makes of it, and to being read back as the value
+fn writes_as_json_does<T: Serialize + DeserializeOwned + PartialEq + Debug>(value: &T) {
+    let literal = Literal::of(value).expect("a value that is written");
+    assert_eq!(literal, Literal::from(serde_json::to_value(value).expect("a value JSON holds")), "{value:?}");
+    assert_eq!(literal.read::<T>().expect("a value of its type"), *value);
+}
+
+/// The literal of a value says what its JSON does, and reads back as it
+/// ([F186](../../../../../../docs/src/features/typed-grid-values.md))
+#[test]
+fn a_literal_of_a_value_is_its_json() {
+    // every scalar
+    writes_as_json_does(&(1u8, -1i16, 0.5f64, true, 'c', "it's".to_owned()));
+    writes_as_json_does(&(u64::MAX, i64::MIN, None::<u8>, Some(1u32), ()));
+    writes_as_json_does(&uuid::Uuid::from_u128(7));
+    // what holds others
+    writes_as_json_does(&vec![Some(vec![1u8]), None]);
+    writes_as_json_does(&BTreeMap::from([(1u8, 'a'), (20, 'b')]));
+    writes_as_json_does(&BTreeMap::from([(true, 1u8), (false, 0)]));
+    writes_as_json_does(&BTreeMap::from([('k', 1u8)]));
+    writes_as_json_does(&BTreeMap::from([(Shape::Point, 1u32)]));
+    // and what a program declares
+    writes_as_json_does(&Meters(3));
+    writes_as_json_does(&Pair(1, "a".to_owned()));
+    writes_as_json_does(&Nothing);
+    writes_as_json_does(&Place { name: "Ararat".to_owned(), height: Some(5137.5) });
+    writes_as_json_does(&vec![Shape::Point, Shape::Circle(3), Shape::Box(1, 2), Shape::Named { side: 4 }]);
+    writes_as_json_does(&vec![Either::Number(1), Either::Text("a".to_owned())]);
+}
+
+/// A value JSON has no number for keeps it in its literal, and a short float its digits (F186)
+#[test]
+fn a_literal_of_a_value_keeps_its_numbers() {
+    assert_eq!(Literal::of(&[u128::MAX]).unwrap(), Literal::List(vec![Literal::from(u128::MAX)]));
+    let nan = Literal::of(&(f64::NAN, Some(f32::NEG_INFINITY))).unwrap();
+    assert_eq!(nan, Literal::List(vec![Literal::from(f64::NAN), Literal::from(f64::NEG_INFINITY)]));
+    assert_eq!(Literal::of(&BTreeMap::from([(u128::MAX, 1u8)])).unwrap().to_json(), format!("{{\"{}\":1}}", u128::MAX));
+    // the digits a float of 32 bits is shown by, and it is still that float
+    for float in [0.1f32, f32::MIN_POSITIVE, f32::MAX, 16_777_216.0, -0.0] {
+        let literal = Literal::of(&float).unwrap();
+        assert_eq!(literal.read::<f32>().unwrap().to_bits(), float.to_bits());
+    }
+    assert_eq!(Literal::of(&0.1f32).unwrap(), Literal::from(0.1f64));
+    // a key that no string says is refused, and never made into one that is read as another
+    assert!(Literal::of(&BTreeMap::from([(vec![1u8], 1u8)])).is_err());
+    assert!(Literal::of(&BTreeMap::from([(None::<u8>, 1u8)])).is_err());
 }
 
 /// An integer past 64 bits is read by every type that holds it, wherever it is

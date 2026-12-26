@@ -884,6 +884,27 @@ pub fn parse_literal(text: &str) -> Result<Literal, ShqlParseError> {
     }
 }
 
+/// Parse the list or the map that a read's value is, answering with it and what is left after it
+///
+/// # Arguments
+///
+/// * `input` - What is left of the statement, at the opening bracket
+/// * `original` - The whole statement
+/// * `what` - What the literal is for, named in any error
+///
+/// # Errors
+///
+/// One that is malformed or nests past [`LITERAL_NESTING_CAP`], pointing at where it went wrong.
+pub(super) fn nested_literal<'a>(
+    input: &'a str,
+    original: &'a str,
+    what: &str,
+) -> Result<(Literal, &'a str), ShqlParseError> {
+    let mut reader = Reader { original, input };
+    let value = reader.literal(what, 0)?;
+    Ok((value, reader.input))
+}
+
 /// Print a value as the literal [`parse_literal`] reads back as it
 ///
 /// # Arguments

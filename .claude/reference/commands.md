@@ -2491,6 +2491,12 @@ cargo test -p shoal-proto --features shql-complete,chrono --lib nonfinite
 cargo test -p shoal-client-check --test nonfinite_floats
 cargo test -p shoalctl --lib nonfinite
 cargo test -p tmdb-dataset --test shoalctl_nonfinite_floats
+# a row's fields shown as what reads back (F186): each type's text and literal, a read's `WHERE` over lists and maps, a struct
+# shown and named with no engine, and a row keyed by one edited, copied, opened and deleted from the grid on a standalone node
+cargo test -p shoal-proto --features shql-complete,chrono --lib parser::
+cargo test -p shoal-client-check --test typed_values
+cargo test -p shoalctl --test drill --test diagnosis
+cargo test -p tmdb-dataset --test shoalctl_typed_values
 # a bucket browsed as a tree of its paths (2026-12-23): the tree, its orders and its keys over posted pages; 10,000 objects in
 # 100 directories walked on a standalone node; and the UI opened by hand on such a node, gone with it
 cargo test -p shoalctl --test buckets

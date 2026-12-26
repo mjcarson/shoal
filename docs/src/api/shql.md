@@ -29,7 +29,9 @@ comparison := identifier ws ( "=" ws value
                             | range_op ws value )
 range_op   := ">=" | "<=" | ">" | "<"
 limit      := "LIMIT" ws1 digits
-value      := string | float | nonfinite | integer | boolean | null
+value      := string | float | nonfinite | integer | boolean | null | list | map
+list       := "[" ws [ value { ws "," ws value } ] ws "]"
+map        := "{" ws [ string ws ":" ws value { ws "," ws string ws ":" ws value } ] ws "}"
 string     := "'" { any character except "'" | "''" } "'"
 float      := ["-"|"+"] digits ( "." digits [exponent] | exponent )
 exponent   := ("e"|"E") ["-"|"+"] digits
@@ -57,6 +59,9 @@ one past every type as `it is larger than any integer type holds`.
 A float may be `inf`, `-inf` or `NaN` since [F184](../features/shql-nonfinite-floats.md), and a field that is no float refuses each naming its type. **A `NaN` equals nothing**, itself
 included, so `WHERE score = NaN` matches no row ~~and an `IF` on one never holds~~. An `IF` is met by a field that holds any `NaN`, since
 [F185](../features/conditions-on-a-nan.md).
+
+A list is `[1, 2]` and a map `{'k': 1}`, nested 32 deep at most, in a read's `WHERE` as in a write since [F186](../features/typed-grid-values.md). A struct is a map of its
+fields, a variant that holds something a map of its name, `{'Rated': 5}`, and a map's keys are quoted whatever their type: `{'7': 'Tram'}`.
 
 Identifiers follow the same rules Rust does, which is to say
 [UAX #31](https://www.unicode.org/reports/tr31/): an `XID_Start` character or an underscore,
@@ -231,14 +236,14 @@ delete  := "DELETE" "FROM" table "WHERE" key [held]
 key     := field "=" literal {"AND" field "=" literal}
 absent  := "IF" "NOT" "EXISTS"
 held    := "IF" field "=" literal {"AND" field "=" literal}
-literal := value | "[" [literal {"," literal}] "]" | "{" [string ":" literal {"," string ":" literal}] "}"
+literal := value
 ```
 
 - **An `INSERT` names every field that is not optional**, and replaces a row with the same key unless it ends with
   `IF NOT EXISTS`.
 - **`SET` names update fields alone**, and a `WHERE` the whole key with `=`: every partition field, and a sorted
   table's sort fields. A field of another role, and a key lacking one, are refused by name.
-- **Lists and maps are literals in a write alone**, nested 32 deep at most.
+- ~~**Lists and maps are literals in a write alone**~~, nested 32 deep at most. A read's `WHERE` takes them since [F186](../features/typed-grid-values.md).
 - **They are parsed by `QuerySupport::parse_write`**, never by `parse`, which still takes a `SELECT` alone. The
   statement (`ParsedWrite`) is bound by the generated `bind_write`, and one can be built with no text.
 - ~~**There is no `IF`.**~~ **An `IF` holds a write to its row** since [F173](../features/shql-conditions.md). An

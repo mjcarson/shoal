@@ -18,7 +18,9 @@
 //!                             | "IS" ws1 [ "NOT" ws1 ] "NULL" )
 //! range_op   := ">=" | "<=" | ">" | "<"
 //! limit      := "LIMIT" ws1 digits
-//! value      := string | float | integer | nonfinite | boolean | null
+//! value      := string | float | integer | nonfinite | boolean | null | list | map
+//! list       := "[" ws [ value { ws "," ws value } ] ws "]"
+//! map        := "{" ws [ string ws ":" ws value { ws "," ws string ws ":" ws value } ] ws "}"
 //! string     := "'" { any character except "'" | "''" } "'"
 //! float      := ["-" | "+"] digits ( "." digits [exponent] | exponent )
 //! exponent   := ("e" | "E") ["-" | "+"] digits
@@ -198,6 +200,7 @@ use crate::shared::groups::MAX_GROUP_FIELDS;
 use crate::shared::traits::TableSchemaSupport;
 
 mod complete;
+mod debug;
 mod fix;
 #[cfg(feature = "shql-complete")]
 mod hint;
@@ -211,6 +214,7 @@ mod write;
 mod tests;
 
 pub use complete::{analyze, CompletionContext, Expecting, ExpectingScan, ExpectingShow, ExpectingWrite, OrderClause};
+pub use debug::{read_debug, read_typed, shown_value};
 pub use fix::{
     aggregated_field, nearest, offer_scan, refused_projection, refused_scan_table, rename, rename_column, rename_field, rename_table,
 };
@@ -1415,6 +1419,12 @@ fn where_value<'a>(
 ) -> Result<WhereValue, ShqlParseError> {
     // track the position before and after parsing the value
     let start = original.len() - input.len();
+    // a list or a map is read as a write reads one (F186)
+    if input.starts_with(['[', '{']) {
+        let (value, rest) = write::nested_literal(input, original, &format!("field '{field}'"))?;
+        *input = rest;
+        return Ok(WhereValue { value, start, end: original.len() - rest.len() });
+    }
     // a float written wrong is refused whole, before the integer it begins with is taken for it
     if let Some(refused) = RefusedNumber::read(input) {
         return Err(refused.refuse(&format!("field '{field}'"), start, original));
@@ -1423,7 +1433,8 @@ fn where_value<'a>(
     let literal = value.parse_next(input).map_err(|_| {
         ShqlParseError::at_position(
             format!(
-                "Expected a value for field '{}', which must be a quoted string, a number, a boolean, or null",
+                "Expected a value for field '{}', which must be a quoted string, a number, a boolean, null, a [list] or a \
+                 {{'map': of values}}",
                 field
             ),
             start,

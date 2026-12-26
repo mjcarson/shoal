@@ -1585,3 +1585,30 @@ fn a_null_test_that_says_too_little_or_too_much_is_refused() {
     let parsed = ParsedScan::new("SCAN T WHERE is IS NOT NULL AND null = 1").expect("it parses");
     assert_eq!([&parsed.conditions[0].field, &parsed.conditions[1].field], ["is", "null"]);
 }
+
+/// A read's `WHERE` takes a list and a map wherever it takes a value, as a write's does
+/// ([F186](../../../../../docs/src/features/typed-grid-values.md))
+#[test]
+fn a_where_takes_lists_and_maps() {
+    let query = "SELECT * FROM Movie WHERE at = {'x': 1, 'tags': ['a''b', null]} AND ids IN ([1, 2], []) AND span > [3] LIMIT 5";
+    let parsed = parse(query);
+    assert_eq!((parsed.conditions.len(), parsed.limit), (3, Some(5)));
+    let printed: Vec<String> = parsed.conditions.iter().flat_map(WhereClause::values).map(|found| literal(&found.value)).collect();
+    assert_eq!(printed[..3], ["{'tags': ['a''b', null], 'x': 1}", "[1, 2]", "[]"]);
+    // each is where it was written, whole
+    let spans: Vec<&str> = parsed.conditions.iter().flat_map(WhereClause::values).map(|found| &query[found.start..found.end]).collect();
+    assert_eq!(spans[..3], ["{'x': 1, 'tags': ['a''b', null]}", "[1, 2]", "[]"]);
+    let WhereConstraint::Range(range) = &parsed.conditions[2].constraint else { panic!("a comparison bounds a range") };
+    assert_eq!(range.lower.as_ref().map(|bound| literal(&bound.value.value)).as_deref(), Some("[3]"));
+    // one written wrong is refused where it goes wrong, by the field it is for
+    for (value, why) in [
+        ("[1", "in the list for field 'at'"),
+        ("{1: 2}", "Expected a quoted key in the map for field 'at'"),
+        ("[1e400]", "field 'at'"),
+    ] {
+        let error = parse_err(&format!("SELECT * FROM Movie WHERE at = {value}"));
+        assert!(error.contains(why), "{value}: {error}");
+    }
+    let deep = "[".repeat(LITERAL_NESTING_CAP + 1) + &"]".repeat(LITERAL_NESTING_CAP + 1);
+    assert!(parse_err(&format!("SELECT * FROM Movie WHERE at = {deep}")).contains("nests more than"));
+}

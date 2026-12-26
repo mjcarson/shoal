@@ -1,8 +1,9 @@
 //! The edits staged on a grid's rows: a value typed in its cell, and the `UPDATE`s they make
 //!
-//! Nothing here draws or sends anything. A grid holds its rows as the text they arrived as, which is rust's
-//! debug text, so what an edit is held to, its row's key and its filter fields, is read back out of that text by
-//! [`read_debug`]. **What it cannot read is refused and never guessed at**, since a key read wrong is another row.
+//! Nothing here draws or sends anything. A grid holds its rows as the text they arrived as, so what an edit is held to, its
+//! row's key and its filter fields, is read back out of that text by [`read_typed`]. Each value is written so that it reads
+//! back as itself or not at all ([F186](../../../../docs/src/features/typed-grid-values.md)). **What cannot be read is refused
+//! and never guessed at**, since a key read wrong is another row.
 //!
 //! An edit is held to the value it replaces beside its row's filter fields, so what another writer set in between is
 //! never written over unseen ([F174](../../../../docs/src/features/conditions-on-any-field.md)). A delete takes the whole
@@ -12,214 +13,13 @@
 //! scan's grid may let it go.
 
 use shoal::shared::queries::parser::{
-    self, ColumnInfo, LITERAL_NESTING_CAP, Literal, ParsedDelete, ParsedUpdate, ParsedWrite, TypeValidator, WriteField,
+    self, ColumnInfo, Literal, ParsedDelete, ParsedUpdate, ParsedWrite, TypeValidator, WriteField, read_typed,
 };
-use std::collections::BTreeMap;
 use std::time::Instant;
 use uuid::Uuid;
 
 use super::round::Round;
 use super::value::ValueEditor;
-
-/// What a bare `inf`, `-inf` or `NaN` of some debug text is read as
-///
-/// Rust writes a float that is not finite as it would a unit variant of that name, so only a field's type tells them apart.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Bare {
-    /// A word, as any other bare one is
-    Word,
-    /// The float it is the text of
-    Float,
-}
-
-/// Read a value back out of the debug text a row's field was shown as
-///
-/// Strings, numbers, booleans, options, lists, sets and maps keyed by strings are read as what they are, and a bare
-/// word or a time as its text. An infinity and a `NaN` are bare words here: [`read_typed`] tells them by a field's type.
-/// `None` is anything else, such as a struct, or a number a literal cannot hold.
-///
-/// # Arguments
-///
-/// * `text` - The debug text
-#[must_use]
-pub fn read_debug(text: &str) -> Option<Literal> {
-    read_as(text, Bare::Word)
-}
-
-/// Read a value of a field's type back out of the debug text it was shown as
-///
-/// An `inf`, a `-inf` and a `NaN` are floats where the type takes no word in their place
-/// ([F184](../../../../docs/src/features/shql-nonfinite-floats.md)). `None` is text no value can be read from, or whose value
-/// the type does not take.
-///
-/// # Arguments
-///
-/// * `text` - The debug text
-/// * `validator` - What judges a value of the type, without which a bare word stays one
-#[must_use]
-pub fn read_typed(text: &str, validator: Option<TypeValidator>) -> Option<Literal> {
-    let Some(judge) = validator else { return read_debug(text) };
-    [Bare::Word, Bare::Float].into_iter().filter_map(|bare| read_as(text, bare)).find(|value| judge(value).is_ok())
-}
-
-/// Read a value back out of debug text, a float that is not finite as it is said to be
-///
-/// # Arguments
-///
-/// * `text` - The debug text
-/// * `bare` - What such a float is read as
-fn read_as(text: &str, bare: Bare) -> Option<Literal> {
-    let mut rest = text;
-    let value = debug_value(&mut rest, 0, bare)?;
-    // text that goes on past a value is of something this does not know
-    rest.is_empty().then_some(value)
-}
-
-/// Read one value off the front of some debug text
-///
-/// # Arguments
-///
-/// * `rest` - The text left to read
-/// * `depth` - How many lists and maps this value is inside
-/// * `bare` - What a float that is not finite is read as
-fn debug_value(rest: &mut &str, depth: usize, bare: Bare) -> Option<Literal> {
-    // held to what a literal may nest, since this calls itself for each
-    if depth > LITERAL_NESTING_CAP {
-        return None;
-    }
-    if rest.starts_with('"') {
-        return debug_string(rest).map(Literal::String);
-    }
-    // an option is the value in it
-    if let Some(inner) = rest.strip_prefix("Some(") {
-        *rest = inner;
-        let value = debug_value(rest, depth + 1, bare)?;
-        *rest = rest.strip_prefix(')')?;
-        return Some(value);
-    }
-    if let Some(inner) = rest.strip_prefix('[') {
-        *rest = inner;
-        return debug_items(rest, ']', depth, bare);
-    }
-    if let Some(inner) = rest.strip_prefix('{') {
-        *rest = inner;
-        return debug_items(rest, '}', depth, bare);
-    }
-    // anything else runs to where a list, a map or an option goes on
-    let end = rest
-        .find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '+' | '.' | ':')))
-        .unwrap_or(rest.len());
-    let (word, after) = rest.split_at(end);
-    *rest = after;
-    debug_word(word, bare)
-}
-
-/// Read what a bare word of debug text is
-///
-/// # Arguments
-///
-/// * `word` - The word
-/// * `bare` - What a float that is not finite is read as
-fn debug_word(word: &str, bare: Bare) -> Option<Literal> {
-    match word {
-        "" => return None,
-        "None" => return Some(Literal::Null),
-        "true" => return Some(Literal::Bool(true)),
-        "false" => return Some(Literal::Bool(false)),
-        // as rust writes each, and never as SHQL may also spell it
-        "inf" | "-inf" | "NaN" if bare == Bare::Float => return parser::nonfinite(word).map(Literal::Float),
-        _ => {}
-    }
-    // a whole number is held exactly or not at all
-    let digits = word.strip_prefix('-').unwrap_or(word);
-    if digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return word
-            .parse::<i128>()
-            .map(Literal::from)
-            .or_else(|_| word.parse::<u128>().map(Literal::from))
-            .ok();
-    }
-    // a float starts as a number does, so a word that reads as one, such as `inf`, stays a word
-    if digits.starts_with(|c: char| c.is_ascii_digit())
-        && let Ok(float) = word.parse::<f64>()
-    {
-        return float.is_finite().then(|| Literal::from(float));
-    }
-    // a unit variant, a time or an id is written as its text
-    Some(Literal::String(word.to_owned()))
-}
-
-/// Read the items of a list, a set or a map, past its opening bracket and through its closing one
-///
-/// # Arguments
-///
-/// * `rest` - The text left to read
-/// * `close` - The closing bracket
-/// * `depth` - How many lists and maps it is inside
-/// * `bare` - What a float that is not finite is read as
-fn debug_items(rest: &mut &str, close: char, depth: usize, bare: Bare) -> Option<Literal> {
-    let mut items = Vec::new();
-    let mut entries = BTreeMap::new();
-    // an empty one is told by its brackets alone
-    if let Some(after) = rest.strip_prefix(close) {
-        *rest = after;
-        return Some(if close == '}' { Literal::Map(entries) } else { Literal::List(items) });
-    }
-    loop {
-        let item = debug_value(rest, depth + 1, bare)?;
-        // only a map's items have a value after a colon, and a literal's keys are strings
-        if close == '}' && let Some(after) = rest.strip_prefix(": ") {
-            *rest = after;
-            let Literal::String(key) = item else { return None };
-            entries.insert(key, debug_value(rest, depth + 1, bare)?);
-        } else {
-            items.push(item);
-        }
-        if let Some(after) = rest.strip_prefix(close) {
-            *rest = after;
-            break;
-        }
-        *rest = rest.strip_prefix(", ")?;
-    }
-    // some of each is neither
-    match (items.is_empty(), entries.is_empty()) {
-        (false, true) => Some(Literal::List(items)),
-        (true, false) => Some(Literal::Map(entries)),
-        _ => None,
-    }
-}
-
-/// Read a quoted string, every escape rust writes in one undone
-///
-/// # Arguments
-///
-/// * `rest` - The text left to read, at the opening quote
-fn debug_string(rest: &mut &str) -> Option<String> {
-    let mut text = String::new();
-    let mut chars = rest.strip_prefix('"')?.chars();
-    loop {
-        match chars.next()? {
-            '"' => break,
-            '\\' => text.push(match chars.next()? {
-                'n' => '\n',
-                'r' => '\r',
-                't' => '\t',
-                '0' => '\0',
-                same @ ('\\' | '"' | '\'') => same,
-                // a character by its number, as `\u{200b}`
-                'u' => {
-                    let (code, after) = chars.as_str().strip_prefix('{')?.split_once('}')?;
-                    chars = after.chars();
-                    char::from_u32(u32::from_str_radix(code, 16).ok()?)?
-                }
-                _ => return None,
-            }),
-            other => text.push(other),
-        }
-    }
-    *rest = chars.as_str();
-    Some(text)
-}
 
 /// Read a field of a row back out of the text it is shown as, as its type
 ///
@@ -640,92 +440,9 @@ impl Edits {
 
 #[cfg(test)]
 mod tests {
-    use shoal::serde_json::json;
     use shoal::shared::queries::parser::make_validator;
-    use std::collections::BTreeSet;
 
     use super::*;
-
-    /// A value is read back out of the text rust prints it as, whatever it holds
-    #[test]
-    fn a_value_is_read_back_out_of_its_debug_text() {
-        // each of these is what a row's field is shown as
-        let map = BTreeMap::from([("it's: \"a\", b}", vec![Some(1), None]), ("", vec![])]);
-        let set = BTreeSet::from(["a, b", "]"]);
-        for (text, value) in [
-            (format!("{:?}", "a \"b\" \\ 'c'\n\r\t\0\u{200b}\u{7f} é"), json!("a \"b\" \\ 'c'\n\r\t\0\u{200b}\u{7f} é")),
-            (format!("{:?}", ""), json!("")),
-            (format!("{:?}", "None"), json!("None")),
-            (format!("{:?}", u64::MAX), json!(u64::MAX)),
-            (format!("{:?}", i64::MIN), json!(i64::MIN)),
-            (format!("{:?}", 1e21), json!(1e21)),
-            (format!("{:?}", -0.5), json!(-0.5)),
-            (format!("{:?}", 8.0), json!(8.0)),
-            (format!("{:?}", Some(Some(true))), json!(true)),
-            (format!("{:?}", None::<u8>), json!(null)),
-            (format!("{:?}", [["a, ]"], ["b"]]), json!([["a, ]"], ["b"]])),
-            (format!("{map:?}"), json!({"it's: \"a\", b}": [1, null], "": []})),
-            (format!("{set:?}"), json!(["]", "a, b"])),
-            ("2026-11-05T09:30:00.5Z".to_owned(), json!("2026-11-05T09:30:00.5Z")),
-            ("Released".to_owned(), json!("Released")),
-        ] {
-            assert_eq!(read_debug(&text), Some(value.into()), "{text}");
-        }
-        // and an integer JSON has no number for, wherever it is (F183)
-        let wide = u128::from(u64::MAX) + 1;
-        for (text, value) in [
-            (format!("{:?}", u128::MAX), Literal::from(u128::MAX)),
-            (format!("{:?}", Some(i128::MIN)), Literal::from(i128::MIN)),
-            (format!("{:?}", [1, wide]), Literal::List(vec![Literal::from(1u8), Literal::from(wide)])),
-        ] {
-            assert_eq!(read_debug(&text), Some(value), "{text}");
-        }
-    }
-
-    /// Text no literal is of is refused, and never read as something near it
-    #[test]
-    fn text_that_is_no_value_is_refused() {
-        let nested = "[".repeat(LITERAL_NESTING_CAP + 5) + &"]".repeat(LITERAL_NESTING_CAP + 5);
-        for text in [
-            "",
-            "Point { x: 1, y: 2 }",
-            "Carved(3)",
-            "\"unended",
-            "\"a\" b",
-            "[1, 2",
-            "{1: 2}",
-            "'c'",
-            "340282366920938463463374607431768211456",
-            "1e999",
-            nested.as_str(),
-        ] {
-            assert_eq!(read_debug(text), None, "{text}");
-        }
-        // what no digits write is left a word where nothing says what type it is of
-        for text in ["NaN", "inf", "-inf"] {
-            assert_eq!(read_debug(text), Some(Literal::from(text)));
-        }
-    }
-
-    /// An infinity and a `NaN` are floats where the field's type takes one, and the names of variants where it takes those (F184)
-    #[test]
-    fn a_nonfinite_float_is_read_by_its_fields_type() {
-        let read = |text: &str, validator| read_typed(text, Some(validator)).map(|value| parser::literal(&value));
-        for (text, literal) in [("inf", "inf"), ("-inf", "-inf"), ("NaN", "NaN"), ("Some(-inf)", "-inf"), ("2.5", "2.5")] {
-            assert_eq!(read(text, make_validator::<Option<f32>>()).as_deref(), Some(literal), "{text}");
-        }
-        let list = format!("{:?}", [f64::INFINITY, 1.0, f64::NAN]);
-        assert_eq!(read(&list, make_validator::<Vec<f64>>()).as_deref(), Some("[inf, 1.0, NaN]"));
-        // a type that takes the word takes it still, and one that takes neither refuses both
-        let word: TypeValidator = |value| match value {
-            Literal::String(_) => Ok("Odd".to_owned()),
-            _ => Err("no variant".to_owned()),
-        };
-        assert_eq!(read("NaN", word).as_deref(), Some("'NaN'"));
-        assert_eq!(read("inf", make_validator::<u64>()), None);
-        // SHQL's other spellings are nothing rust writes a float as
-        assert_eq!(read("Infinity", make_validator::<f64>()), None);
-    }
 
     /// An edit and a delete are held to a `NaN` as to any value (F185), in a filter field and in the one that is edited, and
     /// a `NaN` typed over a `NaN` is no edit (F184)

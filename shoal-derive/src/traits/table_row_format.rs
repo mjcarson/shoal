@@ -1,7 +1,27 @@
 //! Generate the TableRowFormat trait implementation for archived types
 
-use quote::{format_ident, quote};
+use quote::{format_ident, quote, quote_spanned};
+use syn::spanned::Spanned;
 use syn::Ident;
+
+/// Build the text a row shows for one of its fields ([F186](../../../docs/src/features/typed-grid-values.md))
+///
+/// Whether two values are the same is asked by `HeldProbe`, as a write held to one asks it, so a `NaN` is shown as itself.
+/// It is written at the field's type, so that one without `serde::Serialize` is reported there.
+///
+/// # Arguments
+///
+/// * `ident` - The field's name
+/// * `ty` - Its type
+fn shown(ident: &syn::Ident, ty: &syn::Type) -> proc_macro2::TokenStream {
+    quote_spanned! {ty.span()=>
+        ::shoal::shared::queries::parser::shown_value::<#ty>(&self.#ident, |one, other| {
+            #[allow(unused_imports)]
+            use ::shoal::shared::queries::{SameByEquality as _, SameInside as _};
+            (&::shoal::shared::queries::HeldProbe::<#ty>::new()).is_same(one, other)
+        })
+    }
+}
 
 /// Extend a token stream with a TableRowFormat implementation for the archived type
 ///
@@ -24,24 +44,17 @@ pub fn add(
         .map(|(ident, _)| ident.to_string())
         .collect();
 
-    // Build row_values() expressions - format each field using Debug
-    // since not all archived types implement Display (e.g., ArchivedVec)
-    let row_value_exprs: Vec<_> = all_fields
-        .iter()
-        .map(|(ident, _)| {
-            quote! {
-                format!("{:?}", self.#ident)
-            }
-        })
-        .collect();
+    // Build row_values() expressions - each field as text that reads back as its value
+    let row_value_exprs: Vec<_> = all_fields.iter().map(|(ident, ty)| shown(ident, ty)).collect();
 
     // the same for one field by its name, which formats nothing else of the row
     let named_value_arms: Vec<_> = all_fields
         .iter()
-        .map(|(ident, _)| {
+        .map(|(ident, ty)| {
             let name = ident.to_string();
+            let value = shown(ident, ty);
             quote! {
-                #name => Some(format!("{:?}", self.#ident))
+                #name => Some(#value)
             }
         })
         .collect();

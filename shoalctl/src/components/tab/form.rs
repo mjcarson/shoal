@@ -11,12 +11,11 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
-use shoal::shared::queries::parser::{ColumnInfo, ColumnRole, Literal, ParsedInsert, ParsedWrite, TypeValidator, WriteField};
+use shoal::shared::queries::parser::{ColumnInfo, ColumnRole, Literal, ParsedInsert, ParsedWrite, TypeValidator, WriteField, read_typed};
 use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
 
-use super::edits::read_typed;
 use super::grid::{COLUMN_CAP, CellKind, Note, cut, draw_editor, pad, value_text};
 use super::running;
 use super::value::ValueEditor;

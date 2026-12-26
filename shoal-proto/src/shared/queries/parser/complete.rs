@@ -645,6 +645,8 @@ pub(super) struct Walk {
     scanning: scan::ScanWalk,
     /// How far they have got as a `SHOW`
     showing: show::ShowWalk,
+    /// How many lists and maps of a read's value are still open
+    nested: usize,
 }
 
 impl Default for Walk {
@@ -655,6 +657,7 @@ impl Default for Walk {
             writing: WriteWalk::default(),
             scanning: scan::ScanWalk::default(),
             showing: show::ShowWalk::default(),
+            nested: 0,
         }
     }
 }
@@ -671,6 +674,23 @@ impl Walk {
         let current = std::mem::replace(&mut self.expecting, Expecting::Nothing);
         // there is no recovering from a malformed statement, and nothing after a finished one
         if current == Expecting::Nothing {
+            return;
+        }
+        // a read's value may be a list or a map, which ends once every one it opened is closed
+        if matches!(current, Expecting::Value { .. } | Expecting::ValueList { .. })
+            && (self.nested > 0 || matches!(token, Token::OpenNested))
+        {
+            match token {
+                Token::OpenNested => self.nested += 1,
+                Token::CloseNested => self.nested -= 1,
+                // anything may be between its brackets
+                _ => (),
+            }
+            self.expecting = match current {
+                open if self.nested > 0 => open,
+                Expecting::ValueList { field } => Expecting::ListContinuation { field },
+                _ => self.scanning.settle(Expecting::Continuation),
+            };
             return;
         }
         // a write has a walk of its own past its first keyword, and so do a scan with a listing, and a SHOW
@@ -797,13 +817,13 @@ pub fn analyze(query: &str, cursor: usize) -> CompletionContext {
             break;
         }
     }
-    let Walk { expecting, writing, .. } = walk;
+    let Walk { expecting, writing, nested, .. } = walk;
     // an aggregate's table comes after it, so look for it past the cursor
     if matches!(expecting, Expecting::Scan(ExpectingScan::Argument { .. })) {
         context.table = table_after(&query[cursor..]);
     }
     // inside a list or a map anything could be typed, so there is nothing to offer
-    context.expecting = if writing.nested > 0 { Expecting::Nothing } else { expecting };
+    context.expecting = if writing.nested + nested > 0 { Expecting::Nothing } else { expecting };
     context
 }
 
@@ -1075,12 +1095,17 @@ fn is_keyed(column: &ColumnInfo) -> bool {
 /// * `field` - The field
 #[cfg(feature = "shql-complete")]
 fn field_values<S: QuerySupport>(context: &CompletionContext, field: &str) -> Vec<Suggestion> {
-    context
-        .table
-        .as_ref()
-        .and_then(|table| S::table_field_validator(table, field))
-        .map(value_suggestions)
-        .unwrap_or_default()
+    let Some(validator) = context.table.as_ref().and_then(|table| S::table_field_validator(table, field)) else {
+        return Vec::new();
+    };
+    let mut values = value_suggestions(validator);
+    // the opening of a list or a map, where the field is one
+    for (opening, empty) in [("[", Literal::List(Vec::new())), ("{", Literal::Map(BTreeMap::new()))] {
+        if let Ok(name) = validator(&empty) {
+            values.push(Suggestion::new(opening, SuggestionKind::Value, short_type_name(&name)));
+        }
+    }
+    values
 }
 
 /// Build every candidate that could follow the cursor in a part only a write has
@@ -1158,19 +1183,8 @@ fn write_candidates<S: QuerySupport>(expecting: &ExpectingWrite, context: &Compl
         ExpectingWrite::InsertEnd => optional("IF"),
         ExpectingWrite::Not => vec![keyword_suggestion("NOT", &context.word)],
         ExpectingWrite::Exists => vec![keyword_suggestion("EXISTS", &context.word)],
-        // the literals this field will accept, with the opening of a list or a map where it is one
-        ExpectingWrite::Value { field } => {
-            let Some(validator) = context.table.as_ref().and_then(|table| S::table_field_validator(table, field)) else {
-                return Vec::new();
-            };
-            let mut values = value_suggestions(validator);
-            for (opening, empty) in [("[", Literal::List(Vec::new())), ("{", Literal::Map(BTreeMap::new()))] {
-                if let Ok(name) = validator(&empty) {
-                    values.push(Suggestion::new(opening, SuggestionKind::Value, short_type_name(&name)));
-                }
-            }
-            values
-        }
+        // the literals this field will accept
+        ExpectingWrite::Value { field } => field_values::<S>(context, field),
     }
 }
 

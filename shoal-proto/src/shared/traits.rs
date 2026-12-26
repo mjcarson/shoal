@@ -799,6 +799,9 @@ pub trait TableRowFormat {
     fn headers() -> Vec<&'static str>;
 
     /// Convert this row's field values to strings for display
+    ///
+    /// Each is text that [`read_typed`](crate::shared::queries::parser::read_typed) reads back as the field's value, or refuses
+    /// ([F186](../../../docs/src/features/typed-grid-values.md)).
     fn row_values(&self) -> Vec<String>;
 
     /// Convert some of this row's field values to strings, as [`TableRowFormat::row_values`] does, reading

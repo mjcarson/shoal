@@ -18,7 +18,7 @@ use rkyv::Archive;
 use shoal::client::scans::PageFacts;
 use shoal::serde_json::{self, Value};
 use shoal::shared::placement::TABLET_COUNT;
-use shoal::shared::queries::parser::{Literal, TypeValidator};
+use shoal::shared::queries::parser::{Literal, TypeValidator, read_debug, read_typed};
 use shoal::traits::QuerySupport;
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
@@ -29,7 +29,7 @@ use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 use crate::AppEvent;
-use crate::components::{Statement, Written, read_debug, read_typed, refusal};
+use crate::components::{Statement, Written, refusal};
 use crate::downloads::temporary;
 use crate::reads::{ROWS_AT_ONCE, RowSink, read_get, read_pages, read_total};
 use crate::session::Session;

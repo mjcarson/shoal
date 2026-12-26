@@ -91,6 +91,32 @@ pub struct Reading {
     pub value: f64,
 }
 
+/// Where a stop is
+#[derive(Debug, Clone, PartialEq, Eq, Hash, DeepSizeOf, Archive, Serialize, Deserialize, serde::Serialize, serde::Deserialize)]
+#[rkyv(compare(PartialEq), derive(Debug))]
+pub struct Place {
+    /// The street it is on
+    pub street: String,
+    /// The number in it
+    pub number: u32,
+}
+
+/// A table keyed by bytes, with a filter field that is a struct and one that is a list
+#[derive(Debug, Archive, Serialize, Deserialize, Clone, ShoalUnsortedTable, PartialEq, DeepSizeOf)]
+#[rkyv(derive(Debug))]
+#[shoal_table(db = "SchemaDb")]
+pub struct Stop {
+    /// The code on its sign
+    #[shoal(partition)]
+    pub code: Vec<u8>,
+    /// Where the stop is
+    #[shoal(filter)]
+    pub place: Place,
+    /// The lines that stop there
+    #[shoal(filter)]
+    pub lines: Vec<u32>,
+}
+
 /// Names the bucket the films' posters are in
 pub struct Posters;
 
@@ -104,6 +130,8 @@ pub struct SchemaDb {
     pub seat: PersistentSortedTable<Seat, FileSystem>,
     /// The readings
     pub reading: PersistentUnsortedTable<Reading, FileSystem>,
+    /// The stops
+    pub stop: PersistentUnsortedTable<Stop, FileSystem>,
     /// The films' posters
     pub posters: Bucket<Posters>,
 }
@@ -140,6 +168,9 @@ const GOOD: &[&str] = &[
     "SELECT * FROM Seat WHERE cinema = 1 AND screen = 2",
     "SELECT * FROM Seat WHERE taken_by = 'me' AND number IN (1, 2) AND row = 'a' AND cinema = 1 AND screen = 2",
     "SELECT * FROM Seat WHERE screen = 1 AND cinema = 2 AND number = 3 AND row = 'a' LIMIT 4",
+    "SELECT * FROM Stop WHERE code = [1, 2] AND place = {'street': 'it''s, a}', 'number': 3} AND lines = [1, 22] LIMIT 4",
+    "SELECT * FROM Stop WHERE code IN ([1], [2, 3])",
+    "SCAN Stop WHERE lines = [] OR lines = [7]",
     "SCAN Film",
     "SCAN Film WHERE watched = false LIMIT 5",
     "SCAN FilmTitle FROM Film",
@@ -262,6 +293,10 @@ fn a_mistake_is_marked_where_it_is() {
         ("SELECT * FROM Film WHERE id = 'a'", "'a'"),
         ("SELECT * FROM Film WHERE watched = 1", "1"),
         ("SELECT * FROM Film WHERE id != 1", "!= 1"),
+        // a list and a struct whose values are none of their types'
+        ("SCAN Stop WHERE lines = ['a']", "['a']"),
+        ("SELECT * FROM Stop WHERE code = [1, 256] LIMIT 5", "[1, 256]"),
+        ("SELECT * FROM Stop WHERE place = {'street': 'a'} AND code = [1]", "{'street': 'a'}"),
         // a number no digit typed after it makes a float, and one left before it was whole
         ("UPDATE Film SET overview = 'b' WHERE id = 1 IF score = .5", ".5"),
         ("UPDATE Film SET overview = 'b' WHERE id = 1 IF score = 1e400", "1e400"),

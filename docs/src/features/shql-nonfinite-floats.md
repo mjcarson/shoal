@@ -35,7 +35,7 @@ Nothing changed on the wire or in a node, so it needs no wire of its own.
 - **One function lists the words** ([`nonfinite`](code:shoal-proto/src/shared/queries/parser/literal.rs::nonfinite)). The parser, completion, the colours, shoalctl's
   grid and an import all ask it.
 - **A grid's `inf` is a word first**, and a float only where the field's type refuses the word
-  ([`read_typed`](code:shoalctl/src/components/tab/edits.rs::read_typed)). An enum may have a variant of that name.
+  ([`read_typed`](code:shoal-proto/src/shared/queries/parser/debug.rs::read_typed)). An enum may have a variant of that name.
 - **Two `NaN` literals are equal** ([`Literal`](code:shoal-proto/src/shared/queries/parser/literal.rs::Literal)), though two such floats are not. shoalctl sends a write
   only if it equals the one it previewed. Without this, one that held a `NaN` was previewed at every `Enter` and never sent.
 - **Completion offers none of them**, or a menu would open over every float.

@@ -3,13 +3,12 @@
 //!
 //! It is folded from the rows a grid holds and reads nothing, so it is of those rows alone, and says so.
 
-use shoal::shared::queries::parser::{ColumnInfo, Literal};
+use shoal::shared::queries::parser::{ColumnInfo, Literal, read_debug};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use unicode_width::UnicodeWidthStr;
 
-use super::edits::read_debug;
 use super::grid::{CellKind, Column, End, Paging, Written, cut, read_value};
 use super::progress::{BETWEEN, count, grouped};
 

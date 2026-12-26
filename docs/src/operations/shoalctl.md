@@ -1353,7 +1353,7 @@ What is offered depends on where the cursor sits in the grammar:
 | In a write's `WHERE` | The key's fields not yet named, and `AND` only while one is left |
 | After a whole write | `IF`, and `AND` after a condition, once a letter of it is typed or by `Ctrl-Space`, so `Enter` runs the statement |
 | In a write's `IF` | `NOT EXISTS` in an `INSERT`, and otherwise the table's filter fields not yet named |
-| At a list or map field's value, in a write | `[` or `{` |
+| At a list or map field's value, ~~in a write~~ | `[` or `{` |
 | After `SCAN` | Every table, then every projection, then `COUNT(`, `SUM(`, `MIN(`, `MAX(`, `AVG(` and `APPROX_COUNT_DISTINCT(` |
 | Inside `SUM(`, `MIN(`, `MAX(` or `AVG(` | The aggregate fields of the table a `FROM` further on names, and until one does every table's, each saying whose it is |
 | Inside `COUNT(` | `*`, `DISTINCT` and every field; after `DISTINCT`, and inside `APPROX_COUNT_DISTINCT(`, the fields that can be a key |
@@ -1551,8 +1551,9 @@ UPDATE Film SET score = 8 WHERE id = 1 IF title = 'Heat' AND score = 7
   Closing the tab or quitting drops them without asking.
 
 A row's key and filter fields are read back out of the text the grid shows
-([`read_debug`](code:shoalctl/src/components/tab/edits.rs::read_debug)). A row with one that cannot be read, such as a struct, is refused by the field's
-name rather than guessed at. An integer past 64 bits is read since [F183](../features/shql-wide-integers.md), and `inf`, `-inf` and `NaN` in a float's field since
+([`read_typed`](code:shoal-proto/src/shared/queries/parser/debug.rs::read_typed)). A row with one that cannot be read, ~~such as a struct,~~ is refused by the field's
+name rather than guessed at. A struct, a variant with data and a map keyed by numbers are read since [F186](../features/typed-grid-values.md), which shows each as SHQL takes it, and so is
+nearly every other type. An integer past 64 bits is read since [F183](../features/shql-wide-integers.md), and `inf`, `-inf` and `NaN` in a float's field since
 [F184](../features/shql-nonfinite-floats.md). A time is shown, and read, as `2026-11-05T09:30:00Z`; before this it was shown as its seconds
 and nanoseconds. `shoalctl/src/components/tab/edits.rs`
 
@@ -1951,7 +1952,8 @@ What a value is written as ([`RowWriter`](code:shoalctl/src/exports.rs::RowWrite
 | No value | Nothing between the commas | `null` |
 | An empty string | `""` | `""` |
 | A list, a set or a map | Its JSON, quoted as a string is | An array or an object |
-| Anything else, such as a struct | Its debug text | A string of its debug text |
+| A struct, or a variant that holds something, since [F186](../features/typed-grid-values.md) | Its JSON, quoted as a string is | An object |
+| Anything that cannot be read back | Its debug text | A string of its debug text |
 
 CSV begins with a line of the columns' names. JSON is one array with a row a line, and NDJSON a row a line. A name that comes twice has ` (2)` after it
 the second time.
@@ -2107,8 +2109,8 @@ MariaDB's `\G` do it ([`RowsAs`](code:shoalctl/src/components/tab/detail.rs::Row
 - **Each field says its type and its roles**, a `?` after a type that may hold no value. A projection's fields are its table's. An aggregate's total
   and a listing are no table's, so theirs say nothing.
 - **A value is all there**, however long. Text keeps its own line ends and is folded after a word. A string that is a JSON object or list is laid out a
-  value a line in colour. A list or a map is on one line if that has room, else an item a line. What cannot be read back, such
-  as a struct, is drawn as it arrived.
+  value a line in colour. A list or a map is on one line if that has room, else an item a line, and so is a
+  struct since [F186](../features/typed-grid-values.md). What cannot be read back is drawn as it arrived.
 - **In the expanded rows up and down go over the fields**, then into the next row, and left and right go to the same field of the row before or
   after. They start at the cursor's row. A selection, an edit, a copy and a delete are of the same cells and rows as in the grid.
 - **What is typed, staged or deleted is seen in both**, as it is in the cells. A value is typed in the expanded rows where it is, on one
@@ -2566,7 +2568,7 @@ the overlay lists the queries that this cell can be asked. For a row of `Credit`
 - **A cell that holds a `NaN` is not searched for**, since it equals nothing and the statement would find no row. An infinity is ([F184](../features/shql-nonfinite-floats.md)).
 - **What does not fit is not listed**, and pressed anyway it says why on the line under the rows and opens nothing. That is a
   field of another role, a field the query needs that the answer does not show, and what SHQL has no words for: ~~a partition
-  key of several fields,~~ the rows past a sort key of several, and a list or a map in a `WHERE`.
+  key of several fields,~~ ~~a list or a map in a `WHERE`~~ ([F186](../features/typed-grid-values.md)) and the rows past a sort key of several.
 
 ### Browsing a bucket
 
@@ -2889,7 +2891,7 @@ There are two doctests — the crate-level example (`lib.rs`), which is compile-
 and `layout_query`'s, which is not. The crate's real coverage is `shoalctl/tests/completion.rs`,
 ~~34~~ ~~35~~ 38 tests, `editor.rs`, 10, `grid.rs`, 13, `detail.rs`, 13, and `scan_view.rs`, ~~2~~ ~~7~~ 8, that drive a tab the way the key handler does and
 render into a `TestBackend`, and `keymap.rs`, ~~12~~ ~~13~~ ~~14~~ 15, and `guard.rs`, ~~5~~ ~~8~~ 9, that send a whole `App` a terminal's events, and `query_task.rs`, 4, `cancel.rs`, ~~6~~ 8, and `task_panic.rs`, 2, that run its
-event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `hints.rs`, 10, `schema_hint.rs`, 8, `highlight.rs`, 9, `diagnosis.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 14, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 27, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 11, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
+event loop, `edits.rs`, 11, `rows.rs`, 14, `buckets.rs`, 8, `sidebar.rs`, 9, `figures.rs`, 6, `stats.rs`, 5, `palette.rs`, 10, `hints.rs`, 10, `schema_hint.rs`, 8, `highlight.rs`, 9, `diagnosis.rs`, 10, `summary.rs`, 7, `histogram.rs`, 7, `drill.rs`, 15, `mouse.rs`, 22, one of them a measurement run by hand, `panes.rs`, 12, one of them too, `watch.rs`, 15, `notices.rs`, 14, `resume.rs`, 12, `theme.rs`, 27, `history.rs`, 13, one of them a measurement run by hand, `preview.rs`, ~~8~~ 17, `exports.rs`, 8, `exports_memory.rs`, 1, `script.rs`, 9, `imports.rs`, 11, `session.rs`, 10, `route.rs`, 7, and `log.rs`, 7. None of them needs a server
 or a real terminal ([Test Coverage](../appendix/test-coverage.md)).
 
 ## Design notes

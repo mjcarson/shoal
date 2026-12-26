@@ -30,3 +30,8 @@ shoal = { version = "0.1.0", path = "../shoal", default-features = false, featur
 # `shoal`, which is the whole point of this crate
 rkyv = { workspace = true }
 deepsize2 = { workspace = true }
+
+[dev-dependencies]
+# a schema with a struct for a field derives serde's traits for it (F186), which a client build is tested with. it is not a
+# dependency of the crate itself, whose own rows need none
+serde = { version = "1", features = ["derive"] }

@@ -49,6 +49,10 @@ pub struct TestRecord {
 | `#[shoal(partition, order)]`, `order = desc` | An order field of a declared order: every partition field after the placement fields, at least one, ordering a placement value's partitions in its tablet's order index by its `OrderedKey` encoding, descending with `order = desc` ([F163](../features/declared-order.md)). |
 | `#[shoal(cover)]` | A field an order index entry covers, so an ordered scan of entries reads no partition. Any field that is not a partition field, of a `CoverValue` type, at most 255 bytes an entry ([F163](../features/declared-order.md)). |
 
+**Every field's type must be `serde::Serialize` and `serde::Deserialize`**, whatever its role, in a table and in a projection. SHQL reads a literal through
+the second, and a row is shown as text that reads back through the first since [F186](../features/typed-grid-values.md). A type of your own derives both, and one that lacks
+either fails to compile at its field.
+
 Parsed by `darling` into `ShoalField` (`shoal-derive/src/tables.rs:11-30`). Attributes
 combine: a field can be both `filter` and `update`.
 
@@ -116,8 +120,8 @@ fn days_order_as_they_archive() {
 }
 ```
 
-`serde::Deserialize` is what SHQL reads a literal through, as for every field; a newtype is named by
-its inner value (`day = 42`).
+`serde::Deserialize` is what SHQL reads a literal through, and `serde::Serialize` what shoalctl shows one as, [as for
+every field](#field-attributes); a newtype is named by its inner value (`day = 42`).
 
 A row holding a `Uuid` cannot derive `DeepSizeOf`, since deepsize2 has no impl for it, so it counts
 its other fields itself
@@ -177,7 +181,7 @@ Movie
     ├── PartitionKeySupport      — name(), get_partition_key(), ...
     ├── KeyNaming                — a key's name from its values, its row and its archived row (#453)
     ├── TableSchemaSupport       — field roles and type validators, for SHQL; every column, for a UI
-    ├── TableRowFormat           — headers()/row_values(), for shoalctl
+    ├── TableRowFormat           — headers()/row_values(), for shoalctl, as text that reads back (F186)
     ├── ShoalTableSupport        — filter_set / is_filtered_by / is_filtered_archived_by (O207),
     │                              swap_update / archived_len (#378)
     ├── ShoalSortedTable | ShoalUnsortedTable

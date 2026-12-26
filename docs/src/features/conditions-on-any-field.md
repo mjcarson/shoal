@@ -84,7 +84,7 @@ is held to every field shown that is not of its key, since 2026-12-25.
   written over. Name the field to hold it too.
 - ~~**shoalctl's deletes are held to filter fields alone.** A row changed in any other field since it was shown is deleted,
   which its preview says.~~ They are held to every field shown since 2026-12-25.
-- **shoalctl holds nothing to a value it cannot read back**, such as a struct's, nor a delete to a field its answer does not
+- **shoalctl holds nothing to a value it cannot read back**, ~~such as a struct's~~ which few are since [F186](typed-grid-values.md), nor a delete to a field its answer does not
   show. The preview names the field.
 
 ## Invariants to uphold

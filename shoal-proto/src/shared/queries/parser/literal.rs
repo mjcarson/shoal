@@ -20,6 +20,7 @@ use serde::de::{
 use serde::{forward_to_deserialize_any, Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Error, Value};
 
+mod ser;
 #[cfg(test)]
 mod tests;
 

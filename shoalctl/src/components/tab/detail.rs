@@ -18,11 +18,10 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 use serde::{Deserialize, Serialize};
-use shoal::shared::queries::parser::Literal;
+use shoal::shared::queries::parser::{Literal, read_debug};
 use std::collections::BTreeMap;
 use unicode_width::UnicodeWidthStr;
 
-use super::edits::read_debug;
 use crate::theme::{Role, Theme};
 use super::grid::{
     CellKind, Column, Grid, Shape, Written, cell_style, cut, delete_style, draw_editor, drawn_chars, edit_style, pad,

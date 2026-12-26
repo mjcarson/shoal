@@ -852,6 +852,10 @@ go through `shoal`.**
   (`NAN_HELD_WIRE_VERSION`). Judged by `is_held_same` and `is_held_same_archived`, through `HeldProbe`, which asks a field's
   `HeldField` and otherwise its `==`. **What a logged condition answers never changes**: `is_held` stays `==`, `HeldField`'s impls
   stay as they are, and a new judgement is a new variant behind a wire of its own. Wire 35
+- Since [F186](docs/src/features/typed-grid-values.md) `TableRowFormat` hands out each field as text `read_typed` reads back as
+  its value, or refuses (`parser/debug.rs`): its debug text where that reads back, else its literal (`Literal::of`) in the same
+  notation. **Every table and projection field type is `serde::Serialize`.** **`is_plain` lists only types whose debug text always
+  reads back**, since they are not checked. A read's `WHERE` takes lists and maps, parsed by the client alone
 - Since [O203](docs/src/appendix/optimizations.md#o203-a-sorted-partitions-live-rows-kept-in-its-index-slot) a sorted
   partition's chain keeps the live rows of its base and pieces (`ChainEntry::rows`), logged as a boxed
   `MapIntent::Counted` and paged in a counted slot, 32 bytes, its page's format word 1: **a cluster counts a chain only

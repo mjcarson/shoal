@@ -7,10 +7,9 @@
 //!
 //! **A statement is bound to the schema before it is handed out**, so none is ever run that SHQL would refuse.
 
-use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole, Literal};
+use shoal::shared::queries::parser::{self, ColumnInfo, ColumnRole, read_typed};
 use shoal::traits::QuerySupport;
 
-use super::edits::read_typed;
 use super::grid::{Grid, Shape, Written};
 use crate::components::sidebar::Opened;
 use crate::keymap::Action;
@@ -298,10 +297,6 @@ fn shown_literal<S: QuerySupport>(grid: &Grid, number: u64, table: &str, name: &
     // what is read has to be a value of the field's type, or it is not what the row holds
     match read_typed(shown, S::table_field_validator(table, name)) {
         None => Err(format!("'{name}' holds a value that cannot be written as SHQL")),
-        // a write has a literal of these, and a WHERE does not
-        Some(Literal::List(_) | Literal::Map(_)) => {
-            Err(format!("'{name}' holds a list or a map, which a WHERE cannot name"))
-        }
         // which would run, and find not even this row
         Some(value) if value.holds_nan() => Err(format!("'{name}' holds a NaN, which equals nothing, so no WHERE finds it")),
         Some(value) => Ok(parser::literal(&value)),

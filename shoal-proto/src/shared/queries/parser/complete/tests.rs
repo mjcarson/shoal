@@ -438,6 +438,28 @@ fn a_write_with_nothing_to_offer_expects_nothing() {
     }
 }
 
+/// Nothing is expected inside a list or a map of a read's either, and what follows a whole one is what follows any value
+/// ([F186](../../../../../../docs/src/features/typed-grid-values.md))
+#[test]
+fn a_read_is_walked_past_a_list_or_a_map() {
+    for open in ["[", "[1, ", "{'a': ", "[{'a': [1]}, ", "[[1], "] {
+        for before in ["SELECT * FROM Movie WHERE data = ", "SCAN Movie WHERE data IN ([1], ", "SELECT * FROM Movie WHERE data > "] {
+            assert_eq!(at_end(&format!("{before}{open}")).expecting, Expecting::Nothing, "{before}{open}");
+        }
+    }
+    for whole in ["[]", "[1, 'a, ]']", "{'a': [1], 'b': null}"] {
+        assert_eq!(at_end(&format!("SELECT * FROM Movie WHERE data = {whole} ")).expecting, Expecting::Continuation);
+        assert_eq!(at_end(&format!("SELECT * FROM Movie WHERE data = {whole} AND ")).expecting, Expecting::Field);
+        let filtered = Expecting::Scan(ExpectingScan::FilterEnd { aggregated: false });
+        assert_eq!(at_end(&format!("SCAN Movie WHERE data = {whole} ")).expecting, filtered);
+        let list = at_end(&format!("SELECT * FROM Movie WHERE data IN ({whole} ")).expecting;
+        assert_eq!(list, Expecting::ListContinuation { field: "data".to_owned() });
+        assert_eq!(at_end(&format!("SELECT * FROM Movie WHERE data IN ({whole}, 1) ")).expecting, Expecting::Continuation);
+    }
+    // one closed that was never opened is no value
+    assert_eq!(at_end("SELECT * FROM Movie WHERE data = ] ").expecting, Expecting::Nothing);
+}
+
 /// A number is one token with its exponent, so what follows it is expected as after any other
 #[test]
 fn an_exponent_is_part_of_its_number() {
