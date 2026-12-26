@@ -1825,7 +1825,7 @@ async fn a_scan_hands_out_every_live_partition_once() -> Result<(), TestError> {
                 break;
             };
             let page = page?;
-            let answered = acked.load(Ordering::SeqCst);
+            let settled = acked.load(Ordering::SeqCst);
             // where the scan stands in the tablet after the page, from its token
             let token = ScanToken::decode(&scan.checkpoint()).expect("a scan's own token reads");
             let next = if token.unfinished.contains(*tablet) {
@@ -1847,7 +1847,7 @@ async fn a_scan_hands_out_every_live_partition_once() -> Result<(), TestError> {
                 tablet: *tablet,
                 boundary: asked,
                 asked,
-                answered,
+                settled,
                 after,
                 next,
                 partitions,

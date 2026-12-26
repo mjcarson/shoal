@@ -31,7 +31,7 @@ real cluster: the test records what it was told and the ledger judges it.
 - **The history** (`ScanHistory`): the tablets the scan walks, each with its group; every committed
   write (`ScanWrite`: group, tablet, key, the index its session token named, the value after it or
   none for a removal); and every page the scan used (`ScanPage`: group, tablet, boundary, the ticks
-  it was asked and answered at on one clock, the cursor it began after, the cursor the next page
+  it was asked and taken in at on one clock, the cursor it began after, the cursor the next page
   begins after, and each partition with its value). A value is a number the test chose.
 - **The checks** (`check`), group by group in ascending order, each group's in a fixed order, the
   first violation returned and every violation naming its group:
@@ -40,7 +40,8 @@ real cluster: the test records what it was told and the ledger judges it.
   - each tablet's pages join from its start to its end, once each (`Unwalked`);
   - every partition inside its page's cursors and its tablet (`OutsideItsPage`);
   - **P21**: no page's boundary below its group's floor when it was asked, the highest boundary of
-    the group's pages answered before (`BelowFloor`);
+    the group's pages the scan had taken in before (`BelowFloor`), ~~answered before~~ since
+    [Resolved #508](../appendix/resolved/a-page-below-a-floor-not-yet-held.md);
   - **P22**: every value one a committed write gave its partition (`NotCommitted`), and **P21** a
     value its partition held at its page's boundary or after it (`OlderThanBoundary`);
   - **P20**: every partition live at the group's floor and never removed after it handed out
@@ -68,8 +69,9 @@ real cluster: the test records what it was told and the ledger judges it.
   judges do, so a schedule or a history needing the engine to replay is never what it holds. A note's
   text carries its value, which the verb reads back.
 - **The floor of P21 is the scan's knowledge, by its clock.** A page's floor is the highest boundary
-  of the group's pages answered before it was asked: what the scan could have passed on. Two pages in
-  flight may be answered in either order, and neither is held to the other's boundary.
+  of the group's pages the scan had taken in before it was asked: what the scan could have passed on. An
+  answer that has come and waits to be taken in is no floor yet
+  ([Resolved #508](../appendix/resolved/a-page-below-a-floor-not-yet-held.md)). Two pages in flight may be answered in either order, and neither is held to the other's boundary.
 - **The floor of P20 is where the group's scan began**, its lowest boundary: a partition live there
   and never removed after is owed, and one made or removed meanwhile may or may not be handed out, as
   P23 allows.
@@ -124,6 +126,7 @@ most of it the cluster's start and 400 writes one at a time.
 | Test | Proves |
 | --- | --- |
 | `scan_oracle_promises_nothing_across_groups` (`shoal-model/src/scan.rs`) | W13's M22 row: two groups read at different moments, tablets interleaved, are accepted; a partition twice, a page below its floor and a row older than its boundary are each refused within its group |
+| `scan_oracle_judges_a_floor_by_when_its_page_was_taken_in` (same) | A page asked before a higher one was taken in may be read below it, and one asked after may not |
 | `scan_oracle_refuses_what_a_scan_missed_or_made_up` (same) | A partition owed and missed, a value never written and a tablet unwalked are refused; one removed after the floor may be missed, and a later write may be read |
 | `a_scan_beside_writes_is_held_to_the_oracle` (`shoal/tests/cluster_fixture.rs`) | A scan of a running cluster's copy beside overwrites, removals and new rows keeps P20 to P22 |
 | `scan_acceptance_tables_name_real_tests_and_valid_gates` (`shoal-bench/tests/acceptance_tables.rs`) | The scans plan's rows name one gate each, its section names their page, every name is unique across three parts, and M22's tests exist |

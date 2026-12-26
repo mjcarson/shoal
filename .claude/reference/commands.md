@@ -2559,6 +2559,11 @@ cargo test -p shoal --test cluster_fixture -- a_client_pinned_from_another
 # `Shoal::route_of` held to the route table; and on a cluster of three, held to the member that answered
 cargo test -p shoalctl --lib components::tab::progress
 cargo test -p shoalctl --test route
+# the floors a scan's pages carry, over the same nodes, and how the oracle judges them (Resolved #508, 2026-12-26); and the fixture's two
+# rows that failed while it judged them by when an answer came
+cargo test -p shoalctl --test route a_page_carries_the_floors
+cargo test -p shoal-model --lib scan
+cargo test -p shoal --test cluster_fixture -- a_scan_never_reads_below_its_groups_floor a_scan_survives_a_rebalance
 cargo test -p shoal-client --lib routing
 cargo test -p shoal --test cluster_fixture -- a_route_names_the_member
 # the cluster's figures as a tab (2026-12-24): its cells held to `shoaladm stats`' own, when it is read, and its keys, over
