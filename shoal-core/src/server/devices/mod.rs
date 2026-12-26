@@ -70,6 +70,14 @@ pub struct SliceState {
     pub scrub_inflight: AtomicU64,
     /// The most scrub requests ever served on it at once, for a test that it is one
     pub scrub_peak: AtomicU64,
+    /// Whether a Bulk piece holds the slice's one floor permit, which a piece served while its gate is
+    /// shut takes, so one is at its floor at a time
+    /// ([F179](../../../../docs/src/features/latency-levels-in-the-object-store.md))
+    pub floor: AtomicU64,
+    /// The Bulk pieces being served at their floor on it, counted apart from the permit
+    pub floor_inflight: AtomicU64,
+    /// The most Bulk pieces ever served at their floor on it at once, for a test that it is one
+    pub floor_peak: AtomicU64,
     /// The bytes deep scrubs have read and verified on it
     pub scrub_bytes: AtomicU64,
     /// The units and headers on it that failed their checksums, each found once
@@ -155,7 +163,38 @@ impl SliceState {
     /// a scrub waits for, since a scrub yields to recovery and recovery to the foreground
     #[must_use]
     pub fn idle_for_scrub(&self) -> bool {
-        self.idle_for_background() && self.recovery.load(Ordering::Relaxed) == 0
+        self.idle_for_background() && self.recovery_idle()
+    }
+
+    /// Whether no rebuild's or move's request is in flight on it or waiting at its gate: a scrub's
+    /// piece takes its floor only then, since a scrub sits below recovery
+    /// ([F179](../../../../docs/src/features/latency-levels-in-the-object-store.md))
+    ///
+    /// A rebuild's or a move's request is counted as recovering from before its gate's wait, so this
+    /// sees one waiting for its floor as well as one being served.
+    #[must_use]
+    pub fn recovery_idle(&self) -> bool {
+        self.recovery.load(Ordering::Relaxed) == 0
+    }
+
+    /// Take the slice's one floor permit, if no Bulk piece holds it (F179)
+    ///
+    /// Answers the permit, which gives the slot back when it drops, or none when a piece is at its
+    /// floor on the slice already: a slice serves one Bulk piece at a time while its gate is shut.
+    #[must_use]
+    pub fn try_floor(self: &Arc<Self>) -> Option<FloorPermit> {
+        // one at a time: the slot is taken only from none
+        if self
+            .floor
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return None;
+        }
+        // counted apart from the permit, so the peak says what was served at once
+        let serving = self.floor_inflight.fetch_add(1, Ordering::AcqRel) + 1;
+        self.floor_peak.fetch_max(serving, Ordering::Relaxed);
+        Some(FloorPermit(self.clone()))
     }
 
     /// Take the slice's one scrub permit, if no scrub request is in flight on it
@@ -245,6 +284,18 @@ impl Drop for Scrubbing {
     }
 }
 
+/// A slice's one floor permit, held while a Bulk piece is served at its floor (F179)
+#[derive(Debug)]
+pub struct FloorPermit(Arc<SliceState>);
+
+impl Drop for FloorPermit {
+    /// The piece is done, and the slot free for the next
+    fn drop(&mut self) {
+        self.0.floor_inflight.fetch_sub(1, Ordering::AcqRel);
+        self.0.floor.store(0, Ordering::Release);
+    }
+}
+
 /// The bytes a device's recovery may still move this second, shared by every executor that
 /// serves one of its slices
 ///
@@ -319,6 +370,32 @@ impl Ceiling {
     pub fn refund(&self, bytes: u64) {
         let mut tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
         tokens.0 = (tokens.0 + bytes as f64).min(self.burst as f64);
+    }
+
+    /// Charge what a piece used past what it took, into debt if the ceiling holds less, so the next
+    /// take waits until the debt is paid back; never more than `most_debt` below empty
+    /// ([F179](../../../../docs/src/features/latency-levels-in-the-object-store.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `amount` - What was used past the take
+    /// * `most_debt` - The most the ceiling may owe
+    pub fn charge(&self, amount: u64, most_debt: u64) {
+        let mut tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = std::time::Instant::now();
+        // topped up for the time since, as a take is, then charged down to the debt it may hold
+        let (rate, burst) = (self.rate as f64, self.burst as f64);
+        tokens.0 = (tokens.0 + now.duration_since(tokens.1).as_secs_f64() * rate).min(burst);
+        tokens.1 = now;
+        tokens.0 = (tokens.0 - amount as f64).max(-(most_debt as f64));
+    }
+
+    /// What it holds now, below zero while it owes, for a test
+    #[must_use]
+    pub fn held(&self) -> f64 {
+        let tokens = self.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        let (rate, burst) = (self.rate as f64, self.burst as f64);
+        (tokens.0 + tokens.1.elapsed().as_secs_f64() * rate).min(burst)
     }
 
     /// Bytes a second
@@ -416,6 +493,9 @@ impl DeviceState {
                         scrubbing: AtomicU64::new(0),
                         scrub_inflight: AtomicU64::new(0),
                         scrub_peak: AtomicU64::new(0),
+                        floor: AtomicU64::new(0),
+                        floor_inflight: AtomicU64::new(0),
+                        floor_peak: AtomicU64::new(0),
                         scrub_bytes: AtomicU64::new(0),
                         checksum_failures: AtomicU64::new(0),
                         quarantined: AtomicU64::new(0),

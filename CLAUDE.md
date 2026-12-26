@@ -580,7 +580,7 @@ scans:                         # F116
 levels:                        # F175: what Bulk takes of a device and a link; the old scans.* pace keys refused by name
   bulk:
     hold: 5ms                  # a solid state device shut to Bulk this long after Standard I/O, unpaced while open
-    device_time: 75ms          # F128's share: Bulk's floor while shut, a rotational device's always
+    device_time: 75ms          # F128's share: Bulk's floor while shut, a rotational device's always; objects' too (F179)
     depth: 16                  # Bulk reads in flight on a device (O146); never under 4 (O155)
     link_share: 25%            # F147: of each link's speed, Bulk's answers alone (F177); null for none
     disk: {ceiling: 100MiB, trickle: 2MiB}   # F119: a rotational device's pace

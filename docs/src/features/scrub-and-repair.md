@@ -155,8 +155,11 @@ of the three commands moves the group's epoch, so no write in flight is refused 
 ### Pacing
 
 A scrub's request is a third class beside foreground and background (`FLAG_SCRUB`): it waits until
-its slice has no foreground request **and no rebuild's or move's** in flight, takes the slice's one
-scrub permit, so a slice serves **one scrub piece at a time**, and draws its bytes from the device's
+its slice has ~~no foreground request **and**~~ **no rebuild's or move's** in flight or, since [F179](latency-levels-in-the-object-store.md), waiting there,
+takes the slice's one scrub permit, so a slice serves **one scrub piece at a time**, then passes the same gate as a
+rebuild's piece: unpaced while its slice has no foreground request or apply and its device is open to Bulk, and at the
+shared floor otherwise, one Bulk piece a slice at a time from F128's share (until F179 it waited for its slice's idle time
+alone), and draws its bytes from the device's
 `recovery_ceiling`, the budget rebuilds and moves draw on. A scrub's listing draws a header block a
 chunk it may list. It did from neither dispatch until
 [item 299](../appendix/resolved/a-gate-keeps-a-requests-class.md): the gate handed `serve` the listing unwrapped,
@@ -439,7 +442,7 @@ rate leg left an empty device directory it had made on titan, removed by hand
 
 | Test | What breaks if the feature is reverted |
 | --- | --- |
-| `device_store` `scrub_waits_for_the_slices_idle_time` | A scrub piece is served beside a foreground request or a rebuild's, or two at once on a slice |
+| `device_store` `scrub_waits_for_the_slices_idle_time` | A scrub piece is ~~served beside a foreground request~~ held back by a foreground request rather than taking its floor (since [F179](latency-levels-in-the-object-store.md)), served beside a rebuild's, or two at once on a slice |
 | `device_store` `scrub_stays_inside_its_byte_budget` | A scrub reads past its device's ceiling |
 | `device_store` `scrub_never_launders` | A unit's checksum is computed again over damaged bytes, a damaged chunk is left where a read finds it, or its evidence is removed before a replacement verifies |
 | `device_store` `unit_checksum_binds_bytes_to_their_place` | A chunk found failing a read is kept in place, or not counted |

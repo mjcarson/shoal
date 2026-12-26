@@ -176,6 +176,8 @@ where
             shard_tx: self.shard_tx.clone(),
             span: tracing::info_span!("Object::recover", consumer),
             wait: self.wait,
+            // a background driver's bundles at Standard, as before levels; its chunk requests are Bulk by their class (F179)
+            latency: crate::shared::levels::LatencyLevel::Standard,
         };
         Ok((meta, placement))
     }

@@ -180,12 +180,16 @@ backfill could not reach leaves the position overflowed for the next.
 
 Every request a rebuild or a move makes of a slice is **background**: a flag on the object lane's
 `ChunkRequest`. Each object executor counts its slices' foreground requests in flight (`SliceState`,
-`devices/mod.rs`); a background request waits until its slice has none, and since
-[F91](rotational-devices.md) no apply in flight either, then draws its bytes from
+`devices/mod.rs`); a background request ~~waits until its slice has none, and since
+[F91](rotational-devices.md) no apply in flight either, then draws~~ goes unpaced while its slice has none, and since
+[F91](rotational-devices.md) no apply in flight either, and since [F179](latency-levels-in-the-object-store.md) while its device is open to Bulk. Otherwise,
+since F179, it takes its **floor**: one piece a slice at a time, its device's last floor piece's time taken from F128's
+share (`levels.bulk.device_time`) and settled by what it took. Either way it draws its bytes from
 the device's **ceiling**, a token bucket every executor serving one of the device's slices shares.
 A confirmation and a listing move no bytes and do not wait ([Resolved #243](../appendix/resolved/move-slots-on-the-map.md)).
-A source's executor gates its own reads the same way, so a rebuild waits on both ends. A slice
-that is never idle rebuilds nothing, which `pools` shows as stale positions that do not fall.
+A source's executor gates its own reads the same way, so a rebuild waits on both ends. ~~A slice
+that is never idle rebuilds nothing, which `pools` shows as stale positions that do not fall.~~ A slice
+that is never idle rebuilds at its floor since F179, where before it rebuilt nothing.
 
 ### A failed device, a down node
 
@@ -363,7 +367,8 @@ Each found by an acceptance test before anything was committed:
   exceptions fitted before its pin, so a device that joins is placed on by its capacity weight.
 - **A rebuild's and a move's bytes pass through the node that drives them**, which reads the source
   and writes the destination; filed as O110.
-- **A slice that is never idle rebuilds nothing.** Stated by S10 and shown by `pools`.
+- ~~**A slice that is never idle rebuilds nothing.** Stated by S10 and shown by `pools`.~~ Since [F179](latency-levels-in-the-object-store.md) it
+  rebuilds at its floor, F128's share of its device's time.
 - **A units rebuild does not compare the chunk's checksums with its source's** afterwards; each
   unit's checksum is of the bytes read.
 - ~~**An erasure coded pool** has the record and the moves but takes no write before M18, which
@@ -641,7 +646,7 @@ A stripe row archives in 240 bytes, 48 more than F86's, which S3's published 256
 | `snapshot` `a_version_3_file_carries_its_placement_state` | A snapshot loses its placement state |
 | `slice` `a_whole_chunk_is_never_older_than_the_one_it_replaces`, `a_placement_group_is_listed_in_pages` | An older whole chunk replaces a newer one, or a listing skips or repeats |
 | `devices` `a_ceiling_lets_its_rate_through_and_no_more` | A device's recovery moves past its ceiling |
-| `device_store` `rebuild_waits_for_the_slices_idle_time` | A background piece is issued beside a foreground one, or past the ceiling |
+| `device_store` `rebuild_waits_for_the_slices_idle_time` | ~~A background piece is issued beside a foreground one, or past the ceiling~~ A background piece beside a foreground one is held back rather than taking its floor (since [F179](latency-levels-in-the-object-store.md)), or is issued past the ceiling |
 | `cluster_fixture` `returning_device_rebuilds_exactly_what_it_missed` | A returning holder rebuilds more or less than it missed |
 | `cluster_fixture` `missed_record_survives_restart_snapshot_and_leader_change` | A copy restarted, built from a snapshot or newly leading holds another record |
 | `cluster_fixture` `overflowed_record_falls_back_to_backfill` | A holder away past the bound is not brought current |

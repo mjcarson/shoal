@@ -226,6 +226,8 @@ pub(crate) async fn poll<D: ShoalDatabase>(
                     shard_tx: shard_tx.clone(),
                     span: tracing::info_span!("Object::decide", ?chunk, ?label),
                     wait,
+                    // a background driver's bundles at Standard, as before levels; its chunk requests are Bulk by their class (F179)
+                    latency: crate::shared::levels::LatencyLevel::Standard,
                 },
                 store: store.clone(),
                 slice,

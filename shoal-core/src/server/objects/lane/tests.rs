@@ -13,6 +13,7 @@ use super::LanePlan;
 use crate::server::conf::cluster::Transport;
 use crate::server::control::types::{MemberHealth, MemberPhase, MemberRole};
 use crate::server::devices::{DeviceState, Facts};
+use crate::server::level_queues::io_priority;
 use crate::server::map::{MapCell, MapMember, TabletMap};
 use crate::server::objects::budget::Budget;
 use crate::server::objects::cpus::ObjectCpu;
@@ -25,6 +26,7 @@ use crate::server::peer::Lane;
 use crate::shared::checksum::crc64;
 use crate::shared::devices::{ApplySync, DeviceId, DeviceSpec, SliceId};
 use crate::shared::identity::{ClusterId, NodeId};
+use crate::shared::levels::LatencyLevel;
 use crate::shared::objects::Label;
 use crate::shared::poolmap::PlacementGroup;
 use crate::shared::protocol::peer::chunk::{ChunkBytes, ChunkReply, ChunkRequest, Piece, StoreCode, UnitBytes};
@@ -169,6 +171,9 @@ fn store_with(
         )],
         node,
         lanes,
+        // the store's own paces, a slot for its one executor (F179)
+        paces: Arc::new(crate::server::scans::Paces::new(1, &crate::server::conf::BulkLevel::default())),
+        pace_slots: 0,
     })
     .expect("the store starts")
 }
@@ -458,8 +463,7 @@ fn a_cluster_node_sizes_files_by_class_only_past_wire_16() {
                 Streams::default(),
                 Budget::new(1 << 20),
                 Default::default(),
-                None,
-                None,
+                super::Queues::default(),
             );
             assert!(alone.classed(), "a node of no cluster waited for an activation it never has");
             alone.stop();
@@ -475,8 +479,7 @@ fn a_cluster_node_sizes_files_by_class_only_past_wire_16() {
                 Streams::default(),
                 Budget::new(1 << 20),
                 Default::default(),
-                None,
-                None,
+                super::Queues::default(),
             );
             assert!(!lanes.classed(), "a cluster node sized files by class before its first map");
             let mut installed = map(cluster, a, b, "127.0.0.1:9".parse().expect("an address"));
@@ -1406,4 +1409,82 @@ fn a_local_read_counts_in_its_queue_from_its_choice() {
     }
     assert_eq!(store.queue_of(&holder), 0, "a read answered kept its place in its slice's queue");
     store.stop();
+}
+
+
+/// An object executor's Critical queue reads at Critical's I/O priority and its background queue at Bulk's, as a
+/// shard's do, and a job a store at a level runs runs in that level's queue with the store at that level in hand
+/// ([F179](../../../../../docs/src/features/latency-levels-in-the-object-store.md))
+#[test]
+fn an_object_executors_critical_and_bulk_queues_carry_their_io_priority() {
+    let root = dir();
+    let store = store(root.path(), NodeId::mint(), SliceId::mint(), None);
+    for level in LatencyLevel::ALL {
+        // a job at each level says the level its store asks at and the priority its queue reads at
+        let (seen, saw) = std::sync::mpsc::channel();
+        store
+            .at(level)
+            .run(Box::new(move |store| {
+                Box::pin(async move {
+                    let _ = seen.send((store.level(), glommio::executor().io_priority().raw()));
+                })
+            }))
+            .expect("an executor runs");
+        let (asked, priority) = saw.recv_timeout(Duration::from_secs(5)).expect("the job ran");
+        assert_eq!(asked, level);
+        assert_eq!(priority, io_priority(level).raw(), "{level:?}");
+    }
+    store.stop();
+}
+
+/// A request's level crosses the object lane in its head and its holder serves it at that level: counted at it on
+/// the holder's device's pace, a Bulk read held to its slice's floor while a Standard request is in flight there,
+/// and a Critical one never held ([F179](../../../../../docs/src/features/latency-levels-in-the-object-store.md))
+#[test]
+fn a_level_crosses_the_lane_and_is_served_at_it() {
+    let (root_a, root_b) = (dir(), dir());
+    // B keeps no cache, so every read is its device's
+    let (store_a, store_b, holder, acceptor) = pair(root_a.path(), root_b.path(), 0, None);
+    let chunk = chunk_of(7);
+    let label = Label { sequence: 0, tag: 0x1e7 };
+    let written = bytes(CHUNK as usize);
+    let read = ChunkRequest::Read {
+        chunk,
+        offset: 0,
+        len: CHUNK,
+        labels: vec![label],
+    };
+    let expected = ChunkReply::Bytes {
+        label,
+        bytes: written.clone().into(),
+    };
+    let pace = store_b.pace_of(holder.slice).expect("B's slice has its device's pace");
+    let slice = store_b.slice_state(holder.slice).expect("B serves its slice");
+    futures::executor::block_on(async {
+        // the chunk written whole to B's slice, on B's own store
+        let wrote = store_b
+            .send(holder, ChunkRequest::Write(piece(chunk, label, 0, written.clone(), true)))
+            .await
+            .expect("sent");
+        assert_eq!(answer_of(wrote).await, ChunkReply::Done);
+        // a read at each level from A, counted at that level on B's device
+        for level in LatencyLevel::ALL {
+            let before = pace.counted(level);
+            assert_eq!(store_a.at(level).ask_holder(holder, read.clone()).await, expected, "{level:?}");
+            assert_eq!(pace.counted(level), before + 1, "a read at {level:?} was not counted at it on its holder");
+        }
+        // a Standard request in flight on B's slice holds a Bulk read from A to its floor
+        let held = slice.foreground();
+        let (_, floor_before) = pace.gate_takes();
+        assert_eq!(store_a.at(LatencyLevel::Bulk).ask_holder(holder, read.clone()).await, expected);
+        assert_eq!(pace.gate_takes().1, floor_before + 1, "a Bulk read across the lane was not held to its floor");
+        // and holds a Critical one not at all
+        let takes = pace.gate_takes();
+        assert_eq!(store_a.at(LatencyLevel::Critical).ask_holder(holder, read.clone()).await, expected);
+        assert_eq!(pace.gate_takes(), takes, "a Critical read across the lane passed a Bulk gate");
+        drop(held);
+    });
+    acceptor.join().expect("the acceptor ran");
+    store_a.stop();
+    store_b.stop();
 }

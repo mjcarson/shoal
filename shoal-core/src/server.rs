@@ -312,7 +312,7 @@ where
             .check_object_memory()
             .map_err(|why| ServerError::Shoal(ShoalError::InvalidConfig(why)))?;
         let scans = Arc::new(
-            scans::ScanResources::new(&conf, cpus.len())
+            scans::ScanResources::new(&conf, cpus.len(), conf.resources.object_cpus.len())
                 .map_err(|why| ServerError::Shoal(ShoalError::InvalidConfig(why)))?,
         );
         // what every shard holds in rows, one slot a shard, which a check of the node's memory
@@ -480,7 +480,7 @@ where
             transport: setup.transport.clone(),
         });
         let object_plan = (!object_cpus.is_empty())
-            .then(|| objects::plan(&conf, &devices, &object_cpus, identity.node, lane_plan));
+            .then(|| objects::plan(&conf, &devices, &object_cpus, identity.node, lane_plan, scans.paces.clone(), cpus.len()));
         // the object store every shard reaches its holders through, set once the store starts
         // after the shards answer (F86)
         let store_cell: Arc<std::sync::OnceLock<objects::ObjectStore>> = Arc::new(std::sync::OnceLock::new());
@@ -681,7 +681,7 @@ where
     /// scans ([F119](../../docs/src/features/scan-pacing.md))
     #[must_use]
     pub fn scan_paces(&self) -> Vec<Arc<scans::TablePace>> {
-        self.scans.paces.as_ref().map(scans::Paces::all).unwrap_or_default()
+        self.scans.paces.as_ref().map(|paces| paces.all()).unwrap_or_default()
     }
 
     /// The address the shards bind

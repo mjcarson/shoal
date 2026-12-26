@@ -4573,6 +4573,7 @@ where
                 shard_tx: self.shard_local_tx.clone(),
                 span: info_span!("Admin::resolve_stripe", %bucket, %path, stripe),
                 wait: self.conf.networking.query_deadline.duration() + OBJECT_QUERY_SLACK,
+                latency: LatencyLevel::Standard,
             },
             op,
             data: None,
@@ -6058,6 +6059,8 @@ where
     /// * `span` - The span of the object operation the bundle serves
     /// * `body` - The bundle's archive
     /// * `options` - The read level and deadline it is served under
+    /// * `latency` - The latency level of the operation it serves, which every step routed for it carries
+    ///   ([F179](../../../docs/src/features/latency-levels-in-the-object-store.md))
     #[allow(clippy::future_not_send)]
     async fn handle_internal(
         &mut self,
@@ -6065,6 +6068,7 @@ where
         span: Span,
         body: Bytes,
         options: Option<ReadOptions>,
+        latency: LatencyLevel,
     ) -> Result<(), ServerError>
     where
         for<'b> <<<D as ShoalDatabase>::ClientType as QuerySupport>::QueryKinds as Archive>::Archived:
@@ -6085,7 +6089,8 @@ where
             }
         };
         stamps.mark_decoded();
-        // routed as a client's is, past the front door
+        // routed as a client's is, past the front door, at its operation's level, which its grant was
+        // judged for where the operation was read (F179)
         self.send_to_shard(
             client,
             &span,
@@ -6095,7 +6100,7 @@ where
             base,
             options.as_ref(),
             Front::Internal,
-            None,
+            Some(latency),
         )
         .await
     }
@@ -6230,7 +6235,11 @@ where
             let _ = reply_tx.send(reply).await;
             return;
         }
-        // the operation runs on a task of its own, holding nothing of this shard
+        // the operation runs on a task of its own, holding nothing of this shard, at the level it named or
+        // an object operation's default, its grant judged above: in its level's queue, its store asked at
+        // its level and its internal bundles placed and routed at it
+        // ([F179](../../../docs/src/features/latency-levels-in-the-object-store.md))
+        let level = LatencyLevel::or_default(op.latency, RequestKind::Object);
         let pool_name = binding.pool.clone();
         let consumer = binding.consumer;
         let pool = pool.clone();
@@ -6241,6 +6250,7 @@ where
                 shard_tx: self.shard_local_tx.clone(),
                 span,
                 wait: self.conf.networking.query_deadline.duration() + OBJECT_QUERY_SLACK,
+                latency: level,
             },
             op,
             data,
@@ -6250,13 +6260,20 @@ where
             pool,
             consumer,
             map,
-            store,
+            store: store.map(|store| store.at(level)),
             store_starts,
             timings: self.conf.storage.object_timings.clone(),
             reply_tx,
             attempt,
         };
-        glommio::spawn_local(task.run()).detach();
+        match self.spawn_at(level, task.run()) {
+            Ok(spawned) => {
+                spawned.detach();
+            }
+            Err(error) => {
+                event!(Level::ERROR, msg = "an object operation's task could not be spawned", error = %error);
+            }
+        }
     }
 
     /// Send a respones back to the client
@@ -8558,7 +8575,8 @@ where
                     span,
                     body,
                     options,
-                } => self.handle_internal(client, span, body, options).await?,
+                    latency,
+                } => self.handle_internal(client, span, body, options, latency).await?,
                 // answer a page of a scan a connection read, and forget one answered (F144)
                 ServerMsg::ScanFrame { client, span, page } => {
                     self.handle_scan_frame(client, span, *page).await;

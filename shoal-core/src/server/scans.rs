@@ -364,8 +364,15 @@ pub struct TablePace {
     busy_at: AtomicU64,
     /// Bulk's takes the gate let on unpaced (F175)
     open_takes: AtomicU64,
-    /// Bulk's takes the gate held to their floor (F175)
+    /// Bulk's takes the gate held to their floor (F175), an object store's Bulk pieces' among them (F179)
     held_takes: AtomicU64,
+    /// How long the last object piece served at its floor on the device took, in nanoseconds, which
+    /// the next one's take from the share is estimated by; a millisecond until one has
+    /// ([F179](../../../docs/src/features/latency-levels-in-the-object-store.md))
+    floor_ns: AtomicU64,
+    /// The device time every object piece served at its floor on the device took, in nanoseconds, which
+    /// the share is charged with, for a test that the floor keeps to it (F179)
+    floor_time: AtomicU64,
     /// The scan bytes taken while no foreground read was in flight on it
     idle_bytes: AtomicU64,
     /// The scan bytes taken from its trickle
@@ -525,6 +532,54 @@ impl Drop for DeviceIo<'_> {
 /// its request's level since F175
 pub type ForegroundRead<'a> = DeviceIo<'a>;
 
+/// One I/O counted on a device at its level as [`DeviceIo`] counts it, holding its pace rather than
+/// borrowing it, for an object request whose answer outlives the task that counted it
+/// ([F179](../../../docs/src/features/latency-levels-in-the-object-store.md))
+#[derive(Debug)]
+pub struct HeldIo {
+    /// The device's pace
+    pace: Arc<TablePace>,
+    /// The slot it is counted in
+    slot: usize,
+    /// What it is, none for Bulk's, which is counted in flight nowhere
+    kind: Option<IoKind>,
+}
+
+impl Drop for HeldIo {
+    /// The I/O is done
+    fn drop(&mut self) {
+        if let Some(kind) = self.kind {
+            self.pace.end_io(&self.pace.slots[self.slot % self.pace.slots.len()], kind);
+        }
+    }
+}
+
+/// The device pace a slice's I/O is counted on, and the slot its executor counts in: a node's shards'
+/// slots first, then one an object executor (F179)
+#[derive(Debug, Clone)]
+pub struct PaceSlot {
+    /// The pace of the device the slice is on
+    pub pace: Arc<TablePace>,
+    /// The slot its executor counts in
+    pub slot: usize,
+}
+
+impl PaceSlot {
+    /// Count an I/O of the slice at its level, in flight until the guard drops if it is Standard or Critical
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The level of the request it serves
+    /// * `kind` - Whether it reads or writes
+    #[must_use]
+    pub fn io(&self, level: LatencyLevel, kind: IoKind) -> HeldIo {
+        self.pace.io_held(self.slot, level, kind)
+    }
+}
+
+/// The first estimate of an object piece's time at its floor, a millisecond, until one is measured (F179)
+const FIRST_FLOOR_NS: u64 = 1_000_000;
+
 impl TablePace {
     /// A device's pace, full to start
     ///
@@ -558,6 +613,8 @@ impl TablePace {
             busy_at: AtomicU64::new(0),
             open_takes: AtomicU64::new(0),
             held_takes: AtomicU64::new(0),
+            floor_ns: AtomicU64::new(FIRST_FLOOR_NS),
+            floor_time: AtomicU64::new(0),
             idle_bytes: AtomicU64::new(0),
             trickled_bytes: AtomicU64::new(0),
             share: Ceiling::with_burst(share, (share / 10).max(1)),
@@ -676,24 +733,50 @@ impl TablePace {
     pub fn io(&self, slot: usize, level: LatencyLevel, kind: IoKind) -> DeviceIo<'_> {
         // a slot past the node's shards shares another's line, which counts all the same
         let slot = &self.slots[slot % self.slots.len()];
+        let kind = Self::count_io(slot, level, kind);
+        DeviceIo { pace: self, slot, kind }
+    }
+
+    /// Count an I/O at its level in a slot, and in flight there if it is Standard or Critical
+    ///
+    /// Returns what it is counted in flight as, none for Bulk's.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - The slot it is counted in
+    /// * `level` - The level it is counted at
+    /// * `kind` - Whether it reads or writes
+    fn count_io(slot: &Slot, level: LatencyLevel, kind: IoKind) -> Option<IoKind> {
         slot.counted[level_index(level)].fetch_add(1, Ordering::Relaxed);
         // Bulk's holds nothing back, so nothing counts it in flight
         if level == LatencyLevel::Bulk {
-            return DeviceIo {
-                pace: self,
-                slot,
-                kind: None,
-            };
+            return None;
         }
         // a higher level's is in flight until it ends
         match kind {
             IoKind::Read => slot.reads.fetch_add(1, Ordering::Relaxed),
             IoKind::Write => slot.writes.fetch_add(1, Ordering::Relaxed),
         };
-        DeviceIo {
-            pace: self,
+        Some(kind)
+    }
+
+    /// Count an I/O on the device at its level as [`TablePace::io`] does, the guard holding the pace,
+    /// for an object request whose answer outlives the task that counted it
+    /// ([F179](../../../docs/src/features/latency-levels-in-the-object-store.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - The slot it is counted in: a shard's, or an object executor's past them
+    /// * `level` - The level it is counted at
+    /// * `kind` - Whether it reads or writes
+    #[must_use]
+    pub fn io_held(self: &Arc<Self>, slot: usize, level: LatencyLevel, kind: IoKind) -> HeldIo {
+        // counted as `io` counts it, the guard holding the pace rather than borrowing it
+        let kind = Self::count_io(&self.slots[slot % self.slots.len()], level, kind);
+        HeldIo {
+            pace: self.clone(),
             slot,
-            kind: Some(kind),
+            kind,
         }
     }
 
@@ -738,6 +821,106 @@ impl TablePace {
     #[must_use]
     pub fn gate_takes(&self) -> (u64, u64) {
         (self.open_takes.load(Ordering::Relaxed), self.held_takes.load(Ordering::Relaxed))
+    }
+
+    /// Whether an object store's Bulk piece may go on the device unpaced now: a solid state device's
+    /// while its gate is open, nothing higher having been in flight on it within the hold, and a
+    /// rotational device's while nothing higher is in flight on it
+    /// ([F179](../../../docs/src/features/latency-levels-in-the-object-store.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `now` - The time now
+    #[must_use]
+    pub fn open_to_bulk(&self, now: Instant) -> bool {
+        // a gated device by its gate, a disk by what is in flight on it
+        if self.gate.is_some() {
+            self.open(now)
+        } else {
+            !self.contended()
+        }
+    }
+
+    /// Count one of an object store's Bulk pieces as the gate let it on, open or held to its floor, beside
+    /// a scan's takes (F179)
+    ///
+    /// # Arguments
+    ///
+    /// * `open` - Whether it went unpaced
+    pub fn count_take(&self, open: bool) {
+        // the same two counts a scan's takes are counted in
+        if open {
+            self.open_takes.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.held_takes.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Take an object store's Bulk piece's estimated device time from the share, while its gate is shut:
+    /// the time the last piece at its floor on the device took, a millisecond until one has, and never
+    /// more than the share holds at once (F179)
+    ///
+    /// Returns what was taken, which [`TablePace::settle_floor`] settles by the time the piece took.
+    ///
+    /// # Errors
+    ///
+    /// How long to wait until the share holds it.
+    pub fn take_floor(&self) -> Result<u64, Duration> {
+        // the last piece's time, a burst at most, so a long piece is taken once the share is full
+        let taken = self.floor_ns.load(Ordering::Relaxed).clamp(1, self.share.burst());
+        self.share.take(taken)?;
+        Ok(taken)
+    }
+
+    /// Settle a floor piece's take by the time it took: what it took less given back, what it took more
+    /// charged, the share owing it if it holds less, at most a second's share, so a piece longer than the
+    /// share's burst still costs its whole time; and its time kept as the next piece's estimate (F179)
+    ///
+    /// # Arguments
+    ///
+    /// * `taken` - What [`TablePace::take_floor`] took for it
+    /// * `took` - How long it took, from its gate's passing to its answer
+    pub fn settle_floor(&self, taken: u64, took: Duration) {
+        let took = u64::try_from(took.as_nanos()).unwrap_or(u64::MAX).max(1);
+        // the next piece's estimate, and every floor piece's time together
+        self.floor_ns.store(took, Ordering::Relaxed);
+        self.floor_time.fetch_add(took, Ordering::Relaxed);
+        // what it took less given back, what it took more owed
+        if took < taken {
+            self.share.refund(taken - took);
+        } else if took > taken {
+            self.share.charge(took - taken, self.share.rate());
+        }
+    }
+
+    /// Give back a floor piece's take that its piece never used, since the recovery ceiling held too few
+    /// of its bytes, its estimate unchanged (F179)
+    ///
+    /// # Arguments
+    ///
+    /// * `taken` - What [`TablePace::take_floor`] took for it
+    pub fn refund_floor(&self, taken: u64) {
+        self.share.refund(taken);
+    }
+
+    /// The time the last object piece at its floor on the device took, in nanoseconds: the next one's
+    /// estimate (F179)
+    #[must_use]
+    pub fn floor_estimate(&self) -> u64 {
+        self.floor_ns.load(Ordering::Relaxed)
+    }
+
+    /// The device time every object piece at its floor on the device took together, in nanoseconds (F179)
+    #[must_use]
+    pub fn floor_time(&self) -> u64 {
+        self.floor_time.load(Ordering::Relaxed)
+    }
+
+    /// The device time the share holds now, in nanoseconds, below zero while a floor piece longer than
+    /// its burst is still owed, for a test (F179)
+    #[must_use]
+    pub fn share_held(&self) -> f64 {
+        self.share.held()
     }
 
     /// Whether any shard has a Standard or Critical read in flight on the device, which a rotational
@@ -1610,18 +1793,35 @@ impl Paces {
     /// * `path` - Where a table's archives are
     #[must_use]
     pub fn of(&self, path: &Path) -> Option<Arc<TablePace>> {
+        self.of_media(path, None)
+    }
+
+    /// The pace of the device a path is on as [`Paces::of`] finds it, made by what its claim found of
+    /// its disk when it is made first here: an object device's slice, whose device knows whether it is
+    /// rotational ([F179](../../../docs/src/features/latency-levels-in-the-object-store.md))
+    ///
+    /// A root that names its device's media still decides it, and a pace a table's root made first is
+    /// the device's whatever its claim found.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Where a table's archives or a slice's chunks are
+    /// * `rotational` - Whether the device's claim found it rotational, none to probe it
+    #[must_use]
+    pub fn of_media(&self, path: &Path, rotational: Option<bool>) -> Option<Arc<TablePace>> {
         let device = device_of(path)?;
-        // asked once a table a shard, at its start, so the lock is no query's cost
+        // asked once a table a shard and once a slice, at their start, so the lock is no query's cost
         let mut devices = self.devices.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(pace) = devices.iter().find(|pace| pace.device == device) {
             return Some(pace.clone());
         }
-        // what a root names of its device, or else what the kernel says of its disk, read once, as the
-        // pace is made: whether it is gated (F175) and whether its reads after its scans left it idle
-        // may be waking it (item 467)
-        let rotational = match self.media.iter().find(|(named, _)| *named == device) {
-            Some((_, rotational)) => *rotational,
-            None => {
+        // what a root names of its device, or else what its claim found or the kernel says of its disk,
+        // read once, as the pace is made: whether it is gated (F175) and whether its reads after its
+        // scans left it idle may be waking it (item 467)
+        let rotational = match (self.media.iter().find(|(named, _)| *named == device), rotational) {
+            (Some((_, named)), _) => *named,
+            (None, Some(claimed)) => claimed,
+            (None, None) => {
                 super::devices::probe::probe(path).is_ok_and(|facts| facts.rotational)
                     || super::devices::probe::test_rotational()
             }
@@ -1687,8 +1887,9 @@ pub struct ScanResources {
     /// in turn (F135)
     pub budget: Arc<Budget>,
     /// The pace of every device a table's archives are on, none on a node that answers no scans
-    /// (F119)
-    pub paces: Option<Paces>,
+    /// (F119); shared with the object store, whose slices' I/O is counted on the same devices' paces
+    /// ([F179](../../../docs/src/features/latency-levels-in-the-object-store.md))
+    pub paces: Option<Arc<Paces>>,
     /// Every link this node's connections leave by and the share of it its scans' answers take,
     /// read at its start; none on a node that answers no client's scan
     /// ([F147](../../../docs/src/features/scan-link-pace.md))
@@ -1709,14 +1910,18 @@ impl ScanResources {
     ///
     /// * `conf` - The node's config, `resources.scan_memory` settled
     /// * `shards` - How many shards the node runs
+    /// * `objects` - How many object executors it runs, each with a slot of its own after the shards' (F179)
     ///
     /// # Errors
     ///
     /// When two storage roots on one device name different media (F175).
-    pub fn new(conf: &Conf, shards: usize) -> Result<Self, String> {
-        // every device's pace, the devices whose roots name their media taken as named (F175)
+    pub fn new(conf: &Conf, shards: usize, objects: usize) -> Result<Self, String> {
+        // every device's pace, the devices whose roots name their media taken as named (F175), a slot
+        // a shard and one an object executor after them (F179)
         let paces = if conf.scans.enabled {
-            Some(Paces::new(shards, &conf.levels.bulk).with_media(&conf.storage.named_media())?)
+            Some(Arc::new(
+                Paces::new(shards + objects, &conf.levels.bulk).with_media(&conf.storage.named_media())?,
+            ))
         } else {
             None
         };
@@ -1741,7 +1946,7 @@ impl ScanResources {
 
 #[cfg(test)]
 mod tests {
-    use super::{burst_of, IoKind, PagePace, Paces, Placement, ReadAt, TablePace, CREDIT, LEARN_BYTES, WAKE_GAP};
+    use super::{burst_of, IoKind, PagePace, PaceSlot, Paces, Placement, ReadAt, TablePace, CREDIT, LEARN_BYTES, WAKE_GAP};
     use crate::server::conf::BulkLevel;
     use crate::shared::levels::LatencyLevel;
     use crate::shared::pools::Media;
@@ -2365,6 +2570,104 @@ mod tests {
         let read = disk.foreground(0, LatencyLevel::Standard);
         assert!(disk.busy());
         drop(read);
+    }
+
+    /// An object store's Bulk piece held to its floor takes its device's last floor piece's time from the
+    /// share, a millisecond before any was measured and never more than the share's burst at once; its
+    /// time is settled once it ends, what it did not use given back and what it used past its take owed,
+    /// a second's share at most, so a piece longer than the burst still costs its whole time
+    /// ([F179](../../../docs/src/features/latency-levels-in-the-object-store.md))
+    #[test]
+    fn a_floor_piece_takes_its_measured_time_from_the_share() {
+        // a share of 75 ms a second, holding 7.5 ms at once
+        let (rate, burst) = (75_000_000.0, 7_500_000.0);
+        let pace = TablePace::new(7, 1, CREDIT, CREDIT, Duration::from_millis(75), 16).with_gate(Duration::from_millis(5));
+        // the share refills while the test runs, 75 ns a microsecond, so every figure is read within a
+        // millisecond's refill of it
+        let near = |held: f64, want: f64| (held - want).abs() <= rate / 1_000.0;
+        // nothing measured yet: a millisecond taken
+        assert_eq!(pace.floor_estimate(), 1_000_000);
+        assert_eq!(pace.take_floor(), Ok(1_000_000));
+        assert!(near(pace.share_held(), burst - 1_000_000.0), "{}", pace.share_held());
+        // it took 400 µs: 600 µs given back, and 400 µs the next piece's estimate
+        pace.settle_floor(1_000_000, Duration::from_micros(400));
+        assert_eq!(pace.floor_estimate(), 400_000);
+        assert!(near(pace.share_held(), burst - 400_000.0), "{}", pace.share_held());
+        // the next took 20 ms, past the burst: the share owes what it held less, about 12.9 ms
+        assert_eq!(pace.take_floor(), Ok(400_000));
+        pace.settle_floor(400_000, Duration::from_millis(20));
+        assert!(near(pace.share_held(), burst - 20_400_000.0), "{}", pace.share_held());
+        assert_eq!(pace.floor_time(), 20_400_000);
+        // so the next waits until the debt is paid back and a burst more is held: about 0.27 s
+        let wait = pace.take_floor().expect_err("a piece was let on while its share owed");
+        assert!(wait > Duration::from_millis(250) && wait <= Duration::from_millis(280), "{wait:?}");
+        // and the debt is never more than a second's share, however long a piece took
+        pace.settle_floor(1, Duration::from_secs(10));
+        assert!(pace.share_held() >= -rate - 1.0, "{}", pace.share_held());
+        // a take its piece never used is given back whole, its estimate kept
+        let fresh = TablePace::new(8, 1, CREDIT, CREDIT, Duration::from_millis(75), 16).with_gate(Duration::from_millis(5));
+        let taken = fresh.take_floor().expect("a full share");
+        fresh.refund_floor(taken);
+        assert!(near(fresh.share_held(), burst), "{}", fresh.share_held());
+        assert_eq!(fresh.floor_estimate(), 1_000_000);
+    }
+
+    /// An object executor's I/O is counted at its level in a slot of its own past the shards', on the
+    /// pace its slice's device's claim made: a solid state device's Bulk is open only once nothing higher
+    /// was in flight within its hold, a disk's while nothing higher is in flight, Bulk's own I/O shuts
+    /// neither, and a root that names its device's media decides it over the claim
+    /// ([F179](../../../docs/src/features/latency-levels-in-the-object-store.md))
+    #[test]
+    fn an_object_read_is_counted_at_its_level_on_its_devices_pace() {
+        let dir = std::env::temp_dir();
+        let bulk = BulkLevel::default();
+        // two shards and one object executor, whose slot is the third
+        let claimed = Paces::new(3, &bulk);
+        let pace = claimed.of_media(&dir, Some(false)).expect("a device");
+        let slot = PaceSlot { pace: pace.clone(), slot: 2 };
+        let now = Instant::now();
+        assert!(pace.open_to_bulk(now));
+        // a Bulk read is counted at Bulk and shuts nothing
+        let bulk_read = slot.io(LatencyLevel::Bulk, IoKind::Read);
+        assert_eq!(pace.counted(LatencyLevel::Bulk), 1);
+        assert!(pace.open_to_bulk(now));
+        drop(bulk_read);
+        // a Critical read is the device's read at Critical, which shuts it while in flight and a hold after
+        let read = slot.io(LatencyLevel::Critical, IoKind::Read);
+        assert_eq!((pace.counted(LatencyLevel::Critical), pace.foreground_reads()), (1, 1));
+        assert!(!pace.open_to_bulk(now + Duration::from_secs(1)));
+        drop(read);
+        let later = now + Duration::from_secs(2);
+        assert!(!pace.open_to_bulk(later));
+        assert!(pace.open_to_bulk(later + bulk.hold.0));
+        // a Standard apply is the device's write
+        let apply = slot.io(LatencyLevel::Standard, IoKind::Write);
+        assert_eq!((pace.counted(LatencyLevel::Standard), pace.writes_in_flight()), (1, 1));
+        drop(apply);
+        assert_eq!(pace.writes_in_flight(), 0);
+        // a pace counts a piece taken open and one held to its floor apart
+        pace.count_take(true);
+        pace.count_take(false);
+        pace.count_take(false);
+        assert_eq!(pace.gate_takes(), (1, 2));
+        // a disk its claim found rotational has no gate: open while nothing higher is in flight
+        let disks = Paces::new(3, &bulk);
+        let disk = disks.of_media(&dir, Some(true)).expect("a device");
+        let slot = PaceSlot { pace: disk.clone(), slot: 2 };
+        assert!(disk.open_to_bulk(now));
+        let write = slot.io(LatencyLevel::Standard, IoKind::Write);
+        assert!(!disk.open_to_bulk(now));
+        drop(write);
+        assert!(disk.open_to_bulk(now));
+        // and a root that names its device rotational decides it whatever the claim found
+        let named = Paces::new(3, &bulk)
+            .with_media(&[(dir.clone(), Media::Rotational)])
+            .expect("a named root");
+        let named = named.of_media(&dir, Some(false)).expect("a device");
+        let write = named.io(2, LatencyLevel::Standard, IoKind::Write);
+        assert!(!named.open_to_bulk(now + Duration::from_secs(5)));
+        drop(write);
+        assert!(named.open_to_bulk(now + Duration::from_secs(5)));
     }
 
     /// A solid state device's gate lets Bulk on unpaced while no Standard or Critical I/O was in flight

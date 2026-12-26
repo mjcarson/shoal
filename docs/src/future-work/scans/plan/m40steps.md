@@ -104,13 +104,15 @@ nodes:
       - integration: { text: "A Standard scan's page takes a place ahead of every Bulk page waiting for one", test: "shoal/tests/scans.rs::a_standard_scans_page_takes_a_place_ahead_of_every_bulk_page_waiting_for_one", status: met }
   - id: "m40-objects"
     title: "The object store's executors by level"
+    status: "done"
     needs: ["m40-shard", "m40-device"]
-    docs: ["../latency-levels.md#the-object-store"]
+    docs: ["../latency-levels.md#the-object-store", "../../../features/latency-levels-in-the-object-store.md"]
     description:
       why: "An object executor's three queues and its background gates order foreground, recovery and scrubs by their kind alone."
-      what: "An object operation's foreground runs at its request's level, a rebuild and a move at Bulk, a scrub at Bulk's lowest floor, and its slices' I/O through its device's gate."
+      what: "An object operation runs at its request's level, a Critical one in a queue above the rest; every object I/O is counted on its device's pace; a rebuild's, move's, scrub's or client's Bulk piece is unpaced while its slice and device are idle, and otherwise takes its floor of F128's share, a scrub after recovery."
+      details: "Built as F179 (2026-12-26). Decided with the user while planning: a Bulk piece's floor is a share of device time, one piece a slice at a time while the gate is shut, each taking its device's last floor piece's measured time from F128's share (levels.bulk.device_time) and settled by what it took, unpaced under F88's ceiling while open; every object I/O is counted at its level on its device's pace, which the object store's Bulk consults, a pace made for object devices even with scans off and a slot an object executor after the shards'; a scrub shares the floor but waits out every rebuild or move piece in flight or waiting on its slice. As built: ObjectCritical at 2,000 shares and 50 us at Critical's ioprio, the background queue at Bulk's; the store's handle carries the level (ObjectStore::at); the lane's head names it in its first reserved byte, Standard as none, no wire version; an overrun is owed as debt down to one second's share, where the plan said up to what the share holds; a client's Bulk whole-chunk pieces are not gated, to keep a stream in order; ServerMsg::Internal carries the operation's level, and a background driver's bundles stay Standard. The criterion's second half is device_store.rs::a_rebuild_finishes_under_standard_load_at_saturation. Found: item 509 (I509), LatencyLevel::from_byte reads a byte past the three levels by its low two bits. Left in todos: the object lane's queues by level. Workspace run (2026-12-26, europa's tmdb node running): 4,025 of 4,027 passed, item 497's and item 506's rows failing as before. No lab A/B was run: M40's exit measures it. Its page is docs/src/features/latency-levels-in-the-object-store.md (F179)."
     acceptance:
-      - integration: "A get at Critical is answered ahead of Standard gets on a busy object executor, and a rebuild finishes under Standard load at saturation"
+      - integration: { text: "A get at Critical is answered ahead of Standard gets on a busy object executor, and a rebuild finishes under Standard load at saturation", test: "shoal/tests/device_store.rs::a_critical_get_is_answered_ahead_of_standard_gets_on_a_busy_object_executor", status: met }
   - id: "m40-bench"
     title: "The bench's levels and a node's figures by level"
     needs: ["m40-wire"]

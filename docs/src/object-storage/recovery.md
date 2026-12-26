@@ -251,8 +251,9 @@ as a destination, and to a number of rebuilds a device runs at once. A node's si
 cannot be right for both a rotational disk and an SSD beside it: sized for the SSD it
 saturates the disk, and sized for the disk it leaves the SSD's rebuild slow and its pool
 exposed for longer. **As built by [F88](../features/recovery-and-moves.md#budgets)**, every
-request a rebuild or a move makes is background: it waits until its slice has no foreground request
-in flight, at the source and at the destination, and draws its bytes from its device's
+request a rebuild or a move makes is background: it ~~waits until its slice has no foreground request
+in flight~~ goes unpaced while its slice has no foreground request in flight and, since [F179](../features/latency-levels-in-the-object-store.md), its device is open to
+Bulk, and takes its floor of F128's share otherwise, at the source and at the destination, and draws its bytes from its device's
 `recovery_ceiling`, 256 MiB/s on an SSD and 64 MiB/s otherwise; a shard runs four rebuilds and
 sixteen moves at once. Since [F91](../features/rotational-devices.md) "an SSD" is a device the kernel
 calls solid state, not one whose class is `ssd`, and a rebuild also waits for every apply in flight
@@ -385,7 +386,7 @@ record it today.
 | `overflowed_record_falls_back_to_backfill` | A device away past the bound is brought current by a backfill~~, including stripes that have no row~~. A stripe with no row is current on a holder that was away, since a put that misses a holder writes a row; only a new slice lacks one, and that is a move's, held by `move_serves_reads_and_writes_throughout` ([F88](../features/recovery-and-moves.md#backfill)) | M16 |
 | `rebuild_never_overwrites_a_newer_write` | A rebuild racing a write to the same stripe is refused and tried again against the new row | M16 |
 | `move_serves_reads_and_writes_throughout` | Every acknowledged write during a move is on the new slices after the switch, stripes no row names among them; no read fails for the move | M16 |
-| `rebuild_waits_for_the_slices_idle_time` | No rebuild piece is issued while its slice, as a source or as a destination, has a foreground operation in flight, and none past the device's ceiling ([X12](recovery-scrub-rates.md#2-a-rebuilds-destination)) | M16 |
+| `rebuild_waits_for_the_slices_idle_time` | ~~No rebuild piece is issued while its slice, as a source or as a destination, has a foreground operation in flight~~ A rebuild piece issued while its slice has a foreground operation in flight is held to its floor, one at a time from its device's share (since [F179](../features/latency-levels-in-the-object-store.md)), and none past the device's ceiling ([X12](recovery-scrub-rates.md#2-a-rebuilds-destination)) | M16 |
 | `node_down_inside_its_grace_rebuilds_nothing` | A node killed and returned inside the grace causes no rebuild, only the catch-up of what it missed | M16 |
 | `discard_requires_a_committed_fact` | No holder drops a chunk on a timer, on a default read's absence, or on a stager's word | M20 |
 | `retired_object_is_reclaimed` | After a replace and the grace, the old object's chunks and rows are gone and a reader of them fails by name | M20 |

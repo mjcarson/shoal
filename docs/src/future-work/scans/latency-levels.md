@@ -45,7 +45,7 @@ waits. What does not give way is the device and the link.
 | Resource | What a scan takes | Gives way when idle |
 | --- | --- | --- |
 | A shard's cpu | Its steps in the scan queue (`Shares::Static(100)`, `Latency::Matters(100 µs)`) beside the loop's queue (1,000 shares, 500 µs) and the medium queue a get's partition reads run in (500, 100 ms), and since [O192](../../appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll) the merge queue a merge's steps run in (500, 500 µs); its encode steps from the second inbox, while no message waits or once every 10 ms and fifty holds ([F117](../../features/scan-class.md)) | Yes |
-| An object executor's cpu | Three queues at a 100 µs goal; a rebuild, a move and a scrub wait for their slice's foreground and recovery | Partly |
+| An object executor's cpu | ~~Three queues at a 100 µs goal; a rebuild, a move and a scrub wait for their slice's foreground and recovery~~ Four since [F179](../../features/latency-levels-in-the-object-store.md), Critical's above the three, a request in its level's queue; a rebuild's, a move's, a scrub's and a client's Bulk piece unpaced while its slice and device are idle, at its floor of F128's share otherwise, a scrub after recovery | ~~Partly~~ Yes since F179, with a floor |
 | A device | F119's ceiling, its trickle while a foreground read is in flight, F128's share of busy time, sixteen scan reads in flight | **No** |
 | A link | F147's quarter of the link, set on each socket by `SO_MAX_PACING_RATE`, ~~every scan's answers~~ a Bulk scan's alone since [F177](../../features/latency-levels-at-a-link.md), a Standard or Critical scan's never paced | **No**, and since X43 it stays so for Bulk |
 | A shard's places and the scan budget | Two scan pages in flight a shard, ~~drawn in turn~~ at each level since [F178](../../features/latency-levels-places-and-budget.md), drawn in turn by level, shares by principal ([F148](../../features/scan-shares.md)) | ~~Yes~~ No since F178; before it yes, ~~though a shed page is not served in turn~~ ~~a freed place held for the scan of its principal shed there longest ago since [Resolved #446](../../appendix/resolved/scans-served-in-turn.md)~~ a page past the places waiting on the shard, a freed place going to the queued page whose principal, then scan, holds the fewest, since [O198](../../appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard) |
@@ -151,7 +151,8 @@ node that asks no authentication, is held to nothing.
   queues, Bulk's today's scan queue. A queue costs a few hundred bytes and a heap entry; a request costs nothing more
   than a spawn into another handle. As built ([F174](../../features/latency-levels-in-the-shard.md)), a read barrier and a partition's read are spawned so,
   the reads by one loader in Critical's queue rather than a loader a level; ~~a page's task~~ a scan's steps stay in the
-  scan queue, which their yield needs, and an object operation's task is m40-objects'.
+  scan queue, which their yield needs, and ~~an object operation's task is m40-objects'~~ an object operation's task is
+  spawned into its level's queue since [F179](../../features/latency-levels-in-the-object-store.md).
 - **What a step yields to is unchanged**: Bulk's steps yield where scan steps yield now, on `need_preempt`, which a
   higher level's work coming in raises through the latency ring.
 - **A Critical request's way in is Critical's too.** [X43](latency-levels-priced.md#leg-1-the-cpu-a-critical-get-by-its-queue-and-its-ring)
@@ -172,7 +173,7 @@ node that asks no authentication, is held to nothing.
 ### A device
 
 **Built as [F175](../../features/latency-levels-at-a-device.md)** (2026-12-26), as this section says but where it
-says otherwise: the object store's slices are left to m40-objects, a merge is counted as one job rather than write
+says otherwise: the object store's slices are left to m40-objects (counted since [F179](../../features/latency-levels-in-the-object-store.md)), a merge is counted as one job rather than write
 by write, and ~~each SQE's `ioprio` is m40-ioprio's~~ each SQE's `ioprio` is
 [F176](../../features/latency-levels-io-priority.md)'s. A root may name its `media`, which overrides the kernel's probe.
 
@@ -264,8 +265,18 @@ bound (10 ms) is served next, so Bulk never starves. Both were chosen with the u
 ### The object store
 
 An object operation's foreground runs at its request's level, Standard by default; a rebuild and a move at Bulk; a
-scrub at Bulk with the lowest floor. Each object executor's three queues become the levels' queues, and its slices'
+scrub at Bulk ~~with the lowest floor~~. Each object executor's three queues become the levels' queues, and its slices'
 I/O goes through its device's gate as a table's does.
+
+**As built** by [F179](../../features/latency-levels-in-the-object-store.md) (2026-12-26), with three choices made with the user. An object executor runs a Critical queue
+above its foreground, apply and background queues, at a shard's Critical figures, and its background queue reads at
+Bulk's I/O priority. The object lane's head names a request's level in its first reserved byte, Standard as none, so
+no wire version was needed. Every object I/O is counted at its level on its device's pace, in a slot of its executor's
+own, so a table scan's gate and the object store's shut for each other. A Bulk piece runs unpaced while its slice is
+idle and its device open to Bulk, and otherwise **takes its floor**: one piece a slice at a time, its device's last
+floor piece's time taken from F128's share and settled by what it took. A scrub does not take a lower floor: it shares
+the floor and waits out every rebuild or move piece in flight or waiting on its slice. The lane's own queues stay first
+in, first out ([todos](../../appendix/todos.md#the-object-lanes-queue-by-level)).
 
 ### The settings
 

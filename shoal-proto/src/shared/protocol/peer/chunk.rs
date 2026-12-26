@@ -1,7 +1,7 @@
 //! The object lane's frames: what one node asks of a slice on another, and its answer
 //!
 //! ```text
-//!  request  : [header][id u64][kind u8][flags u8][reserved 6 B][body]
+//!  request  : [header][id u64][kind u8][flags u8][level u8][reserved 5 B][body]
 //!  piece    : [stream u64][chunk][label][chunk bytes u64][unit bytes u32][crcs u32][length u64][offset u64][last u8][reserved 3 B][stripe length u32][crcs][units]
 //!  response : [header][id u64][answer u8][code u8][reserved 6 B][body]
 //!  chunk    : [consumer u64][tablet u16][sub u16][reserved 4 B][object u128][stripe u64][position u8][reserved 7 B]
@@ -28,6 +28,11 @@
 //!
 //! **No label on this lane is marked.** A marked label names a state no holder holds; a request
 //! carrying one is malformed.
+//!
+//! **A request's level is read where a build before levels reads nothing.** Its byte is the first
+//! of the six a build before levels skips unread, so it serves the request at its kind's default,
+//! and a request that names none writes zero there, byte for byte as before levels
+//! ([F179](../../../../../docs/src/features/latency-levels-in-the-object-store.md)).
 
 use std::ops::{Deref, DerefMut};
 
@@ -36,6 +41,7 @@ use rkyv::util::AlignedVec;
 
 use super::super::ProtocolError;
 use super::{u16_at, u32_at, u64_at};
+use crate::shared::levels::LatencyLevel;
 use crate::shared::objects::Label;
 use crate::shared::poolmap::PlacementGroup;
 use crate::shared::stripes::ChunkId;
@@ -67,6 +73,24 @@ pub fn is_piece(head: &[u8]) -> bool {
     head.get(8).is_some_and(|kind| {
         matches!(ChunkKind::from_byte(*kind), Ok(ChunkKind::Write | ChunkKind::Stage))
     })
+}
+
+/// Where a request's level is in its head: the first byte a build before levels skips as reserved (F179)
+const LEVEL_AT: usize = 10;
+
+/// The latency level a request's head names, from its head's [`CHUNK_HEAD_LEN`] bytes, if it names one
+///
+/// Read by [`LatencyLevel::from_byte`], as a forward's preamble byte is: zero is none, and a level is never a
+/// reason to refuse a request, so one that names none runs at its kind's default
+/// ([F179](../../../../../docs/src/features/latency-levels-in-the-object-store.md)).
+///
+/// # Arguments
+///
+/// * `head` - The request body's first bytes
+#[must_use]
+pub fn level_of(head: &[u8]) -> Option<LatencyLevel> {
+    // the byte after the flags, as a forward's preamble writes a level
+    head.get(LEVEL_AT).and_then(|raw| LatencyLevel::from_byte(*raw))
 }
 
 /// How many checksums a piece carries, from its [`PIECE_FIXED_LEN`] bytes of fixed fields (F111)
@@ -1059,8 +1083,20 @@ impl ChunkRequest {
     /// * `id` - The correlation id its answer comes back under
     #[must_use]
     pub fn encode_body(&self, id: u64) -> Vec<u8> {
+        self.encode_body_at(id, None)
+    }
+
+    /// The bytes of this request's body, its head naming a latency level or none
+    /// ([F179](../../../../../docs/src/features/latency-levels-in-the-object-store.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The correlation id its answer comes back under
+    /// * `level` - The level its head names, none for its kind's default, written as before levels
+    #[must_use]
+    pub fn encode_body_at(&self, id: u64, level: Option<LatencyLevel>) -> Vec<u8> {
         let mut out = Vec::with_capacity(CHUNK_HEAD_LEN + 256);
-        self.encode_into(id, 0, &mut out);
+        self.encode_into(id, 0, level, &mut out);
         out
     }
 
@@ -1074,8 +1110,21 @@ impl ChunkRequest {
     /// * `id` - The correlation id the sender waits on
     #[must_use]
     pub fn encode_parts(&self, id: u64) -> Vec<Bytes> {
+        self.encode_parts_at(id, None)
+    }
+
+    /// The bytes of this request's body as parts, as [`ChunkRequest::encode_parts`] makes them, its
+    /// head naming a latency level or none
+    /// ([F179](../../../../../docs/src/features/latency-levels-in-the-object-store.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - The correlation id the sender waits on
+    /// * `level` - The level its head names, none for its kind's default, written as before levels
+    #[must_use]
+    pub fn encode_parts_at(&self, id: u64, level: Option<LatencyLevel>) -> Vec<Bytes> {
         let mut parts = Parts::default();
-        self.encode_into(id, 0, &mut parts);
+        self.encode_into(id, 0, level, &mut parts);
         parts.finish()
     }
 
@@ -1085,20 +1134,22 @@ impl ChunkRequest {
     ///
     /// * `id` - The correlation id the sender waits on
     /// * `flags` - The flags of the requests it is wrapped in
+    /// * `level` - The latency level its head names, if any (F179)
     /// * `out` - Where its bytes go
-    fn encode_into(&self, id: u64, flags: u8, out: &mut impl Sink) {
+    fn encode_into(&self, id: u64, flags: u8, level: Option<LatencyLevel>, out: &mut impl Sink) {
         // a background request is the request it wraps, with the flag in its head, and a scrub's
         // the same with its own
         if let ChunkRequest::Background(inner) = self {
-            return inner.encode_into(id, flags | FLAG_BACKGROUND, out);
+            return inner.encode_into(id, flags | FLAG_BACKGROUND, level, out);
         }
         if let ChunkRequest::Scrub(inner) = self {
-            return inner.encode_into(id, flags | FLAG_SCRUB, out);
+            return inner.encode_into(id, flags | FLAG_SCRUB, level, out);
         }
-        // the head: the correlation id, the kind and its flags
+        // the head: the correlation id, the kind, its flags and its level, zero for none as before
+        // levels (F179)
         out.put(&id.to_le_bytes());
-        out.put(&[self.kind() as u8, flags]);
-        out.put(&[0u8; 6]);
+        out.put(&[self.kind() as u8, flags, LatencyLevel::as_byte(level)]);
+        out.put(&[0u8; 5]);
         // then the kind's own fields
         match self {
             ChunkRequest::Background(_) | ChunkRequest::Scrub(_) => {
@@ -1292,6 +1343,7 @@ impl ChunkRequest {
                 "an object lane request carries a flag this build does not read",
             ));
         }
+        // its level, which `level_of` reads from the head, and five reserved bytes (F179)
         reader.skip(6)?;
         let request = match kind {
             ChunkKind::List => {
@@ -1997,9 +2049,10 @@ impl<'a> Reader<'a> {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChunkBytes, ChunkKind, ChunkReply, ChunkRequest, ListedChunk, ParityChange, Piece, SealScope, StoreCode, UnitBytes, CHUNK_HEAD_LEN,
-        SUMMARY_LEN, CHUNK_ID_LEN, LABEL_LEN,
+        level_of, ChunkBytes, ChunkKind, ChunkReply, ChunkRequest, ListedChunk, ParityChange, Piece, SealScope, StoreCode, UnitBytes,
+        CHUNK_HEAD_LEN, SUMMARY_LEN, CHUNK_ID_LEN, LABEL_LEN,
     };
+    use crate::shared::levels::LatencyLevel;
     use crate::shared::objects::Label;
     use crate::shared::poolmap::PlacementGroup;
     use crate::shared::protocol::ProtocolError;
@@ -2185,6 +2238,47 @@ mod tests {
         // the scope's byte follows its chunk identity
         body[CHUNK_HEAD_LEN + CHUNK_ID_LEN] = 9;
         assert!(ChunkRequest::decode(&body).is_err());
+    }
+
+    /// A request's level rides in its head's first reserved byte: none writes the body byte for byte as before levels,
+    /// each level reads back from the head, the request decodes the same whatever its level, its parts carry it too,
+    /// and the five bytes after it are read by nobody (F179)
+    #[test]
+    fn a_lane_requests_level_rides_its_head_and_none_encodes_as_before() {
+        let read = ChunkRequest::Read {
+            chunk: chunk(),
+            offset: 0,
+            len: 16,
+            labels: vec![label(4, 2)],
+        };
+        // none: the body as `encode_body` wrote it before levels, its six reserved bytes zero
+        let plain = read.encode_body(21);
+        assert_eq!(read.encode_body_at(21, None), plain);
+        assert!(plain[10..CHUNK_HEAD_LEN].iter().all(|byte| *byte == 0), "{:?}", &plain[..CHUNK_HEAD_LEN]);
+        assert_eq!(level_of(&plain), None);
+        // each level in the head's byte after the flags, the rest of the body unchanged, and the request read back
+        // whole by a decoder that skips the byte, as a build before levels does
+        for level in LatencyLevel::ALL {
+            let body = read.encode_body_at(21, Some(level));
+            assert_eq!(level_of(&body), Some(level));
+            assert_eq!(body[10], LatencyLevel::as_byte(Some(level)));
+            assert_eq!(body[..10], plain[..10]);
+            assert_eq!(body[11..], plain[11..]);
+            assert_eq!(ChunkRequest::decode(&body).unwrap(), (21, read.clone()));
+            // as parts, as a lane writes it
+            let parts: Vec<u8> = read.encode_parts_at(21, Some(level)).concat();
+            assert_eq!(parts, body);
+        }
+        // a background request names a level beside its flag, which still makes it Bulk where it is served
+        let background = ChunkRequest::Background(Box::new(read.clone()));
+        let body = background.encode_body_at(5, Some(LatencyLevel::Standard));
+        assert_eq!((body[9], level_of(&body)), (1, Some(LatencyLevel::Standard)));
+        assert_eq!(ChunkRequest::decode(&body).unwrap(), (5, background));
+        // the reserved bytes are read by nobody, so a later build's use of them changes nothing here
+        let mut later = read.encode_body_at(21, Some(LatencyLevel::Bulk));
+        later[11..CHUNK_HEAD_LEN].copy_from_slice(&[0xff; 5]);
+        assert_eq!(level_of(&later), Some(LatencyLevel::Bulk));
+        assert_eq!(ChunkRequest::decode(&later).unwrap(), (21, read));
     }
 
     /// A listing and its answer read back as written, and any request flagged background reads

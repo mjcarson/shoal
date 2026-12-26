@@ -117,8 +117,9 @@ Three things W43 had not seen changed its wire design, each decided with the use
   resolved (`QueryMetadata::latency`), and a scan's calls between shards still carry none.
 - **A scan's page and an object's operation to a build before levels go at their defaults**, whatever was named. Such a
   node judges no Critical grant either.
-- **The level of a bundle the object layer builds on a shard is none**: an object's bundles to its generated tables take a
-  bundle's default (m40-objects).
+- ~~**The level of a bundle the object layer builds on a shard is none**: an object's bundles to its generated tables take a
+  bundle's default (m40-objects).~~ Since [F179](latency-levels-in-the-object-store.md) an object operation's bundles to its generated tables carry its
+  level, and a background driver's go at Standard.
 - **`shoal-bench` and `shoaladm bench` name no level** (m40-bench).
 - **`At` has no `exists`**: `at(level).send_one(..)` of an `Exists` query reads the same.
 

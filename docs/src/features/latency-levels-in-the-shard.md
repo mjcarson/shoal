@@ -153,7 +153,9 @@ Three choices were made with the user on 2026-12-25:
 - **A revoked `critical` grant does not move an open connection's relays,** judged once at the handshake. Each
   bundle is still judged query by query.
 - **A forward's answers come back to its origin as peer frames, at System.**
-- **`Internal` waits as Standard,** and an object operation's tasks are m40-objects'.
+- ~~**`Internal` waits as Standard,** and an object operation's tasks are m40-objects'.~~ Since [F179](latency-levels-in-the-object-store.md) an
+  `Internal` bundle carries its object operation's level and waits at it, and the operation's task is spawned into its
+  level's queue. A background driver's bundles still go at Standard.
 - **A Critical read's completion lands on glommio's main ring.** The latency ring is m40-latency-ring's.
 - **Two connections a node carry a client's Critical bundles** by default. A burst wider than their writes shares them.
 

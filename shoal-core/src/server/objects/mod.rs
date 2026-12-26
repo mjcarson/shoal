@@ -21,12 +21,14 @@ pub mod serve;
 pub mod store;
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 pub use executor::{Holder, ObjectPlan, ObjectStore, Owner, ScrubSlices};
 pub use range::{RangePart, RangeParts};
 
 use crate::server::conf::{Conf, OBJECT_IO_MEMORY};
 use crate::server::devices::NodeDevices;
+use crate::server::scans::Paces;
 use store::SliceOptions;
 
 /// What a node's object executors are to be, from its configuration and what it claimed
@@ -43,6 +45,9 @@ use store::SliceOptions;
 /// * `cpus` - Where its object executors run
 /// * `node` - The node, which a holder on it is local to
 /// * `lanes` - How its executors dial an object lane, on a cluster node
+/// * `paces` - The node's device paces when its scans are on, which its slices' I/O is counted on
+///   beside its tables' ([F179](../../../../docs/src/features/latency-levels-in-the-object-store.md))
+/// * `shards` - How many shards the node runs, whose slots come before the executors' on a pace
 #[must_use]
 pub fn plan(
     conf: &Conf,
@@ -50,6 +55,8 @@ pub fn plan(
     cpus: &[cpus::ObjectCpu],
     node: crate::shared::identity::NodeId,
     lanes: Option<lane::LanePlan>,
+    paces: Option<Arc<Paces>>,
+    shards: usize,
 ) -> ObjectPlan {
     let slices = devices
         .devices
@@ -79,6 +86,9 @@ pub fn plan(
             })
         })
         .collect();
+    // the node's device paces, or with its scans off a set of the object store's own, made as the scans'
+    // would be, so every slice is counted and gated by level whatever the node answers (F179)
+    let paces = paces.unwrap_or_else(|| Arc::new(own_paces(conf, shards + cpus.len())));
     ObjectPlan {
         cpus: cpus.to_vec(),
         budget: conf.resources.object_budget() as u64,
@@ -87,5 +97,32 @@ pub fn plan(
         slices,
         node,
         lanes,
+        paces,
+        pace_slots: shards,
+    }
+}
+
+/// The object store's own device paces on a node whose scans are off, made from its Bulk level and the
+/// media its roots name as the scans' would be (F179)
+///
+/// Two roots on one device that name different media are refused at the start of a node whose scans
+/// are on; here the names are dropped, said once, and each device's claim decides it.
+///
+/// # Arguments
+///
+/// * `conf` - The node's configuration
+/// * `slots` - Every slot a pace keeps: the shards', then the object executors'
+fn own_paces(conf: &Conf, slots: usize) -> Paces {
+    // the roots' media where they agree, the claims' otherwise
+    match Paces::new(slots, &conf.levels.bulk).with_media(&conf.storage.named_media()) {
+        Ok(paces) => paces,
+        Err(why) => {
+            tracing::event!(
+                tracing::Level::WARN,
+                msg = "two storage roots on one device name different media; each object device's claim decides its pace",
+                why = %why,
+            );
+            Paces::new(slots, &conf.levels.bulk)
+        }
     }
 }

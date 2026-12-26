@@ -56,7 +56,9 @@ Two choices were made with the user on 2026-12-26
   - `at_level(level, future)` is `with_io_priority(io_priority(level), future)`. A scan page's task
     (`shard/scan.rs`, at `ScanAsk::latency`) and a scan's walk (`shard/walk.rs`, `WalkClass::Scan` alone, at
     `WalkAsk::latency`) run under it. A driver's walk runs at the medium queue's, its level never read.
-  - The high, medium and merge queues, the group WAL's tasks and the object executors' queues keep `DEFAULT`.
+  - The high, medium and merge queues and the group WAL's tasks keep `DEFAULT`, as ~~the object executors' queues
+    do~~ an object executor's foreground and apply queues do since [F179](latency-levels-in-the-object-store.md), whose Critical queue carries Critical's
+    priority and whose background queue Bulk's.
 
 ## Design choices
 
@@ -89,7 +91,9 @@ Two choices were made with the user on 2026-12-26
 - **The lab's schedulers order nothing by level.** mq-deadline, on the lab's disks, reads an `ioprio`'s class alone
   (`enum dd_prio`), so every level is one queue there, and the NVMe's `none` reads nothing. A device orders by
   level only under a scheduler that reads a level within its class, as BFQ does, or under O251's idle class.
-- **The object store's I/O carries none** until m40-objects gives its executors' queues their levels.
+- ~~**The object store's I/O carries none** until m40-objects gives its executors' queues their levels.~~ Since
+  [F179](latency-levels-in-the-object-store.md) an object executor's Critical queue reads at Critical's priority and its background queue, where every Bulk
+  piece runs, at Bulk's.
 - **A get parked on a load already in flight** waits for a read made at the level the load was started with
   (F174's limitation).
 - **A task the scan's page or walk spawns into the running queue** runs at the scan queue's priority, Bulk's, after its

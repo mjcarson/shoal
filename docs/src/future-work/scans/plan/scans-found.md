@@ -2046,6 +2046,15 @@ nodes:
       details: "Filed 2026-12-26 by m40-shard's measurement, which held europa's tmdb node from 23:56 to about 01:03 through its timing and its workspace run. At 00:26:19 titan logged *a down member's grace has elapsed; removing it* for europa (`aa3926a6`, elapsed 1,800,396 ms of a 1,800,000 ms grace) and recorded an `Expiry` plan, blocked since no fourth member can take europa's copies. europa is up again as a voter in the phase `removing`; 3 of 3 copies are held and writes admitted. The cluster was bootstrapped again on 2026-12-25 with the default grace, and that day's holds of titan and hyperion were under 25 minutes. Sixty lab files stop `shoal-tmdb`, and none names the grace. Fix direction: a hold suspends its member's grace (`Maintenance { node, suspend: true }`) once it is called down and resumes it after, or the tmdb cluster takes a longer `auto_remove_after`. Restoring europa's member is the user's call."
     acceptance:
       - feature: "A lab hold longer than the cluster's grace leaves its member in the phase `member`, shown by `status` after a hold of more than 30 minutes"
+  - id: "I509"
+    title: "Item 509: `LatencyLevel::from_byte` reads a byte past the three levels as a level, where its doc says none"
+    docs: ["../../../appendix/known-issues.md#509-latencylevelfrom_byte-reads-a-byte-past-the-three-levels-as-a-level-where-its-doc-says-none"]
+    description:
+      why: "`LatencyLevel::from_byte` reads a byte through the frame header's two level bits, so 5 reads as Critical and 6 as Standard, where its doc promises none for any byte past the three levels."
+      what: "Every byte above 3 reads as none, as the doc says, so a later build's new level values are served at a request's default."
+      details: "Filed 2026-12-26 by m40-objects (F179), whose object lane head test first asserted the doc's contract for a byte of 9 and failed: left Some(Critical), right None. It costs nothing today: every build writes as_byte, 0 to 3, and the bytes it reads (a forward's preamble, an object lane request's head) come between nodes, judged where the request came in. Fix direction: return none for a byte above 0b11, with a unit test over every byte. Its page is known-issues.md's item 509, in m40-objects' commit."
+    acceptance:
+      - unit: "A byte of every value above 3 reads as none through `LatencyLevel::from_byte`, by a unit test over all 256"
   - id: "I490"
     title: "Item 490: a write with a move's old quorum short by one is answered Ok under the workspace's load"
     status: done

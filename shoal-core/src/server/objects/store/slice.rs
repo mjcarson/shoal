@@ -382,6 +382,10 @@ pub struct Slice {
     removed: RefCell<HashMap<crate::shared::protocol::peer::chunk::SealScope, std::time::Instant>>,
     /// Its executor's cache of the units its reads verified, when the node keeps one (F102)
     cache: std::cell::OnceCell<Rc<UnitCache>>,
+    /// The pace of the device it is on and the slot its executor counts in, which every request on it
+    /// is counted on at its level and its Bulk pieces are gated by
+    /// ([F179](../../../../../docs/src/features/latency-levels-in-the-object-store.md))
+    pace: std::cell::OnceCell<crate::server::scans::PaceSlot>,
 }
 
 impl Slice {
@@ -522,6 +526,7 @@ impl Slice {
             seals: RefCell::new(HashMap::new()),
             removed: RefCell::new(HashMap::new()),
             cache: std::cell::OnceCell::new(),
+            pace: std::cell::OnceCell::new(),
         });
         slice.recover(found).await?;
         // a journal at another length than asked: made again once it holds nothing, kept until then
@@ -1921,6 +1926,23 @@ impl Slice {
         {
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    /// Give the slice the pace of its device and its executor's slot, once, as the executor opens it
+    /// ([F179](../../../../../docs/src/features/latency-levels-in-the-object-store.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `pace` - Its device's pace and the slot its executor counts in
+    pub fn set_pace(&self, pace: crate::server::scans::PaceSlot) {
+        // a slice is given its device's pace once, at its open on its owner
+        let _ = self.pace.set(pace);
+    }
+
+    /// The pace of the device it is on and its executor's slot, none for a slice no pace was found for (F179)
+    #[must_use]
+    pub fn device_pace(&self) -> Option<&crate::server::scans::PaceSlot> {
+        self.pace.get()
     }
 
     /// Give the slice its executor's cache of the units its reads verify, once, as the executor

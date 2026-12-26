@@ -438,7 +438,10 @@ impl Streams {
     /// * `place` - Whether the chunk goes straight into place (a put's) or is staged
     /// * `piece` - The piece
     /// * `aligned` - Its units, where a lane read them apart for its device (F111)
+    /// * `queue` - The queue a stream it begins is written in, Critical's for a Critical piece, none for
+    ///   the one this runs in ([F179](../../../../docs/src/features/latency-levels-in-the-object-store.md))
     /// * `reply` - How its sender is answered
+    #[allow(clippy::too_many_arguments)]
     pub fn take(
         &self,
         slice: Rc<Slice>,
@@ -446,6 +449,7 @@ impl Streams {
         place: bool,
         piece: Piece,
         aligned: Option<glommio::io::DmaBuffer>,
+        queue: Option<glommio::TaskQueueHandle>,
         reply: Replier,
     ) {
         let key = (slice.state().id, origin, piece.stream);
@@ -500,10 +504,23 @@ impl Streams {
             Next::Queued => {}
             Next::Start(receiver) => {
                 let streams = self.clone();
-                glommio::spawn_local(async move {
+                let task = async move {
                     streams.write(slice, key, place, receiver).await;
-                })
-                .detach();
+                };
+                // in the queue it was given, else the one this runs in (F179)
+                match queue {
+                    Some(queue) => match glommio::spawn_local_into(task, queue) {
+                        Ok(spawned) => {
+                            spawned.detach();
+                        }
+                        Err(error) => {
+                            event!(Level::WARN, msg = "a whole chunk's stream could not be spawned", error = %error);
+                        }
+                    },
+                    None => {
+                        glommio::spawn_local(task).detach();
+                    }
+                }
             }
         }
     }

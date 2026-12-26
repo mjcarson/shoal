@@ -175,7 +175,9 @@ drain it first, while it serves its copies, decided with the user; ten in ten mi
 - **A byte budget for each device**, shared with recovery ([S10](recovery.md#budgets)). A
   scrub that is not bounded in bytes is the F44 arrangement, and on a rotational disk it is
   the foreground's latency. Since [X12](recovery-scrub-rates.md) the budget is a ceiling, and
-  the scrub takes the slice's idle time beneath it, a piece of 1 MiB at a time.
+  the scrub takes the slice's idle time beneath it, a piece of 1 MiB at a time. Since
+  [F179](../features/latency-levels-in-the-object-store.md) a slice that is never idle still scrubs, at its floor: one
+  Bulk piece a slice at a time from F128's share of its device's time, after every rebuild or move piece.
 - **A cadence for each kind**, and a window of hours a scrub may run in. A deep scrub's
   interval is how long a pass takes beside its device's foreground, and is not a constant (X12).
 - **Staggered by placement group**, so that a pool's scrubs do not all start together.
@@ -316,7 +318,7 @@ through, the foreground's distribution before, during and after, and what the sc
 | `parity_check_finds_wrong_parity_that_verifies` | Parity staged with a deliberate error, every unit valid, is found by a deep scrub and is not repaired by a rule | M18 |
 | `scrub_resumes_from_its_cursor` | A leader killed in mid scrub is followed by one that continues, and no placement group is skipped | M17 |
 | `scrub_stays_inside_its_byte_budget` | A device's scrub reads never exceed its budget over any ~~second~~ window, beyond the one second's worth its ceiling starts with ([F89](../features/scrub-and-repair.md)) | M17 |
-| `scrub_waits_for_the_slices_idle_time` | No scrub read is issued while its slice has a foreground operation in flight, and at most one is in flight at once ([X12](recovery-scrub-rates.md#the-comparison)) | M17 |
+| `scrub_waits_for_the_slices_idle_time` | ~~No scrub read is issued while its slice has a foreground operation in flight~~ A scrub read issued while its slice has a foreground operation in flight is held to its floor (since [F179](../features/latency-levels-in-the-object-store.md)), none while a rebuild's is, and at most one is in flight at once ([X12](recovery-scrub-rates.md#the-comparison)) | M17 |
 | `unexplained_chunk_is_found_and_reclaimed` | A chunk no row names is found by a light scrub and removed only on a committed fact | M20 |
 
 ## Related

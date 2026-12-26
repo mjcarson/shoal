@@ -76,6 +76,12 @@ could bring it under; its shards then hold their evictable rows to a **reserve**
 their budgets, and a node whose floor at ready leaves its rows nothing is refused
 ([Resolved #338](resolved/resident-floor-reserve.md)).
 
+**Floor** (a Bulk piece's) — What an object store's Bulk piece takes while its slice's gate is shut: the slice's one
+floor permit, so one piece a slice at a time, and its device's last floor piece's time from F128's share
+(`levels.bulk.device_time`), settled by what it took, an overrun owed. A rebuild's, a move's, a scrub's and a client's
+Bulk piece take it; a scrub only once no rebuild or move piece is in flight or waiting. Not a node's floor, above. See
+[F179](../features/latency-levels-in-the-object-store.md).
+
 **Active archive** — The one archive currently receiving newly compacted partitions. Rotated
 rather than compacted in place, to avoid invalidating entries written earlier in the same
 compaction pass.
@@ -327,9 +333,10 @@ a chunk placed at its id verifies. Not a tablet group copy's *quarantine*, below
 [F89](../features/scrub-and-repair.md#damage-found-on-a-slice).
 
 **Background request** (object lane) — A chunk request a rebuild or a move makes, flagged so its slice
-serves it only while no foreground request is in flight there, its bytes drawn from its device's
-`recovery_ceiling`; a confirmation and a listing move no bytes and do not wait. See
-[F88](../features/recovery-and-moves.md#budgets).
+serves it ~~only while no foreground request is in flight there~~ unpaced while no foreground request is in flight there
+and its device is open to Bulk, and at its floor otherwise (see **Floor**), its bytes drawn from its device's
+`recovery_ceiling`; a confirmation and a listing move no bytes and do not wait. Bulk on its device's pace. See
+[F88](../features/recovery-and-moves.md#budgets) and [F179](../features/latency-levels-in-the-object-store.md).
 
 **Previous state** (chunk) — What a slice keeps of a chunk before its last apply, until its next:
 a whole chunk's file hard linked aside, or the units a partial apply overwrote, held in memory. A

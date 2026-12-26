@@ -4398,3 +4398,17 @@ at a level through `send`, `exec`, `send_one` and `stream`, but has no `exists`,
 - **Why not yet.** `at(level).send_one(..)` of the table's `Exists` query reads the same, and ~~nothing honours a
   level until M40's later steps~~ since [F174](../features/latency-levels-in-the-shard.md) a shard honours it, so an
   `exists` at Critical is worth its own entry point now.
+
+## The object lane's queue by level
+
+Left by [F179](../features/latency-levels-in-the-object-store.md) (2026-12-26). An object request names its level in
+its head and its holder serves it at that level, but the lane itself is still first in, first out on both ends. A
+Critical request sent to a holder whose link's queue is at `transport.object_queue_bytes` waits for the requests ahead
+of it to be written. A served lane reads its requests in the order they came, up to `MAX_SERVED` ahead of its answers,
+so a Critical one read after a full room of Bulk ones waits for that room.
+
+- **What it would be.** A link keeping a queue a level, written Critical first with a Bulk queue's head forced after
+  F174's `FORCED_EVERY`, as a shard's inbox is. A served lane's room kept apart by level.
+- **Why not yet.** A Bulk request on a lane is a rebuild's or a move's piece, sent one at a time by its driver, or a
+  client's Bulk read, so a lane's queue rarely holds more than a few Bulk requests. No test or lab run has shown a
+  Critical object request waiting on one. M40's exit (`m40-exit`) is the run that would show it.

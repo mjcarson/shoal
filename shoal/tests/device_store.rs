@@ -475,10 +475,12 @@ fn a_slice_is_served_by_one_executor() {
     pool.exit().expect("the node stops");
 }
 
-/// S10's `rebuild_waits_for_the_slices_idle_time`. A rebuild's request is a background one: sent
-/// while a foreground request is in flight on its slice it is not served, and served at once when
-/// that one is done; and a run of them moves no more than its device's recovery ceiling allows - a
-/// second's worth at once, then the rest at the ceiling's rate - every byte counted (F88)
+/// S10's `rebuild_waits_for_the_slices_idle_time`. A rebuild's request is a background one, Bulk:
+/// sent while a foreground request is in flight on its slice it is held to its floor, its device time
+/// from its device's share, and served while that one is still in flight (F179); ~~it is not served
+/// while one is in flight, and is served at once when that one is done~~ until F179, which starved a
+/// rebuild under steady load. And a run of them moves no more than its device's recovery ceiling
+/// allows - a second's worth at once, then the rest at the ceiling's rate - every byte counted (F88)
 #[test]
 fn rebuild_waits_for_the_slices_idle_time() {
     use shoal::server::objects::Holder;
@@ -492,6 +494,7 @@ fn rebuild_waits_for_the_slices_idle_time() {
     let (_, slice) = pool
         .device_slice(pool.devices()[0].slices[0].id)
         .expect("the node serves its slice");
+    let pace = store.pace_of(slice.id).expect("the slice's device has a pace");
     futures::executor::block_on(async {
         store.stage_whole(slice.id, whole(1, label(1), CHUNK)).await.expect("staged");
         store.apply(slice.id, chunk(1), label(1)).await.expect("applied");
@@ -508,8 +511,10 @@ fn rebuild_waits_for_the_slices_idle_time() {
             labels: vec![label(1)],
         }))
     };
-    // a foreground request in flight on the slice holds a background one back
+    // a foreground request in flight on the slice holds a background one to its floor, and no longer
+    // back until the slice is idle
     let held = slice.foreground();
+    let (_, floor_before) = pace.gate_takes();
     let (done, answered) = std::sync::mpsc::channel();
     {
         let store = store.clone();
@@ -519,15 +524,13 @@ fn rebuild_waits_for_the_slices_idle_time() {
             let _ = done.send(reply);
         });
     }
-    assert!(
-        answered.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
-        "a background read was served while a foreground request was in flight"
-    );
-    drop(held);
     let reply = answered
         .recv_timeout(std::time::Duration::from_secs(5))
-        .expect("the background read was never served once the slice was idle");
+        .expect("a background read was never served while a foreground request was in flight");
     assert!(matches!(reply, ChunkReply::Bytes { .. }), "{reply:?}");
+    assert_eq!(pace.gate_takes().1, floor_before + 1, "the background read was not held to its floor");
+    assert_eq!(slice.floor_peak.load(std::sync::atomic::Ordering::Relaxed), 1);
+    drop(held);
     // eight more at a quarter of a megabyte each: three left of the second's worth, the rest at
     // a megabyte a second, so not before about a second and a quarter
     let started = std::time::Instant::now();
@@ -539,6 +542,279 @@ fn rebuild_waits_for_the_slices_idle_time() {
     let took = started.elapsed();
     assert!(took >= std::time::Duration::from_millis(1_100), "eight background reads took {took:?} under a ceiling of 1 MiB/s");
     assert_eq!(store.background_bytes(), 9 * CHUNK, "the background bytes were not all counted");
+    pool.exit().expect("the node stops");
+}
+
+/// A whole chunk of seeded bytes as one piece of a stream of its own, its units' checksums with it
+///
+/// # Arguments
+///
+/// * `object` - The object it is a chunk of, which names its stream too
+/// * `made` - Its label
+fn whole_piece(object: u128, made: Label) -> shoal::shared::protocol::peer::chunk::Piece {
+    let written = bytes(object as u8, CHUNK as usize);
+    shoal::shared::protocol::peer::chunk::Piece {
+        stream: object as u64,
+        chunk: chunk(object),
+        label: made,
+        chunk_bytes: CHUNK,
+        unit_bytes: UNIT,
+        length: CHUNK,
+        offset: 0,
+        last: true,
+        stripe_length: CHUNK,
+        owner: 0,
+        crcs: written.chunks(UNIT as usize).map(shoal::shared::checksum::crc64).collect(),
+        bytes: written.into(),
+    }
+}
+
+/// F179's criterion, its first half: a get at Critical is answered ahead of Standard gets on a busy
+/// object executor. Its one executor held by a job, 1,024 Standard reads are queued on it and then one at
+/// Critical; once the executor is free, the Critical read's answer ranks in the first tenth, where it ran
+/// in the order it came, last, before levels
+#[test]
+fn a_critical_get_is_answered_ahead_of_standard_gets_on_a_busy_object_executor() {
+    use futures::StreamExt;
+    use shoal::server::objects::Holder;
+    use shoal::shared::levels::LatencyLevel;
+    use shoal::shared::protocol::peer::chunk::ChunkRequest;
+    /// The Standard reads queued ahead of the Critical one
+    const QUEUED: usize = 1024;
+    let _facts = utils::device_facts(&[]);
+    let dir = utils::test_dir();
+    let disk = utils::test_dir();
+    let pool = node(&dir, &[DeviceSpec::new(disk.path(), "ssd")], 1, |conf| conf);
+    let store = pool.object_store().expect("the node has object executors").clone();
+    let slice = pool.devices()[0].slices[0].id;
+    futures::executor::block_on(async {
+        store.stage_whole(slice, whole(1, label(1), CHUNK)).await.expect("staged");
+        store.apply(slice, chunk(1), label(1)).await.expect("applied");
+    });
+    let holder = Holder {
+        node: store.node(),
+        slice,
+    };
+    // a read of one block, so a thousand of them draw a few megabytes of the executor's budget
+    let read = || ChunkRequest::Read {
+        chunk: chunk(1),
+        offset: 0,
+        len: BLOCK as u64,
+        labels: vec![label(1)],
+    };
+    // the executor's thread held by a job until every read is queued behind it
+    let (started, running) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    store
+        .run(Box::new(move |_| {
+            Box::pin(async move {
+                let _ = started.send(());
+                let _ = released.recv_timeout(std::time::Duration::from_secs(30));
+            })
+        }))
+        .expect("the job is queued");
+    running
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the job never ran");
+    let order = futures::executor::block_on(async {
+        // the Standard reads, then the Critical one, each queued on the held executor
+        let mut queued = Vec::with_capacity(QUEUED + 1);
+        for _ in 0..QUEUED {
+            queued.push(store.send(holder, read()).await.expect("queued"));
+        }
+        queued.push(store.at(LatencyLevel::Critical).send(holder, read()).await.expect("queued"));
+        let mut answered: futures::stream::FuturesUnordered<_> = queued
+            .into_iter()
+            .enumerate()
+            .map(|(index, answer)| async move { (index, answer.recv().await) })
+            .collect();
+        // every answer waited for once while the executor is held, so each is woken, and ranked, in the
+        // order its answer comes
+        let first = futures::future::poll_fn(|cx| std::task::Poll::Ready(answered.poll_next_unpin(cx))).await;
+        assert!(first.is_pending(), "a read was answered while its executor was held");
+        release.send(()).expect("the job waits");
+        let mut order = Vec::with_capacity(QUEUED + 1);
+        while let Some((index, answer)) = answered.next().await {
+            assert!(matches!(answer, Ok(Ok(_))), "read {index} was not answered");
+            order.push(index);
+        }
+        order
+    });
+    let rank = order.iter().position(|index| *index == QUEUED).expect("the Critical read was answered");
+    assert!(
+        rank < QUEUED / 10,
+        "the Critical read was answered {rank}th of {} on a busy object executor",
+        QUEUED + 1
+    );
+    println!("the Critical read was answered {rank}th of {}", QUEUED + 1);
+    pool.exit().expect("the node stops");
+}
+
+/// F179's criterion, its second half: a rebuild finishes under Standard load at saturation. A
+/// foreground request held in flight on the slice throughout, and eight Standard reads kept in flight
+/// on it, keep the slice's gate shut to Bulk the whole run, so before levels no rebuild piece was ever
+/// served; now each piece is held to its floor, one at a time, its device time from its device's share.
+/// Every read and write of the rebuild finishes, every one is counted at its floor, and together they
+/// take no more device time than the share gave over the run, its burst and the last piece's time
+#[test]
+fn a_rebuild_finishes_under_standard_load_at_saturation() {
+    use shoal::server::objects::Holder;
+    use shoal::shared::protocol::peer::chunk::{ChunkReply, ChunkRequest};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    /// The rebuild's reads, and its writes as many
+    const PIECES: u128 = 8;
+    /// F128's share of a device's time, `levels.bulk.device_time`'s default, in nanoseconds a second
+    const SHARE: f64 = 75_000_000.0;
+    let _facts = utils::device_facts(&[]);
+    let dir = utils::test_dir();
+    let disk = utils::test_dir();
+    let pool = node(&dir, &[DeviceSpec::new(disk.path(), "ssd")], 1, |conf| conf);
+    let store = pool.object_store().expect("the node has object executors").clone();
+    let (_, slice) = pool
+        .device_slice(pool.devices()[0].slices[0].id)
+        .expect("the node serves its slice");
+    let pace = store.pace_of(slice.id).expect("the slice's device has a pace");
+    futures::executor::block_on(async {
+        for object in 1..=PIECES {
+            store.stage_whole(slice.id, whole(object, label(1), CHUNK)).await.expect("staged");
+            store.apply(slice.id, chunk(object), label(1)).await.expect("applied");
+        }
+    });
+    let holder = Holder {
+        node: store.node(),
+        slice: slice.id,
+    };
+    // the load: a foreground request held throughout, and eight Standard reads kept in flight
+    let held = slice.foreground();
+    let stop = Arc::new(AtomicBool::new(false));
+    let served = Arc::new(AtomicU64::new(0));
+    let load = {
+        let (store, stop, served, id) = (store.clone(), stop.clone(), served.clone(), slice.id);
+        std::thread::spawn(move || {
+            futures::executor::block_on(async {
+                while !stop.load(Ordering::Relaxed) {
+                    let reads = (0..8).map(|index| store.read(id, chunk(1 + index % PIECES), 0, CHUNK, label(1)));
+                    for read in futures::future::join_all(reads).await {
+                        assert!(matches!(read, Ok(ReadAnswer::Bytes(_))), "a Standard read under load: {read:?}");
+                        served.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
+        })
+    };
+    // the rebuild's reads of what the slice holds and its writes of new chunks whole, all sent at once
+    let (open_before, floor_before) = pace.gate_takes();
+    let floor_time_before = pace.floor_time();
+    let served_before = served.load(Ordering::Relaxed);
+    let started = std::time::Instant::now();
+    let pieces: Vec<_> = (1..=PIECES)
+        .map(|object| {
+            ChunkRequest::Background(Box::new(ChunkRequest::Read {
+                chunk: chunk(object),
+                offset: 0,
+                len: CHUNK,
+                labels: vec![label(1)],
+            }))
+        })
+        .chain((1..=PIECES).map(|object| {
+            ChunkRequest::Background(Box::new(ChunkRequest::Write(whole_piece(100 + object, label(2)))))
+        }))
+        .map(|request| {
+            let (done, answered) = std::sync::mpsc::channel();
+            let store = store.clone();
+            std::thread::spawn(move || {
+                let _ = done.send(futures::executor::block_on(store.ask_holder(holder, request)));
+            });
+            answered
+        })
+        .collect();
+    for (index, answered) in pieces.into_iter().enumerate() {
+        let reply = answered
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap_or_else(|_| panic!("rebuild piece {index} never finished under Standard load"));
+        assert!(matches!(reply, ChunkReply::Bytes { .. } | ChunkReply::Done), "piece {index}: {reply:?}");
+    }
+    let took = started.elapsed();
+    let load_served = served.load(Ordering::Relaxed) - served_before;
+    stop.store(true, Ordering::Relaxed);
+    load.join().expect("the load's reads were all answered");
+    drop(held);
+    // every piece at its floor, one at a time, none open
+    let (open_after, floor_after) = pace.gate_takes();
+    assert_eq!(
+        (open_after - open_before, floor_after - floor_before),
+        (0, 2 * PIECES as u64),
+        "a rebuild piece passed its gate unheld while the slice was busy (open, held)"
+    );
+    assert_eq!(slice.floor_peak.load(Ordering::Relaxed), 1, "a slice served more than one piece at its floor at once");
+    // within the device time the share gave over the run, its burst and the last piece's
+    let floor_time = (pace.floor_time() - floor_time_before) as f64;
+    let allowed = SHARE * took.as_secs_f64() + SHARE / 10.0 + pace.floor_estimate() as f64;
+    assert!(
+        floor_time <= allowed,
+        "the rebuild's pieces took {floor_time} ns of device time in {took:?}, past the {allowed} ns its share gave"
+    );
+    assert!(load_served > 0, "the Standard load served nothing while the rebuild ran");
+    println!(
+        "{} rebuild pieces in {took:?} beside {load_served} Standard reads, {floor_time} ns of device time at their floor",
+        2 * PIECES
+    );
+    pool.exit().expect("the node stops");
+}
+
+/// A client's Bulk read is served as a rebuild's piece is: at its floor while its slice is busy, one a
+/// slice at a time, drawing nothing from its device's recovery ceiling and never counted as the slice's
+/// foreground, while Standard reads beside it are never held
+/// ([F179](../../docs/src/features/latency-levels-in-the-object-store.md))
+#[test]
+fn a_bulk_object_read_waits_for_its_floor_beside_standard_ones() {
+    use shoal::shared::levels::LatencyLevel;
+    use std::sync::atomic::Ordering;
+    let _facts = utils::device_facts(&[]);
+    let dir = utils::test_dir();
+    let disk = utils::test_dir();
+    let pool = node(&dir, &[DeviceSpec::new(disk.path(), "ssd")], 1, |conf| conf);
+    let store = pool.object_store().expect("the node has object executors").clone();
+    let (_, slice) = pool
+        .device_slice(pool.devices()[0].slices[0].id)
+        .expect("the node serves its slice");
+    let pace = store.pace_of(slice.id).expect("the slice's device has a pace");
+    futures::executor::block_on(async {
+        store.stage_whole(slice.id, whole(1, label(1), CHUNK)).await.expect("staged");
+        store.apply(slice.id, chunk(1), label(1)).await.expect("applied");
+    });
+    // a foreground request in flight on the slice, and four Bulk reads sent at once
+    let held = slice.foreground();
+    let (_, floor_before) = pace.gate_takes();
+    let bulk = store.at(LatencyLevel::Bulk);
+    let waiting: Vec<_> = (0..4)
+        .map(|_| {
+            let (done, answered) = std::sync::mpsc::channel();
+            let (bulk, id) = (bulk.clone(), slice.id);
+            std::thread::spawn(move || {
+                let _ = done.send(futures::executor::block_on(bulk.read(id, chunk(1), 0, CHUNK, label(1))));
+            });
+            answered
+        })
+        .collect();
+    // Standard reads beside them, never held
+    for _ in 0..4 {
+        let started = std::time::Instant::now();
+        let read = futures::executor::block_on(store.read(slice.id, chunk(1), 0, CHUNK, label(1)));
+        assert!(matches!(read, Ok(ReadAnswer::Bytes(_))), "{read:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1), "a Standard read waited {:?}", started.elapsed());
+    }
+    // and every Bulk read served at its floor, one at a time, while the foreground is still held
+    for answered in waiting {
+        let read = answered
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("a Bulk read was never served while its slice was busy");
+        assert!(matches!(read, Ok(ReadAnswer::Bytes(_))), "{read:?}");
+    }
+    assert_eq!(pace.gate_takes().1, floor_before + 4, "a Bulk read was not held to its floor");
+    assert_eq!(slice.floor_peak.load(Ordering::Relaxed), 1, "a slice served more than one Bulk read at its floor at once");
+    assert_eq!(store.background_bytes(), 0, "a client's Bulk read drew on its device's recovery ceiling");
+    drop(held);
     pool.exit().expect("the node stops");
 }
 
@@ -654,10 +930,11 @@ fn scrub_verify(object: u128, made: Label) -> shoal::shared::protocol::peer::chu
     }))
 }
 
-/// S11's `scrub_waits_for_the_slices_idle_time`. A scrub's request is not served while a foreground
-/// request is in flight on its slice, nor while a rebuild's or a move's is - a scrub yields to
-/// recovery, and recovery to the foreground - and is served at once when they are done; and
-/// however many are sent at once, a slice serves one at a time (X12, F89)
+/// S11's `scrub_waits_for_the_slices_idle_time`. A scrub's request is held to its floor while a
+/// foreground request is in flight on its slice, and served while that one is still in flight (F179;
+/// ~~not served while one is in flight~~ until F179); it is not served while a rebuild's or a move's
+/// is - a scrub yields to recovery - and is served at once when that is done; and however many are sent
+/// at once, a slice serves one at a time (X12, F89)
 #[test]
 fn scrub_waits_for_the_slices_idle_time() {
     use shoal::server::objects::Holder;
@@ -670,6 +947,7 @@ fn scrub_waits_for_the_slices_idle_time() {
     let (_, slice) = pool
         .device_slice(pool.devices()[0].slices[0].id)
         .expect("the node serves its slice");
+    let pace = store.pace_of(slice.id).expect("the slice's device has a pace");
     futures::executor::block_on(async {
         for object in 1..=8 {
             store.stage_whole(slice.id, whole(object, label(1), CHUNK)).await.expect("staged");
@@ -690,18 +968,16 @@ fn scrub_waits_for_the_slices_idle_time() {
         });
         answered
     };
-    // held back by a foreground request in flight, then served
+    // held to its floor by a foreground request in flight, and served while it still is
     let held = slice.foreground();
+    let (_, floor_before) = pace.gate_takes();
     let answered = send(1);
-    assert!(
-        answered.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
-        "a scrub was served while a foreground request was in flight"
-    );
-    drop(held);
     let reply = answered
         .recv_timeout(std::time::Duration::from_secs(5))
-        .expect("the scrub was never served once the slice was idle");
+        .expect("a scrub was never served while a foreground request was in flight");
     assert!(matches!(&reply, ChunkReply::Verified { label: at, crcs } if *at == label(1) && crcs.len() == 4), "{reply:?}");
+    assert_eq!(pace.gate_takes().1, floor_before + 1, "the scrub was not held to its floor");
+    drop(held);
     // held back by a rebuild's request in flight, then served
     let recovering = slice.recovering();
     let answered = send(2);
@@ -723,6 +999,58 @@ fn scrub_waits_for_the_slices_idle_time() {
     assert_eq!(store.scrub_figures().scrub_peak, 1, "a slice served more than one scrub piece at once");
     // and every byte read was a whole chunk verified, ten of them
     assert_eq!(store.scrub_figures().scrub_bytes, 10 * CHUNK);
+    pool.exit().expect("the node stops");
+}
+
+/// A scrub sits below recovery at its floor too: with a foreground request held on its slice, its gate
+/// shut, a scrub's piece waits while a rebuild's piece is in flight there, and takes its floor once that
+/// is done, the foreground still held ([F179](../../docs/src/features/latency-levels-in-the-object-store.md), S11)
+#[test]
+fn a_scrub_takes_the_floor_only_once_recovery_is_done() {
+    use shoal::server::objects::Holder;
+    use shoal::shared::protocol::peer::chunk::ChunkReply;
+    let _facts = utils::device_facts(&[]);
+    let dir = utils::test_dir();
+    let disk = utils::test_dir();
+    let pool = node(&dir, &[DeviceSpec::new(disk.path(), "ssd")], 1, |conf| conf);
+    let store = pool.object_store().expect("the node has object executors").clone();
+    let (_, slice) = pool
+        .device_slice(pool.devices()[0].slices[0].id)
+        .expect("the node serves its slice");
+    let pace = store.pace_of(slice.id).expect("the slice's device has a pace");
+    futures::executor::block_on(async {
+        store.stage_whole(slice.id, whole(1, label(1), CHUNK)).await.expect("staged");
+        store.apply(slice.id, chunk(1), label(1)).await.expect("applied");
+    });
+    let holder = Holder {
+        node: store.node(),
+        slice: slice.id,
+    };
+    // the slice busy, and a rebuild's piece in flight on it
+    let held = slice.foreground();
+    let recovering = slice.recovering();
+    let (_, floor_before) = pace.gate_takes();
+    let (done, answered) = std::sync::mpsc::channel();
+    {
+        let store = store.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(futures::executor::block_on(store.ask_holder(holder, scrub_verify(1, label(1)))));
+        });
+    }
+    // the scrub waits below the rebuild, taking nothing of the floor
+    assert!(
+        answered.recv_timeout(std::time::Duration::from_millis(500)).is_err(),
+        "a scrub took its floor while a rebuild's piece was in flight"
+    );
+    assert_eq!(pace.gate_takes().1, floor_before, "a scrub was counted at its floor while it waited for recovery");
+    // and takes its floor once the rebuild's piece is done, the slice still busy
+    drop(recovering);
+    let reply = answered
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("the scrub never took its floor once recovery was done");
+    assert!(matches!(reply, ChunkReply::Verified { .. }), "{reply:?}");
+    assert_eq!(pace.gate_takes().1, floor_before + 1, "the scrub was not held to its floor");
+    drop(held);
     pool.exit().expect("the node stops");
 }
 

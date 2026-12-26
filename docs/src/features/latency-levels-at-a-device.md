@@ -134,8 +134,9 @@ Two choices were made with the user on 2026-12-26:
 - ~~**The link is still level-blind.** `levels.bulk.link_share` paces every scan answer, a Standard ordered page's
   among them, until [m40-link](../future-work/scans/latency-levels.md#a-link) paces Bulk's alone.~~ Since
   [F177](latency-levels-at-a-link.md) it paces a Bulk scan's answers alone.
-- **The object store's I/O on a device is not counted.** Its slices are m40-objects' work, so an object read on a
-  table's device leaves the gate open.
+- ~~**The object store's I/O on a device is not counted.** Its slices are m40-objects' work, so an object read on a
+  table's device leaves the gate open.~~ Since [F179](latency-levels-in-the-object-store.md) every object I/O is counted at its level on its device's
+  pace, in a slot of its executor's own, and the object store's Bulk pieces consult the same gate.
 - **I/O outside the paths in the table is not counted**: a start's load and compaction of its intent logs, a
   snapshot's install, a restore. None of them runs beside a scan's foreground in the lab's workloads.
 - **A Standard or Critical page is bounded by nothing at its device**: no place and no depth, only its own page's

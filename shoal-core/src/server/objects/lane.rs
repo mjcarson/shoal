@@ -34,6 +34,12 @@
 //! is refused, and nothing but the callers that sent to that holder waits for it. A served lane
 //! reads no more than [`MAX_SERVED`] requests ahead of its answers, so a sender that stops reading
 //! its answers stops its own requests and nobody else's.
+//!
+//! **A request names its level in its head, and is served at it** (F179): a Critical one in its
+//! executor's Critical queue, a Bulk one at its slice's gate, a Standard one as before levels. A
+//! Standard request names none, so every request a build before levels sends or reads is written
+//! byte for byte as before. The link's queue and a served lane's room stay in the order requests came
+//! ([F179](../../../../docs/src/features/latency-levels-in-the-object-store.md)).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
@@ -61,7 +67,9 @@ use crate::server::peer::link::{Frame, FrameKey, Link, LinkEvent};
 use crate::server::request_body::RequestBody;
 use crate::server::ServerError;
 use crate::shared::identity::NodeId;
+use crate::shared::levels::{LatencyLevel, RequestKind};
 use crate::shared::protocol::peer::chunk::{ChunkReply, ChunkRequest, StoreCode};
+use crate::server::scans::IoKind;
 use crate::shared::protocol::{MessageType, ProtocolError, OBJECT_WIRE_VERSION};
 use crate::shared::tls::PeerTlsHolder;
 
@@ -257,6 +265,28 @@ pub fn current() -> Option<Rc<Lanes>> {
     CURRENT.with(|current| current.borrow().clone())
 }
 
+/// The executor's queues a served request is spawned into by its class and its level (F179)
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Queues {
+    /// The Critical queue, which a served Critical request runs on, above every other
+    pub critical: Option<glommio::TaskQueueHandle>,
+    /// The background queue, which a served background, scrub's or Bulk request waits for its gate on
+    pub background: Option<glommio::TaskQueueHandle>,
+    /// The apply queue, which a served apply or discard runs on, below the foreground and never
+    /// counted as it (S13, F91)
+    pub applies: Option<glommio::TaskQueueHandle>,
+}
+
+/// The level a lane writes a request's head at: none for Standard, an object operation's default, so a
+/// Standard request is written byte for byte as before levels (F179)
+///
+/// # Arguments
+///
+/// * `level` - The level the request is asked at
+fn named(level: LatencyLevel) -> Option<LatencyLevel> {
+    (level != LatencyLevel::default_of(RequestKind::Object)).then_some(level)
+}
+
 /// What one object executor keeps for its lanes
 pub struct Lanes {
     /// How to dial, on a cluster node
@@ -273,11 +303,8 @@ pub struct Lanes {
     budget: Arc<Budget>,
     /// What the executor's lanes have in flight, which the store reads without it (F108)
     inflight: Arc<InFlight>,
-    /// The executor's background queue, which a served background or scrub's request runs on
-    background: Option<glommio::TaskQueueHandle>,
-    /// The executor's apply queue, which a served apply or discard runs on, below the foreground
-    /// and never counted as it (S13, F91)
-    applies: Option<glommio::TaskQueueHandle>,
+    /// The executor's queues a served request is spawned into by its class and its level (F179)
+    queues: Queues,
     /// The id the next served connection is told apart by, never zero, which is this node's own
     next_origin: Cell<u64>,
     /// What the lanes have done
@@ -293,16 +320,14 @@ impl Lanes {
     /// * `streams` - The executor's streams of whole chunks
     /// * `budget` - The executor's budget
     /// * `inflight` - What the executor's lanes have in flight, read without it (F108)
-    /// * `background` - The executor's background queue
-    /// * `applies` - The executor's apply queue
+    /// * `queues` - The executor's Critical, background and apply queues (F179)
     #[must_use]
     pub fn start(
         plan: Option<LanePlan>,
         streams: Streams,
         budget: Arc<Budget>,
         inflight: Arc<InFlight>,
-        background: Option<glommio::TaskQueueHandle>,
-        applies: Option<glommio::TaskQueueHandle>,
+        queues: Queues,
     ) -> Rc<Self> {
         // the hello a link writes, which a joiner's cluster is filled into later
         let local = plan
@@ -316,8 +341,7 @@ impl Lanes {
             streams,
             budget,
             inflight,
-            background,
-            applies,
+            queues,
             next_origin: Cell::new(1),
             figures: Cell::new(LaneFigures::default()),
         });
@@ -394,12 +418,19 @@ impl Lanes {
     ///
     /// * `holder` - The holder
     /// * `request` - The request
+    /// * `level` - The level it is asked at, which its head names unless it is Standard (F179)
     /// * `waiter` - Where its answer goes, once it is queued
     ///
     /// # Errors
     ///
     /// The refusal, as `Unavailable`; the waiter is sent nothing then.
-    pub async fn send(&self, holder: Holder, request: &ChunkRequest, waiter: Waiter) -> Result<(), ChunkReply> {
+    pub async fn send(
+        &self,
+        holder: Holder,
+        request: &ChunkRequest,
+        level: LatencyLevel,
+        waiter: Waiter,
+    ) -> Result<(), ChunkReply> {
         // a refusal is the holder's not answering
         let unavailable = |message: String| ChunkReply::Refused {
             code: StoreCode::Unavailable,
@@ -420,10 +451,10 @@ impl Lanes {
         let id = link.next.get();
         link.next.set(id.wrapping_add(1));
         // its body in parts, a piece's or a unit's bytes shared with the request rather than copied
-        // into a body for each holder it goes to (F106)
+        // into a body for each holder it goes to (F106), its head naming its level (F179)
         let frame = Frame::new(
             MessageType::ChunkRequest,
-            request.encode_parts(id),
+            request.encode_parts_at(id, named(level)),
             FrameKey::Chunk(id),
             link.max_frame.get(),
         )
@@ -704,7 +735,7 @@ impl Lanes {
             // device writes from, every other body unzeroed into the lane's arena with a unit's
             // bytes taken as slices of it, never copied out (F106, F111)
             let read = read_request(&mut rx, header.body_len(), &mut arena).await;
-            let (id, request, aligned) = match read {
+            let (id, request, aligned, level) = match read {
                 Ok(read) => read,
                 Err(error) => break Err(error),
             };
@@ -732,7 +763,7 @@ impl Lanes {
                     });
                 })
             };
-            self.dispatch(&slice, origin, request, aligned, replier);
+            self.dispatch(&slice, origin, request, aligned, level, replier);
         };
         // the writer ends once every answer still owed is written
         drop(answers);
@@ -740,7 +771,7 @@ impl Lanes {
         outcome
     }
 
-    /// Hand one request to whatever answers it on a slice
+    /// Hand one request to whatever answers it on a slice, at the level its head named (F179)
     ///
     /// # Arguments
     ///
@@ -748,6 +779,7 @@ impl Lanes {
     /// * `origin` - The connection it arrived on
     /// * `request` - The request
     /// * `aligned` - A piece's units, where they were read apart for its device (F111)
+    /// * `level` - The level its head named, or an object operation's default (F179)
     /// * `replier` - How it is answered
     fn dispatch(
         &self,
@@ -755,23 +787,27 @@ impl Lanes {
         origin: u64,
         request: ChunkRequest,
         aligned: Option<glommio::io::DmaBuffer>,
+        level: LatencyLevel,
         replier: LaneReplier,
     ) {
         match request {
             // a piece goes to its stream's task now, before the next is read, so pieces keep
-            // order; it is in flight on its slice until it is answered
+            // order; a Standard or Critical one is in flight on its slice until it is answered, a
+            // Critical stream is written in Critical's queue, and every piece is a write at its level on
+            // its device (F179)
             ChunkRequest::Write(piece) => {
-                let replier = foreground(slice, whole(replier));
-                self.streams.take(slice.clone(), origin, true, piece, aligned, replier);
+                let replier = counted(slice, level, IoKind::Write, whole(replier));
+                self.streams.take(slice.clone(), origin, true, piece, aligned, self.stream_queue(level), replier);
             }
             ChunkRequest::Stage(piece) => {
-                let replier = foreground(slice, whole(replier));
-                self.streams.take(slice.clone(), origin, false, piece, aligned, replier);
+                let replier = counted(slice, level, IoKind::Write, whole(replier));
+                self.streams.take(slice.clone(), origin, false, piece, aligned, self.stream_queue(level), replier);
             }
             // a background or a scrub's request waits for its slice's gate on a task of its own,
             // on the executor's background queue, then runs in its class, counted under it until
             // it is answered, and a piece of a whole chunk by its stream; a rebuild sends a chunk's
-            // pieces one at a time (F88, F89, item 299)
+            // pieces one at a time (F88, F89, item 299); both are Bulk whatever level their head
+            // names (F179)
             request @ (ChunkRequest::Background(_) | ChunkRequest::Scrub(_)) => {
                 let streams = self.streams.clone();
                 let budget = self.budget.clone();
@@ -784,62 +820,108 @@ impl Lanes {
                     });
                     match inner {
                         ChunkRequest::Write(piece) => {
-                            streams.take(slice, origin, true, piece, aligned, whole(replier));
+                            streams.take(slice, origin, true, piece, aligned, None, whole(replier));
                         }
                         ChunkRequest::Stage(piece) => {
-                            streams.take(slice, origin, false, piece, aligned, whole(replier));
+                            streams.take(slice, origin, false, piece, aligned, None, whole(replier));
                         }
                         other => serve_drawn(&budget, &slice, other, replier).await,
                     }
                 };
-                let spawned = match self.background {
-                    Some(queue) => glommio::spawn_local_into(task, queue).map(glommio::Task::detach),
-                    None => Ok::<_, glommio::GlommioError<()>>(glommio::spawn_local(task).detach()),
-                };
-                if let Err(error) = spawned {
-                    event!(Level::WARN, msg = "a background request could not be spawned", error = %error);
-                }
+                self.spawn_into(task, self.queues.background, "a background request");
             }
             // an apply or a discard runs on the apply queue, below the foreground and never
-            // counted as it; the slice counts an apply while it runs (S13, F91)
+            // counted as it; the slice counts an apply while it runs (S13, F91), and its device counts
+            // it as a Standard write, since what a write leaves owing is never Bulk (F179)
             request @ (ChunkRequest::Apply { .. } | ChunkRequest::Discard { .. }) => {
                 let budget = self.budget.clone();
                 let slice = slice.clone();
-                let task = async move { serve_drawn(&budget, &slice, request, replier).await };
-                let spawned = match self.applies {
-                    Some(queue) => glommio::spawn_local_into(task, queue).map(glommio::Task::detach),
-                    None => Ok::<_, glommio::GlommioError<()>>(glommio::spawn_local(task).detach()),
+                let task = async move {
+                    let _io = slice
+                        .device_pace()
+                        .map(|pace| pace.io(LatencyLevel::Standard, IoKind::Write));
+                    serve_drawn(&budget, &slice, request, replier).await;
                 };
-                if let Err(error) = spawned {
-                    event!(Level::WARN, msg = "an apply could not be spawned", error = %error);
-                }
+                self.spawn_into(task, self.queues.applies, "an apply");
+            }
+            // a Bulk request waits for its slice's gate in the background queue, its buffers drawn
+            // once it passes, and is counted at Bulk, never as the slice's foreground (F179)
+            other if level == LatencyLevel::Bulk => {
+                let budget = self.budget.clone();
+                let slice = slice.clone();
+                let task = async move {
+                    let held = super::executor::client_bulk_gate(&slice, super::executor::request_io(&other)).await;
+                    let replier: LaneReplier = Box::new(move |answer| {
+                        replier(answer);
+                        drop(held);
+                    });
+                    serve_drawn(&budget, &slice, other, replier).await;
+                };
+                self.spawn_into(task, self.queues.background, "a Bulk request");
             }
             // anything else runs on its own task, its buffers drawn from the budget first, in
-            // flight on its slice while it runs
+            // flight on its slice and on its device at its level while it runs: a Critical one in
+            // Critical's queue, a Standard one where it always ran (F179)
             other => {
                 let budget = self.budget.clone();
                 let slice = slice.clone();
-                glommio::spawn_local(async move {
+                let task = async move {
                     let _foreground = slice.state().foreground();
+                    let _io = super::executor::request_io(&other)
+                        .and_then(|kind| slice.device_pace().map(|pace| pace.io(level, kind)));
                     serve_drawn(&budget, &slice, other, replier).await;
-                })
-                .detach();
+                };
+                let queue = self.queues.critical.filter(|_| level == LatencyLevel::Critical);
+                self.spawn_into(task, queue, "a request");
             }
+        }
+    }
+
+    /// The queue a stream a piece begins is written in: Critical's for a Critical piece, else the one
+    /// the lane runs in (F179)
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The piece's level
+    fn stream_queue(&self, level: LatencyLevel) -> Option<glommio::TaskQueueHandle> {
+        self.queues.critical.filter(|_| level == LatencyLevel::Critical)
+    }
+
+    /// Spawn a served request's task into one of the executor's queues, or the current one where it has
+    /// none, saying so if it cannot be spawned
+    ///
+    /// # Arguments
+    ///
+    /// * `task` - The task
+    /// * `queue` - The queue, none for the current one
+    /// * `what` - What the task serves, for the warning
+    fn spawn_into(&self, task: impl std::future::Future<Output = ()> + 'static, queue: Option<glommio::TaskQueueHandle>, what: &str) {
+        let spawned = match queue {
+            Some(queue) => glommio::spawn_local_into(task, queue).map(glommio::Task::detach),
+            None => Ok::<_, glommio::GlommioError<()>>(glommio::spawn_local(task).detach()),
+        };
+        if let Err(error) = spawned {
+            event!(Level::WARN, msg = "a served request could not be spawned", what, error = %error);
         }
     }
 }
 
-/// A replier that counts its request in flight on its slice until it answers
+/// A replier that counts its request in flight on its slice, unless it is Bulk, and on its device at its
+/// level, until it answers (F179)
 ///
 /// # Arguments
 ///
 /// * `slice` - The slice
+/// * `level` - The request's level
+/// * `kind` - Whether it reads or writes on its device
 /// * `replier` - How the request is answered
-fn foreground(slice: &Rc<Slice>, replier: Replier) -> Replier {
-    let held = slice.state().foreground();
+fn counted(slice: &Rc<Slice>, level: LatencyLevel, kind: IoKind, replier: Replier) -> Replier {
+    let held = (level != LatencyLevel::Bulk).then(|| slice.state().foreground());
+    let io = slice.device_pace().map(|pace| pace.io(level, kind));
     Box::new(move |reply| {
         replier(reply);
         drop(held);
+        drop(io);
     })
 }
 
@@ -984,6 +1066,9 @@ async fn write_answers(
 /// * `len` - The body's length, from its checked frame header
 /// * `arena` - The lane's arena
 ///
+/// Returns its id, the request, a piece's units read apart, and the level its head named or an object
+/// operation's default (F179).
+///
 /// # Errors
 ///
 /// A failed read, or a body that cannot be right, which ends the lane.
@@ -991,9 +1076,9 @@ async fn read_request(
     rx: &mut ReadHalf<TcpStream>,
     len: usize,
     arena: &mut bytes::BytesMut,
-) -> Result<(u64, ChunkRequest, Option<glommio::io::DmaBuffer>), ServerError> {
+) -> Result<(u64, ChunkRequest, Option<glommio::io::DmaBuffer>, LatencyLevel), ServerError> {
     use crate::shared::protocol::peer::chunk::{
-        is_piece, piece_crcs, CHUNK_HEAD_LEN, PIECE_FIXED_LEN,
+        is_piece, level_of, piece_crcs, CHUNK_HEAD_LEN, PIECE_FIXED_LEN,
     };
     // the head, which every request has
     if len < CHUNK_HEAD_LEN {
@@ -1002,11 +1087,13 @@ async fn read_request(
     }
     let mut head = vec![0u8; CHUNK_HEAD_LEN];
     rx.read_exact(&mut head).await?;
+    // the level it names, or an object operation's default, a byte naming none read as none (F179)
+    let level = LatencyLevel::or_default(level_of(&head), RequestKind::Object);
     // anything but a piece: the rest behind the head, in the arena
     if !is_piece(&head) || len < CHUNK_HEAD_LEN + PIECE_FIXED_LEN {
         let body = RequestBody::read_rest_from_arena(rx, &head, len, arena).await?.freeze();
         let (id, request) = ChunkRequest::decode_shared(&body)?;
-        return Ok((id, request, None));
+        return Ok((id, request, None, level));
     }
     // a piece's fixed fields and its checksums, which say how long its units are
     head.resize(CHUNK_HEAD_LEN + PIECE_FIXED_LEN, 0);
@@ -1025,7 +1112,7 @@ async fn read_request(
     aligned.trim_to_size(units);
     rx.read_exact(aligned.as_bytes_mut()).await?;
     let (id, request) = ChunkRequest::decode_piece_head(&head, units)?;
-    Ok((id, request, Some(aligned)))
+    Ok((id, request, Some(aligned), level))
 }
 
 /// The most answers a served lane writes in one call: an answer is a header, a head and a few

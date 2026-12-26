@@ -75,6 +75,7 @@ use crate::server::map::TabletMap;
 use crate::server::messages::{Reply, ReplyKind, ServerMsg};
 use crate::server::objects::{ObjectStore, RangeParts};
 use crate::server::stage_profile::{StageStamps, Stamp};
+use crate::shared::levels::LatencyLevel;
 use crate::shared::objects::{MetaAnswer, ObjectEntry, ObjectOps, ObjectRow, StripeAnswer};
 use crate::shared::placement_state::{PgKey, PgView};
 use crate::shared::pools::PoolSpec;
@@ -553,10 +554,14 @@ pub(crate) struct Meta<D: ShoalDatabase> {
     pub span: Span,
     /// How long one internal query may take before it is given up
     pub wait: Duration,
+    /// The latency level its internal bundles are placed and routed at: an operation's own, judged where
+    /// its connection's grant was, and Standard for a background driver's
+    /// ([F179](../../../../../docs/src/features/latency-levels-in-the-object-store.md))
+    pub latency: LatencyLevel,
 }
 
 impl<D: ShoalDatabase> Clone for Meta<D> {
-    /// The same bucket, client, channel, span and wait, for another task
+    /// The same bucket, client, channel, span, wait and level, for another task
     fn clone(&self) -> Self {
         Meta {
             ops: self.ops,
@@ -564,6 +569,7 @@ impl<D: ShoalDatabase> Clone for Meta<D> {
             shard_tx: self.shard_tx.clone(),
             span: self.span.clone(),
             wait: self.wait,
+            latency: self.latency,
         }
     }
 }
@@ -610,6 +616,7 @@ impl<D: ShoalDatabase> Meta<D> {
             span: self.span.clone(),
             body: Bytes::from_owner(archived),
             options,
+            latency: self.latency,
         };
         if self.shard_tx.send(msg).await.is_err() {
             self.client.forget(&id);

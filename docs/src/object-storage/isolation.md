@@ -249,9 +249,12 @@ One executor ordering one slice's work makes a priority order possible, and it i
    rotational disk ~~a whole batch in flight at once~~ a batch issued in parts, each in flight at
    once, the batch bounded by the time it takes ([Resolved #456](../appendix/resolved/apply-batch-held-to-its-bound.md));
 3. rebuilds and moves, inside the device's byte budget ([S10](recovery.md#budgets)) as their
-   ceiling, and issued only while the slice has no foreground operation in flight, one piece at a
-   time ([X12](recovery-scrub-rates.md));
-4. scrubs, inside the same budget and in the same idle time, last ([S11](scrub.md#schedule-and-budget)).
+   ceiling, and issued ~~only while the slice has no foreground operation in flight, one piece at a
+   time~~ unpaced while the slice has no foreground operation in flight and its device is open to Bulk, and otherwise
+   at their floor, one piece a slice at a time from F128's share of the device's time, since [F179](../features/latency-levels-in-the-object-store.md)
+   ([X12](recovery-scrub-rates.md));
+4. scrubs, inside the same budget and ~~in the same idle time~~ at the same gate and floor, after every rebuild or move
+   piece, last ([S11](scrub.md#schedule-and-budget)).
 
 Applies are below stages on purpose. A staged write is already durable and already readable,
 so applying it late costs journal space and nothing else. ~~F85 to F90 ran a writer's applies on
@@ -275,7 +278,7 @@ waits until its slice has no foreground request and no rebuild's or move's in fl
 slice's one scrub permit, so a slice serves one scrub piece at a time, and draws its bytes from the
 same ceiling.
 
-**A background takes the slice's idle time, not a rate.** [X12](recovery-scrub-rates.md#the-comparison)
+**A background takes the slice's idle time, not a rate** (and, since [F179](../features/latency-levels-in-the-object-store.md), a floor of F128's share of its device's time when its slice is never idle). [X12](recovery-scrub-rates.md#the-comparison)
 put a rebuild and a deep scrub beside a foreground on every lab device. A fixed byte budget issues
 its pieces whatever the foreground is doing: on the 970 EVO a scrub held to 50 MiB/s doubled the
 foreground's read p99, while one that issued a piece only when the slice had nothing in flight
@@ -381,8 +384,9 @@ about a task that does not.
   `STALL_AFTER`, and never queues without limit.
 - A pool device's failure stops no tablet group and no other device's work.
 - Scrub yields to rebuild, rebuild to apply, apply to foreground.
-- A rebuild's or a scrub's piece is issued only while its slice has no foreground operation in
-  flight, and never past the device's ceiling ([X12](recovery-scrub-rates.md)).
+- A rebuild's or a scrub's piece is issued ~~only while its slice has no foreground operation in
+  flight~~ unpaced only while its slice has no foreground operation in flight and its device is open to Bulk, at its
+  floor otherwise ([F179](../features/latency-levels-in-the-object-store.md)), and never past the device's ceiling ([X12](recovery-scrub-rates.md)).
 
 ## Prerequisites
 

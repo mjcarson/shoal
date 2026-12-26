@@ -790,7 +790,7 @@ fn a_first_piece_to_a_failed_slice_is_refused_and_panics_nothing() {
             };
             let answers = answers.clone();
             let replier: Replier = Box::new(move |reply| answers.borrow_mut().push(reply));
-            streams.take(slice.clone(), 0, true, piece, None, replier);
+            streams.take(slice.clone(), 0, true, piece, None, None, replier);
         }
         // and each is refused, by the stream task it started
         glommio::timer::sleep(std::time::Duration::from_millis(50)).await;

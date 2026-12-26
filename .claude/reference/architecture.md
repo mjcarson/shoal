@@ -634,8 +634,17 @@ go through `shoal`.**
   epoch it was staged under and is refused `Placement` at any other, its frame excluded from
   compaction (`ShardWal::exclude`); placement commands ride `PLACEMENT_TABLET` and never reach a
   compactor. Each shard runs a rebuild task and a move task over the stripe groups it leads
-  (`shard/objects/recover.rs`, `moves.rs`), every request they make a background one that waits
-  for its slice's foreground and its device's `recovery_ceiling`, but a confirmation and a listing.
+  (`shard/objects/recover.rs`, `moves.rs`), every request they make a background one that ~~waits
+  for its slice's foreground~~ goes unpaced while its slice is idle and, since
+  [F179](docs/src/features/latency-levels-in-the-object-store.md), its device open to Bulk, and otherwise takes its
+  **floor** (one piece a slice at a time, its device's last floor piece's time from F128's share, settled by what it
+  took, an overrun owed), and draws on its device's `recovery_ceiling`, but a confirmation and a listing.
+  Since F179 an object executor runs `ObjectCritical` (2,000 shares, 50 µs) above its foreground, apply and
+  background queues; a request, a job and a remote send carry a level, which the store's handle carries
+  (`ObjectStore::at`) and the object lane's head names in its first reserved byte, Standard as none; and **every
+  object I/O is counted at its level on its device's pace**, in a slot an executor after the shards'
+  (`ObjectPlan::pace_slots`), a pace made for object devices even with scans off. **A scrub takes the floor only once
+  no rebuild or move piece is in flight or waiting on its slice** (`SliceState::recovery_idle`).
   **A move's slot moves no topology version and is read from the control thread, never from a
   shard's map** (item 243). **A rebuild is never staged and left, and no slice applies a whole
   chunk older than its own**; **a moving position counts as
@@ -1223,7 +1232,7 @@ scans:                         # F116: a scan's walk pages, admitted apart from 
 levels:                        # F175: what Bulk takes of a device and a link; the old scans.* pace keys are refused by name
   bulk:
     hold: 5ms                  # a solid state device stays shut to Bulk this long after Standard or Critical I/O
-    device_time: 75ms          # F128: Bulk's floor while shut, a rotational device's share always
+    device_time: 75ms          # F128: Bulk's floor while shut, a rotational device's share always; the object store's floor too (F179)
     depth: 16                  # F128: Bulk reads in flight on a device at once (O146); never under 4 (O155)
     link_share: 25%            # F147: of each link's speed, Bulk's answers alone (F177); null for none
     disk:                      # F119: a rotational device's pace, whatever else uses it

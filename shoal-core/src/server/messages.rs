@@ -634,6 +634,9 @@ where
         body: Bytes,
         /// The read level and deadline the query is served under
         options: Option<crate::shared::protocol::read::ReadOptions>,
+        /// The latency level of the object operation it serves, judged where the operation's grant was,
+        /// which it is placed and routed at ([F179](../../../docs/src/features/latency-levels-in-the-object-store.md))
+        latency: LatencyLevel,
     },
     /// One page of a scan a client's connection read
     ///
@@ -1340,6 +1343,8 @@ impl<D: ShoalDatabase> ServerMsg<D> {
             ServerMsg::Client { peer, latency, .. } => named(peer, *latency, RequestKind::Queries),
             ServerMsg::ScanFrame { client, page, .. } => named(client, page.latency, page.request_kind()),
             ServerMsg::Object { client, op, .. } => named(client, op.latency, RequestKind::Object),
+            // an object operation's internal bundle at the level its operation was judged at (F179)
+            ServerMsg::Internal { latency, .. } => Placement::At(QueueLevel::of(*latency)),
             // a peer's forward at the level its client named, which a member is trusted to have judged
             ServerMsg::Forward { preamble, .. } => {
                 Placement::At(QueueLevel::of(LatencyLevel::or_default(preamble.level, RequestKind::Queries)))

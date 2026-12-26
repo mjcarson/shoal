@@ -129,6 +129,8 @@ where
                 shard_tx: self.shard_tx.clone(),
                 span: tracing::info_span!("Object::archive", path = %op.path),
                 wait: self.wait,
+                // a backup's reader and a restore's putter at Standard, as every object operation was before levels (F179)
+                latency: crate::shared::levels::LatencyLevel::Standard,
             },
             op,
             data,
