@@ -2037,6 +2037,15 @@ nodes:
       details: "Filed 2026-12-24 by O234's workspace run (at `df25f986`, `/optane/shoal-target`, europa's tmdb node stopped), at its second run as Tests That Fail Under Load asks of a Fixture failure: at `cluster_fixture.rs:27763`, *no routed write hopped, so the client was told of no leader to keep*; ws15 (2026-11-08) failed it the same way at `:25508`. Passed alone three times in three after O234's (20.4 to 25.6 s). By its source the row starts three nodes at lead weights 4:1:1, waits for voters and leaders, and sends 300 routed writes, each to its group's preferred leader, which hops only where another node leads; nothing holds the balancer. Not established: neither run kept the leads at the first write, and a hop answered but not counted would read the same. Fix direction: read `leads_at_preferred` before the writes, and if every lead is there, move one group's lead off its preferred leader (`ELECT off`, as the row at `cluster_fixture.rs:16856` does) before them; if it still fails, log each group's leader and preferred leader at the first write."
     acceptance:
       - integration: "`a_routed_clients_strong_reads_follow_a_lead_moved_back` passes in three workspace runs in a row, or its failure is shown to be the engine's and fixed with a row that reproduces it"
+  - id: "I508"
+    title: "Item 508: a lab hold of a cluster's node past its grace removes the member for good"
+    docs: ["../../../appendix/known-issues.md#508-a-lab-hold-of-a-clusters-node-past-its-grace-removes-the-member-for-good"]
+    description:
+      why: "The lab's hold stops a tmdb node for as long as a run takes, and a node down past `auto_remove_after` (30 minutes by default) is removed for good; M40's hour-long hold expired europa's member."
+      what: "Every lab hold keeps its member in the cluster, its grace suspended while the node is held or longer than any hold, and the procedure says which."
+      details: "Filed 2026-12-26 by m40-shard's measurement, which held europa's tmdb node from 23:56 to about 01:03 through its timing and its workspace run. At 00:26:19 titan logged *a down member's grace has elapsed; removing it* for europa (`aa3926a6`, elapsed 1,800,396 ms of a 1,800,000 ms grace) and recorded an `Expiry` plan, blocked since no fourth member can take europa's copies. europa is up again as a voter in the phase `removing`; 3 of 3 copies are held and writes admitted. The cluster was bootstrapped again on 2026-12-25 with the default grace, and that day's holds of titan and hyperion were under 25 minutes. Sixty lab files stop `shoal-tmdb`, and none names the grace. Fix direction: a hold suspends its member's grace (`Maintenance { node, suspend: true }`) once it is called down and resumes it after, or the tmdb cluster takes a longer `auto_remove_after`. Restoring europa's member is the user's call."
+    acceptance:
+      - feature: "A lab hold longer than the cluster's grace leaves its member in the phase `member`, shown by `status` after a hold of more than 30 minutes"
   - id: "I490"
     title: "Item 490: a write with a move's old quorum short by one is answered Ok under the workspace's load"
     status: done

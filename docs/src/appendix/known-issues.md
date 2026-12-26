@@ -843,6 +843,30 @@ europa's tmdb node running, it passed, failed the same way (5.11 s) and passed.
 `integrity.quarantined` to stop rising, before it asserts, as item 485's row learned to; if it fails so, log the copy
 still quarantined, its reason and the map version that set it.
 
+### 508. A lab hold of a cluster's node past its grace removes the member for good
+
+`shoal-tmdb` on europa, titan and hyperion; the hold in CLAUDE.md's *Before and after on the lab*, and in every lab
+script that stops `shoal-tmdb` (sixty files name it); `cluster.auto_remove_after`
+(`shoal-core/src/server/conf/cluster.rs`, 30 minutes unless set)
+
+**Medium, established by the cluster's log.** [F174](../features/latency-levels-in-the-shard.md)'s measurement held
+europa's tmdb node from 23:56:13 on 2026-12-25 to about 01:03 on 2026-12-26, through its timing and its workspace run,
+as the procedure asks. At 00:26:19 titan, the control leader, logged *a down member's grace has elapsed; removing it*
+for europa (`aa3926a6`, `elapsed_ms=1800396 grace_ms=1800000`) and recorded an `Expiry` plan. The plan is blocked:
+at a factor of three on three hosts no further member can take europa's copies. europa came back up as a voter in the
+phase `removing`. The cluster still holds 3 of 3 copies, counts 90 sets under-replicated and admits writes. A
+`Removing` member is never brought back ([runbook 3](../operations/runbooks.md#3-replace-a-dead-node)).
+
+**Why it was not seen before.** The cluster was bootstrapped again on 2026-12-25 with the default grace, and that day's
+holds on titan and hyperion were each under 25 minutes. Neither the procedure nor the scripts name the grace, and a
+capture's hold is often two hours.
+
+**Fix direction:** have every hold suspend its member's grace once the member is called down (`Maintenance { node,
+suspend: true }`, [runbook 5](../operations/runbooks.md#5-automatic-removal-and-maintenance)) and resume it after.
+Alternatively, give the tmdb cluster an `auto_remove_after` longer than the longest hold, or none. Either way, the
+procedure should say which. Restoring europa's member is the user's call: `shoaladm rebuild` of it refuses while a plan
+is open, which leaves the cluster destroyed and bootstrapped again.
+
 ### 507. A routed client's lead-moved-back row finds no write hopped when the balancer settles every lead first, under the workspace's load
 
 `shoal/tests/cluster_fixture.rs` (`a_routed_clients_strong_reads_follow_a_lead_moved_back`, `hops_total`)
