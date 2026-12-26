@@ -4151,6 +4151,21 @@ europa with the cell beside them, which `m24-exit-lab.sh` runs with `NODE_HOST`.
 own link, 625 Mbit a second, beside one from titan at 250, answered hyperion's gigabit port. A Standard connection
 to titan beside the two had a p99 of 1.18 ms, against 0.611 beside titan's alone.
 
+Since [F177](../features/latency-levels-at-a-link.md) (2026-12-26) an operator can name the client's link as
+`networking.link_speed`, which caps every link of the node, so a node on 2.5 GbE paces Bulk at a share of a gigabit.
+It holds every client to the narrowest, and a client's own ask stays the way to hold each to its own.
+
+## A link's speed learned from its connections
+
+Left out of [F177](../features/latency-levels-at-a-link.md) (2026-12-26), which reads each link's speed from its
+interface at the node's start and caps it by `networking.link_speed`. The user asked whether the speed could be
+detected: the interface's is, but nothing beyond it, such as a client's gigabit port behind a node on 2.5 GbE. The
+kernel estimates what each connection is delivered (`TCP_INFO`'s `tcpi_delivery_rate`, and BBR's bottleneck
+bandwidth), so a node could learn a path's narrowest link from its connections and pace Bulk at a share of that.
+Left out because a paced connection's delivery rate is its pace, not its path's, so learning it would mean probing
+at the link's speed, which is the burst the pace exists to stop; and nothing measures the gain yet. Measured, it
+would be the run the todo above names.
+
 ## An operator's walk and a driver's paced on the wire
 
 Left out of F147 too. Only a client's scan answers are paced. A driver's walk crosses the peer lanes, and an

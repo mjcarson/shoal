@@ -75,10 +75,11 @@ node's part is item 391, which M24 ~~now waits~~ waited on. M24 was delivered on
 
 - A node reads its interfaces' speeds at its start.
 - Every connection writing a scan's answer is paced by its own write relay. Its part is
-  `scans.link_share` of its link's speed, shared out among the connections streaming one there,
+  `scans.link_share` (`levels.bulk.link_share` since F175, and a Bulk scan's answers alone since
+  [F177](../../features/latency-levels-at-a-link.md)) of its link's speed, shared out among the connections streaming one there,
   set as the socket's `SO_MAX_PACING_RATE`, with at most a data frame unsent in the kernel.
 - Loopback is never paced. An interface that reports no speed is taken at `scans.link_speed`, or
-  a gigabit.
+  a gigabit. Since F177 the key is `networking.link_speed`, and it caps every interface's reading.
 - A client's scans ride connections of their own, so no object answer shares a paced one.
 
 ## Alternatives rejected

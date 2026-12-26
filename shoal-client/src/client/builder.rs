@@ -200,6 +200,10 @@ pub struct StreamConfig {
     /// ([item 386](../../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md)). These
     /// are opened when first needed. Eight hold the 64 pages a scan has in flight at most; zero
     /// sends a scan's pages on the shared pool, eight a connection all the same.
+    ///
+    /// Each latency level's pages have up to this many of their own, a Bulk page's apart from a
+    /// Standard or Critical page's, since a node paces a connection carrying a Bulk scan's answer to
+    /// its share of the link ([F177](../../../../docs/src/features/latency-levels-at-a-link.md)).
     pub scan_connections: u32,
     /// The most connections to each node a Critical bundle goes on, apart from every other connection
     ///

@@ -1726,10 +1726,10 @@ impl ScanResources {
             budget: Budget::in_turn("the scan budget", conf.resources.scan_budget() as u64),
             paces,
             // a client's scan is answered on every node that grants it, a cluster's since its
-            // scans' wire version (F151), so every node with scans on reads its links; their Bulk
-            // answers paced at a share of each (F147, F175)
+            // scans' wire version (F151), so every node with scans on reads its links, each at most the
+            // speed its networking names; their Bulk answers paced at a share of each (F147, F175, F177)
             links: conf.scans.enabled.then(|| {
-                Arc::new(crate::server::link_pace::Links::read(conf.levels.bulk.link_share, conf.scans.link_speed))
+                Arc::new(crate::server::link_pace::Links::read(conf.levels.bulk.link_share, conf.networking.link_speed))
             }),
             // and no principal holding past its share of the budget unwritten (F148)
             principals: crate::server::scan_shares::PrincipalHolds::default(),

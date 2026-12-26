@@ -15,7 +15,6 @@ use super::shard::inbox::{Placement, QueueLevel};
 use crate::server::database::ShoalDatabase;
 use crate::shared::levels::{LatencyLevel, RequestKind};
 use crate::shared::protocol::read::{ReadLevel, SessionToken};
-use crate::shared::protocol::scan::{ScanBody, ScanPage, ScanTarget};
 use crate::shared::responses::{Response, ResponseError};
 use crate::shared::row_ref::RowRef;
 use crate::shared::traits::QuerySupport;
@@ -230,23 +229,6 @@ impl QueryMetadata {
         )
     }
 }
-/// The kind of request a scan's page is, which its latency level defaults by
-///
-/// A bucket's listing and an aggregate are Bulk and an ordered page Standard by default, as a table's whole scan is
-/// Bulk ([F173](../../../docs/src/features/latency-levels-on-the-wire.md)).
-///
-/// # Arguments
-///
-/// * `page` - The page
-pub(crate) fn page_kind(page: &ScanPage) -> RequestKind {
-    // its target first, then what its answer is
-    match (page.kind, page.body) {
-        (ScanTarget::Listing, _) => RequestKind::Listing,
-        (ScanTarget::Ordered, _) => RequestKind::Ordered,
-        (ScanTarget::Table, ScanBody::Aggregate) => RequestKind::Aggregate,
-        (ScanTarget::Table, _) => RequestKind::Scan,
-    }
-}
 
 /// What a strong or session read waited on, for the shard's counters and the read's stamps
 #[derive(Debug, Clone, Copy, Default)]
@@ -359,7 +341,11 @@ pub enum ReplyKind {
     /// its page left it and holding the page's draw, which the relay writes as the data frames
     /// that follow. Never queued to a peer relay
     /// ([F144](../../../docs/src/features/scan-pages-on-the-wire.md)).
-    Scan,
+    Scan {
+        /// The latency level its page was read at, which decides whether its frames are paced to Bulk's share of
+        /// their link ([F177](../../../docs/src/features/latency-levels-at-a-link.md))
+        latency: LatencyLevel,
+    },
     /// The answer to an object operation, under the operation's id
     ///
     /// The bytes are the answer's body after its id, its head and its tail, which a client relay
@@ -369,6 +355,22 @@ pub enum ReplyKind {
     /// ([F109](../../../docs/src/features/reads-from-stripe-buffers.md)).
     /// Never queued to a peer relay ([F80](../../../docs/src/features/object-wire.md)).
     Object,
+}
+
+impl ReplyKind {
+    /// Whether this is a Bulk scan's answer, the one answer whose frames are paced to its link's share: a
+    /// Standard or Critical scan's, an object's and a long answer's go at the link's speed
+    /// ([F147](../../../docs/src/features/scan-link-pace.md),
+    /// [F177](../../../docs/src/features/latency-levels-at-a-link.md))
+    #[must_use]
+    pub const fn is_bulk_scan(&self) -> bool {
+        matches!(
+            self,
+            ReplyKind::Scan {
+                latency: LatencyLevel::Bulk
+            }
+        )
+    }
 }
 
 /// An answer on its way to the relay that writes it
@@ -1336,7 +1338,7 @@ impl<D: ShoalDatabase> ServerMsg<D> {
             ServerMsg::ClientGone { behind, .. } => Placement::Fence(QueueLevel::of(*behind)),
             // a client's request at its level
             ServerMsg::Client { peer, latency, .. } => named(peer, *latency, RequestKind::Queries),
-            ServerMsg::ScanFrame { client, page, .. } => named(client, page.latency, page_kind(page)),
+            ServerMsg::ScanFrame { client, page, .. } => named(client, page.latency, page.request_kind()),
             ServerMsg::Object { client, op, .. } => named(client, op.latency, RequestKind::Object),
             // a peer's forward at the level its client named, which a member is trusted to have judged
             ServerMsg::Forward { preamble, .. } => {
@@ -1735,5 +1737,22 @@ mod tests {
         // its executor, would compile here inside `ServerMsg::Walk` and fail this
         assert_send::<crate::server::shard::walk::WalkPage>();
         assert_send::<crate::server::tables::RecordBytes>();
+    }
+
+    /// Only a Bulk scan's answer is paced on its link: a Standard or Critical scan's, an object's and a whole
+    /// answer's never are (F177)
+    #[test]
+    fn only_a_bulk_scans_answer_is_paced_on_its_link() {
+        use super::ReplyKind;
+        use crate::shared::levels::LatencyLevel;
+        // a scan's answer by its level
+        assert!(ReplyKind::Scan { latency: LatencyLevel::Bulk }.is_bulk_scan());
+        for latency in [LatencyLevel::Critical, LatencyLevel::Standard] {
+            assert!(!ReplyKind::Scan { latency }.is_bulk_scan(), "{latency}");
+        }
+        // and every other answer that may stream
+        for kind in [ReplyKind::Whole, ReplyKind::Share, ReplyKind::Object, ReplyKind::Admin] {
+            assert!(!kind.is_bulk_scan(), "{kind:?}");
+        }
     }
 }

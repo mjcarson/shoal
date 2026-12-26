@@ -355,7 +355,7 @@ impl ScanAsk {
             // an ordered page's bounds (F166)
             ordered,
             // the level it asked at, or its kind's: Standard for an ordered page, Bulk for any other (F173, F175)
-            latency: LatencyLevel::or_default(page.latency, crate::server::messages::page_kind(page)),
+            latency: page.latency_level(),
         }
     }
 
@@ -3736,7 +3736,10 @@ fn scan_reply(
         id: asked.page,
         index: 0,
         end: true,
-        kind: ReplyKind::Scan,
+        // its page's level, which paces its frames to Bulk's share of their link or leaves them unpaced (F177)
+        kind: ReplyKind::Scan {
+            latency: asked.latency_level(),
+        },
         span: span.clone(),
         stamps: StageStamps::new(Stamp::now()),
         archived,

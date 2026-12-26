@@ -167,6 +167,76 @@ impl ScanPlaces {
     }
 }
 
+/// The connections a client's scan pages go on, to its endpoints or to one node, kept by level: a Bulk
+/// page's apart from a Standard or Critical page's, so no page that is not Bulk shares a connection its
+/// node paces to Bulk's share of the link
+/// ([F177](../../../../docs/src/features/latency-levels-at-a-link.md))
+///
+/// Each level's pool opens up to the client's `scan_connections`, each only when first needed. A client
+/// that sets none apart sends every level's pages on its shared pool, and the levels then look for places
+/// on it as one.
+#[derive(Clone)]
+pub(crate) struct ScanPools {
+    /// The connections a Bulk page goes on, if any are set apart for scans
+    bulk: Option<bb8::Pool<ShoalConnectionManager>>,
+    /// Where a Bulk page finds a place on them, or on the shared pool
+    bulk_places: ScanPlaces,
+    /// The connections a Standard or Critical page goes on, if any are set apart for scans
+    foreground: Option<bb8::Pool<ShoalConnectionManager>>,
+    /// Where such a page finds a place on them, or on the shared pool as a Bulk page does
+    foreground_places: ScanPlaces,
+}
+
+impl ScanPools {
+    /// Pools for a client's scan pages, each level's built by `set_apart` at up to `scan_connections`
+    ///
+    /// # Arguments
+    ///
+    /// * `scan_connections` - The most connections each level's pages go on, zero for the shared pool
+    /// * `shared` - The most connections of the shared pool, which scans use when none are set apart
+    /// * `set_apart` - Builds a pool of so many connections, none for none
+    pub(crate) fn new(
+        scan_connections: u32,
+        shared: u32,
+        set_apart: impl Fn(u32) -> Option<bb8::Pool<ShoalConnectionManager>>,
+    ) -> Self {
+        // a place a page on every connection each level may open, eight a connection (item 386)
+        let bulk_places = ScanPlaces::new(scan_connections, shared);
+        // and the levels' searches one where both look on the shared pool, so neither holds a connection
+        // the other's search waits on
+        let foreground_places = if scan_connections > 0 {
+            ScanPlaces::new(scan_connections, shared)
+        } else {
+            bulk_places.clone()
+        };
+        ScanPools {
+            bulk: set_apart(scan_connections),
+            bulk_places,
+            foreground: set_apart(scan_connections),
+            foreground_places,
+        }
+    }
+
+    /// The pool a page at a level goes on, none for the shared pool, and where it finds a place there
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The page's latency level, its kind's default resolved
+    pub(crate) fn for_level(&self, level: LatencyLevel) -> (Option<&bb8::Pool<ShoalConnectionManager>>, &ScanPlaces) {
+        match level {
+            LatencyLevel::Bulk => (self.bulk.as_ref(), &self.bulk_places),
+            LatencyLevel::Standard | LatencyLevel::Critical => (self.foreground.as_ref(), &self.foreground_places),
+        }
+    }
+
+    /// The connections open for Bulk pages and for the others', in that order
+    pub(crate) fn connections(&self) -> (u32, u32) {
+        // a pool never built holds none
+        let open = |pool: &Option<bb8::Pool<ShoalConnectionManager>>| pool.as_ref().map_or(0, |pool| pool.state().connections);
+        (open(&self.bulk), open(&self.foreground))
+    }
+}
+
 /// Gives an ask's place back when the ask ends, however it ends: its answer's reader gives it back
 /// too, and whichever is first gives it back once
 ///
@@ -231,16 +301,18 @@ struct AskFront {
 }
 
 impl AskFront {
-    /// What a page's front needs of its client
+    /// What a page's front needs of its client, for a page at a level
     ///
     /// # Arguments
     ///
     /// * `client` - The client
-    fn of<S: QuerySupport>(client: &Shoal<S>) -> Self {
-        // a connection set apart for scans, so a page's data frames are ahead of no small answer and
-        // its node's pace on the link holds back no object's answer (F147)
-        let pool = client.scan_pool.as_ref().unwrap_or(&client.pool).clone();
-        Self::with(client, pool, client.scan_pool.is_some(), &client.scan_places)
+    /// * `level` - The page's latency level, its kind's default resolved
+    fn of<S: QuerySupport>(client: &Shoal<S>, level: LatencyLevel) -> Self {
+        // a connection set apart for scans at the page's level, so a page's data frames are ahead of no
+        // small answer, its node's pace on the link holds back no object's answer (F147), and a Bulk
+        // page's pace no Standard or Critical page's (F177)
+        let (scan, places) = client.scan_pools.for_level(level);
+        Self::with(client, scan.unwrap_or(&client.pool).clone(), scan.is_some(), places)
     }
 
     /// What a page's front needs to ask it on one pool's connections, a node's own
@@ -2701,16 +2773,17 @@ async fn ask_on<S: QuerySupport>(
     node: Option<NodeId>,
     wait: Duration,
 ) -> Result<(ScanAnswer, AlignedVec, u32), Errors> {
+    // the level the page is answered at, which its connections are kept by, read before a connection to a
+    // node before levels leaves it unsaid (F177)
+    let level = page.latency_level();
     // the connections the page goes on: the endpoints', or the node's own
     let front = match (node, client.router.as_ref()) {
         (Some(node), Some(router)) => match router.pools(node).await {
-            Some(routing::NodePools::Own {
-                pool, scan, places, ..
-            }) => {
-                let apart = scan.is_some();
-                AskFront::with(client, scan.unwrap_or(pool), apart, &places)
+            Some(routing::NodePools::Own { pool, scans, .. }) => {
+                let (scan, places) = scans.for_level(level);
+                AskFront::with(client, scan.unwrap_or(&pool).clone(), scan.is_some(), places)
             }
-            Some(routing::NodePools::Endpoints) => AskFront::of(client),
+            Some(routing::NodePools::Endpoints) => AskFront::of(client, level),
             None => {
                 return Err(Errors::Server {
                     query_id: Some(page.page),
@@ -2720,7 +2793,7 @@ async fn ask_on<S: QuerySupport>(
                 })
             }
         },
-        _ => AskFront::of(client),
+        _ => AskFront::of(client, level),
     };
     // the page placed and written on a task of its own, which ends whoever polls this ask: a scan
     // whose caller paused holds no other scan's search behind it, and a page it placed is written,

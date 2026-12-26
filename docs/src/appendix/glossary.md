@@ -730,12 +730,14 @@ a WAL's syncs among it, was in flight within its hold (`levels.bulk.hold`, 5 ms)
 paced by nothing, and shut otherwise, when Bulk is held to its floor, F128's share. A rotational device keeps its
 *ceiling* and *trickle* (`levels.bulk.disk`) whatever else uses it. A driver's walk page is not paced.
 
-**Scan's link share** — The share of a link's speed every client scan's answer leaving a node by
+**Scan's link share** — The share of a link's speed every ~~client scan's answer~~ Bulk scan's answer (since
+[F177](../features/latency-levels-at-a-link.md), a Standard or Critical scan's never paced) leaving a node by
 that link takes together, ~~`scans.link_share`~~ `levels.bulk.link_share` since F175, 25% unless set ([F147](../features/scan-link-pace.md)):
 the device's pace bounds what a scan reads, and this what it sends. A node reads each interface's
 speed at its start; each connection writing a scan's answer is paced by the kernel to its part, the
 link's rate shared out among those streaming one there. Loopback is never paced, nor a connection whose peer is
-on the node's own host ([Resolved #423](resolved/own-host-scans-unpaced.md)).
+on the node's own host ([Resolved #423](resolved/own-host-scans-unpaced.md)). A link's speed is its interface's,
+capped by `networking.link_speed` (F177), and a paced connection's packets carry `TC_PRIO_BULK`.
 
 **Step (on a loop)** — What a walk page holds its shard's loop for in one go: its *capture*, its
 tablet's resident keys looked at and its own planned (a count's counted where they fit its allowance, since

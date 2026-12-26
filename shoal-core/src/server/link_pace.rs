@@ -1,5 +1,6 @@
-//! A node's links, and the share of each its scans' answers take on the wire
-//! ([F147](../../../docs/src/features/scan-link-pace.md))
+//! A node's links, and the share of each its Bulk scans' answers take on the wire
+//! ([F147](../../../docs/src/features/scan-link-pace.md),
+//! [F177](../../../docs/src/features/latency-levels-at-a-link.md))
 //!
 //! A scan of archived rows is paced by its device ([F119](../../../docs/src/features/scan-pacing.md),
 //! [F128](../../../docs/src/features/device-time-pace.md)); a resident row is read from memory, and
@@ -12,10 +13,16 @@
 //! paces each of them to its part (`SO_MAX_PACING_RATE`), so their packets leave spaced rather than
 //! in bursts that fill the link's queue.
 //!
+//! Since [F177](../../../docs/src/features/latency-levels-at-a-link.md) only a Bulk scan's answers are paced,
+//! and a paced connection's packets carry bulk's priority to its host's queueing discipline
+//! (`SO_PRIORITY`); a Standard or Critical scan's answers go at the link's speed, as every other answer
+//! does.
+//!
 //! A loopback connection shares no wire and is never paced, and nor is one whose peer is one of
 //! this host's own addresses, which the kernel carries over loopback whatever address it reached
-//! ([item 423](../../../docs/src/appendix/resolved/own-host-scans-unpaced.md)). A link whose
-//! interface reports no speed is taken at the speed the config names, or a gigabit.
+//! ([item 423](../../../docs/src/appendix/resolved/own-host-scans-unpaced.md)). A link is taken at
+//! the speed its interface reports, at most the speed the config names; one whose interface reports
+//! none at the named speed, or a gigabit (F177).
 //!
 //! **Only a connection's own write relay touches its socket**: a descriptor is reused once it is
 //! closed, so a pace set from anywhere else could land on another connection or a file.
@@ -39,7 +46,7 @@ const INTERFACE_NAME_MAX: usize = 15;
 pub enum SpeedFrom {
     /// Its interface reported it
     Interface,
-    /// The config named it, `scans.link_speed`
+    /// The config named it, `networking.link_speed`: its interface reported none, or more (F177)
     Named,
     /// Neither: it is taken at [`ASSUMED_LINK_SPEED`]
     Assumed,
@@ -190,18 +197,18 @@ pub struct Links {
 }
 
 impl Links {
-    /// Read the host's interfaces and their speeds now, and give the scans' answers on each a
+    /// Read the host's interfaces and their speeds now, and give the Bulk scans' answers on each a
     /// share of it; none paced when there is no share
     ///
     /// # Arguments
     ///
-    /// * `share` - The share of each link's speed every scan answer leaving by it takes together
-    /// * `named` - The speed every link but loopback is taken to have, if the config names one
+    /// * `share` - The share of each link's speed every Bulk scan answer leaving by it takes together
+    /// * `named` - The most every link but loopback is taken to carry, if the config names it (F177)
     #[must_use]
     pub fn read(share: Option<Share>, named: Option<LinkSpeed>) -> Links {
         // no share is no pace on any link
         let Some(share) = share else {
-            event!(Level::INFO, msg = "a scan's answers are paced on no link: levels.bulk.link_share is null");
+            event!(Level::INFO, msg = "a Bulk scan's answers are paced on no link: levels.bulk.link_share is null");
             return Links::default();
         };
         // every address an interface holds, none if the host will not say, every one then unknown
@@ -218,7 +225,7 @@ impl Links {
         for link in &links.links {
             event!(
                 Level::INFO,
-                msg = "a scan's answers leaving by this link take a share of it together",
+                msg = "a Bulk scan's answers leaving by this link take a share of it together",
                 link = link.name(),
                 speed = %link.speed(),
                 from = ?link.speed_from(),
@@ -229,13 +236,14 @@ impl Links {
         links
     }
 
-    /// Links from the interfaces found, each interface's speed read by `speed_of`
+    /// Links from the interfaces found, each interface's speed read by `speed_of` and held to at most
+    /// the named speed (F177)
     ///
     /// # Arguments
     ///
     /// * `interfaces` - Every address an interface holds
-    /// * `share` - The share of each link's speed every scan answer leaving by it takes together
-    /// * `named` - The speed every link but loopback is taken to have, if the config names one
+    /// * `share` - The share of each link's speed every Bulk scan answer leaving by it takes together
+    /// * `named` - The most every link but loopback is taken to carry, if the config names it
     /// * `loopback_paced` - Whether loopback is a link too, for a test
     /// * `speed_of` - Reads an interface's speed by its name, none where it reports none
     #[must_use]
@@ -246,7 +254,7 @@ impl Links {
         loopback_paced: bool,
         speed_of: impl Fn(&str) -> Option<LinkSpeed>,
     ) -> Links {
-        // the speed of a link no interface reports, or that the config names in place of every one
+        // the speed of a link no interface reports, or of loopback when a test paces it
         let fallback = || match named {
             Some(speed) => (speed, SpeedFrom::Named),
             None => (ASSUMED_LINK_SPEED, SpeedFrom::Assumed),
@@ -262,10 +270,12 @@ impl Links {
                 // a device's addresses share its link
                 Some(link.clone())
             } else {
-                // named, read from the interface, or assumed, in that order; loopback is never read
-                let (speed, from) = match (named, interface.loopback) {
-                    (None, false) => speed_of(device).map_or_else(fallback, |speed| (speed, SpeedFrom::Interface)),
-                    _ => fallback(),
+                // read from the interface and held to the named speed, so a named speed set too high
+                // never unpaces a link; named or assumed where it reports none; loopback is never read (F177)
+                let (speed, from) = if interface.loopback {
+                    fallback()
+                } else {
+                    capped(speed_of(device), named)
                 };
                 let link = Arc::new(LinkPace::new(device, speed, from, share));
                 links.links.push(link.clone());
@@ -337,6 +347,28 @@ impl Links {
     #[must_use]
     pub fn all(&self) -> &[Arc<LinkPace>] {
         &self.links
+    }
+}
+
+/// A link's speed from what its interface reports and what the config names: the lesser of the two,
+/// the named where its interface reports none, and [`ASSUMED_LINK_SPEED`] where neither says
+/// ([F177](../../../docs/src/features/latency-levels-at-a-link.md))
+///
+/// A named speed is a cap, never a stand in: one set past a link's reading leaves the link at its
+/// reading, so Bulk's share is never of a speed the link does not have.
+///
+/// # Arguments
+///
+/// * `read` - What its interface reports, if anything
+/// * `named` - The most the config says any link carries, if it names one
+fn capped(read: Option<LinkSpeed>, named: Option<LinkSpeed>) -> (LinkSpeed, SpeedFrom) {
+    match (read, named) {
+        // the named speed only where it is the lower
+        (Some(read), Some(named)) if named.bits() < read.bits() => (named, SpeedFrom::Named),
+        (Some(read), _) => (read, SpeedFrom::Interface),
+        // nothing read: the named speed, or the one assumed
+        (None, Some(named)) => (named, SpeedFrom::Named),
+        (None, None) => (ASSUMED_LINK_SPEED, SpeedFrom::Assumed),
     }
 }
 
@@ -528,6 +560,24 @@ pub trait PaceSocket {
     ///
     /// Fails as the socket does.
     fn set_unsent_bound(&mut self, bytes: u32) -> std::io::Result<()>;
+
+    /// The priority its packets carry to its host's queueing discipline (F177)
+    ///
+    /// # Errors
+    ///
+    /// Fails as the socket does.
+    fn priority(&self) -> std::io::Result<u32>;
+
+    /// Give its packets a priority to its host's queueing discipline (F177)
+    ///
+    /// # Arguments
+    ///
+    /// * `priority` - The priority
+    ///
+    /// # Errors
+    ///
+    /// Fails as the socket does.
+    fn set_priority(&mut self, priority: u32) -> std::io::Result<()>;
 }
 
 /// A client connection's socket, by its descriptor, which its relays hold open
@@ -559,6 +609,16 @@ impl PaceSocket for FdSocket {
     fn set_unsent_bound(&mut self, bytes: u32) -> std::io::Result<()> {
         crate::shared::sockets::set_unsent_bound_of(self.0, bytes)
     }
+
+    /// Read its `SO_PRIORITY`
+    fn priority(&self) -> std::io::Result<u32> {
+        crate::shared::sockets::priority_of(self.0)
+    }
+
+    /// Set its `SO_PRIORITY`
+    fn set_priority(&mut self, priority: u32) -> std::io::Result<()> {
+        crate::shared::sockets::set_priority_of(self.0, priority)
+    }
 }
 
 /// Whether this process has said a socket refused a scan's pace
@@ -577,11 +637,13 @@ enum Link {
 
 /// One client connection's pace on its link, owned by its write relay and touched by nothing else
 ///
-/// The connection is paced to its part of its link's rate before every frame of a scan's answer,
-/// the kernel asked only when that part changed, and counted among its link's streaming
-/// connections until it owes no scan's answer. A frame of any other stream, an object's or a long
-/// answer's, lets the socket go again once it owes no scan's answer, so a connection that carries
-/// both is paced only while a scan streams on it. A whole frame changes nothing.
+/// The connection is paced to its part of its link's rate before every frame of a Bulk scan's
+/// answer, the kernel asked only when that part changed, its packets given bulk's priority while it
+/// is paced, and counted among its link's streaming connections until it owes no Bulk scan's answer.
+/// A frame of any other stream, a Standard or Critical scan's, an object's or a long answer's, lets
+/// the socket go again once it owes no Bulk scan's answer, its priority put back, so a connection that
+/// carries both is paced only while a Bulk scan streams on it. A whole frame changes nothing
+/// ([F177](../../../docs/src/features/latency-levels-at-a-link.md)).
 #[derive(Debug)]
 pub struct ConnPace<S: PaceSocket> {
     /// The connection's socket
@@ -596,6 +658,9 @@ pub struct ConnPace<S: PaceSocket> {
     set: Option<u64>,
     /// The bound on unsent bytes its socket had before it was first paced, put back when it is let go
     kernels_unsent: Option<u32>,
+    /// The priority its socket had before it was first paced, put back when it is let go; none while
+    /// never read, or when the socket would not say, which leaves its priority alone (F177)
+    kernels_priority: Option<u32>,
     /// Whether it was counted among its link's paced connections
     counted: bool,
     /// Whether it stood aside on its link, a scan's answer still owed, since its client took none of
@@ -619,6 +684,7 @@ impl<S: PaceSocket> ConnPace<S> {
             streaming: None,
             set: None,
             kernels_unsent: None,
+            kernels_priority: None,
             counted: false,
             aside: false,
         }
@@ -658,11 +724,12 @@ impl<S: PaceSocket> ConnPace<S> {
         self.streaming = None;
     }
 
-    /// Before a frame of a scan's answer is written: count the connection on its link and pace it
-    /// to its part of the link's rate, the kernel asked only when that part changed
-    pub fn before_scan_frame(&mut self) {
+    /// Before a frame of a Bulk scan's answer is written: count the connection on its link and pace
+    /// it to its part of the link's rate, the kernel asked only when that part changed, its packets
+    /// given bulk's priority when it is first paced (F147, F177)
+    pub fn before_bulk_frame(&mut self) {
         let Some(link) = self.resolve() else { return };
-        // counted while it owes a scan's answer, so its link's rate is shared out among them
+        // counted while it owes a Bulk scan's answer, so its link's rate is shared out among them
         if self.streaming.is_none() {
             self.streaming = Some(link.stream());
         }
@@ -670,9 +737,11 @@ impl<S: PaceSocket> ConnPace<S> {
         if self.set == Some(rate) {
             return;
         }
+        // whether it is first paced since it was let go, which its priority is lowered at
+        let first = self.set.is_none();
         // first paced since it was let go: what the kernel holds unsent is bounded to about a
         // frame, so the rest of its answers wait where their draw holds them
-        if self.set.is_none() {
+        if first {
             if self.kernels_unsent.is_none() {
                 match self.socket.unsent_bound() {
                     Ok(kernels) => self.kernels_unsent = Some(kernels),
@@ -688,6 +757,16 @@ impl<S: PaceSocket> ConnPace<S> {
         }
         self.set = Some(rate);
         link.rates_set.fetch_add(1, Ordering::Relaxed);
+        // paced, its packets carry bulk's priority to its host's queueing discipline, the one it had
+        // read first so it is put back; a socket that will not say keeps its own, paced all the same (F177)
+        if first {
+            if self.kernels_priority.is_none() {
+                self.kernels_priority = self.socket.priority().ok();
+            }
+            if self.kernels_priority.is_some() {
+                let _ = self.socket.set_priority(crate::shared::sockets::BULK_PRIORITY);
+            }
+        }
         // and counted once among its link's paced connections
         if !self.counted {
             self.counted = true;
@@ -695,10 +774,11 @@ impl<S: PaceSocket> ConnPace<S> {
         }
     }
 
-    /// Before a frame of any other stream is written: a connection that owes no scan's answer is
-    /// let go, so an object's bytes are never held to a scan's pace
+    /// Before a frame of any other stream is written, a Standard or Critical scan's among them: a
+    /// connection that owes no Bulk scan's answer is let go, its unsent bound and priority put back,
+    /// so an object's bytes and a Standard scan's are never held to Bulk's pace (F147, F177)
     pub fn before_other_frame(&mut self) {
-        // nothing to let go, or a scan's answer still owed on it
+        // nothing to let go, or a Bulk scan's answer still owed on it
         if self.set.is_none() || self.streaming.is_some() {
             return;
         }
@@ -710,15 +790,19 @@ impl<S: PaceSocket> ConnPace<S> {
         if let Some(kernels) = self.kernels_unsent {
             let _ = self.socket.set_unsent_bound(kernels);
         }
+        // and its packets the priority they had before it was paced (F177)
+        if let Some(kernels) = self.kernels_priority {
+            let _ = self.socket.set_priority(kernels);
+        }
     }
 
-    /// Say whether the connection still owes a scan's answer; one that owes none stops counting
+    /// Say whether the connection still owes a Bulk scan's answer; one that owes none stops counting
     /// among its link's streaming connections, its socket left as it is until another stream's
-    /// frame or a scan's
+    /// frame or a Bulk scan's
     ///
     /// # Arguments
     ///
-    /// * `owed` - Whether its outbox still holds a scan's answer
+    /// * `owed` - Whether its outbox still holds a Bulk scan's answer
     pub fn scans_owed(&mut self, owed: bool) {
         if !owed {
             self.streaming = None;
@@ -773,6 +857,8 @@ mod tests {
         Rate(Option<u64>),
         /// A bound on unsent bytes
         Unsent(u32),
+        /// A priority for its packets (F177)
+        Priority(u32),
     }
 
     /// A socket that writes down what it is asked
@@ -842,6 +928,17 @@ mod tests {
         /// Written down
         fn set_unsent_bound(&mut self, bytes: u32) -> std::io::Result<()> {
             self.asked.borrow_mut().push(Asked::Unsent(bytes));
+            Ok(())
+        }
+
+        /// The host's default, as a fresh socket's reads
+        fn priority(&self) -> std::io::Result<u32> {
+            Ok(0)
+        }
+
+        /// Written down
+        fn set_priority(&mut self, priority: u32) -> std::io::Result<()> {
+            self.asked.borrow_mut().push(Asked::Priority(priority));
             Ok(())
         }
     }
@@ -952,7 +1049,7 @@ mod tests {
         // a connection between two of the host's addresses is never paced or counted
         let socket = Recorder::between("172.16.2.5", "172.16.2.5");
         let mut pace = ConnPace::new(socket.clone(), Some(links.clone()));
-        pace.before_scan_frame();
+        pace.before_bulk_frame();
         pace.before_other_frame();
         assert_eq!(socket.take(), []);
         assert!(!pace.is_streaming());
@@ -960,7 +1057,7 @@ mod tests {
         // and one from elsewhere is
         let socket = Recorder::between("172.16.2.5", "172.16.2.6");
         let mut pace = ConnPace::new(socket.clone(), Some(links.clone()));
-        pace.before_scan_frame();
+        pace.before_bulk_frame();
         assert!(pace.is_streaming());
         assert_eq!((nic.paced(), nic.rates_set()), (1, 1));
         // a test that paces loopback paces a connection from its own host on loopback's link
@@ -974,7 +1071,8 @@ mod tests {
     }
 
     /// A link whose interface reports no speed, and an address no interface held, are taken at
-    /// the speed the config names, or a gigabit; a named speed stands in for every interface's (F147)
+    /// the speed the config names, or a gigabit (F147); ~~a named speed stands in for every
+    /// interface's~~ since F177 a named speed above an interface's reading leaves it at its reading
     #[test]
     fn an_unknown_speed_takes_the_named_or_one_gigabit() {
         let share = Share::parse("10%").unwrap();
@@ -986,17 +1084,51 @@ mod tests {
             assert_eq!(link.speed(), ASSUMED_LINK_SPEED);
             assert_eq!(link.rate(), 12_500_000);
         }
-        // named: every link at it, read from no file
+        // named: the bridge that reports none and an address no interface held at it, and the NIC's
+        // gigabit kept, since a named speed is at most what a link carries (F177)
         let named = LinkSpeed::parse("2.5Gbit").unwrap();
-        let links = Links::of(&host(), share, Some(named), false, |_| panic!("a named speed is never read"));
-        for address in ["172.16.2.5", "172.17.0.1", "10.9.9.9"] {
+        let links = Links::of(&host(), share, Some(named), false, speeds);
+        for address in ["172.17.0.1", "10.9.9.9"] {
             let link = links.of_address(address.parse().unwrap()).expect("paced");
             assert_eq!((link.speed(), link.speed_from()), (named, SpeedFrom::Named), "{address}");
             assert_eq!(link.rate(), 31_250_000);
         }
+        let nic = links.of_address("172.16.2.5".parse().unwrap()).expect("paced");
+        assert_eq!((nic.speed(), nic.speed_from()), (LinkSpeed::from_megabits(1_000), SpeedFrom::Interface));
+        assert_eq!(nic.rate(), 12_500_000);
         // and a share of a link too slow for a whole byte still sends one
         let crawl = LinkPace::new("slow", LinkSpeed::from_bits(8), SpeedFrom::Named, Share::from_basis_points(1));
         assert_eq!(crawl.rate(), 1);
+    }
+
+    /// A named speed caps a link: under an interface's reading it is the link's speed, over it the
+    /// reading stands, so a speed named too high never paces Bulk at a share of a speed the link does
+    /// not have; where nothing is read it is the speed, and a gigabit where neither says (F177)
+    #[test]
+    fn a_named_speed_caps_what_an_interface_reports() {
+        let gigabit = LinkSpeed::from_megabits(1_000);
+        let slower = LinkSpeed::parse("80Mbit").unwrap();
+        let faster = LinkSpeed::parse("10Gbit").unwrap();
+        // the lesser of the two, and where each came from
+        assert_eq!(super::capped(Some(gigabit), Some(slower)), (slower, SpeedFrom::Named));
+        assert_eq!(super::capped(Some(gigabit), Some(faster)), (gigabit, SpeedFrom::Interface));
+        assert_eq!(super::capped(Some(gigabit), Some(gigabit)), (gigabit, SpeedFrom::Interface));
+        assert_eq!(super::capped(Some(gigabit), None), (gigabit, SpeedFrom::Interface));
+        // nothing read
+        assert_eq!(super::capped(None, Some(faster)), (faster, SpeedFrom::Named));
+        assert_eq!(super::capped(None, None), (ASSUMED_LINK_SPEED, SpeedFrom::Assumed));
+        // on a host: a speed named under the NIC's gigabit paces the NIC at a share of it, the bridge
+        // that reports none and an unknown address too
+        let share = Share::parse("50%").unwrap();
+        let links = Links::of(&host(), share, Some(slower), false, speeds);
+        for address in ["172.16.2.5", "172.17.0.1", "10.9.9.9"] {
+            let link = links.of_address(address.parse().unwrap()).expect("paced");
+            assert_eq!((link.speed(), link.speed_from(), link.rate()), (slower, SpeedFrom::Named, 5_000_000), "{address}");
+        }
+        // and one named far over it, as a container's misreport would be, leaves the NIC at its gigabit
+        let links = Links::of(&host(), share, Some(faster), false, speeds);
+        let nic = links.of_address("172.16.2.5".parse().unwrap()).expect("paced");
+        assert_eq!((nic.speed(), nic.speed_from(), nic.rate()), (gigabit, SpeedFrom::Interface, 62_500_000));
     }
 
     /// A link's rate is shared out among the connections writing a scan's answer on it, each
@@ -1018,11 +1150,12 @@ mod tests {
         assert_eq!(link.streaming(), 0);
     }
 
-    /// A connection is paced to its part of its link's rate before a scan's frame, the kernel
-    /// asked only when that part changed and its unsent bytes bounded to a frame; it is counted on
-    /// its link while it owes a scan's answer; another stream's frame lets it go only once it owes
-    /// none, its unsent bound put back; a whole frame changes nothing; and a socket that refuses a
-    /// pace leaves the connection unpaced, uncounted (F147)
+    /// A connection is paced to its part of its link's rate before a Bulk scan's frame, the kernel
+    /// asked only when that part changed, its unsent bytes bounded to a frame and its packets given
+    /// bulk's priority when first paced; it is counted on its link while it owes a Bulk scan's answer;
+    /// another stream's frame, a Standard scan's among them, lets it go only once it owes none, its
+    /// unsent bound and priority put back; a whole frame changes nothing; and a socket that refuses a
+    /// pace leaves the connection unpaced, uncounted, its priority untouched (F147, F177)
     #[test]
     fn a_connection_is_paced_only_while_a_scan_streams() {
         let share = Share::parse("24%").unwrap();
@@ -1032,22 +1165,23 @@ mod tests {
         // the first scan frame bounds unsent bytes and paces at the whole rate
         let socket = Recorder::at("172.16.2.5");
         let mut pace = ConnPace::new(socket.clone(), Some(links.clone()));
-        pace.before_scan_frame();
-        assert_eq!(socket.take(), [Asked::Unsent(frame), Asked::Rate(Some(30_000_000))]);
+        pace.before_bulk_frame();
+        assert_eq!(socket.take(), [Asked::Unsent(frame), Asked::Rate(Some(30_000_000)), Asked::Priority(2)]);
         assert!(pace.is_streaming());
         assert_eq!((nic.streaming(), nic.paced(), nic.rates_set()), (1, 1, 1));
         // the next asks the kernel nothing, since its part did not change
-        pace.before_scan_frame();
+        pace.before_bulk_frame();
         assert_eq!(socket.take(), []);
-        // another stream's frame leaves it paced while it still owes a scan's answer
+        // another stream's frame, a Standard scan's among them, leaves it paced while it still owes a
+        // Bulk scan's answer
         pace.before_other_frame();
         assert_eq!(socket.take(), []);
         // a second connection on the link halves both parts, each told at its next frame
         let other_socket = Recorder::at("fe80::1");
         let mut other = ConnPace::new(other_socket.clone(), Some(links.clone()));
-        other.before_scan_frame();
-        assert_eq!(other_socket.take(), [Asked::Unsent(frame), Asked::Rate(Some(15_000_000))]);
-        pace.before_scan_frame();
+        other.before_bulk_frame();
+        assert_eq!(other_socket.take(), [Asked::Unsent(frame), Asked::Rate(Some(15_000_000)), Asked::Priority(2)]);
+        pace.before_bulk_frame();
         assert_eq!(socket.take(), [Asked::Rate(Some(15_000_000))]);
         // owing none, it is uncounted, its socket left as it was until another stream's frame
         pace.scans_owed(false);
@@ -1055,11 +1189,11 @@ mod tests {
         assert_eq!(nic.streaming(), 1);
         assert_eq!(socket.take(), []);
         pace.before_other_frame();
-        assert_eq!(socket.take(), [Asked::Rate(None), Asked::Unsent(0)]);
+        assert_eq!(socket.take(), [Asked::Rate(None), Asked::Unsent(0), Asked::Priority(0)]);
         // and paced again at its next scan frame, counted once among the link's paced
         drop(other);
-        pace.before_scan_frame();
-        assert_eq!(socket.take(), [Asked::Unsent(frame), Asked::Rate(Some(30_000_000))]);
+        pace.before_bulk_frame();
+        assert_eq!(socket.take(), [Asked::Unsent(frame), Asked::Rate(Some(30_000_000)), Asked::Priority(2)]);
         assert_eq!((nic.streaming(), nic.paced()), (1, 2));
         // a dropped connection is uncounted
         drop(pace);
@@ -1068,7 +1202,7 @@ mod tests {
         for (address, links) in [("127.0.0.1", Some(links.clone())), ("172.16.2.5", None)] {
             let socket = Recorder::at(address);
             let mut pace = ConnPace::new(socket.clone(), links);
-            pace.before_scan_frame();
+            pace.before_bulk_frame();
             pace.before_other_frame();
             assert_eq!(socket.take(), [], "{address}");
             assert!(!pace.is_streaming());
@@ -1077,10 +1211,10 @@ mod tests {
         let mut refusing = Recorder::at("172.16.2.5");
         refusing.refuses = true;
         let mut pace = ConnPace::new(refusing.clone(), Some(links.clone()));
-        pace.before_scan_frame();
+        pace.before_bulk_frame();
         assert!(!pace.is_streaming());
         assert_eq!(nic.streaming(), 0);
-        pace.before_scan_frame();
+        pace.before_bulk_frame();
         assert_eq!(refusing.take(), [Asked::Unsent(frame)]);
     }
 

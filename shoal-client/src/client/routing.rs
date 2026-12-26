@@ -464,15 +464,13 @@ pub(crate) enum NodePools {
         pool: bb8::Pool<ShoalConnectionManager>,
         /// The connections set apart for long streams, if any are
         bulk: Option<bb8::Pool<ShoalConnectionManager>>,
-        /// The connections set apart for a scan's pages, if any are, as the endpoints' are (F147)
-        scan: Option<bb8::Pool<ShoalConnectionManager>>,
+        /// The connections set apart for a scan's pages by level, and where its pages find a place on
+        /// them, eight a connection, as the endpoints' are (F147, item 386, F153,
+        /// [F177](../../../../docs/src/features/latency-levels-at-a-link.md))
+        scans: super::scans::ScanPools,
         /// The connections set apart for Critical bundles, if any are, as the endpoints' are
         /// ([F174](../../../../docs/src/features/latency-levels-in-the-shard.md))
         critical: Option<bb8::Pool<ShoalConnectionManager>>,
-        /// Where a scan's pages find a place on the node's connections, eight a connection
-        /// ([item 386](../../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md),
-        /// [F153](../../../../docs/src/features/cluster-scan-driver.md))
-        places: super::scans::ScanPlaces,
     },
 }
 
@@ -1145,7 +1143,6 @@ impl Router {
             })
         };
         let bulk = apart(self.dedicated);
-        let scan = apart(self.scan_connections);
         // and those set apart for Critical bundles, opened for Critical's alone, each only when one is needed (F174)
         let critical = (self.critical_connections > 0).then(|| {
             bb8::Pool::builder()
@@ -1156,15 +1153,15 @@ impl Router {
                 .max_lifetime(self.node_pool.max_lifetime)
                 .build_unchecked(manager.critical())
         });
-        // a place a page on every connection a scan may open to the node, eight a connection (F153)
-        let places = super::scans::ScanPlaces::new(self.scan_connections, self.node_pool.max_size);
+        // a scan's pages on connections of their own by level, a Bulk page's apart from the others', each
+        // with a place a page on every connection it may open to the node, eight a connection (F153, F177)
+        let scans = super::scans::ScanPools::new(self.scan_connections, self.node_pool.max_size, &apart);
         event!(Level::DEBUG, msg = "opened a pool to a member", %node, %resolved);
         Ok(NodePools::Own {
             pool,
             bulk,
-            scan,
+            scans,
             critical,
-            places,
         })
     }
 

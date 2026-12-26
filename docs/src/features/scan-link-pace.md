@@ -33,20 +33,24 @@ from the interface each connection leaves by.
   - Every address an interface holds comes from `getifaddrs`, and each interface's speed from
     `/sys/class/net/<if>/speed`.
   - Each link's scans get ~~`scans.link_share`~~ `levels.bulk.link_share` (since
-    [F175](latency-levels-at-a-device.md)) of that speed, together, every scan's answers whatever their level until
-    m40-link paces Bulk's alone. Each link is said at INFO,
+    [F175](latency-levels-at-a-device.md)) of that speed, together, ~~every scan's answers whatever their level until
+    m40-link paces Bulk's alone~~ a Bulk scan's answers alone since [F177](latency-levels-at-a-link.md). Each link is
+    said at INFO,
     for example `enp3s0 1000 Mbit/s, 31,250,000 bytes a second`.
   - **Loopback is never paced**: it shares no wire. ~~A connection's link is the one its local address belongs
     to.~~ Since [Resolved #423](../appendix/resolved/own-host-scans-unpaced.md) **a connection is judged by both its
     ends** (`Links::of_connection`): one whose peer is one of this host's addresses rides loopback whichever of them it
     reached, and is paced on nothing. Any other leaves by its local address's link. Judged by its local address alone, a
     client on its node's host that reached it at the host's network address was paced as the network's link.
-  - An interface that reports no speed (`-1`, as `docker0` does) is taken at `scans.link_speed` if
-    the config names one, or else at a gigabit (`ASSUMED_LINK_SPEED`), the narrowest link a node is
-    likely to share. So is an address no interface held at the start.
-  - A named `link_speed` stands in for every link's reading but loopback's.
+  - An interface that reports no speed (`-1`, as `docker0` does) is taken at ~~`scans.link_speed`~~
+    `networking.link_speed` (since F177) if the config names one, or else at a gigabit (`ASSUMED_LINK_SPEED`), the
+    narrowest link a node is likely to share. So is an address no interface held at the start.
+  - ~~A named `link_speed` stands in for every link's reading but loopback's.~~ Since F177 a named speed caps every
+    link's reading but loopback's: a link is taken at the lesser of the two, so a speed named too high never unpaces
+    a link.
 - **A connection writing a scan's answer is paced to its part of its link's rate**, by its own
-  write relay (`ConnPace`, in `write_replies`).
+  write relay (`ConnPace`, in `write_replies`). Since F177 only a Bulk scan's answer paces it, and its packets
+  carry `TC_PRIO_BULK` while it is paced; a Standard or Critical scan's frame is another stream's.
   - Before each frame of a scan's answer, its opener or a data frame, the relay reads its link's
     rate shared out among the connections now writing a scan's answer there (`LinkPace::rate_each`,
     one atomic load).
@@ -64,9 +68,9 @@ from the interface each connection leaves by.
   - That stream may be an object's or a long table answer's.
   - A whole frame asks nothing.
   - So a connection that carries both kinds is paced only while a scan streams on it.
-- **A client's scans ride connections of their own** (`Shoal::scan_pool`): as many as are set apart
-  for long streams, and apart from them. So a client's object answers are never on a connection
-  its node paces.
+- **A client's scans ride connections of their own** (~~`Shoal::scan_pool`~~ `Shoal::scan_pools`, a Bulk page's
+  apart from a Standard or Critical page's since F177): as many as are set apart for long streams, and apart from
+  them. So a client's object answers are never on a connection its node paces.
 - **A node's figures carry its links' paces**, in `ScanFigures`:
   - `link_rate`: the largest rate of a link that paced a connection;
   - `link_streaming`: the connections writing a scan's answer now;
@@ -74,11 +78,11 @@ from the interface each connection leaves by.
   - `link_rates_set`: the times a pace was set.
 
 ```yaml
-scans:
-  link_speed: 2.5Gbit    # in place of what every interface but loopback reports; read from each unless set
+networking:
+  link_speed: 2.5Gbit    # the most every interface but loopback carries; read from each, held to this (F177, once scans.link_speed)
 levels:
   bulk:
-    link_share: 25%      # of each link's speed, every scan answer leaving by it together; null for none (F175, once scans.link_share)
+    link_share: 25%      # of each link's speed, every Bulk scan answer leaving by it together; null for none (F175, once scans.link_share)
 ```
 
 ```mermaid
@@ -154,7 +158,8 @@ the scans get a pool of their own.
 - **Speeds are read at the start.** A link that renegotiates its speed, or an address added later, is
   paced as it was read, the unknown link's speed for the latter.
 - **An interface that misreports**, as a container's veth reports 10 Gbit/s, is paced at that.
-  `scans.link_speed` names the truth.
+  ~~`scans.link_speed` names the truth.~~ `networking.link_speed` caps it since F177, so a reading too high is held
+  to the named speed; a reading too low is never raised.
 - **A share a link, not a share a principal.** One client's scans may take a link's whole share
   from another's. ~~A count of scans a principal is W7's later addition, beside
   [item 380](../appendix/resolved/unread-scan-answers-bounded.md).~~ [F148](scan-shares.md) shares a shard's scan
@@ -165,8 +170,8 @@ the scans get a pool of their own.
   resident rows the reads on the node still wait about 0.4 ms longer at p99
   ([item 391](../appendix/resolved/paced-scan-reads-and-inserts.md)). That wait is in titan's network path: a paced
   flow of the same rate with no Shoal in it costs as much, and W7's read clause is judged against that flow.
-- **Only a client's scan answers are paced.** A driver's walk over the peer lanes, an operator's walk
-  on the admin verb, and an object read are not.
+- **Only a client's scan answers are paced**, ~~every level's~~ a Bulk scan's alone since F177. A driver's walk over
+  the peer lanes, an operator's walk on the admin verb, and an object read are not.
 - **A connection that carries an object and a scan at once** paces the object while the scan streams.
   A client of this build never does.
 
@@ -176,8 +181,8 @@ the scans get a pool of their own.
   task may have closed.
 - **A connection counts on its link through a guard dropped when it owes no scan's answer**, never
   through a pair of calls: its relay's end must uncount it.
-- **The pace is set before every frame of a scan's answer**, the opener included, and **the kernel is
-  asked only when the connection's part changed**.
+- **The pace is set before every frame of a ~~scan's~~ Bulk scan's answer** (F177), the opener included, and **the
+  kernel is asked only when the connection's part changed**.
 - **A paced connection keeps at most a data frame unsent in the kernel.** The rest of its answers
   wait in the outbox, drawn on the scan budget.
 - **Loopback is never paced** unless a test asks (`faults::pace_loopback`), **and nor is a connection whose peer is one
@@ -241,7 +246,7 @@ was swept on M24's exit's resident arm: titan's node, europa's client, a gigabit
 | `a_pacing_rate_and_unsent_bound_are_set_on_the_socket` (`shoal-proto/src/shared/sockets.rs`) | A rate past four bytes' reach reads back whole, none reads as none, and the unsent bound reads back and is put back by zero |
 | `a_links_speed_is_read_from_its_interface` (`shoal-core/src/server/link_pace.rs`) | A speed file's megabits are its speed, and -1 or text is none. Every address of a device, an alias's and a mapped v4's among them, shares its link |
 | `a_loopback_link_is_not_paced` (same) | Loopback is unpaced, and its speed is never read. The test fault paces it at the named speed |
-| `an_unknown_speed_takes_the_named_or_one_gigabit` (same) | An interface reporting none, and an address no interface held, take the named speed or a gigabit. A named speed stands in for every interface's |
+| `an_unknown_speed_takes_the_named_or_one_gigabit` (same) | An interface reporting none, and an address no interface held, take the named speed or a gigabit. ~~A named speed stands in for every interface's~~ A named speed above a NIC's reading leaves it at its reading (F177) |
 | `a_links_share_is_divided_among_its_streaming_connections` (same) | A link's rate is divided by the connections counted on it, and each one's guard uncounts it |
 | `a_connection_is_paced_only_while_a_scan_streams` (same) | The first scan frame bounds unsent bytes and paces, and an unchanged part asks nothing. A second connection halves both parts. A connection owing none is uncounted, and the next object frame lets its socket go. Loopback and a node without links are never paced. A refusing socket leaves its connection unpaced |
 | `an_interface_name_never_leaves_its_directory` (same) | A name with a path in it, a dot or a space is never joined to a path |
@@ -257,6 +262,7 @@ was swept on M24's exit's resident arm: titan's node, europa's client, a gigabit
 ## Related
 
 - [Item 390](../appendix/resolved/resident-scan-fills-the-link.md), which this cures.
+- [F177](latency-levels-at-a-link.md), which keeps this pace for a Bulk scan's answers alone.
 - [W7](../future-work/scans/isolation.md#network), the rules on the wire.
 - [F119](scan-pacing.md) and [F128](device-time-pace.md), the device's pace this is the link's twin
   of.

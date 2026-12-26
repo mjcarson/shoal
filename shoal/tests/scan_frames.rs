@@ -1549,12 +1549,12 @@ async fn a_stalled_connection_takes_no_share_of_its_link() -> Result<(), TestErr
     let temp_dir = utils::test_dir();
     // loopback paced as a link of 80 Mbit at half of it, the fault read as the node reads its links
     faults::pace_loopback(true);
-    let started = start_tuned(&temp_dir, 3000, 2000, |conf| {
-        // the speed under scans, and the share under levels.bulk since F175
-        let scans = conf.scans.clone().link_speed(Some(LinkSpeed::parse("80Mbit").expect("a speed")));
+    let started = start_tuned(&temp_dir, 3000, 2000, |mut conf| {
+        // the speed under networking since F177, and the share under levels.bulk since F175
+        conf.networking = conf.networking.link_speed(Some(LinkSpeed::parse("80Mbit").expect("a speed")));
         let bulk = conf.levels.bulk.clone().link_share(Some(Share::parse("50%").expect("a share")));
         let levels = conf.levels.clone().bulk(bulk);
-        conf.scans(scans).levels(levels)
+        conf.levels(levels)
     })
     .await;
     faults::pace_loopback(false);

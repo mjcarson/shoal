@@ -25,7 +25,8 @@ Two choices were made with the user on 2026-12-26:
 - **A filesystem root may name its `media`**, `rotational` or `solid_state`, which overrides the kernel's probe. A
   node, or a test, can then keep today's pace on a device the kernel calls solid state.
 - **`scans.link_share` moves to `levels.bulk.link_share` in this step**, so every old pace key is refused at once.
-  `scans.link_speed` stays where it is for m40-link to place.
+  `scans.link_speed` stays where it is for m40-link to place, which moved it to `networking.link_speed`
+  ([F177](latency-levels-at-a-link.md)).
 
 ## What it does
 
@@ -73,7 +74,7 @@ Two choices were made with the user on 2026-12-26:
       hold: 5ms           # a solid state device stays shut to Bulk this long after Standard or Critical I/O
       device_time: 75ms   # Bulk's floor while shut, F128's share; a rotational device's share always
       depth: 16           # Bulk's reads in flight a device, raised to 4 if set under it (O155)
-      link_share: 25%     # every scan answer's share of each link, F147's, until m40-link paces Bulk's alone
+      link_share: 25%     # every scan answer's share of each link, F147's, until m40-link paces Bulk's alone (F177 did)
       disk:               # a rotational device's pace, F119's
         ceiling: 100MiB
         trickle: 2MiB
@@ -130,8 +131,9 @@ Two choices were made with the user on 2026-12-26:
 ## Limitations
 
 - **A merge is counted as a whole job**, so a merge that pauses between writes keeps the gate shut through the pause.
-- **The link is still level-blind.** `levels.bulk.link_share` paces every scan answer, a Standard ordered page's
-  among them, until [m40-link](../future-work/scans/latency-levels.md#a-link) paces Bulk's alone.
+- ~~**The link is still level-blind.** `levels.bulk.link_share` paces every scan answer, a Standard ordered page's
+  among them, until [m40-link](../future-work/scans/latency-levels.md#a-link) paces Bulk's alone.~~ Since
+  [F177](latency-levels-at-a-link.md) it paces a Bulk scan's answers alone.
 - **The object store's I/O on a device is not counted.** Its slices are m40-objects' work, so an object read on a
   table's device leaves the gate open.
 - **I/O outside the paths in the table is not counted**: a start's load and compaction of its intent logs, a

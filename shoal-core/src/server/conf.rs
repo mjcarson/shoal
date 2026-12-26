@@ -798,6 +798,19 @@ pub struct Networking {
     /// ([F112](../../../docs/src/features/object-congestion.md)).
     #[serde(default)]
     pub object_congestion: Option<String>,
+    /// The most every link but loopback is taken to carry, or none to read each from its interface
+    ///
+    /// A link is taken at the lesser of this and what its interface reports, and at this where its
+    /// interface reports none (`-1`, as a bridge with no port does); unset, an interface that reports
+    /// none is taken at [`ASSUMED_LINK_SPEED`]. Bulk's answers leaving by a link take
+    /// `levels.bulk.link_share` of its speed together. A cap rather than a stand in, so a speed named
+    /// too high never paces Bulk at a share of a speed the link does not have; name the narrowest link
+    /// a node's answers cross where it is beyond the node's own, or the truth where an interface
+    /// reports more than it carries, as a container's does
+    /// ([F147](../../../docs/src/features/scan-link-pace.md),
+    /// [F177](../../../docs/src/features/latency-levels-at-a-link.md)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_speed: Option<LinkSpeed>,
 }
 
 /// The payload bytes of a streamed answer's data frames unless a config says otherwise
@@ -825,6 +838,7 @@ impl Default for Networking {
             max_assembling_bytes: None,
             rto_min: cluster::default_rto_min(),
             object_congestion: None,
+            link_speed: None,
         }
     }
 }
@@ -833,6 +847,17 @@ impl Networking {
     /// Set the interface to bind to
     pub fn interface(mut self, interface: impl Into<String>) -> Self {
         self.interface = interface.into();
+        self
+    }
+
+    /// Set the most every link but loopback is taken to carry, or read each from its interface (F177)
+    ///
+    /// # Arguments
+    ///
+    /// * `speed` - The speed, or `None` to read every link's
+    #[must_use]
+    pub fn link_speed(mut self, speed: Option<LinkSpeed>) -> Self {
+        self.link_speed = speed;
         self
     }
 
@@ -2588,9 +2613,10 @@ pub struct Scans {
     pub enabled: bool,
     /// How many scan pages one shard reads at once before it sheds another
     pub pages_in_flight: usize,
-    /// The speed every link but loopback is taken to have, in place of what its interface reports;
-    /// none unless set, an interface that reports none then taken at [`ASSUMED_LINK_SPEED`] (F147)
-    pub link_speed: Option<LinkSpeed>,
+    /// Retired by m40-link: `networking.link_speed` now, a cap on each link's reading, refused by name
+    /// ([F177](../../../docs/src/features/latency-levels-at-a-link.md))
+    #[serde(default, skip_serializing, deserialize_with = "Retired::present")]
+    link_speed: Option<Retired>,
     /// Retired by Q63: a rotational device's ceiling is `levels.bulk.disk.ceiling` now, refused by
     /// name at a node's start ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
     #[serde(default, skip_serializing, deserialize_with = "Retired::present")]
@@ -2620,9 +2646,9 @@ pub struct Scans {
 }
 
 impl Default for Scans {
-    /// Scans answered, two pages a shard, as many as its drivers read, every link's speed read from
-    /// its interface (F147), each scan poll ended 40 µs past its shard's last io poll (O224); how a
-    /// Bulk scan gives way at a device and a link is [`Levels`]'s since F175
+    /// Scans answered, two pages a shard, as many as its drivers read, each scan poll ended 40 µs past
+    /// its shard's last io poll (O224); how a Bulk scan gives way at a device and a link is
+    /// [`Levels`]'s since F175, and a link's speed [`Networking`]'s since F177
     fn default() -> Self {
         Scans {
             enabled: true,
@@ -2662,17 +2688,6 @@ impl Scans {
         self
     }
 
-    /// Set the speed every link but loopback is taken to have, or read each from its interface
-    ///
-    /// # Arguments
-    ///
-    /// * `speed` - The speed, or `None` to read it
-    #[must_use]
-    pub fn link_speed(mut self, speed: Option<LinkSpeed>) -> Self {
-        self.link_speed = speed;
-        self
-    }
-
     /// Set how long a scan's answer may wait with none of it taken before its connection is ended
     ///
     /// # Arguments
@@ -2703,9 +2718,10 @@ impl Scans {
         self.poll_budget.map(|budget| budget.0)
     }
 
-    /// The pace keys Q63 moved out of `scans` this config still names, in the order they were
+    /// The keys Q63 and m40-link moved out of `scans` this config still names, in the order they were
     /// listed, each with the key that replaced it and what that key governs now
-    /// ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+    /// ([F175](../../../docs/src/features/latency-levels-at-a-device.md),
+    /// [F177](../../../docs/src/features/latency-levels-at-a-link.md))
     #[must_use]
     pub fn retired_keys(&self) -> Vec<&'static RetiredKey> {
         // each named one, whatever it held
@@ -2715,6 +2731,7 @@ impl Scans {
             self.device_time.is_some(),
             self.device_reads.is_some(),
             self.link_share.is_some(),
+            self.link_speed.is_some(),
         ];
         RETIRED_SCAN_KEYS
             .iter()
@@ -2727,8 +2744,9 @@ impl Scans {
     ///
     /// # Errors
     ///
-    /// When the config names a pace key Q63 moved under `levels.bulk`, whether or not scans are
-    /// answered, each named with the key that replaced it (F175); when a shard would read no scan page
+    /// When the config names a pace key Q63 moved under `levels.bulk`, or the link's speed m40-link moved
+    /// under `networking`, whether or not scans are answered, each named with the key that replaced it
+    /// (F175, F177); when a shard would read no scan page
     /// at all while scans are answered; or when an answer could never wait or a poll would end at
     /// every step.
     pub fn check(&self) -> Result<(), String> {
@@ -2740,7 +2758,7 @@ impl Scans {
                 .iter()
                 .map(|key| format!("scans.{} is no longer read: it moved to {}, {}", key.old, key.new, key.governs))
                 .collect();
-            return Err(format!("{} (Q63); move each there", moved.join("; ")));
+            return Err(format!("{} (Q63, F177); move each there", moved.join("; ")));
         }
         // a node that answers no scan reads none of the rest
         if !self.enabled {
@@ -2775,8 +2793,9 @@ impl Scans {
     }
 }
 
-/// A pace key Q63 moved out of `scans`, the key that replaced it, and what that key governs now
-/// ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+/// A key Q63 or m40-link moved out of `scans`, the key that replaced it, and what that key governs now
+/// ([F175](../../../docs/src/features/latency-levels-at-a-device.md),
+/// [F177](../../../docs/src/features/latency-levels-at-a-link.md))
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RetiredKey {
     /// Its name under `scans`
@@ -2787,8 +2806,8 @@ pub struct RetiredKey {
     pub governs: &'static str,
 }
 
-/// Every pace key Q63 moved out of `scans`, in the order a node's refusal lists them (F175)
-pub const RETIRED_SCAN_KEYS: [RetiredKey; 5] = [
+/// Every key Q63 and m40-link moved out of `scans`, in the order a node's refusal lists them (F175, F177)
+pub const RETIRED_SCAN_KEYS: [RetiredKey; 6] = [
     RetiredKey {
         old: "ceiling",
         new: "levels.bulk.disk.ceiling",
@@ -2812,7 +2831,12 @@ pub const RETIRED_SCAN_KEYS: [RetiredKey; 5] = [
     RetiredKey {
         old: "link_share",
         new: "levels.bulk.link_share",
-        governs: "a scan's answers' share of each link",
+        governs: "a Bulk scan's answers' share of each link",
+    },
+    RetiredKey {
+        old: "link_speed",
+        new: "networking.link_speed",
+        governs: "the most each link is taken to carry, at most what its interface reports",
     },
 ];
 
@@ -2883,11 +2907,11 @@ pub struct BulkLevel {
     /// unless set (F128, O146), and never fewer than [`SCAN_DEVICE_READS_FLOOR`] once a node settles it
     /// (O155)
     pub depth: u32,
-    /// The share of each link's speed every scan answer leaving by it takes together, shared out among
-    /// the connections writing one and paced by the kernel; [`DEFAULT_SCAN_LINK_SHARE`] unless set,
-    /// `null` for none, and a loopback connection never paced
-    /// ([F147](../../../docs/src/features/scan-link-pace.md)); every scan's answers whatever their level
-    /// until m40-link paces Bulk's alone, the key moved here first so every old pace key is refused at once
+    /// The share of each link's speed every Bulk scan answer leaving by it takes together, shared out
+    /// among the connections writing one and paced by the kernel; [`DEFAULT_SCAN_LINK_SHARE`] unless
+    /// set, `null` for none, and a loopback connection never paced
+    /// ([F147](../../../docs/src/features/scan-link-pace.md)); a Standard or Critical scan's answers never
+    /// paced ([F177](../../../docs/src/features/latency-levels-at-a-link.md))
     pub link_share: Option<Share>,
     /// A rotational device's pace, which it keeps whatever else uses it
     pub disk: DiskPace,
@@ -3440,10 +3464,11 @@ mod tests {
         assert!(super::BulkLevel::default().disk_trickle(100 << 20).check().is_ok());
     }
 
-    /// Every pace key Q63 moved out of `scans` is refused by name, whether or not the node answers
-    /// scans, its message naming the key that replaced it, every one named in one refusal; a key
-    /// `scans` never knew is refused as it is read
-    /// ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+    /// Every pace key Q63 moved out of `scans`, and the link's speed m40-link moved, is refused by name,
+    /// whether or not the node answers scans, its message naming the key that replaced it, every one named
+    /// in one refusal; a key `scans` never knew is refused as it is read
+    /// ([F175](../../../docs/src/features/latency-levels-at-a-device.md),
+    /// [F177](../../../docs/src/features/latency-levels-at-a-link.md))
     #[test]
     fn an_old_scans_pace_key_is_refused_by_name() {
         // each alone, naming its new key
@@ -3459,11 +3484,11 @@ mod tests {
                 serde_yaml::from_str(&format!("enabled: false\n{text}")).expect("read with scans off");
             assert!(off.check().is_err(), "{} was taken with scans off", key.old);
         }
-        // several, every one in the same refusal, whatever each held
-        let several: super::Scans =
-            serde_yaml::from_str("ceiling: 64MiB\ntrickle: 4MiB\nlink_share: null\n").expect("several are read");
+        // several, every one in the same refusal, whatever each held, the link's speed m40-link moved among them
+        let several: super::Scans = serde_yaml::from_str("ceiling: 64MiB\ntrickle: 4MiB\nlink_share: null\nlink_speed: 1Gbit\n")
+            .expect("several are read");
         let refused = several.check().expect_err("retired keys were taken");
-        for new in ["levels.bulk.disk.ceiling", "levels.bulk.disk.trickle", "levels.bulk.link_share"] {
+        for new in ["levels.bulk.disk.ceiling", "levels.bulk.disk.trickle", "levels.bulk.link_share", "networking.link_speed"] {
             assert!(refused.contains(new), "{refused}");
         }
         // none written back, so a config a node writes never names one
@@ -3578,7 +3603,7 @@ mod tests {
         // unnamed: the default share, every link's speed read from its interface
         let defaults = super::BulkLevel::default();
         assert_eq!(defaults.link_share, Some(super::DEFAULT_SCAN_LINK_SHARE));
-        assert_eq!(super::Scans::default().link_speed, None);
+        assert_eq!(super::Networking::default().link_speed, None);
         defaults.check().expect("the defaults are served by");
         // percents in basis points, written back as they were read
         for (text, points) in [("25%", 2_500), ("12.5%", 1_250), ("0.25%", 25), ("100%", 10_000), (" 7 %", 700)] {
@@ -3609,23 +3634,25 @@ mod tests {
         for text in ["1G", "1GB", "Gbit", "0Gbit", "1.0001Gbit", "-1Gbit", "1 Gbps", "99999999999Tbit"] {
             assert!(LinkSpeed::parse(text).is_err(), "{text:?} was read as a speed");
         }
-        // named in a config, null among them, beside what is left unnamed: the share Bulk's, the speed
-        // still a scan's (F175)
+        // named in a config, null among them, beside what is left unnamed: the share Bulk's (F175), the
+        // speed the node's networking's (F177)
         let parsed: super::BulkLevel = serde_yaml::from_str("link_share: 12.5%\n").expect("a link's share parses");
         assert_eq!(parsed.link_share, Some(Share::from_basis_points(1_250)));
         assert_eq!(parsed.depth, 16);
-        let speed: super::Scans = serde_yaml::from_str("link_speed: 2.5Gbit\n").expect("a link's speed parses");
+        let speed: super::Networking = serde_yaml::from_str("link_speed: 2.5Gbit\n").expect("a link's speed parses");
         assert_eq!(speed.link_speed, Some(LinkSpeed::from_bits(2_500_000_000)));
         let unpaced: super::BulkLevel = serde_yaml::from_str("link_share: null\n").expect("null parses");
         assert_eq!(unpaced.link_share, None);
         unpaced.check().expect("no link's pace is served by");
         assert!(serde_yaml::from_str::<super::BulkLevel>("link_share: 25\n").is_err());
-        assert!(serde_yaml::from_str::<super::Scans>("link_speed: 1GB\n").is_err());
-        // and written back the way it was read
+        assert!(serde_yaml::from_str::<super::Networking>("link_speed: 1GB\n").is_err());
+        // and written back the way it was read, none left unwritten when unnamed
         let written = serde_yaml::to_string(&parsed).expect("written");
         assert_eq!(serde_yaml::from_str::<super::BulkLevel>(&written).expect("read back"), parsed);
         let written = serde_yaml::to_string(&speed).expect("written");
-        assert_eq!(serde_yaml::from_str::<super::Scans>(&written).expect("read back"), speed);
+        let read_back: super::Networking = serde_yaml::from_str(&written).expect("read back");
+        assert_eq!(read_back.link_speed, speed.link_speed);
+        assert!(!serde_yaml::to_string(&super::Networking::default()).expect("written").contains("link_speed"));
         // a share of nothing or past all of it is refused by name
         for points in [0, 10_001, 20_000] {
             let bulk = super::BulkLevel::default().link_share(Some(Share::from_basis_points(points)));

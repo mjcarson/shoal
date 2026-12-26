@@ -1931,9 +1931,10 @@ async fn watch_write(
 /// * `client` - The client this relay writes to
 /// * `meter` - Where this shard counts what its clients were answered
 /// * `cancels` - The bundles this node's clients cancelled, whose answers are never written
-/// * `pace` - The connection's pace on its link: a scan's frames paced to its share, every other
-///   stream's let go once no scan's answer is owed, a whole frame never asked about
-///   ([F147](../../../docs/src/features/scan-link-pace.md))
+/// * `pace` - The connection's pace on its link: a Bulk scan's frames paced to its share, every other
+///   stream's, a Standard or Critical scan's among them, let go once no Bulk scan's answer is owed, a
+///   whole frame never asked about ([F147](../../../docs/src/features/scan-link-pace.md),
+///   [F177](../../../docs/src/features/latency-levels-at-a-link.md))
 /// * `scan_stalls` - What a scan's frames are watched by, and where a connection ended for one is
 ///   counted ([item 380](../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
 #[allow(clippy::too_many_arguments)]
@@ -1950,8 +1951,10 @@ async fn write_replies<S: ShoalDatabase>(
     pace: &mut crate::server::link_pace::ConnPace<crate::server::link_pace::FdSocket>,
     scan_stalls: &ScanStalls,
 ) {
-    // whether an answer owed is a scan's, which its link's pace is counted by
-    let is_scan = |reply: &Reply| matches!(reply.kind, ReplyKind::Scan);
+    // whether an answer owed is a scan's, whose frames are watched whatever its level (items 380, 397)
+    let is_scan = |reply: &Reply| matches!(reply.kind, ReplyKind::Scan { .. });
+    // and whether it is a Bulk scan's, the one answer its link's pace is counted by (F147, F177)
+    let is_bulk = |reply: &Reply| reply.kind.is_bulk_scan();
     // what this connection owes, in the order it is written
     let frame = streams.map_or(usize::MAX, |streams| streams.frame);
     let mut outbox: Outbox<Reply> = Outbox::new(STREAM_INTERLEAVE, frame);
@@ -2040,7 +2043,7 @@ async fn write_replies<S: ShoalDatabase>(
             // while nothing is cancelled (F75)
             if matches!(
                 reply.kind,
-                ReplyKind::Whole | ReplyKind::Share | ReplyKind::Object | ReplyKind::Scan
+                ReplyKind::Whole | ReplyKind::Share | ReplyKind::Object | ReplyKind::Scan { .. }
             ) && cancels.covers(client, reply.id, reply.attempt)
             {
                 let size = reply.size();
@@ -2060,7 +2063,7 @@ async fn write_replies<S: ShoalDatabase>(
                 }
                 // a scan's answer with a body is the same, its data frames no longer than a
                 // scan's may be, so the writer turns to another answer between them (F144)
-                (Some(out), ReplyKind::Scan) if !reply.range.is_empty() => {
+                (Some(out), ReplyKind::Scan { .. }) if !reply.range.is_empty() => {
                     let id = reply.id;
                     let range = reply.range.len();
                     let frame = out.frame.min(crate::shared::protocol::scan::SCAN_DATA_FRAME_BYTES);
@@ -2086,10 +2089,10 @@ async fn write_replies<S: ShoalDatabase>(
             let _ = tcp_tx.close().await;
             break;
         }
-        // a cancel that took back the last scan's answer owed uncounts the connection on its link,
-        // so its share goes to the connections still streaming one (F147)
+        // a cancel that took back the last Bulk scan's answer owed uncounts the connection on its link,
+        // so its share goes to the connections still streaming one (F147, F177)
         if pace.is_streaming() {
-            pace.scans_owed(outbox.holds_stream(is_scan));
+            pace.scans_owed(outbox.holds_stream(is_bulk));
         }
         // say how many answers wait unstarted, which the read relay counts as owed
         backlog.set_unstarted(outbox.unstarted());
@@ -2115,11 +2118,12 @@ async fn write_replies<S: ShoalDatabase>(
                 }
             }
             Next::Stream(mut stream) => {
-                // a scan's frame leaves at its part of its link's share; any other stream's at the
-                // link's speed once the connection owes no scan's answer (F147)
+                // a Bulk scan's frame leaves at its part of its link's share; any other stream's, a
+                // Standard or Critical scan's among them, at the link's speed once the connection owes no
+                // Bulk scan's answer (F147, F177)
                 let scan = is_scan(&stream.item);
-                if scan {
-                    pace.before_scan_frame();
+                if is_bulk(&stream.item) {
+                    pace.before_bulk_frame();
                 } else {
                     pace.before_other_frame();
                 }
@@ -2141,9 +2145,9 @@ async fn write_replies<S: ShoalDatabase>(
                     write.await
                 };
                 outbox.put_back(stream);
-                // and a connection whose last scan's answer is written is uncounted on its link
+                // and a connection whose last Bulk scan's answer is written is uncounted on its link
                 if pace.is_streaming() {
-                    pace.scans_owed(outbox.holds_stream(is_scan));
+                    pace.scans_owed(outbox.holds_stream(is_bulk));
                 }
                 // a write that never blocks never lets the read relay run, and a long stream to a
                 // client that reads as fast as it is written would hold back the cancel the relay
@@ -2206,7 +2210,7 @@ fn stall_ended(client: Uuid, scan_stalls: &ScanStalls) {
 fn cancelled_answer(reply: &Reply, before: u64) -> bool {
     matches!(
         reply.kind,
-        ReplyKind::Whole | ReplyKind::Share | ReplyKind::Object | ReplyKind::Scan
+        ReplyKind::Whole | ReplyKind::Share | ReplyKind::Object | ReplyKind::Scan { .. }
     ) && reply.attempt > 0
         && reply.attempt < before
 }
@@ -2248,7 +2252,7 @@ fn reply_message(kind: &ReplyKind) -> Option<(MessageType, bool)> {
         // an object's answer is its own kind, and has no query's journey to profile (F80)
         ReplyKind::Object => Some((MessageType::ObjectAnswer, false)),
         // a scan's answer is its own kind too, and no query's (F144)
-        ReplyKind::Scan => Some((MessageType::ScanAnswer, false)),
+        ReplyKind::Scan { .. } => Some((MessageType::ScanAnswer, false)),
         // a refusal is an error frame, a stale refusal is a peer's frame and never a client's,
         // and a cancel is an instruction to the relay rather than a frame of its own (F75)
         ReplyKind::Refused { .. }
@@ -2421,7 +2425,7 @@ async fn write_whole<S: ShoalDatabase>(
     };
     // an object answer with a range is a stream, and a connection that takes none was never
     // granted objects: say so rather than write a frame its client would misread (F80)
-    if let ReplyKind::Object | ReplyKind::Scan = reply.kind {
+    if let ReplyKind::Object | ReplyKind::Scan { .. } = reply.kind {
         if !reply.range.is_empty() {
             return if write_error_frame(
                 tcp_tx,
@@ -2551,11 +2555,11 @@ async fn write_stream_frame<S: ShoalDatabase>(
     let span = stream.item.span.clone();
     let _guard = span.enter();
     // an object's answer is its own opener, and its range follows it as data frames (F80)
-    let object = matches!(stream.item.kind, ReplyKind::Object | ReplyKind::Scan);
+    let object = matches!(stream.item.kind, ReplyKind::Object | ReplyKind::Scan { .. });
     if object && !stream.opened {
         // a scan's answer opens its body's stream as an object's answer opens its range's (F144)
         let message = match stream.item.kind {
-            ReplyKind::Scan => MessageType::ScanAnswer,
+            ReplyKind::Scan { .. } => MessageType::ScanAnswer,
             _ => MessageType::ObjectAnswer,
         };
         let preamble = match protocol::server_preamble(

@@ -7,13 +7,15 @@
 //! ([F147](../../docs/src/features/scan-link-pace.md)). A node and its client in process meet on
 //! loopback, which a node never paces, so these ask it to take loopback for a link of the speed
 //! their config names: a process wide fault, so this binary is its own and every test takes a
-//! turn.
+//! turn. Since [F177](../../docs/src/features/latency-levels-at-a-link.md) only a Bulk scan's answers
+//! are paced, a Standard scan's never.
 
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::client::Shoal;
-use shoal::server::conf::{BulkLevel, Conf, Levels, LinkSpeed, Scans, Share};
+use shoal::server::conf::{BulkLevel, Conf, Levels, LinkSpeed, Share};
 use shoal::server::faults;
+use shoal::shared::levels::LatencyLevel;
 use shoal::shared::protocol::stats::ScanFigures;
 use shoal::storage::FileSystem;
 use shoal::tables::PersistentUnsortedTable;
@@ -97,10 +99,10 @@ async fn start_at(
 ) -> Result<(Shoal<PaceDbClient>, ShoalPool<PaceDb>), TestError> {
     // the fault is read as the node reads its links, at its start
     faults::pace_loopback(paced);
-    // the link's speed under scans, and its share under levels.bulk since F175
+    // the link's share under levels.bulk since F175, and its speed under networking since F177
     let mut conf: Conf = utils::build_config(temp_dir)
-        .scans(Scans::default().link_speed(Some(LinkSpeed::parse(SPEED).expect("a speed"))))
         .levels(Levels::default().bulk(BulkLevel::default().link_share(Some(Share::parse(SHARE).expect("a share")))));
+    conf.networking = conf.networking.link_speed(Some(LinkSpeed::parse(SPEED).expect("a speed")));
     // a node listening on another of the host's addresses, which its client reaches it at
     if let Some(address) = address {
         conf.networking = conf.networking.interface(address.to_string());
@@ -129,8 +131,24 @@ async fn start_at(
 ///
 /// * `client` - The client
 async fn scan_all(client: &Shoal<PaceDbClient>) -> Result<(u64, Duration), TestError> {
+    scan_all_at(client, None).await
+}
+
+/// Scan every row once at a latency level, or a whole scan's default of Bulk, saying how many bytes of
+/// bodies came and how long it took (F177)
+///
+/// # Arguments
+///
+/// * `client` - The client
+/// * `level` - The level its pages ask for, if any
+async fn scan_all_at(client: &Shoal<PaceDbClient>, level: Option<LatencyLevel>) -> Result<(u64, Duration), TestError> {
     let began = Instant::now();
-    let mut scan = client.scan(ReelScan::new()).start().await?;
+    // the level named on the scan's builder, when one is
+    let mut builder = client.scan(ReelScan::new());
+    if let Some(level) = level {
+        builder = builder.latency(level);
+    }
+    let mut scan = builder.start().await?;
     let mut ids = BTreeSet::new();
     while let Some(row) = scan.next().await {
         assert!(ids.insert(row?.id), "a row was handed out twice");
@@ -203,6 +221,49 @@ async fn two_scans_on_one_link_share_its_pace() -> Result<(), TestError> {
     let figures = figures(&pool);
     assert!(figures.link_paced >= 2, "{figures:?}");
     assert_eq!(figures.link_streaming, 0, "{figures:?}");
+    drop(pool);
+    Ok(())
+}
+
+/// A Standard scan's answers are never paced on their link, alone or beside a Bulk scan's, which are
+/// held to the link's share as before; and one client's two scans take connections of their own by
+/// level, so the Standard scan's pages share no connection the Bulk scan's pace holds
+/// ([F177](../../docs/src/features/latency-levels-at-a-link.md))
+#[tokio::test(flavor = "multi_thread")]
+async fn a_standard_scan_beside_a_bulk_one_is_not_paced() -> Result<(), TestError> {
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (client, pool) = start(&temp_dir, true).await?;
+    // alone, a Standard scan comes in faster than a share of its link would let it, and sets no rate
+    let (bytes, took) = scan_all_at(&client, Some(LatencyLevel::Standard)).await?;
+    assert!(bytes > 4_000_000, "only {bytes} bytes came, too few to tell a pace by");
+    let share_time = Duration::from_secs_f64(bytes as f64 / RATE as f64);
+    assert!(took < share_time, "a Standard scan's {bytes} bytes took {took:?}, as long as a share of {RATE} bytes a second takes");
+    let alone = figures(&pool);
+    assert_eq!((alone.link_paced, alone.link_rates_set, alone.link_streaming), (0, 0, 0), "{alone:?}");
+    // its pages went on the client's connections for Standard and Critical pages, none of the Bulk pages'
+    assert!(client.foreground_scan_connections() >= 1, "a Standard page went on no connection of its level's");
+    assert_eq!(client.scan_connections(), client.foreground_scan_connections(), "a Standard page went on a Bulk page's connection");
+    // beside it, a Bulk scan from the same client is held to the share, and the Standard one is not
+    let (bulk, standard) = tokio::join!(
+        scan_all_at(&client, Some(LatencyLevel::Bulk)),
+        scan_all_at(&client, Some(LatencyLevel::Standard))
+    );
+    let ((bulk_bytes, bulk_took), (standard_bytes, standard_took)) = (bulk?, standard?);
+    let fastest = Duration::from_secs_f64(bulk_bytes as f64 / (RATE as f64 * 1.3));
+    assert!(bulk_took >= fastest, "a Bulk scan's {bulk_bytes} bytes came in {bulk_took:?}, faster than a share of {RATE} bytes a second allows");
+    let share_time = Duration::from_secs_f64(standard_bytes as f64 / RATE as f64);
+    assert!(
+        standard_took < share_time,
+        "a Standard scan's {standard_bytes} bytes beside a Bulk scan took {standard_took:?}, as long as a share of {RATE} bytes a second takes"
+    );
+    // the Bulk scan's connections are the only ones the node paced, and none streams once it is done
+    let bulk_connections = client.scan_connections() - client.foreground_scan_connections();
+    assert!(bulk_connections >= 1, "a Bulk page went on no connection of its level's");
+    let beside = figures(&pool);
+    assert!(beside.link_paced >= 1, "{beside:?}");
+    assert!(beside.link_paced <= u64::from(bulk_connections), "a connection carrying no Bulk page was paced: {beside:?}");
+    assert_eq!(beside.link_streaming, 0, "{beside:?}");
     drop(pool);
     Ok(())
 }

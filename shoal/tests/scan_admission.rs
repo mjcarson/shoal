@@ -581,7 +581,8 @@ async fn a_bulk_scan_alone_on_a_solid_state_device_is_paced_by_nothing_and_held_
 
 /// A node whose config sets a pace key Q63 moved out of `scans` refuses to start, its refusal naming
 /// the old key and the `levels.bulk` key that replaced it, every one of the five
-/// ([F175](../../docs/src/features/latency-levels-at-a-device.md))
+/// ([F175](../../docs/src/features/latency-levels-at-a-device.md)), and so does one that sets the link's
+/// speed m40-link moved under `networking` ([F177](../../docs/src/features/latency-levels-at-a-link.md))
 #[test]
 fn an_old_scans_pace_key_is_refused_by_name() {
     let _turn = serial();
@@ -592,6 +593,8 @@ fn an_old_scans_pace_key_is_refused_by_name() {
         ("device_time", "levels.bulk.device_time", "75ms"),
         ("device_reads", "levels.bulk.depth", "16"),
         ("link_share", "levels.bulk.link_share", "25%"),
+        // and the link's speed, which m40-link moved under networking (F177)
+        ("link_speed", "networking.link_speed", "1Gbit"),
     ] {
         // the test's config with the old key set under scans, read back from its text as a node reads its
         // file, since a size is read from a string alone

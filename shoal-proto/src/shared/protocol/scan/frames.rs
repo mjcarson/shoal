@@ -52,7 +52,7 @@ use crate::shared::aggregates::{
     terms_len, write_terms, AggregateTerm, TermValue, AGGREGATE_TERM_BYTES, AGGREGATE_VALUE_BYTES,
     MAX_AGGREGATE_TERMS,
 };
-use crate::shared::levels::LatencyLevel;
+use crate::shared::levels::{LatencyLevel, RequestKind};
 use crate::shared::partitions::PARTITION_LAYOUT;
 use crate::shared::placement::{tablet_of, tablet_range, TABLET_BITS, TABLET_COUNT};
 
@@ -841,6 +841,29 @@ impl ScanPage {
         } else {
             self.work
         }
+    }
+
+    /// The kind of request the page is, which its latency level defaults by: a listing, an ordered
+    /// page, an aggregate's partial, or a whole scan's page
+    /// ([F173](../../../../../docs/src/features/latency-levels-on-the-wire.md))
+    #[must_use]
+    pub const fn request_kind(&self) -> RequestKind {
+        // its target first, then what its answer is
+        match (self.kind, self.body) {
+            (ScanTarget::Listing, _) => RequestKind::Listing,
+            (ScanTarget::Ordered, _) => RequestKind::Ordered,
+            (ScanTarget::Table, ScanBody::Aggregate) => RequestKind::Aggregate,
+            (ScanTarget::Table, _) => RequestKind::Scan,
+        }
+    }
+
+    /// The latency level the page is read and answered at: the one it names, or its kind's default,
+    /// Standard for an ordered page and Bulk for any other
+    /// ([F173](../../../../../docs/src/features/latency-levels-on-the-wire.md),
+    /// [F177](../../../../../docs/src/features/latency-levels-at-a-link.md))
+    #[must_use]
+    pub const fn latency_level(&self) -> LatencyLevel {
+        LatencyLevel::or_default(self.latency, self.request_kind())
     }
 
     /// The cursor the page carries for a tablet, if it left that tablet part way

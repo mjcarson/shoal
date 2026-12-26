@@ -5,7 +5,7 @@ use uuid::Uuid;
 use super::frames::*;
 use super::token::*;
 use crate::shared::aggregates::{AggregateOp, AggregateTerm, Number, TermValue};
-use crate::shared::levels::LatencyLevel;
+use crate::shared::levels::{LatencyLevel, RequestKind};
 use crate::shared::partitions::PARTITION_LAYOUT;
 use crate::shared::placement::{tablet_range, TABLET_COUNT};
 use crate::shared::protocol::error::ErrorCode;
@@ -626,6 +626,34 @@ fn a_pages_latency_level_rides_its_header_and_nothing_else_does() {
             let bits = flags.union(other).bits().to_le_bytes();
             bad[2..4].copy_from_slice(&bits);
             assert!(matches!(read_page(&bad), Err(ProtocolError::MalformedScan(_))), "{other:?} beside {level:?}");
+        }
+    }
+}
+
+/// A page's latency level is the one it names, or else its kind's default: Standard for an ordered page, and
+/// Bulk for a whole scan's, an aggregate's and a listing's, which both ends read it by
+/// ([F177](../../../../../docs/src/features/latency-levels-at-a-link.md))
+#[test]
+fn a_pages_level_is_its_own_or_its_kinds_default() {
+    // a page of each kind
+    let mut ordered = page();
+    ordered.kind = ScanTarget::Ordered;
+    let mut listing = page();
+    listing.kind = ScanTarget::Listing;
+    for (asked, kind, default) in [
+        (page(), RequestKind::Scan, LatencyLevel::Bulk),
+        (aggregate_page(), RequestKind::Aggregate, LatencyLevel::Bulk),
+        (listing, RequestKind::Listing, LatencyLevel::Bulk),
+        (ordered, RequestKind::Ordered, LatencyLevel::Standard),
+    ] {
+        // the kind of request it is, and its kind's level while it names none
+        assert_eq!(asked.request_kind(), kind);
+        assert_eq!(asked.latency_level(), default, "{kind:?}");
+        // and a level it names, whatever its kind
+        for level in LatencyLevel::ALL {
+            let mut named = asked.clone();
+            named.latency = Some(level);
+            assert_eq!(named.latency_level(), level, "{kind:?} at {level:?}");
         }
     }
 }

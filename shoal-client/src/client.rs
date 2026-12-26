@@ -1335,15 +1335,15 @@ pub struct Shoal<S: QuerySupport> {
     bulk_pool: Option<bb8::Pool<ShoalConnectionManager>>,
     /// The connections a scan's pages go on, apart from those set apart for long streams, so an
     /// object's answer is never on a connection its node paces to a scan's share of its link
-    /// ([F147](../../../docs/src/features/scan-link-pace.md)), up to `scan_connections` of them
-    scan_pool: Option<bb8::Pool<ShoalConnectionManager>>,
+    /// ([F147](../../../docs/src/features/scan-link-pace.md)), a Bulk page's apart from a Standard or
+    /// Critical page's ([F177](../../../docs/src/features/latency-levels-at-a-link.md)), up to
+    /// `scan_connections` of them a level, each with where its pages find a place, never past what its node
+    /// serves a connection ([item 386](../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md))
+    scan_pools: scans::ScanPools,
     /// The connections a Critical bundle goes on, opened for Critical bundles alone and up to
     /// `critical_connections` of them, which a node reads and writes in its shard's Critical queue
     /// ([F174](../../../docs/src/features/latency-levels-in-the-shard.md))
     critical_pool: Option<bb8::Pool<ShoalConnectionManager>>,
-    /// Where this client's scan pages find a place on a connection, never past what its node
-    /// serves a connection ([item 386](../../../docs/src/appendix/resolved/scan-pages-held-to-the-bound.md))
-    scan_places: scans::ScanPlaces,
     /// Every open connection's shared half, by connection id, which this client's figures of its
     /// connections are read from
     writers: Writers,
@@ -1718,10 +1718,10 @@ impl<S: QuerySupport> Shoal<S> {
             })
         };
         let bulk_pool = set_apart(streams.dedicated_connections);
-        // and connections of their own for a scan's pages, which a node paces to its scans' share
-        // of the link they leave by, so no object's answer shares one (F147), as many as hold a
-        // scan's pages at its node's eight a connection (item 386)
-        let scan_pool = set_apart(streams.scan_connections);
+        // and connections of their own for a scan's pages, which a node paces to Bulk's share of the
+        // link they leave by, so no object's answer shares one (F147), a Bulk page's apart from the
+        // others' (F177), as many a level as hold a scan's pages at its node's eight a connection (item 386)
+        let scan_pools = scans::ScanPools::new(streams.scan_connections, pool_config.max_size, &set_apart);
         // and connections of their own for Critical bundles, which a node reads and writes in its shard's Critical
         // queue, so no other connection's frames are ahead of theirs on either end (F174)
         let critical_pool = (streams.critical_connections > 0).then(|| {
@@ -1790,10 +1790,8 @@ impl<S: QuerySupport> Shoal<S> {
         let shoal = Shoal {
             pool,
             bulk_pool,
-            scan_pool,
+            scan_pools,
             critical_pool,
-            // a place a page on every connection its scans may open, eight a connection (item 386)
-            scan_places: scans::ScanPlaces::new(streams.scan_connections, pool_config.max_size),
             channel_map,
             channel_queue_tx,
             channel_queue_rx,
@@ -1851,10 +1849,19 @@ impl<S: QuerySupport> Shoal<S> {
     }
 
     /// How many connections this client holds open for its scans' pages, apart from those set
-    /// apart for long streams ([F147](../../../docs/src/features/scan-link-pace.md))
+    /// apart for long streams ([F147](../../../docs/src/features/scan-link-pace.md)), every level's
     #[must_use]
     pub fn scan_connections(&self) -> u32 {
-        self.scan_pool.as_ref().map_or(0, |pool| pool.state().connections)
+        // a Bulk page's and the others' together
+        let (bulk, foreground) = self.scan_pools.connections();
+        bulk + foreground
+    }
+
+    /// How many of its scan connections this client holds open for Standard and Critical pages, apart
+    /// from the Bulk pages' ([F177](../../../docs/src/features/latency-levels-at-a-link.md))
+    #[must_use]
+    pub fn foreground_scan_connections(&self) -> u32 {
+        self.scan_pools.connections().1
     }
 
     /// How many connections this client holds open for its Critical bundles, apart from every other connection

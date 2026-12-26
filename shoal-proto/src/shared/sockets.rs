@@ -353,6 +353,76 @@ fn set_unsent_bound_raw(fd: std::os::fd::RawFd, value: libc::c_int) -> std::io::
     }
 }
 
+/// The priority `TC_PRIO_BULK` a queueing discipline's bands read as bulk, which a node's socket takes while a Bulk
+/// scan's answer paces it ([F177](../../../docs/src/features/latency-levels-at-a-link.md))
+///
+/// Any process may set a priority of 0 to 6 on its own sockets; 7 and above take `CAP_NET_ADMIN`.
+pub const BULK_PRIORITY: u32 = 2;
+
+/// Set the priority a connection's packets carry to its host's queueing discipline (`SO_PRIORITY`)
+///
+/// A discipline with bands by priority (`pfifo_fast`, `fq` since Linux 6.8) sends a lower band's packets behind a
+/// higher's, and one without (`fq_codel`) reads none of it
+/// ([F177](../../../docs/src/features/latency-levels-at-a-link.md)).
+///
+/// # Arguments
+///
+/// * `fd` - The connection's descriptor, open for as long as this runs
+/// * `priority` - The priority, 0 for its host's default
+///
+/// # Errors
+///
+/// Fails as `setsockopt` does, as it does for 7 and above without `CAP_NET_ADMIN`.
+pub fn set_priority_of(fd: std::os::fd::RawFd, priority: u32) -> std::io::Result<()> {
+    // the kernel reads an int, and no priority it takes reaches past one
+    let value = libc::c_int::try_from(priority).unwrap_or(libc::c_int::MAX);
+    // SAFETY: the caller holds the descriptor open as a socket for this call, and the value is a
+    // c_int of the size passed
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PRIORITY,
+            std::ptr::from_ref(&value).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// The priority a connection's packets carry to its host's queueing discipline, 0 until one is set
+///
+/// # Arguments
+///
+/// * `fd` - The connection's descriptor, open for as long as this runs
+///
+/// # Errors
+///
+/// Fails as `getsockopt` does.
+pub fn priority_of(fd: std::os::fd::RawFd) -> std::io::Result<u32> {
+    let mut value: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: the caller holds the descriptor open as a socket for this call, and the out pointers
+    // are valid for their sizes
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PRIORITY,
+            std::ptr::from_mut(&mut value).cast(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(u32::try_from(value).unwrap_or(0))
+}
+
 #[cfg(test)]
 mod tests {
     use std::os::fd::AsRawFd;
@@ -449,6 +519,33 @@ mod tests {
         assert_eq!(super::unsent_bound_of(fd).expect("read"), 256 * 1024);
         super::set_unsent_bound_of(fd, 0).expect("the host's again");
         assert_eq!(super::unsent_bound_of(fd).expect("read"), 0);
+    }
+
+    /// A connection's priority reads back from the kernel as it was set, bulk's among them, and is put
+    /// back by zero; one past what a process may set unaided is refused and changes nothing (F177)
+    #[test]
+    fn a_sockets_priority_is_set_and_read_back() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback listener");
+        let stream = std::net::TcpStream::connect(listener.local_addr().expect("its address"))
+            .expect("a dial");
+        let fd = stream.as_raw_fd();
+        // a fresh socket carries its host's default
+        assert_eq!(super::priority_of(fd).expect("read"), 0);
+        // bulk's, as the kernel holds it
+        super::set_priority_of(fd, super::BULK_PRIORITY).expect("bulk's is taken");
+        assert_eq!(option(&stream, libc::SOL_SOCKET, libc::SO_PRIORITY), 2);
+        assert_eq!(super::priority_of(fd).expect("read"), super::BULK_PRIORITY);
+        // and put back
+        super::set_priority_of(fd, 0).expect("the default again");
+        assert_eq!(super::priority_of(fd).expect("read"), 0);
+        // a priority past 6 takes a capability a test does not hold, unless it runs as root
+        // SAFETY: geteuid reads the process's effective user and touches no memory
+        let is_root = unsafe { libc::geteuid() } == 0;
+        if !is_root {
+            let error = super::set_priority_of(fd, 7).expect_err("7 takes CAP_NET_ADMIN");
+            assert_eq!(error.raw_os_error(), Some(libc::EPERM), "{error:?}");
+            assert_eq!(super::priority_of(fd).expect("read"), 0);
+        }
     }
 
     /// A congestion control's name is a short lowercase word, and nothing else a unit could write

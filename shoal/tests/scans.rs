@@ -2342,6 +2342,8 @@ async fn a_scan_takes_connections_of_its_own() -> Result<(), TestError> {
     // the scan's own connections opened, and none of those set apart for long streams
     assert!(client.scan_connections() >= 1, "a scan's page went on no connection of the scans'");
     assert_eq!(client.connections().1, 0, "a scan's page went on a connection set apart for long streams");
+    // and a whole scan is Bulk, so none of those kept for Standard and Critical pages (F177)
+    assert_eq!(client.foreground_scan_connections(), 0, "a Bulk page went on a Standard page's connection");
     drop(pool);
     Ok(())
 }

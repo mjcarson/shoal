@@ -1162,7 +1162,7 @@ carries the schema fingerprint ([F10](docs/src/features/framing-and-protocol-evo
   (`server/link_pace.rs`, `ConnPace` in `write_replies`): **only a connection's own write relay sets its socket's pace**,
   since a descriptor is reused once closed, **a connection counts on its link through a guard**, a whole frame asks the
   pace nothing, and loopback is never paced, **nor a connection whose peer is one of the host's own addresses**, which
-  rides loopback whichever of them it reached (Resolved #423). A client's scans ride `scan_pool`, apart from the connections its objects use
+  rides loopback whichever of them it reached (Resolved #423). A client's scans ride ~~`scan_pool`~~ `scan_pools`, apart from the connections its objects use. Since [F177](docs/src/features/latency-levels-at-a-link.md) **only a Bulk scan's answer paces a connection** (`ReplyKind::is_bulk_scan`, the reply carrying its page's level from `ScanPage::latency_level`), its packets at `TC_PRIO_BULK` (`SO_PRIORITY` 2) while paced, read first and put back by the same relay when it is let go; a Standard or Critical scan's frame is another stream's, never paced, while every scan's stream is still what the write watch reads (items 380, 397). A link's speed is its interface's capped by `networking.link_speed` (`capped`; once `scans.link_speed`, refused by name), so a named speed never raises one, and a client keeps a Bulk page's scan connections apart from the others' (`ScanPools::for_level`), since a pace is a socket's
 - Since [F156](docs/src/features/shard-aggregates.md) a page's body byte may be 2, an aggregate's: its terms (4 bytes each,
   counted at the head's 66..68) between the positions and the spec, and an answer with **no body, never `STREAMED`**, its
   count `rows_out` and each term's value (32 bytes, counted at 76..78) between the map and the position, sent only on a
@@ -1221,7 +1221,7 @@ levels:                        # F175: what Bulk takes of a device and a link; t
     hold: 5ms                  # a solid state device stays shut to Bulk this long after Standard or Critical I/O
     device_time: 75ms          # F128: Bulk's floor while shut, a rotational device's share always
     depth: 16                  # F128: Bulk reads in flight on a device at once (O146); never under 4 (O155)
-    link_share: 25%            # F147: of each link's speed, every scan answer's until m40-link; null for none
+    link_share: 25%            # F147: of each link's speed, Bulk's answers alone (F177); null for none
     disk:                      # F119: a rotational device's pace, whatever else uses it
       ceiling: 100MiB
       trickle: 2MiB

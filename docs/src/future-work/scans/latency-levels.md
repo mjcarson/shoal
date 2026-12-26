@@ -1,7 +1,9 @@
 # W43. Latency levels a request names
 
 **Proposed 2026-11-22; its wire and its grant built 2026-12-25 ([F173](../../features/latency-levels-on-the-wire.md)),
-honoured nowhere yet.** The user asked, after [M27's exit](m27-exit.md), whether a request could name its
+~~honoured nowhere yet~~ honoured in a shard ([F174](../../features/latency-levels-in-the-shard.md)), at a device
+([F175](../../features/latency-levels-at-a-device.md), [F176](../../features/latency-levels-io-priority.md)) and on a
+link ([F177](../../features/latency-levels-at-a-link.md)) since 2026-12-26.** The user asked, after [M27's exit](m27-exit.md), whether a request could name its
 latency need among two or three levels in place of a scan's fixed pace, so a scan is slow only where something faster
 needs the resources it would take, and so queries are not the highest priority by default. This page is the design;
 [Q63](contract.md#questions-to-answer) ~~settles~~ settled its choices, [X43](spikes.md#x43-latency-levels-priced) ~~measures~~ measured what it
@@ -45,7 +47,7 @@ waits. What does not give way is the device and the link.
 | A shard's cpu | Its steps in the scan queue (`Shares::Static(100)`, `Latency::Matters(100 µs)`) beside the loop's queue (1,000 shares, 500 µs) and the medium queue a get's partition reads run in (500, 100 ms), and since [O192](../../appendix/optimizations.md#o192-a-segments-merge-holds-its-shards-thread-for-milliseconds-a-poll) the merge queue a merge's steps run in (500, 500 µs); its encode steps from the second inbox, while no message waits or once every 10 ms and fifty holds ([F117](../../features/scan-class.md)) | Yes |
 | An object executor's cpu | Three queues at a 100 µs goal; a rebuild, a move and a scrub wait for their slice's foreground and recovery | Partly |
 | A device | F119's ceiling, its trickle while a foreground read is in flight, F128's share of busy time, sixteen scan reads in flight | **No** |
-| A link | F147's quarter of the link, set on each socket by `SO_MAX_PACING_RATE` | **No** |
+| A link | F147's quarter of the link, set on each socket by `SO_MAX_PACING_RATE`, ~~every scan's answers~~ a Bulk scan's alone since [F177](../../features/latency-levels-at-a-link.md), a Standard or Critical scan's never paced | **No**, and since X43 it stays so for Bulk |
 | A shard's places and the scan budget | Two scan pages in flight a shard, drawn in turn, shares by principal ([F148](../../features/scan-shares.md)) | Yes, ~~though a shed page is not served in turn~~ ~~a freed place held for the scan of its principal shed there longest ago since [Resolved #446](../../appendix/resolved/scans-served-in-turn.md)~~ a page past the places waiting on the shard, a freed place going to the queued page whose principal, then scan, holds the fewest, since [O198](../../appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard) |
 
 ## glommio's rings and queues, read for this
@@ -236,6 +238,14 @@ confirmation](../../appendix/resolved/paced-scan-reads-and-inserts.md) found any
 doubling the cell's read p99, ~~so that case is X43's too~~ and X43 measured it there: `fq`'s bands
 held a Standard connection worse than the share with one member (1.96 and 2.84 times its p99) and with two (4.49).
 
+**As built** by [F177](../../features/latency-levels-at-a-link.md) (2026-12-26): only a Bulk scan's answers are paced,
+to F147's share, and a paced connection's packets carry `TC_PRIO_BULK` (`SO_PRIORITY` 2) until it is let go. A
+Standard or Critical scan's answers are never paced and keep the kernel's priority, 0, so no connection is raised above
+the replication and control lanes. A scan's reply carries its page's level to the write relay, and a client keeps a Bulk
+page's scan connections apart from the others', since a pace is a socket's. A link's speed is still read from its
+interface, now capped by `networking.link_speed` (once `scans.link_speed`, refused by name), so a speed named too high
+never unpaces Bulk.
+
 ### Places and memory
 
 A shard's scan places are kept by level, so a Standard scan never waits for a place behind Bulk pages, and within a
@@ -267,19 +277,20 @@ levels:
     hold: 5ms           # a solid state device stays shut to Bulk this long after Standard or Critical I/O
     device_time: 75ms   # Bulk's floor while shut, F128's share; a rotational device's pace always
     depth: 16           # Bulk's reads in flight a device, never under 4 (was scans.device_reads)
-    link_share: 25%     # every scan answer's share of each link, F147's, Bulk's alone once m40-link is built (was scans.link_share)
+    link_share: 25%     # a Bulk scan answer's share of each link, F147's, Bulk's alone since F177 (was scans.link_share)
     disk:               # a rotational device keeps today's pace (was scans.ceiling and scans.trickle)
       ceiling: 100MiB
       trickle: 2MiB
 ```
 
-`scans` keeps what is a scan's own: `enabled`, `pages_in_flight`, `stall_after` and `poll_budget`. Where
-`link_speed` goes is M40's link step's.
+`scans` keeps what is a scan's own: `enabled`, `pages_in_flight`, `stall_after` and `poll_budget`. ~~Where
+`link_speed` goes is M40's link step's.~~ M40's link step moved `link_speed` to `networking.link_speed`, a cap on what
+each interface reports, and refuses `scans.link_speed` by name ([F177](../../features/latency-levels-at-a-link.md)).
 
 As built by [F175](../../features/latency-levels-at-a-device.md): the five old keys are refused whatever each holds,
 `null` included, with scans on or off, every one present named in the one refusal. `link_share` moved in the
-device's step, decided with the user on 2026-12-26, so every old key is refused at once; until m40-link it still
-paces every scan's answers whatever their level. A filesystem root's `media: rotational | solid_state` overrides
+device's step, decided with the user on 2026-12-26, so every old key is refused at once; ~~until m40-link it still
+paces every scan's answers whatever their level~~ since F177 it paces a Bulk scan's answers alone. A filesystem root's `media: rotational | solid_state` overrides
 the kernel's probe of its device, so a node, or a test, can keep today's pace on a device the kernel calls solid
 state.
 
@@ -313,7 +324,8 @@ m40-bench's.
 
 A request's level is two bits it already had room for and a branch where it is admitted. A device's gate reads one
 timestamp a level before each Bulk read, as F119 reads its foreground counters now; a foreground I/O stores one. A
-link's gate sets a socket's pace at most once a millisecond. Critical's task queue is one more queue an executor.
+~~link's gate sets a socket's pace at most once a millisecond~~ link keeps F147's pace for Bulk, and its socket's priority
+costs two system calls a Bulk stream (F177). Critical's task queue is one more queue an executor.
 
 ## What it breaks
 
@@ -380,7 +392,8 @@ rule.
 | `every_io_on_a_device_is_counted_at_its_level` | M40 | A unit test: every I/O on a device is counted at its level, a WAL's syncs among them |
 | `a_read_in_each_levels_queue_carries_its_levels_io_priority` | M40 | A unit test: a read from each level's task queue carries its level's `ioprio`, a level of best effort each ([F176](../../features/latency-levels-io-priority.md)) |
 | `all_never_includes_critical` | M40 | A unit test: `all` is read, write and scan, never `critical`, so Critical is granted by name alone (Q63) |
-| `an_old_scans_pace_key_is_refused_by_name` | M40 | An integration test: a node whose configuration sets a `scans.*` pace key refuses to start, naming the `levels.bulk` key that replaced it (Q63) |
+| `an_old_scans_pace_key_is_refused_by_name` | M40 | An integration test: a node whose configuration sets a `scans.*` pace key refuses to start, naming the `levels.bulk` key that replaced it (Q63), or `scans.link_speed`, naming `networking.link_speed` (F177) |
+| `a_standard_scan_beside_a_bulk_one_is_not_paced` | M40 | An integration test: a Standard scan's answers are never paced on their link, alone or beside a Bulk scan's, which are held to F147's share ([F177](../../features/latency-levels-at-a-link.md)) |
 
 ## Questions for Q63
 
