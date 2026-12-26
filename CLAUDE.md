@@ -463,7 +463,7 @@ Each is one line here, with its reasons in `architecture.md`.
 - **A buffer handed to another thread is always the heap's.**
 - A walk's record never leaves its executor as a glommio `ReadResult`.
 - **Never await a draw on a shard's loop.**
-- The scan budget serves its draws in turn (`in_turn`); never make the object store's budget so.
+- The scan budget serves its draws in turn (`in_turn`), by level first since F178; never make the object store's budget so.
 - A driver's page is never paced by the scans' share, nor drawn from the scan budget.
 
 **Objects and placement**

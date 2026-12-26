@@ -4366,6 +4366,28 @@ request's level, but some of a request's steps still wait or run where they did:
 None was measured to matter: X43's leg 1 is a get of a resident or a small archived row. Each is worth its change once
 a lab A/B shows a Critical request waiting on it.
 
+## Scan places by level, a setting of their own
+
+Left by [F178](../features/latency-levels-places-and-budget.md) (2026-12-26). Each latency level keeps
+`scans.pages_in_flight` places on a shard, so a shard reads up to three times that many pages while every level is
+busy, and Critical has as many places as Bulk.
+
+- **What it would be.** `scans.pages_in_flight` as a level's map (`{critical: 1, standard: 2, bulk: 2}`), or a
+  setting under `levels.<level>`, each level's places and queue bound taken from it.
+- **Why not yet.** Nothing measures a shard reading three levels' pages at once, and no level has asked for more or
+  fewer places than another. M40's exit (`m40-exit`) is the run that would show it.
+
+## Scan place figures by level
+
+Left by [F178](../features/latency-levels-places-and-budget.md) (2026-12-26). A node's `ScanPageFigures` sum every
+level's pages, queued pages and sheds, and `queue_peak` is the largest any one level's queue held. How often the scan
+budget served a passed-over draw (`Budget::forced`) is counted, but not in a node's figures.
+
+- **What it would be.** A node's scan figures a level, as F174's inbox counts its messages a level, and the budget's
+  forced draws beside its sheds.
+- **Why not yet.** `ScanFigures` is one flat record every shard reports alike, as for [a device's
+  figures](#a-nodes-scan-figures-a-device-at-a-time), and nothing judged by a node's own figures waits on it.
+
 ## `At::exists` at a latency level
 
 Left by [F173](../features/latency-levels-on-the-wire.md) (2026-12-25). `client.at(level)` borrows the client and sends

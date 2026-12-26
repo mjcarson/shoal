@@ -242,6 +242,7 @@
   - [F175. A device's gate by level](features/latency-levels-at-a-device.md)
   - [F176. Each SQE's I/O priority by level](features/latency-levels-io-priority.md)
   - [F177. A link's levels, Bulk at F147's share](features/latency-levels-at-a-link.md)
+  - [F178. A shard's scan places and its scan budget by level](features/latency-levels-places-and-budget.md)
 
 # Direction
 

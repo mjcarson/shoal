@@ -3,7 +3,8 @@
 ## Context
 
 A shard reads a few pages of its clients' scans at once, its scan class (`scans.pages_in_flight`, two unless
-set), and sheds the rest `Shedding` ([F116](scan-admission.md)); the node's scan budget holds every page's
+set, at each latency level since [F178](latency-levels-places-and-budget.md), each level shared out by a `FairShare` of
+its own), and sheds the rest `Shedding` ([F116](scan-admission.md)); the node's scan budget holds every page's
 buffers while it reads and every answer's until its last frame is written ([F118](scan-budget.md),
 [F144](scan-pages-on-the-wire.md)). Neither knew who asked. [W7](../future-work/scans/isolation.md#admission)
 left the gap in one line: "A count a principal, so one tenant's scans cannot take every shard's class, is a

@@ -6,6 +6,8 @@ mod groups;
 mod handoff;
 mod idle;
 pub(crate) mod inbox;
+// a lower level's bound, which a resource kept by level takes too (F178)
+pub(crate) use idle::FORCED_EVERY;
 pub use groups::membership_as_of;
 pub mod meter;
 pub mod migrate;
@@ -8440,7 +8442,7 @@ where
             // a scan place freed by the last message or a step, a walk's among them, goes to the page
             // waiting for one in this shard's queue before the loop waits again; most often none waits
             // ([O198](../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
-            if !self.walks.place_queue.is_empty() {
+            if self.walks.any_queued() {
                 self.place_next();
             }
             // the next message by level: what our mesh holds is drained into the inbox and the highest level's head

@@ -1252,6 +1252,98 @@ async fn a_page_past_the_queue_is_shed_by_name() -> Result<(), TestError> {
     Ok(())
 }
 
+/// An actor's page of a whole scan, read at a latency level or at its kind's default, Bulk, for none
+///
+/// # Arguments
+///
+/// * `latency` - The level it names, if any
+fn actor_page(latency: Option<LatencyLevel>) -> shoal::shared::protocol::scan::ScanPage {
+    use shoal::shared::partitions::PARTITION_LAYOUT;
+    use shoal::shared::protocol::scan::{ScanBody, ScanPage, ScanTarget};
+    use shoal::shared::traits::RkyvSupport;
+    // the film page's shape, of the other table, at the level asked
+    ScanPage {
+        target: TableId::of("Actor").0,
+        fingerprint: DriveDbClient::table_fingerprint_of(TableId::of("Actor")).expect("the table's fingerprint"),
+        layout: PARTITION_LAYOUT,
+        kind: ScanTarget::Table,
+        latency,
+        body: ScanBody::Partitions,
+        spec: RkyvSupport::serialize(&ActorScan::new().spec()).expect("a spec archives").to_vec().into(),
+        ..film_page()
+    }
+}
+
+/// A Standard scan's page takes a place ahead of every Bulk page waiting for one: each latency level keeps a shard's
+/// scan places of its own, so a Standard page waits behind no Bulk page, read or queued
+/// ([F178](../../docs/src/features/latency-levels-places-and-budget.md))
+///
+/// One place a level held by a Bulk page whose reads are held, and the queue's four places filled by Bulk pages,
+/// three of films and one of actors. A Standard page of actors, whose reads nothing holds, is answered at once while
+/// every Bulk page still waits, the Bulk actors' page among them, so the level decides and not the table. Once the
+/// hold is let go every Bulk page is answered. Before F178 the Standard page met the queue full and was shed by name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_standard_scans_page_takes_a_place_ahead_of_every_bulk_page_waiting_for_one() -> Result<(), TestError> {
+    use shoal::shared::protocol::admin::WalkClass;
+    let _turn = turn();
+    let temp_dir = utils::test_dir();
+    let (pool, client, _addr, holder) = one_place_held(&temp_dir).await?;
+    // some actors, whose reads nothing holds
+    let mut bundle = client.query();
+    for id in 0..50 {
+        bundle = bundle.add(Actor {
+            id,
+            name: format!("actor {id}"),
+        });
+    }
+    let mut answers = client.send(bundle).await?;
+    while let Some(answer) = answers.next().await? {
+        assert!(answer.error().is_none(), "an actor's write failed");
+    }
+    // the queue's four places filled by Bulk pages: three of films, then one of actors
+    let mut waiting: Vec<JoinHandle<Result<(), Errors>>> = (0..3)
+        .map(|_| {
+            let client = client.clone();
+            tokio::spawn(async move { client.ask_scan_page(&film_page()).await.map(|_| ()) })
+        })
+        .collect();
+    until_queued(&pool, 3).await;
+    waiting.push({
+        let client = client.clone();
+        tokio::spawn(async move { client.ask_scan_page(&actor_page(None)).await.map(|_| ()) })
+    });
+    until_queued(&pool, 4).await;
+    // a Standard page of actors is answered at once, taking a place of its own level
+    let began = Instant::now();
+    let standard = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.ask_scan_page(&actor_page(Some(LatencyLevel::Standard))),
+    )
+    .await;
+    match standard {
+        Ok(Ok(_)) => (),
+        Ok(Err(error)) => panic!("the Standard page beside four queued Bulk pages was answered {error:?}"),
+        Err(_) => panic!("the Standard page waited past 2 s behind the Bulk pages"),
+    }
+    let answered_in = began.elapsed();
+    // while every Bulk page still waits, none queued past the four, and the Standard page never queued
+    assert!(!holder.is_finished(), "the held page was answered before its hold was let go");
+    assert!(waiting.iter().all(|page| !page.is_finished()), "a queued Bulk page was answered ahead of the hold");
+    let figures = node_scan_figures(&pool);
+    assert_eq!(figures.client.queued, 4, "{figures:?}");
+    // the hold let go: the held page and every queued Bulk page answered
+    faults::hold_walk_reads(TableId::of("Film").0, WalkClass::Scan, false);
+    holder.await.expect("the held page's task")?;
+    for page in waiting {
+        page.await.expect("a queued page's task")?;
+    }
+    let after = node_scan_figures(&pool);
+    assert_eq!(after.client.answered, 6, "{after:?}");
+    assert!(answered_in < Duration::from_secs(2), "{answered_in:?}");
+    drop(pool);
+    Ok(())
+}
+
 /// A shard's place queue drain set for every shard of this binary, put back to each shard's own measure when
 /// dropped, however the test that set it ends
 /// ([O220](../../docs/src/appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait))

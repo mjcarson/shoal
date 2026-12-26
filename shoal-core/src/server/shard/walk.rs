@@ -1260,20 +1260,14 @@ pub(super) struct Walks {
     flight: HashMap<u64, InFlight>,
     /// What this node does for a scan's pages: whether it answers them, and how many a shard reads
     scans: Scans,
-    /// How many scan pages are admitted and waiting for their capture, which count against the
-    /// scan class from their admission
-    queued: usize,
-    /// How many scan pages over several tablets are admitted and not yet answered, each one page
-    /// of its class however many of its tablets' pages it is reading
-    /// ([F141](../../../../docs/src/features/scan-pages-over-tablets.md))
-    pub(super) pages: usize,
+    /// Each latency level's share of the scan class, Critical's first: its places, its queue for them, and how they
+    /// are shared out, so a page never waits for a place behind a lower level's pages
+    /// ([F178](../../../../docs/src/features/latency-levels-places-and-budget.md))
+    pub(super) levels: [LevelPlaces; LatencyLevel::ALL.len()],
     /// The pages of a scan this shard is answering for its connections, by connection and page,
     /// each with where its client's cancel or its leaving is said, and its place among the pages its
     /// connection owes ([F144](../../../../docs/src/features/scan-pages-on-the-wire.md))
     served: HashMap<(Uuid, Uuid), Arc<PageWatch>>,
-    /// This shard's scan class shared out among the principals asking it pages
-    /// ([F148](../../../../docs/src/features/scan-shares.md))
-    pub(super) shares: FairShare,
     /// The pages of scans each of this shard's connections owes, a page from its admission until
     /// its answer is written ([item 380](../../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
     owed: HashMap<Uuid, ConnOwed>,
@@ -1302,22 +1296,54 @@ pub(super) struct Walks {
     /// The tablets of this shard's scan pages captured ahead of their walks, each page's in the order it
     /// asks them, in one deque the shard keeps so a step that takes some asks the allocator for none (O174)
     ahead: std::collections::VecDeque<Ahead>,
-    /// The scan pages that found the scan class full, waiting on this shard for a place in the order
-    /// they were queued, each its first draw given back
-    /// ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
-    pub(super) place_queue: std::collections::VecDeque<QueuedPage>,
-    /// How many places of the scan class are held for pages taken from the queue, from their place until
-    /// their task is spawned or they give it back, which count against the class (O198)
-    pub(super) placing: usize,
-    /// How fast the place queue drains, which bounds it
-    /// ([O220](../../../../docs/src/appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait))
-    pub(super) drain: QueueDrain,
     /// The planned keys of the tablet a capture step encodes, kept between steps so the step asks the
     /// allocator for none
     /// ([O205](../../../../docs/src/appendix/optimizations.md#o205-a-capture-step-encodes-its-small-tablets-planned-partitions))
     encode_keys: Vec<u64>,
     /// The answers of the tablet a capture step encodes, emptied into its page and kept between steps (O205)
     encode_answers: Vec<Option<crate::server::tables::walk::Captured>>,
+}
+
+/// One latency level's share of a shard's scan class: `scans.pages_in_flight` places of its own, the pages waiting for
+/// one, and how they are shared out among principals and scans, so a Standard page never waits for a place behind Bulk
+/// pages, read or queued ([F178](../../../../docs/src/features/latency-levels-places-and-budget.md))
+#[derive(Default)]
+pub(super) struct LevelPlaces {
+    /// How many of the level's walks of the scan class outside a page (an admin's walk asked as a scan's page) are
+    /// admitted and waiting for their capture, which count against the level's places from their admission (F117)
+    pub(super) queued: usize,
+    /// How many of the level's scan pages over several tablets are admitted and not yet answered, each one page of
+    /// its places however many of its tablets' pages it is reading
+    /// ([F141](../../../../docs/src/features/scan-pages-over-tablets.md))
+    pub(super) pages: usize,
+    /// The level's places shared out among the principals asking it pages
+    /// ([F148](../../../../docs/src/features/scan-shares.md)), and among each principal's scans (item 446)
+    pub(super) shares: FairShare,
+    /// The level's scan pages that found its places full, waiting on this shard for one in the order they were
+    /// queued, each its first draw given back
+    /// ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
+    pub(super) place_queue: std::collections::VecDeque<QueuedPage>,
+    /// How many of the level's places are held for pages taken from its queue, from their place until their task is
+    /// spawned or they give it back, which count against its places (O198)
+    pub(super) placing: usize,
+    /// How fast the level's place queue drains, which bounds it
+    /// ([O220](../../../../docs/src/appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait))
+    pub(super) drain: QueueDrain,
+}
+
+impl LevelPlaces {
+    /// A level's places with none taken, its queue with room for every page it may hold at its largest bound, so
+    /// queuing one asks the allocator for none (O198, O220)
+    ///
+    /// # Arguments
+    ///
+    /// * `places` - The level's places, `scans.pages_in_flight`
+    fn with_room(places: usize) -> Self {
+        LevelPlaces {
+            place_queue: std::collections::VecDeque::with_capacity(QUEUED_MOST_PER_PLACE * places.max(1)),
+            ..LevelPlaces::default()
+        }
+    }
 }
 
 /// How many scan pages a shard holds waiting for a place in its scan class for each of its places
@@ -1460,10 +1486,9 @@ impl Walks {
             next: 0,
             flight: HashMap::new(),
             scans: scans.clone(),
-            queued: 0,
-            pages: 0,
+            // each level its own places, none taken, its queue's room made now (F178)
+            levels: std::array::from_fn(|_| LevelPlaces::with_room(scans.pages_in_flight)),
             served: HashMap::new(),
-            shares: FairShare::default(),
             owed: HashMap::new(),
             client: crate::shared::protocol::stats::ScanPageFigures::default(),
             figures: ScanFigures::default(),
@@ -1474,40 +1499,65 @@ impl Walks {
             next_page: 0,
             // room for a full run of each page the scan class reads at once (O174)
             ahead: std::collections::VecDeque::with_capacity(AHEAD_TABLETS * scans.pages_in_flight.max(1)),
-            // room for every page it may queue at its largest bound, so queuing one asks the allocator for none
-            // (O198, O220)
-            place_queue: std::collections::VecDeque::with_capacity(QUEUED_MOST_PER_PLACE * scans.pages_in_flight.max(1)),
-            placing: 0,
-            // nothing measured: four a place until pages are placed from the queue (O220)
-            drain: QueueDrain::default(),
             // room for the most keys a capture step encodes of one tablet (O205)
             encode_keys: Vec::with_capacity(ENCODE_KEYS),
             encode_answers: Vec::with_capacity(ENCODE_KEYS),
         }
     }
 
-    /// How many scan pages this shard holds waiting for a place at most: ~~four a place~~
+    /// A latency level's share of the scan class ([F178](../../../../docs/src/features/latency-levels-places-and-budget.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The level
+    pub(super) fn level(&self, level: LatencyLevel) -> &LevelPlaces {
+        &self.levels[level.index()]
+    }
+
+    /// A latency level's share of the scan class, to change (F178)
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The level
+    pub(super) fn level_mut(&mut self, level: LatencyLevel) -> &mut LevelPlaces {
+        &mut self.levels[level.index()]
+    }
+
+    /// Whether a page of any level waits for a place, which the loop asks before it waits again (O198, F178)
+    pub(super) fn any_queued(&self) -> bool {
+        // three lengths, most often all none
+        self.levels.iter().any(|places| !places.place_queue.is_empty())
+    }
+
+    /// How many scan pages of a level this shard holds waiting for a place at most: ~~four a place~~
     /// ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
-    /// as many as its queue drains in a client's least shed wait, never under four a place nor over 32, a test's
-    /// drain taken in place of the one measured
-    /// ([O220](../../../../docs/src/appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait))
-    pub(super) fn queue_bound(&self) -> usize {
-        // a test's drain first, then the queue's own
-        let every = faults::queue_drain().or(self.drain.every());
+    /// as many as the level's queue drains in a client's least shed wait, never under four a place nor over 32, a
+    /// test's drain taken in place of the one measured
+    /// ([O220](../../../../docs/src/appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait)),
+    /// each level's queue bounded by its own drain (F178)
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The level
+    pub(super) fn queue_bound(&self, level: LatencyLevel) -> usize {
+        // a test's drain first, then the level's queue's own
+        let every = faults::queue_drain().or(self.level(level).drain.every());
         QueueDrain::bound_for(self.scans.pages_in_flight, every)
     }
 
-    /// Let go of every page waiting for a place that is gone, its waiter having given it up or its client
-    /// cancelled it or left, each counted given up and answered by nobody, so a gone page holds no place in
-    /// the queue past the next page that asks for one or the next place that frees (O198)
+    /// Let go of every page of any level waiting for a place that is gone, its waiter having given it up or its
+    /// client cancelled it or left, each counted given up and answered by nobody, so a gone page holds no place in
+    /// a queue past the next page that asks for one or the next place that frees (O198)
     pub(super) fn sweep_queue(&mut self) {
-        // most often nothing waits, or nothing waiting is gone
-        if !self.place_queue.iter().any(QueuedPage::is_gone) {
-            return;
+        for places in &mut self.levels {
+            // most often nothing waits, or nothing waiting is gone
+            if !places.place_queue.iter().any(QueuedPage::is_gone) {
+                continue;
+            }
+            let before = places.place_queue.len();
+            places.place_queue.retain(|queued| !queued.is_gone());
+            self.figures.scan.abandoned += (before - places.place_queue.len()) as u64;
         }
-        let before = self.place_queue.len();
-        self.place_queue.retain(|queued| !queued.is_gone());
-        self.figures.scan.abandoned += (before - self.place_queue.len()) as u64;
     }
 
     /// A number for a scan page over several tablets admitted on this shard, which its walks name it by
@@ -1874,25 +1924,35 @@ impl Walks {
         }
     }
 
-    /// How many pages of a class this shard is reading
+    /// How many pages of a class this shard is reading, the scan class's at one latency level
     ///
     /// # Arguments
     ///
     /// * `class` - The class
-    fn reading(&self, class: WalkClass) -> usize {
+    /// * `level` - The latency level, whose places alone a scan's page counts against
+    ///   ([F178](../../../../docs/src/features/latency-levels-places-and-budget.md)); a driver's class has one
+    fn reading(&self, class: WalkClass, level: LatencyLevel) -> usize {
         // a few pages at most, so counting them is cheaper than keeping a count right; a scan's
         // waiting for its capture count from their admission (F117)
         let waiting = match class {
             WalkClass::Driver => 0,
             // a scan's page over several tablets is one page, whichever of its tablets it reads (F141), and
-            // a place held for a page taken from the queue is one too until its task is spawned (O198)
-            WalkClass::Scan => self.queued + self.pages + self.placing,
+            // a place held for a page taken from the queue is one too until its task is spawned (O198), each
+            // counted at its own level (F178)
+            WalkClass::Scan => {
+                let places = self.level(level);
+                places.queued + places.pages + places.placing
+            }
         };
         waiting
             + self
                 .flight
                 .values()
-                .filter(|flight| flight.ask.class == class && !flight.paged)
+                .filter(|flight| {
+                    flight.ask.class == class
+                        && !flight.paged
+                        && (class == WalkClass::Driver || flight.ask.latency == level)
+                })
                 .count()
     }
 
@@ -2004,14 +2064,16 @@ impl Walks {
         self.class_figures(class).abandoned += 1;
     }
 
-    /// Whether another page of a class would be shed: its class is reading all it admits
+    /// Whether another page of a class would be shed or queued: its class is reading all it admits, the scan class
+    /// at the page's latency level alone ([F178](../../../../docs/src/features/latency-levels-places-and-budget.md))
     ///
     /// # Arguments
     ///
     /// * `class` - The class
-    pub(super) fn full(&self, class: WalkClass) -> Option<usize> {
+    /// * `level` - The page's latency level, which a driver's page has none of its own for
+    pub(super) fn full(&self, class: WalkClass, level: LatencyLevel) -> Option<usize> {
         let admits = self.admits(class);
-        (self.reading(class) >= admits).then_some(admits)
+        (self.reading(class, level) >= admits).then_some(admits)
     }
 }
 
@@ -2494,10 +2556,11 @@ where
         // a shard reads a few pages of each class at once and sheds the rest of that class, so a
         // scan's pages never take a driver's admission (F116)
         // a tablet of a scan's page over several was admitted with its page (F141)
-        if let Some(admits) = self.walks.full(ask.class).filter(|_| !paged) {
+        // a scan's at its own level, against its level's places alone (F178)
+        if let Some(admits) = self.walks.full(ask.class, ask.latency).filter(|_| !paged) {
             return Err(WalkRefusal::shed(
                 ErrorCode::Shedding,
-                format!("this shard is reading {admits} {} pages already", ask.class.as_str()),
+                format!("this shard is reading {admits} {} pages already, at {}", ask.class.as_str(), ask.latency),
                 ShedCause::Full,
             ));
         }
@@ -2509,8 +2572,9 @@ where
                 None => {
                     let budget = &self.scans.budget;
                     let bytes = page_bytes(&ask);
+                    // at its level, behind draws at its level or above alone (F178)
                     budget
-                        .try_draw(bytes)
+                        .try_draw(ask.latency, bytes)
                         .ok_or_else(|| scan_refusal(budget.note_shed(bytes), None))?
                 }
             };
@@ -2532,9 +2596,10 @@ where
                 }
                 None => permit,
             };
-            // a tablet of a scan's page over several waits in its page's place, never beside it
+            // a tablet of a scan's page over several waits in its page's place, never beside it, and a walk outside a
+            // page in its level's (F178)
             if !paged {
-                self.walks.queued += 1;
+                self.walks.level_mut(ask.latency).queued += 1;
             }
             faults::count_capture(true);
             self.idle.push(IdleStep::Capture(Box::new(QueuedCapture {
@@ -2655,7 +2720,8 @@ where
     pub(super) fn capture_queued(&mut self, queued: QueuedCapture) {
         // no longer waiting: from here it is in flight or answered
         if !queued.paged {
-            self.walks.queued = self.walks.queued.saturating_sub(1);
+            let places = self.walks.level_mut(queued.ask.latency);
+            places.queued = places.queued.saturating_sub(1);
         }
         faults::count_capture(false);
         let QueuedCapture {
@@ -2768,7 +2834,8 @@ where
     /// * `queued` - The page, as it was admitted
     pub(super) fn refuse_queued(&mut self, queued: QueuedCapture) {
         if !queued.paged {
-            self.walks.queued = self.walks.queued.saturating_sub(1);
+            let places = self.walks.level_mut(queued.ask.latency);
+            places.queued = places.queued.saturating_sub(1);
         }
         faults::count_capture(false);
         let _ = queued.reply.try_send(Err(WalkRefusal::new(
@@ -3109,7 +3176,7 @@ where
         }
         // then the tablets it took ahead, in order, under one draw the step makes without waiting for room
         if going && planned && !room.is_spent() && Instant::now() < room.until {
-            if let Some(mut permit) = self.scans.budget.try_draw(room.bytes) {
+            if let Some(mut permit) = self.scans.budget.try_draw(ask.latency, room.bytes) {
                 for held in walks.ahead.iter_mut().skip(first) {
                     if room.is_spent() {
                         break;
@@ -3213,7 +3280,7 @@ where
                 let mut total: u64 = drawn.iter().map(Permit::bytes).sum();
                 if captured > total {
                     let more = captured - total;
-                    drawn.push(budget.try_draw(more).ok_or_else(|| scan_refusal(budget.note_shed(more), None))?);
+                    drawn.push(budget.try_draw(ask.latency, more).ok_or_else(|| scan_refusal(budget.note_shed(more), None))?);
                     total += more;
                 }
                 // what its page kept for it is held, never free room: its permits drawn as the page's own
@@ -3229,7 +3296,7 @@ where
                 }
                 // its draws waiting their turn for room stop once its waiter gives it up (F135)
                 Some(
-                    PageDraws::new(budget, total + carried_bytes, captured + carried_bytes)
+                    PageDraws::new(budget, ask.latency, total + carried_bytes, captured + carried_bytes)
                         .watched(progress.clone()),
                 )
             }
@@ -3836,7 +3903,7 @@ where
                     let loop_tx = self.shard_local_tx.clone();
                     let progress = progress.clone();
                     glommio::spawn_local(async move {
-                        match budget.draw_until(page_bytes(&ask), DRAW_WAIT, || progress.is_abandoned()).await {
+                        match budget.draw_until(ask.latency, page_bytes(&ask), DRAW_WAIT, || progress.is_abandoned()).await {
                             Ok(permit) => {
                                 let call = WalkCall {
                                     ask,
@@ -3974,10 +4041,12 @@ pub(super) fn not_a_voter(
 mod tests {
     use super::{
         ahead_holds, answered_while_moving, asked_past_sheds, most_partitions, named_refusal, page_bytes, refusal_level,
-        EncodeCosts, NamedKeys, QueueDrain, WalkAsk, WalkCopy, WalkRefusal, AGGREGATE_WALK_LIMIT, ENCODE_ROWS_FIRST,
-        LOOP_GONE, NAMED_KEYS_MAX, SHED_WAIT,
+        EncodeCosts, NamedKeys, QueueDrain, WalkAsk, WalkCopy, WalkRefusal, Walks, AGGREGATE_WALK_LIMIT,
+        ENCODE_ROWS_FIRST, LOOP_GONE, NAMED_KEYS_MAX, SHED_WAIT,
     };
+    use crate::server::conf::Scans;
     use crate::shared::identity::GroupId;
+    use crate::shared::levels::LatencyLevel;
     use tracing::Level;
     use crate::shared::protocol::error::ErrorCode;
     use crate::shared::identity::TableId;
@@ -4033,6 +4102,32 @@ mod tests {
         // an hour idle after the queue emptied is never counted
         drain.placed(at(3_600_000_000), true);
         assert_eq!(drain.every(), Some(Duration::from_micros(180)));
+    }
+
+    /// Each latency level keeps scan places of its own: one level's places full leave every other level's free, a
+    /// driver's class counts none of them, and a walk of the scan class asked outside a page is Bulk's
+    /// ([F178](../../../../docs/src/features/latency-levels-places-and-budget.md))
+    #[test]
+    fn each_levels_scan_places_are_its_own() {
+        let mut walks = Walks::new(&Scans::default().pages_in_flight(1), 0, None);
+        // nothing read: no level full
+        assert!(LatencyLevel::ALL.into_iter().all(|level| walks.full(WalkClass::Scan, level).is_none()));
+        // Bulk's one place taken by a page: Bulk full, Standard and Critical free
+        walks.level_mut(LatencyLevel::Bulk).pages += 1;
+        assert_eq!(walks.full(WalkClass::Scan, LatencyLevel::Bulk), Some(1));
+        assert!(walks.full(WalkClass::Scan, LatencyLevel::Standard).is_none());
+        assert!(walks.full(WalkClass::Scan, LatencyLevel::Critical).is_none());
+        // Standard's place held for a page placed from its queue: Standard full too, Critical still free
+        walks.level_mut(LatencyLevel::Standard).placing += 1;
+        assert_eq!(walks.full(WalkClass::Scan, LatencyLevel::Standard), Some(1));
+        assert!(walks.full(WalkClass::Scan, LatencyLevel::Critical).is_none());
+        // a driver's class counts none of the scans' places
+        assert!(walks.full(WalkClass::Driver, LatencyLevel::Bulk).is_none());
+        // nothing queued at any level, and each level's queue bounded at four a place until measured
+        assert!(!walks.any_queued());
+        assert!(LatencyLevel::ALL.into_iter().all(|level| walks.queue_bound(level) == 4));
+        // a walk of the scan class asked outside a page counts against Bulk's places
+        assert_eq!(WalkAsk::tablet(TableId::of("Item"), 7).as_scan().latency, LatencyLevel::Bulk);
     }
 
     /// A table's encode steps take the rows its own steps have shown a step's time holds: 32 before

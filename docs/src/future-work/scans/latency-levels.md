@@ -48,7 +48,7 @@ waits. What does not give way is the device and the link.
 | An object executor's cpu | Three queues at a 100 µs goal; a rebuild, a move and a scrub wait for their slice's foreground and recovery | Partly |
 | A device | F119's ceiling, its trickle while a foreground read is in flight, F128's share of busy time, sixteen scan reads in flight | **No** |
 | A link | F147's quarter of the link, set on each socket by `SO_MAX_PACING_RATE`, ~~every scan's answers~~ a Bulk scan's alone since [F177](../../features/latency-levels-at-a-link.md), a Standard or Critical scan's never paced | **No**, and since X43 it stays so for Bulk |
-| A shard's places and the scan budget | Two scan pages in flight a shard, drawn in turn, shares by principal ([F148](../../features/scan-shares.md)) | Yes, ~~though a shed page is not served in turn~~ ~~a freed place held for the scan of its principal shed there longest ago since [Resolved #446](../../appendix/resolved/scans-served-in-turn.md)~~ a page past the places waiting on the shard, a freed place going to the queued page whose principal, then scan, holds the fewest, since [O198](../../appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard) |
+| A shard's places and the scan budget | Two scan pages in flight a shard, ~~drawn in turn~~ at each level since [F178](../../features/latency-levels-places-and-budget.md), drawn in turn by level, shares by principal ([F148](../../features/scan-shares.md)) | ~~Yes~~ No since F178; before it yes, ~~though a shed page is not served in turn~~ ~~a freed place held for the scan of its principal shed there longest ago since [Resolved #446](../../appendix/resolved/scans-served-in-turn.md)~~ a page past the places waiting on the shard, a freed place going to the queued page whose principal, then scan, holds the fewest, since [O198](../../appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard) |
 
 ## glommio's rings and queues, read for this
 
@@ -255,6 +255,12 @@ keeps a queue of its own ([Resolved #446](../../appendix/resolved/scans-served-i
 ago that asked again since, [Resolved #463](../../appendix/resolved/scan-turn-after-asking-again.md)~~ until O198). The scan
 budget's draws are served in turn by level, then by arrival.
 
+**As built** by [F178](../../features/latency-levels-places-and-budget.md) (2026-12-26). Each level keeps `scans.pages_in_flight` places on a shard, with a queue, a
+share and a drain of its own, so a shard reads up to three times that many pages while every level is busy. The scan
+budget serves its draws by level, then by arrival, and a lower level's head passed over by higher draws for F174's
+bound (10 ms) is served next, so Bulk never starves. Both were chosen with the user
+([the record](contract.md#m40-admission-places-and-the-budget-by-level-2026-12-26)).
+
 ### The object store
 
 An object operation's foreground runs at its request's level, Standard by default; a rebuild and a move at Bulk; a
@@ -394,6 +400,7 @@ rule.
 | `all_never_includes_critical` | M40 | A unit test: `all` is read, write and scan, never `critical`, so Critical is granted by name alone (Q63) |
 | `an_old_scans_pace_key_is_refused_by_name` | M40 | An integration test: a node whose configuration sets a `scans.*` pace key refuses to start, naming the `levels.bulk` key that replaced it (Q63), or `scans.link_speed`, naming `networking.link_speed` (F177) |
 | `a_standard_scan_beside_a_bulk_one_is_not_paced` | M40 | An integration test: a Standard scan's answers are never paced on their link, alone or beside a Bulk scan's, which are held to F147's share ([F177](../../features/latency-levels-at-a-link.md)) |
+| `a_standard_scans_page_takes_a_place_ahead_of_every_bulk_page_waiting_for_one` | M40 | An integration test: a Standard page is answered at once beside a Bulk page held in a shard's one place and four Bulk pages queued for it, one of its own table, which wait on ([F178](../../features/latency-levels-places-and-budget.md)) |
 
 ## Questions for Q63
 

@@ -36,8 +36,9 @@ that budget's shape for a node's scans.
 `Budget` (`shoal-core/src/server/budget.rs`) is the accounting the object store's budget had: atomics
 behind an `Arc`, `try_draw`, `draw` waiting up to `DRAW_WAIT` (250 ms) and then shedding by name, a
 `Permit` that gives its bytes back when dropped on any thread. Since [F135](scan-budget-floor.md) the scan
-budget is made `Budget::in_turn` and serves its waiting draws in the order they came: a draw that does not
-wait is refused while one waits, the head alone draws and waits past 250 ms, up to `TURN_WAIT` (10 s) or
+budget is made `Budget::in_turn` and serves its waiting draws in the order they came (by their latency level
+first since [F178](latency-levels-places-and-budget.md), a lower level's draw passed over for 10 ms served next): a
+draw that does not wait is refused while one ~~waits~~ at its level or above waits, the head alone draws and waits past 250 ms, up to `TURN_WAIT` (10 s) or
 until its page is given up, and a draw behind it is shed at its 250 ms. The object store's has no turns. It gains a name its warnings carry,
 its own warning throttle, so one budget's sheds never silence another's, and the most it ever held
 (`peak`). The object store's `objects::budget::Budget` is now a thin face over it, answering a shed

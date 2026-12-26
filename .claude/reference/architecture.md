@@ -943,7 +943,9 @@ go through `shoal`.**
   less its rows and with object work and scans carved out, reaches `node_memory` is refused by name
   (`Resources::check_floor`, before the object executors start)
 - Since [O198](docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard) **a
-  client's scan page that finds its shard's scan class full waits in the shard's place queue** (`Walks::place_queue`,
+  client's scan page that finds its shard's scan class full waits in the shard's place queue** (~~`Walks::place_queue`~~
+  `LevelPlaces::place_queue`, each latency level's own since [F178](docs/src/features/latency-levels-places-and-budget.md),
+  with its own places, share and drain,
   ~~four a place~~ since [O220](docs/src/appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait) as many as it drains in the client's least shed wait,
   `SCAN_SHED_WAIT_LEAST`, the mean time between placements measured only while pages waited, four to 32 a place), its
   first draw given back, and a freed place goes to the page `FairShare::next` ranks first: the
@@ -1031,8 +1033,10 @@ go through `shoal`.**
   nothing more** (`PageWatch`): its waits end, its merge ends at its next step, and it is counted as given up.
   Since [F135](docs/src/features/scan-budget-floor.md) **a node's scan budget is never less than the largest row it
   admits** (`Conf::scan_floor`: its request body bound and 64 KiB), and **the scan budget serves its waiting draws in
-  turn** (`Budget::in_turn`): a draw that does not wait is refused while one waits, and only the head waits past its
-  own bound. **Never let a draw behind the head wait past its own bound**, or the head waits on room a draw queued
+  turn** (`Budget::in_turn`), by latency level, then by arrival since
+  [F178](docs/src/features/latency-levels-places-and-budget.md) (`LeveledTurns`, a lower level's head passed over for
+  10 ms served next): a draw that does not wait is refused while one ~~waits~~ at its level or above, or a forced one,
+  waits, and only the head, the draw served next, waits past its own bound. **Never let a draw behind the head wait past its own bound**, or the head waits on room a draw queued
   behind it holds; **never await a draw on a shard's loop**, and **never make the object store's budget `in_turn`**
   until its draws are shown to need it
 - Uses `glommio` LocalExecutor for thread-per-core async I/O
@@ -1215,7 +1219,7 @@ tracing:
   level: Info                  # Trace/Debug/Info/Warn/Error/Off
 scans:                         # F116: a scan's walk pages, admitted apart from the drivers'
   enabled: true
-  pages_in_flight: 2           # O198: four to 32 a place more wait in the shard's place queue, by its drain (O220)
+  pages_in_flight: 2           # at each latency level (F178); four to 32 a place more wait in its level's queue (O198, O220)
 levels:                        # F175: what Bulk takes of a device and a link; the old scans.* pace keys are refused by name
   bulk:
     hold: 5ms                  # a solid state device stays shut to Bulk this long after Standard or Critical I/O

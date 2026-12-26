@@ -138,7 +138,7 @@ cluster:                             # absent: a standalone node. see `### clust
   bootstrap: true
 scans:                               # optional; what this node does for a scan's pages (F116). see `### scans` below
   enabled: true                      # default
-  pages_in_flight: 2                 # default
+  pages_in_flight: 2                 # default; at each latency level (F178)
   # ceiling, trickle, device_time, device_reads and link_share moved to levels.bulk (F175): set here, the start is refused
   # link_speed moved to networking.link_speed (F177): set here, the start is refused
   # stall_after: 30s                 # a scan's answer its client takes none of for this ends the connection (item 380)
@@ -241,8 +241,10 @@ body bound, `networking.max_request_body_bytes` or `max_frame_bytes`, about 64 M
 node its `max_frame_bytes` ([Resolved #378](../appendix/resolved/update-row-bound.md)). An update that would grow a
 row past that bound is refused `RowTooLarge`, so no row is larger, on a cluster once wire 25 is activated. A default
 or a named budget under that is raised to it, said once at the start, so lowering the frame is what lowers
-it. Its waiting draws are served in turn: the first to wait waits up to 10 s for its room, or until its page
-is given up, and the draws behind it are shed at their 250 ms.
+it. Its waiting draws are served in turn, ~~the first to wait~~ by their latency level, then in the order they came
+([F178](../features/latency-levels-places-and-budget.md)), a lower level's draw passed over for 10 ms served next: the
+draw served next waits up to 10 s for its room, or until its page is given up, and the draws behind it are shed at
+their 250 ms.
 
 `object_cache`, ~~none unless set~~ an eighth of `node_memory` unless set on a node that claims
 devices since [F107](../features/cache-default-share.md), `0` for none, is what the units object
@@ -1061,7 +1063,7 @@ waits on.
 | Key | Default | Means |
 | --- | --- | --- |
 | `enabled` | `true` | Whether this node answers a scan's pages at all; a scan's page is refused `InvalidRequest` when it does not, and its drivers' walks go on either way |
-| `pages_in_flight` | `2` | How many scan pages one shard reads at once before it sheds another, beside the two of its drivers'; `0` with scans answered refuses the node's start |
+| `pages_in_flight` | `2` | How many scan pages one shard reads at once ~~before it sheds another~~ at each latency level before it queues another of that level ([F178](../features/latency-levels-places-and-budget.md)), beside the two of its drivers'; `0` with scans answered refuses the node's start |
 | ~~`ceiling`~~ | ~~none: `256MiB` a solid state device, `100MiB` a rotational one~~ | ~~The bytes a second every shard's scans read of one device together (F119, O208)~~ **moved to `levels.bulk.disk.ceiling`** by [F175](../features/latency-levels-at-a-device.md), a rotational device's alone; set here, it refuses the node's start, naming its new key |
 | ~~`trickle`~~ | ~~`2MiB`~~ | ~~The bytes a second they read of it while any shard has a foreground read in flight on it~~ **moved to `levels.bulk.disk.trickle`** by F175; set here, it refuses the node's start |
 | ~~`device_time`~~ | ~~`75ms`~~ | ~~The busy time a second every shard's scans take of one device together (F128)~~ **moved to `levels.bulk.device_time`** by F175, Bulk's floor on a solid state device while it is shut; set here, it refuses the node's start |

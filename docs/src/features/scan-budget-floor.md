@@ -7,7 +7,8 @@ alone, but not beside the pages already reading, polled for a quarter second and
 ordered the draws waiting, so smaller pages could take its room on every ask until its walk gave it up.
 
 Now every node keeps a scan budget of at least the largest row it admits, and the scan budget serves
-its waiting draws in the order they came. Any row a node admits fits a page alone, and the page waits
+its waiting draws in the order they came, by their latency level first since
+[F178](latency-levels-places-and-budget.md). Any row a node admits fits a page alone, and the page waits
 its turn for the room.
 
 ## Context
@@ -90,13 +91,16 @@ At the defaults a node keeps about 64 MiB:
 - **`Budget::in_turn`** makes a budget that serves its waiting draws in turn. The scan budget is made
   so (`ScanResources::new`). `Budget::new` makes one without turns, as the object store's is, and it
   draws exactly as before.
-- **On a budget in turn:**
-  - `try_draw` is refused while any draw waits, so a draw that does not wait never overtakes one that
-    does;
+- **On a budget in turn** (by level since [F178](latency-levels-places-and-budget.md), whose `LeveledTurns`
+  replaced `Turns` here: a draw's level first, then the order it came, a lower level's head passed over for
+  10 ms served next; `Turns` still orders a device's takes):
+  - `try_draw` is refused while any draw waits~~, so a draw that does not wait never overtakes one that
+    does~~ at its level or above, or a forced draw waits, so a draw that does not wait never overtakes one of
+    its level or a higher one (F178);
   - `draw_until(bytes, wait, given_up)` takes the room at once while nobody waits and it fits, and
     otherwise takes a place in the queue;
-  - the head alone draws, every millisecond, until it fits, its caller gives it up, or `TURN_WAIT`
-    (10 s) has passed since it began to wait;
+  - the head alone (the draw served next since F178) draws, every millisecond, until it fits, its caller gives
+    it up, or `TURN_WAIT` (10 s) has passed since it began to wait;
   - a draw behind the head is shed once its own `wait`, the quarter second every draw had, has passed;
   - a draw past the whole budget is shed at once, as it always was.
 - **`waited()`** counts the draws served after waiting their turn, beside `shed()`, and `waiting()`
@@ -208,9 +212,11 @@ At the defaults a node keeps about 64 MiB:
 
 - **A node answering scans keeps a scan budget of at least `Conf::scan_floor`.** `settle_scan_memory` is
   where it is settled, before anything reads the budget; nothing else sets `scan_memory` on a start.
-- **A budget in turn never lets a draw overtake one waiting.** `try_draw` is refused while any draw
-  waits, and only the head takes room.
-- **Only the head waits past its draw's bound**, and nothing is queued ahead of the head. A draw behind
+- **A budget in turn never lets a draw overtake one waiting** ~~`try_draw` is refused while any draw
+  waits~~ at its level or above, nor a forced one: since [F178](latency-levels-places-and-budget.md) `try_draw` is
+  refused while a draw at its level or above waits, or a forced draw waits, and only the draw served next takes room.
+- **Only the head waits past its draw's bound**, and nothing is queued ahead of the head. Since F178 the head is the
+  draw served next, which a higher level's waiter may displace unless it was forced. A draw behind
   it that holds permits gives them back within its bound, so the head never waits on a draw behind it.
 - **A place is left on every way out** (`Turn`'s drop). A waiter that gave up, or whose future was
   dropped, holds nobody back.

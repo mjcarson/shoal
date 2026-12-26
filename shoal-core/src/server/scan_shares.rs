@@ -31,6 +31,11 @@
 //!   [`HeldBytes`]): what a principal's answered pages hold while their answers wait to be written is
 //!   counted, and its next page is shed while that is half the budget or more.
 //!
+//! **Each latency level shares its own places** ([F178](../../../docs/src/features/latency-levels-places-and-budget.md)):
+//! a shard keeps `scans.pages_in_flight` places for each of Critical, Standard and Bulk, each with a queue, a door and a
+//! [`FairShare`] of its own, so everything above holds within a level, and a page never waits for a place, nor is
+//! shed at a door, behind a lower level's pages. A principal's places at one level count nothing at another.
+//!
 //! A node that authenticates nobody has one principal, [`ScanPrincipal::Anonymous`], since nothing
 //! tells its connections' tenants apart. ~~It is the one holder of the budget's half too~~ What its
 //! pages hold and wait for is counted by connection ([`ScanPrincipal::holder`]), so one slow reader
@@ -40,7 +45,8 @@
 //! # Invariants
 //!
 //! **A principal's place in a shard's class is taken where the page's place is, and given back where
-//! the page's is**, on every way out, so the count never drifts from the class's.
+//! the page's is**, on every way out, so the count never drifts from the class's; both at the page's latency level,
+//! in that level's share (F178).
 //!
 //! **A place is never held free while a page waits for one**: a shard takes a place only for a page
 //! that finds the class with room and nothing queued, or for the page [`FairShare::next`] ranks first

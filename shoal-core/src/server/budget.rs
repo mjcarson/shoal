@@ -22,11 +22,16 @@
 //! budget shedding never silences another's.
 //!
 //! **A budget in turn serves its waiting draws in the order they came** (the scan budget, since
-//! [F135](../../../docs/src/features/scan-budget-floor.md)): a draw that does not wait is refused
-//! while any draw waits, the head alone draws, and only the head waits past its own bound, up to
-//! [`TURN_WAIT`] or until its caller gives it up. A waiter behind the head is shed at its own bound,
-//! so one that holds permits gives them back and the head is never waiting on a draw queued behind
-//! it. A budget made by [`Budget::new`] has no turns and draws as it always did.
+//! [F135](../../../docs/src/features/scan-budget-floor.md)), ~~a draw that does not wait refused while any draw
+//! waits~~ **by their latency level, then in the order they came** since
+//! [F178](../../../docs/src/features/latency-levels-places-and-budget.md): a draw that does not wait is refused while
+//! a draw at its level or above waits, or a lower level's draw passed over past [`LEVEL_FORCED_AFTER`] waits. The
+//! draw served next alone draws, and only it waits past its own bound, up to [`TURN_WAIT`] or until its caller gives it
+//! up. Every other waiter is shed at its own bound, so one that holds permits gives them back and the draw served next
+//! is never waiting on a draw queued behind it. A lower level's head passed over by a higher level's draws for
+//! [`LEVEL_FORCED_AFTER`] is served next once the draw served now is gone, so a Bulk page's draws are never starved
+//! by a Standard page's. A budget made by [`Budget::new`] has no turns and draws as it always did, whatever level
+//! asks.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -35,7 +40,10 @@ use std::time::{Duration, Instant};
 use tracing::{event, Level};
 
 use super::objects::inflight::{Throttle, WARN_EVERY};
-use super::turns::Turns;
+#[cfg(doc)]
+use super::turns::LEVEL_FORCED_AFTER;
+use super::turns::LeveledTurns;
+use crate::shared::levels::LatencyLevel;
 
 /// How long a draw that does not fit waits for room before it is shed
 pub const DRAW_WAIT: Duration = Duration::from_millis(250);
@@ -83,8 +91,8 @@ pub struct Budget {
     waited: AtomicU64,
     /// Its warnings that a draw was shed, one logged every [`WARN_EVERY`] with the count of the rest
     warned: Throttle,
-    /// Its waiting draws in the order they came, for a budget that serves them in turn (F135)
-    turns: Option<Turns>,
+    /// Its waiting draws by level and in the order they came, for a budget that serves them in turn (F135, F178)
+    turns: Option<LeveledTurns>,
 }
 
 /// Bytes drawn from a budget, given back when dropped
@@ -158,8 +166,10 @@ impl Budget {
         Arc::new(Self::build(name, limit, None))
     }
 
-    /// A budget of so many bytes that serves its waiting draws in the order they came
-    /// ([F135](../../../docs/src/features/scan-budget-floor.md))
+    /// A budget of so many bytes that serves its waiting draws ~~in the order they came~~
+    /// ([F135](../../../docs/src/features/scan-budget-floor.md)) by their level, then in the order they came, a lower
+    /// level's head passed over for [`LEVEL_FORCED_AFTER`] served next
+    /// ([F178](../../../docs/src/features/latency-levels-places-and-budget.md))
     ///
     /// # Arguments
     ///
@@ -167,7 +177,21 @@ impl Budget {
     /// * `limit` - The bytes it may hold
     #[must_use]
     pub fn in_turn(name: &'static str, limit: u64) -> Arc<Self> {
-        Arc::new(Self::build(name, limit, Some(Turns::default())))
+        Arc::new(Self::build(name, limit, Some(LeveledTurns::default())))
+    }
+
+    /// A budget in turn whose lower level's head is forced after a bound of a test's own, which a test of the order
+    /// alone sets past its run (F178)
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - What it is, as its warnings name it
+    /// * `limit` - The bytes it may hold
+    /// * `forced_after` - How long a lower level's head waits passed over before it is served next
+    #[cfg(test)]
+    #[must_use]
+    pub fn in_turn_forced_after(name: &'static str, limit: u64, forced_after: Duration) -> Arc<Self> {
+        Arc::new(Self::build(name, limit, Some(LeveledTurns::new(forced_after))))
     }
 
     /// A budget of so many bytes, with turns or without
@@ -177,7 +201,7 @@ impl Budget {
     /// * `name` - What it is, as its warnings name it
     /// * `limit` - The bytes it may hold
     /// * `turns` - Its queue of waiting draws, if it serves them in turn
-    fn build(name: &'static str, limit: u64, turns: Option<Turns>) -> Self {
+    fn build(name: &'static str, limit: u64, turns: Option<LeveledTurns>) -> Self {
         Budget {
             name,
             limit,
@@ -190,24 +214,31 @@ impl Budget {
         }
     }
 
-    /// Whether a draw is waiting its turn, which a draw that does not wait never overtakes
-    fn someone_waits(&self) -> bool {
-        // one atomic load, and nothing at all for a budget without turns
-        self.turns.as_ref().is_some_and(|turns| !turns.is_empty())
-    }
-
-    /// Draw bytes if they fit now, and on a budget in turn only while no draw waits for room
+    /// Draw bytes if they fit now, and on a budget in turn only while no draw waits for room at the level or above,
+    /// nor any draw passed over past its bound; a lower level's waiters a draw takes past are passed over from now
+    /// ([F178](../../../docs/src/features/latency-levels-places-and-budget.md))
     ///
     /// # Arguments
     ///
+    /// * `level` - The latency level of what draws, which a budget without turns never reads
     /// * `bytes` - The bytes
     #[must_use]
-    pub fn try_draw(self: &Arc<Self>, bytes: u64) -> Option<Permit> {
-        // a draw waiting its turn is never overtaken by one that does not wait (F135)
-        if self.someone_waits() {
+    pub fn try_draw(self: &Arc<Self>, level: LatencyLevel, bytes: u64) -> Option<Permit> {
+        let Some(turns) = &self.turns else {
+            // a budget without turns: room in no order
+            return self.take(bytes);
+        };
+        // a draw waiting its turn at this level or above, or forced, is never overtaken by one that does not wait
+        // (F135, F178); one atomic load
+        if !turns.admits(level) {
             return None;
         }
-        self.take(bytes)
+        let permit = self.take(bytes)?;
+        // a lower level's head it took past is passed over from now, its clock toward its turn started
+        if turns.waits_below(level) {
+            turns.overtook(level, Instant::now());
+        }
+        Some(permit)
     }
 
     /// Take bytes if they fit now, whoever waits
@@ -243,14 +274,15 @@ impl Budget {
     ///
     /// # Arguments
     ///
+    /// * `level` - The latency level of what draws, which a budget without turns never reads
     /// * `bytes` - The bytes
-    /// * `wait` - How long to wait for room, past which a budget in turn waits only at its head
+    /// * `wait` - How long to wait for room, past which a budget in turn waits only for the draw it serves next
     ///
     /// # Errors
     ///
     /// [`Shed`] once the wait runs out, or at once for a draw past the whole budget.
-    pub async fn draw(self: &Arc<Self>, bytes: u64, wait: Duration) -> Result<Permit, Shed> {
-        self.draw_until(bytes, wait, || false).await
+    pub async fn draw(self: &Arc<Self>, level: LatencyLevel, bytes: u64, wait: Duration) -> Result<Permit, Shed> {
+        self.draw_until(level, bytes, wait, || false).await
     }
 
     /// Draw bytes, waiting for room until a bound or until the caller gives the draw up, then shed
@@ -260,10 +292,14 @@ impl Budget {
     /// that finds no room at once, or finds a draw waiting before it: the head alone draws, and
     /// waits until it fits, `given_up` says its caller no longer wants it, or [`TURN_WAIT`] has
     /// passed since it began to wait; a draw behind the head is shed once `wait` has passed
-    /// ([F135](../../../docs/src/features/scan-budget-floor.md)).
+    /// ([F135](../../../docs/src/features/scan-budget-floor.md)). Since
+    /// [F178](../../../docs/src/features/latency-levels-places-and-budget.md) it queues behind a draw at its level or
+    /// above alone, the draw served next is the highest level's head unless a lower level's head was passed over for
+    /// [`LEVEL_FORCED_AFTER`], and only the draw served next waits past `wait`.
     ///
     /// # Arguments
     ///
+    /// * `level` - The latency level of what draws, which a budget without turns never reads
     /// * `bytes` - The bytes
     /// * `wait` - How long a draw waits for room anywhere but at the head of a budget in turn
     /// * `given_up` - Whether the draw's caller has given it up, asked between its tries
@@ -274,6 +310,7 @@ impl Budget {
     /// whole budget.
     pub async fn draw_until<G: Fn() -> bool>(
         self: &Arc<Self>,
+        level: LatencyLevel,
         bytes: u64,
         wait: Duration,
         given_up: G,
@@ -295,25 +332,24 @@ impl Budget {
                 glommio::timer::sleep(Duration::from_millis(1)).await;
             }
         };
-        // nobody waiting and room free: drawn at once, as a budget without turns draws
-        if turns.is_empty() {
-            if let Some(permit) = self.take(bytes) {
-                return Ok(permit);
-            }
+        // nobody waiting at its level or above, none forced, and room free: drawn at once, past any lower level's
+        // waiters (F178)
+        if let Some(permit) = self.try_draw(level, bytes) {
+            return Ok(permit);
         }
-        // otherwise it waits its turn, its place left on every way out
+        // otherwise it waits its turn at its level, its place left on every way out
         let started = Instant::now();
-        let turn = turns.enter();
+        let turn = turns.enter(level, started);
         loop {
-            let mine = turn.is_mine();
-            // the head alone draws, so no draw behind it takes the room it waits for
+            let mine = turn.is_mine(Instant::now());
+            // the draw served next alone draws, so no draw behind it takes the room it waits for
             if mine {
                 if let Some(permit) = self.take(bytes) {
                     self.waited.fetch_add(1, Ordering::Relaxed);
                     return Ok(permit);
                 }
             }
-            // the head waits up to its own bound, and a draw behind it up to the draw's
+            // the draw served next waits up to its own bound, and every other up to the draw's, giving its permits back
             let bound = if mine { TURN_WAIT.max(wait) } else { wait };
             if started.elapsed() >= bound || given_up() {
                 drop(turn);
@@ -387,13 +423,21 @@ impl Budget {
     /// How many draws are waiting their turn now, none on a budget without turns (F135)
     #[must_use]
     pub fn waiting(&self) -> usize {
-        self.turns.as_ref().map_or(0, Turns::waiting)
+        self.turns.as_ref().map_or(0, LeveledTurns::waiting)
+    }
+
+    /// How many times a lower level's draw passed over past its bound was served next, none on a budget without turns
+    /// ([F178](../../../docs/src/features/latency-levels-places-and-budget.md))
+    #[must_use]
+    pub fn forced(&self) -> u64 {
+        self.turns.as_ref().map_or(0, LeveledTurns::forced)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Budget, DRAW_WAIT, TURN_WAIT};
+    use crate::shared::levels::LatencyLevel;
     use glommio::LocalExecutorBuilder;
     use std::cell::Cell;
     use std::rc::Rc;
@@ -405,13 +449,13 @@ mod tests {
     #[test]
     fn a_permit_shrunk_gives_back_what_it_no_longer_holds() {
         let budget = Budget::new("a test's budget", 10 << 20);
-        let mut permit = budget.try_draw(8 << 20).expect("fits");
-        assert!(budget.try_draw(4 << 20).is_none());
+        let mut permit = budget.try_draw(LatencyLevel::Bulk, 8 << 20).expect("fits");
+        assert!(budget.try_draw(LatencyLevel::Bulk, 4 << 20).is_none());
         // shrunk to two, six go back, and a draw that found no room finds it
         permit.shrink_to(2 << 20);
         assert_eq!(permit.bytes(), 2 << 20);
         assert_eq!(budget.used(), 2 << 20);
-        let other = budget.try_draw(8 << 20).expect("the room given back");
+        let other = budget.try_draw(LatencyLevel::Bulk, 8 << 20).expect("the room given back");
         // a permit never grows by being asked to keep more
         permit.shrink_to(9 << 20);
         assert_eq!(permit.bytes(), 2 << 20);
@@ -432,7 +476,7 @@ mod tests {
     #[test]
     fn a_permit_split_keeps_the_budgets_use() {
         let budget = Budget::new("a test's budget", 10 << 20);
-        let mut permit = budget.try_draw(6 << 20).expect("fits");
+        let mut permit = budget.try_draw(LatencyLevel::Bulk, 6 << 20).expect("fits");
         // two of the six split off: nothing drawn, nothing given back
         let part = permit.split_off(2 << 20);
         assert_eq!((permit.bytes(), part.bytes()), (4 << 20, 2 << 20));
@@ -453,8 +497,8 @@ mod tests {
     #[test]
     fn a_budget_holds_what_is_drawn_and_no_more() {
         let budget = Budget::new("a test's budget", 10 << 20);
-        let first = budget.try_draw(6 << 20).expect("fits");
-        assert!(budget.try_draw(6 << 20).is_none());
+        let first = budget.try_draw(LatencyLevel::Bulk, 6 << 20).expect("fits");
+        assert!(budget.try_draw(LatencyLevel::Bulk, 6 << 20).is_none());
         assert_eq!(budget.used(), 6 << 20);
         assert_eq!(first.bytes(), 6 << 20);
         drop(first);
@@ -472,17 +516,17 @@ mod tests {
                 let other = Budget::new("another test's budget", 1 << 20);
                 // past the whole budget: at once, never fitting
                 let started = Instant::now();
-                let never = budget.draw(2 << 20, DRAW_WAIT).await.expect_err("drew past the budget");
+                let never = budget.draw(LatencyLevel::Bulk, 2 << 20, DRAW_WAIT).await.expect_err("drew past the budget");
                 assert!(never.never_fits());
                 assert!(started.elapsed() < DRAW_WAIT);
                 // held full: shed after the wait, fitting once room is made
-                let held = budget.try_draw(1 << 20).expect("fits");
+                let held = budget.try_draw(LatencyLevel::Bulk, 1 << 20).expect("fits");
                 let started = Instant::now();
-                let later = budget.draw(1, DRAW_WAIT).await.expect_err("drew past what was free");
+                let later = budget.draw(LatencyLevel::Bulk, 1, DRAW_WAIT).await.expect_err("drew past what was free");
                 assert!(!later.never_fits());
                 assert!(started.elapsed() >= DRAW_WAIT);
                 drop(held);
-                assert!(budget.draw(1, DRAW_WAIT).await.is_ok());
+                assert!(budget.draw(LatencyLevel::Bulk, 1, DRAW_WAIT).await.is_ok());
                 assert_eq!((budget.shed(), other.shed()), (2, 0));
             })
             .expect("an executor")
@@ -500,19 +544,19 @@ mod tests {
             .spawn(|| async move {
                 let budget = Budget::in_turn("a test's budget", 10 << 20);
                 // six of ten mebibytes held, so a draw of six waits
-                let held = budget.try_draw(6 << 20).expect("fits");
+                let held = budget.try_draw(LatencyLevel::Bulk, 6 << 20).expect("fits");
                 let head = {
                     let budget = budget.clone();
-                    glommio::spawn_local(async move { budget.draw(6 << 20, DRAW_WAIT).await })
+                    glommio::spawn_local(async move { budget.draw(LatencyLevel::Bulk, 6 << 20, DRAW_WAIT).await })
                 };
                 // past a draw's bound the head still waits, at the head of the queue
                 glommio::timer::sleep(DRAW_WAIT + Duration::from_millis(100)).await;
                 assert_eq!(budget.waiting(), 1, "the head was shed at a draw's bound");
                 // four mebibytes are free, and a draw that does not wait is refused them
-                assert!(budget.try_draw(1 << 20).is_none(), "a draw that does not wait overtook the head");
+                assert!(budget.try_draw(LatencyLevel::Bulk, 1 << 20).is_none(), "a draw that does not wait overtook the head");
                 // a draw behind the head waits its own bound and is shed, never served first
                 let started = Instant::now();
-                let behind = budget.draw(1 << 20, DRAW_WAIT).await.expect_err("a draw behind the head was served first");
+                let behind = budget.draw(LatencyLevel::Bulk, 1 << 20, DRAW_WAIT).await.expect_err("a draw behind the head was served first");
                 assert!(!behind.never_fits());
                 assert!(started.elapsed() >= DRAW_WAIT && started.elapsed() < TURN_WAIT, "{:?}", started.elapsed());
                 // the room given back, the head is served
@@ -524,7 +568,7 @@ mod tests {
                 let given_up = Rc::new(Cell::new(false));
                 let abandoned = {
                     let (budget, given_up) = (budget.clone(), given_up.clone());
-                    glommio::spawn_local(async move { budget.draw_until(6 << 20, DRAW_WAIT, || given_up.get()).await })
+                    glommio::spawn_local(async move { budget.draw_until(LatencyLevel::Bulk, 6 << 20, DRAW_WAIT, || given_up.get()).await })
                 };
                 glommio::timer::sleep(Duration::from_millis(50)).await;
                 let started = Instant::now();
@@ -534,7 +578,7 @@ mod tests {
                 assert_eq!(budget.waiting(), 0, "a given up head kept its place");
                 // nobody waiting, a draw that fits is drawn at once
                 drop(served);
-                assert!(budget.try_draw(10 << 20).is_some());
+                assert!(budget.try_draw(LatencyLevel::Bulk, 10 << 20).is_some());
             })
             .expect("an executor")
             .join()
@@ -549,20 +593,117 @@ mod tests {
         LocalExecutorBuilder::default()
             .spawn(|| async move {
                 let budget = Budget::new("a test's budget", 10 << 20);
-                let held = budget.try_draw(6 << 20).expect("fits");
+                let held = budget.try_draw(LatencyLevel::Bulk, 6 << 20).expect("fits");
                 let waiting = {
                     let budget = budget.clone();
-                    glommio::spawn_local(async move { budget.draw(6 << 20, DRAW_WAIT).await })
+                    glommio::spawn_local(async move { budget.draw(LatencyLevel::Bulk, 6 << 20, DRAW_WAIT).await })
                 };
                 glommio::timer::sleep(Duration::from_millis(50)).await;
                 // the small draw takes the free room beside the waiting one
-                assert!(budget.try_draw(1 << 20).is_some(), "a budget without turns refused a draw that fits");
+                assert!(budget.try_draw(LatencyLevel::Bulk, 1 << 20).is_some(), "a budget without turns refused a draw that fits");
                 assert_eq!(budget.waiting(), 0);
                 // and the waiting draw is shed at its bound, as before
                 let shed = waiting.await.expect_err("the draw was served with its room held");
                 assert!(!shed.never_fits());
                 assert_eq!((budget.waited(), budget.shed()), (0, 1));
                 drop(held);
+            })
+            .expect("an executor")
+            .join()
+            .expect("the test ran");
+    }
+    /// A budget in turn lets a draw of a higher level take past a lower level's waiting draw, and queues it behind
+    /// one at its level or above; a draw of a lower level is refused while a higher one waits
+    /// ([F178](../../../docs/src/features/latency-levels-places-and-budget.md))
+    #[test]
+    fn a_higher_levels_draw_overtakes_a_waiting_lower_one() {
+        LocalExecutorBuilder::default()
+            .spawn(|| async move {
+                // a bound past the test's run, so the order alone is judged
+                let budget = Budget::in_turn_forced_after("a test's budget", 10 << 20, Duration::from_secs(3600));
+                let held = budget.try_draw(LatencyLevel::Bulk, 6 << 20).expect("fits");
+                // a Bulk draw of six waits for room
+                let bulk = {
+                    let budget = budget.clone();
+                    glommio::spawn_local(async move { budget.draw(LatencyLevel::Bulk, 6 << 20, TURN_WAIT).await })
+                };
+                glommio::timer::sleep(Duration::from_millis(20)).await;
+                assert_eq!(budget.waiting(), 1);
+                // a Bulk draw that does not wait is refused behind it, a Standard one takes past it
+                assert!(budget.try_draw(LatencyLevel::Bulk, 1 << 20).is_none(), "a Bulk draw overtook a Bulk waiter");
+                let standard = budget.try_draw(LatencyLevel::Standard, 1 << 20).expect("a Standard draw was held behind Bulk");
+                // a Standard draw that must wait, seven of ten held, is served ahead of the Bulk one once room is given back
+                let waiting = {
+                    let budget = budget.clone();
+                    glommio::spawn_local(async move { budget.draw(LatencyLevel::Standard, 4 << 20, TURN_WAIT).await })
+                };
+                glommio::timer::sleep(Duration::from_millis(20)).await;
+                assert_eq!(budget.waiting(), 2);
+                // nothing below Critical takes while a Standard draw waits
+                assert!(budget.try_draw(LatencyLevel::Standard, 1).is_none());
+                assert!(budget.try_draw(LatencyLevel::Bulk, 1).is_none());
+                let critical = budget.try_draw(LatencyLevel::Critical, 1).expect("a Critical draw was held behind Standard");
+                drop(critical);
+                // six given back: the Standard draw is served, and the Bulk one still waits for its room, five held
+                drop(held);
+                let served = waiting.await.expect("the Standard draw was served");
+                glommio::timer::sleep(Duration::from_millis(20)).await;
+                assert_eq!(budget.waiting(), 1, "the Bulk draw was served before its room was free");
+                // the rest given back, the Bulk draw is served
+                drop((served, standard));
+                let bulk = bulk.await.expect("the Bulk draw was served once its room was given back");
+                assert_eq!(bulk.bytes(), 6 << 20);
+                assert_eq!((budget.shed(), budget.waiting(), budget.forced()), (0, 0, 0));
+            })
+            .expect("an executor")
+            .join()
+            .expect("the test ran");
+    }
+
+    /// A Bulk draw passed over by a steady run of Standard draws on a full budget is served once it has been passed
+    /// over for its bound, never held behind them until they stop, nor shed (F178)
+    #[test]
+    fn a_bulk_draw_passed_over_by_standard_draws_is_served_after_its_bound() {
+        LocalExecutorBuilder::default()
+            .spawn(|| async move {
+                let budget = Budget::in_turn("a test's budget", 2 << 20);
+                let churn = Duration::from_millis(300);
+                let started = Instant::now();
+                // Standard draws of one mebibyte each held 3 ms, a new one every millisecond for the churn: three at
+                // once wanted of two, so a Standard draw always waits
+                let feeder = {
+                    let budget = budget.clone();
+                    glommio::spawn_local(async move {
+                        let mut draws = Vec::new();
+                        while started.elapsed() < churn {
+                            let budget = budget.clone();
+                            draws.push(glommio::spawn_local(async move {
+                                let permit = budget.draw(LatencyLevel::Standard, 1 << 20, Duration::from_secs(5)).await;
+                                glommio::timer::sleep(Duration::from_millis(3)).await;
+                                permit.is_ok()
+                            }));
+                            glommio::timer::sleep(Duration::from_millis(1)).await;
+                        }
+                        // every Standard draw served in the end
+                        let mut served = 0;
+                        for draw in draws {
+                            served += usize::from(draw.await);
+                        }
+                        served
+                    })
+                };
+                // a Bulk draw once the churn is under way
+                glommio::timer::sleep(Duration::from_millis(20)).await;
+                let asked = Instant::now();
+                let bulk = budget.draw(LatencyLevel::Bulk, 1 << 20, Duration::from_secs(5)).await;
+                let waited = asked.elapsed();
+                assert!(bulk.is_ok(), "the Bulk draw was shed");
+                drop(bulk);
+                // served within a few of its bounds, while the churn still ran, rather than at its end
+                assert!(started.elapsed() < churn, "the Bulk draw waited out the Standard draws: {waited:?}");
+                assert!(budget.forced() >= 1, "the Bulk draw was never forced");
+                feeder.await;
+                assert_eq!(budget.shed(), 0);
             })
             .expect("an executor")
             .join()

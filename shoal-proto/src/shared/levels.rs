@@ -64,6 +64,26 @@ impl LatencyLevel {
     /// Every level a request may name, from the most urgent to the least
     pub const ALL: [LatencyLevel; 3] = [LatencyLevel::Critical, LatencyLevel::Standard, LatencyLevel::Bulk];
 
+    /// Where this level sits in [`LatencyLevel::ALL`], the most urgent first: what a resource kept a level apart
+    /// indexes its levels by ([F178](../../../docs/src/features/latency-levels-places-and-budget.md))
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use shoal_proto::shared::levels::LatencyLevel;
+    ///
+    /// assert_eq!(LatencyLevel::ALL[LatencyLevel::Bulk.index()], LatencyLevel::Bulk);
+    /// ```
+    #[must_use]
+    pub const fn index(self) -> usize {
+        // in the order ALL keeps them
+        match self {
+            LatencyLevel::Critical => 0,
+            LatencyLevel::Standard => 1,
+            LatencyLevel::Bulk => 2,
+        }
+    }
+
     /// The name a file, a command and SHQL spell this level as
     #[must_use]
     pub const fn name(self) -> &'static str {

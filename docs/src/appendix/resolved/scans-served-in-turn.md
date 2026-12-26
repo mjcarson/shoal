@@ -118,6 +118,8 @@ are gone, `shed_turn` is counted no more, and the rows below that held a place f
   scans of one principal on one shard of two places read 15 to 20 resident pages a second where two read about 26,000,
   every place idle but for a page's turn in a quarter second's waits. The queue keeps every place busy.
 - **A page is ranked only once it is queued**, so pages that end while nothing waits pass to whichever page asks first.
+  Since [F178](../../features/latency-levels-places-and-budget.md) it is ranked only among its own latency level's
+  pages, each level keeping places, a queue and a share of its own.
   ~~A scan is waiting only once it was shed, as a principal is (F148's limitation).~~
 - ~~**Not measured on the lab.** M27's exit's run again (`m27-exit-again`) runs the mixed layout's sixteen scans on this
   fix.~~ **Measured on the lab** by [M27's exit again](../../future-work/scans/m27-exit-again.md#the-pages-leg)

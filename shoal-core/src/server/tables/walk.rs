@@ -1163,6 +1163,9 @@ impl WalkRows {
 pub struct PageDraws {
     /// The node's scan budget
     budget: Arc<Budget>,
+    /// The latency level of the page, which its draws wait their turn at
+    /// ([F178](../../../../docs/src/features/latency-levels-places-and-budget.md))
+    level: crate::shared::levels::LatencyLevel,
     /// The bytes drawn for the page so far, admission's included
     drawn: u64,
     /// The bytes the page holds so far, captured and read
@@ -1180,12 +1183,14 @@ impl PageDraws {
     /// # Arguments
     ///
     /// * `budget` - The node's scan budget
+    /// * `level` - The page's latency level, which its draws wait their turn at (F178)
     /// * `drawn` - The bytes drawn for the page already
     /// * `held` - The bytes its capture holds
     #[must_use]
-    pub fn new(budget: Arc<Budget>, drawn: u64, held: u64) -> Self {
+    pub fn new(budget: Arc<Budget>, level: crate::shared::levels::LatencyLevel, drawn: u64, held: u64) -> Self {
         PageDraws {
             budget,
+            level,
             drawn,
             held,
             permits: Vec::new(),
@@ -1204,7 +1209,8 @@ impl PageDraws {
         PageDraws { watch, ..self }
     }
 
-    /// Draw `bytes` from the budget, waiting its turn for room until the page is given up (F135)
+    /// Draw `bytes` from the budget, waiting its turn for room at the page's level until the page is given up (F135,
+    /// F178)
     ///
     /// # Arguments
     ///
@@ -1218,7 +1224,7 @@ impl PageDraws {
         let watch = self.watch.clone();
         let permit = self
             .budget
-            .draw_until(bytes, DRAW_WAIT, || watch.as_ref().is_some_and(|watch| watch.is_abandoned()))
+            .draw_until(self.level, bytes, DRAW_WAIT, || watch.as_ref().is_some_and(|watch| watch.is_abandoned()))
             .await?;
         self.drawn += permit.bytes();
         self.permits.push(permit);
@@ -1292,12 +1298,13 @@ impl PageDraws {
     /// * `more` - The bytes about to be read
     fn try_cover(&mut self, more: u64) -> bool {
         let wanted = self.held.saturating_add(more);
-        // nothing past the whole budget, and nothing a draw waiting its turn wants (F135)
+        // nothing past the whole budget, and nothing a draw waiting its turn at the page's level or above wants (F135,
+        // F178)
         if wanted > self.budget.limit() {
             return false;
         }
         if wanted > self.drawn {
-            let Some(permit) = self.budget.try_draw(wanted - self.drawn) else {
+            let Some(permit) = self.budget.try_draw(self.level, wanted - self.drawn) else {
                 return false;
             };
             self.drawn += permit.bytes();
@@ -7383,7 +7390,7 @@ mod draws_tests {
                 let budget = Budget::new("a test's scan budget", 8 * MIB);
                 // a page that read three records of a mebibyte and a fragment of a quarter, and drew
                 // a record's room ahead with them, as a wave draws a chain with fragments
-                let mut draws = PageDraws::new(budget.clone(), 0, 0);
+                let mut draws = PageDraws::new(budget.clone(), crate::shared::levels::LatencyLevel::Bulk, 0, 0);
                 let reads = 3 * MIB + MIB / 4;
                 draws.cover_ahead(reads, MIB + MIB / 4).await.expect("the budget has room");
                 assert_eq!(budget.used(), 4 * MIB + MIB / 2);
@@ -7414,7 +7421,7 @@ mod draws_tests {
                 assert_eq!(draws.held, 52 * (64 << 10));
                 // a fold whose records need more than the page counts for its reads, as a read that
                 // followed a moved partition, gives back what was counted and never more
-                let mut moved = PageDraws::new(budget.clone(), 0, 0);
+                let mut moved = PageDraws::new(budget.clone(), crate::shared::levels::LatencyLevel::Bulk, 0, 0);
                 moved.cover(MIB).await.expect("the budget has room");
                 let mut room = FoldRoom::new(Some(&mut moved), vec![3 * MIB / 4, 3 * MIB / 4], Vec::new(), MIB);
                 room.passed(0);
@@ -7448,7 +7455,7 @@ mod draws_tests {
                 let budget = Budget::new("a test's scan budget", 16 * MIB);
                 // a page whose steps took four parts, the third a lone row of 4 MiB, and that read two
                 // records, the second a lone row of 2 MiB, with a record's room and a step's ahead
-                let mut draws = PageDraws::new(budget.clone(), 0, 0);
+                let mut draws = PageDraws::new(budget.clone(), crate::shared::levels::LatencyLevel::Bulk, 0, 0);
                 let parts = vec![MIB / 4, MIB / 4, 4 * MIB, MIB / 4];
                 let drawn_parts: u64 = parts.iter().sum();
                 draws.cover(drawn_parts).await.expect("the budget has room");
@@ -7481,7 +7488,7 @@ mod draws_tests {
                 assert_eq!(draws.held, 3 * (MIB / 4) + 4 * MIB + 2 * MIB);
                 assert_eq!(budget.used(), drawn_parts + reads + ahead);
                 // a fold shed part way gives back every part and read it still holds at its end
-                let mut shed = PageDraws::new(budget.clone(), 0, 0);
+                let mut shed = PageDraws::new(budget.clone(), crate::shared::levels::LatencyLevel::Bulk, 0, 0);
                 shed.cover(2 * MIB).await.expect("the budget has room");
                 let mut room = FoldRoom::new(Some(&mut shed), vec![MIB], Vec::new(), MIB);
                 room.parts(vec![MIB / 2, MIB / 2]);
@@ -7565,7 +7572,7 @@ mod draws_tests {
                 let budget = Budget::new("a test's scan budget", 8 * MIB);
                 // a page that read a record of a quarter mebibyte, a small fragment and a lone row's of
                 // 2 MiB, with the least room ahead: a record's and the small fragment's and a step's
-                let mut draws = PageDraws::new(budget.clone(), 0, 0);
+                let mut draws = PageDraws::new(budget.clone(), crate::shared::levels::LatencyLevel::Bulk, 0, 0);
                 let reads = MIB / 4 + (4 << 10) + 2 * MIB;
                 let ahead = MIB / 4 + (4 << 10) + (64 << 10);
                 draws.cover_ahead(reads, ahead).await.expect("the budget has room");
@@ -7586,7 +7593,7 @@ mod draws_tests {
                 assert_eq!(budget.used(), reads + ahead);
                 // a fold whose fragments need more than the page counts for its reads keeps what was
                 // counted and never more
-                let mut moved = PageDraws::new(budget.clone(), 0, 0);
+                let mut moved = PageDraws::new(budget.clone(), crate::shared::levels::LatencyLevel::Bulk, 0, 0);
                 moved.cover(MIB).await.expect("the budget has room");
                 let mut room = FoldRoom::new(Some(&mut moved), Vec::new(), vec![2 * MIB], MIB);
                 room.kept_fragment(0);
@@ -7613,8 +7620,8 @@ mod draws_tests {
             .spawn(|| async move {
                 let budget = Budget::new("a test's scan budget", 4 << 20);
                 // admitted with a megabyte drawn, its capture holding half of it
-                let admitted = budget.try_draw(1 << 20).expect("fits");
-                let mut draws = PageDraws::new(budget.clone(), 1 << 20, 512 << 10);
+                let admitted = budget.try_draw(crate::shared::levels::LatencyLevel::Bulk, 1 << 20).expect("fits");
+                let mut draws = PageDraws::new(budget.clone(), crate::shared::levels::LatencyLevel::Bulk, 1 << 20, 512 << 10);
                 // a read inside what it drew draws nothing more
                 draws.cover(256 << 10).await.expect("inside what was drawn");
                 assert!(draws.permits.is_empty());
@@ -7661,7 +7668,7 @@ mod draws_tests {
         assert_eq!(super::projected_hold(u64::MAX, 1, u64::MAX, u64::MAX, u64::MAX), Some(u64::MAX));
         // a page holding a piece refuses the rest of a projection past the budget, its need the whole
         let budget = Budget::new("a test's scan budget", 2 << 20);
-        let draws = PageDraws::new(budget.clone(), 0, 64 << 10);
+        let draws = PageDraws::new(budget.clone(), crate::shared::levels::LatencyLevel::Bulk, 0, 64 << 10);
         let hold = super::projected_hold(64 << 10, 64 << 10, 2560 << 10, 0, STEP).expect("a ratio");
         let shed = draws.refuse_past(hold - (64 << 10)).expect_err("a page past the budget held it");
         assert!(shed.never_fits());

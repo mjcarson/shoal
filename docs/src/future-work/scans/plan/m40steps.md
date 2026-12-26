@@ -93,13 +93,15 @@ nodes:
       - integration: { text: "A Bulk scan's answers are paced to F147's share of the link, and a Standard connection's beside them are not paced", test: "shoal/tests/scan_link_pace.rs::a_standard_scan_beside_a_bulk_one_is_not_paced", status: met }
   - id: "m40-admission"
     title: "A shard's scan places and its scan budget by level"
+    status: "done"
     needs: ["m40-wire", "I446"]
-    docs: ["../latency-levels.md#places-and-memory"]
+    docs: ["../latency-levels.md#places-and-memory", "../../../features/latency-levels-places-and-budget.md"]
     description:
       why: "A shard's scan places and its budget are one pool, so a Standard scan waits behind Bulk pages for a place."
-      what: "Places are kept by level and served in turn within one, and the budget's draws are served by level, then by arrival."
+      what: "Each latency level keeps scans.pages_in_flight scan places on a shard, with its own place queue, share and drain, so a Standard page never waits behind Bulk pages; the scan budget serves draws by level, then by arrival, a lower level's head passed over for 10 ms served next."
+      details: "Built as F178 (2026-12-26). Decided with the user while planning: each level keeps places of its own (Critical, Standard and Bulk each scans.pages_in_flight, each with its own queue, FairShare and drain), so a shard reads up to three times the pages while every level is busy; and the budget serves draws by level, then by arrival, a lower level's head passed over by higher draws for F174's FORCED_EVERY (10 ms) served next, so Bulk never starves. As built: LevelPlaces in shard/walk.rs, a page taking and giving back its place at its own level (ScanAsk::latency, Scanned::latency), place_next filling each level's places from its own queue, Critical first, a shed naming its level; LeveledTurns in turns.rs, one waiter served next, displaced by a higher level's unless forced, try_draw refused while a draw at its level or above, or a forced one, waits, still one atomic load; every scan-budget draw passing its page's or walk's level (RowsBody::level for rows, listings and ordered pages); the object store's budget has no turns. A node's figures still sum the levels; places per level as a setting, and figures by level, are in todos. No lab A/B was run: a get's path is unchanged and a page adds an index; M40's exit measures it. Its page is docs/src/features/latency-levels-places-and-budget.md (F178)."
     acceptance:
-      - integration: "A Standard scan's page takes a place ahead of every Bulk page waiting for one"
+      - integration: { text: "A Standard scan's page takes a place ahead of every Bulk page waiting for one", test: "shoal/tests/scans.rs::a_standard_scans_page_takes_a_place_ahead_of_every_bulk_page_waiting_for_one", status: met }
   - id: "m40-objects"
     title: "The object store's executors by level"
     needs: ["m40-shard", "m40-device"]

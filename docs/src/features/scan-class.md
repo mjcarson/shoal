@@ -181,7 +181,7 @@ would rebuild the walk ahead of X16's baseline and X17's measurements.
 - **A scan page's copy, group, installs, boundary and leadership are read at its capture**, with
   nothing awaited between them and the capture, never carried from its admission.
 - **A scan page waiting for its capture counts against the scan class**, so the queue is bounded by
-  `scans.pages_in_flight` a shard.
+  `scans.pages_in_flight` a shard, at the page's latency level since [F178](latency-levels-places-and-budget.md).
 - **An empty second inbox costs one length check a message.**
 - **A capture step takes its page's next tablets ahead of their walks only within an encode step's
   bound** ([O174](../appendix/optimizations.md#o174-a-page-takes-one-round-trip-of-its-shards-loop-for-every-tablet-that-holds-anything)):

@@ -858,7 +858,7 @@ mod tests {
     fn a_bodys_range_is_its_bytes_and_holds_its_draw() {
         // a partitions body of whole partitions and one in pieces, holding a draw
         let budget = Budget::new("scan", 1 << 20);
-        let permit = budget.try_draw(4096).expect("the budget has room");
+        let permit = budget.try_draw(crate::shared::levels::LatencyLevel::Bulk, 4096).expect("the budget has room");
         let mut partitions: Vec<WalkedPartition> = one_row_partitions(2_000).0;
         partitions.insert(1, walked(1, &[0..40, 40..90, 90..91]));
         for (at, partition) in partitions.iter_mut().enumerate() {
@@ -868,7 +868,7 @@ mod tests {
         let flat = body.to_aligned();
         let range = body.into_range(None, None);
         // a rows body of chunks of every padding
-        let mut rows = super::super::rows::RowsBody::default();
+        let mut rows = super::super::rows::RowsBody::at(crate::shared::levels::LatencyLevel::Bulk);
         let mut flat_rows = Vec::new();
         for (at, root_len) in [37usize, 16, 1, 100_000, 15, 64].into_iter().enumerate() {
             let head = [at as u8; CHUNK_HEAD_LEN];
@@ -921,7 +921,7 @@ mod tests {
     fn a_body_holds_its_pages_draw_until_dropped() {
         // a page's draw, as a scan's page holds it
         let budget = Budget::new("scan", 1 << 20);
-        let permit = budget.try_draw(4096).expect("the budget has room");
+        let permit = budget.try_draw(crate::shared::levels::LatencyLevel::Bulk, 4096).expect("the budget has room");
         let body = PartitionBody::of(vec![walked(3, &[0..4])], vec![permit]).unwrap();
         assert_eq!((budget.used(), body.drawn()), (4096, 4096));
         // copying it out lets nothing go

@@ -2611,7 +2611,10 @@ pub const ASSUMED_LINK_SPEED: LinkSpeed = LinkSpeed::from_megabits(1_000);
 pub struct Scans {
     /// Whether this node answers a scan's pages at all; its drivers' walks go on either way
     pub enabled: bool,
-    /// How many scan pages one shard reads at once before it sheds another
+    /// How many scan pages one shard reads at once ~~before it sheds another~~ at each latency level before it queues
+    /// another of that level: Critical, Standard and Bulk each read this many of their own, so a shard reads up to three
+    /// times it while every level is busy
+    /// ([F178](../../../docs/src/features/latency-levels-places-and-budget.md))
     pub pages_in_flight: usize,
     /// Retired by m40-link: `networking.link_speed` now, a cap on each link's reading, refused by name
     /// ([F177](../../../docs/src/features/latency-levels-at-a-link.md))
@@ -2677,11 +2680,11 @@ impl Scans {
         self
     }
 
-    /// Set how many scan pages one shard reads at once
+    /// Set how many scan pages one shard reads at once at each latency level (F178)
     ///
     /// # Arguments
     ///
-    /// * `pages` - How many
+    /// * `pages` - How many a level
     #[must_use]
     pub fn pages_in_flight(mut self, pages: usize) -> Self {
         self.pages_in_flight = pages;

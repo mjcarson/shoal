@@ -305,7 +305,8 @@ impl OrderedChunks {
         }
         // drawn before it is made, by what its root and its head will hold in the body, so it is drawn once
         let room = held_bytes(self.root_bytes());
-        let permit = match budget.draw_until(room, DRAW_WAIT, given_up).await {
+        // at its page's level, which the body was made at (F178)
+        let permit = match budget.draw_until(body.level, room, DRAW_WAIT, given_up).await {
             Ok(permit) => permit,
             Err(shed) => {
                 // a shed chunk's entries are let go, as one placed is

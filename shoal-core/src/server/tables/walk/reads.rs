@@ -2158,7 +2158,7 @@ mod tests {
             dropped: 0,
         });
         let mut page = walk
-            .finish(Steps::yielding(), Some(PageDraws::new(budget.clone(), held, held)), Some(PagePace::new(device.clone())))
+            .finish(Steps::yielding(), Some(PageDraws::new(budget.clone(), crate::shared::levels::LatencyLevel::Bulk, held, held)), Some(PagePace::new(device.clone())))
             .await?;
         store.merge(std::mem::take(&mut page.store));
         Ok(page)
@@ -2289,12 +2289,12 @@ mod tests {
             let own = budget.peak();
             // a page that drew exactly that at its admission, on a budget with no room left for anything more
             let full = Budget::new("a test's full scan budget", 64 << 20);
-            let _rest = full.try_draw(64 << 20).expect("fits");
+            let _rest = full.try_draw(crate::shared::levels::LatencyLevel::Bulk, 64 << 20).expect("fits");
             let mut walk = tablet_walk(&map, 0, &[0, 1, 2], 1000);
             walk.hand_kept(WalkKept::default());
             let started = Instant::now();
             let mut page = walk
-                .finish(Steps::yielding(), Some(PageDraws::new(full.clone(), own, 0)), Some(PagePace::new(device.clone())))
+                .finish(Steps::yielding(), Some(PageDraws::new(full.clone(), crate::shared::levels::LatencyLevel::Bulk, own, 0)), Some(PagePace::new(device.clone())))
                 .await
                 .expect("a walk");
             assert_eq!(keys_of(&page, |_| 1), vec![key_in(0, 1), key_in(0, 2), key_in(0, 3)]);
@@ -2351,7 +2351,7 @@ mod tests {
             let (entry, bytes) = record(tablet, at);
             assert!(walked.insert(entry, bytes).is_none());
         }
-        let mut drawn = vec![budget.try_draw(4096).expect("fits")];
+        let mut drawn = vec![budget.try_draw(crate::shared::levels::LatencyLevel::Bulk, 4096).expect("fits")];
         let held = walked.cover_from(&mut drawn, 4096);
         assert_eq!(held, 4096 - 900, "the walk held its store's bytes besides its own");
         assert_eq!(drawn.iter().map(|permit| permit.bytes()).sum::<u64>(), 4096 - 900);
@@ -2371,7 +2371,7 @@ mod tests {
         let mut twice = KeptRecords::default();
         let (entry, bytes) = record(2, 1);
         twice.insert(entry, bytes);
-        let mut more = vec![budget.try_draw(300).expect("fits")];
+        let mut more = vec![budget.try_draw(crate::shared::levels::LatencyLevel::Bulk, 300).expect("fits")];
         twice.cover_from(&mut more, 300);
         assert_eq!(store.merge(twice), 1);
         assert_eq!((store.len(), budget.used()), (1, 4096 - 600));
@@ -2662,7 +2662,7 @@ mod tests {
             let budget = Budget::new("a test's scan budget", 64 << 20);
             let device = Arc::new(TablePace::new(0, 1, 1 << 30, 1 << 30, Duration::from_millis(1_000), 4));
             let page = page_over(true)
-                .finish(Steps::yielding(), Some(PageDraws::new(budget.clone(), 0, 0)), Some(PagePace::new(device.clone())))
+                .finish(Steps::yielding(), Some(PageDraws::new(budget.clone(), crate::shared::levels::LatencyLevel::Bulk, 0, 0)), Some(PagePace::new(device.clone())))
                 .await
                 .expect("a scan's page");
             assert!(page.partitions.is_empty() && page.reads == 0, "the page read {} records", page.reads);
@@ -2702,7 +2702,7 @@ mod tests {
             let budget = Budget::new("a test's scan budget", 8 << 10);
             let device = Arc::new(TablePace::new(0, 1, 1 << 30, 1 << 30, Duration::from_millis(1_000), 4));
             let refused = page_of(&map, 0, u64::MAX, true)
-                .finish(Steps::yielding(), Some(PageDraws::new(budget.clone(), 0, 0)), Some(PagePace::new(device.clone())))
+                .finish(Steps::yielding(), Some(PageDraws::new(budget.clone(), crate::shared::levels::LatencyLevel::Bulk, 0, 0)), Some(PagePace::new(device.clone())))
                 .await
                 .expect_err("a page with no room for its map read was answered");
             assert!(
@@ -2820,7 +2820,7 @@ mod tests {
             let reading = glommio::spawn_local({
                 let (map, budget, device) = (map.clone(), budget.clone(), device.clone());
                 async move {
-                    let draws = PageDraws::new(budget, 0, 0);
+                    let draws = PageDraws::new(budget, crate::shared::levels::LatencyLevel::Bulk, 0, 0);
                     page_of(&map, 0, 1000, true)
                         .finish(Steps::yielding(), Some(draws), Some(PagePace::new(device)))
                         .await
@@ -2933,7 +2933,7 @@ mod tests {
             let buffer = map.read_buffer_len(start, end - start);
             // a scan's page of them, drawn from a budget of its own
             let budget = Budget::new("a test's scan budget", 64 << 20);
-            let draws = PageDraws::new(budget.clone(), 0, 0);
+            let draws = PageDraws::new(budget.clone(), crate::shared::levels::LatencyLevel::Bulk, 0, 0);
             let page = page_of(&map, 0, 1000, true)
                 .finish(Steps::yielding(), Some(draws), None)
                 .await
@@ -2980,7 +2980,7 @@ mod tests {
                 .sum();
             // a scan's page of them
             let budget = Budget::new("a test's scan budget", 64 << 20);
-            let draws = PageDraws::new(budget.clone(), 0, 0);
+            let draws = PageDraws::new(budget.clone(), crate::shared::levels::LatencyLevel::Bulk, 0, 0);
             let page = page_of(&map, 0, 1000, true)
                 .finish(Steps::yielding(), Some(draws), None)
                 .await
@@ -3300,7 +3300,7 @@ mod tests {
             let device = Arc::new(TablePace::new(0, 1, 1 << 30, 1 << 30, Duration::from_millis(1_000), 4));
             let page = count_page_of(&map, 0, VecDeque::new(), 1 << 20, None)
                 .with_entry_rows(one_row_a_record)
-                .finish(Steps::yielding(), Some(PageDraws::new(budget.clone(), 0, 0)), Some(PagePace::new(device.clone())))
+                .finish(Steps::yielding(), Some(PageDraws::new(budget.clone(), crate::shared::levels::LatencyLevel::Bulk, 0, 0)), Some(PagePace::new(device.clone())))
                 .await
                 .expect("a count's page");
             // each counted by its rows alone, and none handed out as a partition (O231)
@@ -3456,7 +3456,7 @@ mod tests {
             };
             let first = count_page_of(&map, 0, VecDeque::new(), 2 * 4096, None)
                 .with_entry_rows(rows_its_slot_keeps)
-                .finish(Steps::yielding(), Some(PageDraws::new(budget.clone(), 0, 0)), Some(PagePace::new(device.clone())))
+                .finish(Steps::yielding(), Some(PageDraws::new(budget.clone(), crate::shared::levels::LatencyLevel::Bulk, 0, 0)), Some(PagePace::new(device.clone())))
                 .await
                 .expect("a count's first page");
             // counted by its rows alone, handed out as no partition (O231)
@@ -3465,7 +3465,7 @@ mod tests {
             // the next page counts 20 whole from its slot, past the page's bytes, cut nowhere and read never
             let second = count_page_of(&map, 20, VecDeque::new(), 2 * 4096, None)
                 .with_entry_rows(rows_its_slot_keeps)
-                .finish(Steps::yielding(), Some(PageDraws::new(budget.clone(), 0, 0)), Some(PagePace::new(device.clone())))
+                .finish(Steps::yielding(), Some(PageDraws::new(budget.clone(), crate::shared::levels::LatencyLevel::Bulk, 0, 0)), Some(PagePace::new(device.clone())))
                 .await
                 .expect("a count's second page");
             assert_eq!((walked(&second), second.counted), (vec![], CountedPartitions { partitions: 1, rows: 30 }));

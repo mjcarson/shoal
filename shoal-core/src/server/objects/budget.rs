@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use super::store::StoreError;
 use crate::server::budget as shared;
+use crate::shared::levels::LatencyLevel;
 
 pub use shared::Permit;
 
@@ -63,7 +64,8 @@ impl Budget {
     /// * `bytes` - The bytes
     #[must_use]
     pub fn try_draw(self: &Arc<Self>, bytes: u64) -> Option<Permit> {
-        self.inner.try_draw(bytes)
+        // a budget without turns, which no level orders (F178)
+        self.inner.try_draw(LatencyLevel::Standard, bytes)
     }
 
     /// Draw bytes, waiting up to a bound for room, then shed by name
@@ -79,7 +81,7 @@ impl Budget {
     pub async fn draw(self: &Arc<Self>, bytes: u64, wait: Duration) -> Result<Permit, StoreError> {
         // a shed as the object store has always answered one, a code a caller retries on
         self.inner
-            .draw(bytes, wait)
+            .draw(LatencyLevel::Standard, bytes, wait)
             .await
             .map_err(|shed| StoreError::Budget {
                 needed: shed.needed,

@@ -801,6 +801,9 @@ pub struct Scanned {
     pub principal: ScanPrincipal,
     /// The scan it was of, whose place goes back with it too (item 446)
     pub scan: Uuid,
+    /// The page's latency level, whose places alone its place goes back to
+    /// ([F178](../../../../docs/src/features/latency-levels-places-and-budget.md))
+    pub latency: LatencyLevel,
     /// The page's task's polls: their own cpu ([F157](../../../../docs/src/features/scan-cpu-by-part.md)),
     /// and those past each bound by the wall with the longest
     /// ([Resolved #375](../../../../docs/src/appendix/resolved/page-hold-was-a-shared-cpu.md))
@@ -1418,7 +1421,8 @@ impl<D: ShoalDatabase> PageTask<D> {
         let mut page = ScanRead {
             table: self.ask.table,
             partitions: Vec::new(),
-            rows_body: (self.ask.body == ScanBody::Rows).then(RowsBody::default),
+            // its chunks drawn at the page's level (F178)
+            rows_body: (self.ask.body == ScanBody::Rows).then(|| RowsBody::at(self.ask.latency)),
             aggregate: (self.ask.body == ScanBody::Aggregate)
                 .then(|| AggregateBody::new(&self.ask.terms, self.count_only)),
             bytes: 0,
@@ -2362,13 +2366,14 @@ impl<D: ShoalDatabase> PageTask<D> {
                 permit.shrink_to(draw);
                 permit
             }
-            _ => match self.budget.try_draw(draw) {
+            // at the page's level, behind draws at its level or above alone (F178)
+            _ => match self.budget.try_draw(self.ask.latency, draw) {
                 Some(permit) => permit,
                 None => {
                     Self::forget_kept(&self.store, &self.kept_dropped);
                     let watch = self.progress.clone();
                     let given_up = || watch.as_deref().is_some_and(PageWatch::is_abandoned);
-                    match self.budget.draw_until(draw, DRAW_WAIT, given_up).await {
+                    match self.budget.draw_until(self.ask.latency, draw, DRAW_WAIT, given_up).await {
                         Ok(permit) => permit,
                         Err(shed) => {
                             return Err(stop(super::walk::scan_refusal(shed, None), ScanEnded::Budget));
@@ -2744,11 +2749,14 @@ where
         // draw was drawn again, or one that has to wait on its floors first, leaves it for the next page
         // waiting, which `handle_scan` places, and comes back as any page does
         // ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
+        // its level's places alone, which a page takes and gives back at its own level (F178)
+        let latency = call.ask.latency;
         let placed = match call.placed.take() {
             None => false,
             Some(mut placed) => {
-                self.walks.placing = self.walks.placing.saturating_sub(1);
-                self.walks.shares.release(&call.principal, call.scan);
+                let places = self.walks.level_mut(latency);
+                places.placing = places.placing.saturating_sub(1);
+                places.shares.release(&call.principal, call.scan);
                 if placed.abandoned {
                     self.walks.count_abandoned(WalkClass::Scan);
                     return Ok(());
@@ -2915,11 +2923,14 @@ where
         // place, each taking a freed place in the order the share ranks them, so no place idles while a
         // page waits for one (O198); ~~it shed the rest, and a freed place was held for the principal
         // (F148) or the scan (item 446) shed longest ago until it asked again~~. A page placed from the
-        // queue takes the place held for it, and one finding a place free with nothing queued takes it
-        if !placed && (self.walks.full(WalkClass::Scan).is_some() || !self.walks.place_queue.is_empty()) {
+        // queue takes the place held for it, and one finding a place free with nothing queued takes it; each level's
+        // places and queue its own, so a page never waits behind a lower level's (F178)
+        if !placed
+            && (self.walks.full(WalkClass::Scan, latency).is_some() || !self.walks.level(latency).place_queue.is_empty())
+        {
             return self.queue_scan(call);
         }
-        self.walks.shares.take(&call.principal, call.scan);
+        self.walks.level_mut(latency).shares.take(&call.principal, call.scan);
         // what its copies' judgment refused, counted once it is admitted, and what the page waited for,
         // the groups its first judgment refused at once among them (Resolved #407); never for a judgment
         // of a page that was queued after it (O198)
@@ -3003,6 +3014,7 @@ where
                         watch,
                         principal,
                         scan,
+                        latency: level,
                         holds,
                         ordered,
                         page,
@@ -3014,13 +3026,13 @@ where
         );
         match spawned {
             Ok(task) => {
-                self.walks.pages += 1;
+                self.walks.level_mut(latency).pages += 1;
                 task.detach();
                 Ok(())
             }
-            // never begun: its principal's place, and its scan's, go back as they were taken
+            // never begun: its principal's place, and its scan's, go back as they were taken, at its level
             Err(error) => {
-                self.walks.shares.release(&call.principal, call.scan);
+                self.walks.level_mut(latency).shares.release(&call.principal, call.scan);
                 Err(WalkRefusal::new(
                     ErrorCode::Internal,
                     format!("the page's reads could not be started: {error}"),
@@ -3244,15 +3256,20 @@ where
     ) -> Result<(), WalkRefusal> {
         // a page its class could neither take now nor queue is shed before it waits, its scan counted
         // waiting; one its class can queue waits, and is queued or placed when it comes back ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
-        if let Some(admits) = self.walks.full(WalkClass::Scan) {
-            let queued = self.walks.place_queue.len();
-            if queued >= self.walks.queue_bound() {
+        // at the page's level, against its level's places and queue alone (F178)
+        let latency = call.ask.latency;
+        if let Some(admits) = self.walks.full(WalkClass::Scan, latency) {
+            let queued = self.walks.level(latency).place_queue.len();
+            if queued >= self.walks.queue_bound(latency) {
                 let now = Instant::now();
-                let since = self.walks.shares.waited_since(&call.principal, call.scan, now).unwrap_or(now);
-                self.walks.shares.shed(&call.principal, call.scan, since, now);
+                let shares = &mut self.walks.level_mut(latency).shares;
+                let since = shares.waited_since(&call.principal, call.scan, now).unwrap_or(now);
+                shares.shed(&call.principal, call.scan, since, now);
                 return Err(WalkRefusal::shed(
                     ErrorCode::Shedding,
-                    format!("this shard is reading {admits} scan pages and holds {queued} more waiting for a place"),
+                    format!(
+                        "this shard is reading {admits} scan pages and holds {queued} more waiting for a place, at {latency}"
+                    ),
                     super::walk::ShedCause::Full,
                 ));
             }
@@ -3377,10 +3394,10 @@ where
                 if let Some(watch) = &call.progress {
                     watch.progressed();
                 }
-                // its first draw again, in its turn, before it takes a place; a shed draw is its host's
-                // to answer and count (#407)
+                // its first draw again, in its turn at its level, before it takes a place; a shed draw is its
+                // host's to answer and count (#407, F178)
                 if let Some(bytes) = first {
-                    match budget.draw_until(bytes, DRAW_WAIT, &gone).await {
+                    match budget.draw_until(call.ask.latency, bytes, DRAW_WAIT, &gone).await {
                         Ok(permit) => call.permit = Some(permit),
                         Err(shed) => waited.refusal = Some(super::walk::scan_refusal(shed, None)),
                     }
@@ -3413,32 +3430,36 @@ where
         // a page that is gone holds no place in the queue
         self.walks.sweep_queue();
         let now = Instant::now();
+        // its level's queue, door and share alone, so it never waits behind a lower level's pages (F178)
+        let latency = call.ask.latency;
+        let admits = self.walks.admits(WalkClass::Scan);
+        let bound = self.walks.queue_bound(latency);
+        let places = self.walks.level_mut(latency);
         // a scan shed for a full queue lately waits from its first shed
-        let since = self.walks.shares.waited_since(&call.principal, call.scan, now).unwrap_or(now);
-        if self.walks.place_queue.len() >= self.walks.queue_bound() {
+        let since = places.shares.waited_since(&call.principal, call.scan, now).unwrap_or(now);
+        if places.place_queue.len() >= bound {
             let arriving = Waiter {
                 principal: &call.principal,
                 scan: call.scan,
                 since,
             };
-            let displaced = self.walks.shares.door(queue_waiters(&self.walks.place_queue), arriving);
+            let displaced = places.shares.door(queue_waiters(&places.place_queue), arriving);
             let Some(at) = displaced else {
                 // ranked behind every page queued: shed, its scan counted waiting from its first shed
-                self.walks.shares.shed(&call.principal, call.scan, since, now);
+                places.shares.shed(&call.principal, call.scan, since, now);
                 return Err(WalkRefusal::shed(
                     ErrorCode::Shedding,
                     format!(
-                        "this shard is reading {} scan pages and holds {} more waiting for a place",
-                        self.walks.admits(WalkClass::Scan),
-                        self.walks.place_queue.len()
+                        "this shard is reading {admits} scan pages and holds {} more waiting for a place, at {latency}",
+                        places.place_queue.len()
                     ),
                     super::walk::ShedCause::Full,
                 ));
             };
             // the page the door ranked last gives its place in the queue up, and is shed by name, its scan
             // counted waiting from when its page was queued
-            if let Some(out) = self.walks.place_queue.remove(at) {
-                self.walks.shares.shed(&out.call.principal, out.call.scan, out.since, now);
+            if let Some(out) = places.place_queue.remove(at) {
+                places.shares.shed(&out.call.principal, out.call.scan, out.since, now);
                 let refusal = WalkRefusal::shed(
                     ErrorCode::Shedding,
                     "this shard's scan queue gave the page's place in it to a page that waited longer, or whose principal or scan holds fewer places",
@@ -3455,14 +3476,15 @@ where
             watch.progressed();
         }
         self.walks.client.queued += 1;
-        self.walks.place_queue.push_back(super::walk::QueuedPage {
+        let queue = &mut self.walks.level_mut(latency).place_queue;
+        queue.push_back(super::walk::QueuedPage {
             call,
             first,
             queued: now,
             since,
         });
-        // the most the queue held at once, which passes four a place only while it drains fast (O220)
-        let held = u64::try_from(self.walks.place_queue.len()).unwrap_or(u64::MAX);
+        // the most a level's queue held at once, which passes four a place only while it drains fast (O220)
+        let held = u64::try_from(queue.len()).unwrap_or(u64::MAX);
         self.walks.client.queue_peak = self.walks.client.queue_peak.max(held);
         Ok(())
     }
@@ -3470,25 +3492,40 @@ where
     /// Give every free place of the scan class to the page waiting for one that the share ranks first,
     /// held for it while a task draws its first draw again off the loop and posts it back, which takes
     /// the place then; pages that are gone are let go of first
-    /// ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
+    /// ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard)).
+    /// Each latency level's free places go to its own queue's pages, Critical's first
+    /// ([F178](../../../../docs/src/features/latency-levels-places-and-budget.md))
     pub(super) fn place_next(&mut self) {
+        for latency in LatencyLevel::ALL {
+            self.place_next_at(latency);
+        }
+    }
+
+    /// Give every free place of a latency level to the page of its queue that the level's share ranks first (O198,
+    /// F178)
+    ///
+    /// # Arguments
+    ///
+    /// * `latency` - The level
+    fn place_next_at(&mut self, latency: LatencyLevel) {
         // most often nothing waits
-        while !self.walks.place_queue.is_empty() && self.walks.full(WalkClass::Scan).is_none() {
+        while !self.walks.level(latency).place_queue.is_empty() && self.walks.full(WalkClass::Scan, latency).is_none() {
             self.walks.sweep_queue();
-            let Some((at, passed)) = self.walks.shares.next(queue_waiters(&self.walks.place_queue)) else {
+            let places = self.walks.level_mut(latency);
+            let Some((at, passed)) = places.shares.next(queue_waiters(&places.place_queue)) else {
                 return;
             };
-            let Some(page) = self.walks.place_queue.remove(at) else {
+            let Some(page) = places.place_queue.remove(at) else {
                 return;
             };
             // one clock read a page placed, which its wait and the queue's drain both take: the time since
             // the last placement counted only if that one left pages waiting ([O220](../../../../docs/src/appendix/optimizations.md#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait))
             let now = Instant::now();
-            let more = !self.walks.place_queue.is_empty();
-            self.walks.drain.placed(now, more);
+            let more = !places.place_queue.is_empty();
+            places.drain.placed(now, more);
             // its place held for it, by its principal and its scan, until it is posted back
-            self.walks.shares.take(&page.call.principal, page.call.scan);
-            self.walks.placing += 1;
+            places.shares.take(&page.call.principal, page.call.scan);
+            places.placing += 1;
             let figures = &mut self.walks.client;
             figures.placed_ahead += u64::from(passed);
             let waited = u64::try_from(now.saturating_duration_since(page.queued).as_micros()).unwrap_or(u64::MAX);
@@ -3510,9 +3547,10 @@ where
                     if let Some(watch) = &call.progress {
                         watch.progressed();
                     }
-                    // its first draw again, in its turn; a shed draw is its host's to answer and count
+                    // its first draw again, in its turn at its level; a shed draw is its host's to answer and count
+                    // (F178)
                     if let Some(bytes) = first {
-                        match budget.draw_until(bytes, DRAW_WAIT, &gone).await {
+                        match budget.draw_until(call.ask.latency, bytes, DRAW_WAIT, &gone).await {
                             Ok(permit) => call.permit = Some(permit),
                             Err(shed) => placed.refusal = Some(super::walk::scan_refusal(shed, None)),
                         }
@@ -3567,7 +3605,8 @@ where
     pub(super) fn handle_scanned(&mut self, scanned: Scanned) {
         // the tablets it captured ahead of their walks and never asked go first, whatever it came to (O174)
         self.walks.drop_ahead(scanned.page);
-        self.walks.pages = self.walks.pages.saturating_sub(1);
+        let places = self.walks.level_mut(scanned.latency);
+        places.pages = places.pages.saturating_sub(1);
         // what its task spent on this shard's cpu, whatever the page came to (F157), and how long its
         // polls held it (item 375)
         self.walks.count_task(&scanned.holds);
@@ -3577,9 +3616,9 @@ where
         }
         // and what it kept and let go unused, whatever it came to (O191)
         self.walks.count_kept_dropped(scanned.kept_dropped);
-        // and its principal's place with it (F148), and its scan's (item 446), which goes to the page
-        // waiting for one that the share ranks first ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard))
-        self.walks.shares.release(&scanned.principal, scanned.scan);
+        // and its principal's place with it (F148), and its scan's (item 446), at its level, which goes to the page
+        // waiting for one that the level's share ranks first ([O198](../../../../docs/src/appendix/optimizations.md#o198-a-page-past-a-shards-scan-places-waits-on-the-shard), F178)
+        self.walks.level_mut(scanned.latency).shares.release(&scanned.principal, scanned.scan);
         self.place_next();
         // a page its waiter gave up answers nobody, its draws dropping with it here (item 355)
         if scanned.watch.as_deref().is_some_and(PageWatch::is_abandoned) {
@@ -4163,15 +4202,17 @@ where
         let body = ask.body;
         let listing = ask.listing;
         let ordered = ask.ordered.is_some();
+        // the level its draws wait their turn at (F178)
+        let level = ask.latency;
         let budget = self.scans.budget.clone();
         let loop_tx = self.shard_local_tx.clone();
         // a page that makes no progress for a whole query deadline is given up
         let patience = self.conf.networking.query_deadline.duration();
         glommio::spawn_local(async move {
-            // its first tablet's draw, in its turn, before it takes a place in the scan class (F118)
+            // its first tablet's draw, in its turn at its level, before it takes a place in the scan class (F118, F178)
             let drawn = {
                 let watch = watch.clone();
-                budget.draw_until(first, DRAW_WAIT, move || watch.is_abandoned()).await
+                budget.draw_until(level, first, DRAW_WAIT, move || watch.is_abandoned()).await
             };
             // none: its client cancelled it or left, and nobody is answered
             let outcome = match drawn {

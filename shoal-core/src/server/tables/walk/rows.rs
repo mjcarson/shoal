@@ -57,6 +57,7 @@ use crate::server::faults::{self, PollPart};
 use crate::server::step_clock::enter_poll_part;
 use crate::server::steps::{Steps, STEP};
 use crate::server::ServerError;
+use crate::shared::levels::LatencyLevel;
 use crate::shared::partitions::{ArchivedPartition, PartitionValidator, PartitionedRow};
 use crate::shared::protocol::scan::{padding_of, ChunkHead, ChunkKind, CHUNK_HEAD_LEN};
 use crate::shared::rearchive::Rearchive;
@@ -78,8 +79,11 @@ pub type Encoding<'a> = futures::future::LocalBoxFuture<'a, Result<Result<(), Sh
 static PADDING: [u8; 16] = [0u8; 16];
 
 /// A page's answer in rows: each chunk's head and root, and what the chunks drew
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct RowsBody {
+    /// The latency level of its page, which its chunks' draws wait their turn at
+    /// ([F178](../../../../../docs/src/features/latency-levels-places-and-budget.md))
+    pub(super) level: LatencyLevel,
     /// Each chunk's head, encoded
     pub(super) heads: Vec<[u8; CHUNK_HEAD_LEN]>,
     /// Each chunk's root, a get's answer of some rows, in room its shard's thread keeps (O230)
@@ -142,6 +146,33 @@ struct Whole {
 }
 
 impl RowsBody {
+    /// An empty answer of a page read at a latency level, whose chunks' draws wait their turn at it
+    /// ([F178](../../../../../docs/src/features/latency-levels-places-and-budget.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The page's latency level
+    #[must_use]
+    pub fn at(level: LatencyLevel) -> Self {
+        // nothing placed, drawn or read yet
+        RowsBody {
+            level,
+            heads: Vec::new(),
+            roots: Vec::new(),
+            len: 0,
+            rows: 0,
+            partitions: 0,
+            last: None,
+            rows_read: 0,
+            partitions_read: 0,
+            last_read: None,
+            drawn: Vec::new(),
+            stepped: 0,
+            whole: Whole::default(),
+            inside: None,
+        }
+    }
+
     /// The body's bytes, heads and padding included: the length an answer declares
     #[must_use]
     pub fn len(&self) -> u64 {
@@ -917,7 +948,7 @@ where
             limit: budget.limit(),
         }));
     }
-    let permit = match budget.draw_until(room, DRAW_WAIT, given_up).await {
+    let permit = match budget.draw_until(body.level, room, DRAW_WAIT, given_up).await {
         Ok(permit) => permit,
         Err(shed) => return Ok(Err(shed)),
     };
@@ -992,7 +1023,7 @@ impl RowsBody {
         let held = held_bytes(chunk.root.len() as u64);
         let mut more = None;
         if held > permit.bytes() {
-            match budget.draw_until(held - permit.bytes(), DRAW_WAIT, given_up).await {
+            match budget.draw_until(self.level, held - permit.bytes(), DRAW_WAIT, given_up).await {
                 Ok(extra) => more = Some(extra),
                 Err(shed) => return Ok(Err(shed)),
             }
@@ -1056,6 +1087,7 @@ mod tests {
     use super::super::kept_roots::KEPT_ROOT_MOST;
     use super::{held_bytes, Chunk, Found, Gathering, KeptRoot, RowsBody};
     use crate::server::budget::Budget;
+    use crate::shared::levels::LatencyLevel;
     use crate::shared::protocol::scan::{padding_of, ChunkKind, CHUNK_HEAD_LEN};
     use crate::shared::responses::{GetRows, RowGroup};
     use rkyv::util::AlignedVec;
@@ -1238,7 +1270,7 @@ mod tests {
     /// * `chunk` - The chunk
     fn place(body: &mut RowsBody, budget: &Arc<Budget>, chunk: Chunk<'_>) {
         // drawn for what it holds, then pushed behind its head
-        let permit = budget.try_draw(held_bytes(chunk.root.len() as u64)).expect("room for the chunk");
+        let permit = budget.try_draw(LatencyLevel::Bulk, held_bytes(chunk.root.len() as u64)).expect("room for the chunk");
         let head = RowsBody::head_of(&chunk).expect("a chunk's head");
         body.push(head, chunk, [permit]);
     }
@@ -1260,7 +1292,7 @@ mod tests {
     /// * `budget` - The budget the chunks are drawn from
     /// * `first` - The groups of the first chunk
     fn three_chunks(budget: &Arc<Budget>, first: &[RowGroup]) -> RowsBody {
-        let mut body = RowsBody::default();
+        let mut body = RowsBody::at(LatencyLevel::Bulk);
         // the tablet's start, every partition before it whole
         body.mark_whole(None);
         place(&mut body, budget, chunk(1000, first, None));
@@ -1305,7 +1337,7 @@ mod tests {
     #[test]
     fn a_cut_its_chunks_draw_cannot_hold_falls_back_to_the_last_whole_mark() {
         let budget = Budget::new("a test's budget", 1 << 20);
-        let mut body = RowsBody::default();
+        let mut body = RowsBody::at(LatencyLevel::Bulk);
         body.mark_whole(None);
         // partition 0 ends at the first chunk's end, which marks the body whole there
         place(&mut body, &budget, chunk(500, &[RowGroup { partition: 0, len: 3 }], Some(0)));

@@ -6928,7 +6928,9 @@ reads its step's small records in a few runs, short of the mebibyte a cost is le
 | **Tradeoff** | State a page held on every shard, each a principal's waiting places bounded as F152's waits are ([Resolved #405](resolved/scan-waits-shared.md)), and a cancel or a connection's end that has to find a queued page. Taken only once a measurement shows the idle places costing a scan's rate |
 | **Benchmark** | More scans than a shard's places, at short pages and at paced ones: `scans_past_a_shards_places_are_served_in_turn` (`shoal/tests/ordered_pages.rs`) timed, and the bench's scans at `--scan-streams` past a shard's `scans.pages_in_flight`. As run: `what_scans_past_a_shards_places_read` (`shoal/tests/ordered_pages.rs`, ignored), one shard of two places, 1 to 16 fresh ordered scans at once, entries and whole rows, resident and after a restart, by `shoal-spike-scan/results/o198/inproc.sh` and `report.py` |
 
-**As built** (2026-12-10). A page that finds its shard's scan class full, or a place free with pages already
+**As built** (2026-12-10). Since [F178](../features/latency-levels-places-and-budget.md) every latency level keeps
+`scans.pages_in_flight` places, a queue, a share and a drain of its own on each shard, so what follows holds within a
+level, and a page never waits behind a lower level's. A page that finds its shard's scan class full, or a place free with pages already
 queued, waits in the shard's place queue (`Walks::place_queue`, ~~four a place, `QUEUED_PER_PLACE`~~ since [O220](#o220-a-page-shed-past-a-shards-place-queue-waits-out-its-clients-shed-wait) as many as it drains in a client's least shed wait, four to 32 a place), its first draw
 given back and its waiter's patience renewed (`Shard::queue_scan`, `shard/scan.rs`). Every freed place, whatever
 freed it, goes before the loop waits again to the queued page `FairShare::next` ranks first: the principal holding
@@ -7450,7 +7452,7 @@ still made fresh, filed as
 | **Tradeoff** | A longer queue holds more pages a shard, each with no draw but its connection's place, and lengthens the wait of the page queued last; a shorter client wait asks more often while the queue is full. As built, the page queued last waits no longer than a client's least shed wait, by the drain measured, and a shard holds at most 32 pages a place, 64 at the default two. A burst that finds a queue measured fast before a slow spell queues at the old figure until its first placements move the mean |
 | **Benchmark** | `what_scans_past_a_shards_places_read` (`shoal/tests/ordered_pages.rs`, ignored) at 16 and past, by `shoal-spike-scan/results/o198/inproc.sh`: the page p99 against two at once's p50, and the door's sheds. As run: 1 to 32 at once, the queue's figures beside each arm, by `shoal-spike-scan/results/o220/inproc.sh` and `report.py` |
 
-**As built** (2026-12-19). A shard's place queue holds as many pages as it drains in a client's least shed wait,
+**As built** (2026-12-19). A shard's place queue, each latency level's since [F178](../features/latency-levels-places-and-budget.md) bounded by its own drain, holds as many pages as it drains in a client's least shed wait,
 `SCAN_SHED_WAIT_LEAST` (2 ms, in `shoal-proto`, which the client's `SHED_WAIT_MIN` now is), never under four a place
 (`QUEUED_PER_PLACE`), all it holds before it has measured anything, nor over 32 a place (`QUEUED_MOST_PER_PLACE`)
 (`Walks::queue_bound`, `QueueDrain::bound_for`, `shard/walk.rs`). How fast it drains is the mean time between pages

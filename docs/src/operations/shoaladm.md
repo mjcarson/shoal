@@ -269,7 +269,7 @@ node's devices and links, under `levels` ([Configuration](../getting-started/con
 
 ```yaml
 scans:
-  pages_in_flight: 3      # scan pages one shard reads at once; 2 unless set
+  pages_in_flight: 3      # scan pages one shard reads at once at each latency level (F178); 2 unless set
   enabled: true           # whether nodes answer scans at all
 levels:
   bulk:
