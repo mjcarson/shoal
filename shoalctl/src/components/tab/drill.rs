@@ -253,7 +253,7 @@ impl Drill {
             Drill::Order => S::parse_ordered(&query).map(drop),
         };
         bound.map_err(|error| format!("SHQL refuses {query}: {}", error.message))?;
-        Ok(Opened { label: table.to_owned(), cursor: query.len(), query, runs: true })
+        Ok(Opened { label: table.to_owned(), given: false, cursor: query.len(), query, runs: true })
     }
 }
 

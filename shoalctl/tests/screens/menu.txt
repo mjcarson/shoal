@@ -1,5 +1,5 @@
 []┌Tabs─┐
-[]│[Black on Blue BOLD] ¯\[Gray]┌ id of row # ─┐[] │
+[]│[Black on Blue BOLD] 🐙[] [Gray]┌ id of row # ─┐[] │
 []└─[Gray]│[White on #5A5A78]Count the rows with this value f c[Gray]│[]─┘
 [DarkGray]┌[DarkGray BOLD] Qu[Gray]│[]Count the table's rows by this field's values [DarkGray] f h[Gray]│[DarkGray]─┐
 [DarkGray]│[White] [Gray]│[]Read the partition with this key [DarkGray] f p[Gray]│[White] [DarkGray]│

@@ -1,5 +1,5 @@
 []┌Tabs─┐
-[]│[BOLD | REVERSED] ¯\_(ツ[] [BOLD | REVERSED])_/¯ [] [BOLD | REVERSED] + [] │
+[]│[BOLD | REVERSED] 🐙[] [BOLD | REVERSED] New query [] [BOLD | REVERSED] + [] │
 []└─┘
 []┌[BOLD] Query []─┐
 []│ │

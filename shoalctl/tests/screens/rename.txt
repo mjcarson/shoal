@@ -1,0 +1,40 @@
+[]┌Tabs─┐
+[]│[Black on Blue BOLD] 🐙[] [Black on Blue BOLD] New query [] [Black on Green BOLD] + [] │
+[]└─┘
+[DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
+[DarkGray]│[White] [DarkGray]│
+[DarkGray]└─┘
+[Cyan]┌ Name this tab ─┐
+[Cyan]│[DarkGray]name: []mine [Cyan]│
+[Cyan]│[DarkGray]enter keeps it, and with no name it is called New query[] [Cyan]│
+[Cyan]└─┘
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Stale[DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Magenta]│
+[Magenta]│[DarkGray]# │ [White]#[DarkGray] │ [White]Alien[DarkGray] │ [White]overview # [DarkGray] │ [White] #[DarkGray] │ [White]It's "on"[DarkGray] │ [White] #[] [Magenta]│
+[Magenta]│[DarkGray]# rows[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]│[] [Magenta]│
+[Magenta]└─┘
+[Magenta]─ [Yellow]enter[DarkGray] keep · [Yellow]esc[DarkGray] leave · [Yellow]f#[DarkGray] keys[Magenta] ─
+[Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

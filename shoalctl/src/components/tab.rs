@@ -76,10 +76,12 @@ mod key_list;
 mod laid;
 mod log_view;
 mod menu;
+mod name;
 mod palette;
 mod preview;
 mod progress;
 mod query_bar;
+mod rename_prompt;
 mod round;
 mod route;
 mod running;
@@ -120,12 +122,14 @@ pub use history_search::HistorySearch;
 pub use key_list::KeyList;
 pub use log_view::LogView;
 pub use menu::Menu;
+pub use name::{NEW_QUERY, OCEAN, OTHERS, TabName, pick};
 pub use palette::{Found, Palette, PaletteAction, PaletteKeys, Reach};
 pub use preview::{PREVIEW_BOUND, Preview, PreviewKeys, Previewed};
 pub use progress::{Cost, LATEST_PAGES, NodeRead, PageLine, PageRead, Progress};
 use route::Routed;
 use statement::{WATCH_EVERY, explains, watches};
 pub use query_bar::{QueryLayout, QueryRow, TabQueryBar, layout_query};
+pub use rename_prompt::RenamePrompt;
 pub use save_prompt::{SaveKeys, SavePrompt};
 pub use saved_list::{SavedKeys, SavedList};
 pub use session_list::{SessionKeys, SessionList};
@@ -150,14 +154,8 @@ pub(crate) use typed::path_typed;
 use typed::{word_after, word_before};
 use undo::{Held, Undo};
 
-/// The label of the tab a UI opens with
-const FIRST_LABEL: &str = "¯\\_(ツ)_/¯";
-
-/// The label of a tab nobody gave one
-const NEW_LABEL: &str = "New Tab";
-
-/// What the label of a tab that holds a copy of another's rows ends with
-const HELD: &str = " (held)";
+/// What a session kept before a tab was named by its query calls a tab that nobody named
+const OLD_LABELS: [&str; 2] = ["¯\\_(ツ)_/¯", "New Tab"];
 
 /// What a resumed tab says where its rows would be
 const NOT_RUN: &str = "not run since this session was resumed: Enter in the query box runs it";
@@ -1358,8 +1356,8 @@ pub struct Tab<S: QuerySupport> {
     pub operations: Option<RunningView>,
     /// The scan this tab shows, when its query was one
     pub scan: ScanView,
-    /// The display label for this tab
-    pub label: String,
+    /// What this tab is called
+    pub name: TabName,
     /// The rows to display, which are drawn in place of `content` while there are any
     pub grid: Option<Grid>,
     /// How rows are shown here, whichever query they are of
@@ -1980,6 +1978,10 @@ impl<S: QuerySupport> Tab<S> {
         let id = Uuid::new_v4();
         let query = query.trim().to_owned();
         self.asked = Some(query.clone());
+        // a file of statements or a `SET` is of no table, and leaves the tab called what it was
+        if let Some(read) = Statement::<S>::parse(&query).ok().and_then(|statement| statement.of()) {
+            self.name.call(read);
+        }
         self.ran.push(history::Event::Started { id, at: history::now(), query: query.clone() });
         self.run = Some(Run { id, query, rows: None, waited: Duration::ZERO });
         // one that was recalled is the newest now, so the one before it is looked for from there
@@ -3474,12 +3476,12 @@ where
         >,
     <S::ResponseKinds as rkyv::Archive>::Archived: std::marker::Send,
 {
-    /// Create a new tab with a generated UUID and the given label
+    /// Create a new tab with a generated UUID, called something until it is named or runs a query
     ///
     /// # Arguments
     ///
-    /// * `label` - The display label for this tab
-    pub fn new<L: Into<String>>(label: L) -> Self {
+    /// * `name` - What it is called
+    pub fn new<L: Into<String>>(name: L) -> Self {
         Self {
             id: Uuid::new_v4(),
             kind: TabKind::Query,
@@ -3488,7 +3490,7 @@ where
             stats: None,
             operations: None,
             scan: ScanView::default(),
-            label: label.into(),
+            name: TabName::new(name.into()),
             grid: None,
             rows_as: RowsAs::default(),
             browser: None,
@@ -3533,7 +3535,7 @@ where
     pub fn held_copy(&self) -> Option<Self> {
         let grid = self.grid.as_ref()?;
         // a copy of a copy is called what the first is
-        let mut held = Tab::new(format!("{}{HELD}", self.label.trim_end_matches(HELD)));
+        let mut held = Tab::new(self.name.held());
         held.grid = Some(grid.held_copy());
         // whether more was to come is as it was, but for a scan that read on, which this does not
         held.held = Some(match self.paging() {
@@ -3553,14 +3555,18 @@ where
     #[must_use]
     pub fn kept(&self) -> KeptTab {
         // a copy of rows is resumed as the statement they answered
-        let label = self.label.trim_end_matches(HELD);
-        // a label nobody gave says nothing of the tab, where the table its query names does
-        let given = (label != FIRST_LABEL && label != NEW_LABEL).then(|| label.to_owned());
+        let label = self.name.unheld();
+        // a name that says nothing of the tab is no description of it, where the table its query names is
+        let called = (!self.name.blank()).then(|| label.to_owned());
         let named = || Some(self.query.as_str()).filter(|query| !query.trim().is_empty()).and_then(named_table::<S>).map(str::to_owned);
         KeptTab {
             kind: self.kind,
             label: label.to_owned(),
-            about: given.or_else(named),
+            given: self.name.given().map(str::to_owned),
+            // of a copy, what the tab it is of is called
+            default: Some(if self.name.given().is_some() { self.name.default_name() } else { label }.to_owned()),
+            emoji: self.name.emoji(),
+            about: called.or_else(named),
             query: self.query.clone(),
             cursor: self.query_cursor,
             rows_as: self.rows_as,
@@ -3573,7 +3579,7 @@ where
     ///
     /// * `kept` - What was kept
     pub fn resume(&mut self, kept: &KeptTab) {
-        self.label.clone_from(&kept.label);
+        self.resume_name(kept);
         self.query.clone_from(&kept.query);
         // a file somebody edited may name a place inside a character
         self.query_cursor = Some(kept.cursor).filter(|at| self.query.is_char_boundary(*at)).unwrap_or(self.query.len());
@@ -3582,6 +3588,31 @@ where
         self.completion.close();
         if self.kind == TabKind::Query && !self.query.trim().is_empty() {
             self.content = NOT_RUN.to_owned();
+        }
+    }
+
+    /// Call this tab what a kept one was called, by the name the user gave or by the one it had without
+    ///
+    /// # Arguments
+    ///
+    /// * `kept` - What was kept of the tab
+    fn resume_name(&mut self, kept: &KeptTab) {
+        let label = kept.label.as_str();
+        if let Some(default) = &kept.default {
+            self.name.call(default.clone());
+            self.name.give(kept.given.as_deref().unwrap_or_default());
+            return;
+        }
+        // a session kept before tabs were named does not say who gave a label, so it is told by what the label is
+        let of_schema = S::table_names().contains(&label) || S::bucket_names().contains(&label);
+        if self.kind != TabKind::Query {
+            // no other kind of tab could be given one
+        } else if OLD_LABELS.contains(&label) {
+            self.name.call(kept.about.clone().unwrap_or_else(|| NEW_QUERY.to_owned()));
+        } else if of_schema {
+            self.name.call(label.to_owned());
+        } else {
+            self.name.give(label);
         }
     }
 
@@ -5254,13 +5285,14 @@ impl TabSelector {
         let mut x = area.x + 1;
         // build each tab span
         for (index, tab) in tabs.tabs.iter().enumerate() {
+            let name = tab.name.shown();
             // add padding around the label, and a spinner while the tab is running something, how what ended there stands until
             // it is shown, or a mark while it watches a query
             let label = match (tab.elapsed(), tab.unseen) {
-                (Some(ran), _) => format!(" {} {} ", running::spinner(ran), tab.label),
-                (None, Some((outcome, _))) => format!(" {} {} ", outcome.mark(), tab.label),
-                (None, None) if tab.watch.is_some() => format!(" ↻ {} ", tab.label),
-                (None, None) => format!(" {} ", tab.label),
+                (Some(ran), _) => format!(" {} {name} ", running::spinner(ran)),
+                (None, Some((outcome, _))) => format!(" {} {name} ", outcome.mark()),
+                (None, None) if tab.watch.is_some() => format!(" ↻ {name} "),
+                (None, None) => format!(" {name} "),
             };
             let label_len = label.width() as u16;
             // track this tab's position
@@ -5313,6 +5345,8 @@ pub struct TabState<S: QuerySupport + Send + Sync> {
     pub(crate) elsewhere: Vec<Uuid>,
     /// The two tabs whose rows are scrolled together, if two are
     pub(crate) paired: Option<[Uuid; 2]>,
+    /// Whether a tab of queries is given an emoji
+    emoji: bool,
     /// The type of queries this Tab can handle
     phantom: PhantomData<S>,
 }
@@ -5339,13 +5373,16 @@ where
     /// Create a default initial tab state
     fn default() -> Self {
         // create a default Tab state
+        let mut first = Tab::new(NEW_QUERY);
+        first.name.wear(Some(pick(&[])));
         TabState {
-            tabs: vec![Tab::new(FIRST_LABEL)],
+            tabs: vec![first],
             active: 0,
             viewport_height: 0,
             viewport_width: 0,
             elsewhere: Vec::new(),
             paired: None,
+            emoji: true,
             phantom: PhantomData,
         }
     }
@@ -5392,10 +5429,49 @@ where
         }
     }
 
+    /// Give no tab an emoji, those open and those to come
+    #[must_use]
+    pub fn without_emoji(mut self) -> Self {
+        self.emoji = false;
+        self.tabs.iter_mut().for_each(|tab| tab.name.wear(None));
+        self
+    }
+
+    /// An emoji for one more tab, which no open one has while any is free, or none where tabs are given none
+    fn next_emoji(&self) -> Option<char> {
+        let used: Vec<char> = self.tabs.iter().filter_map(|tab| tab.name.emoji()).collect();
+        self.emoji.then(|| pick(&used))
+    }
+
+    /// Put what was kept of a tab in the active one, running nothing
+    ///
+    /// # Arguments
+    ///
+    /// * `kept` - What was kept
+    /// * `coming` - The emoji of the tabs still to be resumed, which are left for them
+    pub fn resume(&mut self, kept: &KeptTab, coming: &[char]) {
+        // the emoji of every other tab open here
+        let others = self.tabs.iter().enumerate().filter(|(at, _)| *at != self.active);
+        let mut used: Vec<char> = others.filter_map(|(_, tab)| tab.name.emoji()).collect();
+        // one that a tab open here has already, or that somebody wrote in the file, is not taken from it
+        let free = |emoji: &char| !used.contains(emoji) && (OCEAN.contains(emoji) || OTHERS.contains(emoji));
+        let own = kept.emoji.filter(free);
+        // where it can't have its own back it is given another, and not one that a later tab is to have
+        used.extend(coming);
+        let emoji = (self.emoji && kept.kind == TabKind::Query).then(|| own.unwrap_or_else(|| pick(&used)));
+        let Some(tab) = self.get_active_mut() else { return };
+        tab.resume(kept);
+        if emoji.is_some() {
+            tab.name.wear(emoji);
+        }
+    }
+
     /// Add a new tab and make it active
     pub fn add_tab(&mut self) {
         // add a new generic tab
-        self.tabs.push(Tab::new(NEW_LABEL));
+        let mut tab = Tab::new(NEW_QUERY);
+        tab.name.wear(self.next_emoji());
+        self.tabs.push(tab);
         // set this new tab as active
         self.active = self.tabs.len() - 1;
     }
@@ -5405,7 +5481,9 @@ where
     /// # Arguments
     ///
     /// * `tab` - The tab
-    pub(crate) fn add_beside(&mut self, tab: Tab<S>) {
+    pub(crate) fn add_beside(&mut self, mut tab: Tab<S>) {
+        // it is a tab of its own, whatever it holds a copy of
+        tab.name.wear(self.next_emoji());
         let at = (self.active + 1).min(self.tabs.len());
         self.tabs.insert(at, tab);
     }

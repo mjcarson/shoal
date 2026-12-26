@@ -42,8 +42,10 @@ pub struct SidebarKeys {
 /// The statement an entry is opened with
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Opened {
-    /// The name of the table or the bucket, which its tab is called by
+    /// The name of the table, the bucket or the saved query, which its tab is called by
     pub label: String,
+    /// Whether the user gave that name, so that the tab keeps it whatever is run there next
+    pub given: bool,
     /// The statement
     pub query: String,
     /// Where the cursor goes in it, in bytes
@@ -185,7 +187,7 @@ impl Entry {
             Kind::Table { .. } => format!("SCAN {}", self.name),
             Kind::Bucket => format!("LIST {}", self.name),
         };
-        Opened { label: self.name.to_owned(), cursor: query.len(), query, runs: true }
+        Opened { label: self.name.to_owned(), given: false, cursor: query.len(), query, runs: true }
     }
 
     /// What this entry holds, if the figures say
@@ -434,12 +436,12 @@ impl Sidebar {
                 let places: Vec<String> = places(columns).iter().map(|place| format!("{place} = ")).collect();
                 let head = format!("SCAN {name} UNDER ");
                 let cursor = head.len() + places.first().map_or(0, String::len);
-                Opened { query: format!("{head}{}", places.join(", ")), label: (*name).to_owned(), cursor, runs: false }
+                Opened { query: format!("{head}{}", places.join(", ")), label: (*name).to_owned(), given: false, cursor, runs: false }
             }
             // a projection is of its table, whose rows are cut to it where they are (F181)
             (Kind::Table { projections, .. }, Part::Projection(at)) => {
                 let query = format!("SCAN {} FROM {name}", projections[at]);
-                Opened { label: (*name).to_owned(), cursor: query.len(), query, runs: true }
+                Opened { label: (*name).to_owned(), given: false, cursor: query.len(), query, runs: true }
             }
             _ => entry.opened(),
         })
@@ -460,7 +462,7 @@ impl Sidebar {
         // the nodes count them, and only the total comes back
         let query = format!("SCAN COUNT(*) FROM {name}");
         matches!(kind, Kind::Table { .. })
-            .then(|| Opened { label: (*name).to_owned(), cursor: query.len(), query, runs: true })
+            .then(|| Opened { label: (*name).to_owned(), given: false, cursor: query.len(), query, runs: true })
     }
 
     /// What the foot says of the line under the cursor, which may be wider than the sidebar

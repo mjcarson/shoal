@@ -180,6 +180,24 @@ fn sourced(query: &str) -> Option<Result<PathBuf, ShqlParseError>> {
 }
 
 impl<S: QuerySupport> Statement<S> {
+    /// The name of the table or the bucket this reads or writes, or none for one that is of neither
+    #[must_use]
+    pub fn of(&self) -> Option<String> {
+        Some(match self {
+            Statement::Write(write, _) => write.table().name.clone(),
+            Statement::List(list) => list.bucket_name.to_owned(),
+            Statement::Ordered(ordered) => ordered.table_name.to_owned(),
+            Statement::Scan(scan) => scan.table_name.to_owned(),
+            Statement::Show(show) => show.table_name.to_owned(),
+            Statement::Total(total) => total.table_name.to_owned(),
+            Statement::Get(query) | Statement::Explain { query, .. } => S::query_table_name(query).to_string(),
+            Statement::Import(import) => import.table.clone(),
+            // it is of whatever the statement it runs again is
+            Statement::Watch { statement, .. } => return Self::parse(statement).ok()?.of(),
+            Statement::Source(_) | Statement::Set(_) => return None,
+        })
+    }
+
     /// Parse a statement and bind it to the schema
     ///
     /// # Arguments

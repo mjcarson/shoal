@@ -64,6 +64,17 @@ fn read_age(text: &str) -> Result<Duration, String> {
     seconds.map(Duration::from_secs).ok_or_else(|| format!("`{text}` is no age: write one such as 36h or 30d"))
 }
 
+/// Whether each tab of queries has an emoji beside its name, which it does unless a config says otherwise
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TabEmoji(pub bool);
+
+impl Default for TabEmoji {
+    /// Every tab of queries has one
+    fn default() -> Self {
+        TabEmoji(true)
+    }
+}
+
 /// The settings that can be given for every cluster and for one, each absent where it is not given
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -94,6 +105,8 @@ struct Overrides {
     deadline: Option<String>,
     /// The one member everything is sent to, by its id or its address, or `any`
     node: Option<String>,
+    /// Whether each tab of queries has an emoji beside its name
+    tab_emoji: Option<bool>,
 }
 
 /// The `shoalctl` section of the config file
@@ -129,6 +142,8 @@ struct Section {
     deadline: Option<String>,
     /// The one member everything is sent to, by its id or its address, or `any`
     node: Option<String>,
+    /// Whether each tab of queries has an emoji beside its name
+    tab_emoji: Option<bool>,
     /// What one cluster is given instead, by the cluster's name
     inventories: Option<BTreeMap<String, Option<Overrides>>>,
 }
@@ -164,6 +179,8 @@ pub struct Settings {
     pub reads: Reads,
     /// The one member the session begins pinned to, by its id or its address
     pub node: Option<String>,
+    /// Whether each tab of queries has an emoji beside its name
+    pub tab_emoji: TabEmoji,
     /// Whether an import skips the rows it cannot read, which only an argument says
     pub skip_bad_rows: bool,
 }
@@ -228,6 +245,7 @@ impl SettingsFile {
             copies: section.copies,
             deadline: section.deadline,
             node: section.node,
+            tab_emoji: section.tab_emoji,
         };
         // each layer goes by where it is written, for a refusal to name
         let place = format!("{}: shoalctl", path.display());
@@ -390,6 +408,8 @@ impl Settings {
         };
         // whether a member is there to be pinned to is found once one is connected to
         let node = last(layers, "node", |layer| layer.node.as_deref(), |name| Ok(name.to_owned()))?;
+        // the last layer that says whether tabs have an emoji decides it
+        let tab_emoji = layers.iter().rev().find_map(|(_, layer)| layer.tab_emoji).map(TabEmoji).unwrap_or_default();
         Ok(Self {
             keymap: Keymap::layered(&keys)?,
             access,
@@ -401,6 +421,7 @@ impl Settings {
             reads,
             // any member is none in particular
             node: node.filter(|name| !name.eq_ignore_ascii_case("any")),
+            tab_emoji,
             // no config says this, since a file's bad rows are for whoever imports it to judge
             skip_bad_rows: false,
         })

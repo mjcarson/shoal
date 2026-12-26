@@ -2649,6 +2649,9 @@ cargo test -p shoalctl --test notices
 # `XDG_STATE_HOME` and `XDG_CONFIG_HOME` in a scratch directory: quit and `resume`, `kill -9` and `resume <id>`, and one session opened twice
 cargo test -p shoalctl --lib resume
 cargo test -p shoalctl --test resume
+# a tab's name and emoji (F187): named by each kind of statement, by the user and by a saved query, and clicked beside an emoji. By hand, on a
+# standalone node: `SCAN Movie`, `space ,`, a double click on a tab, then quit and `resume`
+cargo test -p shoalctl --test tab_names
 # the theme (2026-12-24): no file that draws names a colour, and 120 screens held to `shoalctl/tests/screens/`. A look changed on purpose
 # is written anew by the third, its diff read before it is committed; a number, a time and an id are masked in the files
 cargo test -p shoalctl --lib theme

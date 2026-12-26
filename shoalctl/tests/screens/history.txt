@@ -1,5 +1,5 @@
 []┌Tabs─┐
-[]│[Black on Blue BOLD] ¯\_(ツ[Gray]d[Black on Blue BOLD])_/¯ [] [Black on Green BOLD] + [] │
+[]│[Black on Blue BOLD] 🐙[] [Black on Blue BOLD] New query [] [Black on Green BOLD] + [] │
 []└─┘
 [Cyan]┌[Cyan BOLD] Query [Cyan]─┐
 [Cyan]│[DarkGray]SELECT[White] [Cyan]│

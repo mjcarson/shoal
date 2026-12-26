@@ -1,5 +1,5 @@
 []┌Tabs─┐
-[]│[Black on Yellow] … ¯\_(ツ[] [Black on Yellow])_/¯ [] [Black on Blue BOLD] New Tab [] [Black on Green BOLD] + [] │
+[]│[Black on Yellow] … 🐙[] [Black on Yellow] Book [] [Black on Blue BOLD] 🐙[] [Black on Blue BOLD] New query [] [Black on Green BOLD] + [] │
 []└─┘
 [DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
 [DarkGray]│[White] [DarkGray]│
@@ -32,7 +32,7 @@
 [Magenta]│[White] [Magenta]│
 [Magenta]│[White] [Magenta]│
 [Magenta]│[White] [Magenta]│
-[Magenta]│[White] [Yellow]┌ # · ¯\_(ツ[] [Yellow])_/¯ ─┐[Magenta]│
+[Magenta]│[White] [Yellow]┌ # · 🐙[] [Yellow] Book ─┐[Magenta]│
 [Magenta]│[White] [Yellow]│… []SCAN Book [Yellow]│[Magenta]│
 [Magenta]│[White] [Yellow]│ # rows so far, more to read[] [Yellow]│[Magenta]│
 [Magenta]└─[Yellow]└─[DarkGray] space j opens it [Yellow]┘[Magenta]┘

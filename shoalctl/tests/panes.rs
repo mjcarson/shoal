@@ -623,7 +623,7 @@ async fn a_held_copy_is_its_own() {
     assert_eq!((ui.app.tabs.active, ui.app.tabs.tabs.len()), (0, 2));
     assert_eq!(ui.updates().len(), 1);
     assert!(grid(&ui, 1).edits.is_empty());
-    assert!(ui.app.tabs.tabs[1].label.ends_with(" (held)"));
+    assert!(ui.app.tabs.tabs[1].name.plain().ends_with(" (held)"));
     // whose own rows are then others
     answer(&mut ui, rows(8..=9));
     assert_eq!((grid(&ui, 0).rows.len(), grid(&ui, 1).rows.len()), (2, 3));

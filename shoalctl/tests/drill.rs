@@ -247,7 +247,7 @@ fn drawn(app: &mut App<DrillDbClient>, width: u16, height: u16) -> Vec<String> {
 /// * `app` - The UI
 fn active(app: &App<DrillDbClient>) -> (&str, &str) {
     let tab = app.tabs.get_active().expect("there is a tab");
-    (&tab.query, &tab.label)
+    (&tab.query, tab.name.plain())
 }
 
 /// The first tab, which the rows are shown in

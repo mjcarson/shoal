@@ -28,7 +28,7 @@ use uuid::Uuid;
 use crate::AppEvent;
 use crate::clipboard::{Clipboard, CopyAs};
 use crate::components::{
-    CompletionMenu, Cost, DeleteKeys, Drill, ErrorBar, ExportKeys, Folded, FoldedSlot, Found, Grid, HelpOverlay, HistorySearch, Hit, KeyList, ListingState, Menu, Opened, Paging, Palette, PaletteAction, PaletteKeys, Preview, PreviewKeys, PromptKeys, QueryError, Reach, RowsAs, RunningKeys, RunningView, SaveKeys, SavePrompt, SavedKeys, SavedList, SessionKeys, SessionList, ScanRead, Sidebar, SidebarKeys, Sourced, Statement, StatsView, StatusBar, Tab, TabContent, TabKind,
+    CompletionMenu, Cost, DeleteKeys, Drill, ErrorBar, ExportKeys, Folded, FoldedSlot, Found, Grid, HelpOverlay, HistorySearch, Hit, KeyList, ListingState, Menu, NEW_QUERY, Opened, Paging, Palette, PaletteAction, PaletteKeys, Preview, PreviewKeys, PromptKeys, QueryError, Reach, RenamePrompt, RowsAs, RunningKeys, RunningView, SaveKeys, SavePrompt, SavedKeys, SavedList, SessionKeys, SessionList, ScanRead, Sidebar, SidebarKeys, Sourced, Statement, StatsView, StatusBar, Tab, TabContent, TabKind,
     TabQueryBar, TabSelector, TabState, ThemeKeys, ThemeList, UploadKeys, count,
 };
 use crate::guard::{Access, WriteKind};
@@ -44,7 +44,7 @@ use crate::resume::{self, Claimed, Keeper, KeptTab, Layout, Open, Resume, Sessio
 use crate::running;
 use crate::saved::{Files, Kept, Read};
 use crate::session::{Pinned, Session, Set};
-use crate::settings::Settings;
+use crate::settings::{Settings, TabEmoji};
 use crate::tasks;
 use crate::theme::{self, Choice, Depth, Role, Theme, Themes};
 use crate::transfers::{Origin, Transfers};
@@ -134,6 +134,8 @@ enum Over {
     Saved(SavedList),
     /// The name to save a query under
     Save(SavePrompt),
+    /// The name a tab is given
+    Rename(RenamePrompt),
     /// The sessions kept
     Sessions(SessionList),
     /// The themes
@@ -392,11 +394,14 @@ where
     /// * `settings` - The user's other settings
     pub fn with_session(session: Session<S>, settings: Settings) -> Self {
         // the log, the history and the session are opened by whoever opens the UI, as these say
-        let Settings { keymap, access, theme: kept_theme, log_level: _, history: _, sessions: _, reads: _, node: _, skip_bad_rows, clipboard_limit: _ } = settings;
+        let Settings { keymap, access, theme: kept_theme, log_level: _, history: _, sessions: _, reads: _, node: _, skip_bad_rows, clipboard_limit: _, tab_emoji: TabEmoji(emoji) } = settings;
         // create the channel for app events we need to handle
         let (app_tx, app_rx) = kanal::unbounded_async::<AppEvent<S>>();
         // create the initial tab state so we can grab the first tab's UUID
         let mut tabs = TabState::default();
+        if !emoji {
+            tabs = tabs.without_emoji();
+        }
         let first_tab_id = tabs.tabs[0].id;
         // the query box starts focused, so start it off with the completions for an empty query
         tabs.refresh_completions();
@@ -668,6 +673,11 @@ where
                 Action::CloseSave => self.over = None,
                 Action::KeepQuery => self.keep_query(),
                 Action::SwitchWhose => prompt.switch(),
+                _ => return prompt.edit(action),
+            },
+            Some(Over::Rename(prompt)) => match action {
+                Action::CloseRename => self.over = None,
+                Action::KeepName => self.keep_name(),
                 _ => return prompt.edit(action),
             },
             Some(Over::Sessions(list)) => match action {
@@ -951,10 +961,12 @@ where
             self.tabs.tabs.clear();
         }
         let mut opened = Vec::with_capacity(open.tabs.len());
-        for kept in &open.tabs {
+        for (at, kept) in open.tabs.iter().enumerate() {
+            // the emoji of those after it, which none before them may be given
+            let coming: Vec<char> = open.tabs[at + 1..].iter().filter_map(|later| later.emoji).collect();
             // an empty one is only worth its place in the panes
             let empty = kept.kind == TabKind::Query && kept.query.trim().is_empty();
-            opened.push((fresh || !empty).then(|| self.open_kept(kept)));
+            opened.push((fresh || !empty).then(|| self.open_kept(kept, &coming)));
         }
         // a file somebody edited may hold no tab at all
         if self.tabs.tabs.is_empty() {
@@ -981,7 +993,8 @@ where
     /// # Arguments
     ///
     /// * `kept` - What was kept of it
-    fn open_kept(&mut self, kept: &KeptTab) -> Uuid
+    /// * `coming` - The emoji of the tabs to be opened after it
+    fn open_kept(&mut self, kept: &KeptTab, coming: &[char]) -> Uuid
     where
         S: 'static,
     {
@@ -993,9 +1006,8 @@ where
             TabKind::Stats => self.open_stats(),
             TabKind::Running => self.open_running(),
         }
-        let tab = &mut self.tabs.tabs[self.tabs.active];
-        tab.resume(kept);
-        tab.id
+        self.tabs.resume(kept, coming);
+        self.tabs.tabs[self.tabs.active].id
     }
 
     /// Lay the panes out as a session had them, or leave one where its layout does not fit its tabs
@@ -1120,7 +1132,7 @@ where
         if runs && broken.is_some() {
             return;
         }
-        let opened = Opened { label: saved.name.clone(), query: saved.query.clone(), cursor: saved.query.len(), runs };
+        let opened = Opened { label: saved.name.clone(), given: true, query: saved.query.clone(), cursor: saved.query.len(), runs };
         self.open_found(opened);
     }
 
@@ -1222,6 +1234,23 @@ where
             read
         };
         self.on_files(work, move |read| AppEvent::SavedRead { sent, read });
+    }
+
+    /// Ask for a name for the active tab
+    fn rename_tab(&mut self) {
+        if let Some(tab) = self.tabs.get_active() {
+            self.over = Some(Over::Rename(RenamePrompt::new(tab.id, &tab.name)));
+        }
+    }
+
+    /// Give the tab that is being renamed the name typed, or the one it has by itself where none is
+    fn keep_name(&mut self) {
+        let Some(Over::Rename(prompt)) = &self.over else { return };
+        let (id, name) = prompt.typed();
+        if let Some(tab) = self.tabs.tabs.iter_mut().find(|tab| tab.id == id) {
+            tab.name.give(name);
+        }
+        self.over = None;
     }
 
     /// Ask for a name to save what the query box holds under, if it is a query the schema can be asked
@@ -1426,14 +1455,14 @@ where
         grid.editor.is_none()
     }
 
-    /// What a tab is called where it is named away from the tab bar: its place there and its label, which others may have too
+    /// What a tab is called where it is named away from the tab bar: its place there and its name, which others may have too
     ///
     /// # Arguments
     ///
     /// * `tab_id` - The tab
     fn name_of(&self, tab_id: Uuid) -> Option<String> {
         let at = self.tabs.tabs.iter().position(|tab| tab.id == tab_id)?;
-        Some(format!("{} · {}", at + 1, self.tabs.tabs[at].label))
+        Some(format!("{} · {}", at + 1, self.tabs.tabs[at].name.shown()))
     }
 
     /// The active tab, as a transfer started from it names it
@@ -1585,7 +1614,7 @@ where
         // the new pane was given the focus, which stays with the one that was split
         let focused = self.hypertile.focus_pane(self.focused_content_pane);
         debug_assert!(focused.is_ok(), "the pane that was split is still laid out");
-        let held = self.tabs.get_active().and_then(Tab::held_copy).unwrap_or_else(|| Tab::new("New Tab"));
+        let held = self.tabs.get_active().and_then(Tab::held_copy).unwrap_or_else(|| Tab::new(NEW_QUERY));
         self.panes.insert(pane, PaneKind::Content(held.id));
         // it goes beside the tab it is a copy of, and is the one to compare with
         self.tabs.add_beside(held);
@@ -1719,8 +1748,8 @@ where
                 ours.lead();
                 let holds = ours.is_matched() && theirs.is_matched() && pairing.matched.as_ref() == Some(&pagings);
                 if !holds {
-                    let other = (theirs, &pagings.1, follower.label.as_str());
-                    let matched = ours.match_to(&pagings.0, other, &leader.label, pairing.marks);
+                    let other = (theirs, &pagings.1, follower.name.plain());
+                    let matched = ours.match_to(&pagings.0, other, leader.name.plain(), pairing.marks);
                     // a query run since may have answered with rows of something else
                     if let (true, Err(why)) = (pairing.marks, matched) {
                         ours.say(format!("no longer compared: {why}"), true);
@@ -1925,6 +1954,7 @@ where
             Some(Over::History(search)) => return search.type_char(c, &self.history),
             Some(Over::Saved(list)) => return list.type_char(c),
             Some(Over::Save(prompt)) => return prompt.type_char(c),
+            Some(Over::Rename(prompt)) => return prompt.type_char(c),
             Some(Over::Sessions(list)) => return list.type_char(c),
             Some(Over::Themes(list)) => return list.type_char(c),
             Some(Over::Palette(palette)) => return palette.type_char(c),
@@ -1976,6 +2006,7 @@ where
             Some(Over::History(_)) => return vec![Context::HistorySearch],
             Some(Over::Saved(_)) => return vec![Context::Saved],
             Some(Over::Save(_)) => return vec![Context::SaveQuery],
+            Some(Over::Rename(_)) => return vec![Context::RenameTab],
             Some(Over::Sessions(list)) if list.describing() => return vec![Context::DescribeSession],
             Some(Over::Sessions(_)) => return vec![Context::Sessions],
             Some(Over::Themes(_)) => return vec![Context::Themes],
@@ -2311,6 +2342,7 @@ where
                 self.tabs.add_tab();
                 self.sync_focused_pane_tab();
             }
+            Action::RenameTab => self.rename_tab(),
             // open a cluster tab ([F50](../../docs/src/features/cluster-operations.md))
             Action::OpenClusterTab => {
                 self.tabs.add_cluster_tab(self.session.routed(), &self.app_tx);
@@ -2752,7 +2784,12 @@ where
         }
         self.sync_focused_pane_tab();
         let Some(tab) = self.tabs.get_active_mut() else { return };
-        tab.label = opened.label;
+        // a name the user gave the tab before there was anything in it is not taken away
+        match opened.given {
+            true if tab.name.given().is_none() => tab.name.give(&opened.label),
+            true => {}
+            false => tab.name.call(opened.label),
+        }
         tab.query = opened.query;
         tab.query_cursor = opened.cursor;
         self.sidebar_focused = false;
@@ -3237,7 +3274,7 @@ where
     ///
     /// Checks if the click is on an open menu, a tab, the add button, the schema's sidebar, the query box or the rows.
     /// Clicking on the query box or the sidebar focuses it, clicking elsewhere unfocuses it. A second click at the place where
-    /// the first went to a cell edits that cell.
+    /// the first went to a cell edits that cell, and one where it went to a tab names that tab.
     /// Mouse clicks work in any mode.
     ///
     /// # Arguments
@@ -3299,6 +3336,12 @@ where
         if let Some(new) = self.tabs_component.tab_index_at_position(x, y) {
             self.tabs.set_active(new);
             self.sync_focused_pane_tab();
+            // a second click in the same place names it
+            if again {
+                self.perform(Action::RenameTab);
+            } else {
+                self.clicked = Some((at, Instant::now()));
+            }
             return;
         }
         if hung {
@@ -3581,6 +3624,7 @@ where
             keep: self.key_of(Context::SaveQuery, Action::KeepQuery),
             switch: self.key_of(Context::SaveQuery, Action::SwitchWhose),
         };
+        let name = self.key_of(Context::RenameTab, Action::KeepName);
         let sessions = SessionKeys {
             resume: self.key_of(Context::Sessions, Action::ResumeSession),
             describe: self.key_of(Context::Sessions, Action::DescribeSession),
@@ -3599,6 +3643,7 @@ where
             Some(Over::History(search)) => search.draw(frame, chunks[1], &self.history, &self.theme),
             Some(Over::Saved(list)) => list.draw(frame, chunks[1], &saved, &self.theme),
             Some(Over::Save(prompt)) => prompt.draw(frame, chunks[1], &self.files, &save, &self.theme),
+            Some(Over::Rename(prompt)) => prompt.draw(frame, chunks[1], name.as_deref(), &self.theme),
             Some(Over::Sessions(list)) => list.draw(frame, chunks[1], &sessions, &self.theme),
             Some(Over::Themes(list)) => list.draw(frame, chunks[1], &themes, &self.theme),
             Some(Over::Palette(open)) => open.draw(frame, chunks[1], &palette, &self.theme),

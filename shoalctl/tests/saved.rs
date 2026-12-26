@@ -235,7 +235,7 @@ async fn a_read_is_run_where_nothing_is_lost() {
     ui.press(KeyCode::Enter);
     until(&mut ui, "overview 1").await;
     assert_eq!(asked(&ui), [1, 0, 0, 0]);
-    assert_eq!((ui.app.tabs.tabs.len(), tab(&mut ui).label.as_str()), (1, "dune"));
+    assert_eq!((ui.app.tabs.tabs.len(), tab(&mut ui).name.plain()), (1, "dune"));
     assert_eq!(ui.app.history().ran().len(), 1);
     // from the rows, which stay in their tab
     assert!(ui.app.contexts().contains(&Context::Grid));

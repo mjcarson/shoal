@@ -7,7 +7,7 @@ mod films;
 use crossterm::event::{Event, KeyCode};
 use films::{Film, PATIENCE, QUIET, Session, film};
 use shoalctl::app::App;
-use shoalctl::components::{RowsAs, TabKind};
+use shoalctl::components::{OCEAN, RowsAs, TabKind};
 use shoalctl::history::Place;
 use shoalctl::keymap::{Action, Context};
 use shoalctl::resume::{KeptSession, Resume, SessionCap, Sessions, short};
@@ -206,6 +206,81 @@ async fn a_sessions_tabs_are_offered_after_a_restart_and_none_is_run() {
     ui.press(KeyCode::Enter);
     until(&mut ui, "Heat").await;
     assert_eq!(asked(&ui), 1);
+}
+
+/// A tab comes back called what it was, by the user or by its query, with its emoji, and a name given can still be cleared
+#[tokio::test]
+async fn a_tabs_name_and_emoji_come_back() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let sessions = sessions(dir.path());
+    let mut ui = open(&sessions, None).await;
+    // one called by its query, one by the user after its query ran, and one that ran nothing
+    write(&mut ui, &select(1));
+    ui.press(KeyCode::Enter);
+    ui.app.perform(Action::NewTab);
+    write(&mut ui, &select(2));
+    ui.press(KeyCode::Enter);
+    ui.app.tabs.get_active_mut().expect("a tab").name.give("mine");
+    ui.app.perform(Action::NewTab);
+    write(&mut ui, INSERT);
+    let before: Vec<_> = ui.app.tabs.tabs.iter().map(|tab| tab.name.clone()).collect();
+    let names: Vec<_> = before.iter().map(|name| name.plain()).collect();
+    assert_eq!(names, ["Film", "mine", "New query"]);
+    turn(&mut ui).await;
+    let id = ui.app.kept().expect("the session is kept");
+    drop(ui);
+    let mut ui = resumed(&sessions, id).await;
+    let after: Vec<_> = ui.app.tabs.tabs.iter().map(|tab| tab.name.clone()).collect();
+    assert_eq!(after, before);
+    // what it is called without the name is kept too
+    ui.app.tabs.tabs[1].name.give("");
+    assert_eq!(ui.app.tabs.tabs[1].name.plain(), "Film");
+    // added to a UI that has one of its emoji already, that tab is given another, and not one a later tab is to have back
+    drop(ui);
+    let mut ui = Session::over(&films(), films(), true).await;
+    let app = App::new(ui.shoal.clone()).keeping(sessions.clone(), None);
+    ui.reopen(app);
+    let coming = [before[1].emoji().unwrap(), before[2].emoji().unwrap()];
+    // every other ocean animal is in use, so that one picked with no thought for those is one of them
+    let used: Vec<_> = OCEAN.iter().copied().filter(|emoji| !coming.contains(emoji)).collect();
+    for _ in 1..used.len() {
+        ui.app.perform(Action::NewTab);
+    }
+    for (tab, emoji) in ui.app.tabs.tabs.iter_mut().zip(&used) {
+        tab.name.wear(Some(*emoji));
+    }
+    ui.app.perform(Action::OpenSessions);
+    until(&mut ui, "Sessions (1 found").await;
+    ui.press(KeyCode::Enter);
+    until(&mut ui, "not run since").await;
+    let emoji: Vec<_> = ui.app.tabs.tabs.iter().filter_map(|tab| tab.name.emoji()).collect();
+    let all = used.len() + 3;
+    assert_eq!((emoji.len(), emoji.iter().collect::<std::collections::HashSet<_>>().len()), (all, all), "{emoji:?}");
+    assert_eq!(emoji[used.len() + 1..], coming);
+}
+
+/// A session kept before a tab was named by its query is read, a label somebody gave told from one that nobody did
+#[tokio::test]
+async fn a_session_kept_before_names_is_still_read() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let sessions = sessions(dir.path());
+    let id = keep(&sessions, &["SCAN Film", "SCAN Film LIMIT 1", "SCAN Film LIMIT 2", "SCAN Film LIMIT 3"]).await;
+    // as that shoalctl wrote it: a label, and what the tab is about
+    let path = sessions.place().unwrap().join(format!("{id}.json"));
+    let mut kept: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let old = [("¯\\_(ツ)_/¯", Some("Film")), ("New Tab", None), ("Film", Some("Film")), ("dune", Some("dune"))];
+    for (tab, (label, about)) in kept["open"]["tabs"].as_array_mut().expect("its tabs").iter_mut().zip(old) {
+        let tab = tab.as_object_mut().expect("a tab");
+        assert!(["given", "default", "emoji"].iter().all(|key| tab.remove(*key).is_some()), "{tab:?}");
+        tab.insert("label".to_owned(), label.into());
+        tab.insert("about".to_owned(), about.into());
+    }
+    std::fs::write(&path, kept.to_string()).unwrap();
+    let ui = resumed(&sessions, id).await;
+    let names: Vec<_> = ui.app.tabs.tabs.iter().map(|tab| (tab.name.plain(), tab.name.given())).collect();
+    assert_eq!(names, [("Film", None), ("New query", None), ("Film", None), ("dune", Some("dune"))]);
+    // each has an emoji all the same
+    assert!(ui.app.tabs.tabs.iter().all(|tab| tab.name.emoji().is_some()));
 }
 
 /// A session is kept as it changes, so one that ends with no way out is there as it was a moment before

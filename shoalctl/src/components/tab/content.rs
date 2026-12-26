@@ -144,7 +144,7 @@ impl TabContent {
     /// * `tab` - The tab
     /// * `title` - Its title
     fn title_of<S: QuerySupport + Send + Sync>(&self, tab: &Tab<S>, title: String) -> String {
-        if self.named { format!("{} · {title}", tab.label) } else { title }
+        if self.named { format!("{} · {title}", tab.name.shown()) } else { title }
     }
 
     /// Render the content area to the frame

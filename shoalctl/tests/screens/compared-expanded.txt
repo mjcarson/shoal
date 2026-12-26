@@ -1,17 +1,17 @@
 []┌Tabs─┐
-[]│[Black on Blue BOLD] ¯\_(ツ[] [Black on Blue BOLD])_/¯ [] [White on DarkGray] ¯\_(ツ[] [White on DarkGray])_/¯ (held) [] [Black on Green BOLD] + [] │
+[]│[Black on Blue BOLD] 🐙[] [Black on Blue BOLD] New query [] [White on DarkGray] 🐙[Black on Green BOLD] [White on DarkGray] New query (held) [] [Black on Green BOLD] + [] │
 []└─┘
 [DarkGray]┌[DarkGray BOLD] Query [DarkGray]─┐
 [DarkGray]│[White] [DarkGray]│
 [DarkGray]└─┘
-[Magenta]┌¯\_(ツt)_/¯ · Results─┐[DarkGray]┌¯\_(ツ[Magenta]─[DarkGray])_/¯ (held) · Results─┐
+[Magenta]┌🐙e New query · Results─┐[DarkGray]┌🐙[Magenta]─[DarkGray] New query (held) · Results─┐
 [Magenta]│[Cyan BOLD] [] [Cyan]"tags"[]: [ [Magenta]│[DarkGray]│ # │ [Cyan BOLD] id[DarkGray] │ [Cyan BOLD]title[DarkGray] │ [Cyan BOLD]overview [DarkGray] │ [Cyan BOLD]scor[DarkGray]│
 [Magenta]│[Cyan BOLD] [] [Magenta]true[], [Magenta]│[DarkGray]│[Magenta BOLD]+ [DarkGray]# │ [White]#[DarkGray] │ [White]Heat [DarkGray] │ [White]overview # [DarkGray] │ [White] [DarkGray]│
 [Magenta]│[Cyan BOLD] [] [Magenta]null[] [Magenta]│[DarkGray]│[Magenta BOLD] [DarkGray]# │ [White]#[DarkGray] │ [White]Ronin[DarkGray] │ [White]{"cut": "final", "minutes": # "tags"…[DarkGray] │ [White] [DarkGray]│
 [Magenta]│[Cyan BOLD] [] ] [Magenta]│[DarkGray]│[Magenta BOLD]≠ [DarkGray]# │ [Black on Cyan]#[DarkGray] │ [White]Stale[DarkGray] │ [White]overview # [DarkGray] │ [Magenta BOLD] [DarkGray]│
 [Magenta]│[Cyan BOLD] [] } [Magenta]│[DarkGray]│[Magenta BOLD] [DarkGray]# │ [White]#[DarkGray] │ [White]Alien[DarkGray] │ [White]overview # [DarkGray] │ [White] [DarkGray]│
 [Magenta]│[Cyan BOLD]score [] [White]#[DarkGray] u# update[Magenta]│[DarkGray]│[] [DarkGray]│
-[Magenta]│[Cyan BOLD]tagline [] [DarkGray ITALIC]NULL[DarkGray] String? update[Magenta]│[DarkGray]│[Magenta]compared with ¯\_(ツ[] [Magenta])_/¯: # only here, # only there, # differs[DarkGray] · # rows[] [DarkGray]│
+[Magenta]│[Cyan BOLD]tagline [] [DarkGray ITALIC]NULL[DarkGray] String? update[Magenta]│[DarkGray]│[Magenta]compared with New query: # only here, # only there, # differs[DarkGray] · # rows[] [DarkGray]│
 [Magenta]│[Cyan BOLD]runtime [] [White]#[DarkGray] u#[Magenta]│[DarkGray]│[] [DarkGray]│
 [Magenta]│[DarkGray]─ row # ≠ ─[Magenta]│[DarkGray]│[] [DarkGray]│
 [Magenta]│[Black on Cyan]id [] [White]#[DarkGray] u# partition[Magenta]│[DarkGray]│[] [DarkGray]│
@@ -34,7 +34,7 @@
 [Magenta]│[Cyan BOLD]score [] [White]#[DarkGray] u# update[Magenta]│[DarkGray]│[] [DarkGray]│
 [Magenta]│[Cyan BOLD]tagline [] [White]It's "on"[DarkGray] String? update[Magenta]│[DarkGray]│[] [DarkGray]│
 [Magenta]│[Cyan BOLD]runtime [] [White]#[DarkGray] u#[Magenta]│[DarkGray]│[] [DarkGray]│
-[Magenta]│compared with ¯\_(ツ[] [Magenta])_/¯ (held): # only here, # only there, # differs[DarkGray] · # rows[] [Magenta]│[DarkGray]│[] [DarkGray]│
+[Magenta]│compared with New query (held): # only here, # only there, # differs[DarkGray] · # rows[] [Magenta]│[DarkGray]│[] [DarkGray]│
 [Magenta]└─┘[DarkGray]└─┘
 [Magenta]─ [Yellow]v[DarkGray] select · [Yellow]y[DarkGray] copy · [Yellow]m[DarkGray] menu · [Yellow]r[DarkGray] whole row · [Yellow]s[DarkGray] sort · [Yellow]space q[DarkGray] query · [Yellow]?[DarkGray] keys[Magenta] ─
 [Black on Magenta BOLD] NORMAL [DarkGray] # as nobody no TLS schema #

@@ -306,6 +306,7 @@ shoalctl:
     lab:
       accent: yellow               # what a session that can write is marked in
       log_level: debug             # how much of what the client does is logged
+      tab_emoji: false             # no animal beside a tab's name
       history: 0                   # none of the queries run kept on disk, and no session
   theme: gruvbox-dark              # what every cluster is drawn in, one of those built in or of your own
   sessions: {keep: 20, max_age: 30d}   # the newest 20 to resume, none older than a month
@@ -319,6 +320,7 @@ shoalctl:
 | `accent` | The colour a session that can write is marked in: a name such as `yellow`, `#rrggbb`, or an index of the terminal's 256. The [theme](#themes)'s own if absent, magenta in `dark`, and drawn nowhere in a read-only session |
 | `theme` | The [theme](#themes) the UI is drawn in, `dark` if absent: one that is built in, or [one of your own](#a-theme-of-your-own). `--theme` is over it |
 | `log_level` | How much is [logged](#the-log): `off`, `error`, `warn`, `info`, `debug` or `trace`. `info` if absent |
+| `tab_emoji` | Whether a query tab has an [emoji](#tab-names) beside its name, `true` if absent |
 | `clipboard_limit` | The most bytes the terminal is sent to [copy a selection](#copying-to-the-clipboard), 100,000 if absent. `0` copies nothing |
 | `history` | How many of the [queries run](#the-query-history) are kept, the oldest let go of first. 10,000 if absent, and `0` keeps none on disk, nor any session |
 | `sessions.keep`, `sessions.max_age` | How many [sessions](#resuming-a-session) are kept, 100 if absent and none for `0`, and for how long after one changed last: `36h`, `30d`, or as long as there is room if absent. An entry of `inventories` may give either alone |
@@ -444,6 +446,24 @@ With `theme: prod` in the entry of `inventories` for a cluster, that cluster alo
 | `keyword`, `value`, `punctuation` | The words of SHQL in a query, its literals, and its operators, brackets and separators |
 | `unknown` | A word in a query where a field is to be named, that the table has no field of |
 
+## Tab names
+
+Since 2026-12-26 a query tab is named after the table or bucket it last ran a query against ([F187](../features/tab-names.md)). One that ran nothing is `New query`.
+
+- **`Space ,` or a double click on a tab names it yourself**, whatever kind of tab it is. That name stays through every later query. Keeping an empty one goes back
+  to the default, which the prompt names.
+- **A [saved query](#saved-queries)'s name counts as one you gave**, so the tab it opens keeps it until you change it.
+- **A query that is refused, or a write that is only previewed, renames nothing**, nor does a `SET` or a `SOURCE`.
+- **The animal tells tabs of one table apart.** No two open tabs share one while another is free. [`tab_emoji: false`](#settings) turns them off.
+
+While a tab is named:
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Keep the name |
+| `Esc` / `Ctrl-c` | Leave the name as it was |
+| `Left` / `Right` / `Home` / `End` / `Backspace` / `Delete` | Move and delete in it, as in the query box |
+
 ## What a tab is running
 
 Since 2026-12-22 a tab waiting for an answer, an aggregate's total or a scan's page says so in the title of its results,
@@ -483,15 +503,15 @@ The time is drawn again every 100 ms while any tab runs something, and an idle U
 
 ## Notices
 
-Since 2026-12-24 work that ends in a tab no pane shows raises a notice in the bottom right corner, naming the tab by its place and its label
+Since 2026-12-24 work that ends in a tab no pane shows raises a notice in the bottom right corner, naming the tab by its place and its [name](#tab-names)
 ([`Notices`](code:shoalctl/src/notices.rs::Notices)):
 
 ```text
-┌ 1 · New Tab ─────────────────────────────────────────┐
+┌ 1 · 🐟 Movie ────────────────────────────────────────┐
 │✓ SCAN COUNT(*) FROM Movie                            │
 │  150,000 rows in 192ms                               │
 └──────────────────────────────────────────────────────┘
-┌ 2 · New Tab ─────────────────────────────────────────┐
+┌ 2 · 🐢 Movie ────────────────────────────────────────┐
 │… SCAN Movie                                          │
 │  1,000 rows so far, more to read                     │
 └──────────────────────────────────── space j opens it ┘
@@ -678,7 +698,7 @@ shoalctl -i lab.yml resume    # another cluster's; the flags may follow `resume`
 
 - **A session is named by the query that was open last**, and described by its tabs until you say what it is for with `Ctrl-e`. An
   empty description goes back to the one its tabs make. The search is over both.
-- **What comes back** is each tab with its label, its query, the cursor in it and [how its rows were shown](#a-row-shown-whole), the order
+- **What comes back** is each tab with its [name and its emoji](#tab-names), its query, the cursor in it and [how its rows were shown](#a-row-shown-whole), the order
   of the tabs, [the panes](#results-side-by-side) and [the sidebar](#the-schemas-sidebar) with their sizes. A tab says it was not run, and
   `Enter` in its query box runs it. A cluster tab, [the log](#the-log) and [the stats tab](#the-stats-tab) open again and read what they
   show, as they do when they are opened by hand.
@@ -797,6 +817,7 @@ the only file that names a key.
 - while [the saved queries](#saved-queries) are listed: `saved` alone, and while one is given its name: `save_query` alone;
 - while [the sessions](#resuming-a-session) are listed: `sessions` alone, and while one is said what it is for: `describe_session` alone;
 - while [the themes](#themes) are listed: `themes` alone;
+- while [a tab is named](#tab-names): `rename_tab` alone;
 - while [the palette](#the-palette) is open: `palette` alone;
 - while [every key is listed](#the-keys-that-work-where-the-cursor-is): `keys` alone, over any of these;
 - while [the menu of a cell](#the-menu-of-a-cell) is open: `menu` alone;
@@ -876,6 +897,7 @@ Outside the query box:
 | `Space w` | `Space w` | Clear the query box |
 | `Space t` | `Space t` | Open a new tab |
 | `Space p` | `Space p` | Close the tab |
+| `Space ,` | `Space ,` | [Name the tab](#tab-names) |
 | `Space c` | `Space c` | Open a cluster tab ([below](#the-cluster-tab)) |
 | `Space l` | `Space l` | Go to [the log](#the-log), opening its tab if there is none |
 | `Space s` | `Space S` | Go to [the cluster's figures](#the-stats-tab), opening their tab if there is none. In plain, `Space s` sorts a bucket or [an answer's rows](#sorting-the-rows-loaded) |
@@ -1116,6 +1138,7 @@ what is under it. Since 2026-12-24 an answer's rows take it too ([`Grid::hit`](c
   told by the place and not the cell, since the first may scroll a cut column into view under the pointer.
 - **A column you drag keeps its width**, whatever values come after, from 3 up to what the pane has room for. That is past the 40 a
   column is given by itself. A new query's columns start over.
+- **A double click on a tab [names it](#tab-names)**, since 2026-12-26.
 - **A click on a [notice](#notices) goes to its tab**, unless a menu or an open list is over it.
 - **What is drawn over the rows takes the click**: a preview, a form, an export's path, or an open list, which a click outside the box closes.
 
@@ -2136,7 +2159,7 @@ it again, then compare ([`Matched`](code:shoalctl/src/components/tab/compare.rs:
 │compared with Film (held): 1 only here, 1 only there, 1 differs · 3 rows
 ```
 
-- **A split holds a copy of the rows as they are**, in a tab of its own labelled `(held)`, and the keys stay where they were
+- **A split holds a copy of the rows as they are**, in a tab of its own named after the first and `(held)`, and the keys stay where they were
   ([`Tab::held_copy`](code:shoalctl/src/components/tab.rs::Tab::held_copy)). It has no edit staged in the first, and a scan goes on in the first alone:
   the copy's line says that there was more to read. A query run in it makes it a tab like any other. With no rows to hold, the new pane has an empty tab.
 - **There may be any number of panes**, each split again either way until a half would have under 24 columns or 7 lines. Moving to the next tab goes past
@@ -2497,7 +2520,7 @@ The keys are the same in both presets. A click goes to a line, and the wheel mov
 - **A declared order's scan is written and not run**, since it needs a value for each field that places a partition:
   `SCAN Reading UNDER sensor = `, the cursor where the first goes.
 - **It opens in a tab of its own**, named after the table or the bucket, unless nothing was typed or run in the active one yet.
-  So no rows, staged edits or running query are lost to it. The tab keeps that name whatever is run in it next.
+  So no rows, staged edits or running query are lost to it. ~~The tab keeps that name whatever is run in it next.~~ Since 2026-12-26 the next query run in it [names it](#tab-names).
 - **The filter looks in the names** of tables, buckets, columns and projections, in any case. What is found by its own name
   comes first, and a table found by a name under it shows only the lines found, unless it was unfolded.
 
