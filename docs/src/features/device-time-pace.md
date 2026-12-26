@@ -22,7 +22,8 @@ step.
 ## What it does
 
 **A share of each device's busy time.** Every device's pace (`TablePace`) holds the busy time a
-second that its node's scans may take of it together (`scans.device_time`, 75 ms unless set). It
+second that its node's scans may take of it together (~~`scans.device_time`~~ `levels.bulk.device_time` since
+[F175](latency-levels-at-a-device.md), 75 ms unless set; on a solid state device Bulk's floor while its gate is shut). It
 holds a tenth of that at once. A scan's read takes its device time from the share before it is
 issued, at what a byte of the device costs. On the lab's devices that is about 32 MiB a second of a
 970 EVO, 115 MiB of the Optane (which ~~the byte ceiling holds to 100~~ a solid state device's byte ceiling of 256
@@ -53,11 +54,11 @@ rotational disk's every read teaches, after any idle. A node's figures count the
 taught (`ScanFigures::wake_reads`, `wake_reads_taught`).
 
 **A bound on a device's scan reads in flight.** Every scan read holds a place among its device's
-(`scans.device_reads`, ~~four~~ sixteen unless set since [O146](../appendix/optimizations.md#o146-four-scan-reads-a-device-held-a-scan-alone-to-two-thirds-of-its-rate)) from before it is issued until its last byte is read
+(~~`scans.device_reads`~~ `levels.bulk.depth` since F175, ~~four~~ sixteen unless set since [O146](../appendix/optimizations.md#o146-four-scan-reads-a-device-held-a-scan-alone-to-two-thirds-of-its-rate)) from before it is issued until its last byte is read
 (`TablePace::read`, the `ScanRead` guard). That covers the reader's runs and chains, the merge's
 reads alone, and a fold's archive read. Since [O155](../appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold) the bound is never under four
 (`SCAN_DEVICE_READS_FLOOR`): a number named under it is raised to four at the node's start, and the
-node says so once (`Scans::settle_device_reads`). A read with no room looks again every quarter of a
+node says so once (~~`Scans::settle_device_reads`~~ `BulkLevel::settle_depth` since F175). A read with no room looks again every quarter of a
 millisecond. ~~A run's place covers its archive's open and release too.~~ Since
 [item 346](../appendix/resolved/paced-reads-alone.md) a run's place covers its read alone.
 
@@ -177,7 +178,8 @@ both new settings through to every node's file as written
   what each device costs a byte, at the runs a scan reads. ~~Still rejected~~ Since
   [O208](../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device) the
   ceiling's default follows what the kernel says of the disk, measured beside the cell on the lab, and the operator
-  sets nothing; a ceiling named in `scans.ceiling` is still every device's.
+  sets nothing; ~~a ceiling named in `scans.ceiling` is still every device's~~ since
+  [F175](latency-levels-at-a-device.md) only a rotational device has a ceiling, `levels.bulk.disk.ceiling`.
 - **The device's own busy time from `/proc/diskstats`**: it counts every reader, the WAL's flushes
   and every get, so a scan would be charged for its foreground's time. It also needs a path to name
   a block device.
@@ -274,7 +276,7 @@ both new settings through to every node's file as written
   still charged, placed and counted busy. A rotational disk's every read teaches
   ([Resolved #467](../appendix/resolved/scan-cost-taught-by-device-wakes.md),
   [#488](../appendix/resolved/scan-cost-unlearned-past-a-wake.md)).
-- **At most `scans.device_reads` scan reads are in flight on a device**, and the device is busy for
+- **At most ~~`scans.device_reads`~~ `levels.bulk.depth` scan reads are in flight on a device**, and the device is busy for
   the scans while any one is.
 - **A node's scans are never held to fewer than four reads in flight a device**
   (`SCAN_DEVICE_READS_FLOOR`, [O155](../appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold)): a number named under it is raised before any shard
@@ -344,8 +346,8 @@ their noise.
 | `a_paced_pages_reads_go_to_their_device_together` (`shoal-core/src/server/tables/walk/reads.rs`) | [Item 346](../appendix/resolved/paced-reads-alone.md)'s row: a page its share holds back from its first read sends its eight reads as two groups of four in flight together. Paced one at a time, the most ever in flight is one |
 | `a_paced_read_asks_its_device_once_a_wait` (same) | O143's waits cut: a read its buckets hold asks once, and a waiting one asks again only once it is due |
 | `a_page_waits_for_its_trickle_while_a_read_is_in_flight`, `a_devices_pace_is_shared_by_its_shards` (same) | F119's rows on the chunked take: the trickle bounds a busy device's reads, and a read past its burst is taken a chunk at a time |
-| `a_scans_share_of_a_device_is_read_as_a_time_and_refused_where_it_reads_nothing` (`shoal-core/src/server/conf.rs`) | The defaults, and a share read as a duration. A share of nothing, a share of more than a second a second, and no read in flight are each refused by name |
-| `a_scans_reads_on_a_device_are_raised_to_their_floor` (same, O155) | One to three reads in flight a device settle at four, four and more as named, none is still refused by the check, and a node that answers no scan keeps what it names. Without the floor, two stays two |
+| ~~`a_scans_share_of_a_device_is_read_as_a_time_and_refused_where_it_reads_nothing`~~ `a_bulk_floor_of_a_device_is_read_as_a_time_and_refused_where_it_reads_nothing` since [F175](latency-levels-at-a-device.md) (`shoal-core/src/server/conf.rs`) | The defaults, and a share read as a duration. A share of nothing, a share of more than a second a second, and no read in flight are each refused by name |
+| ~~`a_scans_reads_on_a_device_are_raised_to_their_floor`~~ `a_bulk_depth_on_a_device_is_raised_to_its_floor` since F175 (same, O155) | One to three reads in flight a device settle at four, four and more as named, none is still refused by the check, and a node that answers no scan keeps what it names. Without the floor, two stays two |
 | `a_scan_reads_only_in_idle_time_or_its_trickle` (`shoal/tests/scan_admission.rs`) | F119's row: beside a foreground read held in flight, a whole scan reads on its trickle alone, no faster than it |
 | `a_scans_buffers_are_drawn_from_its_budget_and_shed_past_it` (same) | F118's row, kept |
 | `a_scan_never_causes_a_resident_eviction` (`shoal/tests/scan_encodes.rs`) | W7's row: with the node's memory set 24 MiB above the process, a full scan of a 48 MiB archived table begins no eviction pass by the process's memory. With the memory set below the process, it counts them |

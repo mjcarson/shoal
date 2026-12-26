@@ -1800,7 +1800,7 @@ cargo test -p shoal-core --lib -- a_large_take_is_never_starved_by_smaller_ones 
 cargo test -p shoal-core --lib a_device_counts_the_reads_and_takes_that_waited_for_it
 # and never fewer than four scan reads in flight a device: a number named under it is raised at a node's start with one
 # warning, since at two a 970 EVO's share charged each read its whole latency and bought the foreground nothing (O155)
-cargo test -p shoal-core --lib a_scans_reads_on_a_device_are_raised_to_their_floor
+cargo test -p shoal-core --lib a_bulk_depth_on_a_device_is_raised_to_its_floor   # a_scans_reads_on_a_device_are_raised_to_their_floor before F175
 cargo test -p shoal --test scan_admission an_abandoned_page_reads_nothing_and_frees_its_slot
 cargo test -p shoal --test scan_admission -- a_scan_reads_only_in_idle_time_or_its_trickle a_scans_buffers_are_drawn
 cargo test -p shoal --test scan_encodes a_scan_never_causes_a_resident_eviction
@@ -2987,6 +2987,17 @@ SHOAL_TEST_EXCLUDE_CORES=0-7 SHOAL_LEVELS_DIR=/optane/shoal-target/m40/levels \
     LEVELS_OUT=../shoal-benchmarks/shoal-spike-scan/results/m40/levels.jsonl \
     taskset -c 12-14 <that binary> levels_timing --ignored --nocapture --test-threads 1
 python3 -I shoal-spike-scan/results/m40/levels-report.py > shoal-spike-scan/results/m40/levels-report.md
+# m40-device (F175, 2026-12-26): a device's gate by level. Every I/O counted at its level (a WAL batch's at Standard),
+# the gate held shut by a Standard read and open a hold after, a Standard scan read never held, a root's media over the
+# probe, the old scans.* pace keys refused by name (null included); then a Bulk scan alone on a solid state root, open and
+# unpaced, and beside a get held by hold_partition_reads, shut; a rotational root keeping today's ceiling and trickle;
+# and a node refusing each old key at its start. A test of a device's pace names its pages Bulk (ordered pages are
+# Standard and never held) and its roots `media: rotational` where a ceiling or a share binds alone (utils::with_media)
+reef test -p shoal-core --lib -- scans:: wal::tests::a_wal_batch_is_standard_io_on_its_device conf::
+reef test -p shoal --test scan_admission --test ordered_pages
+SHOAL_TEST_ROTATIONAL=1 reef test -p shoal --test scan_admission --test ordered_pages --test tablet_walk
+reef test -p shoaladm --lib -- render form
+reef test -p shoal-bench --test deploy_render
 ```
 
 ## 13. Other stores' S3 endpoints and the store comparison

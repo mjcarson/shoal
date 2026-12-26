@@ -67,7 +67,7 @@ use super::{
 use crate::server::budget::{Permit, Shed};
 use crate::server::errors::ShoalError;
 use crate::server::faults;
-use crate::server::scans::{PageWatch, PagePace};
+use crate::server::scans::{PagePace, PageWatch, ReadAt};
 use crate::server::step_clock::{CountedCpu, PollClock, PollTime};
 use crate::shared::protocol::stats::PollHolds;
 use crate::server::tables::partitions::RecordBytes;
@@ -1001,7 +1001,11 @@ impl PendingWalk {
         // a wave holds at most what its device gives its scans in a second, so a page its device
         // holds back reads no further ahead than it can hand out soon (F128), counted in the bytes its
         // reads take of the device, as its pace charges them (item 449)
-        let second = pace.as_deref().map(|pace| pace.device().second_bytes());
+        // a Standard or Critical page's are never held, so no second of its device's bounds its wave (F175)
+        let second = pace
+            .as_deref()
+            .filter(|pace| pace.read_at().gives_way())
+            .map(|pace| pace.device().second_bytes());
         let alignment = map.read_alignment();
         let (mut planned, mut planned_bytes) = (0usize, 0u64);
         // whether the walk's own view ended in this wave, which is when it may read on, and whether it
@@ -1548,6 +1552,8 @@ async fn read_wave(
     // anything still waits for the page, which its reads' waits look at (item 355)
     let device = pace.as_ref().map(|pace| pace.device().clone());
     let watch = pace.as_ref().and_then(PagePace::watch);
+    // and the page's level, so only a Bulk page's reads take places among them (F175)
+    let at = pace.as_ref().map_or(ReadAt::bulk(0), PagePace::read_at);
     // and the whole blocks of the map's alignment each read takes of the device (item 449)
     let alignment = map.read_alignment();
     // the reads paced a group at a time in the order they are issued, so the page's credit carries
@@ -1578,7 +1584,7 @@ async fn read_wave(
     // at most READS_IN_FLIGHT read at once, each holding its place among its device's scan reads
     // in flight while it reads, and answered as soon as it is read
     paced
-        .map(|next| read_one(map.clone(), entries.clone(), next, figures.clone(), device.clone(), watch.clone()))
+        .map(|next| read_one(map.clone(), entries.clone(), next, figures.clone(), device.clone(), watch.clone(), at))
         .buffer_unordered(READS_IN_FLIGHT)
         .for_each(|answer| {
             // a page that ended takes no more answers, and cancels its reader as it drops
@@ -1639,6 +1645,8 @@ fn group_of(
 ///   for a page its node does not pace
 /// * `watch` - Whether anything still waits for the page, none for a page nothing waits on with a
 ///   deadline (item 355)
+/// * `at` - The page's level and the shard it is read on: only a Bulk page's read takes a place, a
+///   higher one's counted as its device's I/O instead ([F175](../../../../../docs/src/features/latency-levels-at-a-device.md))
 async fn read_one(
     map: Arc<ArchiveMap>,
     entries: Rc<[ArchiveEntry]>,
@@ -1646,6 +1654,7 @@ async fn read_one(
     figures: Rc<ReaderFigures>,
     device: Option<Arc<crate::server::scans::TablePace>>,
     watch: Option<Arc<PageWatch>>,
+    at: ReadAt,
 ) -> Answer {
     // a test may lengthen its reader's poll at each read it issues (item 375), and hold a page's
     // reads once they are drawn and paced
@@ -1675,7 +1684,7 @@ async fn read_one(
                 // are no part of it (F128, item 346); none for a page given up while it waited,
                 // which reads nothing (item 355)
                 let place = match &device {
-                    Some(device) => match device.read(bytes, watch.as_deref()).await {
+                    Some(device) => match device.read_at(bytes, watch.as_deref(), at).await {
                         Some(place) => Some(place),
                         None => {
                             archive.release().await?;
@@ -1737,7 +1746,7 @@ async fn read_one(
                 .issued
                 .set(figures.issued.get() + (1 + chain.pieces.len() + chain.fragments.len()) as u64);
             let _place = match &device {
-                Some(device) => match device.read(bytes, watch.as_deref()).await {
+                Some(device) => match device.read_at(bytes, watch.as_deref(), at).await {
                     Some(place) => Some(place),
                     // a page given up while it waited reads nothing, and its merge ends on this
                     // answer, the page counted as given up whatever it came to (item 355)

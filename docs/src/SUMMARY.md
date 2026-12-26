@@ -239,6 +239,7 @@
   - [F172. A scrub's figures say what its passes passed over](features/scrub-shortfall.md)
   - [F173. A request's latency level on the wire and in the client](features/latency-levels-on-the-wire.md)
   - [F174. A shard's loop and its tasks by level](features/latency-levels-in-the-shard.md)
+  - [F175. A device's gate by level](features/latency-levels-at-a-device.md)
 
 # Direction
 

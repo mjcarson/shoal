@@ -238,7 +238,7 @@ impl QueryMetadata {
 /// # Arguments
 ///
 /// * `page` - The page
-fn page_kind(page: &ScanPage) -> RequestKind {
+pub(crate) fn page_kind(page: &ScanPage) -> RequestKind {
     // its target first, then what its answer is
     match (page.kind, page.body) {
         (ScanTarget::Listing, _) => RequestKind::Listing,

@@ -713,15 +713,18 @@ has fired, so a merge holds a write behind it for a goal and an item, never for 
 Medium's 100 ms goal made no such step real ([Compaction](../storage/compaction.md#a-merge-gives-its-shard-up-between-items)).
 
 **Scan pace** — One device's pace for the scans of the tables whose archives are on it, shared by
-every shard on it ([F119](../features/scan-pacing.md)): a *ceiling*, `scans.ceiling` where named and
+every shard on it ([F119](../features/scan-pacing.md)). ~~A *ceiling*, `scans.ceiling` where named and
 otherwise the one the kind of disk the kernel says it is on takes, 256 MiB a solid state one and 100 MiB a
-rotational one ([O208](optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device)), every byte a
-scan's page reads of an archive is drawn from, and a *trickle*, `scans.trickle`, it is drawn from too
-while any shard has a foreground read in flight on the device, so a scan reads in the device's idle
-time and slows, never stops, while a get needs the device. A driver's walk page is not paced.
+rotational one (O208), every byte a scan's page reads of an archive is drawn from, and a *trickle*,
+`scans.trickle`, it is drawn from too while any shard has a foreground read in flight on the device.~~
+Since [F175](../features/latency-levels-at-a-device.md) it is a *gate by level*: every I/O on the device is counted
+at its level, and only Bulk gives way. A solid state device's gate is open to Bulk once no Standard or Critical I/O,
+a WAL's syncs among it, was in flight within its hold (`levels.bulk.hold`, 5 ms), when Bulk reads up to its depth
+paced by nothing, and shut otherwise, when Bulk is held to its floor, F128's share. A rotational device keeps its
+*ceiling* and *trickle* (`levels.bulk.disk`) whatever else uses it. A driver's walk page is not paced.
 
 **Scan's link share** — The share of a link's speed every client scan's answer leaving a node by
-that link takes together, `scans.link_share`, 25% unless set ([F147](../features/scan-link-pace.md)):
+that link takes together, ~~`scans.link_share`~~ `levels.bulk.link_share` since F175, 25% unless set ([F147](../features/scan-link-pace.md)):
 the device's pace bounds what a scan reads, and this what it sends. A node reads each interface's
 speed at its start; each connection writing a scan's answer is paced by the kernel to its part, the
 link's rate shared out among those streaming one there. Loopback is never paced, nor a connection whose peer is

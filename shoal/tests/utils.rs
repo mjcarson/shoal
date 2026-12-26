@@ -93,6 +93,23 @@ pub fn second_device_dir(beside: &TempDir) -> Option<TempDir> {
     (device(dir.path())? != device(beside.path())?).then_some(dir)
 }
 
+/// The same config, its default roots naming the media of the device under them, which a node takes in
+/// place of what the kernel says: a rotational device keeps a Bulk scan's pace as it was before levels,
+/// and a solid state one gates it by level, whatever disk the test runs on
+/// ([F175](../../docs/src/features/latency-levels-at-a-device.md))
+///
+/// # Arguments
+///
+/// * `conf` - The config
+/// * `media` - The media the roots name
+pub fn with_media(mut conf: Conf, media: shoal::shared::pools::Media) -> Conf {
+    // both default roots, which every test's table writes under
+    let filesystem = &mut conf.storage.default.filesystem;
+    filesystem.latency_sensitive.media = Some(media);
+    filesystem.throughput_sensitive.media = Some(media);
+    conf
+}
+
 /// Create a default config for tests
 ///
 /// The archive map is paged at a small delta and cache, so a test that writes a few hundred

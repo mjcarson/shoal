@@ -213,7 +213,11 @@ reference cell was offered one load on every side, beside whole scans of a table
   - *What moves with it.* The `latency` root holds the archive maps and the control log too, so size the device for
     them.
   - *What it does not buy.* The foreground's reads beside a scan wait as long, since the scan's share of its device's
-    time (`scans.device_time`) is the same, only spent faster.
+    time (~~`scans.device_time`~~ `levels.bulk.device_time`) is the same, only spent faster.
+  - *Since [F175](../features/latency-levels-at-a-device.md)* every WAL batch and sync counts as Standard I/O on its
+    device, which shuts a solid state device's gate to Bulk for its hold. With the WAL on the scan's device a
+    writing foreground keeps the gate shut and a scan is held to its floor; on a device of its own the archives'
+    device opens between gets' reads, and a scan reads there unpaced.
 - **Don't turn on polled NVMe queues for Shoal.**
   - *What they bought.* At `nvme.poll_queues=4` they bought a scan and the cell nothing measurable, and cost 3% more
     node cpu a partition: glommio's executors spin while polled reads are in flight.

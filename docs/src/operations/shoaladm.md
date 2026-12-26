@@ -262,26 +262,31 @@ store's loopback leg, which `bench run` takes like any inventory.
 
 ### Scan settings
 
-What every node does for a scan's pages ([F116](../features/scan-admission.md)) and how fast their
-archived reads may go ([F119](../features/scan-pacing.md), [F128](../features/device-time-pace.md)),
-each key as a node's `shoal.yml` writes it under `scans`
-([Configuration](../getting-started/configuration.md#scans)):
+What every node does for a scan's pages ([F116](../features/scan-admission.md)), each key as a node's
+`shoal.yml` writes it under `scans` ([Configuration](../getting-started/configuration.md#scans)), and ~~how fast
+their archived reads may go~~ since [F175](../features/latency-levels-at-a-device.md) what Bulk work takes of every
+node's devices and links, under `levels` ([Configuration](../getting-started/configuration.md#levels)):
 
 ```yaml
 scans:
-  ceiling: 64MiB          # a second, every shard's scans of one device together, named for every device; unset, 256MiB a solid state device and 100MiB a rotational one (O208)
-  trickle: 4MiB           # a second, while a get or a write is reading the device; 2MiB unless set
-  device_time: 50ms       # a device's busy time a second the scans take of it; 75ms unless set
-  device_reads: 8         # scan reads in flight on a device at once; 16 unless set, never under 4
   pages_in_flight: 3      # scan pages one shard reads at once; 2 unless set
   enabled: true           # whether nodes answer scans at all
+levels:
+  bulk:
+    hold: 5ms             # a solid state device stays shut to Bulk this long after Standard or Critical I/O; 5ms unless set
+    device_time: 50ms     # Bulk's floor while shut, a device's busy time a second; a rotational device's share; 75ms unless set
+    depth: 8              # Bulk's reads in flight on a device at once; 16 unless set, never under 4
+    disk:                 # a rotational device's pace
+      ceiling: 64MiB      # a second, every shard's Bulk reads of one device together; 100MiB unless set
+      trickle: 4MiB       # a second, while a Standard or Critical read is in flight on it; 2MiB unless set
 ```
 
-The section is rendered into every node's file as written, and each node's start judges it: a key
+Each section is rendered into every node's file as written, and each node's start judges it: a key
 the engine does not read, such as `cieling`, refuses the start by name rather than leaving the
-default in place unsaid. Unset keys are the engine's defaults, and an inventory with no `scans` renders
-none. A change is a restart: `reconfigure` writes the new files and restarts the nodes whose file
-moved. The wizard has no fields for it and keeps an inventory's as it is. `scan_memory`, the buffers a
+default in place unsaid. ~~`ceiling`, `trickle`, `device_time`, `device_reads` and `link_share` under `scans`~~
+moved to `levels.bulk` with F175, and a `scans` that names one refuses the start, naming its new key. Unset keys
+are the engine's defaults, and an inventory with no `scans` or `levels` renders none. A change is a restart: `reconfigure` writes the new files and restarts the nodes whose file
+moved. The wizard has no fields for either and keeps an inventory's as it is. `scan_memory`, the buffers a
 node's scan pages may hold, is a node's `resources` setting and is not rendered by the inventory yet. A
 deployed node keeps eight mebibytes a shard and never less than the largest row it admits and its slack, about
 64 MiB at the default frame ([F135](../features/scan-budget-floor.md)).

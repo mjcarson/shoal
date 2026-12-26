@@ -60,6 +60,7 @@ use std::ops::RangeBounds;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -73,6 +74,8 @@ use serde::{Deserialize, Serialize};
 use tracing::{event, Level};
 
 use crate::server::replication::{DataConfig, Remembered};
+use crate::server::scans::{IoKind, TablePace};
+use crate::shared::levels::LatencyLevel;
 use crate::shared::identity::{GroupId, ShardAddr};
 use crate::shared::placement_state::PlacementState;
 use crate::shared::protocol::peer::RequestId;
@@ -405,6 +408,11 @@ struct WalInner {
     on_sealed: Option<Rc<dyn Fn(u64)>>,
     /// Open read handles on segments, by generation
     readers: HashMap<u64, BufferedFile>,
+    /// The pace of the device the segments are on and this shard's slot there, which counts every
+    /// batch's write and sync as Standard I/O, so a scan's Bulk reads of the device give way to it;
+    /// none on a node that answers no scans
+    /// ([F175](../../../../docs/src/features/latency-levels-at-a-device.md))
+    pace: Option<(Arc<TablePace>, usize)>,
 }
 
 impl WalInner {
@@ -1571,10 +1579,16 @@ async fn writer(inner: Rc<RefCell<WalInner>>) {
             }
         }
         let (_, handle) = file.as_mut().expect("opened above");
+        // the batch counted as Standard I/O on its device from its write until it is durable, so a
+        // scan's Bulk reads of the device give way to it (F175); the pace cloned out, no borrow held
+        // across the write
+        let pace = inner.borrow().pace.clone();
+        let io = pace.as_ref().map(|(pace, slot)| pace.io(*slot, LatencyLevel::Standard, IoKind::Write));
         // the write, at the batch's base, and the sync that makes it durable, timed together: the
         // file's own sync, or a shared flush of its device begun after the write completed (F138)
         let started = Instant::now();
         let synced = handle.append(&batch).await;
+        drop(io);
         // a test may stand a slow device in by holding each sync a while longer
         #[cfg(test)]
         {
@@ -1835,6 +1849,7 @@ impl ShardWal {
             error: None,
             on_sealed: None,
             readers: HashMap::new(),
+            pace: None,
         };
         // replay every frame of every segment, in file order, cutting a torn tail
         let last = generations.last().copied();
@@ -2281,6 +2296,18 @@ impl ShardWal {
     /// * `delay` - The most the writer waits
     pub fn set_commit_delay(&self, delay: Duration) {
         self.inner.borrow_mut().commit_delay = delay;
+    }
+
+    /// Count every batch's write and sync as Standard I/O on the device the segments are on, in this
+    /// shard's slot, so a scan's Bulk reads of it give way to the WAL
+    /// ([F175](../../../../docs/src/features/latency-levels-at-a-device.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `pace` - The pace of the device the segments are on
+    /// * `slot` - This shard's slot, its id on this node
+    pub fn set_pace(&self, pace: Arc<TablePace>, slot: usize) {
+        self.inner.borrow_mut().pace = Some((pace, slot));
     }
 
     /// Choose how segments are written and made durable, before the first append

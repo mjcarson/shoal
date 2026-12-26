@@ -278,12 +278,18 @@ where
                 }
             }
         }
-        // a scan's settings a node can serve by, refused by name before anything starts (F116)
+        // a scan's settings a node can serve by, a pace key that moved under levels.bulk among them,
+        // refused by name before anything starts (F116, F175)
         conf.scans
             .check()
             .map_err(|why| ServerError::Shoal(ShoalError::InvalidConfig(why)))?;
-        // and never fewer scan reads in flight a device than its floor, raised and said once (O155)
-        conf.scans.settle_device_reads();
+        // and how Bulk gives way at a device and a link, refused by name too (F175)
+        conf.levels
+            .bulk
+            .check()
+            .map_err(|why| ServerError::Shoal(ShoalError::InvalidConfig(why)))?;
+        // and never fewer Bulk reads in flight a device than its floor, raised and said once (O155)
+        conf.levels.bulk.settle_depth();
         // a cluster node's WAL segments cut to a retention budget too small for the default's, said
         // once, since every path that opens a WAL reads the size the same way (O149)
         if let Some(cluster) = conf.cluster.as_ref() {
@@ -305,7 +311,10 @@ where
         conf.resources
             .check_object_memory()
             .map_err(|why| ServerError::Shoal(ShoalError::InvalidConfig(why)))?;
-        let scans = Arc::new(scans::ScanResources::new(&conf, cpus.len()));
+        let scans = Arc::new(
+            scans::ScanResources::new(&conf, cpus.len())
+                .map_err(|why| ServerError::Shoal(ShoalError::InvalidConfig(why)))?,
+        );
         // what every shard holds in rows, one slot a shard, which a check of the node's memory
         // judges its floor by, and the node's readiness too (item 338)
         let node_rows = Arc::new(memory::NodeRows::new(cpus.len()));

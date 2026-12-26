@@ -681,7 +681,7 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         // add our shard name
         intent_path.push(format!("{shard_name}-active"));
         // build the writer for this shards intent log, unless the shard's WAL is the log
-        let sink = if conf.cluster.is_some() {
+        let mut sink = if conf.cluster.is_some() {
             LogSink::Shared { generation: 1 }
         } else {
             LogSink::Intent(
@@ -698,6 +698,11 @@ impl<D: ShoalDatabase> StorageSupport for FileSystem<D> {
         let (intent_tx, intent_rx) = kanal::unbounded_async();
         // get this shards shared archive map
         let map = Arc::new(ArchiveMap::new(shard_name, R::name(), &table_conf).await?);
+        // the intent log's writes and syncs counted as Standard I/O on its device, at the pace the map has
+        // for it once the shard paces its tables (F175)
+        if let LogSink::Intent(writer) = &mut sink {
+            writer.count_on(map.clone());
+        }
         // a chained partition is folded with this table's partition type wherever it is read
         map.set_folder(compactor::fold_chain::<P, R>);
         // and a get's pieces checked as it, in the loader's task, a step between each (O165)

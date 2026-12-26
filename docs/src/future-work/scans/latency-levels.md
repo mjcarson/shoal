@@ -168,6 +168,10 @@ node that asks no authentication, is held to nothing.
 
 ### A device
 
+**Built as [F175](../../features/latency-levels-at-a-device.md)** (2026-12-26), as this section says but where it
+says otherwise: the object store's slices are left to m40-objects, a merge is counted as one job rather than write
+by write, and each SQE's `ioprio` is m40-ioprio's. A root may name its `media`, which overrides the kernel's probe.
+
 A device's pace (`TablePace`, `server/scans.rs`, one a device a node's shards share) becomes **a gate by level**:
 
 - **Every I/O on the device is counted at its level**: a get's partition read and a scan's, a WAL's writes and syncs,
@@ -259,7 +263,7 @@ levels:
     hold: 5ms           # a solid state device stays shut to Bulk this long after Standard or Critical I/O
     device_time: 75ms   # Bulk's floor while shut, F128's share; a rotational device's pace always
     depth: 16           # Bulk's reads in flight a device, never under 4 (was scans.device_reads)
-    link_share: 25%     # Bulk's answers' share of each link, F147's (was scans.link_share)
+    link_share: 25%     # every scan answer's share of each link, F147's, Bulk's alone once m40-link is built (was scans.link_share)
     disk:               # a rotational device keeps today's pace (was scans.ceiling and scans.trickle)
       ceiling: 100MiB
       trickle: 2MiB
@@ -267,6 +271,13 @@ levels:
 
 `scans` keeps what is a scan's own: `enabled`, `pages_in_flight`, `stall_after` and `poll_budget`. Where
 `link_speed` goes is M40's link step's.
+
+As built by [F175](../../features/latency-levels-at-a-device.md): the five old keys are refused whatever each holds,
+`null` included, with scans on or off, every one present named in the one refusal. `link_share` moved in the
+device's step, decided with the user on 2026-12-26, so every old key is refused at once; until m40-link it still
+paces every scan's answers whatever their level. A filesystem root's `media: rotational | solid_state` overrides
+the kernel's probe of its device, so a node, or a test, can keep today's pace on a device the kernel calls solid
+state.
 
 ### The client
 

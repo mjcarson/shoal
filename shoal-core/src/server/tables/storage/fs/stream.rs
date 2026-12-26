@@ -9,6 +9,10 @@ use std::rc::Rc;
 use tracing::instrument;
 
 use super::conf::Durability;
+use super::map::ArchiveMap;
+use crate::server::scans::{IoKind, TablePace};
+use crate::shared::levels::LatencyLevel;
+use std::sync::Arc;
 use crate::server::database::ShoalDatabase;
 use crate::server::messages::ServerMsg;
 #[cfg(feature = "stage-profile")]
@@ -287,6 +291,7 @@ impl<D: ShoalDatabase> StreamWriterBuilder<D> {
             durability: self.durability,
             max_write_behind: self.write_behind,
             pending_writes: VecDeque::with_capacity(self.write_behind),
+            counted_on: None,
         };
         Ok(writer)
     }
@@ -360,6 +365,23 @@ pub struct FlushState {
     failed: bool,
     /// A failure a test asked the next write or fdatasync to report instead of doing its IO
     injected: Option<LogFault>,
+    /// The pace of the device the log is on and its shard's slot there, which counts each write and
+    /// fdatasync as Standard I/O, so a scan's Bulk reads of the device give way to it; none until its
+    /// table's map has one, and never on a node that answers no scans
+    /// ([F175](../../../../../../docs/src/features/latency-levels-at-a-device.md))
+    pace: Option<(Arc<TablePace>, usize)>,
+}
+
+impl FlushState {
+    /// Count one of the log's writes or syncs as Standard I/O on its device, the pace cloned out so the
+    /// state is never borrowed across the I/O (F175)
+    ///
+    /// # Arguments
+    ///
+    /// * `state` - The flush state, borrowed only to clone the pace
+    fn count_io(state: &RefCell<FlushState>) -> Option<(Arc<TablePace>, usize)> {
+        state.borrow().pace.clone()
+    }
 }
 
 impl FlushState {
@@ -590,12 +612,16 @@ fn start_sync<D: ShoalDatabase>(
     let sync_tx = shard_local_tx.clone();
     // spawn our fdatasync as a background task
     let handle = glommio::spawn_local(async move {
-        // sync our files data to stable storage, unless a test asked this sync to fail
+        // sync our files data to stable storage, unless a test asked this sync to fail, counted as
+        // Standard I/O on its device while it is in flight (F175)
         let injected = sync_state.borrow_mut().take_injected(LogFault::Sync);
+        let pace = FlushState::count_io(&sync_state);
+        let io = pace.as_ref().map(|(pace, slot)| pace.io(*slot, LatencyLevel::Standard, IoKind::Write));
         let synced = match injected {
             Some(error) => Err(error.into()),
             None => sync_file.fdatasync().await,
         };
+        drop(io);
         // update our shared state and check if more data landed while we synced
         let resync = {
             // borrow our shared flush state, never holding it across an await
@@ -651,12 +677,16 @@ async fn write_helper<D: ShoalDatabase>(
     durability: Durability,
     shard_local_tx: AsyncSender<ServerMsg<D>>,
 ) {
-    // write this buffer to disk, unless a test asked this write to fail
+    // write this buffer to disk, unless a test asked this write to fail, counted as Standard I/O on its
+    // device while it is in flight (F175)
     let injected = state.borrow_mut().take_injected(LogFault::Write);
+    let pace = FlushState::count_io(&state);
+    let io = pace.as_ref().map(|(pace, slot)| pace.io(*slot, LatencyLevel::Standard, IoKind::Write));
     let written = match injected {
         Some(error) => Err(error.into()),
         None => file.write_at(buff, pos).await,
     };
+    drop(io);
     let failed = {
         // borrow our shared flush state, never holding it across an await
         let mut flush_state = state.borrow_mut();
@@ -728,9 +758,40 @@ pub struct StreamWriter<D: ShoalDatabase> {
     max_write_behind: usize,
     /// Handles for in-flight write tasks
     pending_writes: VecDeque<JoinHandle<()>>,
+    /// The table's map, whose intent log pace counts every write and sync of this log as Standard I/O
+    /// on its device, none for a log no map counts
+    /// ([F175](../../../../../../docs/src/features/latency-levels-at-a-device.md))
+    counted_on: Option<Arc<ArchiveMap>>,
 }
 
 impl<D: ShoalDatabase> StreamWriter<D> {
+    /// Count this log's writes and syncs as Standard I/O on its device, at the pace its table's map has
+    /// for it once its shard paces its tables (F175)
+    ///
+    /// # Arguments
+    ///
+    /// * `map` - The table's map
+    pub fn count_on(&mut self, map: Arc<ArchiveMap>) {
+        self.counted_on = Some(map);
+    }
+
+    /// Take the log's device's pace from its table's map once it has one, kept from then on (F175)
+    fn learn_pace(&self) {
+        // known already, or nothing to learn it from
+        if self.state.borrow().pace.is_some() {
+            return;
+        }
+        if let Some(pace) = self.counted_on.as_ref().and_then(|map| map.log_pace()) {
+            self.state.borrow_mut().pace = Some(pace);
+        }
+    }
+
+    /// The pace of the device this log's writes and syncs are counted on as Standard I/O, none until its
+    /// table's map has one (F175)
+    #[must_use]
+    pub fn counted_pace(&self) -> Option<Arc<TablePace>> {
+        self.state.borrow().pace.as_ref().map(|(pace, _)| pace.clone())
+    }
     /// Create a new stream writer
     pub fn builder(
         path: impl Into<PathBuf>,
@@ -843,6 +904,8 @@ impl<D: ShoalDatabase> StreamWriter<D> {
         debug_assert_eq!(padded % self.alignment, 0, "unaligned write length");
         // track this write so our watermark only advances over contiguous completions
         self.state.borrow_mut().on_start(end);
+        // and its device's pace, once its table's map has one, which counts it as Standard I/O (F175)
+        self.learn_pace();
         // spawn the write as a background task
         let handle = glommio::spawn_local(async move {
             // write this data to disk and tell our shard when its done
@@ -1045,12 +1108,17 @@ impl<D: ShoalDatabase> StreamWriter<D> {
                 path: self.path.clone(),
             });
         }
-        // sync our files data to stable storage, unless a test asked this sync to fail
+        // sync our files data to stable storage, unless a test asked this sync to fail, counted as
+        // Standard I/O on its device while it is in flight (F175)
         let injected = self.state.borrow_mut().take_injected(LogFault::Sync);
+        self.learn_pace();
+        let pace = FlushState::count_io(&self.state);
+        let io = pace.as_ref().map(|(pace, slot)| pace.io(*slot, LatencyLevel::Standard, IoKind::Write));
         let synced = match injected {
             Some(error) => Err(error.into()),
             None => self.file.fdatasync().await,
         };
+        drop(io);
         {
             // borrow our shared flush state
             let mut flush_state = self.state.borrow_mut();

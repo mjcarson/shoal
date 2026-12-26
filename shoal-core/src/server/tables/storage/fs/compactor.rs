@@ -4197,6 +4197,15 @@ impl<T: IntentReadSupport<R>, R: PartitionKeySupport, S: ShoalDatabase>
             CompactionJob::Archives => MergePhase::Pass,
             _ => MergePhase::Other,
         });
+        // a merge's writes counted as Standard I/O on the devices they reach, its archives' and its maps', from
+        // its start to its end, since its writer's flushes happen where no caller sees them; so a scan's Bulk
+        // reads of either device give way to it (F175)
+        let map = self.map.clone();
+        let _writes = matches!(
+            &job,
+            CompactionJob::IntentLog { .. } | CompactionJob::Segment { .. } | CompactionJob::Archives
+        )
+        .then(|| map.standard_writes(true));
         // handle this job
         match job {
             CompactionJob::IntentLog { path, generation } => {

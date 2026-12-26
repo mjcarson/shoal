@@ -393,9 +393,9 @@ async fn read_partition<D: ShoalDatabase>(
     latency: LatencyLevel,
     shard_local_tx: AsyncSender<ServerMsg<D>>,
 ) -> AsyncSender<ServerMsg<D>> {
-    // a foreground read of the table's archives, counted in flight on their device until it is
-    // read, so a scan's reads of the device wait for it (F119)
-    let foreground = table_map.foreground_read();
+    // a foreground read of the table's archives, counted in flight on their device at its query's
+    // level until it is read, so a scan's Bulk reads of the device give way to it (F119, F175)
+    let foreground = table_map.foreground_read(latency);
     // a test may hold the read in flight, keeping the device busy
     crate::server::faults::wait_partition_reads(table_map.table_name()).await;
     // try to read this partition from disk

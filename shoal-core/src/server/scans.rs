@@ -58,6 +58,26 @@
 //!
 //! **A foreground read is counted from before it asks its device for a byte until its last is
 //! read**, on every way out, and never while its outcome waits for its shard to take it.
+//!
+//! # A device's gate by level ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+//!
+//! **Every I/O on a table's device is counted at its level by its pace**, in its shard's slot: a get's
+//! partition read and a scan's at its request's level, and a WAL's batch, an intent log's write and
+//! sync, a merge and an order index's commit and merge at Standard. Bulk's are counted and hold
+//! nothing back; a Standard or Critical one is counted in flight until it ends, on every way out.
+//!
+//! **Critical and Standard are never held**: a scan's read at either takes nothing of its device's
+//! pace and no place among its Bulk reads, and is counted as the device's Standard I/O instead.
+//!
+//! **A solid state device is gated**: its Bulk reads are paced by nothing, up to its depth in flight,
+//! while no Standard or Critical I/O has been in flight on it within its hold, and are held to their
+//! floor, the device time a second at what a byte costs, at the same depth, otherwise. No I/O reads a
+//! clock to be counted: the gate looks at its slots' counts as Bulk asks, and stamps the time it saw
+//! any in flight, or any ended since it last looked, so an I/O that began and ended between two looks
+//! shuts it for a hold from the look that saw it.
+//!
+//! **A rotational device keeps today's pace** whatever else uses it: its ceiling, its trickle while a
+//! Standard or Critical read is in flight, and the device time (Q63).
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -65,9 +85,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use super::budget::Budget;
-use super::conf::Conf;
+use super::conf::{BulkLevel, Conf};
 use super::devices::Ceiling;
 use super::turns::Turns;
+use crate::shared::levels::LatencyLevel;
+use crate::shared::pools::Media;
 
 /// The bytes a scan takes from its device's pace at once: one lock a credit, never one a partition
 pub const CREDIT: u64 = 64 << 10;
@@ -246,11 +268,73 @@ impl Drop for OwedPage {
     }
 }
 
-/// One shard's foreground reads in flight on a device, on a cache line of its own, so a read is
-/// counted without touching any other shard's line
+/// One shard's I/O on a device, on a cache line of its own, so an I/O is counted without touching any
+/// other shard's line (F119, [F175](../../../docs/src/features/latency-levels-at-a-device.md))
 #[derive(Debug, Default)]
 #[repr(align(128))]
-struct Slot(AtomicU64);
+pub struct Slot {
+    /// Its Standard and Critical reads in flight: a get's partition read, a Standard scan's read
+    reads: AtomicU64,
+    /// Its Standard writes in flight: a WAL's batch, an intent log's write or sync, a merge
+    writes: AtomicU64,
+    /// Its Standard and Critical I/Os that ended, which a solid state device's gate watches move
+    ended: AtomicU64,
+    /// Its I/Os counted at each level, Critical's, Standard's and Bulk's
+    counted: [AtomicU64; 3],
+}
+
+/// What an I/O on a device is, which decides what it holds back (F175)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IoKind {
+    /// A read: a rotational device's trickle binds while a Standard or Critical one is in flight
+    Read,
+    /// A write or a sync, or a merge or an index's commit, whose writes it covers
+    Write,
+}
+
+/// Where a level's count lies among a slot's: Critical's first, then Standard's, then Bulk's
+///
+/// # Arguments
+///
+/// * `level` - The level
+const fn level_index(level: LatencyLevel) -> usize {
+    // in the order the levels rank
+    match level {
+        LatencyLevel::Critical => 0,
+        LatencyLevel::Standard => 1,
+        LatencyLevel::Bulk => 2,
+    }
+}
+
+/// The level a scan's read is counted at and the shard it is read on, whose slot counts it (F175)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadAt {
+    /// The level of the page the read is for
+    pub level: LatencyLevel,
+    /// The shard it is read on, its slot on its device's pace
+    pub slot: usize,
+}
+
+impl ReadAt {
+    /// A Bulk read, as every scan's read was before levels, counted in a shard's slot
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - The shard it is read on
+    #[must_use]
+    pub const fn bulk(slot: usize) -> Self {
+        ReadAt {
+            level: LatencyLevel::Bulk,
+            slot,
+        }
+    }
+
+    /// Whether the read gives way at its device: a Bulk one's alone
+    #[must_use]
+    pub fn gives_way(&self) -> bool {
+        self.level == LatencyLevel::Bulk
+    }
+}
 
 /// One device's pace for the scans of the tables on it
 /// ([F119](../../../docs/src/features/scan-pacing.md))
@@ -265,8 +349,23 @@ pub struct TablePace {
     ceiling: Ceiling,
     /// What they read of it a second while a foreground read is in flight on it
     trickle: Ceiling,
-    /// The foreground reads in flight on it, one slot a shard
+    /// The I/O in flight on it and counted by level, one slot a shard (F119, F175)
     slots: Box<[Slot]>,
+    /// How long it stays shut to Bulk past the last Standard or Critical I/O in flight on it, none for
+    /// a rotational device, which keeps its pace whatever else uses it
+    /// ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+    gate: Option<Duration>,
+    /// When the pace was made, which the gate's stamp counts from
+    epoch: Instant,
+    /// The Standard and Critical I/Os every slot had ended when the gate last looked (F175)
+    seen: AtomicU64,
+    /// When the gate last saw a Standard or Critical I/O in flight, or one ended since it looked
+    /// before, in nanoseconds since the pace was made, none if it never has (F175)
+    busy_at: AtomicU64,
+    /// Bulk's takes the gate let on unpaced (F175)
+    open_takes: AtomicU64,
+    /// Bulk's takes the gate held to their floor (F175)
+    held_takes: AtomicU64,
     /// The scan bytes taken while no foreground read was in flight on it
     idle_bytes: AtomicU64,
     /// The scan bytes taken from its trickle
@@ -365,37 +464,66 @@ struct Busy {
     wake_ended: u64,
 }
 
-/// One of a scan's reads in flight on its device, counted until it drops, its bytes then counted
-/// toward what a byte of the device costs (F128)
+/// One of a scan's reads in flight on its device, counted until it drops: a Bulk read's bytes then
+/// counted toward what a byte of the device costs (F128), a higher level's as the device's Standard I/O
+/// ended (F175)
 #[derive(Debug)]
 pub struct ScanRead {
     /// The device's pace
     pace: Arc<TablePace>,
     /// What the read reads
     bytes: u64,
-    /// Whether it may be waking the device, so its time and bytes teach only if its wake answered
-    /// awake ([item 467](../../../docs/src/appendix/resolved/scan-cost-taught-by-device-wakes.md),
+    /// How it is counted on its device
+    held: Held,
+}
+
+/// How a scan's read is counted on its device (F175)
+#[derive(Debug, Clone, Copy)]
+enum Held {
+    /// A Bulk read's place among the device's scan reads, and whether it may be waking the device, so
+    /// its time and bytes teach only if its wake answered awake
+    /// ([item 467](../../../docs/src/appendix/resolved/scan-cost-taught-by-device-wakes.md),
     /// [item 488](../../../docs/src/appendix/resolved/scan-cost-unlearned-past-a-wake.md))
-    placement: Placement,
+    Place(Placement),
+    /// A Standard or Critical read, in flight in its shard's slot, which takes no place and teaches
+    /// nothing
+    Above(usize),
 }
 
 impl Drop for ScanRead {
     /// The read is done, on every way out
     fn drop(&mut self) {
-        self.pace.end_place(self.bytes, Instant::now(), self.placement);
+        match self.held {
+            Held::Place(placement) => self.pace.end_place(self.bytes, Instant::now(), placement),
+            Held::Above(slot) => self.pace.end_io(&self.pace.slots[slot % self.pace.slots.len()], IoKind::Read),
+        }
     }
 }
 
-/// A foreground read in flight on a device, counted until it drops
+/// One I/O counted on a device at its level, in flight until it drops if it is Standard or Critical
+/// ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
 #[derive(Debug)]
-pub struct ForegroundRead<'a>(&'a AtomicU64);
+pub struct DeviceIo<'a> {
+    /// The device's pace
+    pace: &'a TablePace,
+    /// The shard's slot it is counted in
+    slot: &'a Slot,
+    /// What it is, none for Bulk's, which holds nothing back and so is counted in flight nowhere
+    kind: Option<IoKind>,
+}
 
-impl Drop for ForegroundRead<'_> {
-    /// The read is done
+impl Drop for DeviceIo<'_> {
+    /// The I/O is done
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        if let Some(kind) = self.kind {
+            self.pace.end_io(self.slot, kind);
+        }
     }
 }
+
+/// A foreground read in flight on a device, counted until it drops (F119): a get's partition read, at
+/// its request's level since F175
+pub type ForegroundRead<'a> = DeviceIo<'a>;
 
 impl TablePace {
     /// A device's pace, full to start
@@ -424,6 +552,12 @@ impl TablePace {
             ceiling: Ceiling::with_burst(ceiling, burst_of(ceiling)),
             trickle: Ceiling::with_burst(trickle, burst_of(trickle)),
             slots: (0..shards.max(1)).map(|_| Slot::default()).collect(),
+            gate: None,
+            epoch: Instant::now(),
+            seen: AtomicU64::new(0),
+            busy_at: AtomicU64::new(0),
+            open_takes: AtomicU64::new(0),
+            held_takes: AtomicU64::new(0),
             idle_bytes: AtomicU64::new(0),
             trickled_bytes: AtomicU64::new(0),
             share: Ceiling::with_burst(share, (share / 10).max(1)),
@@ -497,29 +631,159 @@ impl TablePace {
         self.device
     }
 
-    /// Count a foreground read in flight on the device until the guard drops
+    /// The same pace gated by level, as a solid state device's is: its Bulk reads paced by nothing
+    /// while no Standard or Critical I/O has been in flight on it within the hold, and held to their
+    /// floor otherwise ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `hold` - How long it stays shut to Bulk past the last Standard or Critical I/O in flight
+    #[must_use]
+    pub fn with_gate(mut self, hold: Duration) -> Self {
+        self.gate = Some(hold);
+        self
+    }
+
+    /// How long the device stays shut to Bulk past the last Standard or Critical I/O in flight on it,
+    /// none for a rotational device, which keeps its pace whatever else uses it (F175)
+    #[must_use]
+    pub fn gate(&self) -> Option<Duration> {
+        self.gate
+    }
+
+    /// Count a foreground read in flight on the device at its level until the guard drops (F119, F175)
     ///
     /// # Arguments
     ///
     /// * `slot` - The shard's slot, its id on this node
+    /// * `level` - The level of the request it reads for
     #[must_use]
-    pub fn foreground(&self, slot: usize) -> ForegroundRead<'_> {
-        // a slot past the node's shards shares another's line, which counts all the same
-        let slot = &self.slots[slot % self.slots.len()].0;
-        slot.fetch_add(1, Ordering::Relaxed);
-        ForegroundRead(slot)
+    pub fn foreground(&self, slot: usize, level: LatencyLevel) -> ForegroundRead<'_> {
+        // a read, as every foreground read is
+        self.io(slot, level, IoKind::Read)
     }
 
-    /// How many foreground reads are in flight on the device now
+    /// Count an I/O on the device at its level, in flight until the guard drops if it is Standard or
+    /// Critical, which shuts a solid state device's gate to Bulk while it is and for a hold after
+    /// ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - The shard's slot, its id on this node
+    /// * `level` - The level it is counted at
+    /// * `kind` - Whether it reads or writes
+    #[must_use]
+    pub fn io(&self, slot: usize, level: LatencyLevel, kind: IoKind) -> DeviceIo<'_> {
+        // a slot past the node's shards shares another's line, which counts all the same
+        let slot = &self.slots[slot % self.slots.len()];
+        slot.counted[level_index(level)].fetch_add(1, Ordering::Relaxed);
+        // Bulk's holds nothing back, so nothing counts it in flight
+        if level == LatencyLevel::Bulk {
+            return DeviceIo {
+                pace: self,
+                slot,
+                kind: None,
+            };
+        }
+        // a higher level's is in flight until it ends
+        match kind {
+            IoKind::Read => slot.reads.fetch_add(1, Ordering::Relaxed),
+            IoKind::Write => slot.writes.fetch_add(1, Ordering::Relaxed),
+        };
+        DeviceIo {
+            pace: self,
+            slot,
+            kind: Some(kind),
+        }
+    }
+
+    /// Count a Standard or Critical I/O ended, which the gate sees move at its next look (F175)
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - The shard's slot it was counted in
+    /// * `kind` - Whether it read or wrote
+    fn end_io(&self, slot: &Slot, kind: IoKind) {
+        // out of flight, then ended, so a look between the two sees it in flight
+        match kind {
+            IoKind::Read => slot.reads.fetch_sub(1, Ordering::Relaxed),
+            IoKind::Write => slot.writes.fetch_sub(1, Ordering::Relaxed),
+        };
+        slot.ended.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// How many Standard and Critical reads are in flight on the device now
     #[must_use]
     pub fn foreground_reads(&self) -> u64 {
-        self.slots.iter().map(|slot| slot.0.load(Ordering::Relaxed)).sum()
+        self.slots.iter().map(|slot| slot.reads.load(Ordering::Relaxed)).sum()
     }
 
-    /// Whether any shard has a foreground read in flight on the device
+    /// How many Standard writes are in flight on the device now (F175)
+    #[must_use]
+    pub fn writes_in_flight(&self) -> u64 {
+        self.slots.iter().map(|slot| slot.writes.load(Ordering::Relaxed)).sum()
+    }
+
+    /// How many I/Os every shard has counted on the device at a level so far (F175)
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The level
+    #[must_use]
+    pub fn counted(&self, level: LatencyLevel) -> u64 {
+        self.slots.iter().map(|slot| slot.counted[level_index(level)].load(Ordering::Relaxed)).sum()
+    }
+
+    /// Bulk's takes the gate let on unpaced, and those it held to their floor (F175)
+    #[must_use]
+    pub fn gate_takes(&self) -> (u64, u64) {
+        (self.open_takes.load(Ordering::Relaxed), self.held_takes.load(Ordering::Relaxed))
+    }
+
+    /// Whether any shard has a Standard or Critical read in flight on the device, which a rotational
+    /// device's trickle binds while (F119)
     #[must_use]
     pub fn busy(&self) -> bool {
-        self.slots.iter().any(|slot| slot.0.load(Ordering::Relaxed) > 0)
+        self.slots.iter().any(|slot| slot.reads.load(Ordering::Relaxed) > 0)
+    }
+
+    /// Whether any shard has a Standard or Critical read or write in flight on the device (F175)
+    #[must_use]
+    pub fn contended(&self) -> bool {
+        self.slots
+            .iter()
+            .any(|slot| slot.reads.load(Ordering::Relaxed) > 0 || slot.writes.load(Ordering::Relaxed) > 0)
+    }
+
+    /// Whether a gated device is open to Bulk now: no Standard or Critical I/O in flight on it, none
+    /// ended since the gate last looked, and none seen within the hold; a device with no gate never is
+    /// ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+    ///
+    /// Stamps the time whenever it sees one in flight or one ended since it last looked, so an I/O that
+    /// began and ended between two looks shuts it for a hold from the look that saw it.
+    ///
+    /// # Arguments
+    ///
+    /// * `now` - The time now
+    #[must_use]
+    pub fn open(&self, now: Instant) -> bool {
+        // a rotational device keeps its pace, and is never open
+        let Some(hold) = self.gate else {
+            return false;
+        };
+        // every slot's ended, then whether any is in flight, so one that ends between the two reads is
+        // seen in flight or ended at the next look
+        let ended: u64 = self.slots.iter().map(|slot| slot.ended.load(Ordering::Relaxed)).sum();
+        let now_ns = u64::try_from(now.saturating_duration_since(self.epoch).as_nanos()).unwrap_or(u64::MAX);
+        if self.contended() || self.seen.swap(ended, Ordering::Relaxed) != ended {
+            // stamped at one nanosecond at least, since none means it never saw any
+            self.busy_at.fetch_max(now_ns.max(1), Ordering::Relaxed);
+            return false;
+        }
+        // nothing in flight nor ended since: open if it never saw any, or once a hold has passed since
+        let hold_ns = u64::try_from(hold.as_nanos()).unwrap_or(u64::MAX);
+        let busy_at = self.busy_at.load(Ordering::Relaxed);
+        busy_at == 0 || now_ns.saturating_sub(busy_at) >= hold_ns
     }
 
     /// Take a chunk of a scan's read of the device whole, or say how long until it may be taken:
@@ -540,6 +804,10 @@ impl TablePace {
     /// foreground read holds the trickle, by when it may be done.
     pub fn take(&self, bytes: u64, time: u64) -> Result<(), Duration> {
         self.asks.fetch_add(1, Ordering::Relaxed);
+        // a gated device: nothing taken while it is open, and its floor alone while it is shut (F175)
+        if let Some(hold) = self.gate {
+            return self.take_gated(bytes, time, hold);
+        }
         // its share of the device's time first
         if time > 0 {
             self.share.take(time)?;
@@ -578,9 +846,40 @@ impl TablePace {
         Ok(())
     }
 
+    /// Take a chunk of a Bulk read of a gated device: nothing while it is open, and its device time
+    /// from its share alone, its floor, while it is shut, a solid state device having no ceiling and no
+    /// trickle ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - What the chunk reads
+    /// * `time` - Its device time, in nanoseconds, none until a byte's cost is learned
+    /// * `hold` - The gate's hold
+    ///
+    /// # Errors
+    ///
+    /// How long to wait while the share does not hold the chunk: until it does, or a hold at most, so
+    /// a gate that opens meanwhile lets the chunk on.
+    fn take_gated(&self, bytes: u64, time: u64, hold: Duration) -> Result<(), Duration> {
+        // open: paced by nothing, its bytes counted as taken in the device's idle time
+        if self.open(Instant::now()) {
+            self.open_takes.fetch_add(1, Ordering::Relaxed);
+            self.idle_bytes.fetch_add(bytes, Ordering::Relaxed);
+            return Ok(());
+        }
+        // shut: its floor, the share at what a byte costs, which holds nothing back until it is learned
+        if time > 0 {
+            self.share.take(time).map_err(|wait| wait.min(hold.max(PACE_POLL)))?;
+        }
+        self.held_takes.fetch_add(1, Ordering::Relaxed);
+        self.trickled_bytes.fetch_add(bytes, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// The most bytes one take of a scan's read holds: the smallest of what the ceiling, the share
     /// at what a byte costs, and while a foreground read is in flight the trickle hold at once, so
-    /// a read larger than it is taken a chunk at a time and never bursts past a bucket (F128)
+    /// a read larger than it is taken a chunk at a time and never bursts past a bucket (F128); a
+    /// gated device's the share's alone, and any once nothing is learned (F175)
     #[must_use]
     pub fn chunk(&self) -> u64 {
         self.chunk_at(self.cost.load(Ordering::Relaxed))
@@ -592,10 +891,10 @@ impl TablePace {
     ///
     /// * `cost` - What a byte of the device costs, in picoseconds of its busy time, none if unknown
     fn chunk_at(&self, cost: u64) -> u64 {
-        // the ceiling's burst, the trickle's while it binds, and the share's in bytes once a byte's
-        // cost is known
-        let mut chunk = self.ceiling.burst();
-        if self.busy() {
+        // a gated device has no ceiling and no trickle, only its share once a byte's cost is known (F175);
+        // any other the ceiling's burst, the trickle's while it binds, and the share's
+        let mut chunk = if self.gate.is_some() { u64::MAX } else { self.ceiling.burst() };
+        if self.gate.is_none() && self.busy() {
             chunk = chunk.min(self.trickle.burst());
         }
         if cost > 0 {
@@ -661,9 +960,16 @@ impl TablePace {
 
     /// The most bytes the device gives every shard's scans in a second: its ceiling, its trickle
     /// while a foreground read is in flight on it, and its share at what a byte has shown it costs
-    /// (F128)
+    /// (F128); a gated device's any while it is open, and its share alone while it is shut (F175)
     #[must_use]
     pub fn second_bytes(&self) -> u64 {
+        // a gated device: no bound of its own while open, its floor while shut (F175)
+        if self.gate.is_some() {
+            if self.open(Instant::now()) {
+                return u64::MAX;
+            }
+            return self.share_bytes().unwrap_or(u64::MAX).max(1);
+        }
         // the ceiling always, the trickle while it binds, the share once its cost is known
         let mut bytes = self.ceiling.rate();
         if self.busy() {
@@ -686,6 +992,39 @@ impl TablePace {
     /// * `watch` - Whether anything still waits for the read's page, none for a page nothing waits
     ///   on with a deadline
     pub async fn read(self: &Arc<Self>, bytes: u64, watch: Option<&PageWatch>) -> Option<ScanRead> {
+        // a Bulk read, counted in the first slot, as every scan's read was before levels
+        self.read_at(bytes, watch, ReadAt::bulk(0)).await
+    }
+
+    /// Wait for room among the scans' reads in flight on the device as `read` does for a Bulk read;
+    /// a Standard or Critical read takes no place and waits for none, counted as the device's Standard
+    /// I/O in its shard's slot until the guard drops
+    /// ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+    ///
+    /// Returns none, holding nothing, once the read's page is given up.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - What the read reads
+    /// * `watch` - Whether anything still waits for the read's page
+    /// * `at` - The read's level and the shard it is read on
+    pub async fn read_at(self: &Arc<Self>, bytes: u64, watch: Option<&PageWatch>, at: ReadAt) -> Option<ScanRead> {
+        // a higher level is never held: counted in flight, and on at once
+        if !at.gives_way() {
+            if watch.is_some_and(PageWatch::is_abandoned) {
+                return None;
+            }
+            let slot = &self.slots[at.slot % self.slots.len()];
+            slot.counted[level_index(at.level)].fetch_add(1, Ordering::Relaxed);
+            slot.reads.fetch_add(1, Ordering::Relaxed);
+            return Some(ScanRead {
+                pace: self.clone(),
+                bytes,
+                held: Held::Above(at.slot),
+            });
+        }
+        // a Bulk read is counted at its level, holding nothing back
+        self.slots[at.slot % self.slots.len()].counted[level_index(LatencyLevel::Bulk)].fetch_add(1, Ordering::Relaxed);
         // no read is refused for the bound, only held in its turn until one in flight ends, and only
         // the head of the queue looks for room, so none is passed by a read that ended and began
         // another without yielding (item 355)
@@ -717,7 +1056,7 @@ impl TablePace {
         Some(ScanRead {
             pace: self.clone(),
             bytes,
-            placement,
+            held: Held::Place(placement),
         })
     }
 
@@ -756,7 +1095,7 @@ impl TablePace {
         // flight shortens; beside reads in flight, whether they still wait for it to wake
         let placement = if busy.in_flight == 0 {
             let idle = now.saturating_duration_since(busy.since);
-            let asleep = self.wakes && idle >= WAKE_GAP && !self.busy();
+            let asleep = self.wakes && idle >= WAKE_GAP && !self.contended();
             busy.wake_open = asleep;
             if asleep {
                 // a wake opens, not yet judged, holding nothing of the last one's (item 488)
@@ -998,6 +1337,9 @@ pub struct PagePace {
     /// device paces is never taken for one that stopped (F128), and whether that waiter gave it up
     /// (item 355)
     watch: Option<Arc<PageWatch>>,
+    /// The page's level and the shard it is read on: a Bulk page gives way at its device, a higher
+    /// one takes nothing of its pace ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+    at: ReadAt,
 }
 
 impl PagePace {
@@ -1012,7 +1354,27 @@ impl PagePace {
             pace,
             waited: Duration::ZERO,
             watch: None,
+            at: ReadAt::bulk(0),
         }
+    }
+
+    /// The same pace for a page of a level, read on a shard, whose slot counts its reads: a Bulk page
+    /// gives way at its device, and a Standard or Critical one is never held
+    /// ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `at` - The page's level and the shard it is read on
+    #[must_use]
+    pub fn at(mut self, at: ReadAt) -> Self {
+        self.at = at;
+        self
+    }
+
+    /// The page's level and the shard it is read on, which each of its reads is counted by (F175)
+    #[must_use]
+    pub fn read_at(&self) -> ReadAt {
+        self.at
     }
 
     /// A page's pace through a device that counts what the page does where its answer's waiter
@@ -1035,7 +1397,7 @@ impl PagePace {
     /// page's reader issues apart from its merge, counting the page's progress where it does (M23)
     #[must_use]
     pub fn beside(&self) -> Self {
-        PagePace::reporting(self.pace.clone(), self.watch.clone())
+        PagePace::reporting(self.pace.clone(), self.watch.clone()).at(self.at)
     }
 
     /// Count a step of the page's work done: a chunk of a read taken, a partition handed out, an
@@ -1085,6 +1447,10 @@ impl PagePace {
     ///
     /// * `bytes` - What the page is about to read
     pub async fn take(&mut self, bytes: u64) -> bool {
+        // a Standard or Critical page is never held, and takes nothing of its device's pace (F175)
+        if !self.at.gives_way() {
+            return !self.abandoned();
+        }
         let started = Instant::now();
         let mut slept = false;
         let mut left = bytes;
@@ -1168,15 +1534,12 @@ fn device_of(path: &Path) -> Option<u64> {
 pub struct Paces {
     /// How many shards the node runs, a slot each in every pace
     shards: usize,
-    /// What the scans of every device read of it a second together, named for every device; none to
-    /// hold each to the ceiling its kind of disk takes (O208)
-    ceiling: Option<u64>,
-    /// What they read of it a second while a foreground read is in flight on it
-    trickle: u64,
-    /// Its busy time a second every shard's scans may take together (F128)
-    device_time: Duration,
-    /// The most scan reads in flight on it at once (F128)
-    device_reads: u32,
+    /// How Bulk gives way at a device: a solid state one's hold, every device's floor and depth, and a
+    /// rotational one's ceiling and trickle ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+    bulk: BulkLevel,
+    /// The devices a root names the media of, by their numbers, and whether each is rotational, read in
+    /// place of what the kernel says of them (F175)
+    media: Vec<(u64, bool)>,
     /// Every device's pace, few enough to find by a walk
     devices: Mutex<Vec<Arc<TablePace>>>,
 }
@@ -1187,27 +1550,55 @@ impl Paces {
     /// # Arguments
     ///
     /// * `shards` - How many shards the node runs
-    /// * `ceiling` - What the scans of every device read of it a second together, or none to hold
-    ///   each to the ceiling its kind of disk takes (O208)
-    /// * `trickle` - What they read of it a second while a foreground read is in flight on it
-    /// * `device_time` - Each device's busy time a second the scans may take of it together
-    /// * `device_reads` - The most scan reads in flight on each device at once
+    /// * `bulk` - How Bulk gives way at a device (F175)
     #[must_use]
-    pub fn new(
-        shards: usize,
-        ceiling: Option<u64>,
-        trickle: u64,
-        device_time: Duration,
-        device_reads: u32,
-    ) -> Self {
+    pub fn new(shards: usize, bulk: &BulkLevel) -> Self {
         Paces {
             shards,
-            ceiling,
-            trickle,
-            device_time,
-            device_reads,
+            bulk: bulk.clone(),
+            media: Vec::new(),
             devices: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The same paces, the devices of the roots that name their media taken as named, whatever the
+    /// kernel says of them (F175)
+    ///
+    /// # Arguments
+    ///
+    /// * `roots` - Each root that names its device's media, and the media it names
+    ///
+    /// # Errors
+    ///
+    /// When two roots on one device name different media, each named.
+    pub fn with_media(mut self, roots: &[(std::path::PathBuf, Media)]) -> Result<Self, String> {
+        // each root by its device, the first to name one standing for every root on it
+        let mut named: Vec<(u64, Media, &std::path::Path)> = Vec::with_capacity(roots.len());
+        for (root, media) in roots {
+            let Some(device) = device_of(root) else {
+                continue;
+            };
+            match named.iter().find(|(known, ..)| *known == device) {
+                // two roots on one device naming different media cannot both be right
+                Some((_, other, first)) if other != media => {
+                    return Err(format!(
+                        "storage roots {} and {} are on one device but name its media {} and {}; name one media \
+                         for every root on a device, or none for what the kernel says of it",
+                        first.display(),
+                        root.display(),
+                        media_name(*other),
+                        media_name(*media)
+                    ));
+                }
+                Some(_) => {}
+                None => named.push((device, *media, root.as_path())),
+            }
+        }
+        self.media = named
+            .into_iter()
+            .map(|(device, media, _)| (device, media == Media::Rotational))
+            .collect();
+        Ok(self)
     }
 
     /// The pace of the device a path is on, made the first time any shard asks for it
@@ -1225,41 +1616,67 @@ impl Paces {
         if let Some(pace) = devices.iter().find(|pace| pace.device == device) {
             return Some(pace.clone());
         }
-        // what the kernel says of its disk, read once, as the pace is made: its ceiling (O208) and
-        // whether its reads after its scans left it idle may be waking it (item 467)
-        let rotational = super::devices::probe::probe(path).is_ok_and(|facts| facts.rotational)
-            || super::devices::probe::test_rotational();
+        // what a root names of its device, or else what the kernel says of its disk, read once, as the
+        // pace is made: whether it is gated (F175) and whether its reads after its scans left it idle
+        // may be waking it (item 467)
+        let rotational = match self.media.iter().find(|(named, _)| *named == device) {
+            Some((_, rotational)) => *rotational,
+            None => {
+                super::devices::probe::probe(path).is_ok_and(|facts| facts.rotational)
+                    || super::devices::probe::test_rotational()
+            }
+        };
         let pace = Arc::new(self.made(device, rotational));
         devices.push(pace.clone());
         Some(pace)
     }
 
-    /// A device's pace, made by what the kernel says of its disk: the ceiling its kind of disk takes
-    /// unless one is named for every device (O208), and a device that is no rotational disk may
-    /// sleep when its scans leave it idle, so its reads after that may be waking it (item 467)
+    /// A device's pace, made by what is known of its disk: a rotational one keeps the pace every
+    /// device had before levels, its ceiling, its trickle and its share, and its reads never wake it;
+    /// any other is gated by level, its Bulk reads unpaced while nothing higher was in flight within the
+    /// hold and held to the share otherwise (F175), and may sleep when its scans leave it idle (item 467)
     ///
     /// # Arguments
     ///
     /// * `device` - The device, by its number
-    /// * `rotational` - Whether the kernel calls its disk rotational
+    /// * `rotational` - Whether its disk is rotational
     fn made(&self, device: u64, rotational: bool) -> TablePace {
-        // the ceiling named for every device, or its kind of disk's
-        let ceiling = super::conf::scan_ceiling(self.ceiling, rotational);
-        TablePace::new(
+        // every device's floor and depth, a rotational one's ceiling and trickle
+        let bulk = &self.bulk;
+        let pace = TablePace::new(
             device,
             self.shards,
-            ceiling,
-            self.trickle,
-            self.device_time,
-            self.device_reads,
+            bulk.disk.ceiling,
+            bulk.disk.trickle,
+            bulk.device_time.0,
+            bulk.depth,
         )
-        .with_wakes(!rotational)
+        .with_wakes(!rotational);
+        // and a solid state one gated by level (F175)
+        if rotational {
+            pace
+        } else {
+            pace.with_gate(bulk.hold.0)
+        }
     }
 
     /// Every device's pace made so far
     #[must_use]
     pub fn all(&self) -> Vec<Arc<TablePace>> {
         self.devices.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+}
+
+/// A media's name as a config writes it
+///
+/// # Arguments
+///
+/// * `media` - The media
+fn media_name(media: Media) -> &'static str {
+    // as serde writes it
+    match media {
+        Media::SolidState => "solid_state",
+        Media::Rotational => "rotational",
     }
 }
 
@@ -1292,41 +1709,42 @@ impl ScanResources {
     ///
     /// * `conf` - The node's config, `resources.scan_memory` settled
     /// * `shards` - How many shards the node runs
-    #[must_use]
-    pub fn new(conf: &Conf, shards: usize) -> Self {
-        ScanResources {
+    ///
+    /// # Errors
+    ///
+    /// When two storage roots on one device name different media (F175).
+    pub fn new(conf: &Conf, shards: usize) -> Result<Self, String> {
+        // every device's pace, the devices whose roots name their media taken as named (F175)
+        let paces = if conf.scans.enabled {
+            Some(Paces::new(shards, &conf.levels.bulk).with_media(&conf.storage.named_media())?)
+        } else {
+            None
+        };
+        Ok(ScanResources {
             // its waiting draws served in the order they came, so a page whose row fits the budget
             // alone is never starved of its room by smaller pages (F135)
             budget: Budget::in_turn("the scan budget", conf.resources.scan_budget() as u64),
-            paces: conf
-                .scans
-                .enabled
-                .then(|| {
-                    Paces::new(
-                        shards,
-                        conf.scans.ceiling,
-                        conf.scans.trickle,
-                        conf.scans.device_time.0,
-                        conf.scans.device_reads,
-                    )
-                }),
+            paces,
             // a client's scan is answered on every node that grants it, a cluster's since its
-            // scans' wire version (F151), so every node with scans on reads its links; their
-            // answers paced at a share of each (F147)
+            // scans' wire version (F151), so every node with scans on reads its links; their Bulk
+            // answers paced at a share of each (F147, F175)
             links: conf.scans.enabled.then(|| {
-                Arc::new(crate::server::link_pace::Links::read(conf.scans.link_share, conf.scans.link_speed))
+                Arc::new(crate::server::link_pace::Links::read(conf.levels.bulk.link_share, conf.scans.link_speed))
             }),
             // and no principal holding past its share of the budget unwritten (F148)
             principals: crate::server::scan_shares::PrincipalHolds::default(),
             // and each scan's poll ended by its own clock past the budget, unless none is set (O224)
             poll_budget: conf.scans.poll_budget_duration(),
-        }
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{burst_of, PagePace, Paces, Placement, TablePace, CREDIT, LEARN_BYTES, WAKE_GAP};
+    use super::{burst_of, IoKind, PagePace, Paces, Placement, ReadAt, TablePace, CREDIT, LEARN_BYTES, WAKE_GAP};
+    use crate::server::conf::BulkLevel;
+    use crate::shared::levels::LatencyLevel;
+    use crate::shared::pools::Media;
     use glommio::LocalExecutorBuilder;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -1344,7 +1762,7 @@ mod tests {
         assert!(pace.take(CREDIT, 0).is_err());
         assert_eq!(pace.idle_bytes(), CREDIT);
         // shard one's read makes the device busy for shard zero's scans too
-        let read = pace.foreground(1);
+        let read = pace.foreground(1, LatencyLevel::Standard);
         assert!(pace.busy());
         assert_eq!(pace.foreground_reads(), 1);
         // the ceiling holds none, so nothing is trickled
@@ -1356,7 +1774,7 @@ mod tests {
         assert_eq!(pace.trickled_bytes(), CREDIT);
         assert!(pace.take(CREDIT, 0).is_err());
         // and a slot past the node's shards still counts
-        let other = pace.foreground(5);
+        let other = pace.foreground(5, LatencyLevel::Standard);
         assert_eq!(pace.foreground_reads(), 2);
         drop((read, other));
         assert!(!pace.busy());
@@ -1431,7 +1849,7 @@ mod tests {
         let (idle, _) = pace.next_chunk(u64::MAX);
         assert_eq!(idle, burst_of(1 << 30));
         // a foreground read begins before the chunk is taken: refused with no wait, nothing taken
-        let read = pace.foreground(0);
+        let read = pace.foreground(0, LatencyLevel::Standard);
         assert_eq!(pace.take(idle, 0), Err(Duration::ZERO));
         assert_eq!((pace.idle_bytes(), pace.trickled_bytes()), (0, 0));
         // sized again it is the trickle's, and taken whole from it
@@ -1497,7 +1915,7 @@ mod tests {
     #[test]
     fn every_shard_on_a_device_shares_its_pace() {
         let dir = std::env::temp_dir();
-        let paces = Paces::new(4, Some(100 << 20), 2 << 20, Duration::from_millis(75), 4);
+        let paces = Paces::new(4, &BulkLevel::default().disk_ceiling(100 << 20).disk_trickle(2 << 20).depth(4));
         let first = paces.of(&dir).expect("a device");
         let again = paces.of(&dir.join("not-made-yet").join("archives")).expect("its parent's device");
         assert!(Arc::ptr_eq(&first, &again));
@@ -1514,7 +1932,7 @@ mod tests {
             .spawn(|| async move {
                 // a trickle of sixteen credits a second, holding a tenth of a second's worth
                 let pace = Arc::new(TablePace::new(7, 1, 1 << 30, 16 * CREDIT, Duration::from_secs(1), 4));
-                let read = pace.foreground(0);
+                let read = pace.foreground(0, LatencyLevel::Standard);
                 let mut page = PagePace::new(pace.clone());
                 // eight credits, taken 1.6 at a time: the first held, the other 6.4 at sixteen a
                 // second, four tenths of a second
@@ -1680,7 +2098,7 @@ mod tests {
         }
         LocalExecutorBuilder::default()
             .spawn(move || async move {
-                let paces = Paces::new(1, Some(1 << 30), 1 << 30, Duration::from_millis(75), 4);
+                let paces = Paces::new(1, &BulkLevel::default().disk_ceiling(1 << 30).disk_trickle(1 << 30).depth(4));
                 let pace = paces.of(&dir).expect("a device");
                 // two rounds: an idle past the gap, a wake, then half a mebibyte read awake
                 for _ in 0..2 {
@@ -1732,7 +2150,7 @@ mod tests {
         assert_eq!((pace.wake_reads(), pace.wake_reads_taught()), (2, 0));
         // a foreground read in flight says the device is awake, however long its scans left it
         let later = start + Duration::from_secs(1);
-        let foreground = pace.foreground(0);
+        let foreground = pace.foreground(0, LatencyLevel::Standard);
         assert_eq!(pace.place(later), Some(Placement::Awake));
         pace.end_place(4096, later, Placement::Awake);
         drop(foreground);
@@ -1829,37 +2247,199 @@ mod tests {
         assert_eq!((pace.wake_reads(), pace.wake_reads_taught()), (3, 3));
     }
 
-    /// A device's scans are held to the ceiling of the kind of disk the kernel says it is on unless
-    /// the config names one for every device: 256 MiB a solid state device, 100 MiB a rotational disk
-    /// ([O208](../../../docs/src/appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device))
+    /// A device's scans are paced by what the kernel says its disk is unless a root names it: a
+    /// rotational one keeps the ceiling and trickle every device had before levels, 100 MiB and 2 MiB a
+    /// second, and a solid state one is gated by level with a 5 ms hold, bound by no ceiling of its own,
+    /// and may be woken by its scans' reads (O208, item 467,
+    /// [F175](../../../docs/src/features/latency-levels-at-a-device.md))
     #[test]
-    fn a_devices_ceiling_follows_what_the_kernel_says_of_it() {
-        // the product's scan settings, no ceiling named
-        let scans = crate::server::conf::Scans::default();
-        let paces = Paces::new(1, scans.ceiling, scans.trickle, scans.device_time.0, scans.device_reads);
+    fn a_devices_pace_follows_what_is_known_of_its_disk() {
+        // the product's Bulk settings
+        let bulk = BulkLevel::default();
+        let paces = Paces::new(1, &bulk);
         // a temporary directory's device, which a test's override may call a disk
         let dir = std::env::temp_dir();
         let rotational = super::super::devices::probe::probe(&dir).is_ok_and(|facts| facts.rotational)
             || super::super::devices::probe::test_rotational();
         let pace = paces.of(&dir).expect("a device");
-        // held to its kind of disk's ceiling, and its trickle whatever the kind
-        let expected: u64 = if rotational { 100 << 20 } else { 256 << 20 };
-        assert_eq!(
-            pace.ceiling(),
-            expected,
-            "a {} device's scans were held to {} bytes a second",
-            if rotational { "rotational" } else { "solid state" },
-            pace.ceiling()
-        );
-        assert_eq!(pace.trickle(), 2 << 20);
-        // each kind of disk its own, whatever the test's disks are, and only a solid state one may be
-        // woken by its scans' reads (item 467)
+        // gated unless its disk is rotational, the disk's ceiling and trickle held whatever the kind
+        assert_eq!(pace.gate(), (!rotational).then_some(Duration::from_millis(5)), "rotational: {rotational}");
+        assert_eq!((pace.ceiling(), pace.trickle()), (100 << 20, 2 << 20));
+        // each kind its own, whatever the test's disks are, and only a solid state one may be woken by
+        // its scans' reads (item 467)
         let solid = paces.made(7, false);
         let disk = paces.made(8, true);
-        assert_eq!((solid.ceiling(), disk.ceiling()), (256 << 20, 100 << 20));
+        assert_eq!((solid.gate(), disk.gate()), (Some(Duration::from_millis(5)), None));
         assert!(solid.wakes() && !disk.wakes());
-        // a ceiling named for every device is every device's, whatever its disk
-        let named = Paces::new(1, Some(50 << 20), scans.trickle, scans.device_time.0, scans.device_reads);
-        assert_eq!((named.made(7, false).ceiling(), named.made(8, true).ceiling()), (50 << 20, 50 << 20));
+        // a solid state device's Bulk is bound by no ceiling while it is open, a disk's by its ceiling
+        assert_eq!((solid.second_bytes(), disk.second_bytes()), (u64::MAX, 100 << 20));
+        // and a hold named is every solid state device's
+        let named = Paces::new(1, &BulkLevel::default().hold(Duration::from_millis(1)));
+        assert_eq!(named.made(7, false).gate(), Some(Duration::from_millis(1)));
+    }
+
+    /// A root that names its device's media is taken at its word whatever the kernel says, and two
+    /// roots on one device naming different media are refused by name
+    /// ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+    #[test]
+    fn a_roots_named_media_overrides_the_probe() {
+        let bulk = BulkLevel::default();
+        // a root not made yet, on the temporary directory's device
+        let dir = std::env::temp_dir();
+        let root = dir.join("named-media-root");
+        // named rotational: a disk's pace, ungated, never woken
+        let disk = Paces::new(1, &bulk)
+            .with_media(&[(root.clone(), Media::Rotational)])
+            .expect("one media for the device");
+        let pace = disk.of(&dir).expect("a device");
+        assert_eq!(pace.gate(), None);
+        assert!(!pace.wakes());
+        // named solid state: gated, whatever a test's override calls the device
+        let solid = Paces::new(1, &bulk)
+            .with_media(&[(root.clone(), Media::SolidState)])
+            .expect("one media for the device");
+        assert_eq!(solid.of(&dir).expect("a device").gate(), Some(Duration::from_millis(5)));
+        // two roots on one device naming one media are taken, and naming two refused by name
+        assert!(Paces::new(1, &bulk)
+            .with_media(&[(dir.clone(), Media::Rotational), (root.clone(), Media::Rotational)])
+            .is_ok());
+        let refused = Paces::new(1, &bulk)
+            .with_media(&[(dir.clone(), Media::Rotational), (root, Media::SolidState)])
+            .expect_err("two media for one device were taken");
+        assert!(
+            refused.contains("rotational") && refused.contains("solid_state") && refused.contains(&dir.display().to_string()),
+            "{refused}"
+        );
+    }
+
+    /// Every I/O on a device is counted at its level in its shard's slot: Bulk's shuts nothing, and a
+    /// Standard or Critical read or write, a WAL's sync among them, shuts a solid state device's gate
+    /// while it is in flight and for a hold past the look that saw it end, even one that began and
+    /// ended between two looks; a disk's trickle binds on reads alone
+    /// ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+    #[test]
+    fn every_io_on_a_device_is_counted_at_its_level() {
+        let hold = Duration::from_millis(5);
+        let pace = TablePace::new(7, 2, CREDIT, CREDIT, Duration::from_millis(75), 16).with_gate(hold);
+        let now = Instant::now();
+        // nothing counted yet, and a gate that never saw any I/O is open
+        for level in [LatencyLevel::Critical, LatencyLevel::Standard, LatencyLevel::Bulk] {
+            assert_eq!(pace.counted(level), 0, "{level:?}");
+        }
+        assert!(pace.open(now));
+        // a Bulk read is counted at its level and shuts nothing
+        let bulk = pace.io(0, LatencyLevel::Bulk, IoKind::Read);
+        assert_eq!(pace.counted(LatencyLevel::Bulk), 1);
+        assert!(!pace.contended() && pace.open(now));
+        drop(bulk);
+        assert!(pace.open(now));
+        // a get's read at Critical on one shard and a WAL's batch at Standard on the other, each counted
+        // at its level and in flight until it ends
+        let read = pace.foreground(1, LatencyLevel::Critical);
+        let wal = pace.io(0, LatencyLevel::Standard, IoKind::Write);
+        assert_eq!((pace.counted(LatencyLevel::Critical), pace.counted(LatencyLevel::Standard)), (1, 1));
+        assert_eq!((pace.foreground_reads(), pace.writes_in_flight()), (1, 1));
+        assert!(pace.busy() && pace.contended());
+        // shut while either is in flight, however long ago the gate last looked
+        assert!(!pace.open(now + Duration::from_secs(1)));
+        drop(read);
+        assert!(!pace.open(now + Duration::from_secs(1)));
+        drop(wal);
+        assert_eq!((pace.foreground_reads(), pace.writes_in_flight()), (0, 0));
+        // both ended: shut from the look that saw them end until a hold past it
+        let later = now + Duration::from_secs(2);
+        assert!(!pace.open(later));
+        assert!(!pace.open(later + Duration::from_millis(4)));
+        assert!(pace.open(later + hold));
+        // an I/O begun and ended between two looks shuts it from the look that sees it ended
+        drop(pace.io(1, LatencyLevel::Standard, IoKind::Write));
+        assert!(!pace.open(later + Duration::from_millis(10)));
+        assert!(pace.open(later + Duration::from_millis(15)));
+        assert_eq!(pace.counted(LatencyLevel::Standard), 2);
+        // a disk has no gate, and its trickle binds while a read is in flight, never a write
+        let disk = TablePace::new(8, 1, CREDIT, CREDIT, Duration::from_millis(75), 16);
+        assert!(!disk.open(now));
+        let write = disk.io(0, LatencyLevel::Standard, IoKind::Write);
+        assert!(!disk.busy() && disk.contended());
+        drop(write);
+        let read = disk.foreground(0, LatencyLevel::Standard);
+        assert!(disk.busy());
+        drop(read);
+    }
+
+    /// A solid state device's gate lets Bulk on unpaced while no Standard or Critical I/O was in flight
+    /// within its hold, sixteen reads deep, and holds it to its share alone at the same depth while one
+    /// is in flight or was within the hold; a disk keeps the ceiling and trickle
+    /// ([X43](../../../docs/src/future-work/scans/latency-levels-priced.md), F175)
+    #[test]
+    fn the_gate_holds_bulk_to_its_floor_while_standard_io_is_in_flight() {
+        // a 30 ms hold on a device sixteen reads deep, its ceiling and trickle a credit each, which a gated
+        // device never reads, its share 75 ms a second, so 7.5 ms at once
+        let burst = 7_500_000;
+        let hold = Duration::from_millis(30);
+        let pace = TablePace::new(7, 1, CREDIT, CREDIT, Duration::from_millis(75), 16).with_gate(hold);
+        let now = Instant::now();
+        // open: past the ceiling and the share both, again and again, each counted as taken idle
+        assert!((0..3).all(|_| pace.take(16 * CREDIT, burst) == Ok(())));
+        assert_eq!((pace.gate_takes(), pace.idle_bytes()), ((3, 0), 48 * CREDIT));
+        // and sixteen reads placed, the seventeenth not
+        assert!((0..16).all(|_| pace.start_read(now)));
+        assert!(!pace.start_read(now));
+        (0..16).for_each(|_| pace.end_read(CREDIT, now));
+        // a WAL's write in flight shuts it: bytes past the ceiling and the trickle still taken before a
+        // cost is learned, but the share's burst once only once one is
+        let wal = pace.io(0, LatencyLevel::Standard, IoKind::Write);
+        assert!((0..3).all(|_| pace.take(16 * CREDIT, 0) == Ok(())));
+        assert_eq!(pace.take(CREDIT, burst), Ok(()));
+        assert!(pace.take(CREDIT, burst).is_err());
+        // still sixteen deep while shut
+        assert!((0..16).all(|_| pace.start_read(now)));
+        assert!(!pace.start_read(now));
+        (0..16).for_each(|_| pace.end_read(CREDIT, now));
+        assert_eq!((pace.gate_takes(), pace.trickled_bytes()), ((3, 4), 49 * CREDIT));
+        // the write ended: shut for its hold, then open again, the spent share passed over
+        drop(wal);
+        assert!(!pace.open(Instant::now()));
+        std::thread::sleep(hold + Duration::from_millis(10));
+        assert_eq!(pace.take(CREDIT, burst), Ok(()));
+        // with no gate, today's pace: the ceiling's credit once, then a wait
+        let today = TablePace::new(7, 1, CREDIT, CREDIT, Duration::from_millis(75), 16);
+        assert_eq!(today.take(16 * CREDIT, 0), Ok(()));
+        assert!(today.take(16 * CREDIT, 0).is_err());
+    }
+
+    /// A Standard or Critical scan read is never held: it takes no place among its device's Bulk reads
+    /// and waits for none, is counted as the device's read at its level until it ends, and its page takes
+    /// nothing of its device's pace ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+    #[test]
+    fn a_standard_scan_read_is_never_held_and_is_counted_as_the_devices_read() {
+        LocalExecutorBuilder::default()
+            .spawn(|| async move {
+                // a gated device with one Bulk read in flight at most
+                let pace = Arc::new(
+                    TablePace::new(7, 2, CREDIT, CREDIT, Duration::from_millis(75), 1).with_gate(Duration::from_millis(5)),
+                );
+                // a Bulk read takes the one place there is
+                let bulk = pace.read_at(4096, None, ReadAt::bulk(0)).await.expect("a place");
+                // a Standard read beside it waits for none, counted as the device's read on its shard
+                let standard = ReadAt {
+                    level: LatencyLevel::Standard,
+                    slot: 1,
+                };
+                let read = pace.read_at(4096, None, standard).await.expect("never held");
+                assert_eq!(pace.foreground_reads(), 1);
+                assert_eq!((pace.counted(LatencyLevel::Bulk), pace.counted(LatencyLevel::Standard)), (1, 1));
+                assert!(!pace.open(Instant::now()));
+                drop(read);
+                assert_eq!(pace.foreground_reads(), 0);
+                drop(bulk);
+                // and a Standard page takes nothing of its device's pace, however much it reads
+                let mut page = PagePace::new(pace.clone()).at(standard);
+                assert!(page.take(1 << 40).await);
+                assert_eq!((page.waited(), pace.idle_bytes(), pace.trickled_bytes()), (Duration::ZERO, 0, 0));
+            })
+            .expect("an executor")
+            .join()
+            .expect("the test ran");
     }
 }

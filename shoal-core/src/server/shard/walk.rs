@@ -67,7 +67,8 @@ use crate::server::budget::{Permit, Shed, DRAW_WAIT};
 use crate::server::conf::Scans;
 use crate::server::faults;
 use crate::server::scan_shares::{FairShare, PrincipalHolds, ScanPrincipal};
-use crate::server::scans::{OwedPage, PagePace, PageWatch};
+use crate::server::scans::{OwedPage, PagePace, PageWatch, ReadAt};
+use crate::shared::levels::LatencyLevel;
 use crate::shared::protocol::scan::{ScanEnded, SCAN_PAGES_A_CONNECTION, SCAN_SHED_WAIT_LEAST};
 use crate::server::step_clock::{PolledCpu, StepClock};
 use crate::server::steps::{Steps, STEP};
@@ -183,6 +184,10 @@ pub struct WalkAsk {
     /// partitions are counted at its capture where they can be, never encoded only to be counted
     /// ([O184](../../../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy))
     pub counts: bool,
+    /// The latency level a scan's page is read at: a Bulk page's reads give way at their device, a
+    /// Standard or Critical one's are never held; a driver's page paces nothing, so its level is never
+    /// read ([F175](../../../../docs/src/features/latency-levels-at-a-device.md))
+    pub latency: LatencyLevel,
 }
 
 impl WalkAsk {
@@ -209,6 +214,7 @@ impl WalkAsk {
             plan: true,
             fields: false,
             counts: false,
+            latency: LatencyLevel::Bulk,
         }
     }
 
@@ -295,6 +301,8 @@ impl WalkAsk {
             fields: fields.unwrap_or(false),
             // an admin walk hands its rows out, and counts none of them alone (O184)
             counts: false,
+            // and a scan's class among them reads at Bulk, as every scan did before levels (F175)
+            latency: LatencyLevel::Bulk,
         })
     }
 }
@@ -3263,7 +3271,13 @@ where
         // within its trickle; a driver's go as fast as they always did (F119)
         let pace = match ask.class {
             WalkClass::Driver => None,
-            WalkClass::Scan => pending.pace().map(|pace| PagePace::reporting(pace, progress)),
+            WalkClass::Scan => pending.pace().map(|pace| {
+                // at its page's level, counted in this shard's slot on its device (F175)
+                PagePace::reporting(pace, progress).at(ReadAt {
+                    level: ask.latency,
+                    slot: self.shard_id,
+                })
+            }),
         };
         let (held_table, class) = (ask.table.0, ask.class);
         let spawned = glommio::spawn_local_into(

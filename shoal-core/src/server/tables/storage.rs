@@ -912,6 +912,10 @@ impl<N: TableNameSupport> FullArchiveMap<N> {
             if let Some(pace) = paces.of(&fs_map.maps_dir()) {
                 fs_map.set_maps_pace(pace);
             }
+            // and its intent log by its own, whose writes and syncs it counts there as Standard I/O (F175)
+            if let Some(pace) = paces.of(&fs_map.intent_dir()) {
+                fs_map.set_log_pace(pace);
+            }
         }
     }
 

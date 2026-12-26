@@ -101,6 +101,7 @@ storage:
     filesystem:
       latency_sensitive:
         path: "/opt/shoal"
+        # media: solid_state         # rotational or solid_state, over what the kernel says of the root's device (F175)
         buffer_size: 512             # floor; bytes, or "4KiB" style strings
         max_buffer_size: "256KiB"    # ceiling the staging buffer sizes itself up to
         write_behind: 128
@@ -137,14 +138,19 @@ cluster:                             # absent: a standalone node. see `### clust
 scans:                               # optional; what this node does for a scan's pages (F116). see `### scans` below
   enabled: true                      # default
   pages_in_flight: 2                 # default
-  # ceiling: 100MiB                  # unset by default: 256MiB a solid state device, 100MiB a rotational one (O208); a second, every shard's scans of one device together, named for every device (F119)
-  trickle: 2MiB                      # default; a second, while a foreground read is in flight on the device
-  device_time: 75ms                  # default; a device's busy time a second the scans take of it together (F128)
-  device_reads: 16                   # default; scan reads in flight on a device at once (F128, O146)
-  link_share: 25%                    # default; of each link's speed, every scan answer leaving by it together (F147)
+  # ceiling, trickle, device_time, device_reads and link_share moved to levels.bulk (F175): set here, the start is refused
   # link_speed: 2.5Gbit              # read from each interface unless set; a gigabit where one reports none (F147)
   # stall_after: 30s                 # a scan's answer its client takes none of for this ends the connection (item 380)
   poll_budget: 40us                  # default; past this since its shard's last io poll a scan's step ends its poll, null for the timer alone (O224)
+levels:                              # optional; what each latency level takes of a device and a link (F175). see `### levels` below
+  bulk:
+    hold: 5ms                        # default; a solid state device stays shut to Bulk this long after Standard or Critical I/O
+    device_time: 75ms                # default; Bulk's floor while shut, a device's busy time a second (F128); a rotational device's share
+    depth: 16                        # default; Bulk's reads in flight on a device at once, never under 4 (O146, O155)
+    link_share: 25%                  # default; of each link's speed, every scan answer leaving by it together (F147)
+    disk:                            # a rotational device's pace, kept as F119's whatever else uses it
+      ceiling: 100MiB                # default; a second, every shard's Bulk reads of one device together
+      trickle: 2MiB                  # default; a second, while a Standard or Critical read is in flight on the device
 ```
 
 ### resources
@@ -1040,18 +1046,41 @@ waits on.
 | --- | --- | --- |
 | `enabled` | `true` | Whether this node answers a scan's pages at all; a scan's page is refused `InvalidRequest` when it does not, and its drivers' walks go on either way |
 | `pages_in_flight` | `2` | How many scan pages one shard reads at once before it sheds another, beside the two of its drivers'; `0` with scans answered refuses the node's start |
-| `ceiling` | ~~`100MiB`~~ none: `256MiB` a solid state device, `100MiB` a rotational one | The bytes a second every shard's scans read of one device together, its idle time or not ([F119](../features/scan-pacing.md)); ~~provisional until X18 measures it~~ the bound under `device_time` since [F128](../features/device-time-pace.md). Named, it is every device's; unnamed, each device takes the ceiling of the kind of disk the kernel says it is on, since [O208](../appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device) |
-| `trickle` | `2MiB` | The bytes a second they read of it while any shard has a foreground read in flight on it, so a device that is never idle never starves a scan; ~~provisional until X18~~ kept by F128. Either at `0`, or a trickle past the ceiling (a rotational disk's, `100MiB`, when none is named), refuses the node's start while scans are answered |
-| `device_time` | `75ms` | The busy time a second every shard's scans take of one device together, at what their own reads have shown a byte of it costs ([F128](../features/device-time-pace.md)): about 32 MiB a second of a 970 EVO, ~~the ceiling on an Optane~~ about 117 MiB of the lab's Optane under its 256 MiB ceiling (O208), under one of a disk. `0`, or more than a second, refuses the node's start while scans are answered |
-| `device_reads` | ~~`4`~~ `16` | The most scan reads in flight on one device at once, every shard's together; `0` refuses the node's start while scans are answered, and a number under `4` is raised to it with one warning at the start, since so few reads in flight slow a scan far more than they spare the device ([O155](../appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold)) |
-| `link_share` | `25%` | The share of each link's speed every scan answer leaving by it takes together, shared out among the connections writing one and paced on each by the kernel ([F147](../features/scan-link-pace.md)); `null` paces none, and one at `0%` or past `100%` refuses the node's start. A loopback connection is never paced. A quarter, chosen from [the lab's sweep](../future-work/scans/link-pace.md#the-sweep) (2026-11-13), where it cost the foreground's inserts what an eighth did for a scan twice as fast |
+| ~~`ceiling`~~ | ~~none: `256MiB` a solid state device, `100MiB` a rotational one~~ | ~~The bytes a second every shard's scans read of one device together (F119, O208)~~ **moved to `levels.bulk.disk.ceiling`** by [F175](../features/latency-levels-at-a-device.md), a rotational device's alone; set here, it refuses the node's start, naming its new key |
+| ~~`trickle`~~ | ~~`2MiB`~~ | ~~The bytes a second they read of it while any shard has a foreground read in flight on it~~ **moved to `levels.bulk.disk.trickle`** by F175; set here, it refuses the node's start |
+| ~~`device_time`~~ | ~~`75ms`~~ | ~~The busy time a second every shard's scans take of one device together (F128)~~ **moved to `levels.bulk.device_time`** by F175, Bulk's floor on a solid state device while it is shut; set here, it refuses the node's start |
+| ~~`device_reads`~~ | ~~`16`~~ | ~~The most scan reads in flight on one device at once (O146, O155)~~ **moved to `levels.bulk.depth`** by F175; set here, it refuses the node's start |
+| ~~`link_share`~~ | ~~`25%`~~ | ~~The share of each link's speed every scan answer leaving by it takes together (F147)~~ **moved to `levels.bulk.link_share`** by F175; set here, `null` included, it refuses the node's start |
 | `link_speed` | none | The speed every link but loopback is taken to have, `"1Gbit"`, `"2.5Gbit"` or `"2500Mbit"`, in place of what each interface reports at the node's start; unset, an interface that reports none (`-1`) is taken at a gigabit. Set it where an interface misreports, as a container's does, or where the narrowest link is beyond the node's own |
 | `stall_after` | 30s | How long a scan's answer may wait with none of it taken by its client before the node ends the connection, every answer it owes and their draws on the scan budget let go with it. Far past what a frame takes at any link's share among many connections, so only a client that has stopped reading meets it; a connection whose client takes none for a second meanwhile takes no share of its link ([item 380](../appendix/resolved/unread-scan-answers-bounded.md)) |
 | `poll_budget` | `40us` | How long past its shard's last io poll a scan's step ends its poll, asking for a preemption so the shard polls its rings before any queue runs again ([O224](../appendix/optimizations.md#o224-a-scans-poll-ends-only-at-its-queues-preempt-timer-which-a-gets-arrival-cannot-cut-short)). A get's arrival is seen only at such a poll, and the scan queue's 100 µs timer alone let a scan's poll run to its first step past it with a get waiting; 40 µs is that goal less a client page's cut, the longest item between two steps. Written with `us`, `ms` or `s`; `null` ends a scan's poll at its queue's timer alone, and `0us` refuses the node's start. Each poll it ends costs an io poll; a driver's walk and a merge never take it |
 
-A scan's archived reads are paced by the device their table's archives are on: as fast as the
-ceiling ~~allows~~ and the device's share of time allow while no get or write is reading the device,
-and at the trickle while one is. A driver's walk is not paced. A scan's answers are paced too, on the wire: every connection writing one leaves at no more than its part of `link_share` of its link (F147).
+~~A scan's archived reads are paced by the device their table's archives are on: as fast as the
+ceiling and the device's share of time allow while no get or write is reading the device, and at the
+trickle while one is.~~ A scan's archived reads are paced by the device their table's archives are on,
+by its level, as `levels` below says. A driver's walk is not paced. A scan's answers are paced too, on the wire:
+every connection writing one leaves at no more than its part of `levels.bulk.link_share` of its link (F147).
+
+### levels
+
+What each latency level takes of a node's devices and links
+([F175](../features/latency-levels-at-a-device.md), [Q63](../future-work/scans/contract.md#q63-the-latency-levels-a-request-names-2026-12-25)).
+Only Bulk gives way, so only Bulk has settings: a Critical or Standard request's reads are never held at a device. A
+scan, a listing and an aggregate are Bulk unless they name a level, and an ordered page is Standard.
+
+| Key | Default | Means |
+| --- | --- | --- |
+| `bulk.hold` | `5ms` | How long a solid state device stays shut to Bulk after a Standard or Critical I/O on it was last in flight: a get's read, a WAL's batch or an intent log's write or sync, a merge, an order index's commit. While it is open, Bulk reads up to `depth` at once, paced by nothing. A rotational device has no hold |
+| `bulk.device_time` | `75ms` | Bulk's floor while a solid state device is shut, and a rotational device's share always: the busy time a second every shard's Bulk reads take of one device together, at what their own reads have shown a byte of it costs ([F128](../features/device-time-pace.md)). `0`, or more than a second, refuses the node's start |
+| `bulk.depth` | `16` | The most Bulk reads in flight on one device at once, every shard's together, open or shut; `0` refuses the node's start, and a number under `4` is raised to it with one warning ([O155](../appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold)) |
+| `bulk.link_share` | `25%` | The share of each link's speed every scan answer leaving by it takes together, paced on each connection by the kernel ([F147](../features/scan-link-pace.md)); `null` paces none, and `0%` or past `100%` refuses the node's start. Every scan answer's, whatever its level, until m40-link paces Bulk's alone |
+| `bulk.disk.ceiling` | `100MiB` | The bytes a second every shard's Bulk reads take of one rotational device together, idle or not ([F119](../features/scan-pacing.md)). A solid state device has none |
+| `bulk.disk.trickle` | `2MiB` | The bytes a second they take of it while a Standard or Critical read is in flight on it, so a disk that is never idle never starves Bulk. Either at `0`, or a trickle past the ceiling, refuses the node's start |
+
+Whether a device is rotational is what the kernel says of it, unless a root names its `media`
+(`storage.default.filesystem.latency_sensitive.media` or `throughput_sensitive.media`, or a table's own):
+`rotational` keeps today's pace on a device the kernel calls solid state, and `solid_state` gates one it calls
+rotational. Two roots on one device that name different media refuse the node's start by name.
 
 ### What to set these to
 

@@ -1875,6 +1875,27 @@ impl Storage {
             .collect()
     }
 
+    /// Every root that names the media of the device under it, with the media it names, the default's
+    /// and each table's own, a root named twice listed twice
+    /// ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+    #[must_use]
+    pub fn named_media(&self) -> Vec<(PathBuf, crate::shared::pools::Media)> {
+        // every filesystem setting a table can write under: the default's, then each table's own
+        let settings = std::iter::once(&self.default.filesystem).chain(self.tables.values().map(|settings| match settings {
+            TableSettings::FS(filesystem) => filesystem,
+        }));
+        // each of its two roots that names one
+        settings
+            .flat_map(|fs| {
+                [
+                    fs.latency_sensitive.media.map(|media| (fs.latency_sensitive.path.clone(), media)),
+                    fs.throughput_sensitive.media.map(|media| (fs.throughput_sensitive.path.clone(), media)),
+                ]
+            })
+            .flatten()
+            .collect()
+    }
+
     /// The roots a snapshot of one table is received into and installed under, with their uses
     ///
     /// A stream is assembled under the primary; a persistent table's install copies its records
@@ -2281,46 +2302,31 @@ impl Tracing {
 /// How many scan pages one shard reads at once when the config says nothing
 pub const DEFAULT_SCAN_PAGES: usize = 2;
 
-/// What every shard's scans read of one device a second together when the config names no ceiling
-/// and the kernel calls its disk solid state: 256 MiB, a solid state device's recovery ceiling's
-/// figure ([O208](../../../docs/src/appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device))
+/// What every shard's Bulk scans read of one rotational device a second together when the config
+/// names no ceiling: F119's 100 MiB, near X9's 100 MiB/s, its share of busy time holding a disk's
+/// scans far under it ([F119](../../../docs/src/features/scan-pacing.md), O208)
 ///
-/// Past what F128's share of busy time gives the lab's fastest device, so the share bounds a fast
-/// device's scans rather than the ceiling. On the lab's cluster it read Big alone 1.13 times as fast
-/// as F119's 100 MiB, europa's Optane at 117 MiB a second where it was held at 99, and the cell's
-/// p99s beside the scan overlapped (O208's A/B, 2026-12-14).
-pub const SSD_SCAN_CEILING: u64 = 256 << 20;
-
-/// What every shard's scans read of one device a second together when the config names no ceiling
-/// and the kernel calls its disk rotational: F119's 100 MiB, near X9's 100 MiB/s, its share of busy
-/// time holding a disk's scans far under it ([F119](../../../docs/src/features/scan-pacing.md), O208)
+/// ~~A solid state device's was 256 MiB (O208)~~: since
+/// [F175](../../../docs/src/features/latency-levels-at-a-device.md) a solid state device has no ceiling, its
+/// Bulk reads gated by the levels above them, and this is a rotational device's alone (Q63).
 pub const HDD_SCAN_CEILING: u64 = 100 << 20;
 
-/// The bytes a second every shard's scans read of one device together: the ceiling the config named
-/// for every device, or else the one the kind of disk the kernel says it is on takes
-/// ([O208](../../../docs/src/appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device))
-///
-/// Chosen by what the kernel says of the disk, as a pool device's recovery ceiling is
-/// (`DeviceSpec::recovery_rate`), since a table's archive root names no class.
-///
-/// # Arguments
-///
-/// * `named` - The ceiling the config named for every device, if it named one
-/// * `rotational` - Whether the kernel calls the device's disk rotational
-#[must_use]
-pub fn scan_ceiling(named: Option<u64>, rotational: bool) -> u64 {
-    // a named ceiling is every device's, whatever its disk
-    named.unwrap_or(if rotational { HDD_SCAN_CEILING } else { SSD_SCAN_CEILING })
-}
-
-/// What they read of it a second while a foreground read is in flight on it when the config says
-/// nothing, provisional until X18 measures it (F119)
+/// What a rotational device's Bulk scans read of it a second while a Standard or Critical read is in
+/// flight on it, when the config says nothing (F119); a rotational device's alone since F175
 pub const DEFAULT_SCAN_TRICKLE: u64 = 2 << 20;
 
-/// The busy time a second every shard's scans keep one device for together when the config says
-/// nothing: X18's 75 ms, about 32 MiB a second of a 970 EVO, 115 of an Optane and under one of a
-/// disk ([F128](../../../docs/src/features/device-time-pace.md))
+/// Bulk's floor of one device's busy time a second, every shard's scans together, when the config says
+/// nothing: X18's 75 ms, about 32 MiB a second of a 970 EVO, 115 of an Optane and under one of a disk
+/// ([F128](../../../docs/src/features/device-time-pace.md)); a rotational device's pace always, and a solid
+/// state device's only while its gate is shut (F175)
 pub const DEFAULT_SCAN_DEVICE_TIME: std::time::Duration = std::time::Duration::from_millis(75);
+
+/// How long a solid state device stays shut to Bulk past the last Standard or Critical I/O in flight on
+/// it, when the config says nothing: 5 ms, which held W7's budget on europa's Optane and the lab's 970
+/// EVOs alike, where every hold of 2 ms or less broke it on a 970 EVO
+/// ([X43](../../../docs/src/future-work/scans/latency-levels-priced.md#leg-2-a-device-the-gate-by-hold-and-depth),
+/// Q63, F175)
+pub const DEFAULT_BULK_HOLD: std::time::Duration = std::time::Duration::from_millis(5);
 
 /// How long a scan's answer may wait with none of it taken by its client before its node ends the
 /// connection, when the config says nothing
@@ -2582,35 +2588,25 @@ pub struct Scans {
     pub enabled: bool,
     /// How many scan pages one shard reads at once before it sheds another
     pub pages_in_flight: usize,
-    /// The bytes a second every shard's scans read of one device together, idle or not, the same for
-    /// every device ([F119](../../../docs/src/features/scan-pacing.md)); none unless set, each
-    /// device then held to what the kernel says of its disk: [`SSD_SCAN_CEILING`] a solid state
-    /// one, [`HDD_SCAN_CEILING`] a rotational one
-    /// ([O208](../../../docs/src/appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device))
-    #[serde(
-        deserialize_with = "utils::deserialize_optional_byte_size_u64",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub ceiling: Option<u64>,
-    /// The bytes a second they read of it while any shard has a foreground read in flight on it,
-    /// so a device that is never idle never starves a scan; 2 MiB unless set (F119)
-    #[serde(deserialize_with = "utils::deserialize_byte_size_u64")]
-    pub trickle: u64,
-    /// The busy time a second every shard's scans keep one device for together, charged at what
-    /// the scans' own reads have shown a byte of it costs; 75 ms unless set, the byte ceiling still
-    /// its bound ([F128](../../../docs/src/features/device-time-pace.md))
-    pub device_time: DurationSpec,
-    /// The reads every shard's scans keep in flight on one device together; ~~4~~ 16 unless set
-    /// (F128, O146), and never fewer than [`SCAN_DEVICE_READS_FLOOR`] once a node settles it (O155)
-    pub device_reads: u32,
-    /// The share of each link's speed every scan answer leaving by it takes together, shared out
-    /// among the connections writing one and paced by the kernel; [`DEFAULT_SCAN_LINK_SHARE`]
-    /// unless set, `null` for none, and a loopback connection never paced
-    /// ([F147](../../../docs/src/features/scan-link-pace.md))
-    pub link_share: Option<Share>,
     /// The speed every link but loopback is taken to have, in place of what its interface reports;
     /// none unless set, an interface that reports none then taken at [`ASSUMED_LINK_SPEED`] (F147)
     pub link_speed: Option<LinkSpeed>,
+    /// Retired by Q63: a rotational device's ceiling is `levels.bulk.disk.ceiling` now, refused by
+    /// name at a node's start ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+    #[serde(default, skip_serializing, deserialize_with = "Retired::present")]
+    ceiling: Option<Retired>,
+    /// Retired by Q63: `levels.bulk.disk.trickle` now, refused by name (F175)
+    #[serde(default, skip_serializing, deserialize_with = "Retired::present")]
+    trickle: Option<Retired>,
+    /// Retired by Q63: `levels.bulk.device_time` now, refused by name (F175)
+    #[serde(default, skip_serializing, deserialize_with = "Retired::present")]
+    device_time: Option<Retired>,
+    /// Retired by Q63: `levels.bulk.depth` now, refused by name (F175)
+    #[serde(default, skip_serializing, deserialize_with = "Retired::present")]
+    device_reads: Option<Retired>,
+    /// Retired by Q63: `levels.bulk.link_share` now, refused by name (F175)
+    #[serde(default, skip_serializing, deserialize_with = "Retired::present")]
+    link_share: Option<Retired>,
     /// How long a scan's answer may wait with none of it taken by its client before the connection
     /// is ended, its answers' draws let go; [`DEFAULT_SCAN_STALL_AFTER`] unless set
     /// ([item 380](../../../docs/src/appendix/resolved/unread-scan-answers-bounded.md))
@@ -2624,22 +2620,21 @@ pub struct Scans {
 }
 
 impl Default for Scans {
-    /// Scans answered, two pages a shard, as many as its drivers read, at 75 ms of a device's time
-    /// a second and at most the ceiling its kind of disk takes (O208), 2 MiB while a foreground read
-    /// is in flight on it, sixteen reads in flight a device (O146), and their answers at a share of
-    /// each link's speed (F147), each scan poll ended 40 µs past its shard's last io poll (O224)
+    /// Scans answered, two pages a shard, as many as its drivers read, every link's speed read from
+    /// its interface (F147), each scan poll ended 40 µs past its shard's last io poll (O224); how a
+    /// Bulk scan gives way at a device and a link is [`Levels`]'s since F175
     fn default() -> Self {
         Scans {
             enabled: true,
             pages_in_flight: DEFAULT_SCAN_PAGES,
-            ceiling: None,
-            trickle: DEFAULT_SCAN_TRICKLE,
-            device_time: DurationSpec::from(DEFAULT_SCAN_DEVICE_TIME),
-            device_reads: DEFAULT_SCAN_DEVICE_READS,
-            link_share: Some(DEFAULT_SCAN_LINK_SHARE),
             link_speed: None,
             stall_after: DurationSpec::from(DEFAULT_SCAN_STALL_AFTER),
             poll_budget: Some(DurationSpec::from(DEFAULT_SCAN_POLL_BUDGET)),
+            ceiling: None,
+            trickle: None,
+            device_time: None,
+            device_reads: None,
+            link_share: None,
         }
     }
 }
@@ -2664,74 +2659,6 @@ impl Scans {
     #[must_use]
     pub fn pages_in_flight(mut self, pages: usize) -> Self {
         self.pages_in_flight = pages;
-        self
-    }
-
-    /// Set the bytes a second every shard's scans read of one device together, the same for every
-    /// device whatever its disk
-    ///
-    /// # Arguments
-    ///
-    /// * `bytes` - Bytes a second
-    #[must_use]
-    pub fn ceiling(mut self, bytes: u64) -> Self {
-        self.ceiling = Some(bytes);
-        self
-    }
-
-    /// The bytes a second every shard's scans read of one device together: the ceiling named for
-    /// every device, or else the one its kind of disk takes
-    /// ([O208](../../../docs/src/appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device))
-    ///
-    /// # Arguments
-    ///
-    /// * `rotational` - Whether the kernel calls the device's disk rotational
-    #[must_use]
-    pub fn ceiling_for(&self, rotational: bool) -> u64 {
-        scan_ceiling(self.ceiling, rotational)
-    }
-
-    /// Set the bytes a second they read of it while a foreground read is in flight on it
-    ///
-    /// # Arguments
-    ///
-    /// * `bytes` - Bytes a second
-    #[must_use]
-    pub fn trickle(mut self, bytes: u64) -> Self {
-        self.trickle = bytes;
-        self
-    }
-
-    /// Set the busy time a second every shard's scans keep one device for together
-    ///
-    /// # Arguments
-    ///
-    /// * `time` - The device time a second
-    #[must_use]
-    pub fn device_time(mut self, time: std::time::Duration) -> Self {
-        self.device_time = DurationSpec::from(time);
-        self
-    }
-
-    /// Set the reads every shard's scans keep in flight on one device together
-    ///
-    /// # Arguments
-    ///
-    /// * `reads` - How many
-    #[must_use]
-    pub fn device_reads(mut self, reads: u32) -> Self {
-        self.device_reads = reads;
-        self
-    }
-
-    /// Set the share of each link's speed every scan answer leaving by it takes together, or none
-    ///
-    /// # Arguments
-    ///
-    /// * `share` - The share, or `None` for scan answers no link paces
-    #[must_use]
-    pub fn link_share(mut self, share: Option<Share>) -> Self {
-        self.link_share = share;
         self
     }
 
@@ -2776,15 +2703,46 @@ impl Scans {
         self.poll_budget.map(|budget| budget.0)
     }
 
+    /// The pace keys Q63 moved out of `scans` this config still names, in the order they were
+    /// listed, each with the key that replaced it and what that key governs now
+    /// ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+    #[must_use]
+    pub fn retired_keys(&self) -> Vec<&'static RetiredKey> {
+        // each named one, whatever it held
+        let named = [
+            self.ceiling.is_some(),
+            self.trickle.is_some(),
+            self.device_time.is_some(),
+            self.device_reads.is_some(),
+            self.link_share.is_some(),
+        ];
+        RETIRED_SCAN_KEYS
+            .iter()
+            .zip(named)
+            .filter_map(|(key, named)| named.then_some(key))
+            .collect()
+    }
+
     /// Refuse a setting no node can serve by
     ///
     /// # Errors
     ///
-    /// When a shard would read no scan page at all while scans are answered, or a scan would read
-    /// nothing of a device or nothing while its device is busy, or a trickle is past the ceiling
-    /// every scan byte is drawn from too.
+    /// When the config names a pace key Q63 moved under `levels.bulk`, whether or not scans are
+    /// answered, each named with the key that replaced it (F175); when a shard would read no scan page
+    /// at all while scans are answered; or when an answer could never wait or a poll would end at
+    /// every step.
     pub fn check(&self) -> Result<(), String> {
-        // a node that answers no scan reads none of these
+        // a pace key that moved is refused by name, its message saying where it went, so a config
+        // written for a node before levels never runs as though it were read (Q63)
+        let retired = self.retired_keys();
+        if !retired.is_empty() {
+            let moved: Vec<String> = retired
+                .iter()
+                .map(|key| format!("scans.{} is no longer read: it moved to {}, {}", key.old, key.new, key.governs))
+                .collect();
+            return Err(format!("{} (Q63); move each there", moved.join("; ")));
+        }
+        // a node that answers no scan reads none of the rest
         if !self.enabled {
             return Ok(());
         }
@@ -2796,42 +2754,11 @@ impl Scans {
                     .to_string(),
             );
         }
-        // the smallest ceiling any device could be held to, a rotational disk's unless one is named
-        // for every device (O208)
-        let ceiling = self.ceiling_for(true).min(self.ceiling_for(false));
-        // a scan that may read nothing of its device, or nothing while it is busy, never ends
-        if ceiling == 0 || self.trickle == 0 {
-            return Err(format!(
-                "scans.ceiling is {ceiling} and scans.trickle {} bytes a second, and a scan reading at none \
-                 would never end; set both above 0, or scans.enabled to false to answer no scan",
-                self.trickle
-            ));
-        }
-        // every trickled byte is the ceiling's too, so a trickle past it reads as the ceiling
-        if self.trickle > ceiling {
-            // an unnamed ceiling is the one a rotational disk takes, the smaller
-            let whose = if self.ceiling.is_none() { " for a rotational disk, unless named" } else { "" };
-            return Err(format!(
-                "scans.trickle is {} bytes a second, past scans.ceiling's {ceiling}{whose}, which every \
-                 scan byte is drawn from as well; set the trickle at most the ceiling",
-                self.trickle
-            ));
-        }
-        // a scan given none of its device's time, more than all of it, or no read in flight never
-        // reads, or reads as if the share were not there (F128)
-        let time = self.device_time.0;
-        if time.is_zero() || time > std::time::Duration::from_secs(1) || self.device_reads == 0 {
-            return Err(format!(
-                "scans.device_time is {time:?} a second and scans.device_reads {}; a scan's share of its \
-                 device is above nothing and at most a second a second, with at least one read in \
-                 flight",
-                self.device_reads
-            ));
-        }
         // a bound of none would end every connection writing a scan's answer at its first frame
         if self.stall_after.0.is_zero() {
             return Err(
-                "scans.stall_after is 0, which would end every connection at its first scan frame; set how long                  a scan's answer may wait with none of it taken, 30s unless set"
+                "scans.stall_after is 0, which would end every connection at its first scan frame; set how long \
+                 a scan's answer may wait with none of it taken, 30s unless set"
                     .to_string(),
             );
         }
@@ -2844,38 +2771,300 @@ impl Scans {
                     .to_string(),
             );
         }
-        // a share of none would never send a scan's answer, and past all of it is no share (F147)
+        Ok(())
+    }
+}
+
+/// A pace key Q63 moved out of `scans`, the key that replaced it, and what that key governs now
+/// ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetiredKey {
+    /// Its name under `scans`
+    pub old: &'static str,
+    /// The key that replaced it, whole
+    pub new: &'static str,
+    /// What the new key governs
+    pub governs: &'static str,
+}
+
+/// Every pace key Q63 moved out of `scans`, in the order a node's refusal lists them (F175)
+pub const RETIRED_SCAN_KEYS: [RetiredKey; 5] = [
+    RetiredKey {
+        old: "ceiling",
+        new: "levels.bulk.disk.ceiling",
+        governs: "a rotational device's ceiling, a solid state device having none",
+    },
+    RetiredKey {
+        old: "trickle",
+        new: "levels.bulk.disk.trickle",
+        governs: "a rotational device's rate beside a Standard or Critical read",
+    },
+    RetiredKey {
+        old: "device_time",
+        new: "levels.bulk.device_time",
+        governs: "Bulk's floor of a device's time",
+    },
+    RetiredKey {
+        old: "device_reads",
+        new: "levels.bulk.depth",
+        governs: "Bulk's reads in flight a device",
+    },
+    RetiredKey {
+        old: "link_share",
+        new: "levels.bulk.link_share",
+        governs: "a scan's answers' share of each link",
+    },
+];
+
+/// A key a node no longer reads, kept only so its start can refuse it by name and say what replaced
+/// it, where a key it never knew is refused with no such word
+/// ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Retired;
+
+impl Retired {
+    /// Read a retired key that is present as one to refuse, whatever it holds, `null` among it: an
+    /// `Option`'s own reading would take `link_share: null`, which turned the link's pace off, for a
+    /// key never written, and the node would pace every link at the new default
+    ///
+    /// # Arguments
+    ///
+    /// * `deserializer` - The key's value
+    fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Self>, D::Error> {
+        // its value passed over, whatever it is, and the key named as present
+        serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(Some(Retired))
+    }
+}
+
+/// What each latency level a request names takes of a node's devices and links
+/// ([F175](../../../docs/src/features/latency-levels-at-a-device.md), Q63)
+///
+/// Only Bulk gives way, so only Bulk has settings: Critical and Standard are never held at a device,
+/// and never paced at a link. These keys govern Bulk work of every kind, so they are no scan's alone.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct Levels {
+    /// How Bulk work gives way to the levels above it
+    pub bulk: BulkLevel,
+}
+
+impl Levels {
+    /// Set how Bulk work gives way to the levels above it
+    ///
+    /// # Arguments
+    ///
+    /// * `bulk` - Bulk's settings
+    #[must_use]
+    pub fn bulk(mut self, bulk: BulkLevel) -> Self {
+        self.bulk = bulk;
+        self
+    }
+}
+
+/// How Bulk work gives way to the levels above it, at a device and at a link (F175, Q63)
+///
+/// A solid state device lets Bulk read up to its depth, paced by nothing, while no Standard or
+/// Critical I/O has been in flight on it within the hold, and holds it to its floor, the device time,
+/// otherwise. A rotational device keeps the pace it always had: its ceiling, its trickle beside a
+/// Standard or Critical read, and the device time.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct BulkLevel {
+    /// How long a solid state device stays shut to Bulk past the last Standard or Critical I/O in
+    /// flight on it; [`DEFAULT_BULK_HOLD`] unless set
+    pub hold: DurationSpec,
+    /// The busy time a second every shard's Bulk scans keep one device for together, charged at what
+    /// their own reads have shown a byte of it costs: a solid state device's floor while its gate is
+    /// shut, and a rotational device's pace always; 75 ms unless set
+    /// ([F128](../../../docs/src/features/device-time-pace.md))
+    pub device_time: DurationSpec,
+    /// The reads every shard's Bulk scans keep in flight on one device together, open or shut; 16
+    /// unless set (F128, O146), and never fewer than [`SCAN_DEVICE_READS_FLOOR`] once a node settles it
+    /// (O155)
+    pub depth: u32,
+    /// The share of each link's speed every scan answer leaving by it takes together, shared out among
+    /// the connections writing one and paced by the kernel; [`DEFAULT_SCAN_LINK_SHARE`] unless set,
+    /// `null` for none, and a loopback connection never paced
+    /// ([F147](../../../docs/src/features/scan-link-pace.md)); every scan's answers whatever their level
+    /// until m40-link paces Bulk's alone, the key moved here first so every old pace key is refused at once
+    pub link_share: Option<Share>,
+    /// A rotational device's pace, which it keeps whatever else uses it
+    pub disk: DiskPace,
+}
+
+impl Default for BulkLevel {
+    /// A 5 ms hold, 75 ms of a device's time a second, sixteen reads in flight a device, a quarter of
+    /// each link, and a disk's 100 MiB a second and 2 MiB beside a read
+    fn default() -> Self {
+        BulkLevel {
+            hold: DurationSpec::from(DEFAULT_BULK_HOLD),
+            device_time: DurationSpec::from(DEFAULT_SCAN_DEVICE_TIME),
+            depth: DEFAULT_SCAN_DEVICE_READS,
+            link_share: Some(DEFAULT_SCAN_LINK_SHARE),
+            disk: DiskPace::default(),
+        }
+    }
+}
+
+impl BulkLevel {
+    /// Set how long a solid state device stays shut to Bulk past a Standard or Critical I/O
+    ///
+    /// # Arguments
+    ///
+    /// * `hold` - The hold
+    #[must_use]
+    pub fn hold(mut self, hold: std::time::Duration) -> Self {
+        self.hold = DurationSpec::from(hold);
+        self
+    }
+
+    /// Set the busy time a second every shard's Bulk scans keep one device for together
+    ///
+    /// # Arguments
+    ///
+    /// * `time` - The device time a second
+    #[must_use]
+    pub fn device_time(mut self, time: std::time::Duration) -> Self {
+        self.device_time = DurationSpec::from(time);
+        self
+    }
+
+    /// Set the reads every shard's Bulk scans keep in flight on one device together
+    ///
+    /// # Arguments
+    ///
+    /// * `depth` - How many
+    #[must_use]
+    pub fn depth(mut self, depth: u32) -> Self {
+        self.depth = depth;
+        self
+    }
+
+    /// Set the share of each link's speed every scan answer leaving by it takes together, or none
+    ///
+    /// # Arguments
+    ///
+    /// * `share` - The share, or `None` for answers no link paces
+    #[must_use]
+    pub fn link_share(mut self, share: Option<Share>) -> Self {
+        self.link_share = share;
+        self
+    }
+
+    /// Set the bytes a second every shard's Bulk scans read of one rotational device together
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Bytes a second
+    #[must_use]
+    pub fn disk_ceiling(mut self, bytes: u64) -> Self {
+        self.disk.ceiling = bytes;
+        self
+    }
+
+    /// Set the bytes a second they read of a rotational device while a Standard or Critical read is
+    /// in flight on it
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Bytes a second
+    #[must_use]
+    pub fn disk_trickle(mut self, bytes: u64) -> Self {
+        self.disk.trickle = bytes;
+        self
+    }
+
+    /// Refuse a setting no node can serve by
+    ///
+    /// # Errors
+    ///
+    /// When a rotational device's Bulk would read nothing, or nothing beside a read, or a trickle is
+    /// past the ceiling every byte is drawn from too; when Bulk's floor of a device is none or past
+    /// every second, or no read may be in flight; or when a link's share is none or past all of it.
+    pub fn check(&self) -> Result<(), String> {
+        // a Bulk scan that may read nothing of a disk, or nothing beside a read, never ends
+        let (ceiling, trickle) = (self.disk.ceiling, self.disk.trickle);
+        if ceiling == 0 || trickle == 0 {
+            return Err(format!(
+                "levels.bulk.disk.ceiling is {ceiling} and levels.bulk.disk.trickle {trickle} bytes a second, and a \
+                 Bulk scan reading a rotational device at none would never end; set both above 0"
+            ));
+        }
+        // every trickled byte is the ceiling's too, so a trickle past it reads as the ceiling
+        if trickle > ceiling {
+            return Err(format!(
+                "levels.bulk.disk.trickle is {trickle} bytes a second, past levels.bulk.disk.ceiling's {ceiling}, \
+                 which every byte a rotational device's Bulk scans read is drawn from as well; set the trickle at \
+                 most the ceiling"
+            ));
+        }
+        // a floor of none of a device's time, more than all of it, or no read in flight never reads, or
+        // reads as if the floor were not there (F128)
+        let time = self.device_time.0;
+        if time.is_zero() || time > std::time::Duration::from_secs(1) || self.depth == 0 {
+            return Err(format!(
+                "levels.bulk.device_time is {time:?} a second and levels.bulk.depth {}; Bulk's floor of a device \
+                 is above nothing and at most a second a second, with at least one read in flight",
+                self.depth
+            ));
+        }
+        // a share of none would never send a Bulk answer, and past all of it is no share (F147)
         if let Some(share) = self.link_share {
             if share.basis_points() == 0 || share.basis_points() > Share::WHOLE {
                 return Err(format!(
-                    "scans.link_share is {share}; a scan's share of its link is above 0% and at most 100%, \
-                     or null for scan answers no link paces"
+                    "levels.bulk.link_share is {share}; Bulk's share of its link is above 0% and at most 100%, \
+                     or null for Bulk answers no link paces"
                 ));
             }
         }
         Ok(())
     }
 
-    /// Settle the reads a node's scans keep in flight on a device: a number named under
-    /// [`SCAN_DEVICE_READS_FLOOR`] is raised to it and said once, since a device's share charged
-    /// each of so few reads its whole latency and bought the foreground nothing for it (O155)
+    /// Settle the reads Bulk keeps in flight on a device: a depth named under
+    /// [`SCAN_DEVICE_READS_FLOOR`] is raised to it and said once, since a device's share charged each of
+    /// so few reads its whole latency and bought the foreground nothing for it (O155)
     ///
-    /// Run after [`Self::check`], which refuses none in flight by name; a node that answers no scan
-    /// keeps what it names, since nothing reads by it.
-    pub fn settle_device_reads(&mut self) {
-        // a node that answers no scan reads by none of it, and none in flight is check's to refuse
-        if !self.enabled || self.device_reads == 0 || self.device_reads >= SCAN_DEVICE_READS_FLOOR {
+    /// Run after [`Self::check`], which refuses a depth of none by name.
+    pub fn settle_depth(&mut self) {
+        // none in flight is check's to refuse, and a depth at the floor or past it is kept
+        if self.depth == 0 || self.depth >= SCAN_DEVICE_READS_FLOOR {
             return;
         }
         // named under the floor: raised to it, and the operator told why
         tracing::event!(
             tracing::Level::WARN,
-            named = self.device_reads,
+            named = self.depth,
             floor = SCAN_DEVICE_READS_FLOOR,
-            msg = "scans.device_reads is raised to its floor: a device's share of its time charges so few scan reads \
-                   each its whole latency, which slows a scan far more than it spares the device's other reads"
+            msg = "levels.bulk.depth is raised to its floor: a device's share of its time charges so few reads each \
+                   its whole latency, which slows Bulk far more than it spares the device's other reads"
         );
-        self.device_reads = SCAN_DEVICE_READS_FLOOR;
+        self.depth = SCAN_DEVICE_READS_FLOOR;
+    }
+}
+
+/// A rotational device's pace for Bulk, which it keeps whatever else uses it: no hold kept W7's budget
+/// on two disks of three ([X43](../../../docs/src/future-work/scans/latency-levels-priced.md), Q63, F175)
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct DiskPace {
+    /// The bytes a second every shard's Bulk scans read of one rotational device together, idle or
+    /// not; [`HDD_SCAN_CEILING`] unless set ([F119](../../../docs/src/features/scan-pacing.md))
+    #[serde(deserialize_with = "utils::deserialize_byte_size_u64")]
+    pub ceiling: u64,
+    /// The bytes a second they read of it while a Standard or Critical read is in flight on it, so a
+    /// disk that is never idle never starves Bulk; [`DEFAULT_SCAN_TRICKLE`] unless set (F119)
+    #[serde(deserialize_with = "utils::deserialize_byte_size_u64")]
+    pub trickle: u64,
+}
+
+impl Default for DiskPace {
+    /// F119's 100 MiB a second, and 2 MiB beside a read
+    fn default() -> Self {
+        DiskPace {
+            ceiling: HDD_SCAN_CEILING,
+            trickle: DEFAULT_SCAN_TRICKLE,
+        }
     }
 }
 
@@ -2907,6 +3096,10 @@ pub struct Conf {
     /// What this node does for a scan of a table ([F116](../../../docs/src/features/scan-admission.md))
     #[serde(default)]
     pub scans: Scans,
+    /// What each latency level takes of this node's devices and links
+    /// ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+    #[serde(default)]
+    pub levels: Levels,
 }
 
 impl Default for Conf {
@@ -2919,6 +3112,7 @@ impl Default for Conf {
             storage: Storage::default(),
             cluster: None,
             scans: Scans::default(),
+            levels: Levels::default(),
         }
     }
 }
@@ -2975,6 +3169,17 @@ impl Conf {
     /// Set what this node does for a scan of a table
     pub fn scans(mut self, scans: Scans) -> Self {
         self.scans = scans;
+        self
+    }
+
+    /// Set what each latency level takes of this node's devices and links (F175)
+    ///
+    /// # Arguments
+    ///
+    /// * `levels` - The levels' settings
+    #[must_use]
+    pub fn levels(mut self, levels: Levels) -> Self {
+        self.levels = levels;
         self
     }
 
@@ -3197,51 +3402,74 @@ mod tests {
         assert!(!refused.contains("max_frame_bytes"), "{refused}");
     }
 
-    /// A node's scans read a device at the ceiling its kind of disk takes, 256 MiB a second a solid
-    /// state one and 100 MiB a rotational one, and at 2 MiB while it is busy, unless named; a named
-    /// ceiling is every device's, a named pace is read as sizes, and a pace that would read nothing,
-    /// or a trickle past the smallest ceiling a device could get, is refused by name while scans are
-    /// answered ([F119](../../../docs/src/features/scan-pacing.md),
-    /// [O208](../../../docs/src/appendix/optimizations.md#o208-a-devices-scan-byte-ceiling-is-one-figure-whatever-the-device))
+    /// A rotational device's Bulk reads at 100 MiB a second and at 2 MiB beside a read unless named, a
+    /// named pace is read as sizes and written back as numbers, and a pace that would read nothing, or a
+    /// trickle past the ceiling, is refused by name
+    /// ([F119](../../../docs/src/features/scan-pacing.md), [F175](../../../docs/src/features/latency-levels-at-a-device.md))
     #[test]
-    fn a_scans_pace_is_read_as_sizes_and_refused_where_it_reads_nothing() {
-        // unnamed: no ceiling for every device, each kind of disk its own, and F119's trickle
-        let defaults = super::Scans::default();
-        assert_eq!((defaults.ceiling, defaults.trickle), (None, 2 << 20));
-        assert_eq!((defaults.ceiling_for(false), defaults.ceiling_for(true)), (256 << 20, 100 << 20));
+    fn a_disks_pace_is_read_as_sizes_and_refused_where_it_reads_nothing() {
+        // unnamed: F119's ceiling and trickle, a disk's alone, and a 5 ms hold for a solid state device
+        let defaults = super::BulkLevel::default();
+        assert_eq!((defaults.disk.ceiling, defaults.disk.trickle), (100 << 20, 2 << 20));
+        assert_eq!(defaults.hold.0, std::time::Duration::from_millis(5));
         assert!(defaults.check().is_ok());
-        // written as numbers, as a rendered config writes them, an unnamed ceiling not at all, and
-        // read back the same
+        // written as numbers, as a rendered config writes them, and read back the same
         let written = serde_yaml::to_string(&defaults).expect("the section writes");
-        assert!(!written.contains("ceiling"), "{written}");
-        let read: super::Scans = serde_yaml::from_str(&written).expect("a written section reads back");
+        let read: super::BulkLevel = serde_yaml::from_str(&written).expect("a written section reads back");
         assert_eq!(read, defaults);
-        // a null ceiling is none named, as an absent one is
-        let null: super::Scans = serde_yaml::from_str("ceiling: null\n").expect("a null ceiling parses");
-        assert_eq!(null.ceiling, None);
-        // named, as sizes, beside what is left unnamed, and every device's whatever its disk
-        let parsed: super::Scans = serde_yaml::from_str("ceiling: 50MiB\ntrickle: 512KiB\n").expect("a pace parses");
-        assert_eq!((parsed.ceiling, parsed.trickle, parsed.pages_in_flight), (Some(50 << 20), 512 << 10, 2));
-        assert_eq!((parsed.ceiling_for(false), parsed.ceiling_for(true)), (50 << 20, 50 << 20));
-        // a named ceiling is written as a number and read back the same
+        // named, as sizes and a duration, beside what is left unnamed
+        let parsed: super::Levels =
+            serde_yaml::from_str("bulk:\n  hold: 500us\n  disk:\n    ceiling: 50MiB\n    trickle: 512KiB\n").expect("a pace parses");
+        let bulk = &parsed.bulk;
+        assert_eq!((bulk.disk.ceiling, bulk.disk.trickle, bulk.depth), (50 << 20, 512 << 10, 16));
+        assert_eq!(bulk.hold.0, std::time::Duration::from_micros(500));
         let written = serde_yaml::to_string(&parsed).expect("the section writes");
-        let read: super::Scans = serde_yaml::from_str(&written).expect("a written section reads back");
-        assert_eq!(read, parsed);
-        // a pace of nothing, a trickle past a named ceiling, or a trickle past the ceiling a rotational
-        // disk takes when none is named, is refused by name in one sentence
-        for (scans, named) in [
-            (super::Scans::default().ceiling(0), "scans.ceiling"),
-            (super::Scans::default().trickle(0), "scans.trickle"),
-            (super::Scans::default().ceiling(1 << 20).trickle(2 << 20), "past scans.ceiling"),
-            (super::Scans::default().trickle((100 << 20) + 1), "for a rotational disk"),
+        assert_eq!(serde_yaml::from_str::<super::Levels>(&written).expect("a written section reads back"), parsed);
+        // a key it does not know is refused as it is read
+        assert!(serde_yaml::from_str::<super::Levels>("bulk:\n  ceiling: 1MiB\n").is_err());
+        // a pace of nothing, or a trickle past the ceiling, is refused by name in one sentence
+        for (bulk, named) in [
+            (super::BulkLevel::default().disk_ceiling(0), "levels.bulk.disk.ceiling"),
+            (super::BulkLevel::default().disk_trickle(0), "levels.bulk.disk.trickle"),
+            (super::BulkLevel::default().disk_ceiling(1 << 20).disk_trickle(2 << 20), "past levels.bulk.disk.ceiling"),
         ] {
-            let refused = scans.check().expect_err("a pace that reads nothing was taken");
+            let refused = bulk.check().expect_err("a pace that reads nothing was taken");
             assert!(refused.contains(named) && !refused.contains("  "), "{refused}");
         }
-        // a trickle at the rotational disk's ceiling, unnamed, is a pace every device can read at
-        assert!(super::Scans::default().trickle(100 << 20).check().is_ok());
-        // and a node answering no scans reads none of it
-        assert!(super::Scans::default().enabled(false).ceiling(0).check().is_ok());
+        // a trickle at the ceiling is a pace a disk can read at
+        assert!(super::BulkLevel::default().disk_trickle(100 << 20).check().is_ok());
+    }
+
+    /// Every pace key Q63 moved out of `scans` is refused by name, whether or not the node answers
+    /// scans, its message naming the key that replaced it, every one named in one refusal; a key
+    /// `scans` never knew is refused as it is read
+    /// ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+    #[test]
+    fn an_old_scans_pace_key_is_refused_by_name() {
+        // each alone, naming its new key
+        for key in super::RETIRED_SCAN_KEYS {
+            let text = format!("{}: 1\n", key.old);
+            let scans: super::Scans = serde_yaml::from_str(&text).expect("a retired key is read to be refused");
+            assert_eq!(scans.retired_keys(), vec![&key]);
+            let refused = scans.check().expect_err("a retired key was taken");
+            assert!(refused.contains(&format!("scans.{}", key.old)) && refused.contains(key.new), "{refused}");
+            assert!(!refused.contains("  "), "{refused}");
+            // and so with scans off, since a key that moved is never read either way
+            let off: super::Scans =
+                serde_yaml::from_str(&format!("enabled: false\n{text}")).expect("read with scans off");
+            assert!(off.check().is_err(), "{} was taken with scans off", key.old);
+        }
+        // several, every one in the same refusal, whatever each held
+        let several: super::Scans =
+            serde_yaml::from_str("ceiling: 64MiB\ntrickle: 4MiB\nlink_share: null\n").expect("several are read");
+        let refused = several.check().expect_err("retired keys were taken");
+        for new in ["levels.bulk.disk.ceiling", "levels.bulk.disk.trickle", "levels.bulk.link_share"] {
+            assert!(refused.contains(new), "{refused}");
+        }
+        // none written back, so a config a node writes never names one
+        assert!(!serde_yaml::to_string(&several).expect("written").contains("ceiling"));
+        // and a key it never knew is refused as it is read, as before
+        assert!(serde_yaml::from_str::<super::Scans>("hold: 5ms\n").is_err());
     }
 
     /// A node whose floor, what it holds resident before any row, reaches its memory once object work
@@ -3270,28 +3498,27 @@ mod tests {
         assert!(unbudgeted.check_floor(64 * gib, 0).is_ok());
     }
 
-    /// A node's scans keep each device busy 75 ms a second with sixteen reads in flight unless
-    /// named, a share is read as a duration, and one of nothing, of more than every second's time
-    /// or with no read in flight is refused by name
-    /// ([F128](../../../docs/src/features/device-time-pace.md), O146)
+    /// Bulk keeps each device busy 75 ms a second with sixteen reads in flight unless named, its floor
+    /// is read as a duration, and one of nothing, of more than every second's time or with no read in
+    /// flight is refused by name ([F128](../../../docs/src/features/device-time-pace.md), O146, F175)
     #[test]
-    fn a_scans_share_of_a_device_is_read_as_a_time_and_refused_where_it_reads_nothing() {
+    fn a_bulk_floor_of_a_device_is_read_as_a_time_and_refused_where_it_reads_nothing() {
         // unnamed: X18's share and a page's sixteen reads
-        let defaults = super::Scans::default();
+        let defaults = super::BulkLevel::default();
         assert_eq!(defaults.device_time.0, std::time::Duration::from_millis(75));
-        assert_eq!(defaults.device_reads, 16);
+        assert_eq!(defaults.depth, 16);
         // named, as a duration, beside what is left unnamed
-        let parsed: super::Scans = serde_yaml::from_str("device_time: 30ms\ndevice_reads: 2\n").expect("a share parses");
+        let parsed: super::BulkLevel = serde_yaml::from_str("device_time: 30ms\ndepth: 2\n").expect("a floor parses");
         assert_eq!(parsed.device_time.0, std::time::Duration::from_millis(30));
-        assert_eq!((parsed.device_reads, parsed.ceiling), (2, None));
+        assert_eq!((parsed.depth, parsed.disk.ceiling), (2, 100 << 20));
         // none of a device's time, more than all of it, or no read in flight, refused by name
-        for scans in [
-            super::Scans::default().device_time(std::time::Duration::ZERO),
-            super::Scans::default().device_time(std::time::Duration::from_secs(2)),
-            super::Scans::default().device_reads(0),
+        for bulk in [
+            super::BulkLevel::default().device_time(std::time::Duration::ZERO),
+            super::BulkLevel::default().device_time(std::time::Duration::from_secs(2)),
+            super::BulkLevel::default().depth(0),
         ] {
-            let refused = scans.check().expect_err("a share that reads nothing was taken");
-            assert!(refused.contains("scans.device_time") && !refused.contains("  "), "{refused}");
+            let refused = bulk.check().expect_err("a floor that reads nothing was taken");
+            assert!(refused.contains("levels.bulk.device_time") && !refused.contains("  "), "{refused}");
         }
     }
 
@@ -3322,27 +3549,23 @@ mod tests {
         assert!(refused.contains("scans.poll_budget") && !refused.contains("  "), "{refused}");
     }
 
-    /// A node's scans keep at least four reads in flight on a device once settled: a number named
-    /// under it raised to it, one at or past it kept, and a node that answers no scan left as named
+    /// Bulk keeps at least four reads in flight on a device once settled: a depth named under it
+    /// raised to it, and one at or past it kept
     /// ([O155](../../../docs/src/appendix/optimizations.md#o155-two-scan-reads-a-device-collapse-a-scans-rate-ninefold))
     #[test]
-    fn a_scans_reads_on_a_device_are_raised_to_their_floor() {
+    fn a_bulk_depth_on_a_device_is_raised_to_its_floor() {
         // the floor is four, under the default
         assert_eq!(super::SCAN_DEVICE_READS_FLOOR, 4);
         assert!(super::SCAN_DEVICE_READS_FLOOR <= super::DEFAULT_SCAN_DEVICE_READS);
         // under it, raised; at it, past it and the default, kept
         for (named, settled) in [(1, 4), (2, 4), (3, 4), (4, 4), (8, 8), (16, 16), (64, 64)] {
-            let mut scans = super::Scans::default().device_reads(named);
-            scans.check().expect("a number of reads in flight is served by");
-            scans.settle_device_reads();
-            assert_eq!(scans.device_reads, settled, "{named} reads in flight a device settled wrongly");
+            let mut bulk = super::BulkLevel::default().depth(named);
+            bulk.check().expect("a depth is served by");
+            bulk.settle_depth();
+            assert_eq!(bulk.depth, settled, "a depth of {named} settled wrongly");
         }
         // none in flight is still refused by check before it is settled
-        assert!(super::Scans::default().device_reads(0).check().is_err());
-        // and a node that answers no scan keeps what it names
-        let mut off = super::Scans::default().enabled(false).device_reads(2);
-        off.settle_device_reads();
-        assert_eq!(off.device_reads, 2);
+        assert!(super::BulkLevel::default().depth(0).check().is_err());
     }
 
     /// A scan's share of its link reads as a percent and its speed as bits a second, each written
@@ -3353,9 +3576,9 @@ mod tests {
     fn a_link_share_and_speed_parse_and_are_refused_out_of_range() {
         use super::{LinkSpeed, Share};
         // unnamed: the default share, every link's speed read from its interface
-        let defaults = super::Scans::default();
+        let defaults = super::BulkLevel::default();
         assert_eq!(defaults.link_share, Some(super::DEFAULT_SCAN_LINK_SHARE));
-        assert_eq!(defaults.link_speed, None);
+        assert_eq!(super::Scans::default().link_speed, None);
         defaults.check().expect("the defaults are served by");
         // percents in basis points, written back as they were read
         for (text, points) in [("25%", 2_500), ("12.5%", 1_250), ("0.25%", 25), ("100%", 10_000), (" 7 %", 700)] {
@@ -3386,25 +3609,28 @@ mod tests {
         for text in ["1G", "1GB", "Gbit", "0Gbit", "1.0001Gbit", "-1Gbit", "1 Gbps", "99999999999Tbit"] {
             assert!(LinkSpeed::parse(text).is_err(), "{text:?} was read as a speed");
         }
-        // named in a config, null among them, beside what is left unnamed
-        let parsed: super::Scans =
-            serde_yaml::from_str("link_share: 12.5%\nlink_speed: 2.5Gbit\n").expect("a link's pace parses");
+        // named in a config, null among them, beside what is left unnamed: the share Bulk's, the speed
+        // still a scan's (F175)
+        let parsed: super::BulkLevel = serde_yaml::from_str("link_share: 12.5%\n").expect("a link's share parses");
         assert_eq!(parsed.link_share, Some(Share::from_basis_points(1_250)));
-        assert_eq!(parsed.link_speed, Some(LinkSpeed::from_bits(2_500_000_000)));
-        assert_eq!(parsed.device_reads, 16);
-        let unpaced: super::Scans = serde_yaml::from_str("link_share: null\n").expect("null parses");
+        assert_eq!(parsed.depth, 16);
+        let speed: super::Scans = serde_yaml::from_str("link_speed: 2.5Gbit\n").expect("a link's speed parses");
+        assert_eq!(speed.link_speed, Some(LinkSpeed::from_bits(2_500_000_000)));
+        let unpaced: super::BulkLevel = serde_yaml::from_str("link_share: null\n").expect("null parses");
         assert_eq!(unpaced.link_share, None);
         unpaced.check().expect("no link's pace is served by");
-        assert!(serde_yaml::from_str::<super::Scans>("link_share: 25\n").is_err());
+        assert!(serde_yaml::from_str::<super::BulkLevel>("link_share: 25\n").is_err());
         assert!(serde_yaml::from_str::<super::Scans>("link_speed: 1GB\n").is_err());
         // and written back the way it was read
         let written = serde_yaml::to_string(&parsed).expect("written");
-        assert_eq!(serde_yaml::from_str::<super::Scans>(&written).expect("read back"), parsed);
+        assert_eq!(serde_yaml::from_str::<super::BulkLevel>(&written).expect("read back"), parsed);
+        let written = serde_yaml::to_string(&speed).expect("written");
+        assert_eq!(serde_yaml::from_str::<super::Scans>(&written).expect("read back"), speed);
         // a share of nothing or past all of it is refused by name
         for points in [0, 10_001, 20_000] {
-            let scans = super::Scans::default().link_share(Some(Share::from_basis_points(points)));
-            let refused = scans.check().expect_err("a share no link serves by was taken");
-            assert!(refused.contains("scans.link_share") && !refused.contains("  "), "{refused}");
+            let bulk = super::BulkLevel::default().link_share(Some(Share::from_basis_points(points)));
+            let refused = bulk.check().expect_err("a share no link serves by was taken");
+            assert!(refused.contains("levels.bulk.link_share") && !refused.contains("  "), "{refused}");
         }
     }
 

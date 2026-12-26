@@ -201,7 +201,7 @@ impl Links {
     pub fn read(share: Option<Share>, named: Option<LinkSpeed>) -> Links {
         // no share is no pace on any link
         let Some(share) = share else {
-            event!(Level::INFO, msg = "a scan's answers are paced on no link: scans.link_share is null");
+            event!(Level::INFO, msg = "a scan's answers are paced on no link: levels.bulk.link_share is null");
             return Links::default();
         };
         // every address an interface holds, none if the host will not say, every one then unknown

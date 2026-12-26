@@ -12,7 +12,7 @@
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::client::Shoal;
-use shoal::server::conf::{Conf, LinkSpeed, Scans, Share};
+use shoal::server::conf::{BulkLevel, Conf, Levels, LinkSpeed, Scans, Share};
 use shoal::server::faults;
 use shoal::shared::protocol::stats::ScanFigures;
 use shoal::storage::FileSystem;
@@ -97,11 +97,10 @@ async fn start_at(
 ) -> Result<(Shoal<PaceDbClient>, ShoalPool<PaceDb>), TestError> {
     // the fault is read as the node reads its links, at its start
     faults::pace_loopback(paced);
-    let mut conf: Conf = utils::build_config(temp_dir).scans(
-        Scans::default()
-            .link_share(Some(Share::parse(SHARE).expect("a share")))
-            .link_speed(Some(LinkSpeed::parse(SPEED).expect("a speed"))),
-    );
+    // the link's speed under scans, and its share under levels.bulk since F175
+    let mut conf: Conf = utils::build_config(temp_dir)
+        .scans(Scans::default().link_speed(Some(LinkSpeed::parse(SPEED).expect("a speed"))))
+        .levels(Levels::default().bulk(BulkLevel::default().link_share(Some(Share::parse(SHARE).expect("a share")))));
     // a node listening on another of the host's addresses, which its client reaches it at
     if let Some(address) = address {
         conf.networking = conf.networking.interface(address.to_string());

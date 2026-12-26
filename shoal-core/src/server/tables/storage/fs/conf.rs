@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use tracing::instrument;
 
 use crate::server::conf::cluster::DurationSpec;
+use crate::shared::pools::Media;
 use crate::server::ServerError;
 use crate::utils;
 
@@ -102,6 +103,11 @@ pub struct FileSystemLatencyWriterConf {
     /// How durable a write must be before its response is released to a client
     #[serde(default = "default_durability")]
     pub durability: Durability,
+    /// What the device under this root is, in place of what the kernel says of it: a rotational
+    /// device keeps a Bulk scan's pace, a solid state one gates it by level; none unless set, the
+    /// kernel's probe then deciding ([F175](../../../../../../docs/src/features/latency-levels-at-a-device.md))
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<Media>,
 }
 
 impl Default for FileSystemLatencyWriterConf {
@@ -114,6 +120,7 @@ impl Default for FileSystemLatencyWriterConf {
             write_behind: default_latency_write_behind(),
             intent_log_size: default_intent_log_size(),
             durability: default_durability(),
+            media: None,
         }
     }
 }
@@ -165,6 +172,17 @@ impl FileSystemLatencyWriterConf {
     /// * `durability` - The durability level to set
     pub fn durability(mut self, durability: Durability) -> Self {
         self.durability = durability;
+        self
+    }
+
+    /// Name what the device under this root is, or leave it to the kernel's probe (F175)
+    ///
+    /// # Arguments
+    ///
+    /// * `media` - The device's media, or none for what the kernel says of it
+    #[must_use]
+    pub fn media(mut self, media: Option<Media>) -> Self {
+        self.media = media;
         self
     }
 }
@@ -276,6 +294,11 @@ pub struct FileSystemThroughputWriterConf {
     #[serde(default = "default_max_record_bytes")]
     #[serde(deserialize_with = "utils::deserialize_byte_size")]
     pub max_record_bytes: usize,
+    /// What the device under this root is, in place of what the kernel says of it: a rotational
+    /// device keeps a Bulk scan's pace, a solid state one gates it by level; none unless set, the
+    /// kernel's probe then deciding ([F175](../../../../../../docs/src/features/latency-levels-at-a-device.md))
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<Media>,
 }
 
 impl Default for FileSystemThroughputWriterConf {
@@ -291,6 +314,7 @@ impl Default for FileSystemThroughputWriterConf {
             fragment_min_bytes: default_fragment_min_bytes(),
             fragment_max_chain: default_fragment_max_chain(),
             max_record_bytes: default_max_record_bytes(),
+            media: None,
         }
     }
 }
@@ -310,6 +334,17 @@ impl FileSystemThroughputWriterConf {
     /// Set the buffer size for writing data
     pub fn buffer_size(mut self, buffer_size: usize) -> Self {
         self.buffer_size = buffer_size;
+        self
+    }
+
+    /// Name what the device under this root is, or leave it to the kernel's probe (F175)
+    ///
+    /// # Arguments
+    ///
+    /// * `media` - The device's media, or none for what the kernel says of it
+    #[must_use]
+    pub fn media(mut self, media: Option<Media>) -> Self {
+        self.media = media;
         self
     }
 

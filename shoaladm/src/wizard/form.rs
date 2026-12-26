@@ -811,6 +811,9 @@ pub struct Draft {
     /// The scans section an inventory being edited named, kept as it was; the form has no fields
     /// for it yet ([F116](../../../docs/src/features/scan-admission.md))
     pub scans: BTreeMap<String, serde_yaml::Value>,
+    /// The levels section an inventory being edited named, kept as it was; the form has no fields
+    /// for it yet ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+    pub levels: BTreeMap<String, serde_yaml::Value>,
     /// The object timings an inventory being edited named, kept as they were; the form has no
     /// fields for them yet ([Resolved #344](../../../docs/src/appendix/resolved/wizard-keeps-object-timings.md))
     pub object_timings: BTreeMap<String, serde_yaml::Value>,
@@ -872,6 +875,7 @@ impl Default for Draft {
             object_congestion: None,
             slow_start_after_idle: Some(false),
             scans: BTreeMap::new(),
+            levels: BTreeMap::new(),
             object_timings: BTreeMap::new(),
             users: Vec::new(),
             grants: Grants::default(),
@@ -1044,6 +1048,7 @@ impl Draft {
             object_congestion: inventory.object_congestion.clone(),
             slow_start_after_idle: inventory.slow_start_after_idle,
             scans: inventory.scans.clone(),
+            levels: inventory.levels.clone(),
             object_timings: inventory.object_timings.clone(),
             users: inventory.users.clone(),
             grants: inventory.grants.clone(),
@@ -1289,6 +1294,7 @@ impl Draft {
             object_congestion: self.object_congestion.clone(),
             slow_start_after_idle: self.slow_start_after_idle,
             scans: self.scans.clone(),
+            levels: self.levels.clone(),
             bootstrap,
             nodes,
         };
@@ -2354,7 +2360,7 @@ mod tests {
         );
         let groups = parse(
             "name: lab\nreplication_factor: 2\nfailover: 2s\nwal_commit_delay: 1ms\nstorage: {latency: /srv/shoal/logs}\n\
-             scans: {ceiling: 64MiB, pages_in_flight: 3}\nobject_timings: {reclaim_grace: 30s, reclaim_poll: 10s}\n\
+             scans: {pages_in_flight: 3}\nlevels: {bulk: {hold: 2ms, disk: {ceiling: 64MiB}}}\nobject_timings: {reclaim_grace: 30s, reclaim_poll: 10s}\n\
              groups:\n  small: {resources: {cores: 4, exclude_cores: [3], io_worker_cpus: control}, storage: {latency: /mnt/nvme/shoal, throughput: /mnt/bulk/shoal}, wal_commit_delay: 3ms, failure_domains: {host: shelf, rack: r1, zone: hall}}\n  big: {storage: {throughput: /mnt/raid/shoal}}\n\
              bootstrap: [c, a]\nnodes:\n  - {name: a, address: 10.0.0.1, group: small}\n  - {name: b, ssh: ops@b, group: big, storage: {latency: /mnt/b/shoal}, failure_domains: {host: blade-b, rack: r2}}\n  - {name: c, address: 10.0.0.3, resources: {cores: 2, memory: 1Gi, control_core_shared: true, io_worker_cpus: [1, 7]}}\n",
         );

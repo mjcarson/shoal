@@ -40,10 +40,14 @@ pub struct NodeConf {
     pub storage: StorageConf,
     /// How much it logs
     pub tracing: TracingConf,
-    /// How it answers a scan's pages and paces their reads, as the inventory named them
-    /// ([F116](../../../docs/src/features/scan-admission.md), [F119](../../../docs/src/features/scan-pacing.md))
+    /// How it answers a scan's pages, as the inventory named them
+    /// ([F116](../../../docs/src/features/scan-admission.md))
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub scans: BTreeMap<String, serde_yaml::Value>,
+    /// What each latency level takes of its devices and links, as the inventory named them
+    /// ([F175](../../../docs/src/features/latency-levels-at-a-device.md))
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub levels: BTreeMap<String, serde_yaml::Value>,
     /// Which cluster it is a member of, and how
     pub cluster: ClusterConf,
 }
@@ -553,8 +557,10 @@ pub fn node_conf(
         tracing: TracingConf {
             level: inventory.tracing.clone(),
         },
-        // the deployment's scan settings, judged by the node's start (F116, F119)
+        // the deployment's scan settings, judged by the node's start (F116)
         scans: inventory.scans.clone(),
+        // and its levels' pace at a device and a link, judged by the node's start too (F175)
+        levels: inventory.levels.clone(),
         cluster: ClusterConf {
             bootstrap,
             seeds,
@@ -891,8 +897,9 @@ mod tests {
         assert!(conf["storage"].get("object_timings").is_none(), "{file}");
     }
 
-    /// An inventory's scan settings reach every node's file as written, and a node's file names
-    /// none when the inventory sets none (F116, F119)
+    /// An inventory's scan and level settings reach every node's file as written, and a node's file
+    /// names neither when the inventory sets none (F116, F119,
+    /// [F175](../../../docs/src/features/latency-levels-at-a-device.md))
     #[test]
     fn a_node_file_carries_the_inventorys_scans() {
         let server = std::env::current_exe().expect("the test binary");
@@ -902,25 +909,25 @@ mod tests {
                 server.display()
             )
         };
-        // a ceiling and a trickle, as X18 moves them, and pages a shard reads at once
+        // pages a shard reads at once, and a disk's ceiling and trickle, as X18 moves them, under levels
         let inventory: Inventory = serde_yaml::from_str(&yaml(
-            "scans: {ceiling: 64MiB, trickle: 4MiB, pages_in_flight: 3}\n",
+            "scans: {pages_in_flight: 3}\nlevels: {bulk: {disk: {ceiling: 64MiB, trickle: 4MiB}}}\n",
         ))
         .expect("an inventory");
         inventory.validate().expect("a valid inventory");
         let a = inventory.node("a").unwrap();
         let file = render(&inventory, &a, &Entry::Bootstrap, &Passwords::admin_only("x")).unwrap();
         let conf: serde_yaml::Value = serde_yaml::from_str(&file).unwrap();
-        let scans = &conf["scans"];
-        assert_eq!(scans["ceiling"].as_str(), Some("64MiB"), "{file}");
-        assert_eq!(scans["trickle"].as_str(), Some("4MiB"), "{file}");
-        assert_eq!(scans["pages_in_flight"].as_u64(), Some(3), "{file}");
+        assert_eq!(conf["scans"]["pages_in_flight"].as_u64(), Some(3), "{file}");
+        let disk = &conf["levels"]["bulk"]["disk"];
+        assert_eq!(disk["ceiling"].as_str(), Some("64MiB"), "{file}");
+        assert_eq!(disk["trickle"].as_str(), Some("4MiB"), "{file}");
         // and none at all without them
         let inventory: Inventory = serde_yaml::from_str(&yaml("")).expect("an inventory");
         let a = inventory.node("a").unwrap();
         let file = render(&inventory, &a, &Entry::Bootstrap, &Passwords::admin_only("x")).unwrap();
         let conf: serde_yaml::Value = serde_yaml::from_str(&file).unwrap();
-        assert!(conf.get("scans").is_none(), "{file}");
+        assert!(conf.get("scans").is_none() && conf.get("levels").is_none(), "{file}");
     }
 
     /// A node's own two directories are the ones its file names, each under its own writer

@@ -77,7 +77,8 @@ use crate::server::ServerError;
 use crate::shared::identity::{BucketId, GroupId, NodeId, ShardAddr, TableId};
 use crate::shared::listing::listing_fingerprint;
 use crate::shared::ordered::{ordered_fingerprint, OrderedEntry, OrderedSpec};
-use crate::server::scans::PagePace;
+use crate::server::scans::{PagePace, ReadAt};
+use crate::shared::levels::LatencyLevel;
 use crate::server::tables::storage::fs::order_index::{OrderIndex, RangeRead, INDEX_PAGE_BYTES};
 use crate::server::tables::walk::ordered::{OrderedChunks, OrderedScratch};
 use crate::shared::placement::tablet_range;
@@ -162,6 +163,10 @@ pub struct ScanAsk {
     /// An ordered page's bounds, its one tablet's range of its table's order index, answered in entries or,
     /// with its row spec in `spec`, in whole rows ([F166](../../../../docs/src/features/ordered-pages.md))
     pub ordered: Option<OrderedSpec>,
+    /// The latency level the page is read at, its kind's default where its frame names none: a Bulk
+    /// page's reads give way at its device, and a Standard or Critical one's are never held
+    /// ([F175](../../../../docs/src/features/latency-levels-at-a-device.md))
+    pub latency: LatencyLevel,
 }
 
 /// The rows bound of a page answered as an aggregate's partial: none it can meet, since it hands out no
@@ -245,6 +250,8 @@ impl ScanAsk {
             terms: Vec::new(),
             listing: false,
             ordered: None,
+            // a page asked in process is a scan's, read at Bulk as every scan was before levels (F175)
+            latency: LatencyLevel::Bulk,
         }
     }
 
@@ -347,6 +354,8 @@ impl ScanAsk {
             listing: page.kind == ScanTarget::Listing,
             // an ordered page's bounds (F166)
             ordered,
+            // the level it asked at, or its kind's: Standard for an ordered page, Bulk for any other (F173, F175)
+            latency: LatencyLevel::or_default(page.latency, crate::server::messages::page_kind(page)),
         }
     }
 
@@ -1702,7 +1711,12 @@ impl<D: ShoalDatabase> PageTask<D> {
         };
         // the device the index lies on paces the pages it reads, and each read of a page takes its place among that
         // device's scan reads, which teaches it what a byte costs as every scan read does (item 449)
-        let mut pace = index.pace().map(|pace| PagePace::reporting(pace, watch.clone()));
+        // at the page's level, so only a Bulk page's reads give way there (F175)
+        let at = ReadAt {
+            level: self.ask.latency,
+            slot: self.shard,
+        };
+        let mut pace = index.pace().map(|pace| PagePace::reporting(pace, watch.clone()).at(at));
         // the range read and the chunks the shard's last page gave back, emptied, so only a shard's first page grows
         // their buffers; given back as the page ends, whichever way it ends
         // ([item 462](../../../../docs/src/appendix/resolved/ordered-range-copy-held-to-its-answer.md))
@@ -1716,7 +1730,7 @@ impl<D: ShoalDatabase> PageTask<D> {
             usize::try_from(INDEX_STEP_LEAST).unwrap_or(usize::MAX),
         );
         if let Some(pace) = pace.as_ref() {
-            range.read_through(pace.device().clone(), watch.clone());
+            range.read_through(pace.device().clone(), watch.clone(), pace.read_at());
         }
         // the last encoding the page covered, handed out or passed over; the last its body holds is its chunks'
         // (item 461)
@@ -2318,6 +2332,8 @@ impl<D: ShoalDatabase> PageTask<D> {
             // a count of every row counts its resident partitions at their capture, copying none
             // ([O184](../../../../docs/src/appendix/optimizations.md#o184-a-counts-resident-partitions-counted-on-the-loop-without-their-copy))
             counts: self.count_only,
+            // and its reads at the page's level, which only Bulk's give way at their device (F175)
+            latency: self.ask.latency,
         };
         // a page that covered a key ends short on whatever stops it, and one that covered none
         // is refused by it; an ordered page's progress is its position, the last walk it left (F166)

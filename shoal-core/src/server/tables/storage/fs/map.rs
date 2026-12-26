@@ -30,7 +30,8 @@ const MAP_FOLD_FLOOR: u64 = 1024 * 1024;
 const MOVES_FOLLOWED: usize = 3;
 
 use crate::server::errors::ShoalError;
-use crate::server::scans::{ForegroundRead, TablePace};
+use crate::server::scans::{DeviceIo, ForegroundRead, IoKind, TablePace};
+use crate::shared::levels::LatencyLevel;
 use crate::server::tables::partitions::{CheckRefused, CheckedRecord, DecodedPieces, RecordBytes};
 use crate::server::tables::PartitionBytes;
 use crate::server::ServerError;
@@ -1348,6 +1349,23 @@ impl FragmentSpans {
     }
 }
 
+/// A merge's or an order index's writes counted as Standard I/O on the devices they reach, each in flight
+/// until this drops ([F175](../../../../../../docs/src/features/latency-levels-at-a-device.md))
+#[derive(Debug)]
+pub struct StandardWrites<'a> {
+    /// The archives' device's count and the maps' device's, each none where the writes do not reach it
+    /// or the node paces nothing
+    ios: [Option<DeviceIo<'a>>; 2],
+}
+
+impl StandardWrites<'_> {
+    /// How many devices the writes are counted on
+    #[must_use]
+    pub fn devices(&self) -> usize {
+        self.ios.iter().flatten().count()
+    }
+}
+
 /// A map of archives for the file system storage engine
 ///
 /// The archives, their handles and formats, what they hold per tablet and per archive, and the
@@ -1390,6 +1408,10 @@ pub struct ArchiveMap {
     /// reads take it, another device's than its archives' where the roots are apart; set with `pace`
     /// ([Resolved #443](../../../../../../docs/src/appendix/resolved/ordered-index-paced-by-its-own-device.md))
     maps_pace: OnceCell<Arc<TablePace>>,
+    /// The pace of the device this table's intent log is on, whose writes and syncs it counts as
+    /// Standard I/O there in `pace`'s slot; set with `pace`
+    /// ([F175](../../../../../../docs/src/features/latency-levels-at-a-device.md))
+    log_pace: OnceCell<Arc<TablePace>>,
     /// Whether this table's merges write fields records, which its shard sets once it has its map:
     /// a standalone node's always, a cluster node's once the fields wire is activated, and a map no
     /// shard set never ([F155](../../../../../../docs/src/features/listing-fields-apart.md))
@@ -1502,6 +1524,7 @@ impl ArchiveMap {
             order_encoder: Cell::new(None),
             pace: OnceCell::new(),
             maps_pace: OnceCell::new(),
+            log_pace: OnceCell::new(),
             fields_gate: OnceCell::new(),
             usage: RefCell::new(usage),
             usage_map: USAGE_MAPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -2150,6 +2173,50 @@ impl ArchiveMap {
         self.maps_pace.get()
     }
 
+    /// Give this map the pace of the device its intent log is on, which counts the log's writes and syncs
+    /// as Standard I/O there ([F175](../../../../../../docs/src/features/latency-levels-at-a-device.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `pace` - The pace of the device the intent log's directory is on
+    pub fn set_log_pace(&self, pace: Arc<TablePace>) {
+        // set once as the shard's tables are made, so a second is the same device's again
+        let _ = self.log_pace.set(pace);
+    }
+
+    /// The pace of the device this table's intent log is on and this shard's slot there, if this node
+    /// paces its scans (F175)
+    #[must_use]
+    pub fn log_pace(&self) -> Option<(Arc<TablePace>, usize)> {
+        let (_, slot) = self.pace.get()?;
+        Some((self.log_pace.get()?.clone(), *slot))
+    }
+
+    /// Count a merge's or an order index's writes as Standard I/O in flight on the device this table's
+    /// archives are on, and on the one its maps lie on where that is another, until the guard drops, so a
+    /// scan's Bulk reads of either give way to them
+    /// ([F175](../../../../../../docs/src/features/latency-levels-at-a-device.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `archives` - Whether the writes reach the archives' device, which an order index's never do
+    #[must_use]
+    pub fn standard_writes(&self, archives: bool) -> StandardWrites<'_> {
+        // none on a node that paces nothing
+        let Some((pace, slot)) = self.pace.get() else {
+            return StandardWrites { ios: [None, None] };
+        };
+        // the archives' device, if the writes reach it
+        let first = archives.then(|| pace.io(*slot, LatencyLevel::Standard, IoKind::Write));
+        // and the maps', unless it is the archives' device and counted already
+        let maps = self
+            .maps_pace
+            .get()
+            .filter(|maps| !archives || !Arc::ptr_eq(maps, pace))
+            .map(|maps| maps.io(*slot, LatencyLevel::Standard, IoKind::Write));
+        StandardWrites { ios: [first, maps] }
+    }
+
     /// Tell this map whether its merges may write fields records, once its shard has its map (F155)
     ///
     /// # Arguments
@@ -2247,12 +2314,37 @@ impl ArchiveMap {
         self.pace.get().map(|(pace, _)| pace)
     }
 
-    /// Count a foreground read of this table's archives in flight on its device until the guard
-    /// drops, so a scan's reads of the device wait for it (F119)
+    /// Count a foreground read of this table's archives in flight on its device at its level until the
+    /// guard drops, so a scan's Bulk reads of the device give way to it (F119,
+    /// [F175](../../../../../docs/src/features/latency-levels-at-a-device.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `level` - The level of the request it reads for
     #[must_use]
-    pub fn foreground_read(&self) -> Option<ForegroundRead<'_>> {
+    pub fn foreground_read(&self, level: LatencyLevel) -> Option<ForegroundRead<'_>> {
         let (pace, slot) = self.pace.get()?;
-        Some(pace.foreground(*slot))
+        Some(pace.foreground(*slot, level))
+    }
+
+    /// Count a Standard I/O on this table's archives' device in flight until the guard drops, such as a
+    /// merge's writes or an intent log's, so a scan's Bulk reads of the device give way to it
+    /// ([F175](../../../../../docs/src/features/latency-levels-at-a-device.md))
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - Whether it reads or writes
+    #[must_use]
+    pub fn standard_io(&self, kind: IoKind) -> Option<DeviceIo<'_>> {
+        let (pace, slot) = self.pace.get()?;
+        Some(pace.io(*slot, LatencyLevel::Standard, kind))
+    }
+
+    /// The pace of this table's archives' device and its shard's slot on it, if this node paces its scans
+    /// (F175)
+    #[must_use]
+    pub fn pace_slot(&self) -> Option<(&Arc<TablePace>, usize)> {
+        self.pace.get().map(|(pace, slot)| (pace, *slot))
     }
 
     /// The table this map is for, by name
@@ -2271,6 +2363,12 @@ impl ArchiveMap {
     #[must_use]
     pub fn maps_dir(&self) -> PathBuf {
         self.conf.get_archive_map_path(&self.table_name)
+    }
+
+    /// Where this table's intent log is, on its latency sensitive root (F175)
+    #[must_use]
+    pub fn intent_dir(&self) -> PathBuf {
+        self.conf.get_intent_path(&self.table_name)
     }
 
     /// Read a whole partition by its key, which has to be in the map

@@ -32,7 +32,9 @@ from the interface each connection leaves by.
   scans' wire version is activated.
   - Every address an interface holds comes from `getifaddrs`, and each interface's speed from
     `/sys/class/net/<if>/speed`.
-  - Each link's scans get `scans.link_share` of that speed, together. Each link is said at INFO,
+  - Each link's scans get ~~`scans.link_share`~~ `levels.bulk.link_share` (since
+    [F175](latency-levels-at-a-device.md)) of that speed, together, every scan's answers whatever their level until
+    m40-link paces Bulk's alone. Each link is said at INFO,
     for example `enp3s0 1000 Mbit/s, 31,250,000 bytes a second`.
   - **Loopback is never paced**: it shares no wire. ~~A connection's link is the one its local address belongs
     to.~~ Since [Resolved #423](../appendix/resolved/own-host-scans-unpaced.md) **a connection is judged by both its
@@ -73,8 +75,10 @@ from the interface each connection leaves by.
 
 ```yaml
 scans:
-  link_share: 25%        # of each link's speed, every scan answer leaving by it together; null for none
   link_speed: 2.5Gbit    # in place of what every interface but loopback reports; read from each unless set
+levels:
+  bulk:
+    link_share: 25%      # of each link's speed, every scan answer leaving by it together; null for none (F175, once scans.link_share)
 ```
 
 ```mermaid

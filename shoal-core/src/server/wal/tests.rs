@@ -549,6 +549,39 @@ fn the_entry_index_is_counted_as_it_grows() {
     });
 }
 
+/// Every batch the WAL writes and syncs is counted as Standard I/O on its device, in its shard's
+/// slot, in flight only while the batch is written and synced, so a scan's Bulk reads of the device
+/// give way to it ([F175](../../../../docs/src/features/latency-levels-at-a-device.md))
+#[test]
+fn a_wal_batch_is_standard_io_on_its_device() {
+    let mut runtime = GlommioRuntime::new(1);
+    runtime.block_on(async {
+        let dir = tempfile::tempdir().expect("failed to build a temp dir");
+        let wal = ShardWal::open(&dir.path().join("wal"), 1 << 30, 2048)
+            .await
+            .expect("failed to open");
+        // a device's pace with two shards' slots, this WAL counted in the second
+        let pace = std::sync::Arc::new(
+            crate::server::scans::TablePace::new(7, 2, 1 << 30, 1 << 30, Duration::from_millis(75), 16)
+                .with_gate(Duration::from_millis(5)),
+        );
+        wal.set_pace(pace.clone(), 1);
+        // ten durable appends, each batch counted at Standard and none at any other level
+        let mut store = wal.store(GroupId(1));
+        for index in 1..=10 {
+            append_durably(&mut store, vec![normal(index, 50)]).await;
+        }
+        let standard = pace.counted(crate::shared::levels::LatencyLevel::Standard);
+        assert!((1..=10).contains(&standard), "ten appends were counted as {standard} batches");
+        assert_eq!(pace.counted(crate::shared::levels::LatencyLevel::Bulk), 0);
+        assert_eq!(pace.counted(crate::shared::levels::LatencyLevel::Critical), 0);
+        // in flight no longer, and the gate saw them end
+        assert_eq!(pace.writes_in_flight(), 0);
+        assert!(!pace.open(std::time::Instant::now()));
+        wal.close().await.expect("failed to close");
+    });
+}
+
 /// A segment recovered at a restart is sealed by the first rotation, whether or not anything
 /// was appended to it first (item 187)
 ///

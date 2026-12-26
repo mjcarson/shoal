@@ -11,7 +11,9 @@ use rkyv::util::AlignedVec;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::client::{Errors, Shoal};
 use shoal::shared::auth::Credentials;
-use shoal::server::conf::{Auth, Scans};
+use shoal::server::conf::{Auth, BulkLevel, Levels, Scans};
+use shoal::shared::levels::LatencyLevel;
+use shoal::shared::pools::Media;
 use shoal::shared::protocol::admin::{AdminKind, AdminOutcome, AdminRequest, WalkAnswer};
 use shoal::shared::grants::Privileges;
 use shoal::shared::identity::TableId;
@@ -162,6 +164,29 @@ fn expected(model: &Model, sensor: u64, days: std::ops::Range<u32>) -> Vec<Order
     entries
 }
 
+thread_local! {
+    /// The latency level this thread's ordered pages name, none for their kind's, Standard: a test of how
+    /// a device paces an ordered page's reads names Bulk, the one level that gives way at a device
+    /// ([F175](../../docs/src/features/latency-levels-at-a-device.md))
+    static LEVEL: std::cell::Cell<Option<LatencyLevel>> = const { std::cell::Cell::new(None) };
+}
+
+/// Have this thread's ordered pages name Bulk, so their reads give way at their device as every
+/// scan's did before F175, until the guard drops
+#[must_use]
+fn at_bulk() -> impl Drop {
+    /// Puts the thread's level back as it drops
+    struct Reset;
+    impl Drop for Reset {
+        /// Each page after it at its kind's level again
+        fn drop(&mut self) {
+            LEVEL.with(|level| level.set(None));
+        }
+    }
+    LEVEL.with(|level| level.set(Some(LatencyLevel::Bulk)));
+    Reset
+}
+
 /// An ordered page of a sensor's days, at a position or its lower bound
 ///
 /// # Arguments
@@ -181,7 +206,8 @@ fn ordered_page(spec: &OrderedSpec, table: TableId, position: &[u8], rows: u32) 
         layout: 0,
         kind: ScanTarget::Ordered,
         level: None,
-        latency: None,
+        // its kind's, Standard, unless the test names Bulk (F175)
+        latency: LEVEL.with(std::cell::Cell::get),
         body: ScanBody::Rows,
         tablet_bits: 12,
         groups: false,
@@ -520,20 +546,24 @@ async fn an_ordered_pages_index_reads_are_paced_by_the_device_it_lies_on() -> Re
     tokio::time::sleep(Duration::from_secs(1)).await;
     // the rows archived by the next start's merge, the index read from its runs
     let (client, pool) = utils::start_with_conf::<PageDb>(conf()).await?;
+    // the pages at Bulk, whose reads alone take their device's pace (F175)
+    let _bulk = at_bulk();
     let device = |path: &std::path::Path| std::fs::metadata(path).expect("a root").dev();
     let pace_of = |device: u64| pool.scan_paces().into_iter().find(|pace| pace.device() == device);
     let archived = pace_of(device(archives.path())).expect("the archives' device's pace");
-    let before = archived.idle_bytes();
+    // what a device's pace gave Bulk reads, through its gate open or held to its floor shut (F175)
+    let taken = |pace: &shoal::server::scans::TablePace| pace.idle_bytes() + pace.trickled_bytes();
+    let before = taken(&archived);
     let (entries, answers) = entries_of(&client, &bounds(4, None, false), 50).await?;
     assert_eq!(entries, expected(&model, 4, 0..200));
     for answer in &answers {
         assert_eq!(answer.partitions_read, 0, "{answer:?}");
     }
     // nothing of the archives' device was taken for pages that read only the index
-    assert_eq!(archived.idle_bytes(), before, "the archives' device paced the index's reads");
-    // and the index's own device paced them
+    assert_eq!(taken(&archived), before, "the archives' device paced the index's reads");
+    // and the index's own device paced them, open or shut as the start's merges left its gate
     let maps = pace_of(device(temp_dir.path())).expect("a pace of the device the index lies on");
-    assert!(maps.idle_bytes() > 0, "the index's reads took nothing of its device");
+    assert!(taken(&maps) > 0, "the index's reads took nothing of its device");
     pool.exit()?;
     Ok(())
 }
@@ -601,9 +631,12 @@ async fn an_ordered_pages_index_reads_take_a_place_and_teach_their_device() -> R
     write_days(&client, 9, 36_000).await?;
     pool.exit()?;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    // started again with a share of 10 ms of its device a second, the index's pages read cold
-    let conf = utils::build_config(&temp_dir).scans(Scans::default().device_time(Duration::from_millis(10)));
+    // started again with a share of 10 ms of its device a second on a device its roots name a disk, which
+    // holds a Bulk page to its share whatever else uses it, the index's pages read cold at Bulk (F175)
+    let conf = utils::build_config(&temp_dir).levels(Levels::default().bulk(BulkLevel::default().device_time(Duration::from_millis(10))));
+    let conf = utils::with_media(conf, Media::Rotational);
     let (client, pool) = utils::start_with_conf::<PageDb>(conf).await?;
+    let _bulk = at_bulk();
     let device = std::fs::metadata(temp_dir.path()).expect("a root").dev();
     let index_device = pool.scan_paces().into_iter().find(|pace| pace.device() == device).expect("the index's device's pace");
     assert_eq!((index_device.cost(), index_device.busy_time()), (0, Duration::ZERO), "something scanned the device first");
@@ -649,6 +682,8 @@ async fn a_lone_small_records_read_teaches_its_device_the_block_it_read() -> Res
     tokio::time::sleep(Duration::from_secs(1)).await;
     // started again with every shard loop evicting what has been compacted, so every row is read from its archive
     let (client, pool) = utils::start_with_conf::<PageDb>(conf(true)).await?;
+    // at Bulk, whose reads alone teach their device a cost (F175)
+    let _bulk = at_bulk();
     let spec = bounds(5, None, true);
     let tablet = spec.tablet().expect("a tablet");
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -692,10 +727,14 @@ async fn an_ordered_page_its_device_holds_back_ends_short() -> Result<(), TestEr
     }
     pool.exit()?;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    // started again with a ceiling a page waits for, every shard loop evicting what has been compacted
-    let mut conf = utils::build_config(&temp_dir).scans(Scans::default().ceiling(32 << 10).trickle(32 << 10));
+    // started again with a ceiling a Bulk page waits for, on a device its roots name a disk, which keeps its
+    // ceiling whatever else uses it (F175), every shard loop evicting what has been compacted
+    let bulk = BulkLevel::default().disk_ceiling(32 << 10).disk_trickle(32 << 10);
+    let conf = utils::build_config(&temp_dir).levels(Levels::default().bulk(bulk));
+    let mut conf = utils::with_media(conf, Media::Rotational);
     conf.resources.memory = 1;
     let (client, pool) = utils::start_with_conf::<PageDb>(conf).await?;
+    let _bulk = at_bulk();
     let spec = bounds(7, None, true);
     let tablet = spec.tablet().expect("a tablet");
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -1024,8 +1063,10 @@ async fn ordered_scans_of_whole_rows_at_once() -> Result<(), TestError> {
         let mut conf = utils::build_config(&temp_dir);
         conf.storage.default.filesystem.throughput_sensitive.path = archives.path().into();
         if reading {
+            // a ceiling is a disk's alone since F175, so a run that names one names its roots a disk
             if let Some(ceiling) = ceiling {
-                conf = conf.scans(Scans::default().ceiling(ceiling).trickle(ceiling));
+                let bulk = BulkLevel::default().disk_ceiling(ceiling).disk_trickle(ceiling);
+                conf = utils::with_media(conf.levels(Levels::default().bulk(bulk)), Media::Rotational);
             }
             conf.resources.memory = 1;
         }
@@ -1133,9 +1174,11 @@ async fn scans_past_a_shards_places_are_served_in_turn() -> Result<(), TestError
     }
     pool.exit()?;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    // started again with one scan place a shard and a ceiling every page waits for
-    let scans = Scans::default().pages_in_flight(1).ceiling(64 << 10).trickle(64 << 10);
-    let mut conf = utils::build_config(&temp_dir).scans(scans);
+    // started again with one scan place a shard and a ceiling every Bulk page waits for, on a device its
+    // roots name a disk, which keeps its ceiling whatever else uses it (F175)
+    let bulk = BulkLevel::default().disk_ceiling(64 << 10).disk_trickle(64 << 10);
+    let conf = utils::build_config(&temp_dir).scans(Scans::default().pages_in_flight(1)).levels(Levels::default().bulk(bulk));
+    let mut conf = utils::with_media(conf, Media::Rotational);
     conf.resources.memory = 1;
     let (client, pool) = utils::start_with_conf::<PageDb>(conf).await?;
     for sensor in want.keys() {
@@ -1155,7 +1198,12 @@ async fn scans_past_a_shards_places_are_served_in_turn() -> Result<(), TestError
         tasks.push(tokio::spawn(async move {
             let began = Instant::now();
             let scan = ReadingScan::under(ReadingPlacement { sensor }).rows();
-            let mut stream = client.ordered_rows(scan)?.patience(Duration::from_secs(8)).start().await?;
+            let mut stream = client
+                .ordered_rows(scan)?
+                .latency(LatencyLevel::Bulk)
+                .patience(Duration::from_secs(8))
+                .start()
+                .await?;
             let mut rows = Vec::new();
             while let Some(row) = stream.next().await {
                 rows.push(row?);

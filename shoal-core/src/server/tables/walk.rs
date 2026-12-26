@@ -68,7 +68,7 @@ pub use serializer::{StepCopy, StepSerializer};
 use crate::server::budget::{Budget, Permit, Shed, DRAW_WAIT};
 use crate::server::errors::ShoalError;
 use crate::server::faults;
-use crate::server::scans::{PagePace, PageWatch, ScanRead, TablePace};
+use crate::server::scans::{PagePace, PageWatch, ReadAt, ScanRead, TablePace};
 use crate::server::faults::PollPart;
 use crate::server::step_clock::{enter_poll_part, CaptureClock};
 use crate::server::steps::{Steps, STEP};
@@ -1637,10 +1637,11 @@ impl RunReads for PageMapReads<'_> {
             self.done(bytes);
             return Err(given_up());
         }
-        // and its place among the device's scan reads in flight, held until it is done (F128)
+        // and its place among the device's scan reads in flight, held until it is done (F128), a
+        // Standard or Critical page's counted as the device's I/O instead (F175)
         let watch = pace.watch();
         let device = pace.device().clone();
-        match device.read(bytes, watch.as_deref()).await {
+        match device.read_at(bytes, watch.as_deref(), pace.read_at()).await {
             Some(slot) => {
                 self.slot = Some(slot);
                 Ok(())
@@ -2527,6 +2528,10 @@ pub struct PendingWalk {
     /// A scan page's device, whose scan reads in flight each read the page makes alone holds a
     /// place among ([F128](../../../../docs/src/features/device-time-pace.md))
     device: Option<Arc<TablePace>>,
+    /// A scan page's level and the shard it is read on, which each of its reads is counted by: only a
+    /// Bulk page's take places among its device's scan reads
+    /// ([F175](../../../../docs/src/features/latency-levels-at-a-device.md))
+    read_at: ReadAt,
     /// Whether anything still waits for a scan's page, which its reads alone look at while they wait
     /// for a place among its device's reads, none for a page nothing waits on (item 355)
     watch: Option<Arc<PageWatch>>,
@@ -4087,6 +4092,7 @@ impl PendingWalk {
             pieces,
             encoder: None,
             device: None,
+            read_at: ReadAt::bulk(0),
             watch: None,
             map_pace: None,
             looked_up: 0,
@@ -4207,6 +4213,7 @@ impl PendingWalk {
         page.partitions.reserve(handing.min(limit));
         // a scan page's reads alone hold their places among its device's scan reads (F128)
         self.device = pace.as_ref().map(|pace| pace.device().clone());
+        self.read_at = pace.as_ref().map_or(ReadAt::bulk(0), PagePace::read_at);
         self.watch = pace.as_ref().and_then(PagePace::watch);
         // and its reads of its map those of the device the map lies on, which may be another (item 445)
         self.map_pace = pace.as_ref().and_then(|pace| self.map_pace_beside(pace));
@@ -5757,7 +5764,7 @@ impl PendingWalk {
             }
         }
         let _place = match &self.device {
-            Some(device) => match device.read(bytes, self.watch.as_deref()).await {
+            Some(device) => match device.read_at(bytes, self.watch.as_deref(), self.read_at).await {
                 Some(place) => Some(place),
                 None => return Err(given_up()),
             },
@@ -5971,7 +5978,10 @@ impl PendingWalk {
         // a scan page's read holds its place among its device's scan reads in flight (F128), and a
         // page given up while it waited for one reads nothing (item 355)
         let _place = match &self.device {
-            Some(device) => match device.read(chain_device_bytes(chain, self.read_alignment()), self.watch.as_deref()).await {
+            Some(device) => match device
+                .read_at(chain_device_bytes(chain, self.read_alignment()), self.watch.as_deref(), self.read_at)
+                .await
+            {
                 Some(place) => Some(place),
                 None => return Err(given_up()),
             },

@@ -1,5 +1,11 @@
 # F119. Table reads paced by a device's idle time
 
+> **Since [F175](latency-levels-at-a-device.md)** a device's pace is a gate by level. A solid state device has no
+> ceiling and no trickle: Bulk reads up to its depth paced by nothing while no Standard or Critical I/O was in flight
+> within its hold, and is held to F128's share otherwise. A rotational device keeps this page's ceiling and trickle,
+> named `levels.bulk.disk.ceiling` and `levels.bulk.disk.trickle`; the `scans.ceiling` and `scans.trickle` this
+> page names refuse a node's start, naming their new keys.
+
 A node now keeps a **pace for every device its tables' archives are on**, shared by every shard on
 that device, and **every archived record a scan's page reads is paced by it**: taken from the
 device's ceiling, `scans.ceiling`, while no shard has a foreground read in flight on the device, and
@@ -277,8 +283,8 @@ and a rotational disk's stays 100.
 | `every_shard_on_a_device_shares_its_pace` (same) | Every shard asking for one device is handed one pace, a path not made yet its parent's |
 | `a_page_waits_for_its_trickle_while_a_read_is_in_flight` (same) | A page's ~~credits~~ chunks come at the trickle while a read is in flight, at once while none is, and only a page that waited says so |
 | `a_ceiling_holds_no_more_than_its_burst` (`shoal-core/src/server/devices/mod.rs`) | A bucket made with less than a second's worth holds no more, a request past it takes all of it, and a refund is held again up to it; `a_ceiling_lets_its_rate_through_and_no_more` holds the object store's ceiling unchanged |
-| `a_scans_pace_is_read_as_sizes_and_refused_where_it_reads_nothing` (`shoal-core/src/server/conf.rs`) | The defaults, a pace read as sizes, and a pace of nothing or a trickle past its ceiling refused by name; since O208 no ceiling named by default, a named one every device's, and a trickle past a disk's refused |
-| `a_devices_ceiling_follows_what_the_kernel_says_of_it` (`shoal-core/src/server/scans.rs`) | O208: a device's pace takes 256 MiB on a solid state disk and 100 MiB on a rotational one unless a ceiling is named for every device |
+| ~~`a_scans_pace_is_read_as_sizes_and_refused_where_it_reads_nothing`~~ `a_disks_pace_is_read_as_sizes_and_refused_where_it_reads_nothing` since [F175](latency-levels-at-a-device.md), a rotational device's alone (`shoal-core/src/server/conf.rs`) | The defaults, a pace read as sizes, and a pace of nothing or a trickle past its ceiling refused by name; since O208 no ceiling named by default, a named one every device's, and a trickle past a disk's refused |
+| ~~`a_devices_ceiling_follows_what_the_kernel_says_of_it`~~ `a_devices_pace_follows_what_is_known_of_its_disk` since F175 (`shoal-core/src/server/scans.rs`) | ~~O208: a device's pace takes 256 MiB on a solid state disk and 100 MiB on a rotational one unless a ceiling is named for every device~~ Since F175 a solid state device's pace is gated with no ceiling, and a rotational one's keeps 100 MiB unless `levels.bulk.disk.ceiling` names another |
 | `scan_pages_add_and_summarize_by_member` (`shoal-loadgen/src/window.rs`) | The bench keeps a page's paced time by member and summarizes it |
 
 `faults::hold_partition_reads(table, held)` holds a table's partition reads in flight on their

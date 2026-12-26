@@ -993,9 +993,16 @@ go through `shoal`.**
   page's copy is checked before what its reads found**, so a page read across an install quarantines nothing.
   Since [F119](docs/src/features/scan-pacing.md) a scan page's
   archived reads take their bytes from their device's pace (`server/scans.rs`, set on each table's `ArchiveMap`): its
-  ceiling always and its trickle too while any shard has a foreground read in flight there. Since O208 a device's ceiling
+  ceiling always and its trickle too while any shard has a foreground read in flight there. ~~Since O208 a device's ceiling
   is `scans.ceiling` where named, else by what the kernel says of its disk (`conf::scan_ceiling`: 256 MiB solid state,
-  100 MiB rotational), read once as `Paces::of` makes its pace. **A foreground read is
+  100 MiB rotational), read once as `Paces::of` makes its pace.~~ Since [F175](docs/src/features/latency-levels-at-a-device.md)
+  a device's pace is **a gate by level**: every I/O on it is counted at its level on its shard's slot (`TablePace::io`, a
+  `DeviceIo` guard: a get's read at its request's level; a WAL batch, an intent log's write and sync, a merge and an
+  order index's commit at Standard). A solid state device's gate (`with_gate`, `levels.bulk.hold`, 5 ms) is open to Bulk
+  once no Standard or Critical I/O was in flight within the hold, judged on Bulk's take and **never with a clock read on
+  the foreground's path**; open, Bulk takes nothing, and shut, F128's share alone. **A Standard or Critical scan read is
+  never held.** A rotational device keeps the ceiling and trickle (`levels.bulk.disk`). A root's `media` overrides the
+  probe (`Paces::with_media`). **Every I/O a foreground waits on, on a table's device, holds a `DeviceIo` at its level.** **A foreground read is
   counted from before it asks its device until its last byte is read, on its own shard's cache line, and never while
   its outcome waits to be sent**. Since [F128](docs/src/features/device-time-pace.md) its device time too, from a share
   of the device's busy time a second at what the scans' own reads have shown a byte costs (**every scan read charged
@@ -1139,7 +1146,7 @@ carries the schema fingerprint ([F10](docs/src/features/framing-and-protocol-evo
   `MAX_SCAN_PAGE_FRAME` before anything is allocated for it, a frame that cannot be right ends its connection, and a
   page the node will not serve is answered by name. A `Cancel` of a page's id stops it at its next step.
   Since [F147](docs/src/features/scan-link-pace.md) a node reads its interfaces' speeds at its start and every connection
-  writing a scan's answer is paced by the kernel (`SO_MAX_PACING_RATE`) to its part of `scans.link_share` (25%) of the
+  writing a scan's answer is paced by the kernel (`SO_MAX_PACING_RATE`) to its part of `levels.bulk.link_share` (25%, `scans.link_share` before F175) of the
   link it leaves by, the link's rate shared out among the connections streaming one there, at most a data frame unsent
   (`server/link_pace.rs`, `ConnPace` in `write_replies`): **only a connection's own write relay sets its socket's pace**,
   since a descriptor is reused once closed, **a connection counts on its link through a guard**, a whole frame asks the
@@ -1198,11 +1205,15 @@ tracing:
 scans:                         # F116: a scan's walk pages, admitted apart from the drivers'
   enabled: true
   pages_in_flight: 2           # O198: four to 32 a place more wait in the shard's place queue, by its drain (O220)
-  ceiling: 100MiB              # F119: a second, every shard's scans of one device together; unset, 256MiB SSD, 100MiB disk (O208)
-  trickle: 2MiB                # F119: a second, while a foreground read is in flight on the device
-  device_time: 75ms            # F128: a device's busy time a second its scans take, at what their reads show a byte costs
-  device_reads: 16             # F128: scan reads in flight on a device at once (O146); never under 4 (O155)
-  link_share: 25%              # F147: of each link's speed, every scan answer leaving by it together; null for none
+levels:                        # F175: what Bulk takes of a device and a link; the old scans.* pace keys are refused by name
+  bulk:
+    hold: 5ms                  # a solid state device stays shut to Bulk this long after Standard or Critical I/O
+    device_time: 75ms          # F128: Bulk's floor while shut, a rotational device's share always
+    depth: 16                  # F128: Bulk reads in flight on a device at once (O146); never under 4 (O155)
+    link_share: 25%            # F147: of each link's speed, every scan answer's until m40-link; null for none
+    disk:                      # F119: a rotational device's pace, whatever else uses it
+      ceiling: 100MiB
+      trickle: 2MiB
 ```
 
 ## Usage Pattern

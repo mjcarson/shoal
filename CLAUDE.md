@@ -577,11 +577,13 @@ tracing:
 scans:                         # F116
   enabled: true
   pages_in_flight: 2
-  ceiling: 100MiB              # F119: a second, every shard's scans of one device together; unset, 256MiB SSD, 100MiB disk (O208)
-  trickle: 2MiB                # F119: a second, while a foreground read is in flight on the device
-  device_time: 75ms            # F128: a device's busy time a second its scans take
-  device_reads: 16             # F128: scan reads in flight on a device (O146); never under 4 (O155)
-  link_share: 25%              # F147: of each link's speed; null for none
+levels:                        # F175: what Bulk takes of a device and a link; the old scans.* pace keys refused by name
+  bulk:
+    hold: 5ms                  # a solid state device shut to Bulk this long after Standard I/O, unpaced while open
+    device_time: 75ms          # F128's share: Bulk's floor while shut, a rotational device's always
+    depth: 16                  # Bulk reads in flight on a device (O146); never under 4 (O155)
+    link_share: 25%            # F147: of each link's speed, every scan answer's until m40-link; null for none
+    disk: {ceiling: 100MiB, trickle: 2MiB}   # F119: a rotational device's pace
 ```
 
 ## Usage Pattern

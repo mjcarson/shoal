@@ -1009,6 +1009,11 @@ where
         // by name on a filesystem that may not overwrite in place (F138)
         wal.set_mode(cluster.replication.wal_mode)
             .map_err(ServerError::IO)?;
+        // every batch it writes and syncs counted as Standard I/O on its device, in this shard's slot,
+        // so a scan's Bulk reads of the device give way to it, unless the node answers no scans (F175)
+        if let Some(pace) = self.scans.paces.as_ref().and_then(|paces| paces.of(&dir)) {
+            wal.set_pace(pace, self.shard_id);
+        }
         // a sealed segment is the loop's to judge, so the writer tells it
         let sealed_tx = self.shard_local_tx.clone_sync();
         wal.on_sealed(Rc::new(move |generation| {

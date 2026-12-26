@@ -37,7 +37,7 @@ use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
 use serde_json::{json, Value};
 use shoal::client::Shoal;
-use shoal::server::conf::{Conf, Scans};
+use shoal::server::conf::{BulkLevel, Conf, Levels};
 use shoal::server::shard::walk::WalkAsk;
 use shoal::shared::identity::TableId;
 use shoal::shared::placement::{tablet_of, TABLET_COUNT};
@@ -441,14 +441,16 @@ fn walks(pool: &ShoalPool<FaultDb>) -> ScanFigures {
 /// * `dir` - Its storage
 /// * `cores` - Its shards
 /// * `memory` - Its memory
-/// * `pace` - `product`, the product's pace, which a scan of the Optane meets at its ceiling of 100 MiB a
-///   second, or `share`, the ceiling and the trickle lifted so its device's share of busy time (75 ms a
-///   second) holds it, as it held X19's E4, and a read longer in flight is a slower scan
+/// * `pace` - `product`, the product's pace, which on the Optane is its gate by level since F175, or
+///   `share`, its roots named a disk's with the ceiling and the trickle lifted so its device's share of busy
+///   time (75 ms a second) holds it, as it held X19's E4, and a read longer in flight is a slower scan
+///   ([F175](../../docs/src/features/latency-levels-at-a-device.md))
 fn conf(dir: &tempfile::TempDir, cores: usize, memory: usize, pace: &str) -> Conf {
     // the test conf's storage under the directory, with a deployed node's map rather than a test's
     let mut conf = utils::build_config(dir);
     if pace == "share" {
-        conf.scans = Scans::default().ceiling(4 << 30).trickle(4 << 30);
+        let bulk = BulkLevel::default().disk_ceiling(4 << 30).disk_trickle(4 << 30);
+        conf = utils::with_media(conf.levels(Levels::default().bulk(bulk)), shoal::shared::pools::Media::Rotational);
     }
     conf.storage.default.filesystem.map = ArchiveMapConf::default();
     conf.resources.cores = Some(cores);

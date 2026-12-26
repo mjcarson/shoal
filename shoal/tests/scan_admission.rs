@@ -11,8 +11,12 @@
 use deepsize2::DeepSizeOf;
 use rkyv::{Archive, Deserialize, Serialize};
 use shoal::client::Shoal;
-use shoal::server::conf::Scans;
+use shoal::server::conf::{BulkLevel, Levels, Scans};
+use shoal::server::errors::ShoalError;
 use shoal::server::faults;
+use shoal::server::ServerError;
+use shoal::shared::levels::LatencyLevel;
+use shoal::ShoalPool;
 use shoal::shared::identity::TableId;
 use shoal::shared::placement::tablet_of;
 use shoal::shared::protocol::admin::{AdminKind, AdminOutcome, AdminRequest, WalkAnswer, WalkClass};
@@ -349,14 +353,19 @@ const TRICKLE: u64 = 512 << 10;
 /// counted until it is read, one that failed too ([F119](../../docs/src/features/scan-pacing.md))
 ///
 /// W7's `a_scan_reads_only_in_idle_time_or_its_trickle`, proved before M23: before F119 a scan's
-/// reads went as fast as its pages were asked for, beside any read.
+/// reads went as fast as its pages were asked for, beside any read. Since F175 it is a rotational
+/// device's pace, which a Bulk scan keeps whatever else uses the device, so its roots name the device
+/// rotational ([F175](../../docs/src/features/latency-levels-at-a-device.md)).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_scan_reads_only_in_idle_time_or_its_trickle() -> Result<(), TestError> {
     let _turn = serial();
     let temp_dir = utils::test_dir();
-    // a ceiling no scan here reaches and a trickle a test can time; every shard loop evicts what
-    // has been compacted, so after a restart every row is read from its archive
-    let mut conf = utils::build_config(&temp_dir).scans(Scans::default().ceiling(1 << 30).trickle(TRICKLE));
+    // a ceiling no scan here reaches and a trickle a test can time, on a device its roots name
+    // rotational; every shard loop evicts what has been compacted, so after a restart every row is
+    // read from its archive
+    let bulk = BulkLevel::default().disk_ceiling(1 << 30).disk_trickle(TRICKLE);
+    let conf = utils::build_config(&temp_dir).levels(Levels::default().bulk(bulk));
+    let mut conf = utils::with_media(conf, shoal::shared::pools::Media::Rotational);
     conf.resources.memory = 1;
     // four hundred rows of tablet zero alone, some two kilobytes each
     let ids: Vec<u64> = (0..u64::MAX)
@@ -387,10 +396,11 @@ async fn a_scan_reads_only_in_idle_time_or_its_trickle() -> Result<(), TestError
         assert!(Instant::now() < deadline, "the rows never left memory: {walked:?}");
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    // the node's two shards share the one device's pace
+    // the node's two shards share the one device's pace, ungated as its roots name it a disk (F175)
     let paces = pool.scan_paces();
     assert_eq!(paces.len(), 1, "{paces:?}");
     let pace = paces[0].clone();
+    assert_eq!(pace.gate(), None);
     assert_eq!(pace.foreground_reads(), 0);
     // a get's read of an archived row held in flight on the device
     let table = TableId::of("Row").0;
@@ -447,6 +457,157 @@ async fn a_scan_reads_only_in_idle_time_or_its_trickle() -> Result<(), TestError
     assert_eq!(pace.foreground_reads(), 0, "a failed read stayed counted");
     drop(pool);
     Ok(())
+}
+
+/// The rows of tablet zero a pacing test writes, some two kilobytes each
+///
+/// # Arguments
+///
+/// * `count` - How many
+fn tablet_zero_ids(count: usize) -> Vec<u64> {
+    // the first keys that hash to tablet zero
+    (0..u64::MAX)
+        .filter(|id| tablet_of(Row { id: *id, body: String::new() }.get_partition_key()) == 0)
+        .take(count)
+        .collect()
+}
+
+/// Since F175 a solid state device is gated by level: a Bulk scan alone on it reads paced by nothing,
+/// every take let on open and none waited for, and beside a get's read held in flight on it no take is
+/// let on open, every one held to its floor; and a write's intent log is written and synced there as
+/// Standard I/O ([F175](../../docs/src/features/latency-levels-at-a-device.md))
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bulk_scan_alone_on_a_solid_state_device_is_paced_by_nothing_and_held_beside_standard_reads(
+) -> Result<(), TestError> {
+    let _turn = serial();
+    let temp_dir = utils::test_dir();
+    // the product's Bulk settings on a device its roots name solid state, whatever disk the test runs
+    // on; every shard loop evicts what has been compacted, so after a restart every row is read from
+    // its archive
+    let mut conf = utils::with_media(utils::build_config(&temp_dir), shoal::shared::pools::Media::SolidState);
+    conf.resources.memory = 1;
+    let ids = tablet_zero_ids(400);
+    let (client, pool) = utils::start_with_conf::<AdmitDb>(conf.clone()).await?;
+    for id in &ids {
+        client
+            .send_one(Row {
+                id: *id,
+                body: format!("{id:016x}").repeat(128),
+            })
+            .await?;
+    }
+    // a start compacts every table's intent logs, so after one every row is in its archive
+    pool.exit()?;
+    drop(client);
+    let (client, pool) = utils::start_with_conf::<AdmitDb>(conf).await?;
+    let client = Arc::new(client);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let walked = walk_tablet_zero(&client, None).await;
+        assert_eq!(walked.partitions, ids.len());
+        if walked.resident == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the rows never left memory: {walked:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // the node's one device, gated with the product's hold
+    let paces = pool.scan_paces();
+    assert_eq!(paces.len(), 1, "{paces:?}");
+    let pace = paces[0].clone();
+    assert_eq!(pace.gate(), Some(Duration::from_millis(5)));
+    // a write of another tablet's row is written and synced to its intent log at Standard on the device
+    let standard = pace.counted(LatencyLevel::Standard);
+    let other = (0..u64::MAX)
+        .find(|id| tablet_of(Row { id: *id, body: String::new() }.get_partition_key()) != 0)
+        .expect("a key of another tablet");
+    client
+        .send_one(Row {
+            id: other,
+            body: "written".to_string(),
+        })
+        .await?;
+    assert!(pace.counted(LatencyLevel::Standard) > standard, "a write's intent log was not counted");
+    assert_eq!(pace.writes_in_flight(), 0);
+    // alone, once its hold has passed, a whole scan of the tablet is let on open: none of its takes held,
+    // none waited for, none of its bytes trickled; tried again should a merge pass of the node's own
+    // have shut the gate under it
+    let mut alone = None;
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let ((open, held), trickled) = (pace.gate_takes(), pace.trickled_bytes());
+        let scanned = walk_tablet_zero(&client, Some(WalkClass::Scan)).await;
+        let (opened, held_after) = pace.gate_takes();
+        if held_after == held {
+            alone = Some((scanned, opened - open, trickled));
+            break;
+        }
+    }
+    let (scanned, opened, trickled) = alone.expect("no scan read alone in five tries");
+    assert_eq!(scanned.archived as usize, ids.len(), "{scanned:?}");
+    assert!(opened > 0, "no take was let on open");
+    assert_eq!(pace.trickled_bytes(), trickled, "a scan alone was held to its floor");
+    assert_eq!(scanned.paced_us, 0, "a scan alone waited for its device: {scanned:?}");
+    // a get's read of an archived row held in flight on the device
+    let table = TableId::of("Row").0;
+    faults::hold_partition_reads(table, true);
+    let get = {
+        let client = client.clone();
+        let id = ids[0];
+        tokio::spawn(async move { client.send_one(RowGet::new(vec![id])).await })
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while faults::partition_reads_waiting() < 1 {
+        assert!(Instant::now() < deadline, "the get's read was never held");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    assert!(pace.busy() && pace.counted(LatencyLevel::Standard) > 0);
+    // beside it the same scan has no take let on open, every one held to its floor, no byte idle
+    let ((open, held), idle) = (pace.gate_takes(), pace.idle_bytes());
+    let beside = walk_tablet_zero(&client, Some(WalkClass::Scan)).await;
+    assert_eq!(beside.archived as usize, ids.len(), "{beside:?}");
+    let (opened, held_after) = pace.gate_takes();
+    assert_eq!(opened, open, "a take was let on open beside a read in flight");
+    assert!(held_after > held, "no take was held beside a read in flight");
+    assert_eq!(pace.idle_bytes(), idle, "a scan read in idle time beside a read in flight");
+    // let go, the get is answered with its row, and its read no longer counts
+    faults::hold_partition_reads(table, false);
+    let answered = get.await.expect("the get's task")?;
+    assert_eq!(answered.access::<Row>()?.map(|rows| rows.len()), Some(1));
+    assert_eq!(pace.foreground_reads(), 0);
+    drop(pool);
+    Ok(())
+}
+
+/// A node whose config sets a pace key Q63 moved out of `scans` refuses to start, its refusal naming
+/// the old key and the `levels.bulk` key that replaced it, every one of the five
+/// ([F175](../../docs/src/features/latency-levels-at-a-device.md))
+#[test]
+fn an_old_scans_pace_key_is_refused_by_name() {
+    let _turn = serial();
+    let temp_dir = utils::test_dir();
+    for (old, new, value) in [
+        ("ceiling", "levels.bulk.disk.ceiling", "64MiB"),
+        ("trickle", "levels.bulk.disk.trickle", "2MiB"),
+        ("device_time", "levels.bulk.device_time", "75ms"),
+        ("device_reads", "levels.bulk.depth", "16"),
+        ("link_share", "levels.bulk.link_share", "25%"),
+    ] {
+        // the test's config with the old key set under scans, read back from its text as a node reads its
+        // file, since a size is read from a string alone
+        let mut written = serde_yaml::to_value(utils::build_config(&temp_dir)).expect("a config writes");
+        written["scans"][old] = serde_yaml::Value::String(value.to_string());
+        let text = serde_yaml::to_string(&written).expect("a config writes as text");
+        let conf: shoal::server::conf::Conf = serde_yaml::from_str(&text).expect("an old key is read to be refused");
+        // refused before anything starts, by name
+        match ShoalPool::<AdmitDb>::start(conf) {
+            Err(ServerError::Shoal(ShoalError::InvalidConfig(why))) => {
+                assert!(why.contains(&format!("scans.{old}")) && why.contains(new), "{why}");
+            }
+            Err(other) => panic!("scans.{old} was refused for another reason: {other:?}"),
+            Ok(_) => panic!("a node started with scans.{old} set"),
+        }
+    }
 }
 
 /// A scan page whose waiter gave up is let go: it leaves its slot and reads nothing, so the shard

@@ -472,16 +472,26 @@ pub struct Inventory {
     /// reclamation's grace ([F92](../../../docs/src/features/reclamation-and-device-lifecycle.md)).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub object_timings: BTreeMap<String, serde_yaml::Value>,
-    /// How every node answers a scan's pages and paces their reads, each key as `shoal.yml` writes
-    /// it under `scans` (`ceiling: 64MiB`); the engine's default for whatever is absent
+    /// How every node answers a scan's pages, each key as `shoal.yml` writes it under `scans`
+    /// (`pages_in_flight: 3`); the engine's default for whatever is absent
     ///
     /// Rendered as each node's `scans`, whose keys its start judges: a key the engine does not
     /// read refuses the start by name. Whether a node answers scans and how many pages a shard
-    /// reads at once ([F116](../../../docs/src/features/scan-admission.md)), and the ceiling and
-    /// trickle a device's scans are paced to ([F119](../../../docs/src/features/scan-pacing.md)),
-    /// which X18 varies.
+    /// reads at once ([F116](../../../docs/src/features/scan-admission.md)). ~~The ceiling and
+    /// trickle a device's scans are paced to (F119), which X18 varies~~: those are `levels`' since
+    /// F175, and a `scans` that names one refuses the start, saying where it went.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub scans: BTreeMap<String, serde_yaml::Value>,
+    /// What each latency level takes of every node's devices and links, each key as `shoal.yml`
+    /// writes it under `levels` (`bulk: {hold: 5ms, disk: {ceiling: 64MiB}}`); the engine's default
+    /// for whatever is absent
+    ///
+    /// Rendered as each node's `levels`, whose keys its start judges by name: how long a solid state
+    /// device stays shut to Bulk past a Standard I/O, Bulk's floor and depth, its share of each link, and
+    /// a rotational device's ceiling and trickle
+    /// ([F175](../../../docs/src/features/latency-levels-at-a-device.md)).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub levels: BTreeMap<String, serde_yaml::Value>,
     /// Whether every node's peer lanes run plaintext, without TLS; mutual TLS unless named
     /// ([F103](../../../docs/src/features/plaintext-peer-lanes.md))
     ///

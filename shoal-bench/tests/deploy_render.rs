@@ -251,14 +251,15 @@ fn a_rendered_object_congestion_reaches_the_engine() {
     }
 }
 
-/// A deployment's scan settings reach the engine as the inventory named them, read by the loader a
-/// node starts with, and a key the engine does not read is refused there by name (F116, F119)
+/// A deployment's scan and level settings reach the engine as the inventory named them, read by the
+/// loader a node starts with, and a key the engine does not read is refused there by name (F116, F119,
+/// [F175](../../docs/src/features/latency-levels-at-a-device.md))
 #[test]
 fn a_rendered_scans_section_reaches_the_engine() {
     // a directory under target/, beside the other rows' roots
     let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("a temp dir");
     // the plaintext lanes need no certificate, which this row has no use for
-    let extra = "plaintext_lanes: true\nscans: {ceiling: 32MiB, trickle: 1MiB, pages_in_flight: 4}\n";
+    let extra = "plaintext_lanes: true\nscans: {pages_in_flight: 4}\nlevels: {bulk: {hold: 2ms, disk: {ceiling: 32MiB, trickle: 1MiB}}}\n";
     let inventory = inventory_at(&root.path().join("named"), CLIENT_PORT, extra);
     let layout = Layout {
         dir: inventory.remote_dir(),
@@ -268,10 +269,11 @@ fn a_rendered_scans_section_reaches_the_engine() {
     let conf_path = std::path::PathBuf::from(layout.conf());
     let file = render::render(&inventory, &a, &Entry::Bootstrap, &passwords()).expect("a file");
     std::fs::write(&conf_path, file).expect("the file");
-    // the pace and the pages as named, and the rest the engine's own
+    // the pages and the Bulk pace as named, and the rest the engine's own (F175)
     let conf = load(&conf_path);
-    assert_eq!(conf.scans.ceiling, Some(32 << 20));
-    assert_eq!(conf.scans.trickle, 1 << 20);
+    assert_eq!(conf.levels.bulk.disk.ceiling, 32 << 20);
+    assert_eq!(conf.levels.bulk.disk.trickle, 1 << 20);
+    assert_eq!(conf.levels.bulk.hold.0, std::time::Duration::from_millis(2));
     assert_eq!(conf.scans.pages_in_flight, 4);
     assert!(conf.scans.enabled);
     // a key the engine does not read is the start's refusal, not a setting quietly dropped

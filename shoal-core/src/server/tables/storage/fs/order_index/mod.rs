@@ -64,7 +64,7 @@ use merge::{merge_runs, plan, Budget, MergePlan, StepCosts, Unit, ABSORB_RATIO, 
 use page::{PageView, PAGE};
 use run::{corrupt, is_not_found, OrderRun, RunWriter};
 
-use crate::server::scans::{PageWatch, TablePace};
+use crate::server::scans::{PageWatch, ReadAt, TablePace};
 use crate::server::ServerError;
 
 /// What an entry of the delta is charged beyond any bytes it allocates: its key's and value's slots
@@ -340,10 +340,12 @@ pub struct RangeRead {
     /// The runs' cursors, emptied after each range and kept for the next, so a range over runs allocates none
     /// ([item 462](../../../../../../../docs/src/appendix/resolved/ordered-range-copy-held-to-its-answer.md))
     cursors: Vec<RangeCursor>,
-    /// The device whose scan reads a read of a page takes its place among, and what waits for the page that
-    /// reads, set by a scan's page and kept from range to range; none for a range nothing paces
-    /// ([item 449](../../../../../../../docs/src/appendix/resolved/scan-cost-taught-by-device-bytes.md))
-    places: Option<(Arc<TablePace>, Option<Arc<PageWatch>>)>,
+    /// The device whose scan reads a read of a page takes its place among, what waits for the page that
+    /// reads, and the page's level and shard, set by a scan's page and kept from range to range; none for a
+    /// range nothing paces
+    /// ([item 449](../../../../../../../docs/src/appendix/resolved/scan-cost-taught-by-device-bytes.md),
+    /// [F175](../../../../../../../docs/src/features/latency-levels-at-a-device.md))
+    places: Option<(Arc<TablePace>, Option<Arc<PageWatch>>, ReadAt)>,
     /// How long a range may hold its thread, and the fewest keys it takes before it stops for it, set by a scan's page
     /// and kept from range to range; none for a range read to its limit however long it takes
     /// ([item 487](../../../../../../../docs/src/appendix/resolved/ordered-index-steps-held-to-their-time.md))
@@ -527,8 +529,10 @@ impl RangeRead {
     ///
     /// * `device` - The device the index lies on
     /// * `watch` - What waits for the page, whose giving up ends a read waiting for its place
-    pub fn read_through(&mut self, device: Arc<TablePace>, watch: Option<Arc<PageWatch>>) {
-        self.places = Some((device, watch));
+    /// * `at` - The page's level and the shard it is read on: a Standard or Critical page's reads take no
+    ///   place, counted as the device's I/O instead (F175)
+    pub fn read_through(&mut self, device: Arc<TablePace>, watch: Option<Arc<PageWatch>>, at: ReadAt) {
+        self.places = Some((device, watch, at));
     }
 
     /// Have every range this caller reads stop once it has held its thread for a time and taken its fewest keys,
@@ -1554,7 +1558,7 @@ impl OrderIndex {
         // a scan's page reads in its place among its device's scan reads, none once its waiter gave it up
         // (item 449)
         let place = match &out.places {
-            Some((device, watch)) => match device.read(INDEX_PAGE_BYTES, watch.as_deref()).await {
+            Some((device, watch, at)) => match device.read_at(INDEX_PAGE_BYTES, watch.as_deref(), *at).await {
                 Some(place) => Some(place),
                 None => return Err(ServerError::GlommioGeneric("an index read's page was given up by its waiter".to_string())),
             },
@@ -1999,6 +2003,10 @@ impl OrderIndex {
         // one at a time, in turn
         let _turn = self.commits.acquire_permit(1).await?;
         let started = Instant::now();
+        // its run's writes counted as Standard I/O on the device it lies on, beside its table's maps, until it
+        // ends, so a scan's Bulk reads of the device give way to it (F175)
+        let map = self.map.borrow().as_ref().and_then(std::sync::Weak::upgrade);
+        let _writes = map.as_deref().map(|map| map.standard_writes(false));
         // room for its run in a manifest made first, by a merge, before anything is sealed (Resolved #448)
         self.hold_for_room().await?;
         let mut budget = self.budget();
@@ -2328,6 +2336,9 @@ impl OrderIndex {
     /// * `reserved` - The merge, its inputs held
     async fn merge_reserved<I: Deref<Target = OrderIndex>>(&self, mut reserved: Reservation<I>) -> Result<Option<MergeReport>, ServerError> {
         let started = Instant::now();
+        // its merged run's writes counted as Standard I/O on the device the index lies on until it ends (F175)
+        let map = self.map.borrow().as_ref().and_then(std::sync::Weak::upgrade);
+        let _writes = map.as_deref().map(|map| map.standard_writes(false));
         // the stretch and what it makes, its inputs taken
         let (step, into_oldest) = (reserved.step, reserved.into_oldest);
         let inputs = std::mem::take(&mut reserved.inputs);
