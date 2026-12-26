@@ -38,7 +38,7 @@ Nothing changed on the wire or in a node. A statement is bound to typed keys and
 ## Alternatives rejected
 
 - **serde_json's `arbitrary_precision`.** A feature is on for every crate in a build, so it would change how a user's own JSON is read. It has no infinity
-  or `NaN` either, which [the grid's floats](../operations/shoalctl.md#editing-a-cell) may be.
+  or `NaN` either, which a literal has since [F184](shql-nonfinite-floats.md).
 - **A wide integer written as a string.** A `String` field and a number's would then be told apart by the schema alone, and serde reads no integer from a
   string.
 

@@ -160,6 +160,11 @@ const GOOD: &[&str] = &[
     "INSERT INTO Film (id, title, watched, overview, score) VALUES (1, 'a', false, 'b', 1E+9)",
     // a whole number is a float's too, however large
     "UPDATE Film SET overview = 'b' WHERE id = 1 IF score = -170141183460469231731687303715884105728",
+    // and so is a word that is a float
+    "UPDATE Film SET overview = 'b' WHERE id = 1 IF score = -infinity AND watched = true",
+    "UPDATE Film SET overview = 'b' WHERE id = 1 IF score = inf",
+    "INSERT INTO Film (id, title, watched, overview, score) VALUES (1, 'a', false, 'b', +INF)",
+    "DELETE FROM Film WHERE id = 1 IF score = NaN",
     "DELETE FROM Seat WHERE cinema = 1 AND screen = 2 AND row = 'a' AND number = 3 IF taken_by = null",
     "LIST Posters",
     "LIST Posters LIMIT 100",
@@ -263,6 +268,10 @@ fn a_mistake_is_marked_where_it_is() {
         ("UPDATE Film SET overview = 'b' WHERE id = 1 IF score = 5. ", "5."),
         ("UPDATE Film SET overview = 'b' WHERE id = 1 IF score = 1e- AND watched = true", "1e-"),
         ("SELECT * FROM Film WHERE id = 1e9", "1e9"),
+        // a float that is a word, given to a field that is none
+        ("SELECT * FROM Film WHERE id = -inf", "-inf"),
+        ("SELECT * FROM Film WHERE id = 1 AND title = inf LIMIT 5", "inf"),
+        ("DELETE FROM Film WHERE id = 1 IF watched = NaN AND score = 1.0", "NaN"),
         // a mistake early in a query of several lines, on its own line alone
         ("SELECT * FROM Film WHERE id != 1\nLIMIT 5", "!= 1"),
         // shoalctl's own statements, once the word is left

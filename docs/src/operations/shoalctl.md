@@ -1539,7 +1539,8 @@ UPDATE Film SET score = 8 WHERE id = 1 IF title = 'Heat' AND score = 7
 - **An update is held to the row that was shown** by an `IF` of each filter field the answer has, and of the value
   each edited field was shown holding. A row where one of them has changed is refused `RowMismatch`, and one deleted
   `RowMissing`, so **a value somebody else set since is never written over unseen**. A field you did not edit is not held,
-  nor changed. An edited field whose shown value cannot be read back is left out of the `IF`, and the preview names it.
+  nor changed. An edited field whose shown value cannot be read back, or is a `NaN`, which equals nothing, is left out of the `IF`, and the preview names it. So is a filter
+  field shown as a `NaN` ([F184](../features/shql-nonfinite-floats.md)).
 - **A cluster takes these from wire 28.** One below it refuses the update by that number and the edit stays staged:
   activate the wire (`shoaladm upgrade --activate`) and press `w` again.
 - **They are not a transaction.** Each row's is sent and answered on its own, eight at once. A row that lands is read back
@@ -1551,7 +1552,8 @@ UPDATE Film SET score = 8 WHERE id = 1 IF title = 'Heat' AND score = 7
 
 A row's key and filter fields are read back out of the text the grid shows
 ([`read_debug`](code:shoalctl/src/components/tab/edits.rs::read_debug)). A row with one that cannot be read, such as a struct, is refused by the field's
-name rather than guessed at. An integer past 64 bits is read since [F183](../features/shql-wide-integers.md). A time is shown, and read, as `2026-11-05T09:30:00Z`; before this it was shown as its seconds
+name rather than guessed at. An integer past 64 bits is read since [F183](../features/shql-wide-integers.md), and `inf`, `-inf` and `NaN` in a float's field since
+[F184](../features/shql-nonfinite-floats.md). A time is shown, and read, as `2026-11-05T09:30:00Z`; before this it was shown as its seconds
 and nanoseconds. `shoalctl/src/components/tab/edits.rs`
 
 ### Inserting and deleting rows
@@ -1600,7 +1602,7 @@ DELETE FROM Film WHERE id = 2 IF title = 'Ronin' AND overview = 'overview 2' AND
 
 - **A delete is held to the whole row that was shown**, by an `IF` of ~~each filter field~~ every field the answer has that is not of
   the key, since 2026-12-25. A row changed in any of them since is refused `RowMismatch` and stays, so **no change is deleted
-  unseen**. A field the answer does not show, or whose value cannot be read back, is left out of the `IF`, and the preview names it.
+  unseen**. A field the answer does not show, whose value cannot be read back, or that is a `NaN`, is left out of the `IF`, and the preview names it.
   A key or filter field that cannot be read still refuses the row.
 - **A cluster takes these from wire 28**, as it does an edit. One below it refuses the delete by that number and the row stays:
   activate the wire, or type a `DELETE` that names filter fields alone.
@@ -2020,6 +2022,8 @@ What a CSV value is read as:
 | Anything, for any other type | JSON, such as a number, `true` or a list, or else a string, as a date or a UUID is written |
 
 An integer keeps every digit, in CSV and JSON and inside a list or a map, up to what a `u128` holds ([F183](../features/shql-wide-integers.md)).
+An infinity or a `NaN` is the text `inf`, `-inf` or `NaN` in either format, as an export writes it, and is read as the float in a field that takes a float and no text
+([F184](../features/shql-nonfinite-floats.md)).
 
 **Rows are sent in bundles of 100**, one ending at 1 MiB of the file too. ~~32 are in flight~~ Since 2026-12-25 how many rows are in flight follows
 what the cluster takes ([`Pace`](code:shoalctl/src/imports/pace.rs::Pace)):
@@ -2558,6 +2562,7 @@ the overlay lists the queries that this cell can be asked. For a row of `Credit`
 - **`f o` starts at the row itself**, since `FROM` includes it, and hands out the order's entries: its placement, order and
   covered fields. `ROWS` added to the statement reads whole rows.
 - **The value is the one the row was shown with**, not one staged over it.
+- **A cell that holds a `NaN` is not searched for**, since it equals nothing and the statement would find no row. An infinity is ([F184](../features/shql-nonfinite-floats.md)).
 - **What does not fit is not listed**, and pressed anyway it says why on the line under the rows and opens nothing. That is a
   field of another role, a field the query needs that the answer does not show, and what SHQL has no words for: ~~a partition
   key of several fields,~~ the rows past a sort key of several, and a list or a map in a `WHERE`.

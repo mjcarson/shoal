@@ -2,10 +2,12 @@
 //!
 //! A literal is written before anything knows the type of the field it is for, so it is held as a [`Literal`] until
 //! [`Literal::read`] makes it that type. JSON's own value would do but for its numbers, which are 64 bits: this holds
-//! every integer an `i128` or a `u128` does.
+//! every integer an `i128` or a `u128` does, and an infinity and a `NaN`
+//! ([F184](../../../../../docs/src/features/shql-nonfinite-floats.md)).
 //!
 //! **What a type makes of a literal is what it makes of the same JSON**, refusals and their words included, since a
-//! field's serde impl is written with JSON in mind. Only an integer past 64 bits is this type's own.
+//! field's serde impl is written with JSON in mind. Only an integer past 64 bits and a float that is not finite are this
+//! type's own.
 
 use std::collections::{btree_map, BTreeMap};
 use std::slice;
@@ -35,7 +37,10 @@ mod tests;
 /// assert!(wide.read::<u64>().is_err());
 /// # Ok::<(), shoal_proto::client::ShqlParseError>(())
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Two literals are equal when they say the same value, so a `NaN` equals a `NaN` here though no two floats that are one do.
+/// What is previewed is told from what is sent by this, and a write that holds one would else never be the one previewed.
+#[derive(Debug, Clone)]
 pub enum Literal {
     /// No value
     Null,
@@ -57,6 +62,30 @@ pub enum Literal {
     Map(BTreeMap<String, Literal>),
 }
 
+impl PartialEq for Literal {
+    /// Whether another literal says the same value, a `NaN` among them
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - The other literal
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Literal::Null, Literal::Null) => true,
+            (Literal::Bool(one), Literal::Bool(other)) => one == other,
+            (Literal::Int(one), Literal::Int(other)) => one == other,
+            (Literal::Uint(one), Literal::Uint(other)) => one == other,
+            // a float is not equal to itself where it is a NaN
+            (Literal::Float(one), Literal::Float(other)) => one == other || (one.is_nan() && other.is_nan()),
+            (Literal::String(one), Literal::String(other)) => one == other,
+            (Literal::List(one), Literal::List(other)) => one == other,
+            (Literal::Map(one), Literal::Map(other)) => one == other,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Literal {}
+
 impl Literal {
     /// Read this as a type
     ///
@@ -69,11 +98,23 @@ impl Literal {
 
     /// This as JSON, every digit of an integer kept
     ///
-    /// A float JSON has no number for is null, as serde_json writes one.
+    /// A float JSON has no number for is a string of its text, `"inf"`, `"-inf"` or `"NaN"`, and never the null that
+    /// serde_json would write.
     #[must_use]
     pub fn to_json(&self) -> String {
         // nothing here can fail to be written: a map's keys are strings
         serde_json::to_string(self).unwrap_or_default()
+    }
+
+    /// Whether this is a `NaN` or a list or a map that holds one, so that no field's value equals what it is read as
+    #[must_use]
+    pub fn holds_nan(&self) -> bool {
+        match self {
+            Literal::Float(float) => float.is_nan(),
+            Literal::List(items) => items.iter().any(Literal::holds_nan),
+            Literal::Map(entries) => entries.values().any(Literal::holds_nan),
+            _ => false,
+        }
     }
 
     /// Whether this is a number of any kind
@@ -242,8 +283,37 @@ impl From<Value> for Literal {
     }
 }
 
+/// Read a word that is a float no digits write: an infinity, which may have a sign, or a `NaN`, which has none
+///
+/// Every part of SHQL that reads one of these words asks this, so that they agree on what the words are.
+///
+/// # Arguments
+///
+/// * `text` - The word whole, in any case
+///
+/// # Examples
+///
+/// ```
+/// use shoal_proto::shared::queries::parser::nonfinite;
+///
+/// assert_eq!(nonfinite("-Infinity"), Some(f64::NEG_INFINITY));
+/// assert!(nonfinite("NaN").is_some_and(f64::is_nan));
+/// assert_eq!(nonfinite("info"), None);
+/// ```
+#[must_use]
+pub fn nonfinite(text: &str) -> Option<f64> {
+    // a NaN is neither above zero nor below it
+    if text.eq_ignore_ascii_case("nan") {
+        return Some(f64::NAN);
+    }
+    // the sign, and the word after it
+    let word = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let infinite = ["inf", "infinity"].iter().any(|known| word.eq_ignore_ascii_case(known));
+    infinite.then_some(if text.starts_with('-') { f64::NEG_INFINITY } else { f64::INFINITY })
+}
+
 impl Serialize for Literal {
-    /// Write this as the value it is, an integer in full however large
+    /// Write this as the value it is, an integer in full however large, and a float that is not finite as its text
     ///
     /// # Arguments
     ///
@@ -254,6 +324,8 @@ impl Serialize for Literal {
             Literal::Bool(flag) => serializer.serialize_bool(*flag),
             Literal::Int(int) => serializer.serialize_i128(*int),
             Literal::Uint(int) => serializer.serialize_u128(*int),
+            // JSON has no number for one that is not finite, and would hold a null in its place
+            Literal::Float(float) if !float.is_finite() => serializer.collect_str(float),
             Literal::Float(float) => serializer.serialize_f64(*float),
             Literal::String(text) => serializer.serialize_str(text),
             Literal::List(items) => serializer.collect_seq(items),

@@ -225,3 +225,19 @@ fn a_literal_is_written_as_json() {
     let wide = Literal::List(vec![Literal::from(u128::MAX), Literal::from(i128::MIN)]);
     assert_eq!(wide.to_json(), format!("[{},{}]", u128::MAX, i128::MIN));
 }
+
+/// A float JSON has no number for is written as its text, wherever it is, and never as a null
+/// ([F184](../../../../../../docs/src/features/shql-nonfinite-floats.md))
+#[test]
+fn a_nonfinite_float_is_written_as_its_text() {
+    let floats = [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.5].map(Literal::from).to_vec();
+    assert_eq!(Literal::List(floats.clone()).to_json(), r#"["inf","-inf","NaN",0.5]"#);
+    // a NaN is found at any depth, and nothing else is taken for one
+    let map = |value: Literal| Literal::Map(BTreeMap::from([("a".to_owned(), Literal::List(vec![value]))]));
+    assert!(Literal::List(floats).holds_nan() && map(Literal::from(f64::NAN)).holds_nan());
+    assert!(!map(Literal::from(f64::INFINITY)).holds_nan() && !Literal::from("NaN").holds_nan());
+    // and one says what another does, which is how a write that is previewed is told to be the one that is sent
+    assert_eq!(map(Literal::from(f64::NAN)), map(Literal::from(-f64::NAN)));
+    assert_ne!(Literal::from(f64::NAN), Literal::from(f64::INFINITY));
+    assert_ne!(Literal::from(f64::INFINITY), Literal::from(f64::NEG_INFINITY));
+}

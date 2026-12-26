@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use super::{is_ident_continue, is_ident_start};
+use super::{is_ident_continue, is_ident_start, nonfinite};
 
 #[cfg(feature = "shql-complete")]
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
@@ -247,9 +247,30 @@ fn is_literal(token: &Token) -> bool {
     match token {
         Token::String | Token::Number => true,
         // the literals that are spelled as words
-        Token::Ident(word) => ["true", "false", "null"].iter().any(|literal| is_keyword(word, literal)),
+        Token::Ident(word) => is_literal_word(word),
         _ => false,
     }
+}
+
+/// Whether a word is a literal: a boolean, a null, an infinity or a `NaN`
+///
+/// # Arguments
+///
+/// * `word` - The word, in any case
+pub(super) fn is_literal_word(word: &str) -> bool {
+    ["true", "false", "null"].iter().any(|literal| is_keyword(word, literal)) || nonfinite(word).is_some()
+}
+
+/// How long the infinity some text begins with is, if a sign and then the whole of its word are there
+///
+/// # Arguments
+///
+/// * `text` - The text
+fn signed_infinity(text: &str) -> Option<usize> {
+    // one with no sign is a word as any other is
+    let word = text.strip_prefix(['-', '+'])?;
+    let len = text.len() - word.trim_start_matches(is_ident_continue).len();
+    nonfinite(&text[..len]).map(|_| len)
 }
 
 /// The table an aggregate being typed is of, from the `FROM` after the cursor, if there is one
@@ -374,6 +395,12 @@ pub(super) fn tokenize_placed(head: &str) -> Vec<(Token, Range<usize>)> {
                     chars.next();
                 }
                 Token::Ident(head[index..end].to_string())
+            }
+            // an infinity and the sign before it, which are one number
+            _ if signed_infinity(&head[index..]).is_some() => {
+                // the sign is taken already, and the word goes on for as long as one does
+                while chars.next_if(|(_, next)| is_ident_continue(*next)).is_some() {}
+                Token::Number
             }
             // a numeric literal, which can't start an identifier so it must be a number
             _ => {
@@ -686,24 +713,14 @@ impl Walk {
             (Expecting::OpenList { field }, Token::OpenParen) => Expecting::ValueList { field },
             // a literal value, completing this condition
             (Expecting::Value { .. }, Token::String | Token::Number) => Expecting::Continuation,
-            // a bare true/false/null literal, which also completes this condition
-            (Expecting::Value { .. }, Token::Ident(word))
-                if is_keyword(word, "true")
-                    || is_keyword(word, "false")
-                    || is_keyword(word, "null") =>
-            {
-                Expecting::Continuation
-            }
+            // a literal that is a word, which also completes this condition
+            (Expecting::Value { .. }, Token::Ident(word)) if is_literal_word(word) => Expecting::Continuation,
             // a literal value inside a list, which can be followed by another
             (Expecting::ValueList { field }, Token::String | Token::Number) => {
                 Expecting::ListContinuation { field }
             }
-            // a bare true/false/null literal inside a list
-            (Expecting::ValueList { field }, Token::Ident(word))
-                if is_keyword(word, "true")
-                    || is_keyword(word, "false")
-                    || is_keyword(word, "null") =>
-            {
+            // a literal that is a word inside a list
+            (Expecting::ValueList { field }, Token::Ident(word)) if is_literal_word(word) => {
                 Expecting::ListContinuation { field }
             }
             // a comma joining another value onto this list

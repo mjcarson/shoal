@@ -29,7 +29,7 @@ use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
 use crate::AppEvent;
-use crate::components::{Statement, Written, read_debug, refusal};
+use crate::components::{Statement, Written, read_debug, read_typed, refusal};
 use crate::downloads::temporary;
 use crate::reads::{ROWS_AT_ONCE, RowSink, read_get, read_pages, read_total};
 use crate::session::Session;
@@ -167,12 +167,11 @@ impl Field {
     ///
     /// * `shown` - The text it arrived as
     pub(crate) fn value(&self, shown: &str) -> Option<Literal> {
-        let value = match read_debug(shown)? {
+        match read_debug(shown)? {
             // an empty set and an empty map are written alike, so which it is goes by the field's type
-            Literal::Map(map) if map.is_empty() && self.is_a_list() => Literal::List(Vec::new()),
-            value => value,
-        };
-        self.validator.is_none_or(|judge| judge(&value).is_ok()).then_some(value)
+            Literal::Map(map) if map.is_empty() && self.is_a_list() => Some(Literal::List(Vec::new())),
+            _ => read_typed(shown, self.validator),
+        }
     }
 
     /// Whether this column's type takes a list and no map
@@ -628,7 +627,10 @@ mod tests {
             ("340282366920938463463374607431768211455", "340282366920938463463374607431768211455"),
             ("Some(340282366920938463463374607431768211455)", "340282366920938463463374607431768211455"),
             ("2026-12-23T23:46:13Z", "\"2026-12-23T23:46:13Z\""),
+            // a float JSON has no number for is its text, in a list too (F184)
             ("NaN", "\"NaN\""),
+            ("Some(-inf)", "\"-inf\""),
+            ("[inf, 1.5, NaN]", "[\"inf\",1.5,\"NaN\"]"),
             ("Point { x: 1 }", "\"Point { x: 1 }\""),
         ] {
             assert_eq!(of(shown), format!("{{\"v\":{json}}}\n"), "{shown}");

@@ -110,7 +110,7 @@ pub use detail::RowsAs;
 pub use diagnosis::{Diagnosis, PAUSE, mistake};
 pub use download::{DownloadPrompt, Picked, PickedObject, PromptKeys};
 pub use drill::Drill;
-pub use edits::{CellEditor, Edit, EditOutcome, EditState, EditedRow, Edits, read_debug, select_row};
+pub use edits::{CellEditor, Edit, EditOutcome, EditState, EditedRow, Edits, read_debug, read_typed, select_row};
 pub use error::{ErrorBar, QueryError};
 pub use export::{ExportKeys, ExportPrompt};
 pub use form::{Form, FormField};
@@ -1069,7 +1069,8 @@ fn shown_row<S: QuerySupport>(grid: &Grid, number: u64, table: &str, columns: &[
 
 /// Read the fields of a row that neither name it nor are filters out of a grid, for its delete to be held to
 ///
-/// One that is not shown, or whose value cannot be read back, is left out, which the delete's preview says.
+/// One that is not shown, or whose value cannot be read back or holds a `NaN`, which equals nothing, is left out, which the
+/// delete's preview says.
 ///
 /// # Arguments
 ///
@@ -1082,10 +1083,10 @@ fn other_fields<S: QuerySupport>(grid: &Grid, row: &EditedRow, columns: &[Column
         // the key and the filter fields are named already
         .filter(|info| row.key.iter().chain(&row.condition).all(|field| field.name != info.name))
         .filter_map(|info| {
-            let value = read_debug(grid.shown(row.number, info.name)?)?;
             // a value its type does not take was read as something it is not
-            let holds = S::table_field_validator(&row.table, info.name).is_none_or(|judge| judge(&value).is_ok());
-            holds.then(|| WriteField::new(info.name, value))
+            let judge = S::table_field_validator(&row.table, info.name);
+            let value = read_typed(grid.shown(row.number, info.name)?, judge)?;
+            (!value.holds_nan()).then(|| WriteField::new(info.name, value))
         })
         .collect()
 }
@@ -1135,7 +1136,7 @@ fn open_cell<S: QuerySupport>(grid: &Grid) -> Result<CellEditor, String> {
     // the row is named by its whole key, and held to each filter field that is shown
     let row = shown_row::<S>(grid, number, table, &columns)?;
     // start from what is staged for the cell, or what it shows
-    let shown = grid.shown(number, name).and_then(read_debug).filter(|value| validator(value).is_ok());
+    let shown = grid.shown(number, name).and_then(|shown| read_typed(shown, Some(validator)));
     let staged = grid.edits.at(number, at).map(|edit| edit.value().clone());
     Ok(CellEditor::open(row, at, info, validator, shown, staged))
 }

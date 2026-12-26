@@ -248,6 +248,7 @@
   - [F181. A `SCAN` of a projection in SHQL](features/shql-scan-projection.md)
   - [F182. A standalone node's figures](features/standalone-stats.md)
   - [F183. Integers past 64 bits in SHQL](features/shql-wide-integers.md)
+  - [F184. Infinity and NaN in SHQL](features/shql-nonfinite-floats.md)
 
 # Direction
 

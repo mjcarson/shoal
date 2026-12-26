@@ -78,7 +78,7 @@ is held to every field shown that is not of its key, since 2026-12-25.
 - **Every field's type must be `PartialEq` with itself.** The row need not be. A schema with a field that is not stops
   compiling, with the error at that field.
 - **Equality alone** ([todos](../appendix/todos.md#conditions-beyond-equality)).
-- **A `NaN` never equals itself**, so a write held to one is always refused.
+- **A `NaN` never equals itself**, so a write held to one is always refused. shoalctl holds none to one ([F184](shql-nonfinite-floats.md)).
 - **An `Update` changes no field it is not given**, so a change somebody made to another field is neither refused nor
   written over. Name the field to hold it too.
 - ~~**shoalctl's deletes are held to filter fields alone.** A row changed in any other field since it was shown is deleted,

@@ -280,7 +280,7 @@ fn lacks_its_key(statement: &str, blamed: (usize, usize)) -> bool {
     parser::ParsedSelect::new(statement).is_ok_and(|select| select.where_span == blamed)
 }
 
-/// Whether the end of a query is no number yet and a digit more would make it one, such as a `-`, a `5.` or a `1e`
+/// Whether the end of a query is no number yet and what comes next may make it one, such as a `-`, a `5.`, a `1e` or a `-in`
 ///
 /// # Arguments
 ///
@@ -288,7 +288,11 @@ fn lacks_its_key(statement: &str, blamed: (usize, usize)) -> bool {
 fn number_goes_on(tail: &str) -> bool {
     // one that is whole already is wrong for what it is, such as a number given to a text
     let is_number = |text: &str| parser::parse_literal(text).is_ok_and(|value| value.is_number());
-    !is_number(tail) && is_number(&format!("{tail}0"))
+    // an infinity after its sign, as far as it is typed, which is no word on its own for a keyword to begin with
+    let begins_infinity = tail.strip_prefix(['-', '+']).is_some_and(|word| {
+        !word.is_empty() && "infinity".get(..word.len()).is_some_and(|start| start.eq_ignore_ascii_case(word))
+    });
+    !is_number(tail) && (begins_infinity || is_number(&format!("{tail}0")))
 }
 
 /// The mistake in a query that typing on cannot put right, if there is one

@@ -262,7 +262,7 @@ fn an_unknown_field_is_in_no_roles_colour() {
 #[test]
 fn every_statement_is_coloured() {
     use Role::{Filter, Keyword, PartitionKey, SortKey, Text, Value};
-    let cases: [(&str, &[(&str, Role)]); 15] = [
+    let cases: [(&str, &[(&str, Role)]); 16] = [
         ("SCAN Film WHERE watched = true", &[("SCAN", Keyword), ("Film", Text), ("WHERE", Keyword), ("watched", Filter), ("true", Value)]),
         (
             "SCAN FilmTitle FROM Film WHERE watched = true",
@@ -371,6 +371,11 @@ fn every_statement_is_coloured() {
                 ("IF", Keyword),
                 ("null", Value),
             ],
+        ),
+        // each float that is a word, its sign with it
+        (
+            "INSERT INTO Film (id, score) VALUES (inf, [-inf, NaN])",
+            &[("VALUES", Keyword), ("inf", Value), ("-inf", Value), ("NaN", Value)],
         ),
         ("DELETE FROM Film WHERE id = 1", &[("DELETE", Keyword), ("FROM", Keyword), ("Film", Text), ("id", PartitionKey), ("1", Value)]),
         ("EXPLAIN SELECT * FROM Film WHERE id = 1", &[("EXPLAIN", Keyword), ("SELECT", Keyword), ("id", PartitionKey), ("1", Value)]),

@@ -522,3 +522,62 @@ fn a_wide_integer_is_written_as_itself() {
     let (message, _) = refused("DELETE FROM Movie WHERE id = -170141183460469231731687303715884105729");
     assert!(message.contains("larger than any integer type holds"), "{message}");
 }
+
+/// An infinity and a `NaN` are parsed, printed and parsed back as themselves, for both types of float
+/// ([F184](../../../../../../docs/src/features/shql-nonfinite-floats.md))
+#[test]
+fn a_nonfinite_float_is_written_as_itself() {
+    // what a type makes of a literal, as its bits' own text, since a NaN equals nothing
+    let read = |text: &str| {
+        let value = parse_literal(text).unwrap_or_else(|error| panic!("{text}: {error}"));
+        let narrow = value.read::<f32>().expect("an f32");
+        let optional = value.read::<Option<f64>>().expect("an f64 there may be none of");
+        (literal(&value), format!("{narrow:?}"), format!("{optional:?}"))
+    };
+    // each as it is printed, in every way it may be spelled
+    for (printed, spelled) in [
+        ("inf", &["inf", "INF", "+inf", "infinity", "Infinity", "+Infinity"][..]),
+        ("-inf", &["-inf", "-Inf", "-infinity", "-INFINITY"][..]),
+        ("NaN", &["NaN", "nan", "NAN"][..]),
+    ] {
+        for text in spelled {
+            assert_eq!(read(text), (printed.to_owned(), printed.to_owned(), format!("Some({printed})")), "{text}");
+        }
+        // in each place a statement holds a value, inside a list and a map too
+        for statement in [
+            format!("INSERT INTO Movie (id, tags) VALUES ({printed}, [{printed}, 1.5])"),
+            format!("UPDATE Movie SET data = {{'a': {printed}}}, title = {printed} WHERE id = 1 IF title = {printed}"),
+            format!("DELETE FROM Movie WHERE id = 1 IF title = {printed} AND year = {printed}"),
+        ] {
+            let write = parse(&statement);
+            assert_eq!(write.to_string(), statement);
+            assert_eq!(parse(&write.to_string()), write);
+        }
+    }
+    // a float past the largest there is is still refused rather than taken for one
+    let (message, blamed) = refused("DELETE FROM Movie WHERE id = 1e400");
+    assert!(message.contains("larger than a float can hold"), "{message}");
+    assert_eq!(blamed, "1e400");
+    // and what is only the start of a word, or a sign with none of these after it, is no value
+    for text in ["infx", "inf_", "-infx", "infinit", "nano", "-NaN", "+nan", "- inf", "--inf", "in", "-i"] {
+        assert!(parse_literal(text).is_err(), "'{text}' was read");
+    }
+}
+
+/// A field that is no float refuses an infinity and a `NaN` naming its type, and never takes the word for a string
+#[test]
+fn a_nonfinite_float_is_refused_by_what_is_no_float() {
+    let refused_by = |validator: TypeValidator, says: &str| {
+        for text in ["inf", "-inf", "NaN"] {
+            let error = validator(&parse_literal(text).expect("a literal")).expect_err("a type that is no float");
+            assert!(error.contains(&format!("floating point `{text}`")) && error.contains(says), "{error}");
+        }
+    };
+    refused_by(make_validator::<u64>(), "expected u64");
+    refused_by(make_validator::<i128>(), "expected i128");
+    refused_by(make_validator::<Option<u32>>(), "expected u32");
+    refused_by(make_validator::<bool>(), "expected a boolean");
+    refused_by(make_validator::<String>(), "expected a string");
+    refused_by(make_validator::<Option<String>>(), "expected a string");
+    refused_by(make_validator::<Vec<f64>>(), "expected a sequence");
+}

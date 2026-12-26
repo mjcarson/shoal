@@ -18,11 +18,12 @@
 //!                             | "IS" ws1 [ "NOT" ws1 ] "NULL" )
 //! range_op   := ">=" | "<=" | ">" | "<"
 //! limit      := "LIMIT" ws1 digits
-//! value      := string | float | integer | boolean | null
+//! value      := string | float | integer | nonfinite | boolean | null
 //! string     := "'" { any character except "'" | "''" } "'"
 //! float      := ["-" | "+"] digits ( "." digits [exponent] | exponent )
 //! exponent   := ("e" | "E") ["-" | "+"] digits
 //! integer    := ["-" | "+"] digits
+//! nonfinite  := ["-" | "+"] ( "inf" | "infinity" ) | "nan"
 //! boolean    := "true" | "false"
 //! null       := "null"
 //! identifier := xid_start { xid_continue }
@@ -32,7 +33,7 @@
 //! aggregates take one, of any optional field
 //! ([F180](../../../../docs/src/features/null-tests.md)), and binding refuses a `SELECT`'s by name.
 //!
-//! Keywords and the `true`/`false`/`null` literals are case-insensitive. Identifiers are not —
+//! Keywords and the `true`/`false`/`null`/`inf`/`infinity`/`nan` literals are case-insensitive. Identifiers are not —
 //! the name after `FROM` is matched against the table's Rust struct name.
 //!
 //! A string literal writes a quote inside it twice, as SQL does: `'it''s'` is the value `it's`.
@@ -213,7 +214,7 @@ pub use complete::{analyze, CompletionContext, Expecting, ExpectingScan, Expecti
 pub use fix::{
     aggregated_field, nearest, offer_scan, refused_projection, refused_scan_table, rename, rename_column, rename_field, rename_table,
 };
-pub use literal::Literal;
+pub use literal::{nonfinite, Literal};
 pub use show::{is_show, read_time, ParsedShow, ShowBy};
 
 pub use write::{
@@ -1181,9 +1182,25 @@ fn integer_number(input: &mut &str) -> winnow::Result<Literal> {
         .parse_next(input)
 }
 
-/// Parse a number (try float first, then integer)
+/// Parse a float that no digits write: an infinity, or a `NaN` ([F184](../../../../docs/src/features/shql-nonfinite-floats.md))
 ///
-/// Attempts to parse a floating-point number first, falling back to integer if no decimal point is found.
+/// The word is taken whole, so one that only begins as an infinity does is no value.
+///
+/// # Arguments
+///
+/// * `input` - Mutable reference to the input string slice being parsed
+fn nonfinite_number(input: &mut &str) -> winnow::Result<Literal> {
+    (opt(alt(("-", "+"))), take_while(1.., is_ident_continue))
+        // the word as written, its sign with it
+        .take()
+        .verify_map(|word| nonfinite(word).map(Literal::Float))
+        .parse_next(input)
+}
+
+/// Parse a number (try float first, then integer, then the words that are floats)
+///
+/// Attempts to parse a floating-point number first, falling back to integer if no decimal point is found, and to an
+/// infinity or a `NaN` if there is no digit.
 ///
 /// # Arguments
 ///
@@ -1193,7 +1210,7 @@ fn integer_number(input: &mut &str) -> winnow::Result<Literal> {
 ///
 /// A number Literal on success, or a parse error
 fn number(input: &mut &str) -> winnow::Result<Literal> {
-    alt((float_number, integer_number)).parse_next(input)
+    alt((float_number, integer_number, nonfinite_number)).parse_next(input)
 }
 
 /// Parse a value (string, number, boolean, or null)

@@ -918,6 +918,8 @@ fn write_literal(value: &Literal, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match value {
         Literal::Null => f.write_str("null"),
         Literal::Bool(flag) => write!(f, "{flag}"),
+        // an infinity and a NaN are words, which no point belongs in
+        Literal::Float(float) if !float.is_finite() => write!(f, "{float}"),
         // a float is written with a point, which is what parses it back as a float, and never with the
         // exponent JSON would give it, though SHQL reads one
         Literal::Float(float) => {

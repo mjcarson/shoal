@@ -29,10 +29,11 @@ comparison := identifier ws ( "=" ws value
                             | range_op ws value )
 range_op   := ">=" | "<=" | ">" | "<"
 limit      := "LIMIT" ws1 digits
-value      := string | float | integer | boolean | null
+value      := string | float | nonfinite | integer | boolean | null
 string     := "'" { any character except "'" | "''" } "'"
 float      := ["-"|"+"] digits ( "." digits [exponent] | exponent )
 exponent   := ("e"|"E") ["-"|"+"] digits
+nonfinite  := ["-"|"+"] ( "inf" | "infinity" ) | "nan"        (case-insensitive)
 integer    := ["-"|"+"] digits        (what an i128 or a u128 holds)
 boolean    := "true" | "false"        (case-insensitive)
 null       := "null"                  (case-insensitive)
@@ -52,6 +53,9 @@ backslash is an ordinary character.
 
 An integer is any an `i128` or a `u128` holds since [F183](../features/shql-wide-integers.md). One past what its field holds is refused naming the field's type, and
 one past every type as `it is larger than any integer type holds`.
+
+A float may be `inf`, `-inf` or `NaN` since [F184](../features/shql-nonfinite-floats.md), and a field that is no float refuses each naming its type. **A `NaN` equals nothing**, itself
+included, so `WHERE score = NaN` matches no row and an `IF` on one never holds.
 
 Identifiers follow the same rules Rust does, which is to say
 [UAX #31](https://www.unicode.org/reports/tr31/): an `XID_Start` character or an underscore,

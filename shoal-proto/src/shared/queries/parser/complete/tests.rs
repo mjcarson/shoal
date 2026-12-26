@@ -700,3 +700,22 @@ fn a_token_says_where_it_was() {
         assert!(query[last..at].trim().is_empty(), "{at}");
     }
 }
+
+/// An infinity and a `NaN` are values as any number is, a sign before one among them
+/// ([F184](../../../../../../docs/src/features/shql-nonfinite-floats.md))
+#[test]
+fn a_nonfinite_float_is_a_value() {
+    for float in ["inf", "-inf", "+Infinity", "NaN", "nan"] {
+        // in a read, in a list, and in a write on its own and nested
+        let context = at_end(&format!("SELECT * FROM Movie WHERE score = {float} "));
+        assert_eq!(context.expecting, Expecting::Continuation, "{float}");
+        let context = at_end(&format!("SELECT * FROM Movie WHERE score IN ({float} "));
+        assert_eq!(context.expecting, Expecting::ListContinuation { field: "score".to_owned() }, "{float}");
+        for value in [float.to_owned(), format!("[1, {float}]")] {
+            let context = at_end(&format!("UPDATE Movie SET score = {value} "));
+            assert_eq!(context.expecting, Expecting::Write(ExpectingWrite::SetEnd), "{value}");
+        }
+    }
+    // a word that only begins as one is no value
+    assert_eq!(at_end("SELECT * FROM Movie WHERE score = -infx ").expecting, Expecting::Nothing);
+}

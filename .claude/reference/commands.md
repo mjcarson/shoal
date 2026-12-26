@@ -2481,6 +2481,12 @@ cargo test -p shoal-proto --features shql-complete,chrono --lib literal
 cargo test -p shoal-client-check --test wide_integers
 cargo test -p shoalctl --lib a_wide_integer
 cargo test -p tmdb-dataset --test shoalctl_wide_integers
+# infinity and NaN in SHQL (F184): each parsed, printed and refused by what is no float, bound with no engine, read by the field's
+# type from the grid and from a file, and rows holding them copied, edited, deleted, exported and imported on a standalone node
+cargo test -p shoal-proto --features shql-complete,chrono --lib nonfinite
+cargo test -p shoal-client-check --test nonfinite_floats
+cargo test -p shoalctl --lib nonfinite
+cargo test -p tmdb-dataset --test shoalctl_nonfinite_floats
 # a bucket browsed as a tree of its paths (2026-12-23): the tree, its orders and its keys over posted pages; 10,000 objects in
 # 100 directories walked on a standalone node; and the UI opened by hand on such a node, gone with it
 cargo test -p shoalctl --test buckets

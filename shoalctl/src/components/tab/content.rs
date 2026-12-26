@@ -80,11 +80,15 @@ fn when_changed<S: QuerySupport>(writes: &[ParsedWrite]) -> String {
         (true, true) => "refused if any field of its row has changed since it was shown".to_owned(),
         (true, false) => "a row of this table is its key alone, so there is nothing else to hold its delete to".to_owned(),
         (false, true) => format!(
-            "a change to {} since is lost, as it is not shown or could not be read; refused if a field its IF names has changed",
+            "a change to {} since is lost, as it is not shown or could not be read, or is a NaN, which equals nothing; refused \
+             if a field its IF names has changed",
             unheld.join(" and ")
         ),
         (false, false) => {
-            format!("a change to {} since is lost, as it is not shown or could not be read", unheld.join(" and "))
+            format!(
+                "a change to {} since is lost, as it is not shown or could not be read, or is a NaN, which equals nothing",
+                unheld.join(" and ")
+            )
         }
     }
 }
@@ -303,8 +307,8 @@ impl TabContent {
                 "refused if a field its IF names has changed; any other field is left as it is".to_owned()
             }
             _ => format!(
-                "what {} was shown holding could not be read, so a change to it since is written over; refused if a field \
-                 its IF names has changed",
+                "what {} was shown holding could not be read, or is a NaN, which equals nothing, so a change to it since is \
+                 written over; refused if a field its IF names has changed",
                 unheld.join(" and ")
             ),
         };

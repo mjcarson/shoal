@@ -21,18 +21,56 @@ use uuid::Uuid;
 use super::round::Round;
 use super::value::ValueEditor;
 
+/// What a bare `inf`, `-inf` or `NaN` of some debug text is read as
+///
+/// Rust writes a float that is not finite as it would a unit variant of that name, so only a field's type tells them apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bare {
+    /// A word, as any other bare one is
+    Word,
+    /// The float it is the text of
+    Float,
+}
+
 /// Read a value back out of the debug text a row's field was shown as
 ///
 /// Strings, numbers, booleans, options, lists, sets and maps keyed by strings are read as what they are, and a bare
-/// word or a time as its text. `None` is anything else, such as a struct, or a number a literal cannot hold.
+/// word or a time as its text. An infinity and a `NaN` are bare words here: [`read_typed`] tells them by a field's type.
+/// `None` is anything else, such as a struct, or a number a literal cannot hold.
 ///
 /// # Arguments
 ///
 /// * `text` - The debug text
 #[must_use]
 pub fn read_debug(text: &str) -> Option<Literal> {
+    read_as(text, Bare::Word)
+}
+
+/// Read a value of a field's type back out of the debug text it was shown as
+///
+/// An `inf`, a `-inf` and a `NaN` are floats where the type takes no word in their place
+/// ([F184](../../../../docs/src/features/shql-nonfinite-floats.md)). `None` is text no value can be read from, or whose value
+/// the type does not take.
+///
+/// # Arguments
+///
+/// * `text` - The debug text
+/// * `validator` - What judges a value of the type, without which a bare word stays one
+#[must_use]
+pub fn read_typed(text: &str, validator: Option<TypeValidator>) -> Option<Literal> {
+    let Some(judge) = validator else { return read_debug(text) };
+    [Bare::Word, Bare::Float].into_iter().filter_map(|bare| read_as(text, bare)).find(|value| judge(value).is_ok())
+}
+
+/// Read a value back out of debug text, a float that is not finite as it is said to be
+///
+/// # Arguments
+///
+/// * `text` - The debug text
+/// * `bare` - What such a float is read as
+fn read_as(text: &str, bare: Bare) -> Option<Literal> {
     let mut rest = text;
-    let value = debug_value(&mut rest, 0)?;
+    let value = debug_value(&mut rest, 0, bare)?;
     // text that goes on past a value is of something this does not know
     rest.is_empty().then_some(value)
 }
@@ -43,7 +81,8 @@ pub fn read_debug(text: &str) -> Option<Literal> {
 ///
 /// * `rest` - The text left to read
 /// * `depth` - How many lists and maps this value is inside
-fn debug_value(rest: &mut &str, depth: usize) -> Option<Literal> {
+/// * `bare` - What a float that is not finite is read as
+fn debug_value(rest: &mut &str, depth: usize, bare: Bare) -> Option<Literal> {
     // held to what a literal may nest, since this calls itself for each
     if depth > LITERAL_NESTING_CAP {
         return None;
@@ -54,17 +93,17 @@ fn debug_value(rest: &mut &str, depth: usize) -> Option<Literal> {
     // an option is the value in it
     if let Some(inner) = rest.strip_prefix("Some(") {
         *rest = inner;
-        let value = debug_value(rest, depth + 1)?;
+        let value = debug_value(rest, depth + 1, bare)?;
         *rest = rest.strip_prefix(')')?;
         return Some(value);
     }
     if let Some(inner) = rest.strip_prefix('[') {
         *rest = inner;
-        return debug_items(rest, ']', depth);
+        return debug_items(rest, ']', depth, bare);
     }
     if let Some(inner) = rest.strip_prefix('{') {
         *rest = inner;
-        return debug_items(rest, '}', depth);
+        return debug_items(rest, '}', depth, bare);
     }
     // anything else runs to where a list, a map or an option goes on
     let end = rest
@@ -72,7 +111,7 @@ fn debug_value(rest: &mut &str, depth: usize) -> Option<Literal> {
         .unwrap_or(rest.len());
     let (word, after) = rest.split_at(end);
     *rest = after;
-    debug_word(word)
+    debug_word(word, bare)
 }
 
 /// Read what a bare word of debug text is
@@ -80,12 +119,15 @@ fn debug_value(rest: &mut &str, depth: usize) -> Option<Literal> {
 /// # Arguments
 ///
 /// * `word` - The word
-fn debug_word(word: &str) -> Option<Literal> {
+/// * `bare` - What a float that is not finite is read as
+fn debug_word(word: &str, bare: Bare) -> Option<Literal> {
     match word {
         "" => return None,
         "None" => return Some(Literal::Null),
         "true" => return Some(Literal::Bool(true)),
         "false" => return Some(Literal::Bool(false)),
+        // as rust writes each, and never as SHQL may also spell it
+        "inf" | "-inf" | "NaN" if bare == Bare::Float => return parser::nonfinite(word).map(Literal::Float),
         _ => {}
     }
     // a whole number is held exactly or not at all
@@ -114,7 +156,8 @@ fn debug_word(word: &str) -> Option<Literal> {
 /// * `rest` - The text left to read
 /// * `close` - The closing bracket
 /// * `depth` - How many lists and maps it is inside
-fn debug_items(rest: &mut &str, close: char, depth: usize) -> Option<Literal> {
+/// * `bare` - What a float that is not finite is read as
+fn debug_items(rest: &mut &str, close: char, depth: usize, bare: Bare) -> Option<Literal> {
     let mut items = Vec::new();
     let mut entries = BTreeMap::new();
     // an empty one is told by its brackets alone
@@ -123,12 +166,12 @@ fn debug_items(rest: &mut &str, close: char, depth: usize) -> Option<Literal> {
         return Some(if close == '}' { Literal::Map(entries) } else { Literal::List(items) });
     }
     loop {
-        let item = debug_value(rest, depth + 1)?;
+        let item = debug_value(rest, depth + 1, bare)?;
         // only a map's items have a value after a colon, and a literal's keys are strings
         if close == '}' && let Some(after) = rest.strip_prefix(": ") {
             *rest = after;
             let Literal::String(key) = item else { return None };
-            entries.insert(key, debug_value(rest, depth + 1)?);
+            entries.insert(key, debug_value(rest, depth + 1, bare)?);
         } else {
             items.push(item);
         }
@@ -190,8 +233,7 @@ fn debug_string(rest: &mut &str) -> Option<String> {
 ///
 /// Text no value can be read from, or whose value the field's type does not take.
 fn read_shown(name: &str, shown: &str, validator: Option<TypeValidator>) -> Result<WriteField, String> {
-    read_debug(shown)
-        .filter(|value| validator.is_none_or(|validator| validator(value).is_ok()))
+    read_typed(shown, validator)
         .map(|value| WriteField::new(name, value))
         .ok_or_else(|| format!("'{name}' holds a value that cannot be written as SHQL, so its row can be neither edited nor deleted"))
 }
@@ -207,7 +249,8 @@ pub struct EditedRow {
     pub key: Vec<WriteField>,
     /// Its filter fields as they were shown, which an edit and a delete are both conditional on
     ///
-    /// What else each is held to is its own: an edit the fields it sets, and a delete every other one shown.
+    /// What else each is held to is its own: an edit the fields it sets, and a delete every other one shown. One that
+    /// holds a `NaN` is left out, since a `NaN` equals nothing and a write held to one is always refused.
     pub condition: Vec<WriteField>,
 }
 
@@ -234,7 +277,11 @@ impl EditedRow {
             number,
             table: table.to_owned(),
             key: key.into_iter().map(read).collect::<Result<_, _>>()?,
-            condition: filters.into_iter().map(read).collect::<Result<_, _>>()?,
+            condition: filters
+                .into_iter()
+                .map(read)
+                .filter(|field| !field.as_ref().is_ok_and(|field| field.value.holds_nan()))
+                .collect::<Result<_, _>>()?,
         })
     }
 
@@ -456,7 +503,7 @@ impl Edits {
     /// The `UPDATE` of each edited row, in the order the rows were first edited, held to its row's filter fields and to
     /// the value each field it sets was shown holding
     ///
-    /// A field whose shown value could not be read is set without being held to anything: its update's `SET` names it
+    /// A field whose shown value could not be read or holds a `NaN`, which equals nothing, is set without being held to anything: its update's `SET` names it
     /// and its `IF` does not, which is how the preview tells it.
     #[must_use]
     pub fn updates(&self) -> Vec<(EditedRow, ParsedWrite)> {
@@ -478,7 +525,7 @@ impl Edits {
             };
             let update = &mut updates[at].1;
             // hold the field to what it was shown holding, once, whether it is a filter field already or edited twice
-            if let Some(shown) = &edit.shown
+            if let Some(shown) = edit.shown.as_ref().filter(|shown| !shown.holds_nan())
                 && update.condition.iter().all(|field| field.name != edit.set.name)
             {
                 update.condition.push(WriteField::new(edit.set.name.as_str(), shown.clone()));
@@ -599,6 +646,7 @@ impl Edits {
 #[cfg(test)]
 mod tests {
     use shoal::serde_json::json;
+    use shoal::shared::queries::parser::make_validator;
     use std::collections::BTreeSet;
 
     use super::*;
@@ -658,9 +706,51 @@ mod tests {
         ] {
             assert_eq!(read_debug(text), None, "{text}");
         }
-        // what is no number is left a word, which no number's type takes
+        // what no digits write is left a word where nothing says what type it is of
         for text in ["NaN", "inf", "-inf"] {
             assert_eq!(read_debug(text), Some(Literal::from(text)));
         }
+    }
+
+    /// An infinity and a `NaN` are floats where the field's type takes one, and the names of variants where it takes those (F184)
+    #[test]
+    fn a_nonfinite_float_is_read_by_its_fields_type() {
+        let read = |text: &str, validator| read_typed(text, Some(validator)).map(|value| parser::literal(&value));
+        for (text, literal) in [("inf", "inf"), ("-inf", "-inf"), ("NaN", "NaN"), ("Some(-inf)", "-inf"), ("2.5", "2.5")] {
+            assert_eq!(read(text, make_validator::<Option<f32>>()).as_deref(), Some(literal), "{text}");
+        }
+        let list = format!("{:?}", [f64::INFINITY, 1.0, f64::NAN]);
+        assert_eq!(read(&list, make_validator::<Vec<f64>>()).as_deref(), Some("[inf, 1.0, NaN]"));
+        // a type that takes the word takes it still, and one that takes neither refuses both
+        let word: TypeValidator = |value| match value {
+            Literal::String(_) => Ok("Odd".to_owned()),
+            _ => Err("no variant".to_owned()),
+        };
+        assert_eq!(read("NaN", word).as_deref(), Some("'NaN'"));
+        assert_eq!(read("inf", make_validator::<u64>()), None);
+        // SHQL's other spellings are nothing rust writes a float as
+        assert_eq!(read("Infinity", make_validator::<f64>()), None);
+    }
+
+    /// No write is held to a `NaN`, which equals nothing, while an infinity is held to as any value is, and a `NaN` typed over
+    /// a `NaN` is no edit (F184)
+    #[test]
+    fn no_write_is_held_to_a_nan() {
+        let float: TypeValidator = make_validator::<f64>();
+        let row = |low| EditedRow::read(1, "Gauge", [("id", "1", None)], [("low", low, Some(float))]).expect("a row that reads");
+        let info = ColumnInfo::of::<f64>("high", &[]);
+        // what an edit of a cell from one value to another is sent as
+        let sent = |low, shown: f64, typed: &str| {
+            let mut editor = CellEditor::open(row(low), 2, &info, float, Some(Literal::from(shown)), None);
+            editor.typed.clear_text();
+            typed.chars().for_each(|c| editor.typed_mut().type_char(c));
+            let mut edits = Edits::default();
+            edits.stage(editor).expect("a float");
+            edits.updates().iter().map(|(_, update)| update.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(sent("-inf", f64::INFINITY, "1.5"), ["UPDATE Gauge SET high = 1.5 WHERE id = 1 IF low = -inf AND high = inf"]);
+        assert_eq!(sent("NaN", f64::NAN, "-inf"), ["UPDATE Gauge SET high = -inf WHERE id = 1"]);
+        assert!(sent("1.0", f64::NAN, "nan").is_empty() && sent("1.0", f64::INFINITY, "Infinity").is_empty());
+        assert_eq!(row("NaN").delete(Vec::new()).to_string(), "DELETE FROM Gauge WHERE id = 1");
     }
 }

@@ -16,7 +16,7 @@ use std::time::Instant;
 use unicode_width::UnicodeWidthStr;
 use uuid::Uuid;
 
-use super::edits::read_debug;
+use super::edits::read_typed;
 use super::grid::{COLUMN_CAP, CellKind, Note, cut, draw_editor, pad, value_text};
 use super::running;
 use super::value::ValueEditor;
@@ -59,7 +59,7 @@ impl FormField {
     /// * `validator` - What judges a value of its type
     /// * `shown` - The text the row shows for it, if its answer has the field
     fn copied(info: ColumnInfo, validator: TypeValidator, shown: Option<&str>) -> Self {
-        let read = shown.and_then(read_debug).filter(|value| validator(value).is_ok());
+        let read = shown.and_then(|shown| read_typed(shown, Some(validator)));
         // a value there is no telling is asked for, whether the field may be null or not
         let lost = match (shown, &read) {
             (_, Some(_)) => None,
